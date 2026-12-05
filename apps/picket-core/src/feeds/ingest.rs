@@ -2036,13 +2036,17 @@ impl IngestJob {
                 .min_entries
                 .is_none_or(|min| min == 0 || (min == 1 && pushed >= 1))
                 && ug.max_entries.is_none_or(|max| pushed <= max));
+        let existing_head_bytes: u64 = reg
+            .live(&self.feed)
+            .map_or(0, |v| v.segs.iter().map(|s| s.meta().bytes).sum());
         let needs_held_diff = matches!(self.work, Work::Download(_)) && run.held.is_some();
         let can_stream = !parsed.collapse.has_dates()
             && run.stale_import.is_none()
             && !needs_held_diff
             && !reg.is_damaged(run.dir)
             && run.parse.error_ratio() <= ug.max_parse_error_ratio
-            && entry_gates_provably_pass;
+            && entry_gates_provably_pass
+            && parsed.collapse.should_stream_for_head(existing_head_bytes);
         let next = if can_stream {
             match parsed.collapse.try_into_stream() {
                 Ok(stream) => {

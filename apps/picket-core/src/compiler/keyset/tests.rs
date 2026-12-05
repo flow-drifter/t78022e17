@@ -405,6 +405,10 @@ impl World {
             Ok(Decision::Publish(()))
         })
         .unwrap();
+        assert!(
+            self.keys.scratch.existing_work(B).is_none_or(|w| !w.has_sql_db()),
+            "routine domain/IP builds must not open a SQLite WorkDb"
+        );
         self.keys.end_build(B);
         self.built = true;
         self.compare_head();
@@ -1029,7 +1033,43 @@ fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
         kv.write(&upserts).unwrap();
         compare_build(&oracle, &kv, &changed, &dir, &dir, &[]);
     }
+    // Commit the spilled upsert build on both sides and compare full KeyState (including `tier`
+    // and `rank_at`) to ensure stale metadata never survives an upsert across spilled runs.
+    let upsert_plan = CommitPlan {
+        bundle: B.into(),
+        fresh: false,
+        assembled: None,
+    };
+    let tx = oracle_conn.transaction().unwrap();
+    sql::commit(&tx, upsert_plan.clone()).unwrap();
+    tx.execute("DELETE FROM bundle_build_ops WHERE bundle_id = ?1", [B])
+        .unwrap();
+    tx.commit().unwrap();
+    let prepared = prepare_on(&keys, &mut core, upsert_plan).unwrap();
+    publish(&mut core, Vec::new(), |tx, swaps| {
+        prepared.commit(tx)?.into_swaps(swaps);
+        Ok(Decision::Publish(()))
+    })
+    .unwrap();
     keys.end_build(B);
+    {
+        let oracle_head = SqlKeys::new(&oracle_conn, B, false);
+        let kv_head = keys.head(&core, B);
+        for k in &changed {
+            assert_eq!(
+                oracle_head.get(k).unwrap(),
+                kv_head.get(k).unwrap(),
+                "committed KeyState mismatch after spilled upsert for {k}"
+            );
+        }
+        let k0 = kv_head.get(&changed[0]).unwrap().unwrap();
+        assert_eq!(k0.tier.as_deref(), Some("hot"));
+        assert_eq!(k0.rank_at, None);
+        let k1 = kv_head.get(&changed[1]).unwrap().unwrap();
+        assert_eq!(k1.tier.as_deref(), Some("auto"));
+        assert_eq!(k1.rank_at.as_deref(), Some(TIMES[0]));
+        assert!(kv_head.get(&changed[10]).unwrap().is_none());
+    }
 
     // 3. Large IP shard stage (> 65,536 runs) exercises delta-encoded compressed IP run spooling.
     let v6_shard: IpShardId = "v6".parse().unwrap();
@@ -1491,6 +1531,76 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
         );
         let expected_ip: Vec<u64> = (2u64..=12).map(|i| 256 | (i << 9)).collect();
         assert_eq!(kv.new_ip_rich_values().unwrap(), expected_ip);
+    }
+    keys.end_build(B);
+}
+
+/// Verifies spilled-run key-range pruning and bounded resident Bloom filter RAM:
+/// 1. Strictly sorted `add_changed` across spilled runs loads zero Bloom filters.
+/// 2. Interleaved probes under a tight filter budget keep resident filter RAM within the budget
+///    via eviction, and a zero budget falls back to unfiltered index lookups with exact answers.
+#[test]
+fn spilled_runs_bound_resident_filter_memory() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem);
+    let work_dir = tempfile::tempdir().unwrap();
+    let core = crate::store::control::tests::db();
+    let reg = KeyRegistry::new(fs, Path::new("/d"));
+    let keys = Keys::with_test_limits(reg, work_dir.path(), 256, 256);
+    let seed = bundle_hash_seed(B);
+
+    // 1. Strictly sorted changed keys across spilled runs never load a single Bloom filter.
+    {
+        let kv = keys.build(&core, B, false);
+        let sorted: Vec<String> = (0..400usize).map(|i| format!("com.sorted.{i:04}")).collect();
+        for chunk in sorted.chunks(10) {
+            kv.add_changed(chunk).unwrap();
+        }
+        assert_eq!(
+            keys.scratch.work_of(B).loaded_filter_bytes().0,
+            0,
+            "sorted add_changed must skip out-of-range runs without loading filters"
+        );
+        // Tight filter budget (128 bytes = 2 filter blocks): probing every key across all runs
+        // must evict filters to stay <= 128 bytes and still answer every lookup accurately.
+        keys.scratch.work_of(B).set_filter_budget(128);
+        for k in &sorted {
+            assert!(kv.is_changed(k).unwrap());
+            assert!(
+                keys.scratch.work_of(B).loaded_filter_bytes().0 <= 128,
+                "resident changed-run filters exceeded 128-byte cap"
+            );
+        }
+        assert!(!kv.is_changed("com.sorted.9999").unwrap());
+
+        // Zero filter budget forces unfiltered index lookups on OpStage without loading filters.
+        keys.scratch.work_of(B).set_filter_budget(0);
+        let ops: Vec<Op> = (0..200usize)
+            .map(|i| {
+                let k = format!("com.op.k{i:04}");
+                let h = KeyHash::of(seed, k.as_bytes());
+                Op {
+                    key: k,
+                    hash128: h.0.to_be_bytes(),
+                    old: None,
+                    new: Some((Part::Hot, 0, 1 + i as u64)),
+                    tier: Some("hot".into()),
+                    rank_at: None,
+                }
+            })
+            .collect();
+        kv.write(&ops).unwrap();
+        for i in [0usize, 50, 125, 199] {
+            let k = format!("com.op.k{i:04}");
+            assert_eq!(kv.kept(&k).unwrap(), Some((Part::Hot, 1 + i as u64)));
+        }
+        assert_eq!(kv.kept("com.op.missing").unwrap(), None);
+        assert_eq!(
+            keys.scratch.work_of(B).loaded_filter_bytes().2,
+            0,
+            "zero filter budget must never load OpStage filters"
+        );
     }
     keys.end_build(B);
 }

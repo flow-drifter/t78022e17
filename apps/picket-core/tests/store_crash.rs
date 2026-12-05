@@ -798,19 +798,42 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     s.c.state.keys.set_test_limits(512, 512);
     let before = key_seen(&s).await;
 
-    // 1. Tight quota forces ENOSPC during spilled build scratch/commit writes.
-    let used_now: u64 = s
-        .mem
-        .files()
-        .iter()
-        .filter_map(|p| s.mem.read(p).map(|b| b.len() as u64))
-        .sum();
-    s.mem.set_quota(Some(used_now + 2048));
+    // 1. Tight quota derived from MemFs's own node accounting (including unlinked nodes) forces
+    //    ENOSPC during spilled build scratch writes.
+    let used_now = s.mem.used_bytes();
+    s.mem.count_only(&[Op::Create, Op::Write]);
+    let log_before = s.mem.log().len();
+    s.mem.set_quota(Some(used_now + 256));
     assert!(
         !perform_build(&s, Build::Routine, false).await,
         "build under tight quota must fail"
     );
     s.mem.set_quota(None);
+    assert!(
+        s.mem.log()[log_before..]
+            .iter()
+            .any(|(op, p)| *op == Op::Write && p.to_string_lossy().contains("keyset-scratch")),
+        "expected quota failure to occur during spilled keyset-scratch writes"
+    );
+    let build_err: Option<String> = s
+        .c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT error FROM bundle_builds WHERE bundle_id = ?1",
+                [BUNDLE],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        build_err
+            .as_deref()
+            .is_some_and(|e| e.contains("no space left") || e.contains("StorageFull")),
+        "expected StorageFull error recorded on failed build, got {build_err:?}"
+    );
     assert!(
         !s.c.state.keys.registry().is_damaged(BUNDLE),
         "ENOSPC on spilled build must not mark healthy key set damaged"
@@ -828,8 +851,17 @@ async fn a_spilled_build_keeps_old_readers_and_cleans_up_on_quota_exhaustion() {
     // 2. Hold an old reader view across a spilled Fresh build (zero-copy fresh-base placement).
     let old_view = s.c.state.keys.registry().view(BUNDLE);
     let old_files: Vec<PathBuf> = old_view.files().map(|f| f.path().to_path_buf()).collect();
+    assert!(!old_files.is_empty());
     assert!(perform_build(&s, Build::Fresh, false).await);
     assert_eq!(staged(&s.mem), Vec::<PathBuf>::new());
+    // Replaced file paths must remain present while the old reader is pinned.
+    for old_f in &old_files {
+        assert!(
+            s.mem.read(old_f).is_some(),
+            "replaced file must stay live while old reader is pinned: {}",
+            old_f.display()
+        );
+    }
     // Old reader still reads every previous key from its pinned files.
     let mut old_count = 0usize;
     let mut w = old_view.walk("").unwrap();

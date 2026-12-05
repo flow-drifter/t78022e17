@@ -2786,8 +2786,55 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
     .await;
     assert_eq!(open_keys(&c, "sg").len(), 30);
 
+    // 1b. Change format settings so an accepted run seeds a non-null `replay_from`; then an early
+    //     `listing()` call on a subsequently rejected run would observably inherit it.
+    let runs_before = runs(&c, "sg").await;
+    update_feed(
+        &c,
+        "sg",
+        json!({
+            "name": "SG",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/sg.txt")},
+            "format": "plain",
+            "format_options": {"strict_hostnames": true},
+            "update_gates": {"min_entries": 1, "max_entries": 50}
+        }),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    wait_until("strict_hostnames edit seen", || async {
+        c.state.feeds.config_seen().get() >= generation && !c.state.feeds.is_busy("sg")
+    })
+    .await;
+    if runs(&c, "sg").await == runs_before {
+        *body.lock().unwrap() = names("s", 31);
+        check_now(&c, "sg").await;
+    }
+    let expected_open = open_keys(&c, "sg").len();
+    assert!(expected_open >= 30);
+    let seeded_params: Value = {
+        let raw: String = c
+            .state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT params_json FROM feed_runs WHERE feed_id = 'sg' ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert!(
+        seeded_params.get("replay_from").is_some_and(Value::is_u64),
+        "expected accepted run after strict_hostnames change to carry non-null replay_from: {seeded_params}"
+    );
+
     // 2. Comment-only empty download: must reject with gate="entries" without touching open entries
-    //    or mutating params_json.replay_from.
+    //    or inheriting `replay_from` via an early pre-gate `listing()` call.
     *body.lock().unwrap() = "# comment only\n# empty\n".into();
     check_now(&c, "sg").await;
     let r = newest_run(&c, "sg").await;
@@ -2813,7 +2860,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
         params.get("replay_from").is_none_or(Value::is_null),
         "rejected run must not mutate replay_from via pre-gate listing(): {params}"
     );
-    assert_eq!(open_keys(&c, "sg").len(), 30);
+    assert_eq!(open_keys(&c, "sg").len(), expected_open);
 
     // 3. Exceeding max_entries rejects cleanly before join.
     *body.lock().unwrap() = names("big", 60);
@@ -2824,7 +2871,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
         (Some("rejected"), Some("entries")),
         "{r}"
     );
-    assert_eq!(open_keys(&c, "sg").len(), 30);
+    assert_eq!(open_keys(&c, "sg").len(), expected_open);
 
     // 4. min_entries > 1 with duplicate lines collapsing below min_entries rejects cleanly.
     update_feed(
@@ -2835,6 +2882,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
             "provider": "http",
             "provider_config": {"url": format!("https://{HOST}/sg.txt")},
             "format": "plain",
+            "format_options": {"strict_hostnames": true},
             "update_gates": {"min_entries": 10, "max_entries": 50}
         }),
     )
@@ -2852,7 +2900,7 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
         (Some("rejected"), Some("entries")),
         "{r}"
     );
-    assert_eq!(open_keys(&c, "sg").len(), 30);
+    assert_eq!(open_keys(&c, "sg").len(), expected_open);
 
     // 5. Staging directory must have zero leftover temp files.
     let leftover: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))

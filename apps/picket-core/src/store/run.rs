@@ -207,6 +207,28 @@ fn raw_cmp(a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+/// Collapses adjacent staged records with identical `file_order` inside a sort buffer before
+/// spilling, preserving the earlier arrival (`keep`) with the earliest `first_seen`.
+fn merge_staged_dup(keep: &mut [u8], next: &[u8]) -> bool {
+    let (mut ra, mut rb) = (Reader::new(keep), Reader::new(next));
+    let (Ok(x), Ok(y)) = (ident_bytes(&mut ra), ident_bytes(&mut rb)) else {
+        return false;
+    };
+    if x != y {
+        return false;
+    }
+    let fs_a_off = ra.pos() + 8;
+    let fs_b_off = rb.pos() + 8;
+    if let (Some(a_bytes), Some(b_bytes)) =
+        (keep.get(fs_a_off..fs_a_off + 8), next.get(fs_b_off..fs_b_off + 8))
+        && let (Ok(a_arr), Ok(b_arr)) = (<[u8; 8]>::try_from(a_bytes), <[u8; 8]>::try_from(b_bytes))
+    {
+        let merged = i64::from_le_bytes(a_arr).min(i64::from_le_bytes(b_arr));
+        keep[fs_a_off..fs_a_off + 8].copy_from_slice(&merged.to_le_bytes());
+    }
+    true
+}
+
 /// The parsed entries of a run, taken in the order they arrive.
 pub struct Stage {
     fs: FsRef,
@@ -220,10 +242,14 @@ pub struct Stage {
 impl Stage {
     /// A stage whose temporary files go to `staging`.
     pub fn new(fs: &FsRef, staging: &Path) -> Stage {
+        Self::with_budget(fs, staging, STAGE_SORT_BYTES)
+    }
+
+    fn with_budget(fs: &FsRef, staging: &Path, budget: usize) -> Stage {
         Stage {
             fs: fs.clone(),
             staging: staging.to_path_buf(),
-            rows: Sorter::new(fs, staging, "stage", STAGE_SORT_BYTES, stage_cmp),
+            rows: Sorter::new(fs, staging, "stage", budget, stage_cmp).with_dedup(merge_staged_dup),
             dates: None,
             buf: Vec::new(),
             seq: 0,
@@ -390,6 +416,27 @@ impl Collapse {
             &self.phase,
             Phase::Collapse { dates: Some(_), .. } | Phase::Dates { .. } | Phase::Apply { .. }
         )
+    }
+
+    /// True when streaming directly into `Join` will not raise peak scratch above materializing
+    /// `staged-*.tmp` first. Always true for an empty head or when no sort run spilled to disk;
+    /// on non-empty replacements with spilled runs, falls back to materialized collapse when high
+    /// duplication or a much larger existing head could keep excess sort bytes alive alongside
+    /// close records.
+    pub fn should_stream_for_head(&self, existing_head_bytes: u64) -> bool {
+        if existing_head_bytes == 0 {
+            return true;
+        }
+        let Phase::Collapse { sorted, .. } = &self.phase else {
+            return false;
+        };
+        if sorted.spilled_runs() == 0 {
+            return true;
+        }
+        if sorted.in_buf_dups().saturating_mul(4) >= self.pushed {
+            return false;
+        }
+        existing_head_bytes <= sorted.spilled_bytes().saturating_mul(2)
     }
 
     /// Turns an unstarted, dateless collapse into a streaming iterator for [`Join::start_streaming`],
@@ -2921,5 +2968,145 @@ mod tests {
             seen.push(s.first_seen);
         }
         assert_eq!(seen, vec![2_000_000, 2_000_000]);
+    }
+
+    #[test]
+    fn replacement_ingest_peak_scratch_never_exceeds_materialized_path() {
+        // Large `a*.example` listing replaced by a shuffled `z*.example` listing across multiple
+        // spilled sort runs: verify full-ingest peak bytes (including segment write) on both a
+        // 0-dup replacement and a 5x duplicate-heavy replacement never exceed the materialized
+        // Collapse + Join path.
+        let r1 = RunRef {
+            id: 1,
+            at: 10_000_000,
+        };
+        let r2 = RunRef {
+            id: 2,
+            at: 20_000_000,
+        };
+        let seed_a: Vec<Staged> = (0..6_000u64)
+            .map(|i| host(&format!("a{i:05}.example"), r1.at))
+            .collect();
+        let make_z = |unique: u64, reps: u64| -> Vec<Staged> {
+            let mut rng = Rng(0x5eed_cafe);
+            let mut out = Vec::with_capacity(usize::try_from(unique * reps).unwrap_or(0));
+            for rep in 0..reps {
+                for i in 0..unique {
+                    let mut s = host(&format!("z{i:05}.example"), r2.at - i64::try_from(rep).unwrap());
+                    s.line_no = Some(rep * unique + i + 1);
+                    out.push(s);
+                }
+            }
+            for i in (1..out.len()).rev() {
+                let j = usize::try_from(rng.below(i as u64 + 1)).unwrap_or(0);
+                out.swap(i, j);
+            }
+            out
+        };
+
+        let run_replace = |z_lines: &[Staged], allow_stream: bool| -> (u64, Vec<Rec>) {
+            let mut store = Store::new();
+            let mut rng = Rng(99);
+            // 1. Seed initial `a*.example` head.
+            let mut s1 = Stage::with_budget(&store.fs, Path::new("/d/staging"), 128 * 1024);
+            for s in &seed_a {
+                s1.push(s).unwrap();
+            }
+            let mut c1 = s1.finish().unwrap();
+            let set1 = loop {
+                if let Some(s) = c1.step(usize::MAX).unwrap() {
+                    break s;
+                }
+            };
+            let mut j1 = Join::start(
+                &store.fs,
+                Path::new("/d/staging"),
+                store.view.clone(),
+                Some(&set1),
+                Plan {
+                    run: r1,
+                    modes: [Mode::Replace; 3],
+                    listing: Listing::Full { replace_all: false },
+                    replayed_replacement: None,
+                    replayed_listing: None,
+                    policy_drops: Box::new(|_| false),
+                },
+            )
+            .unwrap();
+            let d1 = loop {
+                if let Some(d) = j1.step(usize::MAX).unwrap() {
+                    break d;
+                }
+            };
+            drop(set1);
+            store.publish(d1, r1, &mut rng);
+
+            // 2. Measure peak bytes across full replacement ingest (Stage + Collapse/Stream + Join + publish).
+            let baseline = store.mem.used_bytes();
+            store.mem.reset_peak();
+            let mut s2 = Stage::with_budget(&store.fs, Path::new("/d/staging"), 128 * 1024);
+            for s in z_lines {
+                s2.push(s).unwrap();
+            }
+            let head_bytes: u64 = store.view.segs.iter().map(|s| s.meta().bytes).sum();
+            let collapse = s2.finish().unwrap();
+            let plan = Plan {
+                run: r2,
+                modes: [Mode::Replace; 3],
+                listing: Listing::Full { replace_all: false },
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+            };
+            let (staged_set, mut j2) = if allow_stream && collapse.should_stream_for_head(head_bytes) {
+                let stream = collapse.try_into_stream().ok().unwrap();
+                (
+                    None,
+                    Join::start_streaming(
+                        &store.fs,
+                        Path::new("/d/staging"),
+                        store.view.clone(),
+                        stream,
+                        plan,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                let mut c = collapse;
+                let set = loop {
+                    if let Some(s) = c.step(usize::MAX).unwrap() {
+                        break s;
+                    }
+                };
+                let j = Join::start(
+                    &store.fs,
+                    Path::new("/d/staging"),
+                    store.view.clone(),
+                    Some(&set),
+                    plan,
+                )
+                .unwrap();
+                (Some(set), j)
+            };
+            let d2 = loop {
+                if let Some(d) = j2.step(usize::MAX).unwrap() {
+                    break d;
+                }
+            };
+            drop(staged_set);
+            store.publish(d2, r2, &mut rng);
+            let peak_delta = store.mem.peak_bytes().saturating_sub(baseline);
+            (peak_delta, store.records())
+        };
+
+        for (label, z_lines) in [("zero-dup", make_z(6_000, 1)), ("dup-heavy-5x", make_z(1_200, 5))] {
+            let (mat_peak, mat_recs) = run_replace(&z_lines, false);
+            let (gated_peak, gated_recs) = run_replace(&z_lines, true);
+            assert_eq!(mat_recs, gated_recs, "{label}: committed records must match");
+            assert!(
+                gated_peak <= mat_peak,
+                "{label}: gated streaming peak ({gated_peak}) exceeded materialized peak ({mat_peak})"
+            );
+        }
     }
 }

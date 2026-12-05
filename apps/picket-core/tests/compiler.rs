@@ -1279,6 +1279,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         }
         manual_feed(&c, "m-ads", json!({"format": "adblock"})).await;
         manual_feed(&c, "m-aux", json!({"format": "adblock"})).await;
+        manual_feed(&c, "m-ips", json!({"format": "plain"})).await;
         manual_feed(&c, "m-hosts", json!({"format": "hosts"})).await;
         manual_feed(&c, "m-cold", json!({"format": "plain"})).await;
         put_entity(
@@ -1291,6 +1292,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
                 "feeds": [
                     {"feed": "m-ads"},
                     {"feed": "m-aux"},
+                    {"feed": "m-ips"},
                     {"feed": "m-hosts"},
                     {"feed": "m-cold", "tier": "cold"},
                 ]
@@ -1317,7 +1319,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
              ||sub.a.example^\n\
              @@||ok.a.example^\n\
              ||rw.example^$dnsrewrite=192.0.2.9\n\
-             ||ent.example^$denyallow=good.example\n\
+             ||ent.example^$denyallow=good.*\n\
              ||bf.example^\n\
              ||*.pat.example^\n\
              /^rx[0-9]+\\.example$/\n\
@@ -1327,10 +1329,13 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             ads1.push_str(&format!("||h{i:04}.bulk.example^\n"));
         }
         save(&c, "m-ads", &ads1).await;
+        save(&c, "m-aux", "||bf.example^$badfilter\n||shared.example^\n").await;
+        // Disjoint IPv4/IPv6 ranges in a `plain` feed so `ipfold` yields > 4 runs and triggers
+        // `IpRunsStage` spilling when `set_ip_runs_limit(4)` is active.
         save(
             &c,
-            "m-aux",
-            "||bf.example^$badfilter\n||shared.example^\n10.0.0.0/8\n10.1.0.0/16\n192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n2001:db8::/32\n2001:db8:1::/48\n::/0\n",
+            "m-ips",
+            "10.0.0.0/24\n10.0.2.0/24\n10.0.4.0/24\n10.0.6.0/24\n10.0.8.0/24\n192.0.2.0/24\n198.51.100.0/24\n203.0.113.0/24\n2001:db8::/48\n2001:db8:2::/48\n2001:db8:4::/48\n::/0\n",
         )
         .await;
         save(
@@ -1344,6 +1349,27 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
 
         // 1. Fresh builds (edge + reference/non-edge).
         let h1 = build(&c, "m-edge").await.unwrap();
+        // Verify the plain CIDR feed folded into > 4 disjoint runs in v4/10 (exceeding the
+        // forced `ip_runs_limit = 4` spill threshold).
+        let folded_ip_runs = c
+            .state
+            .db
+            .read({
+                let keys = c.state.keys.clone();
+                move |db| {
+                    use picket_core::compiler::keyset::KeySet;
+                    let head = keys.head(db, "m-edge");
+                    let v4_10 = head.ip_runs("v4/10".parse().unwrap())?.len();
+                    let v6 = head.ip_runs("v6".parse().unwrap())?.len();
+                    Ok::<_, anyhow::Error>(v4_10 + v6)
+                }
+            })
+            .await
+            .unwrap();
+        assert!(
+            folded_ip_runs > 4,
+            "expected > 4 folded IP runs to exercise IP-run spilling, got {folded_ip_runs}"
+        );
         assert!(build(&c, "m-warn").await.is_none(), "reference bundle publishes no edge head");
         assert_eq!(c.state.keys.work_files(), 0);
         let staging_left: Vec<_> = std::fs::read_dir(c.dir.path().join("staging"))
@@ -1360,7 +1386,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
              ||sub.a.example^\n\
              @@||ok.a.example^\n\
              ||rw.example^$dnsrewrite=192.0.2.10\n\
-             ||ent.example^$denyallow=good.example\n\
+             ||ent.example^$denyallow=good.*\n\
              ||bf.example^\n\
              ||*.pat.example^\n\
              /^rx[0-9]+\\.example$/\n\
@@ -1385,6 +1411,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
                 "feeds": [
                     {"feed": "m-ads"},
                     {"feed": "m-aux"},
+                    {"feed": "m-ips"},
                     {"feed": "m-hosts"},
                 ]
             }),
@@ -1392,20 +1419,25 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         .await;
         let h3 = build(&c, "m-edge").await.unwrap();
 
-        // 4. Interrupted mid-build recovery: drive BuildJob until BuildWork (and spilled scratch
-        //    files under forced limits) exist on disk, drop the job, then run production
-        //    `compiler::recover` + settle (no manual `end_build`) and verify clean staging and
-        //    identical recovered head.
+        // 4. Interrupted mid-build recovery: suppress debounced auto-dispatch via `save_only` so
+        //    the manual BuildJob owns the bundle guard, drive it until BuildWork (and spilled
+        //    scratch files under forced limits) exist on disk while still active, drop the job,
+        //    then run production `compiler::recover` + settle (no manual `end_build`).
         let mut cancel_hosts = String::new();
         for i in 0..80 {
             cancel_hosts.push_str(&format!("0.0.0.0 cancel{i:03}.example\n"));
         }
-        save(&c, "m-hosts", &cancel_hosts).await;
+        save_only(&c, "m-hosts", &cancel_hosts, &["m-edge"]).await;
         let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "m-edge");
         let mut saw_work = false;
         let mut saw_spill = false;
-        for _ in 0..8 {
+        for _ in 0..24 {
             let _ = job.step().await.unwrap();
+            assert_ne!(
+                job.phase_name(),
+                "done",
+                "expected manual BuildJob to remain active before interruption"
+            );
             if c.state.keys.work_files() > 0 {
                 saw_work = true;
             }
@@ -1419,11 +1451,6 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
             if saw_work && (saw_spill || !force_spills) {
                 break;
             }
-            assert_ne!(
-                job.phase_name(),
-                "done",
-                "expected build to still be in progress before interruption"
-            );
         }
         assert!(saw_work, "expected BuildJob to open BuildWork before drop");
         if force_spills {
@@ -1449,6 +1476,8 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
                 "a-b.example",
                 "sub.a.example",
                 "ok.a.example",
+                "ent.example",
+                "good.example",
                 "bf.example",
                 "rw.example",
                 "h1.example",

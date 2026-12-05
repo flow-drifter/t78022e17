@@ -234,6 +234,8 @@ mod mem {
         crashed: bool,
         /// Bytes all files together may hold; a write past it fails like a full disk.
         quota: Option<u64>,
+        /// High-water mark of `used()` since the last `reset_peak()`.
+        peak_used: u64,
         log: Vec<(Op, PathBuf)>,
     }
 
@@ -328,6 +330,24 @@ mod mem {
             lock(&self.mem).log.clone()
         }
 
+        /// Total bytes currently held across all nodes (including unlinked open nodes), matching
+        /// quota accounting.
+        pub fn used_bytes(&self) -> u64 {
+            lock(&self.mem).used()
+        }
+
+        /// Resets the high-water mark to the current `used_bytes()`.
+        pub fn reset_peak(&self) {
+            let mut m = lock(&self.mem);
+            m.peak_used = m.used();
+        }
+
+        /// High-water mark of `used_bytes()` observed since `reset_peak()`.
+        pub fn peak_bytes(&self) -> u64 {
+            let m = lock(&self.mem);
+            m.peak_used.max(m.used())
+        }
+
         /// Limits the bytes all files together may hold.
         pub fn set_quota(&self, bytes: Option<u64>) {
             lock(&self.mem).quota = bytes;
@@ -417,6 +437,10 @@ mod mem {
             }
             if let Some(n) = m.nodes.get_mut(&self.node) {
                 n.data.extend_from_slice(buf);
+            }
+            let cur = m.used();
+            if cur > m.peak_used {
+                m.peak_used = cur;
             }
             Ok(())
         }

@@ -1363,9 +1363,15 @@ impl Store for CoreStore {
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
         };
-        // Stream Collapse -> Join without `staged-*.tmp` when dateless; fall back to materialized
-        // collapse when a feed carries out-of-band dates (MISP).
-        let (staged_set, mut join) = match collapse.try_into_stream() {
+        // Stream Collapse -> Join without `staged-*.tmp` when dateless and bounded; fall back to
+        // materialized collapse for MISP dates or duplicate-heavy replacements over a larger head.
+        let existing_head_bytes: u64 = cur_view.segs.iter().map(|s| s.meta().bytes).sum();
+        let can_stream = collapse.should_stream_for_head(existing_head_bytes);
+        let (staged_set, mut join) = match if can_stream {
+            collapse.try_into_stream()
+        } else {
+            Err(Box::new(collapse))
+        } {
             Ok(stream) => (
                 None,
                 Join::start_streaming(&self.fs, &self.feeds.staging(), cur_view.clone(), stream, plan)?,

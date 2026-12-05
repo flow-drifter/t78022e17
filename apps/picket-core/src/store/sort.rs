@@ -145,12 +145,29 @@ impl Spool {
             at: 0,
         })
     }
+
+    /// Best-effort early unlink once a run is exhausted; returns `true` when the path was unlinked
+    /// so `Drop` need not retry, or `false` to keep the spool eligible for drop-time cleanup.
+    fn try_unlink(&mut self) -> bool {
+        if self.path.as_os_str().is_empty() {
+            return true;
+        }
+        match self.fs.unlink(&self.path) {
+            Ok(()) => {
+                self.path.clear();
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 impl Drop for Spool {
     fn drop(&mut self) {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = self.fs.unlink(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = self.fs.unlink(&self.path);
+        }
     }
 }
 
@@ -197,6 +214,9 @@ impl SpoolReader {
 
 /// How two records order.
 pub type Cmp = fn(&[u8], &[u8]) -> Ordering;
+/// Collapses adjacent sorted records inside a sort buffer before spilling (`keep` wins; returns
+/// `true` when `next` was merged into `keep` and should be dropped).
+pub type MergeDup = fn(&mut [u8], &[u8]) -> bool;
 
 /// An external merge sort over byte records.
 pub struct Sorter {
@@ -205,11 +225,13 @@ pub struct Sorter {
     tag: String,
     budget: usize,
     cmp: Cmp,
+    dedup: Option<MergeDup>,
     compress: bool,
     arena: Vec<u8>,
     slots: Vec<(usize, usize)>,
     runs: Vec<Spool>,
     pushed: u64,
+    in_buf_dups: u64,
 }
 
 impl Sorter {
@@ -222,12 +244,20 @@ impl Sorter {
             tag: tag.to_string(),
             budget: budget.max(FRAME),
             cmp,
+            dedup: None,
             compress: true,
             arena: Vec::new(),
             slots: Vec::new(),
             runs: Vec::new(),
             pushed: 0,
+            in_buf_dups: 0,
         }
+    }
+
+    /// Enables in-buffer deduplication before spilling sorted runs to disk.
+    pub fn with_dedup(mut self, dedup: MergeDup) -> Sorter {
+        self.dedup = Some(dedup);
+        self
     }
 
     pub fn push(&mut self, rec: &[u8]) -> Result<()> {
@@ -266,8 +296,12 @@ impl Sorter {
         self.sort_buffer();
         let path = self.dir.join(temp_name(&self.tag));
         let mut w = SpoolWriter::create(&self.fs, path, self.compress)?;
-        for (at, len) in &self.slots {
-            w.push(&self.arena[*at..*at + *len])?;
+        if let Some(merge) = self.dedup {
+            self.write_deduped_buffer(&mut w, merge)?;
+        } else {
+            for &(at, len) in &self.slots {
+                w.push(&self.arena[at..at + len])?;
+            }
         }
         self.runs.push(w.finish()?);
         self.arena.clear();
@@ -275,9 +309,33 @@ impl Sorter {
         Ok(())
     }
 
+    fn write_deduped_buffer(&mut self, w: &mut SpoolWriter, merge: MergeDup) -> Result<()> {
+        let mut cur: Option<Vec<u8>> = None;
+        for &(at, len) in &self.slots {
+            let rec = &self.arena[at..at + len];
+            if let Some(prev) = cur.as_mut() {
+                if merge(prev, rec) {
+                    self.in_buf_dups += 1;
+                } else {
+                    w.push(prev)?;
+                    prev.clear();
+                    prev.extend_from_slice(rec);
+                }
+            } else {
+                cur = Some(rec.to_vec());
+            }
+        }
+        if let Some(prev) = cur.as_ref() {
+            w.push(prev)?;
+        }
+        Ok(())
+    }
+
     /// Ends the input and returns the records in order.
     pub fn finish(mut self) -> Result<Sorted> {
         self.sort_buffer();
+        let spilled_runs = self.runs.len();
+        let spilled_bytes: u64 = self.runs.iter().map(Spool::bytes).sum();
         let mut readers = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
             readers.push(Some(run.reader()?));
@@ -295,6 +353,9 @@ impl Sorter {
             heap: Vec::with_capacity(ways),
             cur: Vec::new(),
             total: self.pushed,
+            spilled_runs,
+            spilled_bytes,
+            in_buf_dups: self.in_buf_dups,
         };
         for way in 0..ways {
             if s.refill(way)? {
@@ -324,12 +385,30 @@ pub struct Sorted {
     heap: Vec<usize>,
     cur: Vec<u8>,
     total: u64,
+    spilled_runs: usize,
+    spilled_bytes: u64,
+    in_buf_dups: u64,
 }
 
 impl Sorted {
     /// Records in all.
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    /// Number of spilled run files created before merging.
+    pub fn spilled_runs(&self) -> usize {
+        self.spilled_runs
+    }
+
+    /// Initial total bytes of spilled run files before merging.
+    pub fn spilled_bytes(&self) -> u64 {
+        self.spilled_bytes
+    }
+
+    /// Duplicates collapsed inside sort buffers before spilling.
+    pub fn in_buf_dups(&self) -> u64 {
+        self.in_buf_dups
     }
 
     /// Loads way `way`'s next record into its head; false at its end.
@@ -344,7 +423,9 @@ impl Sorted {
                 }
                 None => {
                     *slot = None;
-                    if let Some(run) = self.runs.get_mut(way) {
+                    if let Some(run) = self.runs.get_mut(way)
+                        && run.as_mut().is_some_and(Spool::try_unlink)
+                    {
                         *run = None;
                     }
                     false
@@ -631,5 +712,38 @@ mod tests {
         );
         while out.pull().unwrap().is_some() {}
         assert!(mem.files().is_empty());
+    }
+
+    #[test]
+    fn sorted_retains_spool_for_drop_cleanup_after_transient_unlink_failure() {
+        use super::super::fs::{Fault, Op as FsOp};
+
+        let (fs, mem, dir) = fs();
+        let mut s = Sorter::new(&fs, &dir, "t", 1, by_first_four);
+        for batch in 0u32..3 {
+            let base = batch * 4000;
+            for j in 0..4000u32 {
+                let mut rec = (base + j).to_be_bytes().to_vec();
+                rec.extend_from_slice(&[0x55u8; 32]);
+                s.push(&rec).unwrap();
+            }
+        }
+        assert!(mem.files().len() >= 2);
+        let mut out = s.finish().unwrap();
+        // Fail the first early unlink at EOF transiently; subsequent unlinks succeed.
+        mem.count_only(&[FsOp::Unlink]);
+        mem.fail_at(0, Fault::Device);
+        while out.pull().unwrap().is_some() {}
+        assert_eq!(
+            mem.files().len(),
+            1,
+            "failed early unlink leaves only the failed spool until drop"
+        );
+        mem.heal();
+        drop(out);
+        assert!(
+            mem.files().is_empty(),
+            "dropping Sorted must clean up the previously failed spool once FS recovers"
+        );
     }
 }

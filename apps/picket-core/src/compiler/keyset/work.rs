@@ -63,6 +63,8 @@ const OP_SHARD_SPOOL_MIN_ROWS: u64 = 4096;
 const DEFAULT_RICH_MAP_LIMIT: usize = 65_536;
 /// External sorter RAM budget when rich-value tracking overflows `rich_limit`.
 const RICH_SORT_BYTES: usize = 2 << 20;
+/// Hard ceiling on resident Bloom filter bytes across spilled scratch runs per stage.
+const DEFAULT_SCRATCH_FILTER_BUDGET: u64 = 4 << 20;
 
 /// Picks a contiguous range `[start..end]` of runs to compact for O(log N) tiered write
 /// amplification while strictly preserving oldest-to-newest order across all runs.
@@ -204,15 +206,17 @@ impl<V: Copy> AncestorWindow<V> {
 struct TempKv {
     file: Option<Arc<KvFile>>,
     meta: KvMeta,
+    bounds: Option<(Vec<u8>, Vec<u8>)>,
     tmp: Temp,
 }
 
 impl TempKv {
-    fn open(fs: &FsRef, tmp: Temp, meta: KvMeta) -> Result<TempKv> {
+    fn open(fs: &FsRef, tmp: Temp, meta: KvMeta, bounds: Option<(Vec<u8>, Vec<u8>)>) -> Result<TempKv> {
         let file = KvFile::open(fs, tmp.path(), None)?;
         Ok(TempKv {
             file: Some(file),
             meta,
+            bounds,
             tmp,
         })
     }
@@ -223,10 +227,83 @@ impl TempKv {
             .ok_or_else(|| anyhow!("temporary key-set file already taken"))
     }
 
+    fn in_bounds(&self, key: &[u8]) -> bool {
+        match &self.bounds {
+            Some((lo, hi)) => key >= lo.as_slice() && key <= hi.as_slice(),
+            None => self.meta.records > 0,
+        }
+    }
+
     fn into_temp(mut self) -> (Temp, KvMeta) {
         self.file = None;
         (self.tmp, self.meta)
     }
+}
+
+fn loaded_filter_bytes(runs: &[TempKv]) -> u64 {
+    runs.iter()
+        .filter_map(|r| r.file.as_ref())
+        .filter(|f| f.has_filter_loaded())
+        .map(|f| f.filter_ram_bytes())
+        .sum()
+}
+
+/// Ensures loading `need` filter bytes for `runs[target_idx]` stays within `budget`, evicting
+/// other runs' resident Bloom filters when needed. Returns `false` if a single run's filter
+/// exceeds `budget` (caller should fall back to `KvFile::get_unfiltered`).
+fn ensure_filter_budget(runs: &[TempKv], target_idx: usize, need: u64, budget: u64) -> bool {
+    if need > budget {
+        return false;
+    }
+    let mut loaded = loaded_filter_bytes(runs);
+    if loaded.saturating_add(need) <= budget {
+        return true;
+    }
+    for (idx, run) in runs.iter().enumerate() {
+        if idx == target_idx {
+            continue;
+        }
+        if let Some(f) = run.file.as_ref()
+            && f.has_filter_loaded()
+        {
+            let bytes = f.filter_ram_bytes();
+            f.clear_filter();
+            loaded = loaded.saturating_sub(bytes);
+            if loaded.saturating_add(need) <= budget {
+                break;
+            }
+        }
+    }
+    loaded.saturating_add(need) <= budget
+}
+
+/// Point-probes spilled runs with O(1) key-range pruning and bounded resident Bloom filter RAM.
+fn probe_runs(
+    runs: &[TempKv],
+    key: &[u8],
+    filter_budget: u64,
+    newest_first: bool,
+) -> Result<Option<Option<Vec<u8>>>> {
+    let n = runs.len();
+    for step in 0..n {
+        let idx = if newest_first { n - 1 - step } else { step };
+        let run = &runs[idx];
+        if !run.in_bounds(key) {
+            continue;
+        }
+        let f = run.file()?;
+        let use_filter =
+            f.has_filter_loaded() || ensure_filter_budget(runs, idx, f.filter_ram_bytes(), filter_budget);
+        let hit = if use_filter {
+            f.get(key)?
+        } else {
+            f.get_unfiltered(key)?
+        };
+        if hit.is_some() {
+            return Ok(hit);
+        }
+    }
+    Ok(None)
 }
 
 fn scratch_temp(fs: &FsRef, staging: &Path, sub: &str) -> Result<Temp> {
@@ -248,6 +325,7 @@ struct ChangedKeys {
     mem: BTreeSet<String>,
     mem_bytes: usize,
     mem_limit: usize,
+    filter_budget: u64,
     runs: Vec<TempKv>,
     scan_cache: Option<ChangedScan>,
     count: u64,
@@ -261,6 +339,7 @@ impl ChangedKeys {
             mem: BTreeSet::new(),
             mem_bytes: 0,
             mem_limit,
+            filter_budget: DEFAULT_SCRATCH_FILTER_BUDGET,
             runs: Vec::new(),
             scan_cache: None,
             count: 0,
@@ -270,13 +349,7 @@ impl ChangedKeys {
     }
 
     fn in_runs(&self, key: &str) -> Result<bool> {
-        let kb = key.as_bytes();
-        for run in &self.runs {
-            if run.file()?.get(kb)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(probe_runs(&self.runs, key.as_bytes(), self.filter_budget, false)?.is_some())
     }
 
     fn add(&mut self, fs: &FsRef, staging: &Path, keys: &[String]) -> Result<usize> {
@@ -308,8 +381,13 @@ impl ChangedKeys {
         for k in &self.mem {
             w.add(k.as_bytes(), Some(&[]))?;
         }
+        let bounds = self
+            .mem
+            .first()
+            .zip(self.mem.last())
+            .map(|(lo, hi)| (lo.as_bytes().to_vec(), hi.as_bytes().to_vec()));
         let meta = w.finish()?;
-        let run = TempKv::open(fs, tmp, meta)?;
+        let run = TempKv::open(fs, tmp, meta, bounds)?;
         self.mem.clear();
         self.mem_bytes = 0;
         self.runs.push(run);
@@ -343,12 +421,16 @@ impl ChangedKeys {
                 cursors.push(c);
             }
         }
+        let mut first: Option<Vec<u8>> = None;
         let mut last: Vec<u8> = Vec::new();
         let mut any = false;
         while let Some(min_idx) = min_cursor(&cursors) {
             let key = cursors[min_idx].key().unwrap_or(&[]).to_vec();
             if !any || key.as_slice() != last.as_slice() {
                 w.add(&key, Some(&[]))?;
+                if first.is_none() {
+                    first = Some(key.clone());
+                }
                 last = key;
                 any = true;
             }
@@ -362,7 +444,8 @@ impl ChangedKeys {
         {
             self.compacted_bytes = self.compacted_bytes.saturating_add(meta.bytes);
         }
-        let merged = TempKv::open(fs, tmp, meta)?;
+        let bounds = first.map(|lo| (lo, last));
+        let merged = TempKv::open(fs, tmp, meta, bounds)?;
         self.runs.splice(start..end, [merged]);
         Ok(())
     }
@@ -497,6 +580,8 @@ struct FreshStage {
     seed: u64,
     writer: Option<(Temp, KvWriter)>,
     runs: Vec<TempKv>,
+    filter_budget: u64,
+    first_key: Option<Vec<u8>>,
     last_key: Option<String>,
     window: AncestorWindow<(Part, u64)>,
     staged_counts: [BTreeMap<u32, i64>; 2],
@@ -523,6 +608,8 @@ impl FreshStage {
             seed,
             writer: None,
             runs: Vec::new(),
+            filter_budget: DEFAULT_SCRATCH_FILTER_BUDGET,
+            first_key: None,
             last_key: None,
             window: AncestorWindow::new(),
             staged_counts: [BTreeMap::new(), BTreeMap::new()],
@@ -541,14 +628,17 @@ impl FreshStage {
     }
 
     fn finish_writer(&mut self, fs: &FsRef, staging: &Path) -> Result<()> {
+        let bounds = self
+            .first_key
+            .take()
+            .zip(self.last_key.take().map(String::into_bytes));
         if let Some((tmp, w)) = self.writer.take() {
             let meta = w.finish()?;
             if meta.records > 0 {
-                self.runs.push(TempKv::open(fs, tmp, meta)?);
+                self.runs.push(TempKv::open(fs, tmp, meta, bounds)?);
                 self.maybe_compact(fs, staging)?;
             }
         }
-        self.last_key = None;
         Ok(())
     }
 
@@ -577,6 +667,8 @@ impl FreshStage {
                 cursors.push((i, c));
             }
         }
+        let mut first: Option<Vec<u8>> = None;
+        let mut last: Vec<u8> = Vec::new();
         while let Some(best_key) = min_indexed_key(&cursors) {
             let key = best_key.to_vec();
             let mut chosen: Option<(usize, Vec<u8>)> = None;
@@ -597,11 +689,16 @@ impl FreshStage {
             }
             if let Some((_, val)) = chosen {
                 w.add(&key, Some(&val))?;
+                if first.is_none() {
+                    first = Some(key.clone());
+                }
+                last = key;
             }
         }
         drop(cursors);
         let meta = w.finish()?;
-        let merged = TempKv::open(fs, tmp, meta)?;
+        let bounds = first.map(|lo| (lo, last));
+        let merged = TempKv::open(fs, tmp, meta, bounds)?;
         self.runs.splice(start..end, [merged]);
         Ok(())
     }
@@ -615,13 +712,7 @@ impl FreshStage {
     }
 
     fn contains_in_runs(&self, key: &str) -> Result<bool> {
-        let kb = key.as_bytes();
-        for run in &self.runs {
-            if run.file()?.get(kb)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(probe_runs(&self.runs, key.as_bytes(), self.filter_budget, false)?.is_some())
     }
 
     fn write(&mut self, fs: &FsRef, staging: &Path, ops: &[Op]) -> Result<()> {
@@ -679,6 +770,9 @@ impl FreshStage {
             if let Some((_, w)) = self.writer.as_mut() {
                 w.add(o.key.as_bytes(), Some(&self.buf))?;
             }
+            if self.first_key.is_none() {
+                self.first_key = Some(o.key.as_bytes().to_vec());
+            }
             self.last_key = Some(o.key.clone());
             self.window.push(&o.key, (part, value));
             *self.staged_counts[part_idx(part)].entry(shard).or_insert(0) += 1;
@@ -695,14 +789,11 @@ impl FreshStage {
             WindowLookup::OutOfWindow => {}
         }
         // Fallback for non-ancestor or post-invalidation lookups: flush open writer if needed and
-        // probe existing runs via their Bloom filters without merging/rewriting the whole stage.
+        // probe existing runs with bounded filter RAM without merging/rewriting the whole stage.
         self.finish_writer(fs, staging)?;
-        let kb = key.as_bytes();
-        for run in self.runs.iter().rev() {
-            if let Some(Some(val)) = run.file()?.get(kb)? {
-                let rec = decode_rec(&val)?;
-                return Ok(Some((rec.part, rec.value)));
-            }
+        if let Some(Some(val)) = probe_runs(&self.runs, key.as_bytes(), self.filter_budget, true)? {
+            let rec = decode_rec(&val)?;
+            return Ok(Some((rec.part, rec.value)));
         }
         Ok(None)
     }
@@ -1158,6 +1249,7 @@ struct OpStage {
     mem: BTreeMap<String, CompactOp>,
     mem_bytes: usize,
     mem_limit: usize,
+    filter_budget: u64,
     runs: Vec<TempKv>,
     window: AncestorWindow<Option<(Part, u64)>>,
     total_rows: u64,
@@ -1183,6 +1275,7 @@ impl OpStage {
             mem: BTreeMap::new(),
             mem_bytes: 0,
             mem_limit,
+            filter_budget: DEFAULT_SCRATCH_FILTER_BUDGET,
             runs: Vec::new(),
             window: AncestorWindow::new(),
             total_rows: 0,
@@ -1258,11 +1351,8 @@ impl OpStage {
     }
 
     fn lookup_runs(&self, key: &str) -> Result<Option<CompactOp>> {
-        let kb = key.as_bytes();
-        for run in self.runs.iter().rev() {
-            if let Some(Some(val)) = run.file()?.get(kb)? {
-                return Ok(Some(decode_op(&val)?));
-            }
+        if let Some(Some(val)) = probe_runs(&self.runs, key.as_bytes(), self.filter_budget, true)? {
+            return Ok(Some(decode_op(&val)?));
         }
         Ok(None)
     }
@@ -1331,8 +1421,13 @@ impl OpStage {
             encode_op(op, &mut buf);
             w.add(k.as_bytes(), Some(&buf))?;
         }
+        let bounds = self
+            .mem
+            .first_key_value()
+            .zip(self.mem.last_key_value())
+            .map(|((lo, _), (hi, _))| (lo.as_bytes().to_vec(), hi.as_bytes().to_vec()));
         let meta = w.finish()?;
-        let run = TempKv::open(fs, tmp, meta)?;
+        let run = TempKv::open(fs, tmp, meta, bounds)?;
         self.mem.clear();
         self.mem_bytes = 0;
         self.runs.push(run);
@@ -1366,39 +1461,18 @@ impl OpStage {
             }
         }
         let mut buf = Vec::with_capacity(64);
+        let mut first: Option<Vec<u8>> = None;
+        let mut last: Vec<u8> = Vec::new();
         while let Some(best_key) = min_indexed_key(&cursors) {
             let key = best_key.to_vec();
-            let mut oldest: Option<(usize, CompactOp)> = None;
-            let mut newest: Option<(usize, CompactOp)> = None;
-            let mut idx = 0;
-            while idx < cursors.len() {
-                if cursors[idx].1.key() == Some(key.as_slice()) {
-                    let run_idx = cursors[idx].0;
-                    let op = decode_op(cursors[idx].1.value().unwrap_or(&[]))?;
-                    if oldest.as_ref().is_none_or(|(g, _)| run_idx < *g) {
-                        oldest = Some((run_idx, op.clone()));
-                    }
-                    if newest.as_ref().is_none_or(|(g, _)| run_idx > *g) {
-                        newest = Some((run_idx, op));
-                    }
-                    if !cursors[idx].1.advance()? {
-                        cursors.swap_remove(idx);
-                        continue;
-                    }
-                }
-                idx += 1;
+            let merged = pop_merged_op(&mut cursors, &key)?;
+            buf.clear();
+            encode_op(&merged, &mut buf);
+            w.add(&key, Some(&buf))?;
+            if first.is_none() {
+                first = Some(key.clone());
             }
-            if let (Some((_, old_op)), Some((_, new_op))) = (oldest, newest) {
-                let merged = CompactOp {
-                    old: old_op.old,
-                    new: new_op.new,
-                    tier: new_op.tier,
-                    rank_at: new_op.rank_at,
-                };
-                buf.clear();
-                encode_op(&merged, &mut buf);
-                w.add(&key, Some(&buf))?;
-            }
+            last = key;
         }
         drop(cursors);
         let meta = w.finish()?;
@@ -1406,7 +1480,8 @@ impl OpStage {
         {
             self.compacted_bytes = self.compacted_bytes.saturating_add(meta.bytes);
         }
-        let merged = TempKv::open(fs, tmp, meta)?;
+        let bounds = first.map(|lo| (lo, last));
+        let merged = TempKv::open(fs, tmp, meta, bounds)?;
         self.runs.splice(start..end, [merged]);
         Ok(())
     }
@@ -2821,6 +2896,24 @@ impl BuildWork {
     pub(crate) fn rich_overflowed(&self) -> (bool, bool) {
         let g = lock(&self.inner);
         (g.ops.rich_overflowed, g.ip_runs.rich_overflowed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_filter_budget(&self, budget: u64) {
+        let mut g = lock(&self.inner);
+        g.changed.filter_budget = budget;
+        g.fresh.filter_budget = budget;
+        g.ops.filter_budget = budget;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_filter_bytes(&self) -> (u64, u64, u64) {
+        let g = lock(&self.inner);
+        (
+            loaded_filter_bytes(&g.changed.runs),
+            loaded_filter_bytes(&g.fresh.runs),
+            loaded_filter_bytes(&g.ops.runs),
+        )
     }
 }
 

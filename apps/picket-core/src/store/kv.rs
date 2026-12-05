@@ -801,10 +801,24 @@ impl KvFile {
         self.index.partition_point(|b| &*b.first <= key).checked_sub(1)
     }
 
-    /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a
-    /// tombstone, else its value.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-        if self.meta.records == 0 || !self.filter()?.may_contain(filter::key_hash(key)) {
+    /// Uncompressed RAM size of this file's Bloom filter once loaded.
+    pub fn filter_ram_bytes(&self) -> u64 {
+        filter::blocks_for(self.meta.records).saturating_mul(filter::BLOCK as u64)
+    }
+
+    /// True while the Bloom filter is resident in memory.
+    pub fn has_filter_loaded(&self) -> bool {
+        lock(&self.filter).is_some()
+    }
+
+    /// Drops any resident Bloom filter so scratch stages can cap filter RAM.
+    pub fn clear_filter(&self) {
+        *lock(&self.filter) = None;
+    }
+
+    /// Point lookup directly via the block index without loading the Bloom filter.
+    pub fn get_unfiltered(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        if self.meta.records == 0 {
             return Ok(None);
         }
         let Some(n) = self.block_of(key) else {
@@ -816,6 +830,15 @@ impl KvFile {
             return Ok(Some(b.value(i).map(<[u8]>::to_vec)));
         }
         Ok(None)
+    }
+
+    /// What the file says of `key`: `None` when it has no record of it, `Some(None)` for a
+    /// tombstone, else its value.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        if self.meta.records == 0 || !self.filter()?.may_contain(filter::key_hash(key)) {
+            return Ok(None);
+        }
+        self.get_unfiltered(key)
     }
 
     /// A cursor before the first record.
