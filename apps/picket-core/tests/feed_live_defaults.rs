@@ -315,22 +315,24 @@ async fn export_and_restore_keep_the_intent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_time_source_change_has_an_edits_effects_and_bad_intents_keep_the_last_definition() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    ok(&c, Method::POST, "/feed-presets/hagezi", json!({})).await;
-    assert_eq!(text(&c, "SELECT state FROM preset_pending WHERE provider_id = 'hagezi'").await.as_deref(), Some("waiting"));
     ok(&c, Method::POST, "/feed-presets/firehol-level1", json!({})).await;
     let feeds = number(&c, "SELECT count(*) FROM feeds").await;
-    // What an earlier release resolved and wrote: the preset's older repository, the intent it
-    // recorded for it, a list that said when it expires, and a recent check.
-    sql(&c, "UPDATE feed_providers SET config_json = '{\"owner\": \"hagezi\", \"repo\": \"old-lists\"}' WHERE id = 'hagezi'").await;
-    sql(&c, "UPDATE preset_pending SET source = 'github\nold' WHERE provider_id = 'hagezi'").await;
+    // What an earlier release resolved and wrote: the preset's older URL, a preset install still
+    // waiting for a file of that source, a list that said when it expires, and a recent check.
     sql(&c, "UPDATE feed_providers SET config_json = '{\"url\": \"https://iplists.firehol.org/files/old.netset\"}' WHERE id = 'firehol'").await;
+    sql(
+        &c,
+        "INSERT INTO preset_pending(provider_id, preset_id, bundle_id, source, files_json, state, detail, created_at)
+         VALUES ('firehol', 'firehol-level1', 'block-common', 'old source', '[\"other\"]', 'waiting', NULL, '2026-01-01T00:00:00.000000Z')",
+    )
+    .await;
     sql(&c, "UPDATE feed_state SET expires_s = 864000, last_download_at = '2026-01-01T00:00:00.000000Z' WHERE feed_id = 'firehol'").await;
     sql(&c, "UPDATE feed_provider_state SET last_check_at = '2020-01-01T00:00:00.000000Z' WHERE provider_id = 'firehol'").await;
     let c = restarted(c).await;
-    let (_, p) = get(&c, "/feed-providers/hagezi").await;
-    assert_eq!(p["config"]["repo"], "dns-blocklists", "{p}");
+    let (_, p) = get(&c, "/feed-providers/firehol").await;
+    assert_eq!(p["config"]["url"], "https://iplists.firehol.org/files/firehol_level1.netset", "{p}");
     assert_eq!(
-        text(&c, "SELECT state FROM preset_pending WHERE provider_id = 'hagezi'").await.as_deref(),
+        text(&c, "SELECT state FROM preset_pending WHERE provider_id = 'firehol'").await.as_deref(),
         Some("source_changed"),
         "as an edit of its source stops it"
     );
