@@ -311,7 +311,12 @@ RESULTS = Path(__file__).resolve().parent / "results"
 
 def main():
     wanted = set(sys.argv[1:])
-    runs = sorted(p for p in RESULTS.iterdir() if p.is_dir() and (not wanted or p.name in wanted))
+    # A hosted run's directory holds machine.txt; a gateway run's (run_unifi_arm.sh) doesn't, and
+    # its files aren't read here.
+    runs = sorted(
+        p for p in RESULTS.iterdir()
+        if p.is_dir() and (p / "machine.txt").exists() and (not wanted or p.name in wanted)
+    )
     missing = wanted - {p.name for p in runs}
     if missing:
         sys.exit(f"no run directory under {RESULTS.name}/ named: {', '.join(sorted(missing))}")

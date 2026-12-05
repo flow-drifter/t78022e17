@@ -6,6 +6,11 @@
 set -euo pipefail
 
 out_dir=$(mkdir -p "${1:?output directory}" && cd "$1" && pwd)
+# A run's results stand alone: never written over or beside another run's.
+if [[ -n $(ls -A "$out_dir") ]]; then
+  echo "ERROR: $out_dir isn't empty; give each run a directory of its own" >&2
+  exit 1
+fi
 work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
 repo=$(git rev-parse --show-toplevel)
 scripts="$repo/tools/plan153"
@@ -15,14 +20,16 @@ echo "=== Step 1: Fetch and verify pinned feeds ==="
 
 echo "=== Step 2: Build release binaries in disposable checkout (isolated target-prod vs target-tests) ==="
 checkout=$(mktemp -d "$work_dir/checkout.XXXXXX")
+# This run's own scratch: the verified binary and every SSD and probe directory. Removed on exit,
+# so the run deletes nothing it didn't create, and runs sharing a work directory stay apart.
+scratch=$(mktemp -d "$work_dir/run.XXXXXX")
 git worktree add --detach "$checkout" HEAD
-trap 'git -C "$repo" worktree remove --force "$checkout"' EXIT
+trap 'git -C "$repo" worktree remove --force "$checkout"; rm -rf "$scratch"' EXIT
 
 cp "$scripts/bundle_measure.rs" "$checkout/crates/picket-bundle/examples/plan153_bundle_measure.rs"
 cp "$scripts/edge_live_measure.rs" "$checkout/apps/picket-edge/tests/plan153_edge_live.rs"
 cp "$scripts/edge_heap_measure.rs" "$checkout/apps/picket-edge/tests/plan153_edge_heap.rs"
 
-mkdir -p "$work_dir/bin"
 (
   cd "$checkout"
   # 2a. Build production uninstrumented picket-edge binary in a completely isolated target dir
@@ -55,7 +62,7 @@ if not found_bin:
 print("Verified prod features (zero testkit):", json.dumps(picket_features, sort_keys=True))
 ' "$work_dir/prod_build.jsonl" | tee "$work_dir/prod_features.txt"
 
-EDGE_BIN="$work_dir/bin/picket-edge-prod"
+EDGE_BIN="$scratch/picket-edge-prod"
 cp "$work_dir/target-prod/release/picket-edge" "$EDGE_BIN"
 chmod 755 "$EDGE_BIN"
 
@@ -64,7 +71,7 @@ chmod 755 "$EDGE_BIN"
 # and the pipeline's failure reads as "not found", so a leak would pass. It also proves the table
 # was readable (a known symbol is there) before trusting the absence of a testkit one.
 command -v nm >/dev/null || { echo "ERROR: nm is needed to check the production binary" >&2; exit 1; }
-nm -C "$EDGE_BIN" > "$work_dir/edge.syms"
+nm -C "$EDGE_BIN" > "$scratch/edge.syms"
 grep -q "picket_edge" "$work_dir/edge.syms" || {
   echo "ERROR: no picket_edge symbol in $EDGE_BIN's table; can't vouch for it" >&2
   exit 1
@@ -139,8 +146,8 @@ echo "=== Step 4: Item 5 & 6a (Rich rules & overrides.bin, 15 rounds) ==="
 "$BUNDLE_BIN" rich-rules "$work_dir/feeds/adguard_filter.txt" "$PLAN153_PSL" "$work_dir/feeds/old.txt" --rounds 15 > "$out_dir/rich_and_overrides.json"
 
 echo "=== Step 5: Item 2 (69-rev HaGeZi compaction & disk writes, production distinct-key carry-forward) ==="
-"$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$work_dir/ssd_x86" --write-ssd 1 > "$out_dir/compaction_ssd_x86.json"
-rm -rf "$work_dir/ssd_x86"
+"$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$scratch/ssd_x86" --write-ssd 1 > "$out_dir/compaction_ssd_x86.json"
+rm -rf "$scratch/ssd_x86"
 
 echo "=== Step 6: Item 5b (Rich-rule parse CPU % of activation CPU, 5 repeats) ==="
 "$LIVE_BIN" rich_activation_cpu --exact --nocapture --test-threads=1 | tee "$out_dir/rich_activation_cpu.log"
@@ -164,9 +171,9 @@ echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault 
 if [[ $(uname -m) == aarch64 ]]; then
   echo "=== Step 11: Item 3 (cold probe, legacy against front-coded pages) ==="
   "$BUNDLE_BIN" arm-cold-probe \
-    "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$work_dir/probe" \
+    "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$scratch/probe" \
     --inpage-rounds 15 --cold-rounds 8 > "$out_dir/arm_cold_probe.json"
-  rm -rf "$work_dir/probe"
+  rm -rf "$scratch/probe"
 fi
 
 echo "=== Campaign complete! Files in $out_dir ==="

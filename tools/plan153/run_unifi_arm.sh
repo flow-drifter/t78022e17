@@ -13,11 +13,16 @@ set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
 out_dir=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
+# A run's results stand alone: never written over or beside another run's, the hosted
+# campaign's included (summarise.py reads only directories holding a machine.txt).
+if [[ -n $(ls -A "$out_dir") ]]; then
+  echo "ERROR: $out_dir isn't empty; give each run a directory of its own" >&2
+  exit 1
+fi
 block_dev=${3:-nvme0n1}
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$work_dir/public_suffix_list.dat"
-export PLAN153_EDGE_BIN="$work_dir/bin/picket-edge-prod"
 # This run's own scratch, removed on exit, so it deletes nothing it didn't create.
 scratch=$(mktemp -d "$work_dir/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -26,12 +31,17 @@ export PLAN153_REPEATS="${PLAN153_REPEATS:-3}"
 export PLAN153_SKIP_COMPANIONS=1
 
 verified=${PLAN153_EDGE_SHA256_VERIFIED:?the SHA-256 of the picket-edge the build host verified}
+# The run's own copy is the one checked and the one launched: the staged file can change after
+# the check, this one can't.
+export PLAN153_EDGE_BIN="$scratch/picket-edge-prod"
+cp "$work_dir/bin/picket-edge-prod" "$PLAN153_EDGE_BIN"
+chmod 700 "$PLAN153_EDGE_BIN"
 EDGE_PROD_SHA256=$(sha256sum "$PLAN153_EDGE_BIN" | awk '{print $1}')
 if [[ $EDGE_PROD_SHA256 != "$verified" ]]; then
   echo "ERROR: the staged picket-edge ($EDGE_PROD_SHA256) isn't the verified build ($verified)" >&2
   exit 1
 fi
-# A second check on the binary itself where the gateway has nm (see run_campaign.sh).
+# A second check on that copy where the gateway has nm (see run_campaign.sh).
 if command -v nm >/dev/null; then
   nm -C "$PLAN153_EDGE_BIN" > "$scratch/edge.syms"
   grep -q "picket_edge" "$scratch/edge.syms" || {
