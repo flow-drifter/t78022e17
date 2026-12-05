@@ -17,7 +17,6 @@ import contextlib
 import io
 import json
 import os
-import tempfile
 import statistics
 import sys
 from pathlib import Path
@@ -341,12 +340,12 @@ def main():
     if not write:
         sys.stdout.write(text.getvalue())
         return
-    # A temporary file of this invocation's own, beside the report, renamed over it.
-    fd, tmp = tempfile.mkstemp(dir=RESULTS, prefix="summary.md.", suffix=".part")
+    # A temporary file of this invocation's own (no two live processes share an id), beside the
+    # report and renamed over it. Created exclusively, with the usual permissions.
+    tmp = RESULTS / f"summary.md.{os.getpid()}.part"
     try:
-        with os.fdopen(fd, "w") as f:
+        with open(tmp, "x") as f:
             f.write(text.getvalue())
-        os.chmod(tmp, 0o644)  # mkstemp makes it 0600; the report is for anyone to read
         os.replace(tmp, RESULTS / "summary.md")
     except BaseException:
         if os.path.exists(tmp):
