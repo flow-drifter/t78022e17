@@ -220,5 +220,13 @@ accepted.
 
 ## Measurements
 
-See `#81` for the measurements of representative large backups (time, archive size, peak disk and
-memory), taken with `tools/storage-bench` data.
+A release build on a 16-core x86_64 VM, on a synthetic 3.8 GB instance: a 1.6 GB `core.db` of
+compressible configuration history, and 2 GiB of incompressible blobs (512 files of 4 MiB).
+
+| Step | Time | Peak memory (RSS) | Disk |
+| --- | --- | --- | --- |
+| Offline backup | 39 s | 41 MiB or less | a 2.2 GB archive; the 1.6 GB `core.db` snapshot while it runs |
+| Offline validation | 26 s | 41 MiB or less | the 2.2 GB upload and a 3.8 GB candidate |
+
+Compression is single-threaded, at about 100 MB/s of instance data. Memory doesn't grow with the
+instance: files are streamed, and the bounds in `archive::Limits` hold the decoder's window.
