@@ -81,9 +81,9 @@ it only for the check.
   reconciled by the window's next check. That loss takes core.db refusing the batch's window
   effects with an error of its own (a system error fails the batch, and the edge sends it again):
   the batch is acked rather than retried, since a retry would fail the same way and hold back
-  the edge's logs. Until the next check, which the next batch's window effects trigger, room is
-  read from the lower counts, so the window can keep up to that batch's records more than the
-  bound; they are checked like any other. A partition from before log schema 7 (one made in the hour core
+  the edge's logs. Until a check reconciles the counts (the next batch's window effects wake one,
+  and it runs on its own schedule), room is read from the lower counts, so later batches can keep
+  past the bound as many records as core.db failed to count; they are checked like any other. A partition from before log schema 7 (one made in the hour core
   was upgraded) has no tables to record them: its records count as not kept, but per hour only as
   many as the largest batch written there, so that hour can under-report. The alert
   details report `not_kept` apart from `checked`, `determined` and `indeterminate`, which count
