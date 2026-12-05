@@ -292,7 +292,9 @@ impl Sessions {
         let _ = self.change_credentials(|| Ok::<(), std::convert::Infallible>(()));
     }
 
-    /// Changes whenever sessions end other than by expiry.
+    /// Changes whenever sessions end other than by expiry. Every end removes the session before
+    /// it moves this on, so a subscriber that checks its session right after subscribing misses
+    /// none: an end before the subscription shows in the check, one after it in the receiver.
     pub fn ended(&self) -> watch::Receiver<u64> {
         self.ended.subscribe()
     }

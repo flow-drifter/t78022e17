@@ -400,6 +400,63 @@ async fn ended_sessions_close_their_websockets() {
     }
 }
 
+/// A session that ends while its socket upgrades closes the socket at once, not at the next ping
+/// (#94). The upgrade checks the session before its 101, and the socket's pump hears only the
+/// ends after it subscribes: a sign-out between the two used to leave the socket open for up to
+/// `PING`. The router is driven over a 16-byte pipe, so the server can't finish writing its 101,
+/// and the pump can't start, until the client reads the rest; the sign-out goes in that window.
+/// On a manual clock no ping comes, so only the pump's own check can close the socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ended_during_the_upgrade_closes_its_websocket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+    let time = picket_core::clock::ManualTime::new();
+    let c = start_core_at(plain(), &time).await;
+    let base = c.base("http");
+    let port = c.web().port();
+    let cookie = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+    let (mut client_end, server_end) = tokio::io::duplex(16);
+    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    let router = picket_core::web::router(c.state.clone());
+    let svc = hyper::service::service_fn(move |mut r: hyper::Request<hyper::body::Incoming>| {
+        r.extensions_mut()
+            .insert(picket_core::web::protect::PeerAddr(peer));
+        r.extensions_mut().insert(picket_core::web::ConnTls(false));
+        let router = router.clone();
+        async move { router.oneshot(r.map(axum::body::Body::new)).await }
+    });
+    let conn = tokio::spawn(
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(server_end), svc)
+            .with_upgrades(),
+    );
+    let req = format!(
+        "GET /api/ui/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\
+         Cookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    client_end.write_all(req.as_bytes()).await.unwrap();
+    let mut status = [0u8; 12];
+    client_end.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 101", "the upgrade passed the session check");
+    // The rest of the 101 is still in the pipe: the pump hasn't started.
+    assert_eq!(sign_out(&base, Some(&cookie)).await.status(), StatusCode::NO_CONTENT);
+    // Read the rest of the 101 a byte at a time, so no WebSocket frame is read with it.
+    let mut tail = [0u8; 4];
+    while &tail != b"\r\n\r\n" {
+        tail.rotate_left(1);
+        tail[3] = client_end.read_u8().await.unwrap();
+    }
+    conn.await.unwrap().unwrap();
+    let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        client_end,
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    assert_eq!(close_code(&mut ws, Duration::from_secs(5)).await, Some(4401));
+}
+
 /// An expiry, which nothing signals, ends an open socket at its next ping: core checks the
 /// session again on its clock every 20 s (`web::events::PING`), without counting it as a use.
 /// Driven by a manual clock: nothing waits the hour.

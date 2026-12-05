@@ -386,6 +386,13 @@ impl MockCore {
         rx
     }
 
+    /// Stops handing config GETs to the test: later ones are answered at once. A GET already
+    /// held waits for its permit, or for the receiver [`Self::step_config_fetches`] returned to
+    /// be dropped.
+    pub fn resume_config_fetches(&self) {
+        self.with(|s| s.config_steps = None);
+    }
+
     /// Sends `changed` on every open session.
     pub fn changed(&self, etag: &str) {
         #[expect(
@@ -510,7 +517,38 @@ async fn handle(
             });
         }
         if key.starts_with("configs/") {
-            let steps = st.lock().unwrap().config_steps.clone();
+            // The gate and the config under one lock: with the gate shut this hands the GET to
+            // the test and waits, and without it the answer is the config of this instant. Read
+            // separately, a GET that found no gate could answer with a config the test offered
+            // while it had let the lock go (#54, the superseded object).
+            let (steps, ungated) = {
+                let mut s = st.lock().unwrap();
+                match s.config_steps.clone() {
+                    Some(steps) => (Some(steps), None),
+                    None => {
+                        s.fetches.push(inm.clone());
+                        (None, Some((s.forbid_config, s.config.clone())))
+                    }
+                }
+            };
+            if let Some((forbidden, config)) = ungated {
+                if forbidden {
+                    return Ok(resp(403, ""));
+                }
+                let Some(cfg) = config else {
+                    return Ok(resp(404, ""));
+                };
+                let id = picket_api::ids::object_id(&cfg);
+                if inm.as_deref() == Some(id.as_str()) {
+                    return Ok(resp(304, ""));
+                }
+                return Ok(Response::builder()
+                    .status(200)
+                    .header(header::ETAG, format!("\"{id}\""))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Full::new(Bytes::from(cfg)))
+                    .unwrap());
+            }
             if let Some(steps) = steps {
                 let (reply, permit) = oneshot::channel();
                 if steps.send((inm.clone(), reply)).is_ok() {
