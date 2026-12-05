@@ -933,59 +933,19 @@ async fn apply(
                 else {
                     continue;
                 };
-                // A record that joined while the query was out may have been answered by an
-                // upstream the asked member isn't independent of: the item is checked again, by
-                // a member independent of every upstream that answered it now (or ends with no
-                // answer if none is). Once who answered isn't known in full, it ends with none.
-                // Unread references (a publication that couldn't read them) can't judge who
-                // answered or what a block page is: the item waits for them, unchanged.
-                if !refs.loaded {
-                    let later = crate::util::ts(&(now + jiff::SignedDuration::from_secs(30)));
-                    tx.execute(
-                        "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
-                        params![it.qname, it.qtype, later],
-                    )?;
-                    changed.crosscheck_retried += 1;
-                    continue;
-                }
-                // Nobody was asked (no member was independent then), but the group as committed
-                // now has one: the item is checked again rather than ended with no answer.
-                if by.member.is_none()
-                    && let (Some(group), Some(answered)) =
-                        (refs.crosscheck.as_ref(), ctx.answered.independent_of(&refs))
-                    && group
-                        .members
-                        .iter()
-                        .any(|m| !answered.iter().any(|f| f.shares(&m.identity)))
-                {
-                    tx.execute(
-                        "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
-                        params![it.qname, it.qtype, crate::util::ts(&now)],
-                    )?;
-                    changed.crosscheck_retried += 1;
-                    continue;
-                }
                 let unknown = Asked::NoAnswer(NOT_KNOWN.into(), None);
-                let mut asked = asked;
-                if by.member.is_some() {
-                    match ctx.answered.independent_of(&refs) {
-                        None => asked = &unknown,
-                        Some(v)
-                            if by
-                                .member
-                                .as_ref()
-                                .is_some_and(|m| v.iter().any(|f| f.shares(&m.identity))) =>
-                        {
-                            tx.execute(
-                                "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
-                                params![it.qname, it.qtype, crate::util::ts(&now)],
-                            )?;
-                            changed.crosscheck_retried += 1;
-                            continue;
-                        }
-                        Some(_) => {}
+                let asked = match next_step(by, &ctx, &refs) {
+                    Next::Retry(after) => {
+                        tx.execute(
+                            "UPDATE crosscheck_queue SET next_at = ?3 WHERE qname = ?1 AND qtype = ?2",
+                            params![it.qname, it.qtype, crate::util::ts(&(now + after))],
+                        )?;
+                        changed.crosscheck_retried += 1;
+                        continue;
                     }
-                }
+                    Next::End { unknown: true } => &unknown,
+                    Next::End { unknown: false } => asked,
+                };
                 tx.execute(
                     "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
                     params![it.qname, it.qtype],
@@ -1025,6 +985,44 @@ async fn apply(
         });
     }
     Ok(())
+}
+
+/// What becomes of an answered item, judged against the references as committed now.
+enum Next {
+    /// Checked again after this long.
+    Retry(jiff::SignedDuration),
+    /// Ends with its answer, or with no answer when who answered it isn't known (`unknown`).
+    End { unknown: bool },
+}
+
+fn next_step(by: &AskedBy, ctx: &Context, refs: &crate::config::shared::Refs) -> Next {
+    // Unread references (a publication that couldn't read them) can't judge who answered or
+    // what a block page is: the item waits for them, unchanged.
+    if !refs.loaded {
+        return Next::Retry(jiff::SignedDuration::from_secs(30));
+    }
+    let shares = |v: &[crate::config::shared::Identity], m: &crate::config::shared::Identity| {
+        v.iter().any(|f| f.shares(m))
+    };
+    match (&by.member, ctx.answered.independent_of(refs)) {
+        // Nobody was asked (no member was independent then), but the group as committed now has
+        // one: the item is checked again rather than ended with no answer.
+        (None, Some(v))
+            if refs
+                .crosscheck
+                .as_ref()
+                .is_some_and(|g| g.members.iter().any(|m| !shares(&v, &m.identity))) =>
+        {
+            Next::Retry(jiff::SignedDuration::ZERO)
+        }
+        // Once who answered isn't known in full, it ends with none.
+        (Some(_), None) => Next::End { unknown: true },
+        // A record that joined while the query was out may have been answered by an upstream the
+        // asked member isn't independent of: the item is checked again, by a member independent
+        // of every upstream that answered it now (or ends with no answer if none is).
+        (Some(m), Some(v)) if shares(&v, &m.identity) => Next::Retry(jiff::SignedDuration::ZERO),
+        _ => Next::End { unknown: false },
+    }
 }
 
 /// A check whose resolver disagreed with the upstream.
