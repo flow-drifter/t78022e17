@@ -93,7 +93,7 @@ core stopped during a LAN CA rotation, which its next start finishes).
    - each entry: a ustar header of a regular file under a known path, not seen before. Any other
      header (a link, a directory, a PAX or GNU extension) is refused from the header, before any
      of its payload is read, and a feed file's gzip form unpacks to at most an entry's bound and
-     what is left of the archive's;
+     what is left of the archive's (fuzzed: `fuzz/core` `backup_archive`);
    - the manifest's format and schema version;
    - free space for what it unpacks to;
    - every listed file against the manifest;
