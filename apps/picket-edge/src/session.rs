@@ -175,12 +175,9 @@ async fn session(
         at: tokio::time::Instant::now(),
         resend: t.interfaces_resend,
     };
-    send(
-        &mut sink,
-        &SessionMessage::Hello(Box::new(report::hello(edge))),
-        t.write,
-    )
-    .await?;
+    let hello = report::hello(edge);
+    let hello_conditions = hello.conditions.clone();
+    send(&mut sink, &SessionMessage::Hello(Box::new(hello)), t.write).await?;
 
     let welcome: Welcome = tokio::time::timeout(t.welcome, async {
         loop {
@@ -216,6 +213,9 @@ async fn session(
     {
         tracing::warn!("resetting starts: {}", crate::diag::cap_chain(&e));
     }
+    // Core applied the hello's conditions before it welcomed it (#56: a kill for memory the
+    // hello carried is delivered; the start sets `oom_killed` before any hello goes out).
+    crate::oom::note_delivered(edge, &hello_conditions).await;
     // After every (re)connect: fetch the config object, and drain the spool now.
     edge.fetch_now.notify_one();
     edge.log_control.core_reachable();

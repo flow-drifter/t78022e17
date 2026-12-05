@@ -41,6 +41,7 @@ pub mod local_config;
 pub mod logs;
 pub mod metrics;
 pub mod neighbours;
+pub mod oom;
 pub mod paths;
 pub mod release;
 pub mod report;

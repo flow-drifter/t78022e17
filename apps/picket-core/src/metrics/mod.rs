@@ -159,6 +159,8 @@ pub const HEARTBEAT_SERIES: &[Series] = &[
     s("spool.oldest_ts", Gauge, E),
     s("logs.dropped", Counter, E_REASON),
     s("rss", Gauge, E),
+    // What the edge's bundle budget accounts for, beside `rss` (#56).
+    s("bundle_mem", Gauge, E),
     s("mem_available", Gauge, E),
     s("cpu_ms.edge", Counter, E),
     s("cpu_ms.helper", Counter, E),
@@ -290,9 +292,13 @@ pub const CORE_SERIES: &[Series] = &[
 /// resources.
 pub fn scope_of(name: &str) -> Option<&'static str> {
     Some(match name {
-        "rss" | "cpu_ms.edge" | "cpu_ms.helper" | "cgroup_mem.helper_rss" | "core_rss" | "core_cpu_ms" => {
-            "process"
-        }
+        "rss"
+        | "bundle_mem"
+        | "cpu_ms.edge"
+        | "cpu_ms.helper"
+        | "cgroup_mem.helper_rss"
+        | "core_rss"
+        | "core_cpu_ms" => "process",
         "cgroup_mem.unit" | "cgroup_mem_limit" | "cgroup_cpu_throttled_ms" | "core_cgroup_mem_limit" => {
             "service"
         }

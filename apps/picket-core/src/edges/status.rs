@@ -102,6 +102,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::FIRMWARE_CHECK_FAILED => (delayed::EDGE_FIRMWARE_CHECK_FAILED, Severity::Warning),
         c::COLD_UNCHECKED => (delayed::EDGE_COLD_UNCHECKED, Severity::Warning),
         c::SECRETS_UNAVAILABLE => (delayed::EDGE_SECRETS_UNAVAILABLE, Severity::Warning),
+        c::OOM_KILLED => (delayed::EDGE_OOM_KILLED, Severity::Warning),
         _ => return None,
     })
 }
@@ -154,6 +155,13 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 _ => "they can't be read",
             }
         ),
+        "oom_killed" => match c.detail.as_ref().and_then(|d| d["during"].as_str()) {
+            Some(cfg) => format!(
+                "picket-edge was killed for want of memory while activating config {}",
+                crate::util::sanitize_for_message(cfg, 64)
+            ),
+            None => "picket-edge was killed for want of memory".into(),
+        },
         other => other.to_string(),
     };
     format!("Edge {name}: {what}")
@@ -217,6 +225,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_firmware_check_failed",
     "edge_cold_unchecked",
     "edge_secrets_unavailable",
+    "edge_oom_killed",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -2051,6 +2060,7 @@ mod tests {
             "firmware_check_failed",
             "cold_unchecked",
             "secrets_unavailable",
+            "oom_killed",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2058,6 +2068,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 16);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 17);
     }
 }

@@ -291,6 +291,7 @@ pub fn flatten(edge: &str, hb: &Heartbeat) -> Vec<(String, Labels, Value)> {
         num("logs.dropped", &labels(edge, &[("reason", reason)]), Some(*n));
     }
     num("rss", &base, hb.rss);
+    num("bundle_mem", &base, hb.bundle_mem);
     num("mem_available", &base, hb.mem_available);
     num("cpu_ms.edge", &base, hb.cpu_ms.edge);
     num("cpu_ms.helper", &base, hb.cpu_ms.helper);

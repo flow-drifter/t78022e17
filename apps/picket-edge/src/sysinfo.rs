@@ -89,6 +89,99 @@ pub fn cgroup_memory_path(cgroup: &str, root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// A file of the edge's own cgroup on the unified (v2) hierarchy, found through
+/// `/proc/self/cgroup`; `None` on cgroup v1.
+fn cgroup_v2_file(name: &str) -> Option<PathBuf> {
+    let text = read(Path::new("/proc/self/cgroup"))?;
+    cgroup_v2_path(&text, Path::new("/sys/fs/cgroup"), name)
+}
+
+pub fn cgroup_v2_path(cgroup: &str, root: &Path, name: &str) -> Option<PathBuf> {
+    cgroup.lines().find_map(|line| {
+        let rel = line.strip_prefix("0::")?.trim_start_matches('/');
+        (!rel.split('/').any(|c| c == "..")).then(|| root.join(rel).join(name))
+    })
+}
+
+/// A `key value` line of a flat-keyed kernel file (`memory.events`, `/proc/vmstat`).
+fn flat_field(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once(' ')?;
+        (k == key).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+/// The edge's cgroup's memory events (cgroup v2 `memory.events`): how often its usage went over
+/// `MemoryHigh` (`high`, throttled), reached `MemoryMax` (`max`, reclaim forced), ran out
+/// (`oom`) and had a process killed for it (`oom_kill`). Counts since the cgroup was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MemoryEvents {
+    pub high: Option<u64>,
+    pub max: Option<u64>,
+    pub oom: Option<u64>,
+    pub oom_kill: Option<u64>,
+}
+
+pub fn memory_events() -> Option<MemoryEvents> {
+    memory_events_from(&read(&cgroup_v2_file("memory.events")?)?)
+}
+
+pub fn memory_events_from(text: &str) -> Option<MemoryEvents> {
+    let e = MemoryEvents {
+        high: flat_field(text, "high"),
+        max: flat_field(text, "max"),
+        oom: flat_field(text, "oom"),
+        oom_kill: flat_field(text, "oom_kill"),
+    };
+    (e != MemoryEvents::default()).then_some(e)
+}
+
+/// Memory pressure stall information (PSI): the share of time, in percent over the last 10 and
+/// 60 s, some task (`some`) or every task (`full`) waited for memory. The edge's cgroup's
+/// (`memory.pressure`), else the whole system's (`/proc/pressure/memory`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+pub struct MemoryPressure {
+    pub some_avg10: Option<f64>,
+    pub some_avg60: Option<f64>,
+    pub full_avg10: Option<f64>,
+    pub full_avg60: Option<f64>,
+}
+
+pub fn memory_pressure() -> Option<MemoryPressure> {
+    let text = cgroup_v2_file("memory.pressure")
+        .and_then(|p| read(&p))
+        .or_else(|| read(Path::new("/proc/pressure/memory")))?;
+    memory_pressure_from(&text)
+}
+
+pub fn memory_pressure_from(text: &str) -> Option<MemoryPressure> {
+    let avg = |kind: &str, key: &str| -> Option<f64> {
+        let line = text.lines().find(|l| l.starts_with(kind))?;
+        line.split_whitespace()
+            .find_map(|f| f.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+    };
+    let p = MemoryPressure {
+        some_avg10: avg("some ", "avg10"),
+        some_avg60: avg("some ", "avg60"),
+        full_avg10: avg("full ", "avg10"),
+        full_avg60: avg("full ", "avg60"),
+    };
+    (p != MemoryPressure::default()).then_some(p)
+}
+
+/// The kernel's count of processes its out-of-memory killer killed since boot (`/proc/vmstat`
+/// `oom_kill`, Linux 4.13+), a cgroup's `MemoryMax` kills included.
+pub fn oom_kills() -> Option<u64> {
+    flat_field(&read(Path::new("/proc/vmstat"))?, "oom_kill")
+}
+
+/// The id of this boot of the system (`/proc/sys/kernel/random/boot_id`).
+pub fn boot_id() -> Option<String> {
+    let id = read(Path::new("/proc/sys/kernel/random/boot_id"))?;
+    let id = id.trim();
+    (!id.is_empty() && id.len() <= 64).then(|| id.to_owned())
+}
+
 /// The kernel release (`uname -r`).
 pub fn kernel() -> String {
     rustix::system::uname().release().to_string_lossy().into_owned()
@@ -128,6 +221,7 @@ mod tests {
         let stat = "1234 (picket edge) S 1 1234 1234 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 4 0 100 0 0";
         assert_eq!(cpu_ms_from_stat(stat, 100), Some(3000));
         assert!(rss(None).is_some());
+        assert!(boot_id().is_some());
         assert!(cpu_ms(None).is_some());
     }
 
@@ -147,5 +241,42 @@ mod tests {
             ))
         );
         assert_eq!(cgroup_memory_path("0::/../../etc\n", root), None);
+        assert_eq!(
+            cgroup_v2_path(
+                "4:memory:/old\n0::/system.slice/picket-edge.service\n",
+                root,
+                "memory.events"
+            ),
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/system.slice/picket-edge.service/memory.events"
+            ))
+        );
+        assert_eq!(cgroup_v2_path("4:memory:/a\n", root, "memory.events"), None);
+        assert_eq!(cgroup_v2_path("0::/a/../../etc\n", root, "memory.events"), None);
+    }
+
+    #[test]
+    fn parses_memory_events_pressure_and_vmstat() {
+        assert_eq!(
+            memory_events_from("low 0\nhigh 12\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n"),
+            Some(MemoryEvents {
+                high: Some(12),
+                max: Some(3),
+                oom: Some(1),
+                oom_kill: Some(1),
+            })
+        );
+        assert_eq!(memory_events_from("nothing here\n"), None);
+        let p = memory_pressure_from(
+            "some avg10=1.50 avg60=0.25 avg300=0.00 total=12345\nfull avg10=0.00 avg60=0.10 avg300=0.00 total=99\n",
+        )
+        .unwrap();
+        assert_eq!(p.some_avg10, Some(1.5));
+        assert_eq!(p.some_avg60, Some(0.25));
+        assert_eq!(p.full_avg10, Some(0.0));
+        assert_eq!(p.full_avg60, Some(0.1));
+        assert_eq!(memory_pressure_from(""), None);
+        assert_eq!(flat_field("pgfault 9\noom_kill 4\n", "oom_kill"), Some(4));
+        assert_eq!(flat_field("oom_kills 4\n", "oom_kill"), None);
     }
 }

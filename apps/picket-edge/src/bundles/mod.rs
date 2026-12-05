@@ -387,6 +387,12 @@ pub struct BundleManager {
     /// A start from disk runs: a bundle head it can't load falls back ([`Self::fall_back`]),
     /// reported by its `activation_unstaged` event, not `activation_failed`.
     from_disk: AtomicBool,
+    /// The activation under way is cautious ([`ActivationTarget::cautious`], #56): its plan and
+    /// its revert publish one step at a time.
+    cautious: AtomicBool,
+    /// The pending revert is a cautious activation's: whichever attempt goes on with it later
+    /// undoes one publication at a time too (#56).
+    revert_cautious: AtomicBool,
     /// The activation under way emitted its `activation_failed` before its attempt began (a
     /// head the preflight or the plan couldn't read): convergence emits no second one (#262).
     failed_early: AtomicBool,
@@ -974,6 +980,8 @@ impl BundleManager {
             degraded: AtomicBool::new(false),
             disk_leftover: AtomicBool::new(false),
             from_disk: AtomicBool::new(false),
+            cautious: AtomicBool::new(false),
+            revert_cautious: AtomicBool::new(false),
             failed_early: AtomicBool::new(false),
             journal: Mutex::new(journal::Journal::default()),
             tuning,
@@ -1075,6 +1083,25 @@ impl BundleManager {
     /// What `status` counts of the activations since the edge started (#153 §7).
     pub fn counts(&self) -> counts::Counts {
         self.lock_counts().clone()
+    }
+
+    /// What serves isn't the whole of a complete revision: a revert is pending, a start from
+    /// disk serves heads other than its stored config's (#153 §3.7 Leftovers), verdict sets a
+    /// revert detached aren't back, or parts the running config names wait to be loaded (not
+    /// those no usable SSD keeps out: nothing loads them until there is one).
+    pub(crate) fn serving_leftover(&self) -> bool {
+        self.has_pending_revert()
+            || self.disk_leftover.load(Relaxed)
+            || !self
+                .detached_sets
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+            || self
+                .not_loaded
+                .load()
+                .iter()
+                .any(|p| p.reason != "storage_unavailable")
     }
 
     /// A revert that stopped is pending (#153 §3.7): the edge serves a leftover of the failed
@@ -1601,9 +1628,8 @@ impl BundleManager {
     }
 
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
-    /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing").
-    #[cfg(feature = "testkit")]
-    #[doc(hidden)]
+    /// deadline: what the next step is planned from (#153 §5.2, §3.5 "Freeing"), and what
+    /// `status` and heartbeats show beside the process's RSS (#56).
     pub fn accounted(&self, edge: &Edge) -> (usize, usize) {
         (self.resident(edge), self.lingering_bytes())
     }
@@ -2464,8 +2490,15 @@ impl BundleManager {
         self.set_failed_at(None);
         self.failed_early.store(false, Relaxed);
         self.from_disk.store(t.from_disk, Relaxed);
+        self.cautious.store(t.cautious, Relaxed);
         let mut a = self.activate_locked(edge, t).await;
         self.from_disk.store(false, Relaxed);
+        self.cautious.store(false, Relaxed);
+        // A revert left pending keeps the mode of the attempt that started it, until it ends.
+        self.revert_cautious.store(
+            self.has_pending_revert() && (t.cautious || self.revert_cautious.load(Relaxed)),
+            Relaxed,
+        );
         let finished_attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).take();
         {
             let mut j = self.lock_journal();
@@ -3580,8 +3613,10 @@ impl BundleManager {
         let cfg = self.revert_config(running);
         let budget = u64::from(cfg.memory.bundle_budget_mib).saturating_mul(1 << 20);
         let reserve = plan::batch::reserve(budget);
-        // The testkit's `step_by_step` undoes one publication at a time, as its attempts publish.
-        let merge = !self.step_by_step();
+        // A cautious activation (#56), the pending revert of one whatever attempt goes on with
+        // it, or the testkit's `step_by_step`, undoes one publication at a time, as its attempts
+        // publish.
+        let merge = !self.step_by_step() && !self.revert_cautious.load(Relaxed);
         // After a publication undoing several didn't go through, the next undoes the last alone.
         let mut alone = false;
         // The revert waited a deadline for what stuck queries pin since it last went on.
@@ -3941,15 +3976,16 @@ impl BundleManager {
         Ok(b)
     }
 
-    /// The testkit's `step_by_step` tuning ([`BundleTuning`]).
+    /// Each publication one step: a cautious activation's (#56), or the testkit's `step_by_step`
+    /// tuning ([`BundleTuning`]).
     fn step_by_step(&self) -> bool {
         #[cfg(feature = "testkit")]
         {
-            self.tuning.step_by_step
+            self.tuning.step_by_step || self.cautious.load(Relaxed)
         }
         #[cfg(not(feature = "testkit"))]
         {
-            false
+            self.cautious.load(Relaxed)
         }
     }
 

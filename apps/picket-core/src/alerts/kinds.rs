@@ -101,6 +101,7 @@ delayed_kinds! {
     EDGE_FW_DRIFT = "edge_fw_drift", 0, EDGE_CONDITION;
     EDGE_FIRMWARE_CHECK_FAILED = "edge_firmware_check_failed", 0, EDGE_CONDITION;
     EDGE_SECRETS_UNAVAILABLE = "edge_secrets_unavailable", 0, EDGE_CONDITION;
+    EDGE_OOM_KILLED = "edge_oom_killed", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -678,6 +679,19 @@ pub const KINDS: &[KindDef] = &[
         "An edge can't open or fetch the secrets core sent it, so lookups that need them fail.",
         Waits(delayed::EDGE_SECRETS_UNAVAILABLE),
         edge("secrets_unavailable"),
+        NotRaised,
+    ),
+    k(
+        "edge_oom_killed",
+        O,
+        H,
+        "Edge killed for lack of memory",
+        "The kernel killed an edge's picket-edge process because memory ran out (its service's limit, or the whole gateway's), so the edge stopped filtering until it restarted. The edge reports it once it is running again, with the configuration it was activating if any. An edge killed during the activation of the same configuration and bundle versions three times stops trying them until core sends different ones; its rollout status shows it.",
+        Waits(delayed::EDGE_OOM_KILLED),
+        Condition(
+            Some("oom_killed"),
+            "Resolved when the edge has run for an hour since the kill, or reports without the condition.",
+        ),
         NotRaised,
     ),
     k(
@@ -1271,10 +1285,11 @@ mod tests {
             assert!(w.default_s() <= MAX_DELAY_S, "{}", w.kind());
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
-        // `lanca_listener_other_root` (10 min) and #122's `edge_secrets_unavailable` (at once).
+        // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
+        // `edge_oom_killed` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (15, 11));
+        assert_eq!((stated.len(), immediate.len()), (15, 12));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

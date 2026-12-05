@@ -1588,3 +1588,78 @@ fn sample_q() -> picket_api::logs::QueryRecord {
     })
     .unwrap()
 }
+
+/// A kill for memory core hasn't heard of yet (#56): every start holds `oom_killed` again until
+/// a report carrying it reaches core, so a restart, or an hour without core, doesn't lose it.
+/// Once core has it, a start that found no new kill holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_for_memory_is_held_until_core_has_had_it() {
+    use picket_edge::oom::{ExitNote, note_exit};
+    let held =
+        |r: &Running| {
+            r.edge.conditions.snapshot().iter().any(|c| {
+                c.kind == "oom_killed" && c.detail.as_ref().is_some_and(|d| d["source"] == "systemd")
+            })
+        };
+    let d = dirs();
+    write_edge_json(&d.config, None, json!({}));
+    std::fs::create_dir_all(&d.data).unwrap();
+    let layout = picket_edge::paths::DataLayout::new(&d.data);
+    let note = ExitNote {
+        result: "oom-kill".into(),
+        code: "killed".into(),
+        status: "KILL".into(),
+        at: None,
+        version: picket_api::release_version().to_owned(),
+        ready: None,
+    };
+    assert!(note_exit(&layout, &note).unwrap());
+    // No core: the kill is found, held, and not delivered.
+    let r = start(&d, tuning(&d), |_| {}).await;
+    assert!(
+        wait_until(T, || held(&r)).await,
+        "{:?}",
+        r.edge.conditions.snapshot()
+    );
+    assert!(r.edge.state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered));
+    r.shutdown().await;
+    // A clean restart, still without core: no new kill, held again.
+    let r = start(&d, tuning(&d), |_| {}).await;
+    assert!(
+        wait_until(T, || held(&r)).await,
+        "{:?}",
+        r.edge.conditions.snapshot()
+    );
+    r.shutdown().await;
+    // With core: the hello carries it, so it is delivered.
+    let core = MockCore::start().await;
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .oom_kill
+            .as_ref()
+            .is_some_and(|o| o.delivered))
+        .await,
+        "{:?}",
+        edge.state.get().oom_kill
+    );
+    assert!(
+        core.with(|s| s
+            .hellos
+            .iter()
+            .map(|h| &h.conditions)
+            .chain(s.heartbeats.iter().map(|h| &h.conditions))
+            .any(|c| c.iter().any(|c| c.kind == "oom_killed"))),
+        "core had it"
+    );
+    r.shutdown().await;
+    // Delivered, and no new kill: nothing is held.
+    let r = start(&d, tuning(&d), |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!held(&r), "{:?}", r.edge.conditions.snapshot());
+    r.shutdown().await;
+}

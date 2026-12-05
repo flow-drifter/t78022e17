@@ -382,14 +382,15 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
         <MetricPanel
           title="Memory"
-          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper."
-          series={["cgroup_mem.unit", "rss", "cgroup_mem.helper_rss"]}
+          description="The memory of Picket's unit on the edge, of the edge process and of its firewall helper, and what the edge's bundle budget accounts for of the edge process's."
+          series={["cgroup_mem.unit", "rss", "bundle_mem", "cgroup_mem.helper_rss"]}
           investigation={inv}
           format={formatBytes}
           boundaries={memory}
           specs={[
             { match: (l) => l.name === "cgroup_mem.unit", label: "unit" },
             { match: (l) => l.name === "rss", label: "edge process" },
+            { match: (l) => l.name === "bundle_mem", label: "bundles (accounted)" },
             { match: (l) => l.name === "cgroup_mem.helper_rss", label: "firewall helper" },
           ]}
         />
@@ -486,7 +487,7 @@ function Traffic({ edge }: { edge: EdgeView }) {
         />
       </div>
       <Explain>
-        The memory, bundle and lookup budgets set under Settings have no chart of their own yet: core records no series for what they hold. Reference lines are today&apos;s values, also where a chart shows the past.
+        The Memory chart shows what the edge&apos;s bundle budget accounts for (bundles, accounted). The budgets set under Settings have no series of their own: their values aren&apos;t recorded over time. Reference lines are today&apos;s values, also where a chart shows the past.
       </Explain>
     </div>
   );

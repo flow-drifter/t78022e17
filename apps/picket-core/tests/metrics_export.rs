@@ -266,7 +266,7 @@ fn full_heartbeat(ts: Timestamp) -> Value {
         },
         "spool": {"bytes": next(), "oldest_ts": picket_api::time::format_micros(&(ts - jiff::SignedDuration::from_mins(5)))},
         "logs": {"dropped": {KEY: next()}},
-        "rss": next(), "mem_available": next(),
+        "rss": next(), "bundle_mem": next(), "mem_available": next(),
         "cpu_ms": {"edge": next(), "helper": next()},
         "cgroup_mem": {"unit": next(), "helper_rss": next()},
         "disk": {"data_dir": {"used": next(), "free": next(), "size": next(), "reserved": next()},

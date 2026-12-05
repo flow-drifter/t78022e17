@@ -38,6 +38,10 @@ pub struct ActivationTarget {
     /// direct test call without one (in which case [`crate::bundles::BundleManager::activate`]
     /// allocates one when `!from_disk`).
     pub attempt_id: Option<String>,
+    /// The edge didn't live through an earlier attempt on these targets (#56): each step of the
+    /// plan is its own batch, and its revert undoes one publication at a time, for the smallest
+    /// peaks the plan has.
+    pub cautious: bool,
 }
 
 /// What an activation failed on (#119).

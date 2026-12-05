@@ -126,6 +126,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
             dropped: edge.logs.dropped().snapshot(),
         },
         rss: sysinfo::rss(None),
+        bundle_mem: u64::try_from(edge.bundles.accounted(edge).0).ok(),
         mem_available,
         cpu_ms: CpuMs {
             edge: sysinfo::cpu_ms(None),
