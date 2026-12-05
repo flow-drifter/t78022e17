@@ -43,6 +43,9 @@ env:
   # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
   # ships. The x86_64 test shards run the rest.
   EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
+  # nextest's ci profile stops at the first failure. The weekly run sets this, and the test steps
+  # pass `--no-fail-fast`, so it reports every failing test.
+  NEXTEST_NO_FAIL_FAST: ${{ github.event_name == 'schedule' && 'true' || '' }}
 jobs:
   changes:
     name: Changes and lint
@@ -432,7 +435,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
-      fail-fast: false
+      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
+      # weekly run lets every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name != 'schedule' }}
       matrix:
         check: [doctests, schedule, storage-bench, provider]
     steps:
@@ -461,7 +466,7 @@ jobs:
 
       - name: Run schedule tests
         if: matrix.check == 'schedule'
-        run: cargo nextest run --profile ci --cargo-profile ci --locked -p picket-schedule
+        run: cargo nextest run --profile ci --cargo-profile ci --locked -p picket-schedule ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
       - name: Doctests
         if: matrix.check == 'doctests'
@@ -556,7 +561,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
+      # weekly run lets every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name != 'schedule' }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
@@ -580,7 +587,7 @@ jobs:
         run: >-
           cargo-nextest nextest run --profile ci --partition "$PARTITION"
           --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
-          --extract-to "$GITHUB_WORKSPACE"
+          --extract-to "$GITHUB_WORKSPACE" ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
   edge-arm64:
     name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Build Edge tests (arm64)' }}
@@ -644,7 +651,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
+      # weekly run lets every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name != 'schedule' }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
@@ -668,6 +677,7 @@ jobs:
         run: >-
           cargo-nextest nextest run --profile ci --partition "$PARTITION"
           --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" --extract-to "$GITHUB_WORKSPACE"
+          ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
       - name: Check waterfall allocations on arm64 (unoptimized CI timings)
         if: ${{ !cancelled() && matrix.shard == 1 && steps.fetch.outcome == 'success' }}
@@ -878,7 +888,9 @@ jobs:
     runs-on: ubuntu-latest
     # PRs and warm main runs split the build. Only the combined job seeds a compiled cache.
     strategy:
-      fail-fast: false
+      # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
+      # weekly run lets every entry finish, to report every failure.
+      fail-fast: ${{ github.event_name != 'schedule' }}
       matrix:
         group: ${{ fromJSON(needs.changes.outputs.fuzz_parallel == 'true' && '["core","edge","other"]' || '["all"]') }}
     timeout-minutes: 180
@@ -1359,7 +1371,8 @@ jobs:
           category: /language:rust/fuzz
 
   # The one check to require in branch protection. It fails if change selection failed or a
-  # selected job didn't pass; unselected jobs skip, which passes. CodeQL isn't part of it.
+  # selected job didn't pass (failed, or was cancelled by a matrix's fail-fast); unselected jobs
+  # skip, which passes. CodeQL isn't part of it.
   ci:
     # Draft PRs and scoped dispatches publish their own check names.
     name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft CI' || (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all') && 'Partial CI' || 'CI' }}
