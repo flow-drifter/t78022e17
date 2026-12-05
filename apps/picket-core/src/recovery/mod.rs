@@ -275,9 +275,16 @@ pub(crate) fn ensure_private_dir(p: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // The missing ancestors first; each new directory's name is made durable in its
             // parent before anything (a journal step) depends on it.
+            // An existing parent may be reached through a symlink (the data directory may be
+            // one); only what is created here is checked for one.
             let parent = p.parent().filter(|q| !q.as_os_str().is_empty());
             if let Some(q) = parent {
-                ensure_private_dir(q)?;
+                match fs::metadata(q) {
+                    Ok(m) if m.is_dir() => {}
+                    Ok(_) => anyhow::bail!("{} exists and is not a directory", q.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ensure_private_dir(q)?,
+                    Err(e) => return Err(e).with_context(|| format!("stat {}", q.display())),
+                }
             }
             match fs::DirBuilder::new().mode(0o700).create(p) {
                 Ok(()) => {}
@@ -349,8 +356,11 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
         let mut persist = |op: &Operation| write_op(data_dir, op);
         match op.phase {
             Phase::Validating => {
-                // Validated again from its upload: what a stop left of its candidate goes first.
-                remove_any(&candidate_dir(data_dir, &op.id)).map_err(fail)?;
+                // Validated again from its upload: what a stop left of its candidate goes first
+                // (the validation removes it again, and refuses the upload if it can't).
+                if let Err(e) = remove_any(&candidate_dir(data_dir, &op.id)) {
+                    tracing::warn!(operation = %op.id, error = %format!("{e:#}"), "cannot remove an interrupted validation's candidate");
+                }
                 out.validate = Some(op.id.clone());
             }
             Phase::Accepted | Phase::Installing => {
@@ -1129,6 +1139,26 @@ mod tests {
         assert!(kept(d.path()).is_none());
         assert_eq!(file(&previous_dir(d.path(), &third), "feeds/x"), "new");
         assert_eq!(file(d.path(), "feeds/x"), "newer");
+    }
+
+    /// A data directory reached through a symlink installs and rolls back like any other.
+    #[test]
+    fn a_data_directory_behind_a_symlink_installs_and_rolls_back() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = accepted(&link);
+        let at = at_start(&link).unwrap();
+        assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
+        assert_eq!(file(&link, "feeds/x"), "new");
+        assert_eq!(file(&previous_dir(&link, &id), "feeds/x"), "old");
+        start_failed(&link, &at, ExitError::config("broken"));
+        at_start(&link).unwrap();
+        assert_eq!(file(&link, "feeds/x"), "old");
+        assert_eq!(file(&failed_dir(&link, &id), "feeds/x"), "new");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     }
 
     /// Refused uploads after a recovery never shorten its parked instance's window.

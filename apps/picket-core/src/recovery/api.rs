@@ -368,6 +368,9 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
         /// `state.json` names it, but syncing its directories failed: it is validated (never
         /// left without its upload), yet not answered as taken.
         NotDurable(anyhow::Error),
+        /// The write failed and `state.json` can't be read back: it may name the operation, so
+        /// its upload is kept (the next start validates it if it does, and removes it if not).
+        Unknown(anyhow::Error),
     }
     let _g = s.recovery.state_lock.lock().await;
     let dir = s.data_dir.clone();
@@ -385,12 +388,15 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
         let sync = || crate::util::fsync_dir(&super::dir(&dir)).and_then(|()| crate::util::fsync_dir(&dir));
         match super::write_state(&dir, &st).and_then(|()| sync()) {
             Ok(()) => Ok(Recorded::Yes),
-            Err(e) if super::read_state(&dir).is_ok_and(|now| now.current.is_some_and(|c| c.id == id)) => {
-                // Renamed in: one more try at making it durable.
-                tracing::warn!(error = %format!("{e:#}"), "syncing the upload's record failed once");
-                Ok(sync().map_or_else(Recorded::NotDurable, |()| Recorded::Yes))
-            }
-            Err(e) => Err(e),
+            Err(e) => match super::read_state(&dir) {
+                Ok(now) if now.current.as_ref().is_some_and(|c| c.id == id) => {
+                    // Renamed in: one more try at making it durable.
+                    tracing::warn!(error = %format!("{e:#}"), "syncing the upload's record failed once");
+                    Ok(sync().map_or_else(Recorded::NotDurable, |()| Recorded::Yes))
+                }
+                Ok(_) => Err(e),
+                Err(_) => Ok(Recorded::Unknown(e)),
+            },
         }
     })
     .await
@@ -406,6 +412,14 @@ async fn record_upload(s: SharedState, op: Operation, mut guard: UploadGuard) ->
         }
         Recorded::Yes => None,
         Recorded::NotDurable(e) => Some(e),
+        Recorded::Unknown(e) => {
+            guard.0 = None;
+            return Err(other(e.context(format!(
+                "core can't tell whether it recorded operation {}: GET instance/recovery says once \
+                 core can read its state; a recorded one is validated at the next start",
+                op.id
+            ))));
+        }
     };
     guard.0 = None;
     tracing::info!(operation = %op.id, bytes = op.archive_bytes, "received a backup to recover from; validating it");
@@ -487,13 +501,14 @@ async fn finish_validation(
     let id2 = id.to_string();
     let accepted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let mut st = super::read_state(&dir)?;
-        let Some(op) = st
-            .current
-            .as_mut()
-            .filter(|o| o.id == id2 && o.phase == Phase::Validating)
-        else {
+        let Some(op) = st.current.as_mut().filter(|o| o.id == id2) else {
             return Ok(false);
         };
+        if op.phase != Phase::Validating {
+            // An earlier attempt recorded the outcome but couldn't tell (its upload is kept):
+            // only the restart an accepted one asks for remains.
+            return Ok(op.phase == Phase::Accepted);
+        }
         let accepted = match outcome {
             Ok(m) => {
                 op.backup = Some(super::BackupInfo {

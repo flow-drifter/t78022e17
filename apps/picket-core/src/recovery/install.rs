@@ -60,10 +60,10 @@ pub const EDGE_TABLES: &[&str] = &[
     "edge_grants",
 ];
 
-/// Moves every item of `from` that exists into `to`. An item at both ends is an error: only a
-/// step this module didn't run could have put it there.
+/// Moves every item of `from` that exists into `to` (a directory that exists: the data
+/// directory, which may be reached through a symlink, or one [`durable_dir`] made). An item at
+/// both ends is an error: only a step this module didn't run could have put it there.
 fn move_items(from: &Path, to: &Path) -> Result<()> {
-    ensure_private_dir(to)?;
     for item in ITEMS {
         let a = from.join(item);
         if !exists(&a)? {
@@ -278,8 +278,8 @@ fn carry_local(c: &rusqlite::Connection) -> Result<()> {
 /// - The admin password (`ui_account`): whoever recovers is signed in with it. Sessions live in
 ///   memory only, so none survives the restart either way.
 /// - The edges' own state ([`EDGE_TABLES`]) of every edge both have with the same id and key.
-/// - No edge counts as converged on what the recovered instance names until it reports again:
-///   every `edge_named` row is named anew, with no activation.
+/// - No named version shows when it was applied until the edge reports it again: every
+///   `edge_named` row is named anew, with no activation.
 ///
 /// A current `core.db` that can't be read (a damaged instance: the recovery is its remedy)
 /// carries nothing, with a warning.

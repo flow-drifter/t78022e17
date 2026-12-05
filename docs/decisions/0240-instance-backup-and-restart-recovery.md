@@ -84,8 +84,9 @@ core stopped during a LAN CA rotation, which its next start finishes).
 
 1. **Receive.** `POST instance/recovery` (or `picket-core recover --archive FILE`, offline)
    streams the file into `recovery/uploads/`. The operation is written to `recovery/state.json`
-   before the `202`, so a client that goes away afterwards abandons nothing; one that goes away
-   before it leaves no upload behind. The offline command validates the file where it is and
+   before the `202`, so a client that goes away afterwards abandons nothing. One whose upload
+   ends early leaves nothing behind; one that loses the answer once the whole file arrived can't
+   tell whether core took it, and reads `GET instance/recovery` (the UI does). The offline command validates the file where it is and
    records the operation once it is accepted or refused, so a stop halfway leaves nothing to
    resume.
 2. **Validate** in the background, before anything changes:
@@ -138,11 +139,13 @@ Startup cleanup empties `tmp/`, `staging/` and `recovery/work/` only. Uploads, c
 instances survive it, and orphaned ones go.
 
 **Disk.** Peak use is the live instance, the upload, the unpacked candidate (up to the manifest's
-declared bytes; refused up front without room), and, after the install, the parked instance. The
-parked instance is kept for 7 days after a completed recovery, or until the next recovery is
-confirmed (an earlier one's parked instance stays through that recovery's install and first
-start, so a failed recovery never loses it); later refused uploads don't shorten that (the
-history keeps its operation while it lasts).
+declared bytes; refused up front without room), and, after the install, the parked instance,
+with what earlier recoveries keep: a parked instance within its window, and the instance a
+failed recovery placed (`recovery/failed/`, 7 days). The parked instance is kept for 7 days
+after a completed recovery, or until the next recovery is confirmed: within its 7 days, an
+earlier one's parked instance stays through that recovery's install and first start, so a
+failed recovery doesn't remove it. Later refused uploads don't shorten that (the history keeps
+its operation while it lasts).
 Compression doesn't reduce any of this.
 
 **Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
@@ -177,8 +180,10 @@ Core can come back behind edges that ran newer policy, or got requests the backu
 - All edge objects are content-addressed (configs, bundle heads, verdict-set heads, manifests), so
   a rewound core never names an edge's newer object with an older one's id. Requests compare by id
   only.
-- Every `edge_named` row is named again at the recovery, with no activation. No edge counts as
-  converged on what the recovered instance names until it reports that version active again.
+- Every `edge_named` row is named again at the recovery, with no activation: none shows when it
+  was applied until the edge reports that version active again. The rollout state follows each
+  edge's last report, as after any restart: an object is applied when the edge last reported
+  running that id, and ids are content-addressed, so that is the recovered object.
 - The edge reconnects after the restart and reports what it runs and holds (`have`), and core
   reconciles from that report as usual. An edge added after the backup isn't in the recovered
   configuration: its key waits as a pending edge. An edge deleted after the backup comes back.

@@ -530,6 +530,8 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     st.current = Some(op.clone());
     st.settle();
     crate::recovery::write_state(data_dir, &st).map_err(fail)?;
+    // `recovery/` may come from an earlier, interrupted run that never synced its entry here.
+    crate::util::fsync_dir(data_dir).map_err(fail)?;
     if accepted {
         println!(
             "Accepted the backup of instance {} taken {}. The next start of core installs it \

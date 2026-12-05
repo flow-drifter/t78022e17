@@ -68,6 +68,12 @@ fn returning_all_feeds_to_hot_still_waits_for_its_tier_change_dry_run() {
 async fn a_dry_run_pause_set_mid_submission_holds() {
     let s = Setup::new(None).await;
     common::bundles::settle(&s.c, "b1").await;
+    // Core's own reaction to the setup's configuration changes has to be over before the row
+    // below exists: a `derive_pending` still in flight submits the dry runs the row makes due
+    // and can register one before the pause below is set, and that dry run then reports into
+    // the row (seen once in CI). Nothing changes the configuration after this, so no later turn
+    // of the watch starts.
+    common::idle(&s.c).await;
     // b1's last dry run proposed another split than its definition: a dry run is due.
     let proposed = json!({"hot_max_mib": null, "tiers": {"f-sec": "cold", "f-priv": "hot"}}).to_string();
     let p2 = proposed.clone();
@@ -89,7 +95,10 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
         .pause_next_dry_run_register(Box::pin(async move { st.compiler.set_dry_runs_paused(true) }));
     picket_core::compiler::tier::submit_dry_runs(&s.c.state).await;
     assert!(s.c.state.compiler.dry_runs_paused(), "the hook ran");
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // The point to read the row at: a dry run the pause had let through would be queued on the
+    // heavy lane, and a build it released on the compiler, so both being idle says the pause
+    // held — where a second's sleep only said nothing had happened yet.
+    common::idle(&s.c).await;
     let row =
         s.c.state
             .db
