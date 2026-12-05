@@ -408,7 +408,9 @@ impl PslTrieBuilder {
             } else if cur.node_type() == NodeType::ParentOnly {
                 cur.set_node_type(nt);
             }
-            cur.set_icann(icann);
+            if !icann {
+                cur.set_icann(false);
+            }
         }
         Ok(())
     }
@@ -552,11 +554,12 @@ fn cmp_trie_vs_wire_label(trie_label: &[u8], wire_label: &[u8]) -> Ordering {
     trie_label.len().cmp(&wire_label.len())
 }
 
-/// True when wire labels (containing no `.` byte) spell a Go-parseable IP address without
-/// a `%` zone (zero heap allocations).
+/// True when wire labels spell a Go-parseable IP address without a `%` zone (zero heap
+/// allocations), including IPv4 (`192.0.2.1`), IPv6 (`::1`), and IPv4-mapped/embedded IPv6
+/// (`::ffff:192.0.2.1`).
 fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
     if let &[l] = tail {
-        if !l.contains(&b':') || l.contains(&b'%') || l.len() > 64 {
+        if !(l.contains(&b':') || l.contains(&b'.')) || l.contains(&b'%') || l.len() > 64 {
             return false;
         }
         let Ok(s) = std::str::from_utf8(l) else {
@@ -564,7 +567,14 @@ fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
         };
         return crate::ip::parse_go_ip(s).is_some();
     }
-    if tail.len() == 4 {
+    if let &[first, b1, b2, b3] = tail {
+        let is_octet = |l: &[u8]| !l.is_empty() && l.len() <= 3 && l.iter().all(u8::is_ascii_digit);
+        if !is_octet(b1) || !is_octet(b2) || !is_octet(b3) {
+            return false;
+        }
+        if first.is_empty() || first.contains(&b'%') || !(is_octet(first) || first.contains(&b':')) {
+            return false;
+        }
         let mut buf = [0u8; 64];
         let mut pos = 0usize;
         for (i, &l) in tail.iter().enumerate() {
@@ -574,9 +584,6 @@ fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
                 };
                 *slot = b'.';
                 pos = pos.saturating_add(1);
-            }
-            if l.is_empty() || l.len() > 3 || !l.iter().all(u8::is_ascii_digit) {
-                return false;
             }
             let Some(dst) = buf.get_mut(pos..pos.saturating_add(l.len())) else {
                 return false;
@@ -1098,5 +1105,37 @@ mod tests {
         assert_eq!(ample.used, trie.memory_usage());
         assert!(ample.peak >= trie.memory_usage());
         assert_eq!(trie.trie_nodes(), 121);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_and_private_then_icann_parity() {
+        // Private rule followed by duplicate ICANN rule stays private (matches `node.icann &= r.icann`).
+        let psl = PublicSuffixList::from_rules(vec![
+            SuffixRule {
+                rule: "co.uk".into(),
+                icann: false,
+            },
+            SuffixRule {
+                rule: "co.uk".into(),
+                icann: true,
+            },
+            SuffixRule {
+                rule: "com".into(),
+                icann: true,
+            },
+        ]);
+        assert_eq!(psl.public_suffix("a.co.uk"), ("co.uk", false));
+        assert_eq!(psl.trie().public_suffix_labels(&[b"a", b"co", b"uk"]), (2, false));
+        // IPv4-mapped and IPv4-embedded IPv6 addresses match full text vs label parity.
+        for addr in ["::ffff:192.0.2.1", "2001:db8::192.0.2.1", "192.0.2.1", "::1"] {
+            let (ps, icann) = psl.public_suffix(addr);
+            assert_eq!((ps, icann), (addr, false), "text {addr}");
+            let labels: Vec<&[u8]> = addr.split('.').map(str::as_bytes).collect();
+            assert_eq!(
+                psl.trie().public_suffix_labels(&labels),
+                (labels.len(), false),
+                "labels {addr}"
+            );
+        }
     }
 }

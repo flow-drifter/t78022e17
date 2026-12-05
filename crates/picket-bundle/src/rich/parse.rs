@@ -7,7 +7,6 @@
 //! optionally reuse live [`PublicSuffixTrie`]s across `rich.json` updates via [`EntityCache`].
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -16,19 +15,19 @@ use picket_rules::entity::{
     EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, MAX_EXPANSION_RULES, trie_memory_usage,
 };
 use picket_rules::mem::{alloc_bytes, hash_map_bytes, string_bytes, vec_bytes};
-use picket_rules::name::RuleName;
+use picket_rules::name::{MAX_NAME_LEN, NameError, RuleName};
 use picket_rules::order::MatchOrder;
 use picket_rules::psl::{PslTrieBuilder, PublicSuffixList, PublicSuffixTrie, SuffixRule, TrieBudget};
 use picket_rules::rewrite::DnsRewrite;
 use serde::Deserialize;
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use smallvec::SmallVec;
 
 use super::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
     BIT_HOSTS_V6, BIT_ORDER, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, BIT_UNLESS, EntitySlot,
     SUPP_DENYALLOW, SUPP_DNSTYPE, SUPP_ENTITIES, UNLINKED_SLOT, encode_dnsrewrite, encoded_dnsrewrite_len,
-    put_str, put_varint, relink_out_of_order, remap_entity_slots_in_place,
+    put_str, put_varint, relink_out_of_order, remap_entity_slots_in_place, varint_len,
 };
 use super::{
     FORMAT, MAX_RICH_BYTES, MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SET_LEN, MAX_SETS,
@@ -40,10 +39,6 @@ use crate::charge::{Budget, Charge, LIMITS};
 const RAW_ENTITIES_PREFIX: &[u8] = b"{\"format\":1,\"entities\":";
 /// Same prefix with the opening `[` of the entities array.
 const RAW_ENTITIES_ARRAY_PREFIX: &[u8] = b"{\"format\":1,\"entities\":[";
-/// Synthetic prefix prepended to the rules/sets tail on a validated raw-section cache hit.
-const SYNTH_PREFIX: &[u8] = b"{\"format\":1,\"entities\":[]";
-/// Upper bound on tail bytes copied for the `from_slice` fast path (falls back to `from_reader`).
-const MAX_SLICE_COPY: usize = 1024 * 1024;
 /// Cap on cached weak entries per map.
 const MAX_CACHE_ENTRIES: usize = 256;
 /// Byte budget on retained metadata in [`EntityCache`].
@@ -75,6 +70,26 @@ struct EntityCacheInner {
     by_raw_section: HashMap<(usize, [u8; 32]), CachedSection>,
 }
 
+pub(super) fn projected_hash_map_bytes<K, V>(map: &HashMap<K, V>, adding: bool) -> usize {
+    let cap = if adding && map.len() >= map.capacity() {
+        map.capacity().saturating_add(1)
+    } else {
+        map.capacity()
+    };
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 4 {
+        4
+    } else if cap < 8 {
+        8
+    } else {
+        cap.saturating_mul(8).div_ceil(7).next_power_of_two()
+    };
+    let entry = std::mem::size_of::<(K, V)>();
+    alloc_bytes(buckets.saturating_mul(entry.saturating_add(1)).saturating_add(16))
+}
+
 impl EntityCacheInner {
     fn section_meta_bytes(entries: &[(Arc<str>, Weak<PublicSuffixTrie>)], cap: usize) -> usize {
         entries.iter().fold(
@@ -94,8 +109,14 @@ impl EntityCacheInner {
 
     fn prune_dead(&mut self) {
         self.by_rules_hash.retain(|_, w| w.strong_count() > 0);
+        if self.by_rules_hash.is_empty() {
+            self.by_rules_hash = HashMap::new();
+        }
         self.by_raw_section
             .retain(|_, v| v.iter().all(|(_, w)| w.strong_count() > 0));
+        if self.by_raw_section.is_empty() {
+            self.by_raw_section = HashMap::new();
+        }
     }
 }
 
@@ -119,10 +140,24 @@ impl EntityCache {
     fn insert_list(&self, hash: [u8; 32], list: &Arc<PublicSuffixTrie>) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.prune_dead();
-        if g.by_rules_hash.len() >= MAX_CACHE_ENTRIES || g.meta_bytes() >= MAX_CACHE_META_BYTES {
-            g.by_rules_hash.clear();
+        let adding = !g.by_rules_hash.contains_key(&hash);
+        let projected = g
+            .meta_bytes()
+            .saturating_sub(hash_map_bytes(&g.by_rules_hash))
+            .saturating_add(projected_hash_map_bytes(&g.by_rules_hash, adding));
+        if (adding && g.by_rules_hash.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES {
+            g.by_rules_hash = HashMap::new();
+            let after_reset = g
+                .meta_bytes()
+                .saturating_add(projected_hash_map_bytes(&g.by_rules_hash, true));
+            if after_reset > MAX_CACHE_META_BYTES {
+                return;
+            }
         }
         g.by_rules_hash.insert(hash, Arc::downgrade(list));
+        if g.meta_bytes() > MAX_CACHE_META_BYTES {
+            g.by_rules_hash = HashMap::new();
+        }
     }
 
     /// Checks whether `data` starts with `{"format":1,"entities":[...]` whose raw `[...]` slice
@@ -187,11 +222,25 @@ impl EntityCache {
         }
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.prune_dead();
-        if g.by_raw_section.len() >= MAX_CACHE_ENTRIES
-            || g.meta_bytes().saturating_add(entry_meta) > MAX_CACHE_META_BYTES
-        {
-            g.by_raw_section.clear();
-            if g.meta_bytes().saturating_add(entry_meta) > MAX_CACHE_META_BYTES {
+        let key = (len, hash);
+        let adding = !g.by_raw_section.contains_key(&key);
+        let old_entry = g
+            .by_raw_section
+            .get(&key)
+            .map_or(0, |v| EntityCacheInner::section_meta_bytes(v, v.capacity()));
+        let projected = g
+            .meta_bytes()
+            .saturating_sub(hash_map_bytes(&g.by_raw_section))
+            .saturating_sub(old_entry)
+            .saturating_add(projected_hash_map_bytes(&g.by_raw_section, adding))
+            .saturating_add(entry_meta);
+        if (adding && g.by_raw_section.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES {
+            g.by_raw_section = HashMap::new();
+            let after_reset = g
+                .meta_bytes()
+                .saturating_add(projected_hash_map_bytes(&g.by_raw_section, true))
+                .saturating_add(entry_meta);
+            if after_reset > MAX_CACHE_META_BYTES {
                 return;
             }
         }
@@ -200,7 +249,10 @@ impl EntityCache {
         for e in slots {
             entries.push((Arc::clone(&e.prefix), Arc::downgrade(&e.list)));
         }
-        g.by_raw_section.insert((len, hash), entries);
+        g.by_raw_section.insert(key, entries);
+        if g.meta_bytes() > MAX_CACHE_META_BYTES {
+            g.by_raw_section = HashMap::new();
+        }
     }
 }
 
@@ -244,6 +296,7 @@ pub(super) struct LoadOutcome {
     pub(super) segment: RichSegment,
     pub(super) table: Option<EntityTable>,
     pub(super) peak_memory: usize,
+    pub(super) budget: Budget,
 }
 
 fn limits<E: de::Error>() -> E {
@@ -317,16 +370,23 @@ fn into_boxed_charged<T>(mut v: Vec<T>, b: &Budget) -> Result<Box<[T]>, RichErro
     Ok(boxed)
 }
 
-fn entity_slots_memory(slots: &[EntitySlot]) -> usize {
+fn entity_slots_own_memory(slots: &[EntitySlot]) -> usize {
     let mut total = vec_bytes::<EntitySlot>(slots.len());
     let mut seen_prefix: SmallVec<[*const u8; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
-    let mut seen_trie: SmallVec<[*const PublicSuffixTrie; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
     for e in slots {
         let p_ptr = e.prefix.as_ptr();
         if !seen_prefix.contains(&p_ptr) {
             seen_prefix.push(p_ptr);
             total = total.saturating_add(arc_str_bytes(&e.prefix));
         }
+    }
+    total
+}
+
+fn entity_slots_memory(slots: &[EntitySlot]) -> usize {
+    let mut total = entity_slots_own_memory(slots);
+    let mut seen_trie: SmallVec<[*const PublicSuffixTrie; MAX_ENTITIES_PER_BUNDLE]> = SmallVec::new();
+    for e in slots {
         let t_ptr = Arc::as_ptr(&e.list);
         if !seen_trie.contains(&t_ptr) {
             seen_trie.push(t_ptr);
@@ -348,8 +408,105 @@ impl TrieBudget for BudgetTrieAdapter<'_> {
     }
 }
 
-fn is_limits_json_error(e: &serde_json::Error) -> bool {
-    e.to_string().contains(LIMITS)
+fn skip_json_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            s = s.get(1..).unwrap_or(&[]);
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Parses the remaining top-level fields of `rich.json` directly from the zero-copy slice after a
+/// validated cached `"entities":[...]` prefix, avoiding both copying the tail and `from_reader`'s
+/// internal string-token scratch buffering.
+fn parse_warm_tail(tail: &[u8], entities: EntitySlotBuf, budget: &Budget) -> Result<ParsedFile, RichError> {
+    let mut rest = skip_json_ws(tail);
+    let mut rules: Option<ParsedRules> = None;
+    let mut sets: Option<(usize, Vec<u32>, Vec<u32>)> = None;
+    let mut entity_used = [false; MAX_ENTITIES_PER_BUNDLE];
+
+    loop {
+        match rest.first().copied() {
+            Some(b'}') => {
+                rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+                if !rest.is_empty() {
+                    return Err(RichError::Json(serde_json::Error::custom(
+                        "trailing characters after rich.json object",
+                    )));
+                }
+                break;
+            }
+            Some(b',') => {
+                rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+                if rest.first().copied() != Some(b'"') {
+                    return Err(RichError::Json(serde_json::Error::custom(
+                        "expected field name in rich.json object",
+                    )));
+                }
+                let mut key_de = serde_json::Deserializer::from_slice(rest);
+                let field = FileField::deserialize(&mut key_de)?;
+                let key_off = key_de.into_iter::<de::IgnoredAny>().byte_offset();
+                rest = skip_json_ws(rest.get(key_off..).unwrap_or(&[]));
+                if rest.first().copied() != Some(b':') {
+                    return Err(RichError::Json(serde_json::Error::custom(
+                        "expected ':' after field name in rich.json",
+                    )));
+                }
+                rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+                let mut val_de = serde_json::Deserializer::from_slice(rest);
+                match field {
+                    FileField::Rules if rules.is_none() => {
+                        rules = Some(
+                            RulesSeed {
+                                budget,
+                                entities: &entities,
+                                entity_used: &mut entity_used,
+                            }
+                            .deserialize(&mut val_de)?,
+                        );
+                    }
+                    FileField::Sets if sets.is_none() => {
+                        sets = Some(SetsSeed(budget).deserialize(&mut val_de)?);
+                    }
+                    FileField::Other => {
+                        let _ = de::IgnoredAny::deserialize(&mut val_de)?;
+                    }
+                    _ => {
+                        return Err(RichError::Json(serde_json::Error::custom(
+                            "rich.json repeats a field",
+                        )));
+                    }
+                }
+                let val_off = val_de.into_iter::<de::IgnoredAny>().byte_offset();
+                rest = skip_json_ws(rest.get(val_off..).unwrap_or(&[]));
+            }
+            _ => {
+                return Err(RichError::Json(serde_json::Error::custom(
+                    "expected ',' or '}' in rich.json object",
+                )));
+            }
+        }
+    }
+
+    let pr = rules.unwrap_or_default();
+    let (set_count, set_ends, set_elems) = sets.unwrap_or((0, Vec::new(), Vec::new()));
+    Ok(ParsedFile {
+        format: FORMAT,
+        entities,
+        table: None,
+        rule_count: pr.count,
+        rule_offsets: pr.offsets,
+        rule_data: pr.data,
+        set_count,
+        set_ends,
+        set_elems,
+        unlinked: pr.unlinked,
+        entity_used,
+        needs_relink: false,
+    })
 }
 
 /// Parses, checks, links and measures a `rich.json` segment.
@@ -363,7 +520,7 @@ pub(super) fn load(
         return Err(RichError::TooLarge);
     }
     let effective_limit = limit.min(MAX_RICH_MEMORY);
-    let mut budget = Budget::new(effective_limit);
+    let budget = Budget::new(effective_limit);
     let mut raw_cache_hit = false;
 
     let parsed = if !keep_rules
@@ -375,73 +532,13 @@ pub(super) fn load(
             .charge::<serde_json::Error>(pre_mem)
             .map_err(|_| RichError::Limits)?;
         let tail = data.get(end..).unwrap_or(&[]);
-        let synth_len = SYNTH_PREFIX.len().saturating_add(tail.len());
-        let synth_bytes = vec_bytes::<u8>(synth_len);
-        let headroom_ok = synth_len <= MAX_SLICE_COPY
-            && budget.used().saturating_add(synth_bytes.saturating_mul(2)) <= budget.limit();
-        let slice_attempt = if headroom_ok && budget.charge::<serde_json::Error>(synth_bytes).is_ok() {
-            let mut buf = Vec::new();
-            buf.reserve_exact(synth_len);
-            buf.extend_from_slice(SYNTH_PREFIX);
-            buf.extend_from_slice(tail);
-            let mut de = serde_json::Deserializer::from_slice(&buf);
-            let res = FileSeed {
-                budget: &budget,
-                cache: Some(c),
-                keep_rules: false,
-                preloaded: Some(preloaded.clone()),
-            }
-            .deserialize(&mut de)
-            .and_then(|o| de.end().map(|()| o));
-            drop(buf);
-            budget.refund(synth_bytes);
-            Some(res)
-        } else {
-            None
-        };
-        match slice_attempt {
-            Some(Ok(out)) => out,
-            // If the temporary slice copy pushed a tight allowance over `Limits`, retry cleanly on
-            // the copy-free `from_reader` path so a warm cache hit never fails a valid activation.
-            Some(Err(e)) if is_limits_json_error(&e) => {
-                budget = Budget::new(effective_limit);
-                budget
-                    .charge::<serde_json::Error>(pre_mem)
-                    .map_err(|_| RichError::Limits)?;
-                let reader = SYNTH_PREFIX.chain(tail);
-                let mut de = serde_json::Deserializer::from_reader(reader);
-                let out = FileSeed {
-                    budget: &budget,
-                    cache: Some(c),
-                    keep_rules: false,
-                    preloaded: Some(preloaded),
-                }
-                .deserialize(&mut de)?;
-                de.end()?;
-                out
-            }
-            Some(Err(e)) => return Err(RichError::from(e)),
-            None => {
-                let reader = SYNTH_PREFIX.chain(tail);
-                let mut de = serde_json::Deserializer::from_reader(reader);
-                let out = FileSeed {
-                    budget: &budget,
-                    cache: Some(c),
-                    keep_rules: false,
-                    preloaded: Some(preloaded),
-                }
-                .deserialize(&mut de)?;
-                de.end()?;
-                out
-            }
-        }
+        parse_warm_tail(tail, preloaded, &budget)?
     } else {
         let mut de = serde_json::Deserializer::from_slice(data);
         let out = FileSeed {
             budget: &budget,
             cache,
             keep_rules,
-            preloaded: None,
         }
         .deserialize(&mut de)?;
         de.end()?;
@@ -486,9 +583,15 @@ pub(super) fn load(
     }
 
     // Drop any entity no rule referenced in-place using stack arrays (zero heap allocations).
+    // When `keep_rules` is true, `parsed.table` still owns every parsed trie, so only the dropped
+    // slot array / `Arc<str>` prefix overhead is refunded.
     let ent_len = entities.len();
     if ent_len > 0 && used.get(..ent_len).is_some_and(|u| u.iter().any(|&x| !x)) {
-        let before_ent_mem = entity_slots_memory(&entities);
+        let before_ent_mem = if keep_rules {
+            entity_slots_own_memory(&entities)
+        } else {
+            entity_slots_memory(&entities)
+        };
         if used.get(..ent_len).is_some_and(|u| u.iter().all(|&x| !x)) {
             entities.clear();
         } else {
@@ -510,7 +613,11 @@ pub(super) fn load(
                 keep
             });
         }
-        let after_ent_mem = entity_slots_memory(&entities);
+        let after_ent_mem = if keep_rules {
+            entity_slots_own_memory(&entities)
+        } else {
+            entity_slots_memory(&entities)
+        };
         budget.refund(before_ent_mem.saturating_sub(after_ent_mem));
     }
 
@@ -584,6 +691,7 @@ pub(super) fn load(
         segment: seg,
         table: parsed.table,
         peak_memory,
+        budget,
     })
 }
 
@@ -642,7 +750,6 @@ struct FileSeed<'b> {
     budget: &'b Budget,
     cache: Option<&'b EntityCache>,
     keep_rules: bool,
-    preloaded: Option<EntitySlotBuf>,
 }
 
 impl<'de> DeserializeSeed<'de> for FileSeed<'_> {
@@ -657,7 +764,7 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a rich.json object")
     }
-    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<ParsedFile, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedFile, A::Error> {
         let b = self.budget;
         let mut format = None;
         let mut entities: Option<EntitySlotBuf> = None;
@@ -671,19 +778,13 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
             match k {
                 FileField::Format if format.is_none() => format = Some(map.next_value::<u32>()?),
                 FileField::Entities if entities.is_none() => {
-                    if let Some(pre) = self.preloaded.take() {
-                        // Consume the synthetic `[]` from the fast-path prefix.
-                        let _ = map.next_value::<de::IgnoredAny>()?;
-                        entities = Some(pre);
-                    } else {
-                        let (slots, tbl) = map.next_value_seed(EntitiesSeed {
-                            budget: b,
-                            cache: self.cache,
-                            keep_rules: self.keep_rules,
-                        })?;
-                        entities = Some(slots);
-                        table = tbl;
-                    }
+                    let (slots, tbl) = map.next_value_seed(EntitiesSeed {
+                        budget: b,
+                        cache: self.cache,
+                        keep_rules: self.keep_rules,
+                    })?;
+                    entities = Some(slots);
+                    table = tbl;
                 }
                 FileField::Rules if rules.is_none() => {
                     let known_entities = entities.as_deref().unwrap_or(&[]);
@@ -863,6 +964,10 @@ impl<'de> Visitor<'de> for EntitiesSeed<'_> {
                 b.charge::<A::Error>(list_arc_shell)?;
                 let list = Arc::new(PublicSuffixList::from_parts(rules, Arc::clone(&trie)));
                 if let Some(t) = table.as_mut() {
+                    let entry_bytes = string_bytes(&prefix, prefix.len()).saturating_add(alloc_bytes(
+                        64usize.saturating_add(std::mem::size_of::<(String, Arc<PublicSuffixList>)>()),
+                    ));
+                    b.charge::<A::Error>(entry_bytes)?;
                     t.insert(&EntityExpansion::from_list(prefix.to_string(), list));
                 }
                 trie
@@ -1230,20 +1335,64 @@ impl RuleDraft {
         if self.unless_count > 0 {
             present |= BIT_UNLESS;
         }
-        let est = 64usize
-            .saturating_add(self.dnstype_perm.len().saturating_mul(2))
-            .saturating_add(self.dnstype_rest.len().saturating_mul(2))
-            .saturating_add(self.ctag_perm.bytes.len())
-            .saturating_add(self.ctag_rest.bytes.len())
-            .saturating_add(self.client_perm_names.bytes.len())
-            .saturating_add(self.client_perm_nets.bytes.len())
-            .saturating_add(self.client_rest_names.bytes.len())
-            .saturating_add(self.client_rest_nets.bytes.len())
-            .saturating_add(self.denyallow.bytes.len())
-            .saturating_add(self.entities_bytes.len())
-            .saturating_add(self.unless_bytes.len())
-            .saturating_add(self.dnsrewrite_bytes.len());
-        reserve_charged(out, est, b)?;
+        let mut exact = 4usize; // flags (2) + present (2)
+        if let Some(ip) = self.hosts_ip {
+            exact = exact.saturating_add(match ip {
+                IpAddr::V4(_) => 4,
+                IpAddr::V6(_) => 16,
+            });
+        }
+        if let Some(o) = self.order {
+            exact = exact
+                .saturating_add(1)
+                .saturating_add(o.gram.map_or(0, |g| g.len()))
+                .saturating_add(std::mem::size_of_val(&o.seq));
+        }
+        if present & BIT_DNSTYPE != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.dnstype_perm.len()))
+                .saturating_add(varint_len(self.dnstype_rest.len()))
+                .saturating_add(self.dnstype_perm.len().saturating_mul(2))
+                .saturating_add(self.dnstype_rest.len().saturating_mul(2));
+        }
+        if present & BIT_CTAG != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.ctag_perm.count))
+                .saturating_add(varint_len(self.ctag_rest.count))
+                .saturating_add(self.ctag_perm.bytes.len())
+                .saturating_add(self.ctag_rest.bytes.len());
+        }
+        if present & BIT_CLIENT != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.client_perm_names.count))
+                .saturating_add(varint_len(self.client_perm_nets.count))
+                .saturating_add(varint_len(self.client_rest_names.count))
+                .saturating_add(varint_len(self.client_rest_nets.count))
+                .saturating_add(self.client_perm_names.bytes.len())
+                .saturating_add(self.client_perm_nets.bytes.len())
+                .saturating_add(self.client_rest_names.bytes.len())
+                .saturating_add(self.client_rest_nets.bytes.len());
+        }
+        if present & BIT_DENYALLOW != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.denyallow.count))
+                .saturating_add(self.denyallow.bytes.len());
+        }
+        if present & BIT_ENTITIES != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.entities_count))
+                .saturating_add(self.entities_bytes.len());
+        }
+        if present & BIT_UNLESS != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.unless_count))
+                .saturating_add(self.unless_bytes.len());
+        }
+        if present & BIT_DNSREWRITE != 0 {
+            exact = exact.saturating_add(self.dnsrewrite_bytes.len());
+        }
+        reserve_charged(out, exact, b)?;
+        let start_len = out.len();
 
         out.extend_from_slice(&flags.bits().to_le_bytes());
         out.extend_from_slice(&present.to_le_bytes());
@@ -1304,6 +1453,7 @@ impl RuleDraft {
         if present & BIT_DNSREWRITE != 0 {
             out.extend_from_slice(&self.dnsrewrite_bytes);
         }
+        debug_assert_eq!(out.len().saturating_sub(start_len), exact);
         Ok(())
     }
 }
@@ -1908,12 +2058,52 @@ impl<'de> Visitor<'de> for RuleNameItemSeed<'_, '_> {
         f.write_str("a rule name")
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
-        let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;
-        let need = norm.len().saturating_add(10);
-        reserve_charged(&mut self.out.bytes, need, self.budget)?;
-        put_str(&mut self.out.bytes, &norm);
-        self.out.count = self.out.count.saturating_add(1);
-        Ok(())
+        let ascii_no_ace = v.is_ascii()
+            && !v.split('.').any(|l| {
+                l.as_bytes()
+                    .get(..4)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"xn--"))
+            });
+        if ascii_no_ace {
+            let max_with_dot = MAX_NAME_LEN.saturating_add(1);
+            if v.len() > max_with_dot || (v.len() == max_with_dot && !v.ends_with('.')) {
+                return Err(de::Error::custom(NameError::TooLong));
+            }
+            if v.bytes().any(|b| b.is_ascii_uppercase()) {
+                let mut lower = [0u8; MAX_NAME_LEN + 1];
+                if let Some(dst) = lower.get_mut(..v.len()) {
+                    for (d, &s) in dst.iter_mut().zip(v.as_bytes()) {
+                        *d = s.to_ascii_lowercase();
+                    }
+                }
+                let s =
+                    std::str::from_utf8(lower.get(..v.len()).unwrap_or(&[])).map_err(de::Error::custom)?;
+                let norm = RuleName::parse_cow(s).map_err(de::Error::custom)?;
+                let need = varint_len(norm.len()).saturating_add(norm.len());
+                reserve_charged(&mut self.out.bytes, need, self.budget)?;
+                put_str(&mut self.out.bytes, &norm);
+                self.out.count = self.out.count.saturating_add(1);
+                return Ok(());
+            }
+            let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;
+            let need = varint_len(norm.len()).saturating_add(norm.len());
+            reserve_charged(&mut self.out.bytes, need, self.budget)?;
+            put_str(&mut self.out.bytes, &norm);
+            self.out.count = self.out.count.saturating_add(1);
+            return Ok(());
+        }
+        let temp_charge = alloc_bytes(v.len().saturating_mul(2).max(512));
+        self.budget.charge::<E>(temp_charge)?;
+        let res = (|| -> Result<(), E> {
+            let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;
+            let need = varint_len(norm.len()).saturating_add(norm.len());
+            reserve_charged(&mut self.out.bytes, need, self.budget)?;
+            put_str(&mut self.out.bytes, &norm);
+            self.out.count = self.out.count.saturating_add(1);
+            Ok(())
+        })();
+        self.budget.refund(temp_charge);
+        res
     }
 }
 
@@ -2200,12 +2390,26 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
         if self.scratch.entities_count > 0 {
             mask |= SUPP_ENTITIES;
         }
-        let need = 32usize
-            .saturating_add(self.scratch.dnstype_perm.len().saturating_mul(2))
-            .saturating_add(self.scratch.dnstype_rest.len().saturating_mul(2))
-            .saturating_add(self.scratch.denyallow.bytes.len())
-            .saturating_add(self.scratch.entities_bytes.len());
-        reserve_charged(self.out, need, b)?;
+        let mut exact = 1usize; // mask
+        if mask & SUPP_DNSTYPE != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.scratch.dnstype_perm.len()))
+                .saturating_add(varint_len(self.scratch.dnstype_rest.len()))
+                .saturating_add(self.scratch.dnstype_perm.len().saturating_mul(2))
+                .saturating_add(self.scratch.dnstype_rest.len().saturating_mul(2));
+        }
+        if mask & SUPP_DENYALLOW != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.scratch.denyallow.count))
+                .saturating_add(self.scratch.denyallow.bytes.len());
+        }
+        if mask & SUPP_ENTITIES != 0 {
+            exact = exact
+                .saturating_add(varint_len(self.scratch.entities_count))
+                .saturating_add(self.scratch.entities_bytes.len());
+        }
+        reserve_charged(self.out, exact, b)?;
+        let start_len = self.out.len();
         self.out.push(mask);
         if mask & SUPP_DNSTYPE != 0 {
             put_varint(self.out, self.scratch.dnstype_perm.len());
@@ -2225,6 +2429,7 @@ impl<'de> Visitor<'de> for SuppItemSeed<'_, '_> {
             put_varint(self.out, self.scratch.entities_count);
             self.out.extend_from_slice(&self.scratch.entities_bytes);
         }
+        debug_assert_eq!(self.out.len().saturating_sub(start_len), exact);
         Ok(unexp)
     }
 }

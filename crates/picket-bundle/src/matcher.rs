@@ -896,6 +896,16 @@ impl Bundle {
         }
     }
 
+    /// The bytes held only by the activation layer and/or union's retained version together:
+    /// what the config swap gives back when both drop at once (#153 §3.2, §3.5, §5.2).
+    pub fn transient_bytes(&self) -> usize {
+        if self.layer.is_empty() && self.previous.is_none() {
+            return 0;
+        }
+        self.memory_usage()
+            .saturating_sub(self.without_overrides().without_previous().memory_usage())
+    }
+
     /// The bundle id.
     pub fn name(&self) -> &str {
         &self.name

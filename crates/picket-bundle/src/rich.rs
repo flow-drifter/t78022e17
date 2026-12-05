@@ -53,13 +53,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::entity::{EntityTable, MAX_ENTITIES_PER_BUNDLE, trie_memory_usage};
-use picket_rules::mem::{alloc_bytes, vec_bytes};
-use picket_rules::modifiers::{NameSemantics, QueryCtx};
+use picket_rules::entity::{EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, trie_memory_usage};
+use picket_rules::mem::{alloc_bytes, hash_map_bytes, string_bytes, vec_bytes};
+use picket_rules::modifiers::{ClientCond, DnsTypeCond, NameSemantics, QueryCtx, TagCond};
+use picket_rules::name::RuleName;
 use picket_rules::order::MatchOrder;
 use picket_rules::psl::PublicSuffixTrie;
-use picket_rules::rewrite::DnsRewrite;
-use picket_rules::rule::RichRule;
+use picket_rules::rewrite::{DnsRewrite, RewriteValue};
+use picket_rules::rule::{RichRule, Suppressor};
 use serde::Serialize;
 use smallvec::SmallVec;
 
@@ -146,6 +147,92 @@ pub struct RichBuilder {
     free_sets: BTreeSet<u32>,
 }
 
+/// Heap bytes owned exclusively by one materialized [`RichRule`] (excluding shared entity tries
+/// already charged in [`EntityTable`]).
+fn rich_rule_heap_bytes(r: &RichRule) -> usize {
+    fn dnstype_bytes(c: &DnsTypeCond) -> usize {
+        vec_bytes::<u16>(c.permitted.capacity()).saturating_add(vec_bytes::<u16>(c.restricted.capacity()))
+    }
+    fn str_vec_bytes(v: &[String], cap: usize) -> usize {
+        v.iter().fold(vec_bytes::<String>(cap), |acc, s| {
+            acc.saturating_add(string_bytes(s, s.capacity()))
+        })
+    }
+    fn client_bytes(c: &ClientCond) -> usize {
+        str_vec_bytes(&c.permitted.names, c.permitted.names.capacity())
+            .saturating_add(str_vec_bytes(&c.permitted.nets, c.permitted.nets.capacity()))
+            .saturating_add(str_vec_bytes(&c.restricted.names, c.restricted.names.capacity()))
+            .saturating_add(str_vec_bytes(&c.restricted.nets, c.restricted.nets.capacity()))
+    }
+    fn tag_bytes(c: &TagCond) -> usize {
+        str_vec_bytes(&c.permitted, c.permitted.capacity())
+            .saturating_add(str_vec_bytes(&c.restricted, c.restricted.capacity()))
+    }
+    fn denyallow_bytes(v: &[RuleName], cap: usize) -> usize {
+        v.iter().fold(vec_bytes::<RuleName>(cap), |acc, n| {
+            acc.saturating_add(string_bytes(n.as_str(), n.as_str().len()))
+        })
+    }
+    fn entities_bytes(v: &[EntityExpansion], cap: usize) -> usize {
+        v.iter().fold(vec_bytes::<EntityExpansion>(cap), |acc, e| {
+            acc.saturating_add(string_bytes(&e.prefix, e.prefix.capacity()))
+        })
+    }
+    fn rewrite_bytes(rw: &DnsRewrite) -> usize {
+        let mut total = rw.cname.as_ref().map_or(0, |c| string_bytes(c, c.capacity()));
+        if let Some(val) = &rw.value {
+            total = total.saturating_add(match val {
+                RewriteValue::Ip(_) => 0,
+                RewriteValue::Text(s) | RewriteValue::Ptr(s) => string_bytes(s, s.capacity()),
+                RewriteValue::Mx { exchange, .. } => string_bytes(exchange, exchange.capacity()),
+                RewriteValue::Srv { target, .. } => string_bytes(target, target.capacity()),
+                RewriteValue::Svcb { target, params, .. } => params.iter().fold(
+                    string_bytes(target, target.capacity())
+                        .saturating_add(vec_bytes::<(String, String)>(params.capacity())),
+                    |acc, (k, v)| {
+                        acc.saturating_add(string_bytes(k, k.capacity()))
+                            .saturating_add(string_bytes(v, v.capacity()))
+                    },
+                ),
+            });
+        }
+        total
+    }
+
+    let mut total = 0usize;
+    if let Some(c) = &r.dnstype {
+        total = total.saturating_add(dnstype_bytes(c));
+    }
+    if let Some(c) = &r.client {
+        total = total.saturating_add(client_bytes(c));
+    }
+    if let Some(c) = &r.ctag {
+        total = total.saturating_add(tag_bytes(c));
+    }
+    total = total
+        .saturating_add(denyallow_bytes(&r.denyallow, r.denyallow.capacity()))
+        .saturating_add(entities_bytes(
+            &r.denyallow_entities,
+            r.denyallow_entities.capacity(),
+        ));
+    if let Some(rw) = &r.dnsrewrite {
+        total = total.saturating_add(rewrite_bytes(rw));
+    }
+    total = total.saturating_add(vec_bytes::<Suppressor>(r.unless.capacity()));
+    for s in &r.unless {
+        if let Some(c) = &s.dnstype {
+            total = total.saturating_add(dnstype_bytes(c));
+        }
+        total = total
+            .saturating_add(denyallow_bytes(&s.denyallow, s.denyallow.capacity()))
+            .saturating_add(entities_bytes(
+                &s.denyallow_entities,
+                s.denyallow_entities.capacity(),
+            ));
+    }
+    total
+}
+
 impl RichBuilder {
     /// A builder for a whole-bundle build, where every part is rebuilt in the same head (a new
     /// bundle, or a format change): indices start from zero.
@@ -159,6 +246,12 @@ impl RichBuilder {
     /// [`RichBuilder::retain_sets`]) are reused before the arrays grow.
     pub fn from_previous(data: &[u8]) -> Result<RichBuilder, RichError> {
         let out = parse::load(data, MAX_RICH_MEMORY, None, true)?;
+        let budget = out.budget;
+        let charge = |bytes: usize| {
+            budget
+                .charge::<serde_json::Error>(bytes)
+                .map_err(|_| RichError::Limits)
+        };
         let entities = out.table.unwrap_or_default();
         let seg = out.segment;
         let mut b = RichBuilder {
@@ -167,32 +260,100 @@ impl RichBuilder {
         };
         // A reclaimed rule slot is an empty rule no set names (an empty rule a set does name keeps
         // its slot, so reuse can't change that set).
-        let mut named: BTreeSet<u32> = BTreeSet::new();
+        let rule_count = seg.rule_count();
+        let named_bytes = vec_bytes::<bool>(rule_count);
+        charge(named_bytes)?;
+        let mut named = Vec::new();
+        named.reserve_exact(rule_count);
+        named.resize(rule_count, false);
         for s_idx in 0..seg.set_count() {
             let s_u32 = u32::try_from(s_idx).unwrap_or(u32::MAX);
-            named.extend(seg.set(s_u32).iter().copied());
+            for &r_idx in seg.set(s_u32) {
+                if let Some(slot) = usize::try_from(r_idx).ok().and_then(|i| named.get_mut(i)) {
+                    *slot = true;
+                }
+            }
         }
         // Linked rules, so a rule the compiler interns again (entities expanded) compares equal.
-        for i in 0..seg.rule_count() {
+        charge(vec_bytes::<RichRule>(rule_count))?;
+        b.rules.reserve_exact(rule_count);
+        let mut rule_map_charged = 0usize;
+        for i in 0..rule_count {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            let r = seg
-                .rule(idx)
-                .and_then(|rr| rr.to_rich_rule_with_table(&b.entities))
+            let rr = seg.rule(idx);
+            let pre_est = rr.map_or(0, |v| v.bytes.len());
+            charge(pre_est)?;
+            let r = rr
+                .and_then(|v| v.to_rich_rule_with_table(&b.entities))
                 .unwrap_or_default();
-            if r == RichRule::default() && !named.contains(&idx) {
-                b.free_rules.insert(idx);
+            let heap = rich_rule_heap_bytes(&r);
+            if heap > pre_est {
+                charge(heap.saturating_sub(pre_est))?;
             } else {
-                b.rule_index.entry(r.clone()).or_insert(idx);
+                budget.refund(pre_est.saturating_sub(heap));
+            }
+            let is_named = named.get(i).copied().unwrap_or(false);
+            if r == RichRule::default() && !is_named {
+                charge(8)?;
+                b.free_rules.insert(idx);
+            } else if !b.rule_index.contains_key(&r) {
+                charge(heap)?;
+                let next_map = parse::projected_hash_map_bytes(&b.rule_index, true);
+                if next_map > rule_map_charged {
+                    charge(next_map)?;
+                    budget.refund(rule_map_charged);
+                    rule_map_charged = next_map;
+                }
+                b.rule_index.insert(r.clone(), idx);
+                let actual_map = hash_map_bytes(&b.rule_index);
+                if actual_map > rule_map_charged {
+                    charge(actual_map.saturating_sub(rule_map_charged))?;
+                    rule_map_charged = actual_map;
+                } else {
+                    budget.refund(rule_map_charged.saturating_sub(actual_map));
+                    rule_map_charged = actual_map;
+                }
             }
             b.rules.push(r);
         }
-        for i in 0..seg.set_count() {
+        drop(named);
+        budget.refund(named_bytes);
+
+        let set_count = seg.set_count();
+        charge(vec_bytes::<Vec<u32>>(set_count))?;
+        b.sets.reserve_exact(set_count);
+        let mut set_map_charged = 0usize;
+        for i in 0..set_count {
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
-            let s = seg.set(idx).to_vec();
+            let slice = seg.set(idx);
+            let s_bytes = vec_bytes::<u32>(slice.len());
+            charge(s_bytes)?;
+            let mut s = Vec::new();
+            s.reserve_exact(slice.len());
+            s.extend_from_slice(slice);
             if s.is_empty() {
+                charge(8)?;
                 b.free_sets.insert(idx);
-            } else {
-                b.set_index.entry(s.clone()).or_insert(idx);
+            } else if !b.set_index.contains_key(&s) {
+                charge(s_bytes)?;
+                let next_map = parse::projected_hash_map_bytes(&b.set_index, true);
+                if next_map > set_map_charged {
+                    charge(next_map)?;
+                    budget.refund(set_map_charged);
+                    set_map_charged = next_map;
+                }
+                let mut cloned = Vec::new();
+                cloned.reserve_exact(s.len());
+                cloned.extend_from_slice(&s);
+                b.set_index.insert(cloned, idx);
+                let actual_map = hash_map_bytes(&b.set_index);
+                if actual_map > set_map_charged {
+                    charge(actual_map.saturating_sub(set_map_charged))?;
+                    set_map_charged = actual_map;
+                } else {
+                    budget.refund(set_map_charged.saturating_sub(actual_map));
+                    set_map_charged = actual_map;
+                }
             }
             b.sets.push(s);
         }
@@ -324,10 +485,11 @@ impl RichBuilder {
         if b.len() > MAX_RICH_BYTES {
             return Err(RichError::TooLarge);
         }
-        // Parsed with retained rules under the same budget so any segment the writer accepts can
-        // both load on the edge and seed the next incremental `RichBuilder::from_previous` build
-        // within `MAX_RICH_MEMORY` (review round 2, CR1).
-        let _ = parse::load(&b, MAX_RICH_MEMORY, None, true)?;
+        // Verified via `RichBuilder::from_previous` (which enforces `MAX_RICH_MEMORY` across both
+        // the parsed segment + `EntityTable` and the materialized builder maps) so any segment the
+        // writer accepts can load on the edge and seed the next incremental build (review round 2,
+        // CR1).
+        let _ = RichBuilder::from_previous(&b)?;
         Ok(b)
     }
 }
@@ -1085,5 +1247,84 @@ mod tests {
         assert!(o1.conditions_match(com_labels, "google.com", &ctx_plain, NameSemantics::Labels));
         let other_labels: &[&[u8]] = &[b"other", b"net"];
         assert!(!o1.conditions_match(other_labels, "other.net", &ctx_plain, NameSemantics::Labels));
+    }
+
+    #[test]
+    fn entity_cache_metadata_never_exceeds_cap() {
+        let cache = EntityCache::new();
+        let mut live = Vec::new();
+        for i in 0..400usize {
+            let prefix = format!("ent{i:04}");
+            let rule = format!("s{i:04}.example");
+            let json = format!(
+                r#"{{"format":1,"entities":[{{"prefix":"{prefix}","rules":[{{"rule":"{rule}","icann":true}}]}}],"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"{prefix}"}}]}}],"sets":[[0]]}}"#
+            );
+            let seg = RichSegment::from_bytes_within_cached(json.as_bytes(), MAX_RICH_MEMORY, Some(&cache))
+                .unwrap();
+            assert!(
+                cache.metadata_bytes() <= 64 * 1024,
+                "cache metadata {} exceeded 64 KiB cap at iter {i}",
+                cache.metadata_bytes()
+            );
+            live.push(seg);
+        }
+        drop(live);
+        // Trigger prune on next insert; stale maps shrink back down.
+        let one = br#"{"format":1,"entities":[{"prefix":"last","rules":[{"rule":"com","icann":true}]}],"rules":[{"flags":1,"denyallow_entities":[{"prefix":"last"}]}],"sets":[[0]]}"#;
+        let _seg = RichSegment::from_bytes_within_cached(one, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+        assert!(cache.metadata_bytes() <= 4096);
+    }
+
+    #[test]
+    fn warm_raw_section_tail_handles_variants_and_rejections() {
+        let cache = EntityCache::new();
+        let ent = r#"[{"prefix":"google","rules":[{"rule":"com","icann":true}]}]"#;
+        let seed = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"google"}}]}}],"sets":[[0]]}}"#
+        );
+        let held =
+            RichSegment::from_bytes_within_cached(seed.as_bytes(), MAX_RICH_MEMORY, Some(&cache)).unwrap();
+
+        // Valid tail with unknown primitive/object fields and empty rules/sets.
+        let valid_variants = [
+            format!(r#"{{"format":1,"entities":{ent}}}"#),
+            format!(
+                r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"google"}}]}}],"extra_num":123,"extra_bool":true,"extra_null":null,"extra_obj":{{"a":[1,2]}},"sets":[[0]]}}"#
+            ),
+            format!(
+                r#"{{"format":1,"entities":{ent},"sets":[],"rules":[{{"flags":1,"denyallow":["UPPER.EXAMPLE."],"denyallow_entities":[{{"prefix":"google"}}]}}]}}"#
+            ),
+        ];
+        for v in &valid_variants {
+            let cold = RichSegment::from_bytes_within_cached(v.as_bytes(), MAX_RICH_MEMORY, None).unwrap();
+            let warm =
+                RichSegment::from_bytes_within_cached(v.as_bytes(), MAX_RICH_MEMORY, Some(&cache)).unwrap();
+            assert_eq!(cold.rule_count(), warm.rule_count());
+            assert_eq!(cold.set_count(), warm.set_count());
+            assert_eq!(cold.memory_usage(), warm.memory_usage());
+        }
+
+        // Malformed / duplicate-field tails must be rejected just like cold parse.
+        let invalid_variants = [
+            format!(r#"{{"format":1,"entities":{ent},}}"#),
+            format!(r#"{{"format":1,"entities":{ent}}} trailing"#),
+            format!(r#"{{"format":1,"entities":{ent},"rules":[],"entities":[]}}"#),
+            format!(r#"{{"format":1,"entities":{ent},"rules":[],"format":1}}"#),
+            format!(
+                r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow":["{}"]}}]}}"#,
+                "A".repeat(400)
+            ),
+        ];
+        for v in &invalid_variants {
+            assert!(
+                RichSegment::from_bytes_within_cached(v.as_bytes(), MAX_RICH_MEMORY, None).is_err(),
+                "cold should reject {v}"
+            );
+            assert!(
+                RichSegment::from_bytes_within_cached(v.as_bytes(), MAX_RICH_MEMORY, Some(&cache)).is_err(),
+                "warm should reject {v}"
+            );
+        }
+        drop(held);
     }
 }

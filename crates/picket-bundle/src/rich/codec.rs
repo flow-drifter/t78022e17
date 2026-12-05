@@ -66,6 +66,15 @@ pub(super) struct EntitySlot {
     pub(super) list: Arc<PublicSuffixTrie>,
 }
 
+pub(super) fn varint_len(mut v: usize) -> usize {
+    let mut n = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        n = n.saturating_add(1);
+    }
+    n
+}
+
 pub(super) fn put_varint(out: &mut Vec<u8>, mut v: usize) {
     loop {
         let low = u8::try_from(v & 0x7f).unwrap_or(0);
@@ -84,7 +93,7 @@ pub(super) fn put_str(out: &mut Vec<u8>, s: &str) {
 }
 
 pub(super) fn encoded_dnsrewrite_len(rw: &DnsRewrite) -> usize {
-    let str_len = |s: &str| 10usize.saturating_add(s.len());
+    let str_len = |s: &str| varint_len(s.len()).saturating_add(s.len());
     let mut n = 5usize; // rcode (2) + rrtype (2) + flags (1)
     n = n.saturating_add(match &rw.value {
         None => 0,
@@ -95,7 +104,9 @@ pub(super) fn encoded_dnsrewrite_len(rw: &DnsRewrite) -> usize {
         Some(RewriteValue::Mx { exchange, .. }) => 2usize.saturating_add(str_len(exchange)),
         Some(RewriteValue::Srv { target, .. }) => 6usize.saturating_add(str_len(target)),
         Some(RewriteValue::Svcb { target, params, .. }) => {
-            let mut m = 2usize.saturating_add(str_len(target)).saturating_add(10);
+            let mut m = 2usize
+                .saturating_add(str_len(target))
+                .saturating_add(varint_len(params.len()));
             for (k, v) in params {
                 m = m.saturating_add(str_len(k)).saturating_add(str_len(v));
             }

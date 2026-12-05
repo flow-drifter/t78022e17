@@ -838,15 +838,15 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 
 /// The format-6 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
-    ("block 1", "e1c4ffe1a5f9bd47caabcd1653c2b7390a10efd400c1f3fbb514bc9fec7dc9d7"),
+    ("block 1", "39b9aac93ef7edfc6a9bce9bc693b9bb35d7d1caa470c4875b5c46d81a63370f"),
     ("allow 1", "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d"),
-    ("block 2", "c16eb41512658cc084f1703d11f5b5c53542549cb7aca1c1f152bb5e65a2ff9d"),
-    ("block 3", "c9826ff9b948430f94efec82f0410c0e43a235b62859c6133376d5833905ef1a"),
-    ("block 4", "415fd94718f8bd4a73737b4e7faebf9f17609964a0a871e51bf464e7d8441ef7"),
-    ("block 5", "3e7e44ea481a3292743e81209033c8aec0089972ddfa2fedc5c9cb5313c7f200"),
-    ("block 6", "d2c54158ad22529a0bb086470b54d0342b0a51fab71789eb069fc60bd0834e0d"),
-    ("block 7", "131d1c0ae9ba68cd37c4bcceeb7fd52ef8a0f1054d58c74c7d1f11bc9c6b3e2d"),
-    ("block 8", "656219d3fde8a6f103bb3bd46955c3f95388852cb564c8c05e6ad7c8177ee4b6"),
+    ("block 2", "204a2b51a2bab8a1a062dde5b23f3273e86241afc70e53bf1e8de8e31a399deb"),
+    ("block 3", "c843794c5e06cb03575a31eb3cb873705531a108a463da1dfd4eb38d896f944b"),
+    ("block 4", "f442a7a5b4f2c7e7731f9594e336d1c37d5338e4778f76b5431d4f364623cb04"),
+    ("block 5", "34f9207b45ba7f6134c58f24db175eb79c3604e14ef3572b20314d8d19a57868"),
+    ("block 6", "297b8ad7c7e661080bf5a3c8d4fcfcbbabf0476e6dbb83137f8bc7c8f0673394"),
+    ("block 7", "dc6f72ebbd2f9cdff52f265442bf8f9d7f5d4123ff2d1c52381d1b1bbd394f23"),
+    ("block 8", "29d5fc4010e3bd27303c6185033202421944a6829455857fa43cbaad58ab9a9e"),
     ("allow 8", "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0"),
 ];
 

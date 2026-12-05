@@ -55,6 +55,9 @@ impl RuleName {
         if text.is_empty() {
             return Err(NameError::Empty);
         }
+        if text.is_ascii() && text.len() > MAX_NAME_LEN {
+            return Err(NameError::TooLong);
+        }
         let ascii = crate::hostname::ascii(text, false)?;
         if ascii.bytes().any(|b| b.is_ascii_uppercase()) {
             let mut owned = ascii.into_owned();

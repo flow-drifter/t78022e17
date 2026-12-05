@@ -1993,7 +1993,7 @@ impl BundleManager {
         shared: bool,
     ) -> Result<(), StepError> {
         // A layer and a union's retained version are in the peak only (#153 §3.2, §3.5).
-        let transient = candidate.layer_bytes().saturating_add(candidate.previous_bytes());
+        let transient = candidate.transient_bytes();
         let cold_ok = store::cold_root(edge).is_some();
         self.fit_bytes(
             edge,
@@ -2020,7 +2020,7 @@ impl BundleManager {
         let replaced = serving.map_or(0, |s| {
             Bundle::memory_of([&*s, candidate]).saturating_sub(candidate.memory_usage())
         });
-        let transient = candidate.layer_bytes().saturating_add(candidate.previous_bytes());
+        let transient = candidate.transient_bytes();
         let cold_ok = store::cold_root(edge).is_some();
         self.fit_bytes(
             edge,
@@ -2156,10 +2156,7 @@ impl BundleManager {
                     }
                 } else if cfg.bundles.contains_key(&**k) {
                     // A layer and a retained version are in the peak only (#153 §3.2, §3.5).
-                    total = total.saturating_add(
-                        m.saturating_sub(b.layer_bytes())
-                            .saturating_sub(b.previous_bytes()),
-                    );
+                    total = total.saturating_add(m.saturating_sub(b.transient_bytes()));
                     ov = ov.saturating_add(self.target_overlays(cfg, k, b, cold_ok));
                     peak = peak.saturating_add(m);
                 } else {
@@ -2934,7 +2931,7 @@ impl BundleManager {
                 dropped_layers.push((
                     b.layer().iter().map(OverridesPart::weak).collect(),
                     b.previous().map(Arc::downgrade),
-                    b.layer_bytes().saturating_add(b.previous_bytes()),
+                    b.transient_bytes(),
                 ));
                 *b = Arc::new(b.without_overrides().without_previous());
                 (Arc::clone(k), b.versions())
@@ -5334,7 +5331,7 @@ impl BundleManager {
                     if beside {
                         self.fit_staged(edge, cfg, bundle, &b).await
                     } else {
-                        let transient = b.layer_bytes().saturating_add(b.previous_bytes());
+                        let transient = b.transient_bytes();
                         self.fit_bytes(
                             edge,
                             cfg,

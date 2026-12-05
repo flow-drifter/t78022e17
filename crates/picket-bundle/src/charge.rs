@@ -66,11 +66,6 @@ impl Budget {
     pub fn peak(&self) -> usize {
         self.peak.get()
     }
-
-    /// Maximum bytes this parse may hold at once.
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
 }
 
 /// The capacity std's `Vec` ends with after `n` pushes from empty with no size hint (doubling from
@@ -371,6 +366,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Wrap<'_, V> {
             charge: self.mode.elements,
             n: 0,
             size: 0,
+            charged_cap_bytes: 0,
         })
     }
 
@@ -390,13 +386,14 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Wrap<'_, V> {
     }
 }
 
-/// A sequence whose elements (and the `Vec` capacity they grow) are charged.
+/// A sequence whose elements (and the `Vec` capacity they grow) are charged as capacity grows.
 struct Seq<'b, A> {
     inner: A,
     budget: &'b Budget,
     charge: bool,
     n: usize,
     size: usize,
+    charged_cap_bytes: usize,
 }
 
 impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Seq<'_, A> {
@@ -407,20 +404,18 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Seq<'_, A> {
             inner: seed,
             budget: self.budget,
         })?;
-        if self.charge {
-            match &got {
-                Some(_) => {
-                    self.size = std::mem::size_of::<T::Value>();
-                    self.n = self.n.saturating_add(1);
-                    self.budget.charge::<A::Error>(self.size)?;
-                }
-                None => {
-                    // The buffer as the allocator takes it, past the elements charged one by one.
-                    let cap = grown_capacity(self.n, self.size);
-                    let buffer = alloc_bytes(cap.saturating_mul(self.size));
-                    self.budget
-                        .charge::<A::Error>(buffer.saturating_sub(self.n.saturating_mul(self.size)))?;
-                }
+        if self.charge && got.is_some() {
+            self.size = std::mem::size_of::<T::Value>();
+            self.n = self.n.saturating_add(1);
+            let next_cap = grown_capacity(self.n, self.size);
+            let next_bytes = alloc_bytes(next_cap.saturating_mul(self.size));
+            if next_bytes > self.charged_cap_bytes {
+                let prev = self.charged_cap_bytes;
+                // Charge the full new buffer before refunding the previous one so peak accounts for
+                // both the spare capacity jump and the realloc overlap immediately.
+                self.budget.charge::<A::Error>(next_bytes)?;
+                self.budget.refund(prev);
+                self.charged_cap_bytes = next_bytes;
             }
         }
         Ok(got)

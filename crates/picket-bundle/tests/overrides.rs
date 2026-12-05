@@ -800,4 +800,24 @@ fn a_retained_version_counts_only_what_it_no_longer_shares() {
     );
     assert_eq!(bundle_decision(&union, &pages, &b).outcome, Outcome::None);
     assert_eq!(n.previous_bytes(), 0);
+    assert_eq!(n.transient_bytes(), 0);
+    assert_eq!(union.transient_bytes(), union.previous_bytes());
+}
+
+#[test]
+fn transient_bytes_counts_shared_layer_and_previous_accurately() {
+    let old = built(&["||a.example^", "@@||ok.a.example^"]);
+    let (base, _) = load(&old.head, &old.blobs);
+    let ov = overrides(&old).expect("load overrides");
+
+    let layered = base
+        .with_layer_of(&old.head, id(&old), vec![ov])
+        .expect("attach layer");
+    // Retain `layered` as `previous` on a bundle that also carries the exact same `OverridesPart`
+    // in its own layer: removing only one leaves the shared `OverridesPart` live in the other,
+    // while removing both at config swap frees it.
+    let both = layered.with_previous(Arc::new(layered.clone()));
+    let expected = both.memory_usage() - both.without_overrides().without_previous().memory_usage();
+    assert!(expected > 0);
+    assert_eq!(both.transient_bytes(), expected);
 }
