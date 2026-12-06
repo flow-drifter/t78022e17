@@ -1119,9 +1119,13 @@ async fn finish_feeds(
             Ok(CheckOutcome::Unchanged {
                 state: new_state,
                 observed,
+                file,
                 bytes,
                 method,
             }) => {
+                if let Some(file) = file {
+                    repair_retained_blob(&fc, file).await?;
+                }
                 let times = checked_times(&observed, before.st.last_ok_at, now_done);
                 let new_last = match (&before.st.last, new_state) {
                     (Some(l), Some(s)) => Some(LastRun {
@@ -1407,6 +1411,63 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
     }
 }
 
+/// Repairs a missing or corrupted retained blob when a check downloaded identical content
+/// (`CheckOutcome::Unchanged { file: Some(..) }` or `on_changed` with `identical == true`).
+/// Avoids compression and DB write locking when the stored file already verifies intact.
+async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool> {
+    let state = fc.state;
+    let b3 = file.blake3().to_string();
+    let size = file.size();
+    let data_dir = state.data_dir.clone();
+    let b3_check = b3.clone();
+    let existing =
+        tokio::task::spawn_blocking(move || crate::blobs::inspect_text(&data_dir, &b3_check, Some(size)))
+            .await
+            .context("checking retained feed blob stopped")??;
+    if existing.is_valid() {
+        return Ok(false);
+    }
+    let mut file = if existing == crate::blobs::ExistingText::CorruptPlain {
+        file
+    } else {
+        file.compressed().await?
+    };
+    let feed = fc.feed().to_string();
+    let sgen = fc.source_gen;
+    let data_dir = state.data_dir.clone();
+    let b3_write = b3.clone();
+    let repaired = state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            if !store::source_current(&tx, &feed, sgen)? {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            // Only repair a blob that is still registered in the blob store; never drop an
+            // unregistered file if retention already collected the row.
+            if crate::blobs::info(&tx, &b3_write)?.is_none() {
+                return Ok(false);
+            }
+            crate::blobs::store_staged(&data_dir, &mut file)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await?;
+    if repaired {
+        tracing::warn!(
+            feed = %fc.feed(),
+            blob = %b3,
+            "repaired a damaged retained feed blob from a fresh download"
+        );
+        let reg = state.entries.registry();
+        if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
+            state.feeds.want_rebuild(state, fc.feed());
+            reg.notify_damage();
+        }
+    }
+    Ok(repaired)
+}
+
 async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let state = fc.state;
     let feed = fc.feed().to_string();
@@ -1422,13 +1483,14 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     if identical {
         // The same blob as the newest run's: unchanged, but the file's state is kept (feeds.md
         // §3 step 3); a full download (the `! Expires:` floor counts from it). A first check
-        // whose bytes differ from `seen_blake3` still records its change.
+        // whose bytes differ from `seen_blake3` still records its change. If the retained blob on
+        // disk is missing or corrupt, repair it before dropping the staged file.
         let seen = Seen {
             blob: Some(b3.clone()),
             version: Some(c.version.clone()),
             full: true,
         };
-        drop(c.file);
+        let _repaired = repair_retained_blob(fc, c.file).await?;
         let f = feed.clone();
         let b = b3.clone();
         let sgen = fc.source_gen;

@@ -405,6 +405,7 @@ impl Module {
             return CheckOutcome::Unchanged {
                 state: Some(state_json),
                 observed: vec![],
+                file: Some(full.file),
                 bytes,
                 method,
             };
@@ -509,6 +510,7 @@ impl Module {
                 Ok(Transfer::File(CheckOutcome::Unchanged {
                     state: None,
                     observed: vec![],
+                    file: None,
                     bytes: HEAD_COST,
                     method,
                 }))
@@ -587,6 +589,7 @@ impl Module {
                                 return Ok(Transfer::File(CheckOutcome::Unchanged {
                                     state: None,
                                     observed: vec![],
+                                    file: None,
                                     bytes: head.len() as u64 + HEAD_COST,
                                     method: "range",
                                 }));

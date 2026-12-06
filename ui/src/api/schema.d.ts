@@ -4590,7 +4590,7 @@ export interface components {
         Error: {
             error: {
                 code: string;
-                /** @description What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; a feed provider save's `conflict` {feeds}. */
+                /** @description What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; `file_unreadable` {version, saved_at, size}; a feed provider save's `conflict` {feeds}. */
                 details?: {
                     [key: string]: unknown;
                 };
@@ -13891,6 +13891,15 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
+            /** @description `file_unreadable`: the stored file failed verification or could not be read; `details` carries `{version, saved_at, size}` for a full replacement with `base_version`. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description Error */
             default: {
                 headers: {

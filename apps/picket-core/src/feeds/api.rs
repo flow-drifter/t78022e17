@@ -852,7 +852,35 @@ async fn schedule_view(
     }))
 }
 
-/// `GET feeds/{id}/file`: `{version, saved_at, size, content}`, streamed from the blob.
+fn file_read_error(info: &manual::FileInfo, e: &std::io::Error) -> ApiError {
+    let is_digest = e
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::blobs::DigestMismatch>);
+    let is_corrupt = is_digest
+        || matches!(
+            e.kind(),
+            std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::NotFound
+        );
+    let message = if is_digest {
+        "the stored file failed its integrity check; replace it to recover"
+    } else if is_corrupt {
+        "the stored file is missing or damaged; replace it to recover"
+    } else {
+        "the stored file could not be read; try again or replace it to recover"
+    };
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "file_unreadable", message).with_details(
+        serde_json::json!({
+            "version": info.version,
+            "saved_at": crate::util::ts(&info.saved_at),
+            "size": info.size,
+        }),
+    )
+}
+
+/// `GET feeds/{id}/file`: `{version, saved_at, size, content}`, verified before streaming.
 async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) -> ApiResult<Response> {
     let def = def_of(&s, &id).await?;
     if !def.is_manual() {
@@ -863,6 +891,27 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     let info = manual::file_info(&s, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("the feed has no file yet"))?;
+    let (data_dir, blob, max) = (
+        s.data_dir.clone(),
+        info.blake3.clone(),
+        manual::caps(&s).0.max(info.size),
+    );
+    let mut verified =
+        match tokio::task::spawn_blocking(move || crate::blobs::open_verified_text(&data_dir, &blob, max))
+            .await
+            .map_err(|e| anyhow::anyhow!("reading manual feed file stopped: {e}"))?
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!(
+                    feed = %id,
+                    version = %info.version,
+                    error = %e,
+                    "manual feed file failed verification or could not be read"
+                );
+                return Err(file_read_error(&info, &e));
+            }
+        };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",
@@ -870,29 +919,18 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         serde_json::to_string(&crate::util::ts(&info.saved_at)).unwrap_or_default(),
         info.size
     );
-    let (data_dir, blob) = (s.data_dir.clone(), info.blake3.clone());
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         if tx.blocking_send(Ok(Bytes::from(prefix))).is_err() {
             return;
         }
-        let mut f = match crate::blobs::open_text(&data_dir, &blob) {
-            Ok(f) => f,
-            Err(e) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort channel send; receiver may have dropped"
-                )]
-                let _ = tx.blocking_send(Err(e));
-                return;
-            }
-        };
         let mut buf = vec![0u8; 64 * 1024];
         let mut carry: Vec<u8> = Vec::new();
         loop {
-            let n = match f.read(&mut buf) {
+            let n = match verified.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -1418,7 +1456,11 @@ pub fn routes() -> Routes {
                 "A manual feed's file: {version, saved_at, size, content}",
                 "feeds",
             )
-            .ok_with(feed_file_schema),
+            .ok_with(feed_file_schema)
+            .err(
+                "500",
+                "`file_unreadable`: the stored file failed verification or could not be read; `details` carries `{version, saved_at, size}` for a full replacement with `base_version`.",
+            ),
             get_file,
         )
         .route(

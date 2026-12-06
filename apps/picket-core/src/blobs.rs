@@ -243,6 +243,155 @@ where
     Ok(Text::new(kind, b3))
 }
 
+/// State of an existing text blob on disk for content id `b3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExistingText {
+    /// Neither `<b3>.gz` nor `<b3>` exists.
+    Missing,
+    /// Preferred `<b3>.gz` exists and decodes cleanly with matching BLAKE3 digest.
+    ValidGz,
+    /// `<b3>.gz` is absent; legacy or shared plain `<b3>` exists and hashes to `b3`.
+    ValidPlain,
+    /// Preferred `<b3>.gz` exists but failed gzip decoding, size bound, or BLAKE3 verification.
+    CorruptGz,
+    /// `<b3>.gz` is absent; legacy or shared plain `<b3>` exists but failed size bound or BLAKE3 verification.
+    CorruptPlain,
+}
+
+impl ExistingText {
+    pub(crate) fn is_valid(self) -> bool {
+        matches!(self, Self::ValidGz | Self::ValidPlain)
+    }
+}
+
+fn is_text_corruption(e: &std::io::Error, gzip: bool) -> bool {
+    if e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
+    {
+        return true;
+    }
+    gzip && matches!(
+        e.kind(),
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn verify_text_file(
+    file: &mut std::fs::File,
+    gzip: bool,
+    b3: &str,
+    max_decoded: Option<u64>,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    if !gzip && let Some(limit) = max_decoded {
+        let meta = file.metadata()?;
+        if meta.is_file() && meta.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                DigestMismatch {
+                    expected: b3.to_string(),
+                    actual: String::new(),
+                },
+            ));
+        }
+    }
+    let kind = if gzip {
+        TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
+            std::io::BufReader::with_capacity(64 * 1024, file),
+        )))
+    } else {
+        TextKind::Plain(file)
+    };
+    let mut reader = Text::new(kind, b3);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if max_decoded.is_some_and(|limit| total > limit) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        DigestMismatch {
+                            expected: b3.to_string(),
+                            actual: String::new(),
+                        },
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Checks whether feed file `b3` already exists and verifies intact on disk, distinguishing
+/// intact files, missing files, corrupt gzip/plain files, and non-corruption I/O errors.
+pub(crate) fn inspect_text(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<ExistingText> {
+    let gz = gz_path(data_dir, b3)?;
+    match std::fs::File::open(&gz) {
+        Ok(mut f) => match verify_text_file(&mut f, true, b3, max_decoded) {
+            Ok(()) => return Ok(ExistingText::ValidGz),
+            Err(e) if is_text_corruption(&e, true) => return Ok(ExistingText::CorruptGz),
+            Err(e) => return Err(e.into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let plain = path(data_dir, b3)?;
+    match std::fs::File::open(&plain) {
+        Ok(mut f) => match verify_text_file(&mut f, false, b3, max_decoded) {
+            Ok(()) => Ok(ExistingText::ValidPlain),
+            Err(e) if is_text_corruption(&e, false) => Ok(ExistingText::CorruptPlain),
+            Err(e) => Err(e.into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExistingText::Missing),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn inspect_plain(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<bool> {
+    let plain = path(data_dir, b3)?;
+    match std::fs::File::open(&plain) {
+        Ok(mut f) => match verify_text_file(&mut f, false, b3, max_decoded) {
+            Ok(()) => Ok(true),
+            Err(e) if is_text_corruption(&e, false) => Ok(false),
+            Err(e) => Err(e.into()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Opens feed file `b3`, verifies its full decoded contents against its BLAKE3 object id (up to
+/// `max_decoded` bytes) on that single opened file descriptor, rewinds it to offset 0, and
+/// returns a verifying [`Text`] reader ready to stream.
+pub fn open_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> std::io::Result<Text> {
+    use std::io::{Seek, SeekFrom};
+    let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
+    let (mut file, gzip) = match std::fs::File::open(&gz) {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            std::fs::File::open(path(data_dir, b3).map_err(std::io::Error::other)?)?,
+            false,
+        ),
+        Err(e) => return Err(e),
+    };
+    verify_text_file(&mut file, gzip, b3, Some(max_decoded))?;
+    file.seek(SeekFrom::Start(0))?;
+    let kind = if gzip {
+        TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
+            std::io::BufReader::with_capacity(64 * 1024, file),
+        )))
+    } else {
+        TextKind::Plain(file)
+    };
+    Ok(Text::new(kind, b3))
+}
+
 /// Removes both forms of blob `b3` (its row is gone).
 pub fn remove(data_dir: &Path, b3: &str) {
     for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
@@ -280,31 +429,37 @@ pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
     place(gz, &gz_path(data_dir, b3)?)
 }
 
-/// Stores `bytes` (if new), registers it and adds one reference. Returns its BLAKE3.
+/// Stores `bytes` (if new or repairing a corrupted file), registers it and adds one reference.
+/// Returns its BLAKE3.
 pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
-    let text = is_text_kind(kind);
-    let have = if text {
-        try_has_text(data_dir, &b3)?
+    let expected_len = Some(bytes.len() as u64);
+    let write_target = if is_text_kind(kind) {
+        match inspect_text(data_dir, &b3, expected_len)? {
+            ExistingText::ValidGz | ExistingText::ValidPlain => None,
+            ExistingText::Missing | ExistingText::CorruptGz => Some((true, gz_path(data_dir, &b3)?)),
+            ExistingText::CorruptPlain => Some((false, path(data_dir, &b3)?)),
+        }
+    } else if inspect_plain(data_dir, &b3, expected_len)? {
+        None
     } else {
-        path(data_dir, &b3)?.try_exists()?
+        Some((false, path(data_dir, &b3)?))
     };
-    if !have {
+    if let Some((gzip, dst)) = write_target {
         // Written in staging/ (emptied at every start, README §2 Restarts), then renamed into
         // place, so a crash never leaves a partial file in the blob store.
         let staging = data_dir.join("staging");
         crate::util::ensure_dir(&staging)?;
         let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
-        if text {
+        if gzip {
             use std::io::Write;
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             enc.write_all(bytes)?;
             crate::util::write_private_new(&tmp, &enc.finish()?)?;
-            place(&tmp, &gz_path(data_dir, &b3)?)?;
         } else {
             crate::util::write_private_new(&tmp, bytes)?;
-            place(&tmp, &path(data_dir, &b3)?)?;
         }
+        place(&tmp, &dst)?;
     }
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
@@ -418,12 +573,20 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     result
 }
 
-/// [`copy_in`] for a feed file: the store gets its gzip form, unless it has the bytes already.
-/// Returns the text's size.
+/// [`copy_in`] for a feed file: the store gets its gzip form, unless an intact text blob already
+/// exists (a corrupted gzip or legacy plain blob is atomically replaced in place). Returns the
+/// text's size.
 pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
     use std::io::{Read, Write};
-    let dst = gz_path(data_dir, expected)?;
-    let have = try_has_text(data_dir, expected)?;
+    enum Out {
+        Skip,
+        Gz(
+            flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>,
+            PathBuf,
+        ),
+        Plain(std::io::BufWriter<std::fs::File>, PathBuf),
+    }
+    let existing = inspect_text(data_dir, expected, Some(max))?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -433,12 +596,19 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
     ));
     let result = (|| -> Result<u64> {
         let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-        let mut enc = match have {
-            true => None,
-            false => Some(flate2::write::GzEncoder::new(
+        let mut out = match existing {
+            ExistingText::ValidGz | ExistingText::ValidPlain => Out::Skip,
+            ExistingText::Missing | ExistingText::CorruptGz => Out::Gz(
+                flate2::write::GzEncoder::new(
+                    std::io::BufWriter::with_capacity(64 * 1024, create_private(&tmp)?),
+                    flate2::Compression::default(),
+                ),
+                gz_path(data_dir, expected)?,
+            ),
+            ExistingText::CorruptPlain => Out::Plain(
                 std::io::BufWriter::with_capacity(64 * 1024, create_private(&tmp)?),
-                flate2::Compression::default(),
-            )),
+                path(data_dir, expected)?,
+            ),
         };
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -453,21 +623,32 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
                 bail!("{} is larger than {max} bytes", src.display());
             }
             hasher.update(&buf[..n]);
-            if let Some(e) = enc.as_mut() {
-                e.write_all(&buf[..n])?;
+            match &mut out {
+                Out::Skip => {}
+                Out::Gz(e, _) => e.write_all(&buf[..n])?,
+                Out::Plain(w, _) => w.write_all(&buf[..n])?,
             }
         }
         if hasher.finalize().to_hex().as_str() != expected {
             bail!("{} changed while it was copied", src.display());
         }
-        if let Some(e) = enc {
-            let f = e
-                .finish()?
-                .into_inner()
-                .map_err(std::io::IntoInnerError::into_error)?;
-            f.sync_all()?;
-            drop(f);
-            place(&tmp, &dst)?;
+        match out {
+            Out::Skip => {}
+            Out::Gz(e, dst) => {
+                let f = e
+                    .finish()?
+                    .into_inner()
+                    .map_err(std::io::IntoInnerError::into_error)?;
+                f.sync_all()?;
+                drop(f);
+                place(&tmp, &dst)?;
+            }
+            Out::Plain(w, dst) => {
+                let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+                f.sync_all()?;
+                drop(f);
+                place(&tmp, &dst)?;
+            }
         }
         Ok(total)
     })();
@@ -874,15 +1055,25 @@ mod tests {
     }
 }
 
-/// Adopt a verified feed file in the same writer turn that registers its blob.
+/// Adopt a verified feed file in the same writer turn that registers its blob, replacing any
+/// existing gzip or legacy plain blob whose stored bytes fail validation.
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
-    file.publish(|id, path| {
-        if try_has_text(data_dir, id)? {
+    if !file.is_staged() {
+        return Ok(());
+    }
+    match inspect_text(data_dir, file.blake3(), Some(file.size()))? {
+        ExistingText::ValidGz | ExistingText::ValidPlain => {
+            file.discard();
             Ok(())
-        } else {
-            place_text(data_dir, id, path)
         }
-    })
+        ExistingText::Missing | ExistingText::CorruptGz => {
+            file.publish(|id, path| place_text(data_dir, id, path))
+        }
+        ExistingText::CorruptPlain => {
+            let dst = path(data_dir, file.blake3())?;
+            file.publish_plain(|plain| place(plain, &dst))
+        }
+    }
 }
 #[cfg(test)]
 mod staging_tests {
@@ -931,5 +1122,398 @@ mod staging_tests {
         let h = stage("||c.example^\n").compressed().await.unwrap();
         drop(h);
         assert_eq!(left(), 0, "a dropped file takes its gzip form along");
+    }
+
+    #[tokio::test]
+    async fn text_writers_skip_intact_and_repair_corrupt_gz_and_legacy_plain() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::MetadataExt;
+
+        let gzip = |bytes: &[u8], level: flate2::Compression| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), level);
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let stage = |bytes: &[u8]| {
+            let mut w = stage_sync_in(&staging, "f", 1 << 20).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
+        };
+        let read_text = |b3: &str| {
+            let mut s = String::new();
+            super::open_text(d.path(), b3)
+                .unwrap()
+                .read_to_string(&mut s)
+                .unwrap();
+            s
+        };
+
+        let good = "||good.example^\n".repeat(16);
+        let b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, good.as_bytes()).unwrap();
+        let gz = super::gz_path(d.path(), &b3).unwrap();
+        let src = d.path().join("good.txt");
+        std::fs::write(&src, &good).unwrap();
+
+        // Write a distinct valid gzip encoding (level 0) to detect any unnecessary rewrite.
+        let level0 = gzip(good.as_bytes(), flate2::Compression::none());
+        std::fs::write(&gz, &level0).unwrap();
+        let ino_before = std::fs::metadata(&gz).unwrap().ino();
+
+        let mut f = stage(good.as_bytes()).compressed().await.unwrap();
+        super::store_staged(d.path(), &mut f).unwrap();
+        assert_eq!(
+            super::put(&tx, d.path(), super::kind::DOWNLOAD, good.as_bytes()).unwrap(),
+            b3
+        );
+        assert_eq!(
+            super::copy_in_text(d.path(), &src, &b3, 1 << 20).unwrap(),
+            good.len() as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&gz).unwrap().ino(),
+            ino_before,
+            "intact .gz must not be rewritten"
+        );
+        assert_eq!(std::fs::read(&gz).unwrap(), level0);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+        // Corrupt preferred .gz in several ways and verify store_staged, put, and copy_in_text each repair it.
+        let mut trailing_garbage = gzip(good.as_bytes(), flate2::Compression::default());
+        trailing_garbage.extend_from_slice(b"trailing-garbage");
+        let corrupt_variants: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "digest_mismatch",
+                gzip(b"||tampered.example^\n", flate2::Compression::default()),
+            ),
+            ("bad_gzip_header", b"\x1f\x8b\x08\x00not-gzip".to_vec()),
+            (
+                "truncated_gzip",
+                gzip(good.as_bytes(), flate2::Compression::default())[..12].to_vec(),
+            ),
+            ("trailing_garbage", trailing_garbage),
+        ];
+
+        for (label, corrupt) in &corrupt_variants {
+            // 1. store_staged
+            std::fs::write(&gz, corrupt).unwrap();
+            let mut f = stage(good.as_bytes()).compressed().await.unwrap();
+            super::store_staged(d.path(), &mut f).unwrap();
+            assert_eq!(read_text(&b3), good, "store_staged should repair {label}");
+            assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+            // 2. put
+            std::fs::write(&gz, corrupt).unwrap();
+            assert_eq!(
+                super::put(&tx, d.path(), super::kind::DOWNLOAD, good.as_bytes()).unwrap(),
+                b3
+            );
+            assert_eq!(read_text(&b3), good, "put should repair {label}");
+            assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+            // 3. copy_in_text
+            std::fs::write(&gz, corrupt).unwrap();
+            assert_eq!(
+                super::copy_in_text(d.path(), &src, &b3, 1 << 20).unwrap(),
+                good.len() as u64
+            );
+            assert_eq!(read_text(&b3), good, "copy_in_text should repair {label}");
+            assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        }
+
+        // Legacy/shared plain blob (no .gz): intact stays plain without rewrite; corrupt plain is
+        // repaired in place so both open_text() and blobs::read() succeed.
+        let plain_text = "||legacy-plain.example^\n";
+        let pb3 = super::put(&tx, d.path(), super::kind::BUNDLE, plain_text.as_bytes()).unwrap();
+        let plain_path = super::path(d.path(), &pb3).unwrap();
+        let plain_gz = super::gz_path(d.path(), &pb3).unwrap();
+        let plain_src = d.path().join("plain.txt");
+        std::fs::write(&plain_src, plain_text).unwrap();
+        let plain_ino = std::fs::metadata(&plain_path).unwrap().ino();
+
+        let mut f = stage(plain_text.as_bytes()).compressed().await.unwrap();
+        super::store_staged(d.path(), &mut f).unwrap();
+        assert_eq!(
+            super::put(&tx, d.path(), super::kind::DOWNLOAD, plain_text.as_bytes()).unwrap(),
+            pb3
+        );
+        assert_eq!(
+            super::copy_in_text(d.path(), &plain_src, &pb3, 1 << 20).unwrap(),
+            plain_text.len() as u64
+        );
+        assert_eq!(
+            std::fs::metadata(&plain_path).unwrap().ino(),
+            plain_ino,
+            "intact plain must not be rewritten"
+        );
+        assert!(!plain_gz.exists());
+
+        for corrupt_plain in [
+            b"||corrupted-same-len!^\n".as_slice(),
+            b"||corrupted-and-longer-than-original.example^\n".as_slice(),
+        ] {
+            // store_staged (both pre-compressed and uncompressed)
+            std::fs::write(&plain_path, corrupt_plain).unwrap();
+            let mut f = stage(plain_text.as_bytes()).compressed().await.unwrap();
+            super::store_staged(d.path(), &mut f).unwrap();
+            assert!(
+                !plain_gz.exists(),
+                "plain repair must replace plain blob in place"
+            );
+            assert_eq!(read_text(&pb3), plain_text);
+            assert_eq!(
+                super::read(&tx, d.path(), &pb3).unwrap().unwrap(),
+                plain_text.as_bytes()
+            );
+
+            std::fs::write(&plain_path, corrupt_plain).unwrap();
+            let mut f = stage(plain_text.as_bytes());
+            super::store_staged(d.path(), &mut f).unwrap();
+            assert!(!plain_gz.exists());
+            assert_eq!(read_text(&pb3), plain_text);
+            assert_eq!(
+                super::read(&tx, d.path(), &pb3).unwrap().unwrap(),
+                plain_text.as_bytes()
+            );
+
+            // put (both text and non-text kind)
+            std::fs::write(&plain_path, corrupt_plain).unwrap();
+            assert_eq!(
+                super::put(&tx, d.path(), super::kind::DOWNLOAD, plain_text.as_bytes()).unwrap(),
+                pb3
+            );
+            assert!(!plain_gz.exists());
+            assert_eq!(
+                super::read(&tx, d.path(), &pb3).unwrap().unwrap(),
+                plain_text.as_bytes()
+            );
+
+            std::fs::write(&plain_path, corrupt_plain).unwrap();
+            assert_eq!(
+                super::put(&tx, d.path(), super::kind::BUNDLE, plain_text.as_bytes()).unwrap(),
+                pb3
+            );
+            assert_eq!(
+                super::read(&tx, d.path(), &pb3).unwrap().unwrap(),
+                plain_text.as_bytes()
+            );
+
+            // copy_in_text
+            std::fs::write(&plain_path, corrupt_plain).unwrap();
+            assert_eq!(
+                super::copy_in_text(d.path(), &plain_src, &pb3, 1 << 20).unwrap(),
+                plain_text.len() as u64
+            );
+            assert!(!plain_gz.exists());
+            assert_eq!(read_text(&pb3), plain_text);
+            assert_eq!(
+                super::read(&tx, d.path(), &pb3).unwrap().unwrap(),
+                plain_text.as_bytes()
+            );
+        }
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn text_writers_propagate_non_corruption_io_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let stage = |bytes: &[u8]| {
+            let mut w = stage_sync_in(&staging, "f", 1 << 20).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        // 1. Symlink loop (ELOOP) at .gz path must propagate across all three writers.
+        let loop_bytes = b"||eloop.example^\n";
+        let loop_b3 = picket_api::ids::object_id(loop_bytes);
+        let loop_gz = super::gz_path(d.path(), &loop_b3).unwrap();
+        std::fs::create_dir_all(loop_gz.parent().unwrap()).unwrap();
+        symlink(&loop_gz, &loop_gz).unwrap();
+        let loop_src = d.path().join("loop.txt");
+        std::fs::write(&loop_src, loop_bytes).unwrap();
+
+        let mut f = stage(loop_bytes).compressed().await.unwrap();
+        assert!(super::store_staged(d.path(), &mut f).is_err());
+        assert!(super::put(&tx, d.path(), super::kind::DOWNLOAD, loop_bytes).is_err());
+        assert!(super::copy_in_text(d.path(), &loop_src, &loop_b3, 1 << 20).is_err());
+        assert_eq!(std::fs::read_link(&loop_gz).unwrap(), loop_gz);
+        drop(f);
+
+        // 2. Directory (EISDIR) at .gz path and at plain path must propagate without overwriting.
+        let dir_bytes = b"||eisdir.example^\n";
+        let dir_b3 = picket_api::ids::object_id(dir_bytes);
+        let dir_gz = super::gz_path(d.path(), &dir_b3).unwrap();
+        std::fs::create_dir_all(&dir_gz).unwrap();
+        let dir_src = d.path().join("dir.txt");
+        std::fs::write(&dir_src, dir_bytes).unwrap();
+
+        let mut f = stage(dir_bytes).compressed().await.unwrap();
+        assert!(super::store_staged(d.path(), &mut f).is_err());
+        assert!(super::put(&tx, d.path(), super::kind::DOWNLOAD, dir_bytes).is_err());
+        assert!(super::copy_in_text(d.path(), &dir_src, &dir_b3, 1 << 20).is_err());
+        assert!(dir_gz.is_dir());
+        drop(f);
+
+        std::fs::remove_dir(&dir_gz).unwrap();
+        let dir_plain = super::path(d.path(), &dir_b3).unwrap();
+        std::fs::create_dir_all(&dir_plain).unwrap();
+        let mut f = stage(dir_bytes).compressed().await.unwrap();
+        assert!(super::store_staged(d.path(), &mut f).is_err());
+        assert!(super::put(&tx, d.path(), super::kind::DOWNLOAD, dir_bytes).is_err());
+        assert!(super::copy_in_text(d.path(), &dir_src, &dir_b3, 1 << 20).is_err());
+        assert!(dir_plain.is_dir());
+        drop(f);
+
+        // 3. PermissionDenied (chmod 000) must propagate when not running as root.
+        let perm_bytes = b"||perm.example^\n";
+        let perm_b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, perm_bytes).unwrap();
+        let perm_gz = super::gz_path(d.path(), &perm_b3).unwrap();
+        std::fs::set_permissions(&perm_gz, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&perm_gz).is_err() {
+            let perm_src = d.path().join("perm.txt");
+            std::fs::write(&perm_src, perm_bytes).unwrap();
+            let mut f = stage(perm_bytes).compressed().await.unwrap();
+            assert!(super::store_staged(d.path(), &mut f).is_err());
+            assert!(super::put(&tx, d.path(), super::kind::DOWNLOAD, perm_bytes).is_err());
+            assert!(super::copy_in_text(d.path(), &perm_src, &perm_b3, 1 << 20).is_err());
+            assert_eq!(
+                std::fs::metadata(&perm_gz).unwrap().permissions().mode() & 0o777,
+                0o000
+            );
+            drop(f);
+        }
+        std::fs::set_permissions(&perm_gz, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn concurrent_store_staged_repairs_leave_valid_blob_and_clean_staging() {
+        use std::io::Read;
+        use std::sync::{Arc, Barrier};
+
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let good = "||race-repair.example^\n".repeat(64);
+        let b3 = picket_api::ids::object_id(good.as_bytes());
+        let gz = super::gz_path(d.path(), &b3).unwrap();
+        std::fs::create_dir_all(gz.parent().unwrap()).unwrap();
+        std::fs::write(&gz, b"corrupt-bytes").unwrap();
+
+        let workers = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let root = d.path().to_path_buf();
+        let handles: Vec<_> = (0..workers)
+            .map(|i| {
+                let barrier = barrier.clone();
+                let root = root.clone();
+                let staging = staging.clone();
+                let good = good.clone();
+                std::thread::spawn(move || {
+                    let mut w = stage_sync_in(&staging, &format!("f{i}"), 1 << 20).unwrap();
+                    w.write(good.as_bytes()).unwrap();
+                    let mut f = w.finish().unwrap();
+                    f.compress().unwrap();
+                    barrier.wait();
+                    super::store_staged(&root, &mut f).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut out = String::new();
+        super::open_verified_text(d.path(), &b3, 1 << 20)
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, good);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn open_verified_text_validates_before_returning_and_rewinds() {
+        use std::io::{Read, Write};
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+
+        let content = "||verified.example^\n||second.example^\n";
+        let gz_b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, content.as_bytes()).unwrap();
+        let mut reader = super::open_verified_text(d.path(), &gz_b3, 1024).unwrap();
+        let mut out = String::new();
+        reader.read_to_string(&mut out).unwrap();
+        assert_eq!(out, content);
+        assert!(reader.is_verified());
+
+        // Decoded size exceeding max_decoded is rejected before returning a reader.
+        let err = match super::open_verified_text(d.path(), &gz_b3, 4) {
+            Ok(_) => panic!("expected max_decoded rejection"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Digest mismatch on gzip fails before returning any reader.
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"||wrong.example^\n").unwrap();
+        std::fs::write(super::gz_path(d.path(), &gz_b3).unwrap(), enc.finish().unwrap()).unwrap();
+        let err = match super::open_verified_text(d.path(), &gz_b3, 1024) {
+            Ok(_) => panic!("expected digest mismatch"),
+            Err(e) => e,
+        };
+        assert!(
+            err.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::DigestMismatch>)
+        );
+
+        // Corrupt gzip fails before returning any reader.
+        std::fs::write(super::gz_path(d.path(), &gz_b3).unwrap(), b"not-gzip").unwrap();
+        assert!(super::open_verified_text(d.path(), &gz_b3, 1024).is_err());
+
+        // Missing blob returns NotFound.
+        super::remove(d.path(), &gz_b3);
+        let err = match super::open_verified_text(d.path(), &gz_b3, 1024) {
+            Ok(_) => panic!("expected NotFound"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // Valid plain blob also verifies and rewinds cleanly; tampered plain fails before return.
+        let plain_b3 = super::put(&tx, d.path(), super::kind::BUNDLE, b"plain.example\n").unwrap();
+        let mut reader = super::open_verified_text(d.path(), &plain_b3, 1024).unwrap();
+        let mut out = String::new();
+        reader.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "plain.example\n");
+        assert!(reader.is_verified());
+
+        std::fs::write(super::path(d.path(), &plain_b3).unwrap(), b"wrong.example\n").unwrap();
+        let err = match super::open_verified_text(d.path(), &plain_b3, 1024) {
+            Ok(_) => panic!("expected plain digest mismatch"),
+            Err(e) => e,
+        };
+        assert!(
+            err.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::DigestMismatch>)
+        );
     }
 }

@@ -99,31 +99,28 @@ pub struct FileInfo {
     pub blake3: String,
 }
 
-/// The feed's current file, if it has one.
+/// The feed's current file as `manual_files` records it, if it has one.
+///
+/// Follows the authoritative `manual_files` row even when the underlying blob file on disk is
+/// damaged or missing so optimistic `base_version` checks stay consistent with
+/// `GET feeds/{id}/status` and full replacements can repair the file.
 pub async fn file_info(state: &SharedState, feed: &str) -> anyhow::Result<Option<FileInfo>> {
     let f = feed.to_string();
-    let row = state
+    state
         .db
         .read(move |c| {
             let Some((b, v, at)) = super::store::manual_file(c, &f)? else {
                 return Ok(None);
             };
-            let size = crate::blobs::info(c, &b)?.map(|(_, size, _)| size);
-            Ok::<_, anyhow::Error>(size.map(|size| (b, v, at, size)))
+            let size = crate::blobs::info(c, &b)?.map_or(0, |(_, size, _)| size);
+            Ok::<_, anyhow::Error>(Some(FileInfo {
+                version: v,
+                saved_at: at,
+                size,
+                blake3: b,
+            }))
         })
-        .await?;
-    let Some((b, v, at, size)) = row else {
-        return Ok(None);
-    };
-    if !crate::blobs::try_has_text(&state.data_dir, &b)? {
-        return Ok(None);
-    }
-    Ok(Some(FileInfo {
-        version: v,
-        saved_at: at,
-        size,
-        blake3: b,
-    }))
+        .await
 }
 
 pub(crate) async fn check_manual(
@@ -597,7 +594,46 @@ pub(crate) async fn store_and_check(
     if let Some(c) = &current
         && c.blake3 == file.blake3()
     {
-        // The same text: Unchanged, no run (providers.md §3).
+        let data_dir = state.data_dir.clone();
+        let b3 = c.blake3.clone();
+        let size = file.size();
+        let existing =
+            tokio::task::spawn_blocking(move || crate::blobs::inspect_text(&data_dir, &b3, Some(size)))
+                .await
+                .map_err(|e| anyhow::anyhow!("checking manual feed file stopped: {e}"))??;
+        if !existing.is_valid() {
+            let mut file = if existing == crate::blobs::ExistingText::CorruptPlain {
+                file
+            } else {
+                file.compressed().await.map_err(anyhow::Error::from)?
+            };
+            let data_dir = state.data_dir.clone();
+            let b3 = c.blake3.clone();
+            state
+                .db
+                .write(move |conn| {
+                    let tx = conn.transaction()?;
+                    crate::blobs::store_staged(&data_dir, &mut file)?;
+                    if crate::blobs::info(&tx, &b3)?.is_none() {
+                        crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size)?;
+                    }
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await?;
+            tracing::warn!(
+                feed = %feed,
+                version = %c.version,
+                "repaired a damaged manual feed file from an identical replacement"
+            );
+            let reg = state.entries.registry();
+            if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
+                state.feeds.want_rebuild(state, feed);
+                reg.notify_damage();
+            }
+            state.feeds.trigger_manual(state, feed);
+        }
+        // The same text: Unchanged, no new version (providers.md §3).
         return Ok(SaveResult {
             version: c.version.clone(),
             saved_at: Some(crate::util::ts(&c.saved_at)),

@@ -548,6 +548,28 @@ impl StagedFile {
         }
         Ok(())
     }
+
+    /// Give the host the synced uncompressed staging file to publish in place (for repairing a
+    /// corrupted plain blob) and drop any pre-compressed gzip file.
+    pub fn publish_plain(&mut self, place: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        if !self.is_staged() {
+            return Ok(());
+        }
+        self.gz.take();
+        let path = self.path().to_path_buf();
+        place(&path)?;
+        drop(self.take_temp_path());
+        Ok(())
+    }
+
+    /// Discards staged temporary files when an intact blob already exists in the store.
+    pub fn discard(&mut self) {
+        self.gz.take();
+        if let Some(path) = self.take_temp_path() {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Writes the gzip form of the file at `src` to the new file `dst`, synced.

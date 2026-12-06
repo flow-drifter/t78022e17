@@ -183,7 +183,8 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       if (tooLarge) throw new Error(tooLarge);
       if (!manual) {
         const { body, kind: sent } = await importBody(src);
-        return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, ...importIntoQuery(sent, feed) }, body });
+        const r = await request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, ...importIntoQuery(sent, feed) }, body });
+        return { result: r, repaired: false };
       }
       // A save of the page (manual-line.ts): as it lands, the line takes it and an open editor
       // reloads (or warns while it holds edits) and shows its update; one opened later reads the
@@ -196,17 +197,30 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
         },
         (r) => {
+          const hadError = !!qc.getQueryState(qk.manualFile(id))?.error;
           if (r.changed && r.version) {
-            void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
+            void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: hadError ? "active" : "none" });
             recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
+          } else if (hadError && r.version) {
+            void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "active" });
           }
-          return r;
+          return { result: r, repaired: hadError && !r.changed };
         },
       );
     },
-    onSuccess: (r) => {
+    onSuccess: ({ result: r, repaired }) => {
       // A feed that is off gets no update (feeds.md §1): its saves are read once it is on.
-      onDone(!manual ? "Import run queued." : !r.changed ? "Nothing changed: the file already holds this." : feed.enabled ? "Imported: the update's result follows." : "Imported. No update follows while the feed is off.");
+      onDone(
+        !manual
+          ? "Import run queued."
+          : repaired
+            ? "Restored the stored file."
+            : !r.changed
+              ? "Nothing changed: the file already holds this."
+              : feed.enabled
+                ? "Imported: the update's result follows."
+                : "Imported. No update follows while the feed is off.",
+      );
       invalidateConfig(qc, "feeds");
       void qc.invalidateQueries({ queryKey: ["feeds", id] });
       onClose();

@@ -38,7 +38,7 @@ pub fn error_schema(c: &mut super::openapi::Components) -> serde_json::Value {
             "issues": {"type": "array", "items": issue,
                        "description": "For a refused save: the problems it would introduce."},
             "details": {"type": "object", "additionalProperties": true,
-                        "description": "What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; a feed provider save's `conflict` {feeds}."}
+                        "description": "What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; `file_unreadable` {version, saved_at, size}; a feed provider save's `conflict` {feeds}."}
         }, "required": ["code", "message"]}},
         "required": ["error"]
     })

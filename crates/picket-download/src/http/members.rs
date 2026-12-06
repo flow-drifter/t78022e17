@@ -65,6 +65,7 @@ impl State {
                             Ok(CheckOutcome::Unchanged {
                                 state: None,
                                 observed: vec![],
+                                file: None,
                                 bytes: 0,
                                 method: "conditional",
                             })
@@ -127,6 +128,7 @@ pub(super) async fn check(
                 Ok(CheckOutcome::Unchanged {
                     state: None,
                     observed: vec![],
+                    file: Some(file),
                     bytes,
                     method: "full",
                 })

@@ -4740,7 +4740,7 @@
               },
               "details": {
                 "additionalProperties": true,
-                "description": "What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; a feed provider save's `conflict` {feeds}.",
+                "description": "What the message words, as data, for the codes that carry it: `range_not_retained` {retained_from}; `superseded` {run, newer}; `file_unreadable` {version, saved_at, size}; a feed provider save's `conflict` {feeds}.",
                 "type": "object"
               },
               "issues": {
@@ -25715,6 +25715,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`file_unreadable`: the stored file failed verification or could not be read; `details` carries `{version, saved_at, size}` for a full replacement with `base_version`."
           },
           "default": {
             "content": {

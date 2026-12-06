@@ -118,6 +118,7 @@ impl Module {
             return Ok(CheckOutcome::Unchanged {
                 state: None,
                 observed: vec![],
+                file: None,
                 bytes: HEAD_COST,
                 method: "conditional",
             });
@@ -141,6 +142,7 @@ impl Module {
             return Ok(CheckOutcome::Unchanged {
                 state: Some(serde_json::to_value(&new_state).unwrap_or(Value::Null)),
                 observed: vec![],
+                file: None,
                 bytes,
                 // The whole CSV came back: a full download.
                 method: "full",

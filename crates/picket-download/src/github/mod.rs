@@ -1079,6 +1079,7 @@ impl DownloadModule for Module {
                 results[i] = Some(Ok(CheckOutcome::Unchanged {
                     state: None,
                     observed: vec![],
+                    file: None,
                     bytes: 1024,
                     method: "ls-refs",
                 }));
@@ -1175,6 +1176,7 @@ impl DownloadModule for Module {
                                     })
                                     .ok(),
                                     observed: vec![],
+                                    file: None,
                                     bytes: 1024 + r.bytes / (todo.len() as u64).max(1),
                                     method: "tree",
                                 })

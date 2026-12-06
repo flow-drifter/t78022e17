@@ -123,6 +123,9 @@ pub enum CheckOutcome {
         state: Option<Value>,
         /// Change times seen without a new file.
         observed: Vec<ChangeTime>,
+        /// Full downloaded file when a transfer fetched identical bytes, so core can repair a
+        /// missing or corrupted retained blob without starting a redundant ingest run.
+        file: Option<StagedFile>,
         bytes: u64,
         method: &'static str,
     },

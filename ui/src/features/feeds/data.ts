@@ -44,10 +44,28 @@ export function useExportSize(id: string) {
   });
 }
 
+function isValidFeedFile(v: unknown): v is FeedFile {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const f = v as Record<string, unknown>;
+  return (
+    typeof f.version === "string" &&
+    f.version.length > 0 &&
+    typeof f.content === "string" &&
+    typeof f.saved_at === "string" &&
+    typeof f.size === "number" &&
+    Number.isFinite(f.size) &&
+    f.size >= 0
+  );
+}
+
 /** A manual feed's file, or null while it has none (404 from a core that serves the endpoint). */
 export async function fetchManualFile(id: string, signal?: AbortSignal): Promise<FeedFile | null> {
   try {
-    return await unwrap(client.GET("/api/ui/v1/feeds/{id}/file", { params: { path: { id } }, signal }));
+    const data = await unwrap(client.GET("/api/ui/v1/feeds/{id}/file", { params: { path: { id } }, signal }));
+    if (!isValidFeedFile(data)) {
+      throw new ApiError(500, "file_unreadable", "The stored manual file response was incomplete and was not loaded.", [], null, `/feeds/${id}/file`);
+    }
+    return data;
   } catch (e) {
     if (e instanceof ApiError && e.status === 404 && e.message !== NO_SUCH_ENDPOINT) return null;
     throw e;

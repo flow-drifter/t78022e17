@@ -2909,3 +2909,475 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
         .collect();
     assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
 }
+
+/// Issue #135: re-downloading identical content through the normal provider pipeline repairs a
+/// corrupted retained blob (both preferred `.gz` and legacy plain `<b3>`), including early
+/// unchanged returns (`http/mod.rs`, `http/members.rs`, and `check.rs::on_changed` `identical`),
+/// and wakes rebuild for a damaged feed store.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blob_and_recovers_rebuild() {
+    use picket_core::feeds::testkit;
+    use std::io::Read as _;
+
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let original = "alpha.example\nbeta.example\n";
+    let tar_member = "gamma.example\ndelta.example\n";
+    let tar_body = picket_core::modules::download::testkit::tar(&[
+        (b"response", b'0', tar_member.as_bytes()),
+        (b"other", b'0', b"unused.example\n"),
+    ]);
+    let tar_clone = tar_body.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        if s.path == "/lists.tar" {
+            Reply::ok(tar_clone.clone())
+        } else {
+            Reply::ok(original)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    // 1. Plain HTTP feed (no ETag/Range -> method = "full").
+    create_feed(
+        &c,
+        json!({
+            "id": "rep-http",
+            "name": "Repair HTTP",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/list.txt")},
+            "format": "plain"
+        }),
+    )
+    .await;
+    wait_until("initial http run", || async {
+        runs(&c, "rep-http").await == 1 && !c.state.feeds.is_busy("rep-http")
+    })
+    .await;
+    assert_eq!(
+        open_keys(&c, "rep-http"),
+        ["dns:example.alpha", "dns:example.beta"]
+    );
+
+    let blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'rep-http' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
+    let plain = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
+    let dir = testkit::view(&c.state, "rep-http").unwrap().dir;
+
+    // Path A: corrupt preferred .gz (digest mismatch), mark store damaged so rebuild fails visibly,
+    // then run normal check_now hitting http/mod.rs CheckOutcome::Unchanged { file: Some(..) }.
+    std::fs::write(&gz, gzip(b"tampered.example\n")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test corrupt retained gz")
+    );
+    wait_until("rebuild fails on corrupt gz", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("rep-http")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    assert_eq!(runs(&c, "rep-http").await, 1);
+
+    let checks_before = checks(&c, "rep-http").await;
+    check_now(&c, "rep-http").await;
+    wait_until(
+        "unchanged full check repairs gz and completes rebuild",
+        || async {
+            checks(&c, "rep-http").await > checks_before
+                && runs(&c, "rep-http").await == 2
+                && newest_run(&c, "rep-http").await["kind"] == "rebuild"
+                && !c.state.feeds.is_busy("rep-http")
+        },
+    )
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    assert_eq!(
+        open_keys(&c, "rep-http"),
+        ["dns:example.alpha", "dns:example.beta"]
+    );
+    let mut restored = String::new();
+    picket_core::blobs::open_verified_text(&c.state.data_dir, &blob, 1 << 20)
+        .unwrap()
+        .read_to_string(&mut restored)
+        .unwrap();
+    assert_eq!(restored, original);
+
+    // Path B: legacy plain <b3> corrupted on disk + cleared provider last state so http returns
+    // CheckOutcome::Changed and check.rs::on_changed takes its `identical == true` branch.
+    std::fs::remove_file(&gz).unwrap();
+    std::fs::write(&plain, b"tampered-plain.example\n").unwrap();
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE feed_state SET last_json = NULL WHERE feed_id = 'rep-http'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test corrupt legacy plain")
+    );
+    wait_until("rebuild fails on corrupt plain", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("rep-http")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    assert_eq!(runs(&c, "rep-http").await, 2);
+
+    let checks_before = checks(&c, "rep-http").await;
+    check_now(&c, "rep-http").await;
+    wait_until(
+        "identical on_changed repairs legacy plain and completes rebuild",
+        || async {
+            checks(&c, "rep-http").await > checks_before
+                && runs(&c, "rep-http").await == 3
+                && newest_run(&c, "rep-http").await["kind"] == "rebuild"
+                && !c.state.feeds.is_busy("rep-http")
+        },
+    )
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    assert!(!gz.exists(), "legacy plain blob must be repaired in place");
+    assert_eq!(
+        open_keys(&c, "rep-http"),
+        ["dns:example.alpha", "dns:example.beta"]
+    );
+    let plain_read = c
+        .state
+        .db
+        .read({
+            let data_dir = c.state.data_dir.clone();
+            let b3 = blob.clone();
+            move |db| picket_core::blobs::read(db, &data_dir, &b3)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain_read, original.as_bytes());
+
+    // Path C: archive member re-download hitting http/members.rs CheckOutcome::Unchanged { file: Some(..) }.
+    create_feed(
+        &c,
+        json!({
+            "id": "rep-tar",
+            "name": "Repair Tar",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/lists.tar")},
+            "format": "plain"
+        }),
+    )
+    .await;
+    wait_until("initial tar run", || async {
+        runs(&c, "rep-tar").await == 1 && !c.state.feeds.is_busy("rep-tar")
+    })
+    .await;
+    assert_eq!(
+        open_keys(&c, "rep-tar"),
+        ["dns:example.delta", "dns:example.gamma"]
+    );
+    let tar_blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'rep-tar' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let tar_gz = picket_core::blobs::gz_path(&c.state.data_dir, &tar_blob).unwrap();
+    let tar_dir = testkit::view(&c.state, "rep-tar").unwrap().dir;
+    std::fs::write(&tar_gz, gzip(b"evil-tar.example\n")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(tar_dir, "test corrupt tar member")
+    );
+    wait_until("tar rebuild fails on corrupt member", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("rep-tar")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(tar_dir));
+
+    let checks_before = checks(&c, "rep-tar").await;
+    check_now(&c, "rep-tar").await;
+    wait_until(
+        "unchanged tar check repairs member blob and completes rebuild",
+        || async {
+            checks(&c, "rep-tar").await > checks_before
+                && runs(&c, "rep-tar").await == 2
+                && newest_run(&c, "rep-tar").await["kind"] == "rebuild"
+                && !c.state.feeds.is_busy("rep-tar")
+        },
+    )
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(tar_dir));
+    assert_eq!(
+        open_keys(&c, "rep-tar"),
+        ["dns:example.delta", "dns:example.gamma"]
+    );
+    assert_eq!(staged(&c), 0);
+}
+
+/// Issue #135: when `GET /feeds/{id}/file` encounters a digest mismatch, corrupt gzip, or missing
+/// blob on disk, it fails with `500 file_unreadable` (carrying authoritative version metadata and
+/// never sending partial/tampered bytes), preserves optimistic `base_version` locking (`409` on
+/// stale/omitted version), refuses merge/append against unreadable state, and lets full
+/// replacement (`PUT /file` and `POST /import?mode=replace`) recover both same-digest and new
+/// content.
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_file_get_failure_and_full_replacement_recovery() {
+    use picket_core::feeds::testkit;
+
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let c = core_with(None, Some(json!({"feeds": {"max_download_mib": 1}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "man-rec", "name": "Manual Recovery", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    let original = "one.example\ntwo.example\n";
+    let r = put_file(&c, "man-rec", original, None).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let saved: Value = r.json().await.unwrap();
+    let v1 = saved["version"].as_str().unwrap().to_string();
+    let saved_at = saved["saved_at"].as_str().unwrap().to_string();
+    wait_until("initial manual run", || async {
+        runs(&c, "man-rec").await == 1 && !c.state.feeds.is_busy("man-rec")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "man-rec"), ["dns:example.one", "dns:example.two"]);
+
+    let blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM manual_files WHERE feed_id = 'man-rec'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
+    let dir = testkit::view(&c.state, "man-rec").unwrap().dir;
+
+    // 1. Tampered .gz (digest mismatch): GET /file returns 500 file_unreadable with authoritative
+    //    version details and zero tampered bytes; stale/missing base_version gets 409; merge/append
+    //    fail cleanly; same-digest PUT repairs the blob and wakes damaged-store rebuild.
+    std::fs::write(&gz, gzip(b"tampered.example\n")).unwrap();
+    let r = ui(&c, Method::GET, "/feeds/man-rec/file").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body_text = r.text().await.unwrap();
+    assert!(
+        !body_text.contains("tampered.example"),
+        "tampered bytes must not leak: {body_text}"
+    );
+    let err: Value = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(err["error"]["code"], "file_unreadable");
+    assert_eq!(err["error"]["details"]["version"], v1);
+    assert_eq!(err["error"]["details"]["saved_at"], saved_at);
+    assert_eq!(err["error"]["details"]["size"], original.len());
+
+    let st = get_json(&c, "/feeds/man-rec/status").await;
+    assert_eq!(st["version"], v1);
+
+    assert_eq!(
+        put_file(&c, "man-rec", "other.example\n", Some("deadbeef00000000"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put_file(&c, "man-rec", "other.example\n", None).await.status(),
+        StatusCode::CONFLICT
+    );
+    let append_r = ui(&c, Method::POST, "/feeds/man-rec/file/lines")
+        .json(&json!({"lines": ["extra.example"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(append_r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let merge_r = ui(&c, Method::POST, "/feeds/man-rec/import?mode=merge")
+        .base_version(&v1)
+        .header("content-type", "text/plain")
+        .body("extra.example\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merge_r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test manual corrupt blob")
+    );
+    wait_until("manual rebuild fails on tampered blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("man-rec")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+
+    let repair = put_file(&c, "man-rec", original, Some(&v1)).await;
+    assert_eq!(repair.status(), StatusCode::OK);
+    let repair_json: Value = repair.json().await.unwrap();
+    assert_eq!(repair_json["version"], v1);
+    assert_eq!(repair_json["changed"], false);
+    assert_eq!(get_json(&c, "/feeds/man-rec/file").await["content"], original);
+    wait_until("same-digest manual repair completes rebuild", || async {
+        runs(&c, "man-rec").await == 2
+            && newest_run(&c, "man-rec").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("man-rec")
+    })
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    assert_eq!(open_keys(&c, "man-rec"), ["dns:example.one", "dns:example.two"]);
+
+    // 2. Missing blob on disk: GET /file returns 500 file_unreadable (not 404), omitted
+    //    base_version still gets 409, append/merge refuse, and import?mode=replace repairs.
+    picket_core::blobs::remove(&c.state.data_dir, &blob);
+    let r = ui(&c, Method::GET, "/feeds/man-rec/file").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "file_unreadable");
+    assert_eq!(err["error"]["details"]["version"], v1);
+    assert_eq!(
+        put_file(&c, "man-rec", original, None).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        ui(&c, Method::POST, "/feeds/man-rec/file/lines")
+            .json(&json!({"lines": ["extra.example"]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        ui(&c, Method::POST, "/feeds/man-rec/import?mode=merge")
+            .base_version(&v1)
+            .header("content-type", "text/plain")
+            .body("extra.example\n")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let imp_stale = ui(&c, Method::POST, "/feeds/man-rec/import?mode=replace")
+        .base_version("deadbeef00000000")
+        .header("content-type", "text/plain")
+        .body(original)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_stale.status(), StatusCode::CONFLICT);
+    let imp_ok = ui(&c, Method::POST, "/feeds/man-rec/import?mode=replace")
+        .base_version(&v1)
+        .header("content-type", "text/plain")
+        .body(original)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(imp_ok.status(), StatusCode::OK);
+    let imp_json: Value = imp_ok.json().await.unwrap();
+    assert_eq!(imp_json["version"], v1);
+    assert_eq!(imp_json["changed"], false);
+    assert_eq!(get_json(&c, "/feeds/man-rec/file").await["content"], original);
+
+    // 3. Invalid gzip bytes + replacement with new content replaces cleanly and ingests.
+    std::fs::write(&gz, b"\x1f\x8b\x08\x00not-a-gzip-stream").unwrap();
+    let r = ui(&c, Method::GET, "/feeds/man-rec/file").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "file_unreadable");
+    assert_eq!(err["error"]["details"]["version"], v1);
+
+    let replaced_text = "three.example\n";
+    let put_new = put_file(&c, "man-rec", replaced_text, Some(&v1)).await;
+    assert_eq!(put_new.status(), StatusCode::OK);
+    let new_json: Value = put_new.json().await.unwrap();
+    let v2 = new_json["version"].as_str().unwrap().to_string();
+    assert_ne!(v2, v1);
+    assert_eq!(new_json["changed"], true);
+    wait_until("replaced manual run", || async {
+        runs(&c, "man-rec").await == 3 && !c.state.feeds.is_busy("man-rec")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "man-rec"), ["dns:example.three"]);
+    assert_eq!(
+        get_json(&c, "/feeds/man-rec/file").await["content"],
+        replaced_text
+    );
+
+    // 4. Corrupt legacy plain <b3> blob repaired in place by same-digest PUT.
+    let blob2: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM manual_files WHERE feed_id = 'man-rec'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let gz2 = picket_core::blobs::gz_path(&c.state.data_dir, &blob2).unwrap();
+    let plain2 = picket_core::blobs::path(&c.state.data_dir, &blob2).unwrap();
+    std::fs::remove_file(&gz2).unwrap();
+    std::fs::write(&plain2, b"corrupt-plain!\n").unwrap();
+    let r = ui(&c, Method::GET, "/feeds/man-rec/file").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "file_unreadable");
+    assert_eq!(err["error"]["details"]["version"], v2);
+
+    let repair2 = put_file(&c, "man-rec", replaced_text, Some(&v2)).await;
+    assert_eq!(repair2.status(), StatusCode::OK);
+    assert_eq!(repair2.json::<Value>().await.unwrap()["changed"], false);
+    assert!(!gz2.exists(), "plain blob repaired in place");
+    assert_eq!(
+        get_json(&c, "/feeds/man-rec/file").await["content"],
+        replaced_text
+    );
+    assert_eq!(staged(&c), 0);
+}
