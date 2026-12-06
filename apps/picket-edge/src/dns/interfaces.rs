@@ -1796,7 +1796,7 @@ const NETLINK_HEADER_LEN: usize = 16;
 const RTM_NEWLINK: u16 = 16;
 const LINK_HEADER_LEN: usize = 16;
 const IFLA_IFNAME: u16 = 3;
-const IFLA_IFALIAS: u16 = 29;
+const IFLA_IFALIAS: u16 = 20;
 const IFLA_PROP_LIST: u16 = 52;
 const IFLA_ALT_IFNAME: u16 = 53;
 const RTM_NEWADDR: u16 = 20;
@@ -9222,7 +9222,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_utf8_interface_names_preserve_valid_links_and_exclusions_without_lossy_admission() {
-        use rtnetlink::packet_core::{NLA_F_NESTED, NLM_F_MULTIPART};
+        use rtnetlink::packet_core::{NLA_F_NESTED, NLM_F_MULTIPART, Nla};
 
         let br0_ip = Ipv4Addr::new(192, 168, 1, 1);
         let non_utf8_ip4 = Ipv4Addr::new(10, 99, 0, 1);
@@ -9232,7 +9232,10 @@ mod tests {
         // Build `br0` with non-UTF-8 `IFLA_IFALIAS` and non-UTF-8 `IFLA_ALT_IFNAME`, plus an
         // unrelated valid Linux link named `b"eth\xff0\0"` (lossy display would be `"eth\u{fffd}0"`).
         let mut br0_nlas = encode_nla(IFLA_IFNAME, b"br0\0");
-        br0_nlas.extend_from_slice(&encode_nla(IFLA_IFALIAS, b"uplink \xff alias\0"));
+        let alias = LinkAttribute::IfAlias(String::new()).kind();
+        let mask = LinkAttribute::ExtMask(Vec::new()).kind();
+        br0_nlas.extend_from_slice(&encode_nla(alias, b"uplink \xff alias\0"));
+        br0_nlas.extend_from_slice(&encode_nla(mask, &1u32.to_ne_bytes()));
         let prop_inner = encode_nla(IFLA_ALT_IFNAME, b"alt\xfe0\0");
         br0_nlas.extend_from_slice(&encode_nla(IFLA_PROP_LIST | NLA_F_NESTED, &prop_inner));
 
