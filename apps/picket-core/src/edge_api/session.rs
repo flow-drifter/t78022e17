@@ -137,7 +137,8 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
     };
     let hub = &state.edges.hub;
     if hub.registered(&reg.fingerprint).is_none() {
-        // A key registered a moment ago may not be in the registry yet: ask the database.
+        // A key may be missing from the registry (the commit's refresh failed and its retry
+        // hasn't run): ask the database.
         let generation = hub.registry_generation();
         if let Ok(Some((id, name))) = crate::edges::by_key(&state.db, &reg.fingerprint).await
             && id == reg.id

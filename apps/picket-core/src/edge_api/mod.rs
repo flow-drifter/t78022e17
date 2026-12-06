@@ -256,7 +256,8 @@ async fn still_pinned(
     };
     let ok = match state.edges.hub.registered(&peer.fingerprint) {
         Some(r) => r.id == peer.edge_id,
-        // The registry follows commits a moment later: ask the database.
+        // The registry follows each commit, but a key may be missing from it (the commit's
+        // refresh failed, or it was never noted): ask the database.
         None => {
             matches!(crate::edges::by_key(&state.db, &peer.fingerprint).await, Ok(Some((id, _))) if id == peer.edge_id)
         }

@@ -246,6 +246,7 @@ impl ConfigStore {
     /// second install is ignored (false). The edge runtime refreshes its key registry here, so a
     /// replaced or deleted key stops working with the commit that replaced it (api.md §1 Key
     /// change), not when a task woken by the generation gets round to it (#102).
+    #[must_use = "a hook that isn't installed never runs"]
     pub fn on_commit(&self, hook: CommitHook) -> bool {
         self.on_commit.set(hook).is_ok()
     }
@@ -768,6 +769,33 @@ mod tests {
         assert_eq!(c.settings().web.allow_networks, private);
         assert!(c.refs().allow.web.contains(&"10.0.0.0/8".parse().unwrap()));
         assert!(gen_rx.has_changed().unwrap(), "subscribers are told");
+    }
+
+    /// The commit hook runs on the writer with each commit, before subscribers hear of it, and
+    /// only one can be installed (#102: edges' key registry follows the commit itself).
+    #[tokio::test]
+    async fn the_commit_hook_runs_before_the_generation_moves_on() {
+        let (_d, c) = store();
+        let mut gen_rx = c.subscribe();
+        // Each run records whether the generation had already moved on when it ran.
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, early) = (runs.clone(), c.subscribe());
+        assert!(c.on_commit(Arc::new(move |_| {
+            seen.lock().unwrap().push(early.has_changed().unwrap());
+        })));
+        assert!(!c.on_commit(Arc::new(|_| {})), "a second hook is refused");
+        c.patch_settings(
+            serde_json::json!({"web": {"allow_networks": [{"network": "private"}]}}),
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        gen_rx.changed().await.unwrap();
+        assert_eq!(
+            *runs.lock().unwrap(),
+            [false],
+            "ran once, before the generation moved on"
+        );
     }
 
     /// A publication that can't read the shared references fails closed, and they are read

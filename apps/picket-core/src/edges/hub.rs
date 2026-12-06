@@ -292,10 +292,12 @@ impl Hub {
 
     /// Adds an edge the database says is registered (the edge port's admission) to the registry
     /// before the next refresh would. `generation` is [`Hub::registry_generation`] from before
-    /// that database read: when a refresh ran since, the read may predate a key change the
-    /// refresh already applied, so nothing is added (the refresh's registry is newer).
+    /// that database read: when a refresh or another note ran since, the read may predate a key
+    /// change already applied, so nothing is added (that registry is newer). A note moves the
+    /// generation on too: an old key read just before a key change committed, and noted after
+    /// the new key was, would otherwise put the old key back (#102).
     pub fn note_registered(&self, e: &Registered, generation: u64) {
-        let g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.registry_gen.lock().unwrap_or_else(|p| p.into_inner());
         if *g != generation || self.registry.load().get(&e.fingerprint) == Some(e) {
             return;
         }
@@ -303,6 +305,7 @@ impl Hub {
         m.retain(|_, v| v.id != e.id);
         m.insert(e.fingerprint.clone(), e.clone());
         self.registry.store(Arc::new(m));
+        *g += 1;
         drop(g);
     }
 

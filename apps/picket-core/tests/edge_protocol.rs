@@ -2436,39 +2436,60 @@ async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_change_takes_effect_with_its_commit() {
-    // #102: the key registry refreshes on the writer with the commit, so a replaced key is
-    // refused from the moment the change commits. Its hellos, all sent at once, neither register
-    // nor spend the edge's tokens on a registry the change hasn't reached, and the new key gets
-    // its session.
+    // #102: the key registry refreshes on the writer with the commit, so a replaced key, or a
+    // deleted edge's, is refused from the moment the change commits. Its hellos, all sent at
+    // once, are each closed for the key (1008), never for the rate (1013): none registers or
+    // spends the edge's tokens on a registry the change hasn't reached, and the new key gets its
+    // session.
     let c = common::start_core(plain()).await;
-    let a = FakeEdge::registered(&c, "edge-a").await;
+    let hub = &c.state.edges.hub;
     let burst = picket_core::edges::hub::HELLO_BURST as usize;
+    async fn refused_for_the_key(edge: &FakeEdge, waiting: &mut [common::edge::Ws]) {
+        for (i, ws) in waiting.iter_mut().enumerate() {
+            send(ws, json!({"type": "hello", "data": hello(&format!("{}-{i}", edge.id))})).await;
+        }
+        for ws in waiting.iter_mut() {
+            assert_eq!(common::edge::close_code(ws).await, Some(1008), "closed for the key");
+        }
+    }
+
+    let a = FakeEdge::registered(&c, "edge-a").await;
     let mut waiting = Vec::new();
     for _ in 0..burst {
         waiting.push(a.connect().await);
     }
     let new = FakeEdge::new(&c, "edge-a");
     replace_key(&c, &a.id, &new.fingerprint).await;
-    let hub = &c.state.edges.hub;
     assert!(
         !hub.pins(&a.id, &a.fingerprint),
         "the old key is refused as soon as the change commits"
     );
     assert!(hub.pins(&a.id, &new.fingerprint));
-    for (i, ws) in waiting.iter_mut().enumerate() {
-        send(ws, json!({"type": "hello", "data": hello(&format!("old{i}"))})).await;
-    }
-    for ws in &mut waiting {
-        assert!(common::edge::recv_type(ws, "welcome").await.is_none());
-    }
+    refused_for_the_key(&a, &mut waiting).await;
     assert_eq!(hub.hellos_refused(), 0, "refused for the key, never for the rate");
-    drop(waiting);
     let mut ws = new.connect().await;
     send(&mut ws, json!({"type": "hello", "data": hello("b1")})).await;
     assert!(
         common::edge::recv_type(&mut ws, "welcome").await.is_some(),
         "the new key gets its session"
     );
+
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    let mut waiting = Vec::new();
+    for _ in 0..burst {
+        waiting.push(d.connect().await);
+    }
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(
+        !hub.pins(&d.id, &d.fingerprint),
+        "a deleted edge's key is refused as soon as the deletion commits"
+    );
+    refused_for_the_key(&d, &mut waiting).await;
+    assert_eq!(hub.hellos_refused(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

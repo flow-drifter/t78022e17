@@ -377,6 +377,20 @@ pub async fn closed(ws: &mut Ws) -> bool {
     }
 }
 
+/// The close code the session ends with within 10 s (other messages are skipped; 1005 for a
+/// close without one, or the stream ending); None if it stays open.
+pub async fn close_code(ws: &mut Ws) -> Option<u16> {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(end, ws.next()).await {
+            Err(_) => return None,
+            Ok(Some(Ok(Message::Close(Some(f))))) => return Some(u16::from(f.code)),
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(None)))) => return Some(1005),
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
 pub fn gzip(b: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     e.write_all(b).unwrap();
