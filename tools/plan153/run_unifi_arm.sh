@@ -123,7 +123,7 @@ private_copy() {
   chmod 700 "$scratch/$name"
   got=$(sha256sum "$scratch/$name" | awk '{print $1}')
   if [[ $got != "$digest" ]]; then
-    echo "ERROR: the staged $name ($got) isn't the build host's ($digest)" >&2
+    echo "ERROR: the staged $name does not match the build host's digest" >&2
     exit 1
   fi
 }

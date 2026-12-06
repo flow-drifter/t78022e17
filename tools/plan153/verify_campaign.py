@@ -710,7 +710,9 @@ def _list_dir_names_safe(path, label, context, *, missing_ok=False):
 def _read_text_safe(path, label, context, *, missing_ok=False):
     """Read a small sysfs text file safely without leaking private host paths or tracebacks."""
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ValidationError(f"{context}: {label} is not valid UTF-8") from None
     except FileNotFoundError as exc:
         if missing_ok:
             return None
