@@ -271,6 +271,10 @@ impl RealBackend {
     }
 
     fn batch(slot: &CtlSlot, ops: &[SetOp], add: bool) -> Vec<Result<(), IpsetError>> {
+        const CHUNK: usize = 64;
+        if ops.is_empty() {
+            return Vec::new();
+        }
         let mut g = slot.acquire();
         let sock = match g.sock.take() {
             Some(s) => s,
@@ -280,17 +284,31 @@ impl RealBackend {
             },
         };
         let sock = g.sock.insert(sock);
-        let r = if add {
-            let v: Vec<(&str, Elem, Option<u32>)> = ops.iter().map(|o| (o.set, o.elem, o.timeout)).collect();
-            sock.add(&v)
-        } else {
-            let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
-            sock.del(&v)
-        };
-        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
-            g.sock = None;
+        let mut out = Vec::with_capacity(ops.len());
+        let mut add_buf: Vec<(&str, Elem, Option<u32>)> =
+            Vec::with_capacity(if add { ops.len().min(CHUNK) } else { 0 });
+        let mut del_buf: Vec<(&str, Elem)> = Vec::with_capacity(if add { 0 } else { ops.len().min(CHUNK) });
+        for chunk in ops.chunks(CHUNK) {
+            let r = if add {
+                add_buf.clear();
+                add_buf.extend(chunk.iter().map(|o| (o.set, o.elem, o.timeout)));
+                sock.add(&add_buf)
+            } else {
+                del_buf.clear();
+                del_buf.extend(chunk.iter().map(|o| (o.set, o.elem)));
+                sock.del(&del_buf)
+            };
+            let transport = r
+                .iter()
+                .find_map(|x| x.as_ref().err().filter(|e| e.is_transport()).cloned());
+            out.extend(r);
+            if let Some(e) = transport {
+                g.sock = None;
+                out.extend(std::iter::repeat_n(Err(e), ops.len().saturating_sub(out.len())));
+                break;
+            }
         }
-        r
+        out
     }
 
     fn with_deadline<T>(
@@ -351,13 +369,28 @@ impl RealBackend {
             },
         };
         let sock = g.sock.insert(sock);
-        let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
-        let r = sock.del_before(&v, &mut eff_now, eff_deadline);
-        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) || sock.reset_timeout().is_err()
-        {
+        const CHUNK: usize = 64;
+        let mut out = Vec::with_capacity(ops.len());
+        let mut del_buf: Vec<(&str, Elem)> = Vec::with_capacity(ops.len().min(CHUNK));
+        let mut drop_sock = false;
+        for chunk in ops.chunks(CHUNK) {
+            del_buf.clear();
+            del_buf.extend(chunk.iter().map(|o| (o.set, o.elem)));
+            let r = sock.del_before(&del_buf, &mut eff_now, eff_deadline);
+            let transport = r
+                .iter()
+                .find_map(|x| x.as_ref().err().filter(|e| e.is_transport()).cloned());
+            out.extend(r);
+            if let Some(e) = transport {
+                drop_sock = true;
+                out.extend(std::iter::repeat_n(Err(e), ops.len().saturating_sub(out.len())));
+                break;
+            }
+        }
+        if drop_sock || sock.reset_timeout().is_err() {
             g.sock = None;
         }
-        r
+        out
     }
 
     fn path(&self, name: &str) -> PathBuf {

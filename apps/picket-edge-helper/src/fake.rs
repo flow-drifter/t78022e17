@@ -797,8 +797,15 @@ impl FakeBackend {
                 break;
             }
             out.extend(self.do_del(chunk));
-            if let Some(hook) = self.st().on_del_ctl_chunk.as_mut() {
-                hook(chunk_idx);
+            let mut hook = self.st().on_del_ctl_chunk.take();
+            if let Some(f) = hook.as_mut() {
+                f(chunk_idx);
+            }
+            if let Some(f) = hook {
+                let mut st = self.st();
+                if st.on_del_ctl_chunk.is_none() {
+                    st.on_del_ctl_chunk = Some(f);
+                }
             }
             offset = end;
         }

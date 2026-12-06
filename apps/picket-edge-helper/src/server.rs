@@ -35,7 +35,7 @@ use picket_api::helper::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -122,7 +122,7 @@ impl DumpReplyGuard {
 
     fn commit(mut self) {
         self.armed = false;
-        self.gate.commit();
+        self.gate.commit(&self.store);
     }
 }
 
@@ -136,10 +136,13 @@ impl Drop for DumpReplyGuard {
 
 struct Reply {
     payload: Vec<u8>,
-    /// Optional absolute write deadline (for `dump`: shares the end-to-end request budget).
+    /// Optional absolute write deadline (for `dump`: shares the end-to-end request budget across
+    /// both data and error replies).
     write_deadline: Option<Instant>,
     /// Cancels/releases any published dump cursor if writing the response fails or times out.
     dump_guard: Option<DumpReplyGuard>,
+    /// Set when the peer closed or server shutdown fired while the request was running.
+    peer_closed: bool,
 }
 
 impl Reply {
@@ -148,6 +151,44 @@ impl Reply {
             payload,
             write_deadline: None,
             dump_guard: None,
+            peer_closed: false,
+        }
+    }
+
+    fn deadline(payload: Vec<u8>, write_deadline: Instant) -> Self {
+        Self {
+            payload,
+            write_deadline: Some(write_deadline),
+            dump_guard: None,
+            peer_closed: false,
+        }
+    }
+
+    fn closed() -> Self {
+        Self {
+            payload: Vec::new(),
+            write_deadline: None,
+            dump_guard: None,
+            peer_closed: true,
+        }
+    }
+}
+
+/// Resolves once the peer closes/resets its socket, violates the max frame size while a request
+/// is running, or server `shutdown` fires, preserving any valid pipelined bytes in `buf`.
+async fn peer_closed(rd: &mut OwnedReadHalf, buf: &mut BytesMut, shutdown: &mut watch::Receiver<bool>) {
+    loop {
+        if buf.len() >= MAX_FRAME + 4 {
+            match shutdown.changed().await {
+                Ok(()) | Err(_) => return,
+            }
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            r = rd.read_buf(buf) => match r {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            },
         }
     }
 }
@@ -376,8 +417,19 @@ impl<B: Backend> Server<B> {
                 match codec.decode(&mut buf) {
                     Ok(Some(f)) => {
                         started = None;
-                        let reply = self.handle(uid, &f, &mut mailbox).await;
+                        let reply = self
+                            .handle_with_peer(
+                                uid,
+                                &f,
+                                &mut mailbox,
+                                peer_closed(&mut rd, &mut buf, &mut shutdown),
+                            )
+                            .await;
                         drop(f);
+                        if reply.peer_closed {
+                            drop(reply.dump_guard);
+                            return Ok(());
+                        }
                         self.write_reply(&mut wr, reply).await?;
                         if buf.capacity() > BIG_FRAME && buf.len() < 4096 {
                             buf = BytesMut::from(&buf[..]);
@@ -437,18 +489,42 @@ impl<B: Backend> Server<B> {
         }
     }
 
+    fn try_write_nonblocking(&self, wr: &OwnedWriteHalf, payload: Vec<u8>) -> Result<(), String> {
+        let mut out = BytesMut::with_capacity(payload.len() + 4);
+        codec()
+            .encode(Bytes::from(payload), &mut out)
+            .map_err(|e| e.to_string())?;
+        match wr.try_write(&out) {
+            Ok(n) if n == out.len() => Ok(()),
+            Ok(_) => Err("dump response write deadline exceeded".into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err("dump response write deadline exceeded".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     async fn write_reply(&self, wr: &mut OwnedWriteHalf, reply: Reply) -> Result<(), String> {
         let Reply {
             payload,
             write_deadline,
             dump_guard,
+            peer_closed,
         } = reply;
+        if peer_closed {
+            drop(dump_guard);
+            return Ok(());
+        }
         let res = match write_deadline {
             Some(dl) => match dl.checked_duration_since(Instant::now()) {
                 Some(rem) if !rem.is_zero() => {
                     self.write_with_timeout(wr, payload, rem.min(self.cfg.write_timeout))
                         .await
                 }
+                // Budget already elapsed: for a small error reply (`dump_guard.is_none()`), allow
+                // a single non-blocking write so healthy peers still receive per-set timeout errors
+                // without tearing down control, while stalled peers never get a new write timeout.
+                _ if dump_guard.is_none() => self.try_write_nonblocking(wr, payload),
                 _ => Err("dump response write deadline exceeded".into()),
             },
             None => self.write(wr, payload).await,
@@ -513,7 +589,12 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    async fn dump_call(&self, id: Option<u64>, req: DumpRequest) -> Reply {
+    async fn dump_call(
+        &self,
+        id: Option<u64>,
+        req: DumpRequest,
+        peer_gone: impl std::future::Future<Output = ()>,
+    ) -> Reply {
         let budget = self.cfg.dump_timeout;
         let wall_deadline = Instant::now() + budget;
         let mono_deadline = self.b.mono().saturating_add(budget);
@@ -524,32 +605,63 @@ impl<B: Backend> Server<B> {
         let task = tokio::task::spawn_blocking(move || {
             dump::page_before_gated(&store, &*b, &req, Some(mono_deadline), &gate_worker)
         });
-        match timeout_at(wall_deadline, task).await {
-            Ok(Ok(Ok(r))) if Instant::now() < wall_deadline => Reply {
-                payload: frame(kind::DUMP, id, &r),
-                write_deadline: Some(wall_deadline),
-                dump_guard: Some(guard),
-            },
-            Ok(Ok(Ok(_))) => {
+        let outcome = tokio::select! {
+            res = timeout_at(wall_deadline, task) => Some(res),
+            () = peer_gone => None,
+        };
+        let Some(outcome) = outcome else {
+            drop(guard);
+            return Reply::closed();
+        };
+        match outcome {
+            Ok(Ok(Ok(r))) if Instant::now() < wall_deadline => {
+                let payload = frame(kind::DUMP, id, &r);
+                if Instant::now() < wall_deadline {
+                    Reply {
+                        payload,
+                        write_deadline: Some(wall_deadline),
+                        dump_guard: Some(guard),
+                        peer_closed: false,
+                    }
+                } else {
+                    drop(guard);
+                    Reply::deadline(
+                        err_frame(id, error_code::INTERNAL, "dump request timed out"),
+                        wall_deadline,
+                    )
+                }
+            }
+            Ok(Ok(Ok(_))) | Err(_) => {
                 drop(guard);
-                Reply::plain(err_frame(id, error_code::INTERNAL, "dump request timed out"))
+                Reply::deadline(
+                    err_frame(id, error_code::INTERNAL, "dump request timed out"),
+                    wall_deadline,
+                )
             }
             Ok(Ok(Err(e))) => {
                 drop(guard);
-                Reply::plain(frame(kind::ERROR, id, &e))
+                Reply::deadline(frame(kind::ERROR, id, &e), wall_deadline)
             }
             Ok(Err(_)) => {
                 drop(guard);
-                Reply::plain(err_frame(id, error_code::INTERNAL, "dump failed"))
-            }
-            Err(_) => {
-                drop(guard);
-                Reply::plain(err_frame(id, error_code::INTERNAL, "dump request timed out"))
+                Reply::deadline(err_frame(id, error_code::INTERNAL, "dump failed"), wall_deadline)
             }
         }
     }
 
+    #[cfg(test)]
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Reply {
+        self.handle_with_peer(uid, f, mailbox, std::future::pending())
+            .await
+    }
+
+    async fn handle_with_peer(
+        &self,
+        uid: u32,
+        f: &[u8],
+        mailbox: &mut Option<Arc<Mailbox>>,
+        peer_gone: impl std::future::Future<Output = ()>,
+    ) -> Reply {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
             let _permit = if f.len() > BIG_FRAME {
@@ -620,7 +732,7 @@ impl<B: Backend> Server<B> {
                 self.fast_call(id, kind::DELETE, |tx| Job::Delete(req.entries, tx))
                     .await,
             ),
-            Request::Dump(req) => self.dump_call(id, req).await,
+            Request::Dump(req) => self.dump_call(id, req, peer_gone).await,
             Request::Status => {
                 let s = self.shared.snapshot();
                 let (rejects, mon_rejects) = self
@@ -985,5 +1097,59 @@ mod apply_tests {
             assert_eq!(r["type"], "error", "{r}");
         }
         assert_eq!(shared.apply_waiters(), 0);
+    }
+
+    #[tokio::test]
+    async fn dump_error_replies_propagate_original_deadline_and_release_guard() {
+        let b = Arc::new(FakeBackend::new());
+        let shared = Shared::new();
+        let (tx, _rx) = sync_channel(engine::CMD_QUEUE);
+        let fast = fast::spawn(b.clone(), shared.clone(), tx.clone()).unwrap();
+        let cfg = ServerConfig {
+            dump_timeout: Duration::from_millis(250),
+            write_timeout: Duration::from_secs(10),
+            ..ServerConfig::default()
+        };
+        let s = Server::new(b, shared, tx, fast, cfg);
+        let mut mailbox = None;
+
+        // Helper error (`no_set`): must carry the original dump wall_deadline (<< write_timeout).
+        let before = Instant::now();
+        let r_noset = s
+            .handle(
+                0,
+                br#"{"type":"dump","id":1,"data":{"set":"picket4","limit":10}}"#,
+                &mut mailbox,
+            )
+            .await;
+        let v: serde_json::Value = serde_json::from_slice(&r_noset.payload).unwrap();
+        assert_eq!(v["type"], "error", "{v}");
+        assert_eq!(v["data"]["code"], error_code::NO_SET, "{v}");
+        let dl = r_noset
+            .write_deadline
+            .expect("dump error reply must propagate original wall_deadline");
+        assert!(
+            dl <= before + Duration::from_millis(400),
+            "dump error deadline must match dump_timeout, not write_timeout"
+        );
+        assert!(r_noset.dump_guard.is_none());
+
+        // Validation error (`limit == 0`): must also propagate original wall_deadline.
+        let before2 = Instant::now();
+        let r_inv = s
+            .handle(
+                0,
+                br#"{"type":"dump","id":2,"data":{"set":"picket4","limit":0}}"#,
+                &mut mailbox,
+            )
+            .await;
+        let v2: serde_json::Value = serde_json::from_slice(&r_inv.payload).unwrap();
+        assert_eq!(v2["type"], "error", "{v2}");
+        assert_eq!(v2["data"]["code"], error_code::INVALID, "{v2}");
+        let dl2 = r_inv
+            .write_deadline
+            .expect("dump invalid error must propagate original wall_deadline");
+        assert!(dl2 <= before2 + Duration::from_millis(400));
+        assert!(r_inv.dump_guard.is_none());
     }
 }

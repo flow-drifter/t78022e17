@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
+use ipnet::IpNet;
 use picket_api::edge_config::FwMode;
 use picket_api::helper::{
     ApplyRequest, ApplyResponse, CatchAllFinding, Conditions, HelperError, LocalDst, MAX_LOCAL_DST_NETS,
@@ -315,12 +316,14 @@ fn to_u32(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(NO_NODE - 1)
 }
 
+const DEL_TAG: u32 = 1 << 31;
+
 /// Builds parent pointers for one address family's dyadic CIDR intervals sorted by
 /// `(start ASC, end DESC, Add before Del)` using a monotone ancestor stack (height <= 33 for IPv4,
 /// <= 129 for IPv6). Every node appears after its parent so `0..len` is top-down and reverse is
 /// bottom-up topological order.
 fn append_family_nodes<T: Ord + Copy>(
-    mut items: Vec<(T, T, NodeKind, u32)>,
+    mut items: Vec<(T, T, u32)>,
     kind: &mut Vec<NodeKind>,
     item_id: &mut Vec<u32>,
     parent: &mut Vec<u32>,
@@ -328,19 +331,22 @@ fn append_family_nodes<T: Ord + Copy>(
     if items.is_empty() {
         return;
     }
-    items.sort_unstable_by_key(|&(s, e, k, id)| {
-        (s, std::cmp::Reverse(e), usize::from(k == NodeKind::Del), id)
-    });
+    items.sort_unstable_by_key(|&(s, e, tagged)| (s, std::cmp::Reverse(e), tagged));
     let mut stack: Vec<(T, u32)> = Vec::new();
-    for (s, e, k, id) in items {
+    for (s, e, tagged) in items {
         let _ = s;
         while stack.last().is_some_and(|&(top_end, _)| top_end < e) {
             stack.pop();
         }
         let u = to_u32(kind.len());
         let p = stack.last().map_or(NO_NODE, |&(_, pu)| pu);
+        let k = if tagged & DEL_TAG != 0 {
+            NodeKind::Del
+        } else {
+            NodeKind::Add
+        };
         kind.push(k);
-        item_id.push(id);
+        item_id.push(tagged & !DEL_TAG);
         parent.push(p);
         stack.push((e, u));
     }
@@ -393,39 +399,41 @@ struct PrefixForest {
     del_node: Vec<u32>,
 }
 
-fn push_family_ops(
-    ops: &[SetOp],
-    kind: NodeKind,
-    v4: &mut Vec<(u32, u32, NodeKind, u32)>,
-    v6: &mut Vec<(u128, u128, NodeKind, u32)>,
+fn push_family_cidrs(
+    cidrs: &[(IpAddr, u8)],
+    tag: u32,
+    v4: &mut Vec<(u32, u32, u32)>,
+    v6: &mut Vec<([u8; 16], [u8; 16], u32)>,
 ) {
-    for (idx, op) in ops.iter().enumerate() {
-        let id = to_u32(idx);
-        match elem_cidr(&op.elem) {
-            (IpAddr::V4(ip), len) => {
-                let (s, e) = v4_range(ip, len);
-                v4.push((s, e, kind, id));
+    for (idx, &(ip, len)) in cidrs.iter().enumerate() {
+        let tagged = tag | to_u32(idx);
+        match ip {
+            IpAddr::V4(v4_ip) => {
+                let (s, e) = v4_range(v4_ip, len);
+                v4.push((s, e, tagged));
             }
-            (IpAddr::V6(ip), len) => {
-                let (s, e) = v6_range(ip, len);
-                v6.push((s, e, kind, id));
+            IpAddr::V6(v6_ip) => {
+                let (s, e) = v6_range(v6_ip, len);
+                v6.push((s.to_be_bytes(), e.to_be_bytes(), tagged));
             }
         }
     }
 }
 
 impl PrefixForest {
-    fn build(adds: &[SetOp], dels: &[SetOp]) -> Self {
-        let mut v4: Vec<(u32, u32, NodeKind, u32)> = Vec::new();
-        let mut v6: Vec<(u128, u128, NodeKind, u32)> = Vec::new();
-        push_family_ops(adds, NodeKind::Add, &mut v4, &mut v6);
-        push_family_ops(dels, NodeKind::Del, &mut v4, &mut v6);
+    fn build(adds: &[(IpAddr, u8)], dels: &[(IpAddr, u8)]) -> Self {
         let total = adds.len() + dels.len();
         let mut kind = Vec::with_capacity(total);
         let mut item_id = Vec::with_capacity(total);
         let mut parent = Vec::with_capacity(total);
-        append_family_nodes(v4, &mut kind, &mut item_id, &mut parent);
-        append_family_nodes(v6, &mut kind, &mut item_id, &mut parent);
+        {
+            let mut v4: Vec<(u32, u32, u32)> = Vec::new();
+            let mut v6: Vec<([u8; 16], [u8; 16], u32)> = Vec::new();
+            push_family_cidrs(adds, 0, &mut v4, &mut v6);
+            push_family_cidrs(dels, DEL_TAG, &mut v4, &mut v6);
+            append_family_nodes(v4, &mut kind, &mut item_id, &mut parent);
+            append_family_nodes(v6, &mut kind, &mut item_id, &mut parent);
+        }
         let (child_offsets, child_nodes) = build_children_csr(&parent);
 
         let mut add_node = vec![NO_NODE; adds.len()];
@@ -587,22 +595,25 @@ fn add_tier(unlock_count: u32, has_overlap: bool) -> AddTier {
 /// Incremental `O(A + D)`-memory static/exempt replacement planner backed by [`PrefixForest`].
 ///
 /// Tracks exact CIDR overlap dependencies without allocating pairwise overlap edges, immediately
-/// unlocks newly safe deletions after every swap at any scale (`STATIC_MAX = 65,536`), and
-/// prefers additions that unlock overlapping old members over unrelated additions.
+/// unlocks newly safe deletions after every swap at any scale (`STATIC_MAX = 65,536`), prefers
+/// additions that unlock overlapping old members over unrelated additions, and batches independent
+/// `Progress` additions while preserving exact unlock priority after any acknowledgment that can
+/// promote a `DirectUnlock` add.
 struct StaticSyncPlanner {
-    adds: Vec<Option<SetOp>>,
-    dels: Vec<Option<SetOp>>,
+    set: &'static str,
+    adds: Vec<Option<(IpAddr, u8)>>,
+    dels: Vec<Option<(IpAddr, u8)>>,
     forest: PrefixForest,
-    ready_dels: BTreeSet<usize>,
-    overlapping_dels: BTreeSet<usize>,
+    ready_dels: BTreeSet<u32>,
+    overlapping_dels: BTreeSet<u32>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
     /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
-    direct_unlock_adds: BTreeSet<usize>,
+    direct_unlock_adds: BTreeSet<u32>,
     /// Tier 2: installing this add reduces remaining overlap blockers on an old member.
-    progress_adds: BTreeSet<usize>,
+    progress_adds: BTreeSet<u32>,
     /// Tier 3: unrelated addition overlapping no pending deletion.
-    unrelated_adds: BTreeSet<usize>,
+    unrelated_adds: BTreeSet<u32>,
     pending_adds: usize,
     /// Reusable DFS stack for downward lazy-pruned propagation (bounded by `K`, zero per-op alloc).
     walk_stack: Vec<u32>,
@@ -618,20 +629,23 @@ struct ForestAncestors {
 }
 
 struct InitialDeps {
-    ready_dels: BTreeSet<usize>,
-    overlapping_dels: BTreeSet<usize>,
+    ready_dels: BTreeSet<u32>,
+    overlapping_dels: BTreeSet<u32>,
     add_unlock_count: Vec<u32>,
     add_has_overlap: Vec<bool>,
 }
 
-fn filter_unblocked_dels(candidate_dels: Vec<SetOp>, blocked_adds: &[(IpAddr, u8)]) -> Vec<SetOp> {
+fn filter_unblocked_dels(
+    candidate_dels: Vec<(IpAddr, u8)>,
+    blocked_adds: &[(IpAddr, u8)],
+) -> Vec<(IpAddr, u8)> {
     if blocked_adds.is_empty() {
         return candidate_dels;
     }
     let blocked_idx = CidrIndex::build(blocked_adds.iter().copied());
     candidate_dels
         .into_iter()
-        .filter(|op| !blocked_idx.overlaps(elem_cidr(&op.elem)))
+        .filter(|&cidr| !blocked_idx.overlaps(cidr))
         .collect()
 }
 
@@ -661,9 +675,9 @@ fn init_planner_deps(forest: &PrefixForest, anc: &ForestAncestors, n_a: usize) -
     let mut add_unlock_count = vec![0u32; n_a];
     let mut add_has_overlap = vec![false; n_a];
     for u in 0..forest.kind.len() {
-        let id = forest.item_id[u] as usize;
+        let id = forest.item_id[u];
         if forest.kind[u] == NodeKind::Add {
-            add_has_overlap[id] = anc.dels[u] > 0 || forest.sub_dels[u] > 0;
+            add_has_overlap[id as usize] = anc.dels[u] > 0 || forest.sub_dels[u] > 0;
             continue;
         }
         let dep = anc.adds[u] + forest.sub_adds[u];
@@ -689,21 +703,22 @@ fn init_add_tiers(
     forest: &mut PrefixForest,
     add_unlock_count: &[u32],
     add_has_overlap: &[bool],
-) -> (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>) {
+) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<u32>) {
     let mut direct_unlock_adds = BTreeSet::new();
     let mut progress_adds = BTreeSet::new();
     let mut unrelated_adds = BTreeSet::new();
     for a in 0..add_unlock_count.len() {
+        let a_u32 = to_u32(a);
         match add_tier(add_unlock_count[a], add_has_overlap[a]) {
             AddTier::DirectUnlock => {
-                direct_unlock_adds.insert(a);
+                direct_unlock_adds.insert(a_u32);
                 forest.sub_direct[forest.add_node[a] as usize] = 1;
             }
             AddTier::Progress => {
-                progress_adds.insert(a);
+                progress_adds.insert(a_u32);
             }
             AddTier::Unrelated => {
-                unrelated_adds.insert(a);
+                unrelated_adds.insert(a_u32);
             }
         }
     }
@@ -717,7 +732,12 @@ fn init_add_tiers(
 }
 
 impl StaticSyncPlanner {
-    fn build(refill_adds: Vec<SetOp>, candidate_dels: Vec<SetOp>, blocked_adds: &[(IpAddr, u8)]) -> Self {
+    fn build(
+        set: &'static str,
+        refill_adds: Vec<(IpAddr, u8)>,
+        candidate_dels: Vec<(IpAddr, u8)>,
+        blocked_adds: &[(IpAddr, u8)],
+    ) -> Self {
         let dels = filter_unblocked_dels(candidate_dels, blocked_adds);
         let n_a = refill_adds.len();
         let mut forest = PrefixForest::build(&refill_adds, &dels);
@@ -727,6 +747,7 @@ impl StaticSyncPlanner {
             init_add_tiers(&mut forest, &deps.add_unlock_count, &deps.add_has_overlap);
 
         Self {
+            set,
             adds: refill_adds.into_iter().map(Some).collect(),
             dels: dels.into_iter().map(Some).collect(),
             forest,
@@ -744,7 +765,15 @@ impl StaticSyncPlanner {
         }
     }
 
-    fn tier_set_mut(&mut self, tier: AddTier) -> &mut BTreeSet<usize> {
+    fn make_op(&self, (ip, prefix): (IpAddr, u8)) -> SetOp {
+        SetOp {
+            set: self.set,
+            elem: Elem::net(ip, prefix),
+            timeout: None,
+        }
+    }
+
+    fn tier_set_mut(&mut self, tier: AddTier) -> &mut BTreeSet<u32> {
         match tier {
             AddTier::DirectUnlock => &mut self.direct_unlock_adds,
             AddTier::Progress => &mut self.progress_adds,
@@ -756,8 +785,9 @@ impl StaticSyncPlanner {
         if old == new {
             return;
         }
-        self.tier_set_mut(old).remove(&a);
-        self.tier_set_mut(new).insert(a);
+        let a_u32 = to_u32(a);
+        self.tier_set_mut(old).remove(&a_u32);
+        self.tier_set_mut(new).insert(a_u32);
         let u = self.forest.add_node[a];
         if old != AddTier::DirectUnlock && new == AddTier::DirectUnlock {
             self.forest.adjust_sub_direct(u, 1);
@@ -792,7 +822,7 @@ impl StaticSyncPlanner {
         }
         self.pending_adds = self.pending_adds.saturating_sub(1);
         let tier = add_tier(self.add_unlock_count[a], self.add_has_overlap[a]);
-        self.tier_set_mut(tier).remove(&a);
+        self.tier_set_mut(tier).remove(&to_u32(a));
         let u = self.forest.add_node[a];
         if tier == AddTier::DirectUnlock {
             self.forest.adjust_sub_direct(u, -1);
@@ -825,9 +855,10 @@ impl StaticSyncPlanner {
         let mut ids = Vec::with_capacity(self.ready_dels.len());
         let mut ops = Vec::with_capacity(self.ready_dels.len());
         for &d in &self.ready_dels {
-            if let Some(op) = self.dels[d] {
-                ids.push(d);
-                ops.push(op);
+            let di = d as usize;
+            if let Some(cidr) = self.dels[di] {
+                ids.push(di);
+                ops.push(self.make_op(cidr));
             }
         }
         (ids, ops)
@@ -835,7 +866,8 @@ impl StaticSyncPlanner {
 
     fn first_overlapping_del(&self) -> Option<(usize, SetOp)> {
         let &d = self.overlapping_dels.first()?;
-        Some((d, self.dels[d]?))
+        let di = d as usize;
+        Some((di, self.make_op(self.dels[di]?)))
     }
 
     fn consider_preferred(&self, best: &mut Option<(bool, usize)>, a: usize) {
@@ -872,62 +904,130 @@ impl StaticSyncPlanner {
         best.map(|(_, a)| a)
     }
 
-    /// Picks the batch size for the next refill round so acknowledgments that promote a new
-    /// `DirectUnlock` add are re-evaluated before spending remaining spare slots on lower tiers.
-    fn next_refill_batch_len(
+    fn extend_from_tier(tier: &BTreeSet<u32>, limit: usize, skip: Option<usize>, out: &mut Vec<usize>) {
+        for &a in tier {
+            if out.len() >= limit {
+                break;
+            }
+            let ai = a as usize;
+            if Some(ai) != skip {
+                out.push(ai);
+            }
+        }
+    }
+
+    /// Ensures every active `Del` ancestor of `u` has its current dependency count cached in
+    /// `rem_dep`, computing ancestor add counts in one `O(height)` top-down pass over `path`.
+    fn cache_del_ancestors(&self, u: usize, path: &mut Vec<u32>, rem_dep: &mut HashMap<u32, u32>) {
+        path.clear();
+        let mut p = self.forest.parent[u];
+        let mut missing = false;
+        while p != NO_NODE {
+            let pi = p as usize;
+            path.push(p);
+            if self.forest.is_active_del(pi) && !rem_dep.contains_key(&p) {
+                missing = true;
+            }
+            p = self.forest.parent[pi];
+        }
+        if !missing {
+            return;
+        }
+        let mut anc_adds = 0u32;
+        for &node in path.iter().rev() {
+            let ni = node as usize;
+            if self.forest.is_active_del(ni) {
+                rem_dep
+                    .entry(node)
+                    .or_insert_with(|| anc_adds + self.forest.sub_adds[ni]);
+            } else if self.forest.is_active_add(ni) {
+                anc_adds += 1;
+            }
+        }
+    }
+
+    fn decrement_ancestor_deps(path: &[u32], rem_dep: &mut HashMap<u32, u32>) -> bool {
+        let mut promotes = false;
+        for &node in path {
+            if let Some(dep) = rem_dep.get_mut(&node) {
+                *dep = dep.saturating_sub(1);
+                promotes |= *dep <= 1;
+            }
+        }
+        promotes
+    }
+
+    /// Batches independent `Progress` adds while every overlapping `Del` keeps `dep >= 2`,
+    /// stopping immediately after any add that drops a `Del` to `dep == 1` (promoting its sole
+    /// remaining blocker to `DirectUnlock`) or that covers descendant `Del`s (`sub_dels > 0`).
+    fn take_progress_batch(&self, limit: usize) -> Vec<usize> {
+        let mut ids = Vec::new();
+        let mut path = Vec::with_capacity(128);
+        let mut rem_dep: HashMap<u32, u32> = HashMap::new();
+        for &a in &self.progress_adds {
+            if ids.len() >= limit {
+                break;
+            }
+            let ai = a as usize;
+            let u = self.forest.add_node[ai] as usize;
+            if self.forest.sub_dels[u] > 0 {
+                if ids.is_empty() {
+                    ids.push(ai);
+                }
+                break;
+            }
+            self.cache_del_ancestors(u, &mut path, &mut rem_dep);
+            let promotes = Self::decrement_ancestor_deps(&path, &mut rem_dep);
+            ids.push(ai);
+            if promotes {
+                break;
+            }
+        }
+        ids
+    }
+
+    /// Selects the next refill batch: batches all independent work within the highest active tier
+    /// while stopping immediately before spending spare slots past an ACK that can promote a new
+    /// `DirectUnlock` add.
+    fn take_next_refill_batch(
         &self,
         available_slots: usize,
         preferred: Option<usize>,
         dels_empty: bool,
         budget_left: usize,
-    ) -> usize {
+    ) -> (Vec<usize>, Vec<SetOp>) {
         if budget_left == 0 || self.pending_adds == 0 {
-            return 0;
-        }
-        if preferred.is_some() {
-            return 1;
-        }
-        if dels_empty {
-            return self.pending_adds.min(budget_left);
-        }
-        if !self.direct_unlock_adds.is_empty() {
-            return available_slots
-                .min(self.direct_unlock_adds.len())
-                .min(budget_left);
-        }
-        if !self.progress_adds.is_empty() {
-            // Send one progress add and re-evaluate immediately after its ACK so a newly promoted
-            // sole blocker (`DirectUnlock`) takes the next spare slot.
-            return 1;
-        }
-        available_slots.min(self.unrelated_adds.len()).min(budget_left)
-    }
-
-    fn extend_from_tier(tier: &BTreeSet<usize>, limit: usize, skip: Option<usize>, out: &mut Vec<usize>) {
-        for &a in tier {
-            if out.len() >= limit {
-                break;
-            }
-            if Some(a) != skip {
-                out.push(a);
-            }
-        }
-    }
-
-    fn take_refill_batch(&self, limit: usize, preferred: Option<usize>) -> (Vec<usize>, Vec<SetOp>) {
-        let n = limit.min(self.pending_adds);
-        if n == 0 {
             return (Vec::new(), Vec::new());
         }
-        let mut ids = Vec::with_capacity(n);
-        let skip = preferred.filter(|&a| self.adds[a].is_some());
-        if let Some(a) = skip {
-            ids.push(a);
-        }
-        Self::extend_from_tier(&self.direct_unlock_adds, n, skip, &mut ids);
-        Self::extend_from_tier(&self.progress_adds, n, skip, &mut ids);
-        Self::extend_from_tier(&self.unrelated_adds, n, skip, &mut ids);
-        let ops = ids.iter().filter_map(|&a| self.adds[a]).collect();
+        let ids = if let Some(a) = preferred.filter(|&a| self.adds[a].is_some()) {
+            vec![a]
+        } else if dels_empty {
+            let n = self.pending_adds.min(budget_left);
+            let mut ids = Vec::with_capacity(n);
+            Self::extend_from_tier(&self.direct_unlock_adds, n, None, &mut ids);
+            Self::extend_from_tier(&self.progress_adds, n, None, &mut ids);
+            Self::extend_from_tier(&self.unrelated_adds, n, None, &mut ids);
+            ids
+        } else if !self.direct_unlock_adds.is_empty() {
+            let n = available_slots
+                .min(self.direct_unlock_adds.len())
+                .min(budget_left);
+            let mut ids = Vec::with_capacity(n);
+            Self::extend_from_tier(&self.direct_unlock_adds, n, None, &mut ids);
+            ids
+        } else if !self.progress_adds.is_empty() {
+            let n = available_slots.min(self.progress_adds.len()).min(budget_left);
+            self.take_progress_batch(n)
+        } else {
+            let n = available_slots.min(self.unrelated_adds.len()).min(budget_left);
+            let mut ids = Vec::with_capacity(n);
+            Self::extend_from_tier(&self.unrelated_adds, n, None, &mut ids);
+            ids
+        };
+        let ops = ids
+            .iter()
+            .filter_map(|&a| self.adds[a].map(|cidr| self.make_op(cidr)))
+            .collect();
         (ids, ops)
     }
 
@@ -986,7 +1086,7 @@ impl StaticSyncPlanner {
             }
             let self_del = u32::from(self.forest.is_active_del(ci));
             if self_del == 1 {
-                let d = self.forest.item_id[ci] as usize;
+                let d = self.forest.item_id[ci];
                 match self.forest.sub_adds[ci] {
                     0 => {
                         self.overlapping_dels.remove(&d);
@@ -1028,7 +1128,7 @@ impl StaticSyncPlanner {
                 cur_anc_cnt -= 1;
                 cur_anc_xor ^= self.forest.item_id[pi];
             } else if self.forest.is_active_del(pi) {
-                let d = self.forest.item_id[pi] as usize;
+                let d = self.forest.item_id[pi];
                 let dep = cur_anc_cnt + self.forest.sub_adds[pi];
                 if dep == 0 {
                     self.overlapping_dels.remove(&d);
@@ -1086,13 +1186,14 @@ impl StaticSyncPlanner {
         if self.dels[d].take().is_none() {
             return;
         }
+        let d_u32 = to_u32(d);
         let u = self.forest.del_node[d] as usize;
         let (anc_add_cnt, anc_add_xor, anc_del_cnt) = self.forest.ancestor_summary(u);
         let dep = anc_add_cnt + self.forest.sub_adds[u];
         if dep == 0 {
-            self.ready_dels.remove(&d);
+            self.ready_dels.remove(&d_u32);
         } else {
-            self.overlapping_dels.remove(&d);
+            self.overlapping_dels.remove(&d_u32);
             if dep == 1 {
                 let sole = (anc_add_xor ^ self.forest.sub_adds_xor[u]) as usize;
                 self.adjust_add_unlock(sole, -1);
@@ -1167,8 +1268,8 @@ impl StaticSyncPlanner {
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         self.forest.heap_bytes()
-            + self.adds.capacity() * std::mem::size_of::<Option<SetOp>>()
-            + self.dels.capacity() * std::mem::size_of::<Option<SetOp>>()
+            + self.adds.capacity() * std::mem::size_of::<Option<(IpAddr, u8)>>()
+            + self.dels.capacity() * std::mem::size_of::<Option<(IpAddr, u8)>>()
             + self.add_unlock_count.capacity() * std::mem::size_of::<u32>()
             + self.add_has_overlap.capacity() * std::mem::size_of::<bool>()
             + self.walk_stack.capacity() * std::mem::size_of::<u32>()
@@ -1176,7 +1277,7 @@ impl StaticSyncPlanner {
 }
 
 struct StaticSyncState {
-    refill_adds: Vec<SetOp>,
+    refill_adds: Vec<(IpAddr, u8)>,
     blocked_adds: Vec<(IpAddr, u8)>,
     failed: Option<String>,
     capacity_error: Option<String>,
@@ -1197,6 +1298,53 @@ const MAX_STATIC_DEL_RETRIES: usize = 3;
 
 fn should_stop_static_retry(retries: usize, resolved: usize, prior_transport_failure: bool) -> bool {
     ((retries > 0 || prior_transport_failure) && resolved == 0) || retries >= MAX_STATIC_DEL_RETRIES
+}
+
+type NetCidr = (IpAddr, u8);
+
+fn diff_sorted_nets(want: &[IpNet], have: &[IpNet]) -> (Vec<NetCidr>, Vec<NetCidr>) {
+    let mut add_cidrs = Vec::new();
+    let mut del_cidrs = Vec::new();
+    let (mut wi, mut hi) = (0usize, 0usize);
+    while wi < want.len() && hi < have.len() {
+        match want[wi].cmp(&have[hi]) {
+            std::cmp::Ordering::Less => {
+                add_cidrs.push((want[wi].addr(), want[wi].prefix_len()));
+                wi += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                del_cidrs.push((have[hi].addr(), have[hi].prefix_len()));
+                hi += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                wi += 1;
+                hi += 1;
+            }
+        }
+    }
+    add_cidrs.extend(want[wi..].iter().map(|n| (n.addr(), n.prefix_len())));
+    del_cidrs.extend(have[hi..].iter().map(|n| (n.addr(), n.prefix_len())));
+    (add_cidrs, del_cidrs)
+}
+
+fn push_bounded_net(have: &mut Vec<IpNet>, cap: usize, m: &crate::ipset::Member, cut: &mut bool) {
+    if *cut {
+        return;
+    }
+    let (ip, prefix) = elem_cidr(&m.elem);
+    let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+    let Ok(net) = IpNet::new(ip, prefix.min(max_prefix)) else {
+        return;
+    };
+    if have.len() >= cap {
+        *cut = true;
+        return;
+    }
+    if have.len() == have.capacity() {
+        let room = cap.saturating_sub(have.len()).max(1);
+        have.reserve_exact((have.capacity() / 8).max(1024).min(room));
+    }
+    have.push(net);
 }
 
 impl<B: Backend> Engine<B> {
@@ -1525,6 +1673,10 @@ impl<B: Backend> Engine<B> {
     /// were compared and left equal within [`STATIC_FULL_CHECK`] is skipped while its entry count
     /// still matches; the count alone never stands in for a comparison that hasn't succeeded
     /// (#175: members replaced one for one keep the count). `force` compares every set.
+    ///
+    /// Sets that failed [`Self::check_set`] (e.g. a referenced incompatible set) or hold more
+    /// than [`STATIC_MAX`] members are left untouched and reported truthfully without allocating
+    /// unbounded listing/planner buffers or removing unrelated coverage.
     fn sync_static(
         &mut self,
         fills: &HashMap<&'static str, u64>,
@@ -1533,44 +1685,65 @@ impl<B: Backend> Engine<B> {
         pending: &mut Vec<String>,
     ) {
         for set in [sets::STATIC4, sets::STATIC6, sets::EXEMPT4, sets::EXEMPT6] {
-            let want: BTreeSet<(IpAddr, u8)> = self
-                .desired
-                .members(set)
-                .iter()
-                .map(|n| (n.addr(), n.prefix_len()))
-                .collect();
-            let checked = self
-                .static_checked
-                .get(set)
-                .is_some_and(|t| now.saturating_sub(*t) < STATIC_FULL_CHECK);
-            if !force && checked && fills.get(set) == Some(&(want.len() as u64)) {
-                continue;
-            }
-            // Unchecked until this comparison succeeds: a failure below is retried at the next
-            // pass (2 s), not at the next full check.
+            self.sync_one_static_set(set, fills, now, force, pending);
+        }
+    }
+
+    fn sync_one_static_set(
+        &mut self,
+        set: &'static str,
+        fills: &HashMap<&'static str, u64>,
+        now: Duration,
+        force: bool,
+        pending: &mut Vec<String>,
+    ) {
+        let cap = STATIC_MAX as usize;
+        let Some(&fill) = fills.get(set) else {
+            // `check_set` already reported this set pending (e.g. referenced incompatible set);
+            // avoid listing/mutating it or allocating buffers for an oversized foreign set.
             self.static_checked.remove(set);
-            let mut have = BTreeSet::new();
-            let mut cut = false;
-            let host = |ip: &IpAddr| if ip.is_ipv4() { 32 } else { 128 };
-            let listed = self.b.ipset_list(set, &mut |m| {
-                if have.len() <= 2 * STATIC_MAX as usize {
-                    have.insert((m.elem.ip, m.elem.cidr.unwrap_or_else(|| host(&m.elem.ip))));
-                } else {
-                    cut = true;
-                }
-            });
-            if let Err(e) = listed {
-                pending.push(format!("entries:{set}:{}", e.reason()));
-                continue;
-            }
-            if let Some(r) = self.update_static_members(set, want, have) {
-                pending.push(format!("entries:{set}:{r}"));
-            } else if cut {
-                // More members than were read: the rest go at the next pass.
-                pending.push(format!("entries:{set}:too_many"));
-            } else {
-                self.static_checked.insert(set, now);
-            }
+            return;
+        };
+        let want_len = self.desired.members(set).len();
+        let checked = self
+            .static_checked
+            .get(set)
+            .is_some_and(|t| now.saturating_sub(*t) < STATIC_FULL_CHECK);
+        if !force && checked && fill == want_len as u64 {
+            return;
+        }
+        // Unchecked until this comparison succeeds: a failure below is retried at the next
+        // pass (2 s), not at the next full check.
+        self.static_checked.remove(set);
+        if fill > u64::from(STATIC_MAX) {
+            pending.push(format!("entries:{set}:too_many"));
+            return;
+        }
+        let reserve = usize::try_from(fill).unwrap_or(cap).min(cap);
+        let mut have: Vec<IpNet> = Vec::with_capacity(reserve);
+        let mut cut = false;
+        let listed = self.b.ipset_list(set, &mut |m| {
+            push_bounded_net(&mut have, cap, &m, &mut cut);
+        });
+        if let Err(e) = listed {
+            pending.push(format!("entries:{set}:{}", e.reason()));
+            return;
+        }
+        if cut {
+            // Refuse to diff or delete against a truncated listing so unrelated coverage is
+            // never removed; report bounded overflow truthfully.
+            drop(have);
+            pending.push(format!("entries:{set}:too_many"));
+            return;
+        }
+        have.sort_unstable();
+        have.dedup();
+        let (add_cidrs, del_cidrs) = diff_sorted_nets(self.desired.members(set), &have);
+        drop(have);
+        if let Some(r) = self.update_static_members(set, add_cidrs, del_cidrs) {
+            pending.push(format!("entries:{set}:{r}"));
+        } else {
+            self.static_checked.insert(set, now);
         }
     }
 
@@ -1583,31 +1756,19 @@ impl<B: Backend> Engine<B> {
     fn update_static_members(
         &self,
         set: &'static str,
-        want: BTreeSet<(IpAddr, u8)>,
-        have: BTreeSet<(IpAddr, u8)>,
+        add_cidrs: Vec<(IpAddr, u8)>,
+        del_cidrs: Vec<(IpAddr, u8)>,
     ) -> Option<String> {
-        let add_cidrs: Vec<(IpAddr, u8)> = want.difference(&have).copied().collect();
         let mut st = self.run_initial_static_adds(set, &add_cidrs);
-
-        let candidate_dels: Vec<SetOp> = have
-            .difference(&want)
-            .copied()
-            .map(|(ip, prefix)| SetOp {
-                set,
-                elem: Elem::net(ip, prefix),
-                timeout: None,
-            })
-            .collect();
-        drop(want);
-        drop(have);
         drop(add_cidrs);
 
-        let pending_adds = if candidate_dels.is_empty() {
+        let pending_adds = if del_cidrs.is_empty() {
             st.refill_adds.len()
         } else {
             let mut planner = StaticSyncPlanner::build(
+                set,
                 std::mem::take(&mut st.refill_adds),
-                candidate_dels,
+                del_cidrs,
                 &st.blocked_adds,
             );
             self.run_static_dels_and_refill(&mut planner, &mut st);
@@ -1644,12 +1805,13 @@ impl<B: Backend> Engine<B> {
             })
             .collect();
         let mut results = self.b.ipset_add_ctl(&ops).into_iter();
-        for (&cidr, op) in add_cidrs.iter().zip(ops) {
+        drop(ops);
+        for &cidr in add_cidrs {
             match results.next() {
                 Some(Ok(())) => {}
                 Some(Err(e)) if e.is_set_full() => {
                     st.capacity_error = Some(e.reason());
-                    st.refill_adds.push(op);
+                    st.refill_adds.push(cidr);
                 }
                 Some(Err(e)) => {
                     st.transport_failed |= e.is_transport();
@@ -1846,13 +2008,12 @@ impl<B: Backend> Engine<B> {
         &self,
         planner: &mut StaticSyncPlanner,
         st: &mut StaticSyncState,
-        send_len: usize,
+        ids: Vec<usize>,
+        ops: &[SetOp],
         available_slots: &mut usize,
-        preferred_add: Option<usize>,
     ) -> (usize, bool, Option<String>) {
-        let (ids, ops) = planner.take_refill_batch(send_len, preferred_add);
         st.refill_submissions = st.refill_submissions.saturating_add(ops.len());
-        let mut results = self.b.ipset_add_ctl(&ops).into_iter();
+        let mut results = self.b.ipset_add_ctl(ops).into_iter();
         let mut resolved = 0usize;
         let mut hit_full = false;
         let mut round_transport: Option<String> = None;
@@ -1864,9 +2025,10 @@ impl<B: Backend> Engine<B> {
                     resolved += 1;
                 }
                 Some(Err(e)) if e.is_set_full() => {
+                    // Entry remains pending in `planner`; do not count `set_full` as resolved
+                    // progress for transport retry accounting.
                     st.capacity_error = Some(e.reason());
                     hit_full = true;
-                    resolved += 1;
                 }
                 Some(Err(e)) if !e.is_transport() => {
                     st.failed.get_or_insert_with(|| e.reason());
@@ -1884,6 +2046,53 @@ impl<B: Backend> Engine<B> {
         (resolved, hit_full, round_transport)
     }
 
+    fn record_refill_transport_error(st: &mut StaticSyncState, reason: String, resolved: usize) -> bool {
+        st.refill_transport_error = Some(reason);
+        let stop = should_stop_static_retry(st.refill_transport_failures, resolved, st.transport_failed);
+        st.refill_transport_failures += 1;
+        if stop || st.refill_transport_failures > MAX_STATIC_DEL_RETRIES {
+            st.refill_transport_exhausted = true;
+        }
+        st.refill_transport_exhausted
+    }
+
+    fn run_refill_step(
+        &self,
+        planner: &mut StaticSyncPlanner,
+        st: &mut StaticSyncState,
+        available_slots: &mut usize,
+        preferred_add: &mut Option<usize>,
+    ) -> bool {
+        if st.refill_transport_exhausted || st.refill_submissions >= st.max_refill_submissions {
+            return false;
+        }
+        let dels_empty = planner.all_dels_empty();
+        let pref = preferred_add.take();
+        let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
+        let (ids, ops) = planner.take_next_refill_batch(*available_slots, pref, dels_empty, budget_left);
+        if ops.is_empty() {
+            return false;
+        }
+        let (resolved, hit_full, round_transport) =
+            self.run_static_refill_round(planner, st, ids, &ops, available_slots);
+        if hit_full {
+            *available_slots = 0;
+        }
+        if let Some(reason) = round_transport {
+            // Account for simultaneous `hit_full` and transport failure before returning so
+            // neither the ambiguous transport error nor the persistent retry budget is dropped.
+            let exhausted = Self::record_refill_transport_error(st, reason, resolved);
+            return !hit_full && !exhausted && dels_empty;
+        }
+        if hit_full {
+            return false;
+        }
+        if !planner.has_pending_adds() {
+            st.refill_transport_error = None;
+        }
+        !(dels_empty && pref.is_none())
+    }
+
     fn refill_static_adds(
         &self,
         planner: &mut StaticSyncPlanner,
@@ -1892,38 +2101,7 @@ impl<B: Backend> Engine<B> {
         mut preferred_add: Option<usize>,
     ) {
         while *available_slots > 0 && planner.has_pending_adds() {
-            if st.refill_transport_exhausted || st.refill_submissions >= st.max_refill_submissions {
-                return;
-            }
-            let dels_empty = planner.all_dels_empty();
-            let pref = preferred_add.take();
-            let budget_left = st.max_refill_submissions.saturating_sub(st.refill_submissions);
-            let send_len = planner.next_refill_batch_len(*available_slots, pref, dels_empty, budget_left);
-            if send_len == 0 {
-                return;
-            }
-            let (resolved, hit_full, round_transport) =
-                self.run_static_refill_round(planner, st, send_len, available_slots, pref);
-            if hit_full {
-                *available_slots = 0;
-                return;
-            }
-            if let Some(reason) = round_transport {
-                st.refill_transport_error = Some(reason);
-                let stop =
-                    should_stop_static_retry(st.refill_transport_failures, resolved, st.transport_failed);
-                st.refill_transport_failures += 1;
-                if stop || st.refill_transport_failures > MAX_STATIC_DEL_RETRIES {
-                    st.refill_transport_exhausted = true;
-                    return;
-                }
-                if !dels_empty {
-                    return;
-                }
-                continue;
-            }
-            st.refill_transport_error = None;
-            if dels_empty && pref.is_none() {
+            if !self.run_refill_step(planner, st, available_slots, &mut preferred_add) {
                 return;
             }
         }
@@ -2732,27 +2910,23 @@ mod tests {
 
     #[test]
     fn static_sync_planner_promotes_sole_blockers_and_cleans_up_blocked_adds() {
-        let op = |s: &str, len: u8| SetOp {
-            set: sets::STATIC4,
-            elem: Elem::net(s.parse().unwrap(), len),
-            timeout: None,
-        };
+        let cidr = |s: &str, len: u8| (s.parse::<IpAddr>().unwrap(), len);
         // d0 (10.0.0.0/24) is blocked by TWO halves: a1 (10.0.0.0/25) and a2 (10.0.0.128/25).
         // d1 (10.1.0.0/24) is blocked by ONE replacement: a3 (10.1.0.1/32).
         // a0 (1.1.1.1/32) is unrelated and sorts first.
         let adds = vec![
-            op("1.1.1.1", 32),
-            op("10.0.0.0", 25),
-            op("10.0.0.128", 25),
-            op("10.1.0.1", 32),
+            cidr("1.1.1.1", 32),
+            cidr("10.0.0.0", 25),
+            cidr("10.0.0.128", 25),
+            cidr("10.1.0.1", 32),
         ];
-        let dels = vec![op("10.0.0.0", 24), op("10.1.0.0", 24)];
-        let mut p = StaticSyncPlanner::build(adds, dels, &[]);
+        let dels = vec![cidr("10.0.0.0", 24), cidr("10.1.0.0", 24)];
+        let mut p = StaticSyncPlanner::build(sets::STATIC4, adds, dels, &[]);
         assert!(!p.has_ready_dels());
         assert_eq!(p.overlapping_dels.len(), 2);
 
         // Tier 1 (direct unlock: a3) beats Tier 2 (progress: a1, a2) and Tier 3 (unrelated: a0).
-        let (ids, _) = p.take_refill_batch(1, None);
+        let (ids, _) = p.take_next_refill_batch(1, None, false, 16);
         assert_eq!(
             ids,
             vec![3],
@@ -2763,21 +2937,27 @@ mod tests {
         p.on_del_resolved(1);
 
         // Next spare slot prefers Tier 2 (progress: a1) over Tier 3 (unrelated: a0).
-        let (ids, _) = p.take_refill_batch(1, None);
-        assert_eq!(ids, vec![1], "progress add must precede unrelated add");
+        // Even with 2 spare slots, a1 drops d0 from 2->1 blockers so the batch stops at [1]
+        // to re-evaluate after ACK before spending slot #2.
+        let (ids, _) = p.take_next_refill_batch(2, None, false, 16);
+        assert_eq!(
+            ids,
+            vec![1],
+            "progress add must precede unrelated add and stop on 2->1"
+        );
         p.on_add_installed(1);
         // Removing one of d0's two blockers promotes the sole remaining blocker (a2) to Tier 1!
         assert!(
             p.direct_unlock_adds.contains(&2),
-            "2->1 dep transition must promote sole blocker a2 via del_dep_xor"
+            "2->1 dep transition must promote sole blocker a2 via sub_adds_xor"
         );
-        let (ids, _) = p.take_refill_batch(1, None);
+        let (ids, _) = p.take_next_refill_batch(1, None, false, 16);
         assert_eq!(ids, vec![2]);
 
         // If a2 fails permanently (non-transport), d0 is preserved (removed from overlapping_dels).
         p.on_add_blocked(2);
         assert!(p.all_dels_empty());
-        let (ids, _) = p.take_refill_batch(1, None);
+        let (ids, _) = p.take_next_refill_batch(1, None, true, 16);
         assert_eq!(ids, vec![0], "unrelated add remains available last");
     }
 
@@ -2788,27 +2968,21 @@ mod tests {
         // edges). Every leaf has depth 113, so the first 111 installs stay completely shielded.
         const NESTED_ALL: usize = 113;
         const LEAVES_ALL: usize = STATIC_MAX as usize - NESTED_ALL; // 65,423 leaves
-        let nested_adds: Vec<SetOp> = (0..NESTED_ALL)
-            .map(|len| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
-                timeout: None,
-            })
+        let nested_adds: Vec<(IpAddr, u8)> = (0..NESTED_ALL)
+            .map(|len| (IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8))
             .collect();
-        let leaf_dels: Vec<SetOp> = (0..LEAVES_ALL)
-            .map(|i| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(
+        let leaf_dels: Vec<(IpAddr, u8)> = (0..LEAVES_ALL)
+            .map(|i| {
+                (
                     IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
                     128,
-                ),
-                timeout: None,
+                )
             })
             .collect();
-        let mut p = StaticSyncPlanner::build(nested_adds, leaf_dels, &[]);
+        let mut p = StaticSyncPlanner::build(sets::STATIC6, nested_adds, leaf_dels, &[]);
         // Without edge expansion, peak heap stays far below MemoryMax=64M (vs >236 MiB with edges).
         assert!(
-            p.heap_bytes() < 12 << 20,
+            p.heap_bytes() < 8 << 20,
             "nested IPv6 planner heap must stay bounded: {} bytes",
             p.heap_bytes()
         );
@@ -2831,7 +3005,7 @@ mod tests {
         // Removing prefix #111 drops all 65,423 leaves from 2->1 blockers, promoting prefix #112.
         p.on_add_installed(NESTED_ALL - 2);
         assert!(p.ready_dels.is_empty());
-        assert!(p.direct_unlock_adds.contains(&(NESTED_ALL - 1)));
+        assert!(p.direct_unlock_adds.contains(&to_u32(NESTED_ALL - 1)));
         assert_eq!(p.add_unlock_count[NESTED_ALL - 1] as usize, LEAVES_ALL);
 
         // Removing prefix #112 unlocks all 65,423 leaves immediately into `ready_dels`.
@@ -2848,26 +3022,20 @@ mod tests {
         // each `/128` unlocks as soon as its deepest covering prefix installs, with <= 2K visits.
         const NESTED_128: usize = 128;
         const LEAVES_128: usize = STATIC_MAX as usize - NESTED_128;
-        let tower_adds: Vec<SetOp> = (0..NESTED_128)
-            .map(|len| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
-                timeout: None,
-            })
+        let tower_adds: Vec<(IpAddr, u8)> = (0..NESTED_128)
+            .map(|len| (IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8))
             .collect();
-        let tower_dels: Vec<SetOp> = (0..LEAVES_128)
-            .map(|i| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(
+        let tower_dels: Vec<(IpAddr, u8)> = (0..LEAVES_128)
+            .map(|i| {
+                (
                     IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
                     128,
-                ),
-                timeout: None,
+                )
             })
             .collect();
-        let mut p_tower = StaticSyncPlanner::build(tower_adds, tower_dels, &[]);
+        let mut p_tower = StaticSyncPlanner::build(sets::STATIC6, tower_adds, tower_dels, &[]);
         assert!(
-            p_tower.heap_bytes() < 12 << 20,
+            p_tower.heap_bytes() < 8 << 20,
             "128-deep nested IPv6 heap must stay bounded: {} bytes",
             p_tower.heap_bytes()
         );
@@ -2883,34 +3051,38 @@ mod tests {
         );
 
         // 2. Reverse direction: 113 nested IPv6 dels (`::/0 .. ::/112`) overlapping 65,423 `/128` adds.
-        let nested_dels: Vec<SetOp> = (0..NESTED_ALL)
-            .map(|len| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8),
-                timeout: None,
-            })
+        let nested_dels: Vec<(IpAddr, u8)> = (0..NESTED_ALL)
+            .map(|len| (IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), len as u8))
             .collect();
-        let leaf_adds: Vec<SetOp> = (0..LEAVES_ALL)
-            .map(|i| SetOp {
-                set: sets::STATIC6,
-                elem: Elem::net(
+        let leaf_adds: Vec<(IpAddr, u8)> = (0..LEAVES_ALL)
+            .map(|i| {
+                (
                     IpAddr::V6(std::net::Ipv6Addr::from(u128::try_from(i).unwrap())),
                     128,
-                ),
-                timeout: None,
+                )
             })
             .collect();
-        let mut p2 = StaticSyncPlanner::build(leaf_adds, nested_dels, &[]);
+        let mut p2 = StaticSyncPlanner::build(sets::STATIC6, leaf_adds, nested_dels, &[]);
         assert!(
-            p2.heap_bytes() < 12 << 20,
+            p2.heap_bytes() < 8 << 20,
             "reverse nested IPv6 heap must stay bounded: {} bytes",
             p2.heap_bytes()
         );
-        for a in 0..(LEAVES_ALL - 1) {
+        // Batched progress refill: all 65,422 independent hosts fit in ONE refill batch before
+        // the 2->1 promotion triggers on host #65,422!
+        let (batch, _) = p2.take_next_refill_batch(LEAVES_ALL, None, false, LEAVES_ALL);
+        assert_eq!(
+            batch.len(),
+            LEAVES_ALL - 1,
+            "independent hosts under covering dels must batch into one call until 2->1 promotion"
+        );
+        for a in batch {
             p2.on_add_installed(a);
         }
-        assert!(p2.direct_unlock_adds.contains(&(LEAVES_ALL - 1)));
+        assert!(p2.direct_unlock_adds.contains(&to_u32(LEAVES_ALL - 1)));
         assert_eq!(p2.add_unlock_count[LEAVES_ALL - 1] as usize, NESTED_ALL);
+        let (last, _) = p2.take_next_refill_batch(1, None, false, LEAVES_ALL);
+        assert_eq!(last, vec![LEAVES_ALL - 1]);
         p2.on_add_installed(LEAVES_ALL - 1);
         assert_eq!(p2.ready_dels.len(), NESTED_ALL);
         assert_eq!(p2.prop_visits, 0);

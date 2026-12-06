@@ -3329,3 +3329,309 @@ fn full_set_persistent_refill_transport_budget_caps_retries_while_disjoint_dels_
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
 }
+
+#[test]
+fn full_set_simultaneous_hit_full_and_transport_timeout_blocks_swaps_and_caps_budget() {
+    use std::sync::Arc;
+
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Full set with 3 disjoint revocations + 3 overlapping replacements:
+    // - 10.1.0.0/24 -> 10.1.0.0/16 (a0)
+    // - 10.2.0.0/24 -> 10.2.0.0/16 (a1)
+    // - 10.3.0.0/24 -> 10.3.0.0/16 (a2)
+    // After the 3 disjoint deletes free 3 slots, an external writer fills 2 slots so only 1 slot
+    // remains; refill batch [a0, a1, a2] then gets mixed results in ONE call:
+    //   a0 -> Ok (unlocks 10.1.0.0/24!), a1 -> set_full (hit_full), a2 -> Timeout (transport).
+    // Verify:
+    // 1. Disjoint/unlocked deletion of 10.1.0.0/24 STILL finishes productively.
+    // 2. Simultaneous `hit_full` + `Timeout` records `refill_transport_error` and charges retry
+    //    budget, so `run_single_swap_step` refuses to delete 10.2.0.0/24 or 10.3.0.0/24.
+    // 3. Repeated `hit_full` + `Timeout` exhausts the bounded retry budget without looping.
+    let mut base: Vec<String> = vec![
+        "192.0.2.1/32".into(),
+        "192.0.2.2/32".into(),
+        "192.0.2.3/32".into(),
+        "10.1.0.0/24".into(),
+        "10.2.0.0/24".into(),
+        "10.3.0.0/24".into(),
+    ];
+    for i in 0..(STATIC_MAX as usize - 6) {
+        base.push(format!("10.{}.{}.{}/32", 20 + (i >> 16), (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want = base;
+    want[0] = "198.51.100.1/32".into();
+    want[1] = "198.51.100.2/32".into();
+    want[2] = "198.51.100.3/32".into();
+    want[3] = "10.1.0.0/16".into();
+    want[4] = "10.2.0.0/16".into();
+    want[5] = "10.3.0.0/16".into();
+
+    let b_hook = Arc::clone(&g.b);
+    let mut injected = false;
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_del_calls = 0;
+        // Slot 0: initial full-set add (6 entries, real set_full via at=6).
+        // Slot 1: refill batch [a0, a1, a2] -> a0 Ok, a1 set_full, a2 Timeout!
+        // Slot 2+: refill [a1] after deleting unlocked 10.1.0.0/24 -> hits Timeout at index 0.
+        st.add_ctl_faults.push_back((6, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((2, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.on_del_ctl_chunk = Some(Box::new(move |_| {
+            if !injected {
+                injected = true;
+                // Fill 2 of the 3 freed slots so only 1 free slot remains for refill [a0, a1, a2].
+                let extra = [
+                    SetOp {
+                        set: sets::STATIC4,
+                        elem: net("203.0.113.201/32"),
+                        timeout: None,
+                    },
+                    SetOp {
+                        set: sets::STATIC4,
+                        elem: net("203.0.113.202/32"),
+                        timeout: None,
+                    },
+                ];
+                assert!(b_hook.ipset_add(&extra).iter().all(Result::is_ok));
+            }
+        }));
+    }
+    r.always_reachable = want;
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "simultaneous hit_full + transport error must report netlink_timeout: {resp:?}"
+    );
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    // 10.1.0.0/16 landed AND its unlocked old entry 10.1.0.0/24 was deleted productively.
+    assert!(installed.contains(&net("10.1.0.0/16")));
+    assert!(!installed.contains(&net("10.1.0.0/24")));
+    // Unreplaced overlapping entries MUST remain covered (no single-swap after ambiguous refill!).
+    assert!(
+        installed.contains(&net("10.2.0.0/24")),
+        "10.2.0.0/24 coverage must not be deleted after simultaneous hit_full + transport failure"
+    );
+    assert!(
+        installed.contains(&net("10.3.0.0/24")),
+        "10.3.0.0/24 coverage must not be deleted after simultaneous hit_full + transport failure"
+    );
+    assert!(
+        g.b.st().ctl_add_calls <= 3,
+        "retry budget must stay bounded: {} calls",
+        g.b.st().ctl_add_calls
+    );
+
+    // Clear faults/external entries and confirm clean recovery on next pass.
+    {
+        let mut st = g.b.st();
+        st.on_del_ctl_chunk = None;
+        st.add_ctl_faults.clear();
+    }
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    let final_members: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(final_members.len(), STATIC_MAX as usize);
+    assert!(final_members.contains(&net("10.2.0.0/16")));
+    assert!(final_members.contains(&net("10.3.0.0/16")));
+    assert!(!final_members.contains(&net("10.2.0.0/24")));
+
+    // Part B: even if a subsequent refill round succeeds on a subset (`10.2.0.0/16` -> `10.2.0.0/24`
+    // swapped via unlocked delete) while another earlier-timed-out entry (`10.3.0.0/24`) remains
+    // pending and hits `set_full`, the pass MUST NOT erase the earlier transport error or run an
+    // overlapping single-swap deletion on `10.3.0.0/16`.
+    let mut next_want = r.always_reachable.clone();
+    next_want[0] = "192.0.2.11/32".into();
+    next_want[1] = "192.0.2.12/32".into();
+    next_want[2] = "192.0.2.13/32".into();
+    next_want[3] = "10.1.0.0/24".into();
+    next_want[4] = "10.2.0.0/24".into();
+    next_want[5] = "10.3.0.0/24".into();
+    let b_hook2 = Arc::clone(&g.b);
+    let mut del_calls_b = 0usize;
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.add_ctl_faults.push_back((6, IpsetError::Timeout)); // initial full add
+        st.add_ctl_faults.push_back((2, IpsetError::Timeout)); // [a0 Ok, a1 set_full, a2 Timeout]
+        st.on_del_ctl_chunk = Some(Box::new(move |_| {
+            del_calls_b += 1;
+            if del_calls_b == 1 {
+                // Fill 2 of 3 freed slots so refill #1 gets [a0 Ok, a1 set_full, a2 Timeout].
+                let extra = [
+                    SetOp {
+                        set: sets::STATIC4,
+                        elem: net("203.0.113.211/32"),
+                        timeout: None,
+                    },
+                    SetOp {
+                        set: sets::STATIC4,
+                        elem: net("203.0.113.212/32"),
+                        timeout: None,
+                    },
+                ];
+                assert!(b_hook2.ipset_add(&extra).iter().all(Result::is_ok));
+            } else if del_calls_b == 3 {
+                // After unlocked 10.2.0.0/16 deletes, re-occupy its slot so `a2` hits `set_full`.
+                let extra = [SetOp {
+                    set: sets::STATIC4,
+                    elem: net("203.0.113.213/32"),
+                    timeout: None,
+                }];
+                assert!(b_hook2.ipset_add(&extra).iter().all(Result::is_ok));
+            }
+        }));
+    }
+    r.always_reachable = next_want;
+    let resp2 = g.apply(&r);
+    assert!(!resp2.rules_ok, "{resp2:?}");
+    assert!(
+        resp2
+            .pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "partial later refill success must not hide earlier transport error on still-pending add: {resp2:?}"
+    );
+    let installed2: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(installed2.contains(&net("10.1.0.0/24")));
+    assert!(installed2.contains(&net("10.2.0.0/24")));
+    assert!(
+        installed2.contains(&net("10.3.0.0/16")),
+        "unreplaced 10.3.0.0/16 must not be single-swapped after earlier refill transport failure"
+    );
+    g.b.st().on_del_ctl_chunk = None;
+    let rep2 = g.e.pass(Mode::Reassert);
+    assert!(rep2.rules_ok && rep2.pending.is_empty(), "{rep2:?}");
+}
+
+#[test]
+fn referenced_incompatible_oversized_static_set_stays_bounded_and_preserves_coverage() {
+    // 1. Referenced incompatible `picket-static6` with `maxelem = 262_144` and `131,073` existing
+    //    entries: `check_set` reports `set:picket-static6:incompatible`, `sync_static` skips
+    //    listing/allocating/mutating it (preserving all 131,073 entries), while healthy sibling
+    //    `picket-static4` still converges cleanly.
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    r.always_reachable = vec!["198.51.100.1/32".into(), "2001:db8::1/128".into()];
+    assert!(g.apply(&r).rules_ok);
+
+    let oversize_count = 2 * STATIC_MAX as usize + 1; // 131,073 entries
+    {
+        let mut st = g.b.st();
+        let big = st.sets.get_mut(sets::STATIC6).unwrap();
+        big.maxelem = 262_144;
+        big.members.clear();
+        for i in 0..oversize_count {
+            let ip =
+                std::net::Ipv6Addr::new(0x2001, 0x0db8, (i >> 16) as u16, (i & 0xffff) as u16, 0, 0, 0, 1);
+            big.members.insert(Elem::net(ip.into(), 128), None);
+        }
+        st.ctl_add_calls = 0;
+        st.ctl_del_calls = 0;
+        st.ctl_log = Some(Vec::new());
+    }
+    r.always_reachable = vec!["198.51.100.2/32".into(), "2001:db8:ffff::1/128".into()];
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"set:picket-static6:incompatible".to_string()),
+        "incompatible referenced set must stay visibly pending: {resp:?}"
+    );
+    assert_eq!(
+        g.b.members(sets::STATIC6).len(),
+        oversize_count,
+        "oversized referenced incompatible set must keep all existing coverage untouched"
+    );
+    let log = g.b.st().ctl_log.take().unwrap();
+    assert!(
+        !log.iter().any(|c| match c {
+            picket_edge_helper::fake::CtlLog::Add { set, .. }
+            | picket_edge_helper::fake::CtlLog::Del { set, .. } => *set == sets::STATIC6,
+        }),
+        "must not allocate or send ops for incompatible referenced set"
+    );
+    assert_eq!(
+        nets(&g.b, sets::STATIC4),
+        ["198.51.100.2/32"],
+        "healthy sibling static4 still converges cleanly"
+    );
+
+    // 2. Compatible set whose listing unexpectedly exceeds `STATIC_MAX` (65,537 entries):
+    //    `sync_static` stops buffering at `STATIC_MAX`, reports `entries:picket-static6:too_many`,
+    //    and deletes ZERO entries (never removes unrelated coverage from a truncated listing).
+    let over_one = STATIC_MAX as usize + 1;
+    {
+        let mut st = g.b.st();
+        let s = st.sets.get_mut(sets::STATIC6).unwrap();
+        s.maxelem = STATIC_MAX;
+        let keep: std::collections::BTreeMap<_, _> =
+            s.members.iter().take(over_one).map(|(k, v)| (*k, *v)).collect();
+        s.members = keep;
+        st.ctl_log = Some(Vec::new());
+    }
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(!rep.rules_ok, "{rep:?}");
+    assert!(
+        rep.pending
+            .contains(&"entries:picket-static6:too_many".to_string()),
+        "overflowing listing must report bounded too_many: {rep:?}"
+    );
+    assert_eq!(
+        g.b.members(sets::STATIC6).len(),
+        over_one,
+        "truncated listing must never delete unrelated coverage"
+    );
+}
+
+#[test]
+fn full_set_one_covering_prefix_replaced_by_65536_hosts_batches_adds() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Full STATIC4 (65,536 entries): 1 covering prefix `10.0.0.0/16` + 65,535 disjoint old entries.
+    // Replace with all 65,536 `/32` hosts covering `10.0.0.0/16`. Independent `Progress` adds must
+    // batch into ONE refill call (65,535 hosts) + ONE final swap add instead of 65,536 single calls!
+    let n = STATIC_MAX as usize;
+    let mut base: Vec<String> = Vec::with_capacity(n);
+    base.push("10.0.0.0/16".into());
+    for i in 0..(n - 1) {
+        base.push(format!("198.18.{}.{}/32", (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base;
+    assert!(g.apply(&r).rules_ok);
+
+    let want: Vec<String> = (0..n)
+        .map(|i| format!("10.0.{}.{}/32", (i >> 8) & 255, i & 255))
+        .collect();
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_del_calls = 0;
+    }
+    r.always_reachable = want;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let add_calls = g.b.st().ctl_add_calls;
+    assert!(
+        add_calls <= 4,
+        "replacing 1 covering prefix with 65,536 hosts must batch independent adds (got {add_calls} calls)"
+    );
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(installed.len(), n);
+    assert!(!installed.contains(&net("10.0.0.0/16")));
+    assert!(installed.contains(&net("10.0.0.0/32")));
+    assert!(installed.contains(&net("10.0.255.255/32")));
+}

@@ -230,6 +230,34 @@ fn send_and_recv_chunk<T: Transport>(
     send_and_recv_chunk_before(io, seq, chunk, &mut || Duration::ZERO, None)
 }
 
+/// Encodes and sends `ops` in [`BATCH`]-sized datagrams without materializing all `Request`
+/// buffers up front (keeping encoding memory strictly O(BATCH)), clamping socket timeouts and
+/// stopping immediately at `deadline` or on any transport error.
+fn acked_encoded_before<T: Transport, O>(
+    io: &mut T,
+    seq: &mut u32,
+    ops: &[O],
+    mut encode: impl FnMut(&O) -> Request,
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+) -> Vec<Result<(), IpsetError>> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut reqs = Vec::with_capacity(ops.len().min(BATCH));
+    for chunk in ops.chunks(BATCH) {
+        reqs.clear();
+        for op in chunk {
+            reqs.push(encode(op));
+        }
+        let (res, fatal) = send_and_recv_chunk_before(io, seq, &reqs, now, deadline);
+        out.extend(res);
+        if let Some(e) = fatal {
+            out.extend(std::iter::repeat_n(Err(e), ops.len().saturating_sub(out.len())));
+            break;
+        }
+    }
+    out
+}
+
 /// Requests answered by an ack each, batched into datagrams of up to [`BATCH`], clamping socket
 /// timeouts and stopping immediately if `deadline` is reached or any transport error occurs.
 fn acked_batch_before<T: Transport>(
@@ -565,11 +593,15 @@ impl NetlinkIpset {
     }
 
     pub fn add(&mut self, ops: &[(&str, Elem, Option<u32>)]) -> Vec<Result<(), IpsetError>> {
-        let reqs: Vec<Request> = ops
-            .iter()
-            .map(|(s, e, t)| proto::req_add(self.protocol, s, e, *t))
-            .collect();
-        self.acked(&reqs)
+        let proto = self.protocol;
+        acked_encoded_before(
+            &mut self.io,
+            &mut self.seq,
+            ops,
+            |(s, e, t)| proto::req_add(proto, s, e, *t),
+            &mut || Duration::ZERO,
+            None,
+        )
     }
 
     /// Adds timed entries in outgoing chunks of up to [`BATCH`], computing each chunk's timeouts
@@ -595,11 +627,15 @@ impl NetlinkIpset {
         now: &mut dyn FnMut() -> Duration,
         deadline: Option<Duration>,
     ) -> Vec<Result<(), IpsetError>> {
-        let reqs: Vec<Request> = ops
-            .iter()
-            .map(|(s, e)| proto::req_del(self.protocol, s, e))
-            .collect();
-        acked_batch_before(&mut self.io, &mut self.seq, &reqs, now, deadline)
+        let proto = self.protocol;
+        acked_encoded_before(
+            &mut self.io,
+            &mut self.seq,
+            ops,
+            |(s, e)| proto::req_del(proto, s, e),
+            now,
+            deadline,
+        )
     }
 
     /// Lists a set's members with their remaining timeouts, streaming each to `sink`.
@@ -1282,5 +1318,40 @@ mod tests {
                 Duration::from_secs(1),
             ]
         );
+    }
+
+    #[test]
+    fn acked_encoded_before_streams_one_chunk_at_a_time_and_stops_on_transport_error() {
+        let ops: Vec<u32> = (0..(BATCH * 4) as u32).collect();
+        let mut io = FakeTransport::new();
+        io.recv_results
+            .push_back(Ok((1..=BATCH as u32).map(|seq| Reply::Ack { seq }).collect()));
+        io.recv_results.push_back(Err(IpsetError::Timeout));
+        let mut seq = 0u32;
+        let mut encoded = 0usize;
+        let out = acked_encoded_before(
+            &mut io,
+            &mut seq,
+            &ops,
+            |&i| {
+                encoded += 1;
+                proto::req_add(
+                    proto::IPSET_PROTOCOL,
+                    "picket-static4",
+                    &Elem::net(Ipv4Addr::from(0x0a00_0000 + i).into(), 32),
+                    None,
+                )
+            },
+            &mut || Duration::ZERO,
+            None,
+        );
+        assert_eq!(out.len(), ops.len());
+        assert_eq!(
+            encoded,
+            BATCH * 2,
+            "chunks past the failing datagram must never be encoded"
+        );
+        assert!(out[..BATCH].iter().all(Result::is_ok));
+        assert!(out[BATCH..].iter().all(|r| *r == Err(IpsetError::Timeout)));
     }
 }

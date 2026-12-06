@@ -828,3 +828,159 @@ async fn dump_response_write_timeout_bounds_to_dump_budget_and_releases_cursor()
         "stalled peer's cursor must have been released so healthy cursor survives a second dump: {resume}"
     );
 }
+
+#[tokio::test]
+async fn dump_pinned_cursor_survives_two_later_first_pages_until_response_guard_commits() {
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(10),
+        admin_conns: 4,
+        ..admin_cfg()
+    });
+    let ops: Vec<SetOp> = (0..10_000u32)
+        .map(|i| {
+            let src: std::net::Ipv6Addr = format!("fd12:3456:789a:ffff:ffff:ffff:ffff:{:x}", i)
+                .parse()
+                .unwrap();
+            let dst: std::net::Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+            SetOp {
+                set: "picket6",
+                elem: Elem::host_pair(src.into(), dst.into()),
+                timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
+            }
+        })
+        .collect();
+    assert!(h.b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+
+    // Client 1 requests a ~700 KiB page (> Unix socket buffer) and pauses reading so its
+    // `DumpReplyGuard` remains active (cursor pinned) while two later first-page dumps finish.
+    let mut c1 = Client::connect(&h).await;
+    c1.send("dump", json!({"set": "picket6", "limit": 4096})).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut c2 = Client::connect(&h).await;
+    let p2 = c2.call("dump", json!({"set": "picket6", "limit": 1})).await;
+    assert_eq!(p2["type"], "dump", "{p2}");
+
+    let mut c3 = Client::connect(&h).await;
+    let p3 = c3.call("dump", json!({"set": "picket6", "limit": 1})).await;
+    assert_eq!(p3["type"], "dump", "{p3}");
+
+    // Now Client 1 drains page 1 (committing & unpinning its cursor) and fetches page 2:
+    // its cursor must NOT have been evicted by the two later first-page dumps.
+    let p1 = c1.recv().await.expect("client 1 page 1");
+    assert_eq!(p1["type"], "dump", "{p1}");
+    let cur1 = p1["data"]["next_cursor"].as_str().unwrap().to_string();
+    let p1_next = c1
+        .call("dump", json!({"set": "picket6", "limit": 10, "cursor": cur1}))
+        .await;
+    assert_eq!(
+        p1_next["type"], "dump",
+        "pinned cursor must survive two later first-page dumps while reply guard is active: {p1_next}"
+    );
+    assert_eq!(p1_next["data"]["entries"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_releases_slot() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        admin_conns: 4,
+        ..admin_cfg()
+    });
+    let host = Elem::host_pair(
+        Ipv4Addr::new(192, 168, 1, 10).into(),
+        Ipv4Addr::new(93, 184, 216, 34).into(),
+    );
+    let mut ops = vec![SetOp {
+        set: "picket4",
+        elem: host,
+        timeout: Some(300),
+    }];
+    for i in 1..=3u8 {
+        ops.push(SetOp {
+            set: "picket4",
+            elem: Elem {
+                ip: Ipv4Addr::new(10, i, 0, 0).into(),
+                cidr: Some(24),
+                ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+                cidr2: Some(24),
+            },
+            timeout: Some(300),
+        });
+    }
+    assert!(h.b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+
+    // Pause capture right after listing (before `cleanup_foreign` runs) so we can disconnect the
+    // peer deterministically mid-capture.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    {
+        let mut st = h.b.st();
+        st.ctl_del_calls = 0;
+        st.on_list_after = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "test gate released in time");
+        }));
+    }
+
+    let mut dc = Client::connect(&h).await;
+    dc.send("dump", json!({"set": "picket4", "limit": 10})).await;
+
+    // Wait for capture to reach `on_list_after`, then close the peer socket immediately.
+    let gate_wait = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*gate_wait;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(dc);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Release capture hook and drain blocking worker.
+    {
+        let (m, cv) = &*gate;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert_eq!(
+        h.b.st().ctl_del_calls,
+        0,
+        "peer disconnect during capture must cancel worker before foreign cleanup runs"
+    );
+    assert_eq!(
+        h.b.members("picket4").len(),
+        4,
+        "wide-prefix members remain untouched after disconnected capture"
+    );
+
+    // Subsequent healthy dump runs cleanup cleanly and proves no dump slots leaked.
+    let mut ok = Client::connect(&h).await;
+    let r = ok.call("dump", json!({"set": "picket4", "limit": 10})).await;
+    assert_eq!(r["type"], "dump", "{r}");
+    assert_eq!(r["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(h.b.members("picket4").len(), 1);
+}

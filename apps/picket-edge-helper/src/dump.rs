@@ -220,6 +220,10 @@ struct Snap {
     used: Duration,
     rows: Rows,
     expiry: ExpiryIndex,
+    /// Held true from snapshot publication until the server finishes writing the page response
+    /// (`DumpGate::commit`), preventing concurrent first-page dumps from evicting a cursor before
+    /// its reply guard finishes.
+    pinned: bool,
 }
 
 #[derive(Default)]
@@ -282,21 +286,25 @@ fn reserve<'a, B: Backend + ?Sized>(
         return Err(deadline_exceeded_error());
     }
     let now = b.mono();
-    st.snaps.retain(|s| now.saturating_sub(s.used) < CURSOR_TTL);
-    while st.snaps.len() + st.listing >= MAX_SNAPSHOTS && !st.snaps.is_empty() {
-        let i = st
+    st.snaps
+        .retain(|s| s.pinned || now.saturating_sub(s.used) < CURSOR_TTL);
+    while st.snaps.len() + st.listing >= MAX_SNAPSHOTS {
+        let Some(i) = st
             .snaps
             .iter()
             .enumerate()
+            .filter(|(_, s)| !s.pinned)
             .min_by_key(|(_, s)| s.used)
             .map(|(i, _)| i)
-            .unwrap_or(0);
+        else {
+            break;
+        };
         st.snaps.remove(i);
     }
     if st.snaps.len() + st.listing >= MAX_SNAPSHOTS {
         return Err(HelperError {
             code: error_code::BUSY.into(),
-            message: "every dump slot is listing a set; retry".into(),
+            message: "every dump slot is busy; retry".into(),
         });
     }
     st.listing += 1;
@@ -359,9 +367,16 @@ impl DumpGate {
         }
     }
 
-    /// Disarms rollback once the dump response has been written to the peer.
-    pub fn commit(&self) {
-        self.published_id.store(0, Ordering::Release);
+    /// Disarms rollback and unpins the published snapshot once the dump response has been written
+    /// to the peer, allowing normal LRU eviction thereafter.
+    pub fn commit(&self, store: &Mutex<DumpStore>) {
+        let mut st = lock(store);
+        let id = self.published_id.swap(0, Ordering::AcqRel);
+        if id != 0
+            && let Some(snap) = st.snaps.iter_mut().find(|s| s.id == id)
+        {
+            snap.pinned = false;
+        }
     }
 }
 
@@ -785,7 +800,8 @@ fn page_first_inner<B: Backend + ?Sized>(
     }
     let next_cursor = if next_off < rows.len() {
         slot.into_kept(&mut st);
-        st.snaps.retain(|s| now.saturating_sub(s.used) < CURSOR_TTL);
+        st.snaps
+            .retain(|s| s.pinned || now.saturating_sub(s.used) < CURSOR_TTL);
         st.next_id = st.next_id.wrapping_add(1);
         if st.next_id == 0 {
             st.next_id = 1;
@@ -797,6 +813,7 @@ fn page_first_inner<B: Backend + ?Sized>(
             used: now,
             rows,
             expiry,
+            pinned: ctl.gate.is_some(),
         });
         if let Some(g) = ctl.gate {
             g.published_id.store(id, Ordering::Release);
@@ -820,17 +837,24 @@ fn page_cursor_inner<B: Backend + ?Sized>(
     let (id, off) = parse_cursor(cursor).ok_or_else(|| invalid("malformed cursor"))?;
     let mut st = lock(store);
     if ctl.stopped(b) {
-        st.snaps.retain(|s| !(s.id == id && s.set == set));
+        st.snaps.retain(|s| s.pinned || !(s.id == id && s.set == set));
         return Err(deadline_exceeded_error());
     }
     let now = b.mono();
-    st.snaps.retain(|s| now.saturating_sub(s.used) < CURSOR_TTL);
+    st.snaps
+        .retain(|s| s.pinned || now.saturating_sub(s.used) < CURSOR_TTL);
     let Some(pos) = st.snaps.iter().position(|s| s.id == id && s.set == set) else {
         return Err(HelperError {
             code: error_code::CURSOR_EXPIRED.into(),
             message: "cursor expired; restart the dump".into(),
         });
     };
+    if st.snaps[pos].pinned {
+        return Err(HelperError {
+            code: error_code::BUSY.into(),
+            message: "dump cursor response still in flight; retry".into(),
+        });
+    }
     let (entries, next_off) = {
         let snap = &st.snaps[pos];
         slice_rows(&snap.rows, &snap.expiry, off, limit, now)
@@ -843,6 +867,7 @@ fn page_cursor_inner<B: Backend + ?Sized>(
     st.snaps[pos].used = now;
     let next_cursor = if next_off < snap_len {
         if let Some(g) = ctl.gate {
+            st.snaps[pos].pinned = true;
             g.published_id.store(id, Ordering::Release);
         }
         Some(format!("{id}.{next_off}"))
@@ -2599,23 +2624,44 @@ mod tests {
         assert_eq!(store.lock().unwrap().listing, 0);
         assert!(store.lock().unwrap().snaps.is_empty());
 
-        // 6. Synchronized publication rollback via DumpGate: if a caller times out after page 1
-        //    published its cursor, `cancel_and_release` immediately removes that cursor under the
-        //    DumpStore lock without touching other sets' cursors.
+        // 6. Synchronized publication rollback and pinning via DumpGate:
+        //    (a) two later first-page dumps must NOT evict a published cursor while its response
+        //        guard is still active (pinned), and once both slots are pinned a third returns BUSY;
+        //    (b) committing unpins the cursor so page 2 succeeds;
+        //    (c) cancelling before commit immediately removes that cursor under the DumpStore lock.
         let b = setup(6);
         let store = Mutex::new(DumpStore::default());
-        let gate_ok = DumpGate::new();
+        let gate1 = DumpGate::new();
         let deadline = b.mono() + DUMP_REQUEST_BUDGET;
-        let p1 = page_before_gated(&store, &b, &req(None, 2), Some(deadline), &gate_ok).unwrap();
+        let p1 = page_before_gated(&store, &b, &req(None, 2), Some(deadline), &gate1).unwrap();
         assert!(p1.next_cursor.is_some());
         assert_eq!(store.lock().unwrap().snaps.len(), 1);
-        gate_ok.cancel_and_release(&store);
+
+        // Two later unpinned first-pages take slot 2 and evict each other, never evicting pinned p1!
+        let _later_a = page(&store, &b, &req(None, 2)).unwrap();
+        let _later_b = page(&store, &b, &req(None, 2)).unwrap();
+        assert_eq!(store.lock().unwrap().snaps.len(), MAX_SNAPSHOTS);
         assert!(
-            store.lock().unwrap().snaps.is_empty(),
-            "caller timeout after publication must release the published cursor immediately"
+            store.lock().unwrap().snaps.iter().any(|s| s.pinned),
+            "pinned cursor must survive two later first-page dumps"
         );
+        // Pinning slot 2 as well causes a further first-page dump to return BUSY (no pinned eviction).
+        let gate2 = DumpGate::new();
+        let p2_pinned = page_before_gated(&store, &b, &req(None, 2), Some(deadline), &gate2).unwrap();
+        assert!(p2_pinned.next_cursor.is_some());
         assert_eq!(
-            page(&store, &b, &req(p1.next_cursor, 2)).unwrap_err().code,
+            page(&store, &b, &req(None, 2)).unwrap_err().code,
+            error_code::BUSY
+        );
+        // Commit gate1 -> unpinned; page 2 with p1's cursor still succeeds!
+        gate1.commit(&store);
+        let p1_next = page(&store, &b, &req(p1.next_cursor, 2)).unwrap();
+        assert_eq!(p1_next.entries.len(), 2);
+
+        // Cancelling gate2 immediately removes its pinned snapshot under the store lock.
+        gate2.cancel_and_release(&store);
+        assert_eq!(
+            page(&store, &b, &req(p2_pinned.next_cursor, 2)).unwrap_err().code,
             error_code::CURSOR_EXPIRED
         );
     }
