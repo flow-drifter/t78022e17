@@ -45,7 +45,7 @@
 //! [`crate::clock::Clock`], so a test on a manual clock drives a retry without waiting.
 //!
 //! **What it reaches** (#18). Builds, tiering dry runs and warning checks take a [`BuildCx`], not
-//! core's state: the databases, key sets and feed stores they read and write, the configuration,
+//! core's state: `core.db`, the key sets and feed stores they read and write, the configuration,
 //! the clock, the alerts, the heavy lane they run on, retention's account of their working sets,
 //! and the query-log partitions dry runs replay. The rest of core is reached only through the
 //! [`publication`] boundary: a commit's or a retirement's effects, and a verdict set's
@@ -516,8 +516,9 @@ impl Compiler {
         self.touch();
     }
 
-    /// Starts a build of `bundle`: `None` when one is running (its end runs the request).
-    pub(crate) fn begin(&self, bundle: &str) -> Option<RunGuard> {
+    /// Starts a build of `bundle` in `cx`: `None` when one is running (its end runs the
+    /// request).
+    pub(crate) fn begin(&self, cx: &BuildCx, bundle: &str) -> Option<RunGuard> {
         let mut g = self.inner.lock().ok()?;
         g.queued.remove(bundle);
         let started = g.running.insert(bundle.to_string());
@@ -531,7 +532,7 @@ impl Compiler {
         }
         Some(RunGuard {
             bundle: bundle.to_string(),
-            cx: None,
+            cx: cx.clone(),
         })
     }
 
@@ -590,20 +591,12 @@ impl Compiler {
 pub struct RunGuard {
     bundle: String,
     /// What runs the requests that arrived meanwhile.
-    cx: Option<BuildCx>,
-}
-
-impl RunGuard {
-    pub(crate) fn attach(&mut self, cx: &BuildCx) {
-        self.cx = Some(cx.clone());
-    }
+    cx: BuildCx,
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        let Some(cx) = self.cx.take() else {
-            return;
-        };
+        let cx = &self.cx;
         if let Some(p) = cx.compiler.end(&self.bundle) {
             let r = cx
                 .heavy
@@ -701,15 +694,18 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
 }
 
 /// The feeds' dirty set hands bundles to the compiler (feeds.md §3; bundles.md §2 "Triggers").
-struct Sink(BuildCx);
+/// It holds core's state weakly: the dirty set's timers may outlive it.
+struct Sink(std::sync::Weak<AppState>);
 
 impl crate::feeds::dirty::BuildSink for Sink {
     fn build(&self, bundle: &str, feeds: Vec<String>) {
+        let Some(core) = self.0.upgrade() else { return };
         let req = Request {
             reasons: feeds.into_iter().map(|f| format!("feed {f}")).collect(),
             ..Request::default()
         };
-        self.0.compiler.request(&self.0, bundle, req, Priority::P0);
+        let cx = BuildCx::of(&core);
+        cx.compiler.request(&cx, bundle, req, Priority::P0);
     }
 }
 
@@ -830,7 +826,7 @@ fn damaged_key_set(cx: &BuildCx, bundle: &str, why: &str) {
 /// is behind, and keeps the triggers and timers running.
 pub async fn start(core: &SharedState) -> anyhow::Result<()> {
     let cx = &BuildCx::of(core);
-    core.feeds.dirty().set_sink(Box::new(Sink(cx.clone())));
+    core.feeds.dirty().set_sink(Box::new(Sink(Arc::downgrade(core))));
     // Subscribed before `recover` reads the model: a change committed meanwhile is seen again by
     // the watch below, never missed.
     let config = cx.config.subscribe();
@@ -972,11 +968,10 @@ fn spawn_daily(
     scheduler: &crate::scheduler::Scheduler,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let st = cx;
     scheduler.every(Duration::from_secs(3600), DAILY, shutdown, move |_| {
-        let st = st.clone();
+        let cx = cx.clone();
         tokio::spawn(async move {
-            let Ok(model) = st.config.model().await else {
+            let Ok(model) = cx.config.model().await else {
                 return;
             };
             for (id, def) in &model.bundles {
@@ -985,8 +980,8 @@ fn spawn_daily(
                     continue;
                 }
                 let rerank = spec.cold_capable() && spec.hot_max_mib.is_some();
-                st.compiler.request(
-                    &st,
+                cx.compiler.request(
+                    &cx,
                     id,
                     Request {
                         reasons: ["daily compaction and re-rank".into()].into(),

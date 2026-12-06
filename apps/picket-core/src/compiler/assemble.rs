@@ -724,7 +724,6 @@ fn effective_cap(max: u64, total: u64) -> u64 {
 async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let mut a = Assembly::default();
     let bundle = ctx.spec.id.clone();
-    let max = ctx.spec.max_shard_keys;
     let fresh = ctx.mode == Mode::Fresh;
     let prev_rows = {
         let b = bundle.clone();
@@ -735,212 +734,9 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let now = jiff::Timestamp::now();
     let old_cutoff = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24 * (MAX_BASE_AGE_DAYS))));
     for part in [Part::Hot, Part::Cold] {
-        // A fresh build plans from the previous head's directory and counter too (#153 step 0):
-        // `ctx` holds those of the head the build plans from, else one shard numbered 0 and the
-        // counter at 1.
-        let (old_dir, next0) = match part {
-            Part::Hot => (ctx.hot_dir.clone(), ctx.next_shard),
-            Part::Cold => match &ctx.cold_dir {
-                Some(d) => (d.clone(), ctx.next_cold_shard),
-                None => continue,
-            },
-        };
-        let b = bundle.clone();
-        let pt = part_text(part);
-        let prev_rows2 = prev_rows.clone();
-        let od = old_dir.clone();
-        let keyset = cx.keys.clone();
-        // Counts per shard after the build, and the detailed histogram of over-cap shards.
-        let (hist, touched, ops_per_shard) = cx
-            .db
-            .read(move |c| {
-                let build = keyset.build(c, &b, fresh);
-                let mut counts: BTreeMap<u32, i64> = BTreeMap::new();
-                let mut hist = Histogram::default();
-                let mut touched: BTreeSet<u32> = BTreeSet::new();
-                let mut ops: BTreeMap<u32, u64> = BTreeMap::new();
-                if fresh {
-                    for (s, n) in build.staged_counts(part)? {
-                        let idx = crate::util::nonneg_usize((s - i64::from(PROVISIONAL)).clamp(0, 255));
-                        if let Some(h) = hist.0.get_mut(idx) {
-                            *h = h.saturating_add(crate::util::nonneg(n));
-                        }
-                    }
-                    return Ok::<_, anyhow::Error>((hist, touched, ops));
-                }
-                for ((p, s), row) in &prev_rows2 {
-                    if part_text(*p) == pt && od.entry(*s).is_some() {
-                        counts.insert(*s, crate::util::sat_i64(row.keys));
-                    }
-                }
-                for e in od.entries() {
-                    counts.entry(e.shard).or_insert(0);
-                }
-                let by_shard = build.op_counts(part)?;
-                for (s, n) in by_shard.written {
-                    *ops.entry(s).or_default() += crate::util::nonneg(n);
-                    touched.insert(s);
-                }
-                for (s, n) in by_shard.added {
-                    *counts.entry(s).or_default() += n;
-                }
-                for (s, n) in by_shard.moved_in {
-                    *counts.entry(s).or_default() += n;
-                }
-                for (s, n) in by_shard.left {
-                    *counts.entry(s).or_default() -= n;
-                    *ops.entry(s).or_default() += crate::util::nonneg(n);
-                    touched.insert(s);
-                }
-                let total: i64 = counts.values().copied().map(|v| v.max(0)).sum();
-                let cap = effective_cap(max, crate::util::nonneg(total));
-                // Totals at each shard's first index; over-cap shards in detail, all of them in
-                // one pass over the head.
-                let mut over: Vec<u32> = Vec::new();
-                for e in od.entries() {
-                    let n = crate::util::nonneg(counts.get(&e.shard).copied().unwrap_or(0));
-                    if n > cap {
-                        over.push(e.shard);
-                    } else if let Some((lo, _)) = e.index_range()
-                        && let Some(h) = hist.0.get_mut(lo)
-                    {
-                        *h = h.saturating_add(n);
-                    }
-                }
-                build.shard_hashes(part, &over, &mut |_, h| {
-                    hist.add(h);
-                })?;
-                Ok((hist, touched, ops))
-            })
-            .await?;
-        let total: u64 = hist.0.iter().sum();
-        if part == Part::Cold && total == 0 {
-            // No cold part (any more): its shards leave the head.
+        let Some(pp) = plan_part(cx, ctx, part, &prev_rows, &old_cutoff).await? else {
             continue;
-        }
-        let p = plan(&old_dir, &hist, max, next0).map_err(|e| anyhow!("shard plan: {e}"))?;
-        let mut pp = PartPlan {
-            part,
-            dir: p.dir.clone(),
-            next: p.next,
-            bases: BTreeMap::new(),
-            deltas: BTreeSet::new(),
-            counts: BTreeMap::new(),
-            cant_split: p.cant_split.clone(),
-            renumber: Vec::new(),
         };
-        for e in p.dir.entries() {
-            pp.counts.insert(e.shard, hist.count(e));
-        }
-        // Planned numbers stay below the provisional ones in every mode, so a later fresh build
-        // can stage under them (renumbering a range would take rows already moved).
-        if p.dir.max_shard() >= PROVISIONAL {
-            bail!("{} shard numbers are exhausted", part_text(part));
-        }
-        if fresh {
-            // Every shard is new; rows move from provisional numbers to the planned ones.
-            let entries: Vec<ShardEntry> = p.dir.entries().to_vec();
-            let b = bundle.clone();
-            let keyset = cx.keys.clone();
-            // Only the work file is written: this holds no writer of `core.db`.
-            cx.db
-                .read(move |c| {
-                    let build = keyset.build(c, &b, true);
-                    for e in &entries {
-                        if let Some((lo, hi)) = e.index_range() {
-                            build.renumber_staged(
-                                part,
-                                i64::from(PROVISIONAL) + crate::util::sat_i64(lo),
-                                i64::from(PROVISIONAL) + crate::util::sat_i64(hi),
-                                e.shard,
-                            )?;
-                        }
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await?;
-            for e in p.dir.entries() {
-                pp.bases.insert(e.shard, vec![e.shard]);
-            }
-        } else {
-            let mut resharded: BTreeSet<u32> = BTreeSet::new();
-            for step in &p.steps {
-                for r in &step.remove {
-                    resharded.insert(*r);
-                }
-            }
-            // Old shards whose rows move: those any step removed (ultimately).
-            let old_shards: BTreeSet<u32> = old_dir.entries().iter().map(|e| e.shard).collect();
-            for e in p.dir.entries() {
-                if old_shards.contains(&e.shard) && !resharded.contains(&e.shard) {
-                    continue;
-                }
-                // A new shard: its sources are the old shards whose ranges overlap it.
-                let (lo, hi) = e.index_range().unwrap_or((0, 0));
-                let src: Vec<u32> = old_dir
-                    .entries()
-                    .iter()
-                    .filter(|o| o.index_range().is_some_and(|(a, b)| a < hi && lo < b))
-                    .map(|o| o.shard)
-                    .collect();
-                pp.bases.insert(e.shard, src);
-            }
-            pp.renumber = old_shards
-                .iter()
-                .copied()
-                .filter(|s| p.dir.entry(*s).is_none())
-                .collect();
-            let prev_head = ctx.prev.as_ref().map(|p| &p.head);
-            let shards: Vec<u32> = p.dir.entries().iter().map(|e| e.shard).collect();
-            for s in &shards {
-                if pp.bases.contains_key(s) {
-                    continue;
-                }
-                let row = prev_rows.get(&(part, *s)).cloned().unwrap_or_default();
-                let ops = ops_per_shard.get(s).copied().unwrap_or(0);
-                // An untouched shard needs nothing unless a backstop applies (bundles.md §5).
-                let old_base = !row.created_at.is_empty() && row.created_at < old_cutoff;
-                if !touched.contains(s) && !old_base && row.deltas < MAX_CHAIN_DELTAS {
-                    continue;
-                }
-                let shard_ref = prev_head.and_then(|h| match part {
-                    Part::Hot => h.shard(*s),
-                    Part::Cold => h.cold_shard(*s),
-                });
-                let compact = shard_ref.is_none()
-                    || row.deltas.saturating_add(1) > MAX_CHAIN_DELTAS
-                    || ops > picket_bundle::delta::MAX_OPS as u64
-                    || row.overlay_entries.saturating_add(ops)
-                        > picket_bundle::overlay::MAX_OVERLAY_ENTRIES as u64
-                    || (!row.created_at.is_empty() && row.created_at < old_cutoff);
-                if compact {
-                    pp.bases.insert(*s, vec![*s]);
-                } else {
-                    pp.deltas.insert(*s);
-                }
-            }
-            // Shards a fresh cold part needs (no previous cold head).
-            for e in p.dir.entries() {
-                let has_ref = prev_head.is_some_and(|h| match part {
-                    Part::Hot => h.shard(e.shard).is_some(),
-                    Part::Cold => h.cold_shard(e.shard).is_some(),
-                });
-                if !has_ref && !pp.bases.contains_key(&e.shard) {
-                    pp.bases.insert(e.shard, vec![e.shard]);
-                    pp.deltas.remove(&e.shard);
-                }
-            }
-        }
-        if !pp.cant_split.is_empty() {
-            let (k, s) = super::guard::aggregate(
-                &bundle,
-                "cant_split",
-                true,
-                format!("Bundle {bundle}: a shard holds more than max_shard_keys and can't split again"),
-                json!({"shards": pp.cant_split, "part": part_text(part)}),
-            );
-            ctx.findings.condition(k, s);
-        }
         match part {
             Part::Hot => a.hot = Some(pp),
             Part::Cold => a.cold = Some(pp),
@@ -967,15 +763,329 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         .prev
         .as_ref()
         .map_or(1, |p| max_seq(&p.head).saturating_add(1));
-    // IP shards: a changed shard without a previous chain, or past a backstop, gets a base.
     let ip = ctx.ips.clone().unwrap_or_default();
+    plan_ip_bases(&mut a, &ip, prev_head.as_ref(), &prev_ip_rows);
+    plan_requested_compaction(&mut a, &ctx.request.compact, &ip, prev_head.as_ref());
+    a.prev_rows = prev_rows;
+    a.prev_ip_rows = prev_ip_rows;
+    // The overlay budget of the edges that carry the bundle (bundles.md §5).
+    if !fresh {
+        overlay_compaction(cx, ctx, &mut a, prev_head.as_ref()).await?;
+    }
+    queue_tasks(&mut a);
+    if !fresh {
+        prefetch_bases(cx, &bundle, &a).await?;
+    }
+    ctx.assembly = Some(a);
+    Ok(())
+}
+
+/// The plan of one part, or none (no cold part, or none any more: its shards leave the head).
+async fn plan_part(
+    cx: &BuildCx,
+    ctx: &mut Ctx,
+    part: Part,
+    prev_rows: &HashMap<(Part, u32), ShardRow>,
+    old_cutoff: &str,
+) -> Result<Option<PartPlan>> {
+    let bundle = ctx.spec.id.clone();
+    let max = ctx.spec.max_shard_keys;
+    let fresh = ctx.mode == Mode::Fresh;
+    // A fresh build plans from the previous head's directory and counter too (#153 step 0):
+    // `ctx` holds those of the head the build plans from, else one shard numbered 0 and the
+    // counter at 1.
+    let (old_dir, next0) = match part {
+        Part::Hot => (ctx.hot_dir.clone(), ctx.next_shard),
+        Part::Cold => match &ctx.cold_dir {
+            Some(d) => (d.clone(), ctx.next_cold_shard),
+            None => return Ok(None),
+        },
+    };
+    // Counts per shard after the build, and the detailed histogram of over-cap shards.
+    let counted = {
+        let (b, keyset, rows, od) = (
+            bundle.clone(),
+            cx.keys.clone(),
+            prev_rows.clone(),
+            old_dir.clone(),
+        );
+        cx.db
+            .read(move |c| count_part(&keyset.build(c, &b, fresh), part, fresh, &rows, &od, max))
+            .await?
+    };
+    let total: u64 = counted.hist.0.iter().sum();
+    if part == Part::Cold && total == 0 {
+        return Ok(None);
+    }
+    let p = plan(&old_dir, &counted.hist, max, next0).map_err(|e| anyhow!("shard plan: {e}"))?;
+    let mut pp = PartPlan {
+        part,
+        dir: p.dir.clone(),
+        next: p.next,
+        bases: BTreeMap::new(),
+        deltas: BTreeSet::new(),
+        counts: BTreeMap::new(),
+        cant_split: p.cant_split.clone(),
+        renumber: Vec::new(),
+    };
+    for e in p.dir.entries() {
+        pp.counts.insert(e.shard, counted.hist.count(e));
+    }
+    // Planned numbers stay below the provisional ones in every mode, so a later fresh build
+    // can stage under them (renumbering a range would take rows already moved).
+    if p.dir.max_shard() >= PROVISIONAL {
+        bail!("{} shard numbers are exhausted", part_text(part));
+    }
+    if fresh {
+        renumber_fresh(cx, &bundle, part, &p.dir).await?;
+        for e in p.dir.entries() {
+            pp.bases.insert(e.shard, vec![e.shard]);
+        }
+    } else {
+        reshard_bases(&mut pp, &p, &old_dir);
+        let prev_head = ctx.prev.as_ref().map(|p| &p.head);
+        let seen = Seen {
+            part,
+            prev_head,
+            prev_rows,
+            counted: &counted,
+            old_cutoff,
+        };
+        shard_actions(&mut pp, &p.dir, &seen);
+        new_cold_bases(&mut pp, &p.dir, part, prev_head);
+    }
+    if !pp.cant_split.is_empty() {
+        let (k, s) = super::guard::aggregate(
+            &bundle,
+            "cant_split",
+            true,
+            format!("Bundle {bundle}: a shard holds more than max_shard_keys and can't split again"),
+            json!({"shards": pp.cant_split, "part": part_text(part)}),
+        );
+        ctx.findings.condition(k, s);
+    }
+    Ok(Some(pp))
+}
+
+/// A part's key counts after the build ([`count_part`]).
+struct Counted {
+    /// The detailed histogram: over-cap shards in detail, the others at their first index.
+    hist: Histogram,
+    /// Shards the build writes.
+    touched: BTreeSet<u32>,
+    /// The ops each shard's delta would hold.
+    ops: BTreeMap<u32, u64>,
+}
+
+/// Counts `part`'s keys per shard after the build `build` stages, over the previous rows
+/// `prev_rows` and directory `old_dir`.
+fn count_part(
+    build: &impl BuildKeys,
+    part: Part,
+    fresh: bool,
+    prev_rows: &HashMap<(Part, u32), ShardRow>,
+    old_dir: &ShardDir,
+    max: u64,
+) -> Result<Counted> {
+    let mut hist = Histogram::default();
+    if fresh {
+        for (s, n) in build.staged_counts(part)? {
+            let idx = crate::util::nonneg_usize((s - i64::from(PROVISIONAL)).clamp(0, 255));
+            if let Some(h) = hist.0.get_mut(idx) {
+                *h = h.saturating_add(crate::util::nonneg(n));
+            }
+        }
+        return Ok(Counted {
+            hist,
+            touched: BTreeSet::new(),
+            ops: BTreeMap::new(),
+        });
+    }
+    let (counts, touched, ops) = shard_counts(build, part, prev_rows, old_dir)?;
+    let total: i64 = counts.values().copied().map(|v| v.max(0)).sum();
+    let cap = effective_cap(max, crate::util::nonneg(total));
+    // Totals at each shard's first index; over-cap shards in detail, all of them in one pass
+    // over the head.
+    let mut over: Vec<u32> = Vec::new();
+    for e in old_dir.entries() {
+        let n = crate::util::nonneg(counts.get(&e.shard).copied().unwrap_or(0));
+        if n > cap {
+            over.push(e.shard);
+        } else if let Some((lo, _)) = e.index_range()
+            && let Some(h) = hist.0.get_mut(lo)
+        {
+            *h = h.saturating_add(n);
+        }
+    }
+    build.shard_hashes(part, &over, &mut |_, h| {
+        hist.add(h);
+    })?;
+    Ok(Counted { hist, touched, ops })
+}
+
+/// The previous counts per shard of `old_dir` with the build's changes, the shards it writes, and
+/// the ops each shard's delta would hold.
+#[expect(clippy::type_complexity, reason = "three maps, named where they are used")]
+fn shard_counts(
+    build: &impl BuildKeys,
+    part: Part,
+    prev_rows: &HashMap<(Part, u32), ShardRow>,
+    old_dir: &ShardDir,
+) -> Result<(BTreeMap<u32, i64>, BTreeSet<u32>, BTreeMap<u32, u64>)> {
+    let pt = part_text(part);
+    let mut counts: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut touched: BTreeSet<u32> = BTreeSet::new();
+    let mut ops: BTreeMap<u32, u64> = BTreeMap::new();
+    for ((p, s), row) in prev_rows {
+        if part_text(*p) == pt && old_dir.entry(*s).is_some() {
+            counts.insert(*s, crate::util::sat_i64(row.keys));
+        }
+    }
+    for e in old_dir.entries() {
+        counts.entry(e.shard).or_insert(0);
+    }
+    let by_shard = build.op_counts(part)?;
+    for (s, n) in by_shard.written {
+        *ops.entry(s).or_default() += crate::util::nonneg(n);
+        touched.insert(s);
+    }
+    for (s, n) in by_shard.added {
+        *counts.entry(s).or_default() += n;
+    }
+    for (s, n) in by_shard.moved_in {
+        *counts.entry(s).or_default() += n;
+    }
+    for (s, n) in by_shard.left {
+        *counts.entry(s).or_default() -= n;
+        *ops.entry(s).or_default() += crate::util::nonneg(n);
+        touched.insert(s);
+    }
+    Ok((counts, touched, ops))
+}
+
+/// A fresh build's rows move from provisional numbers to the shards of `dir` (every shard is
+/// new).
+async fn renumber_fresh(cx: &BuildCx, bundle: &str, part: Part, dir: &ShardDir) -> Result<()> {
+    let entries: Vec<ShardEntry> = dir.entries().to_vec();
+    let b = bundle.to_string();
+    let keyset = cx.keys.clone();
+    // Only the work file is written: this holds no writer of `core.db`.
+    cx.db
+        .read(move |c| {
+            let build = keyset.build(c, &b, true);
+            for e in &entries {
+                if let Some((lo, hi)) = e.index_range() {
+                    build.renumber_staged(
+                        part,
+                        i64::from(PROVISIONAL) + crate::util::sat_i64(lo),
+                        i64::from(PROVISIONAL) + crate::util::sat_i64(hi),
+                        e.shard,
+                    )?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
+/// The new shards of plan `p` (those any step made) get a base from the old shards of `old_dir`
+/// whose ranges overlap them; old shards `p` no longer has are renumbered.
+fn reshard_bases(pp: &mut PartPlan, p: &picket_bundle::shard_dir::Plan, old_dir: &ShardDir) {
+    let resharded: BTreeSet<u32> = p
+        .steps
+        .iter()
+        .flat_map(|step| step.remove.iter().copied())
+        .collect();
+    // Old shards whose rows move: those any step removed (ultimately).
+    let old_shards: BTreeSet<u32> = old_dir.entries().iter().map(|e| e.shard).collect();
+    for e in p.dir.entries() {
+        if old_shards.contains(&e.shard) && !resharded.contains(&e.shard) {
+            continue;
+        }
+        // A new shard: its sources are the old shards whose ranges overlap it.
+        let (lo, hi) = e.index_range().unwrap_or((0, 0));
+        let src: Vec<u32> = old_dir
+            .entries()
+            .iter()
+            .filter(|o| o.index_range().is_some_and(|(a, b)| a < hi && lo < b))
+            .map(|o| o.shard)
+            .collect();
+        pp.bases.insert(e.shard, src);
+    }
+    pp.renumber = old_shards
+        .iter()
+        .copied()
+        .filter(|s| p.dir.entry(*s).is_none())
+        .collect();
+}
+
+/// What a shard's base or delta is decided from ([`shard_actions`]).
+struct Seen<'a> {
+    part: Part,
+    prev_head: Option<&'a Head>,
+    prev_rows: &'a HashMap<(Part, u32), ShardRow>,
+    counted: &'a Counted,
+    /// Bases created before this are rebuilt (the age backstop).
+    old_cutoff: &'a str,
+}
+
+/// Whether the previous head has a reference for shard `s` of `part`.
+fn has_ref(head: Option<&Head>, part: Part, s: u32) -> bool {
+    head.is_some_and(|h| match part {
+        Part::Hot => h.shard(s).is_some(),
+        Part::Cold => h.cold_shard(s).is_some(),
+    })
+}
+
+/// Each shard of `dir` without a base yet: nothing when untouched and no backstop applies
+/// (bundles.md §5), else a base when its chain or overlay would pass a bound, else a delta.
+fn shard_actions(pp: &mut PartPlan, dir: &ShardDir, seen: &Seen<'_>) {
+    let shards: Vec<u32> = dir.entries().iter().map(|e| e.shard).collect();
+    for s in &shards {
+        if pp.bases.contains_key(s) {
+            continue;
+        }
+        let row = seen.prev_rows.get(&(seen.part, *s)).cloned().unwrap_or_default();
+        let ops = seen.counted.ops.get(s).copied().unwrap_or(0);
+        let old_base = !row.created_at.is_empty() && row.created_at.as_str() < seen.old_cutoff;
+        if !seen.counted.touched.contains(s) && !old_base && row.deltas < MAX_CHAIN_DELTAS {
+            continue;
+        }
+        let compact = !has_ref(seen.prev_head, seen.part, *s)
+            || row.deltas.saturating_add(1) > MAX_CHAIN_DELTAS
+            || ops > picket_bundle::delta::MAX_OPS as u64
+            || row.overlay_entries.saturating_add(ops) > picket_bundle::overlay::MAX_OVERLAY_ENTRIES as u64
+            || old_base;
+        if compact {
+            pp.bases.insert(*s, vec![*s]);
+        } else {
+            pp.deltas.insert(*s);
+        }
+    }
+}
+
+/// Shards of `dir` the previous head has no reference for (a fresh cold part) get a base.
+fn new_cold_bases(pp: &mut PartPlan, dir: &ShardDir, part: Part, prev_head: Option<&Head>) {
+    for e in dir.entries() {
+        if !has_ref(prev_head, part, e.shard) && !pp.bases.contains_key(&e.shard) {
+            pp.bases.insert(e.shard, vec![e.shard]);
+            pp.deltas.remove(&e.shard);
+        }
+    }
+}
+
+/// IP shards: a changed shard without a previous chain, or past a backstop, gets a base.
+fn plan_ip_bases(
+    a: &mut Assembly,
+    ip: &IpOutcome,
+    prev_head: Option<&Head>,
+    prev_ip_rows: &BTreeMap<IpShardId, IpShardRow>,
+) {
     for (id, runs) in &ip.changed {
         if *runs == 0 {
             continue;
         }
-        let has_prev = prev_head
-            .as_ref()
-            .is_some_and(|h| h.ip_shards.iter().any(|r| r.ip_shard == *id));
+        let has_prev = prev_head.is_some_and(|h| h.ip_shards.iter().any(|r| r.ip_shard == *id));
         let row = prev_ip_rows.get(id).cloned().unwrap_or_default();
         let ops = ip.ops.get(id).copied().unwrap_or(0);
         if !has_prev
@@ -986,8 +1096,17 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             a.ip_bases.insert(*id);
         }
     }
-    // Parts another bundle's build asked this one to rebuild (the overlay budget, below).
-    for target in &ctx.request.compact {
+}
+
+/// Parts another bundle's build asked this one to rebuild (the overlay budget,
+/// [`overlay_compaction`]).
+fn plan_requested_compaction(
+    a: &mut Assembly,
+    compact: &BTreeSet<String>,
+    ip: &IpOutcome,
+    prev_head: Option<&Head>,
+) {
+    for target in compact {
         match parse_part_id(target) {
             Some(PartId::Shard(part, s)) => {
                 let pp = match part {
@@ -1003,9 +1122,7 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
                 }
             }
             Some(PartId::Ip(id)) => {
-                let live = prev_head
-                    .as_ref()
-                    .is_some_and(|h| h.ip_shards.iter().any(|r| r.ip_shard == id))
+                let live = prev_head.is_some_and(|h| h.ip_shards.iter().any(|r| r.ip_shard == id))
                     && ip.changed.get(&id).is_none_or(|r| *r > 0);
                 if live {
                     a.ip_bases.insert(id);
@@ -1014,12 +1131,10 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             None => {}
         }
     }
-    a.prev_rows = prev_rows;
-    a.prev_ip_rows = prev_ip_rows;
-    // The overlay budget of the edges that carry the bundle (bundles.md §5).
-    if !fresh {
-        overlay_compaction(cx, ctx, &mut a, prev_head.as_ref()).await?;
-    }
+}
+
+/// The base and delta steps, in the parts' order.
+fn queue_tasks(a: &mut Assembly) {
     for pp in [a.hot.as_ref(), a.cold.as_ref()].into_iter().flatten() {
         for s in pp.bases.keys() {
             a.tasks.push((pp.part, *s));
@@ -1030,35 +1145,35 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             }
         }
     }
-    // The head keys every base reads, in one pass over the head per part rather than one per
-    // base (decision 0060 §8). Skip prefetching when a part has only one base task (single direct
-    // walk, zero spool disk).
-    if !fresh {
-        let wanted: Vec<(Part, Vec<u32>)> = [a.hot.as_ref(), a.cold.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter(|pp| pp.bases.len() >= 2)
-            .map(|pp| {
-                let src: BTreeSet<u32> = pp.bases.values().flatten().copied().collect();
-                (pp.part, src.into_iter().collect())
-            })
-            .filter(|(_, src): &(Part, Vec<u32>)| !src.is_empty())
-            .collect();
-        if !wanted.is_empty() {
-            let (b, keyset) = (bundle.clone(), cx.keys.clone());
-            cx.db
-                .read(move |c| {
-                    let build = keyset.build(c, &b, false);
-                    for (part, src) in &wanted {
-                        build.prefetch_bases(*part, src)?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await?;
-        }
+}
+
+/// The head keys every base reads, in one pass over the head per part rather than one per base
+/// (decision 0060 §8). Skip prefetching when a part has only one base task (single direct walk,
+/// zero spool disk).
+async fn prefetch_bases(cx: &BuildCx, bundle: &str, a: &Assembly) -> Result<()> {
+    let wanted: Vec<(Part, Vec<u32>)> = [a.hot.as_ref(), a.cold.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|pp| pp.bases.len() >= 2)
+        .map(|pp| {
+            let src: BTreeSet<u32> = pp.bases.values().flatten().copied().collect();
+            (pp.part, src.into_iter().collect())
+        })
+        .filter(|(_, src): &(Part, Vec<u32>)| !src.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
     }
-    ctx.assembly = Some(a);
-    Ok(())
+    let (b, keyset) = (bundle.to_string(), cx.keys.clone());
+    cx.db
+        .read(move |c| {
+            let build = keyset.build(c, &b, false);
+            for (part, src) in &wanted {
+                build.prefetch_bases(*part, src)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
 }
 
 /// A part of a bundle as overlay compaction names it: `hot/<shard>`, `cold/<shard>` or
@@ -1722,67 +1837,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let seq = a.seq;
     let now = ctx.now.clone();
     let mut sink = BlobSink::new(&bundle);
-    // Hot and cold shard refs: rebuilt bases, the delta steps' chains, untouched chains.
-    let mut shard_refs: HashMap<(Part, u32), ShardRef> = HashMap::new();
-    for pp in [a.hot.clone(), a.cold.clone()].into_iter().flatten() {
-        for e in pp.dir.entries() {
-            let s = e.shard;
-            if let Some(base) = a.bases.get(&(pp.part, s)) {
-                // In RAM on the edge: what the reader builds from the files (#153 §5.1).
-                let mem = base.cost.ram;
-                let mut disk = 0u64;
-                for (name, _, size) in &base.files {
-                    if name == COLD_PAGES {
-                        disk += size;
-                    }
-                    a.base_bytes += size;
-                }
-                shard_refs.insert(
-                    (pp.part, s),
-                    ShardRef {
-                        shard: s,
-                        base: base.id.clone(),
-                        seq,
-                        checksum: base.checksum,
-                        deltas: Vec::new(),
-                        base_seq: seq,
-                        ram: base.cost.ram,
-                        scratch: base.cost.scratch,
-                    },
-                );
-                a.shard_rows.insert(
-                    (pp.part, s),
-                    ShardRow {
-                        keys: base.keys,
-                        mem_bytes: mem,
-                        disk_bytes: disk,
-                        overlay_entries: 0,
-                        overlay_key_bytes: 0,
-                        deltas: 0,
-                        created_at: now.clone(),
-                    },
-                );
-                continue;
-            }
-            if let Some(r) = a.delta_refs.get(&(pp.part, s)) {
-                shard_refs.insert((pp.part, s), r.clone());
-                continue;
-            }
-            let Some(r) = prev_head.as_ref().and_then(|h| match pp.part {
-                Part::Hot => h.shard(s).cloned(),
-                Part::Cold => h.cold_shard(s).cloned(),
-            }) else {
-                bail!(
-                    "{} shard {s} has neither a base nor a previous chain",
-                    part_text(pp.part)
-                );
-            };
-            let mut row = a.prev_rows.get(&(pp.part, s)).cloned().unwrap_or_default();
-            row.keys = pp.counts.get(&s).copied().unwrap_or(row.keys);
-            a.shard_rows.insert((pp.part, s), row);
-            shard_refs.insert((pp.part, s), r);
-        }
-    }
+    let shard_refs = shard_refs(&mut a, prev_head.as_ref(), seq, &now)?;
     let ip_refs = std::mem::take(&mut a.ip_refs);
     let patterns_id = a.patterns_blob.clone().unwrap_or_default();
     let (rich_id, _) = a.rich_blob.clone().ok_or_else(|| anyhow!("no rich.json"))?;
@@ -1853,8 +1908,121 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let (hb, _) = head.to_blob();
     let head_blob = Blob::new(hb);
     // Every blob the head names (unchanged bases' files from their manifests).
+    let (mut named, manifests) = named_blobs(&a, &head, &head_blob.id, patterns_id, rich_id);
+    named.extend(manifest_files(cx, manifests).await?);
+    (a.edge_mem_bytes, a.overlay_bytes) = edge_sizes(&head, &a);
+    // The rest of the files, and every blob the head names marked as this build's until its
+    // commit names them in the version (storage.md §4).
+    sink.push(cx, head_blob.clone()).await?;
+    sink.flush(cx).await?;
+    a.written.extend(std::mem::take(&mut sink.written));
+    let (b2, ids) = (bundle.clone(), named.clone());
+    cx.db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            store::protect_blobs(&tx, &b2, ids.iter())?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    a.named = named;
+    a.head = Some(head);
+    a.head_blob = Some(head_blob);
+    ctx.assembly = Some(a);
+    Ok(())
+}
+
+/// The hot and cold shard refs of the head: rebuilt bases, the delta steps' chains, untouched
+/// chains (with their rows in `a`).
+fn shard_refs(
+    a: &mut Assembly,
+    prev_head: Option<&Head>,
+    seq: u64,
+    now: &str,
+) -> Result<HashMap<(Part, u32), ShardRef>> {
+    let mut refs: HashMap<(Part, u32), ShardRef> = HashMap::new();
+    for pp in [a.hot.clone(), a.cold.clone()].into_iter().flatten() {
+        for e in pp.dir.entries() {
+            let key = (pp.part, e.shard);
+            if let Some(base) = a.bases.get(&key) {
+                let (r, row, bytes) = base_ref(base, e.shard, seq, now);
+                a.base_bytes += bytes;
+                a.shard_rows.insert(key, row);
+                refs.insert(key, r);
+            } else if let Some(r) = a.delta_refs.get(&key) {
+                refs.insert(key, r.clone());
+            } else {
+                let (r, row) = kept_chain(a, &pp, e.shard, prev_head)?;
+                a.shard_rows.insert(key, row);
+                refs.insert(key, r);
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// A rebuilt base's ref, its row, and its files' bytes.
+fn base_ref(base: &BaseMeta, s: u32, seq: u64, now: &str) -> (ShardRef, ShardRow, u64) {
+    // In RAM on the edge: what the reader builds from the files (#153 §5.1).
+    let mem = base.cost.ram;
+    let mut disk = 0u64;
+    let mut bytes = 0u64;
+    for (name, _, size) in &base.files {
+        if name == COLD_PAGES {
+            disk += size;
+        }
+        bytes += size;
+    }
+    let r = ShardRef {
+        shard: s,
+        base: base.id.clone(),
+        seq,
+        checksum: base.checksum,
+        deltas: Vec::new(),
+        base_seq: seq,
+        ram: base.cost.ram,
+        scratch: base.cost.scratch,
+    };
+    let row = ShardRow {
+        keys: base.keys,
+        mem_bytes: mem,
+        disk_bytes: disk,
+        overlay_entries: 0,
+        overlay_key_bytes: 0,
+        deltas: 0,
+        created_at: now.to_string(),
+    };
+    (r, row, bytes)
+}
+
+/// An untouched shard's chain from the previous head, with its row at the build's count.
+fn kept_chain(a: &Assembly, pp: &PartPlan, s: u32, prev_head: Option<&Head>) -> Result<(ShardRef, ShardRow)> {
+    let Some(r) = prev_head.and_then(|h| match pp.part {
+        Part::Hot => h.shard(s).cloned(),
+        Part::Cold => h.cold_shard(s).cloned(),
+    }) else {
+        bail!(
+            "{} shard {s} has neither a base nor a previous chain",
+            part_text(pp.part)
+        );
+    };
+    let mut row = a.prev_rows.get(&(pp.part, s)).cloned().unwrap_or_default();
+    row.keys = pp.counts.get(&s).copied().unwrap_or(row.keys);
+    Ok((r, row))
+}
+
+/// Every blob `head` names (its blob `head_blob`, its segments, its overrides, every shard's base
+/// and deltas, rebuilt bases' files) and the side index its version keeps, with the manifests of
+/// unchanged bases whose files are named from them ([`manifest_files`]).
+fn named_blobs(
+    a: &Assembly,
+    head: &Head,
+    head_blob: &str,
+    patterns_id: String,
+    rich_id: String,
+) -> (BTreeSet<String>, Vec<String>) {
     let mut named: BTreeSet<String> = BTreeSet::new();
-    named.insert(head_blob.id.clone());
+    named.insert(head_blob.to_string());
     named.insert(patterns_id);
     named.insert(rich_id);
     if let Some(o) = &head.overrides {
@@ -1877,9 +2045,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let mut manifests: Vec<String> = Vec::new();
     for r in head.shards.iter().chain(head.cold_shards.iter()) {
         named.insert(r.base.clone());
-        for d in &r.deltas {
-            named.insert(d.blake3.clone());
-        }
+        named.extend(r.deltas.iter().map(|d| d.blake3.clone()));
         match fresh_files.get(&r.base) {
             Some(files) => named.extend(files.iter().cloned()),
             None => manifests.push(r.base.clone()),
@@ -1887,13 +2053,15 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     }
     for r in &head.ip_shards {
         named.insert(r.base.clone());
-        for d in &r.deltas {
-            named.insert(d.blake3.clone());
-        }
+        named.extend(r.deltas.iter().map(|d| d.blake3.clone()));
     }
+    (named, manifests)
+}
+
+/// The files the base manifests `manifests` name.
+async fn manifest_files(cx: &BuildCx, manifests: Vec<String>) -> Result<Vec<String>> {
     let dd = cx.data_dir.clone();
-    let files: Vec<String> = cx
-        .db
+    cx.db
         .read(move |c| {
             let mut out = Vec::new();
             for m in manifests {
@@ -1904,9 +2072,12 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             }
             Ok::<_, anyhow::Error>(out)
         })
-        .await?;
-    named.extend(files);
-    // Sizes on the edge (edge.md §17): every part's `ram`, overlays included (#153 §5.1).
+        .await
+}
+
+/// Sizes on the edge (edge.md §17): every part's `ram`, overlays included (#153 §5.1), and the
+/// overlays' bytes.
+fn edge_sizes(head: &Head, a: &Assembly) -> (u64, u64) {
     let mut mem = head
         .segment_hints
         .values()
@@ -1929,27 +2100,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
                 IP6_OVERLAY_BYTES
             };
     }
-    a.edge_mem_bytes = mem;
-    a.overlay_bytes = overlay;
-    // The rest of the files, and every blob the head names marked as this build's until its
-    // commit names them in the version (storage.md §4).
-    sink.push(cx, head_blob.clone()).await?;
-    sink.flush(cx).await?;
-    a.written.extend(std::mem::take(&mut sink.written));
-    let (b2, ids) = (bundle.clone(), named.clone());
-    cx.db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            store::protect_blobs(&tx, &b2, ids.iter())?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?;
-    a.named = named;
-    a.head = Some(head);
-    a.head_blob = Some(head_blob);
-    ctx.assembly = Some(a);
-    Ok(())
+    (mem, overlay)
 }
 
 /// True when two heads differ only in `issued_at`.

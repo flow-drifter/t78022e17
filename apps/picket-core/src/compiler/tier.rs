@@ -197,68 +197,81 @@ fn rank_key(r: &str) -> Vec<u8> {
     v
 }
 
+/// The re-rank's first phase, one step: the head's `auto` keys go to the work file by rank, and
+/// the hot keys that aren't `auto` count toward the budget. `Some(cutoffs)` when those alone
+/// exceed it.
+async fn rerank_fill(
+    cx: &BuildCx,
+    bundle: &str,
+    rr: &mut Rerank,
+    per_step: usize,
+) -> Result<Option<Option<TierCutoffs>>> {
+    let b = bundle.to_string();
+    let cursor = rr.cursor.clone();
+    let keys = cx.keys.clone();
+    let (rows, base, last) = cx
+        .db
+        .read(move |c| {
+            let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
+            let n = scanned.len();
+            let (mut out, mut base, mut last) = (Vec::new(), 0u64, None);
+            for s in scanned {
+                let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
+                if it {
+                    out.push((rank_key(&s.rank), s.hash128, s.rank));
+                } else if s.part == Part::Hot {
+                    base += 1;
+                }
+                last = Some(s.key);
+            }
+            let last = if n >= per_step { last } else { None };
+            Ok::<_, anyhow::Error>((out, base, last))
+        })
+        .await?;
+    rr.base += base;
+    if !rows.is_empty() {
+        let b = bundle.to_string();
+        cx
+            .keys
+            .with_work(bundle, move |c| {
+                let tx = c.unchecked_transaction()?;
+                {
+                    let mut st = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO bundle_build_rank(bundle_id, rkey, hash128, r) VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (k, h, r) in &rows {
+                        st.execute(params![b, k, h, r])?;
+                    }
+                }
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
+    match last {
+        Some(k) => rr.cursor = k,
+        None => {
+            rr.filled = true;
+            rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
+            if rr.bytes >= rr.budget {
+                return Ok(Some(Some(TierCutoffs {
+                    enter: None,
+                    stay: None,
+                    hot_tier_over: true,
+                })));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// One re-rank step; `Some(cutoffs)` when done (`None` inside: nothing to rank yet, every key
 /// starts hot).
 pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<Option<Option<TierCutoffs>>> {
     let b = bundle.to_string();
     let per_step = cx.compiler.step_rows(RANK_ROWS_PER_STEP);
     if !rr.filled {
-        let cursor = rr.cursor.clone();
-        let keys = cx.keys.clone();
-        let (rows, base, last) = cx
-            .db
-            .read(move |c| {
-                let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
-                let n = scanned.len();
-                let (mut out, mut base, mut last) = (Vec::new(), 0u64, None);
-                for s in scanned {
-                    let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
-                    if it {
-                        out.push((rank_key(&s.rank), s.hash128, s.rank));
-                    } else if s.part == Part::Hot {
-                        base += 1;
-                    }
-                    last = Some(s.key);
-                }
-                let last = if n >= per_step { last } else { None };
-                Ok::<_, anyhow::Error>((out, base, last))
-            })
-            .await?;
-        rr.base += base;
-        if !rows.is_empty() {
-            let b = bundle.to_string();
-            cx
-                .keys
-                .with_work(bundle, move |c| {
-                    let tx = c.unchecked_transaction()?;
-                    {
-                        let mut st = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO bundle_build_rank(bundle_id, rkey, hash128, r) VALUES (?1, ?2, ?3, ?4)",
-                        )?;
-                        for (k, h, r) in &rows {
-                            st.execute(params![b, k, h, r])?;
-                        }
-                    }
-                    tx.commit()?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await?;
-        }
-        match last {
-            Some(k) => rr.cursor = k,
-            None => {
-                rr.filled = true;
-                rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
-                if rr.bytes >= rr.budget {
-                    return Ok(Some(Some(TierCutoffs {
-                        enter: None,
-                        stay: None,
-                        hot_tier_over: true,
-                    })));
-                }
-            }
-        }
-        return Ok(None);
+        return rerank_fill(cx, bundle, rr, per_step).await;
     }
     let after = rr.after.clone();
     let rows: Vec<(Vec<u8>, Vec<u8>, String)> = cx

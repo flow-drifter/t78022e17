@@ -418,8 +418,8 @@ impl BuildJob {
             }
             Phase::Warnings => self.warnings_step().await?,
             Phase::Assemble(stage) => {
-                let state = self.cx.clone();
-                match super::assemble::step(&state, self.ctx()?, stage).await? {
+                let cx = self.cx.clone();
+                match super::assemble::step(&cx, self.ctx()?, stage).await? {
                     Some(next) => Phase::Assemble(next),
                     None => Phase::Commit,
                 }
@@ -440,14 +440,14 @@ impl BuildJob {
 
     /// Runs one warning-check step and releases the changed-key set once warnings finish.
     async fn warnings_step(&mut self) -> Result<Phase> {
-        let state = self.cx.clone();
+        let cx = self.cx.clone();
         if !self.ctx()?.warn_started {
-            let check = super::warn::WarnCheck::new(&state, self.ctx()?).await?;
+            let check = super::warn::WarnCheck::new(&cx, self.ctx()?).await?;
             let ctx = self.ctx()?;
             ctx.warn = check;
             ctx.warn_started = true;
         }
-        if !super::warn::check_step(&state, self.ctx()?).await? {
+        if !super::warn::check_step(&cx, self.ctx()?).await? {
             return Ok(Phase::Warnings);
         }
         // Compilation, cancellations and warning checks have finished reading the changed-key set;
@@ -455,9 +455,8 @@ impl BuildJob {
         // before base assembly and commit.
         let b = self.bundle.clone();
         let fresh = self.ctx()?.mode == Mode::Fresh;
-        let keyset = state.keys.clone();
-        state
-            .db
+        let keyset = cx.keys.clone();
+        cx.db
             .read(move |c| {
                 keyset.build(c, &b, fresh).release_changed();
                 Ok::<_, anyhow::Error>(())
@@ -489,12 +488,11 @@ impl BuildJob {
     /// Reads the definition, snapshot and previous state; decides the mode. `None`: nothing to
     /// build (or another build of the bundle runs: it takes the request when it ends).
     async fn setup(&mut self) -> Result<Option<Phase>> {
-        let Some(mut guard) = self.cx.compiler.begin(&self.bundle) else {
+        let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle) else {
             // No event: the build running now announces how it ends, and its end resubmits the
             // requests made meanwhile, whose build announces its own.
             return Ok(None);
         };
-        guard.attach(&self.cx);
         self.guard = Some(guard);
         let request = self.cx.compiler.take_request(&self.bundle);
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
