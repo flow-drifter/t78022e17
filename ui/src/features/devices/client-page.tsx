@@ -105,6 +105,11 @@ function describeOutcome(o: SelectionOutcome): string {
   if (o.source === "client" && o.profileClient) return `profile ${o.profileId} (from ${o.profileClient.entry.name})`;
   if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
   if (o.source === "unknown") {
+    if (o.unknownCause === "mac") {
+      return o.unknownProfile
+        ? `an unknown profile (the device's MAC address is not known yet; could get ${o.unknownProfile})`
+        : "an unknown profile (the device's MAC address is not known yet)";
+    }
     return o.unknownProfile
       ? `an unknown profile (whether ${o.unknownProfile} admits it is not known yet: ${unknownCauseText(o.unknownCause)})`
       : `an unknown fallback profile (${unknownCauseText(o.unknownCause)})`;

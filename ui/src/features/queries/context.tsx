@@ -118,6 +118,31 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> matches both by MAC and by source range, and the profile{" "}
                     <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits by MAC.
                   </>
+                ) : now.dependsOnMac.reason === "mac_or_shadowed_range" ? (
+                  <>
+                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> lists both MACs and a source range covering this address, so a MAC match would{" "}
+                    {now.dependsOnMac.profile ? (
+                      <>
+                        give profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>
+                      </>
+                    ) : (
+                      "refuse queries"
+                    )}{" "}
+                    while a range match would now{" "}
+                    {now.dependsOnMac.altProfile ? (
+                      now.dependsOnMac.altEntry ? (
+                        <>
+                          give profile <SafeText mono>{now.dependsOnMac.altProfile}</SafeText> (through <SafeText mono>{now.dependsOnMac.altEntry}</SafeText>).
+                        </>
+                      ) : (
+                        <>
+                          give the default profile (<SafeText mono>{now.dependsOnMac.altProfile}</SafeText>).
+                        </>
+                      )
+                    ) : (
+                      "refuse queries."
+                    )}
+                  </>
                 ) : now.dependsOnMac.reason === "unconfigured_mac" ? (
                   <>
                     Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits a MAC address that is not listed on another client entry.

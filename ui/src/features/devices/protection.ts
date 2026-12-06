@@ -1,5 +1,8 @@
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types";
 import {
+  appendDisjointV4Intervals,
+  appendDisjointV6Intervals,
+  excludeMappedV6,
   inRange,
   normalizeMac,
   parseIp,
@@ -376,18 +379,24 @@ interface ForestNodeLike<T> {
 interface FamilyIntervalOps<T> {
   split(rem: readonly T[], sub: readonly T[]): { intersected: boolean; admitted: T[]; remaining: T[] };
   union(a: readonly T[], b: readonly T[]): T[];
+  appendDisjoint(out: T[], src: readonly T[]): void;
+  nativeOf(interval: T): T[];
   intervalsOf(rule: CompiledProfileAdmission): readonly T[];
 }
 
 const V4_OPS: FamilyIntervalOps<V4Interval> = {
   split: v4SplitIntervals,
   union: v4UnionSorted,
+  appendDisjoint: appendDisjointV4Intervals,
+  nativeOf: (interval) => [interval],
   intervalsOf: (rule) => rule.v4Intervals,
 };
 
 const V6_OPS: FamilyIntervalOps<V6Interval> = {
   split: v6SplitIntervals,
   union: v6UnionSorted,
+  appendDisjoint: appendDisjointV6Intervals,
+  nativeOf: (interval) => excludeMappedV6([interval]),
   intervalsOf: (rule) => rule.v6Intervals,
 };
 
@@ -513,17 +522,24 @@ function findPossibleRangeFallthrough(
       for (let i = nodes.length - 1; i >= 0; i--) {
         const u = nodes[i];
         if (!u) continue;
-        let descConsumed: T[] = [];
+        const uNative = ops.nativeOf(u.interval);
+        if (uNative.length === 0) {
+          baseAvail[i] = [];
+          baseConsumed[i] = [];
+          baseUnconsumed[i] = [];
+          continue;
+        }
+        // Children are already sorted by `lo` and pairwise disjoint: append in O(total length)
+        // without quadratic re-copying of `descConsumed`.
+        const descConsumed: T[] = [];
         for (const childId of u.children) {
           const cc = baseConsumed[childId];
-          if (cc && cc.length > 0) {
-            descConsumed = descConsumed.length === 0 ? cc.slice() : ops.union(descConsumed, cc);
-          }
+          if (cc && cc.length > 0) ops.appendDisjoint(descConsumed, cc);
         }
-        const avail = descConsumed.length > 0 ? ops.split([u.interval], descConsumed).remaining : [u.interval];
+        const avail = descConsumed.length > 0 ? ops.split(uNative, descConsumed).remaining : uNative;
         baseAvail[i] = avail;
         if (avail.length === 0) {
-          baseConsumed[i] = [u.interval];
+          baseConsumed[i] = uNative;
           baseUnconsumed[i] = [];
           continue;
         }
@@ -547,14 +563,14 @@ function findPossibleRangeFallthrough(
         }
         if (rule.kind === "all") {
           baseStatus[i] = "possible";
-          baseConsumed[i] = [u.interval];
+          baseConsumed[i] = uNative;
           baseUnconsumed[i] = [];
           continue;
         }
         const sp = ops.split(avail, ops.intervalsOf(rule));
         if (sp.intersected) {
           baseStatus[i] = "possible";
-          baseConsumed[i] = sp.remaining.length === 0 ? [u.interval] : ops.union(descConsumed, sp.admitted);
+          baseConsumed[i] = sp.remaining.length === 0 ? uNative : ops.union(descConsumed, sp.admitted);
           baseUnconsumed[i] = sp.remaining;
         } else {
           baseStatus[i] = rule.hasUnknownNetworks ? "unknown" : "no";
@@ -566,17 +582,62 @@ function findPossibleRangeFallthrough(
       const markedCount = new Int32Array(nodes.length);
       if (distinctNonEmptyMacSignatures.length > 0) {
         const nodesByProfile = new Map<string, number[]>();
+        const unresolvedBaseNodes = new Set<number>();
         for (let i = 0; i < nodes.length; i++) {
           const u = nodes[i];
-          if (!u || u.range.index === entryIndex) continue;
+          if (!u) continue;
+          if (baseStatus[i] !== "no" && statusByClient.get(u.range.index) !== "possible") {
+            unresolvedBaseNodes.add(i);
+          }
+          if (u.range.index === entryIndex) continue;
           const pid = compiled.clients[u.range.index]?.profile;
           if (!pid) continue;
           const list = nodesByProfile.get(pid);
           if (list) list.push(i);
           else nodesByProfile.set(pid, [i]);
         }
+        // Track profiles that still own at least one node whose client is not yet `"possible"`.
+        const unresolvedProfileNodes = new Map<string, number[]>();
+        for (const [pid, ids] of nodesByProfile) {
+          unresolvedProfileNodes.set(pid, ids);
+        }
+        const recordAndPrune = (idx: number, next: "possible" | "unknown" | "no") => {
+          record(idx, next);
+        };
 
         for (const activeProfiles of distinctNonEmptyMacSignatures) {
+          // Prune base nodes whose owning client is already confirmed `"possible"`.
+          for (const bId of unresolvedBaseNodes) {
+            const bNode = nodes[bId];
+            if (!bNode || statusByClient.get(bNode.range.index) === "possible") {
+              unresolvedBaseNodes.delete(bId);
+            }
+          }
+          // If every active node's client AND every base-reachable node's client is already
+          // confirmed `"possible"`, this signature cannot change `statusByClient`.
+          let anyUnresolvedActive = false;
+          if (unresolvedBaseNodes.size === 0) {
+            for (const pid of activeProfiles) {
+              const ids = unresolvedProfileNodes.get(pid);
+              if (!ids) continue;
+              let remaining: number[] | null = null;
+              for (const id of ids) {
+                const u = nodes[id];
+                if (u && statusByClient.get(u.range.index) !== "possible") {
+                  if (!remaining) remaining = [];
+                  remaining.push(id);
+                }
+              }
+              if (remaining) {
+                unresolvedProfileNodes.set(pid, remaining);
+                anyUnresolvedActive = true;
+              } else {
+                unresolvedProfileNodes.delete(pid);
+              }
+            }
+            if (!anyUnresolvedActive) continue;
+          }
+
           const markedSet = new Set<number>();
           const markedChildren = new Map<number, number[]>();
           for (const pid of activeProfiles) {
@@ -600,53 +661,56 @@ function findPossibleRangeFallthrough(
             markedCount[id] = (markedCount[id] ?? 0) + 1;
             const u = nodes[id];
             if (!u) continue;
+            const isRoot = u.parent < 0;
+            // A root node whose owning client is already confirmed `"possible"` needs no further work.
+            if (isRoot && statusByClient.get(u.range.index) === "possible") continue;
             const mc = markedChildren.get(id);
-            let extraFromChildren: T[] = [];
+            const extraFromChildren: T[] = [];
             if (mc) {
-              mc.sort((a, b) => a - b);
+              if (mc.length > 1) mc.sort((a, b) => a - b);
               for (const childId of mc) {
                 const dc = deltaConsumed.get(childId);
-                if (dc && dc.length > 0) {
-                  extraFromChildren = extraFromChildren.length === 0 ? dc.slice() : ops.union(extraFromChildren, dc);
-                }
+                if (dc && dc.length > 0) ops.appendDisjoint(extraFromChildren, dc);
               }
             }
             const bAvail = baseAvail[id] ?? [];
             const bUnconsumed = baseUnconsumed[id] ?? [];
             const avail = extraFromChildren.length > 0 ? ops.split(bAvail, extraFromChildren).remaining : bAvail;
             if (avail.length === 0) {
-              deltaConsumed.set(id, bUnconsumed);
+              if (!isRoot) deltaConsumed.set(id, bUnconsumed);
               continue;
             }
             const other = compiled.clients[u.range.index];
             if (u.range.index === entryIndex || !other?.profile) {
-              deltaConsumed.set(id, extraFromChildren);
+              if (!isRoot) deltaConsumed.set(id, extraFromChildren);
               continue;
             }
             if (activeProfiles.has(other.profile)) {
-              record(u.range.index, "possible");
-              deltaConsumed.set(id, bUnconsumed);
+              recordAndPrune(u.range.index, "possible");
+              if (!isRoot) deltaConsumed.set(id, bUnconsumed);
               continue;
             }
             if (!admissions.hasProfiles()) {
-              record(u.range.index, "unknown");
+              recordAndPrune(u.range.index, "unknown");
             } else {
               const rule = admissions.getRuleInfo(other.profile);
               if (rule && rule.kind !== "none") {
                 if (rule.kind === "all") {
-                  record(u.range.index, "possible");
+                  recordAndPrune(u.range.index, "possible");
                 } else {
                   const sp = ops.split(avail, ops.intervalsOf(rule));
-                  if (sp.intersected) record(u.range.index, "possible");
-                  else if (rule.hasUnknownNetworks) record(u.range.index, "unknown");
+                  if (sp.intersected) recordAndPrune(u.range.index, "possible");
+                  else if (rule.hasUnknownNetworks) recordAndPrune(u.range.index, "unknown");
                 }
               }
             }
-            const delta =
-              extraFromChildren.length > 0 && bUnconsumed.length > 0
-                ? ops.split(extraFromChildren, bUnconsumed).admitted
-                : [];
-            deltaConsumed.set(id, delta);
+            if (!isRoot) {
+              const delta =
+                extraFromChildren.length > 0 && bUnconsumed.length > 0
+                  ? ops.split(extraFromChildren, bUnconsumed).admitted
+                  : [];
+              deltaConsumed.set(id, delta);
+            }
           }
         }
       }
@@ -660,19 +724,22 @@ function findPossibleRangeFallthrough(
       }
     }
 
-    // 2) Owned ranges on `entry`: start with the exact IPs where each owned range is the winning
-    //    (most specific) range — excluding strictly more-specific child ranges — then walk strictly
-    //    enclosing ancestors in exact edge order (most specific prefix first), subtracting every
-    //    IP region and unconfigured MAC already consumed by earlier enclosing admissions.
+    // 2) Owned ranges on `entry`: start with the exact reachable native IPs where each owned range
+    //    is the winning (most specific) range — excluding mapped `::ffff:0:0/96` and strictly
+    //    more-specific child ranges — then walk strictly enclosing ancestors in exact edge order
+    //    (most specific prefix first), subtracting every IP region and unconfigured MAC already
+    //    consumed by earlier enclosing admissions.
     for (const ownId of ownNodeIds) {
       const u = nodes[ownId];
       if (!u) continue;
+      const uNative = ops.nativeOf(u.interval);
+      if (uNative.length === 0) continue;
       const childIntervals: T[] = [];
       for (const childId of u.children) {
         const child = nodes[childId];
-        if (child) childIntervals.push(child.interval);
+        if (child) ops.appendDisjoint(childIntervals, ops.nativeOf(child.interval));
       }
-      let rem: T[] = childIntervals.length > 0 ? ops.split([u.interval], childIntervals).remaining : [u.interval];
+      let rem: T[] = childIntervals.length > 0 ? ops.split(uNative, childIntervals).remaining : uNative;
       if (rem.length === 0) continue;
 
       const macProfileIds: string[] = [];
@@ -822,6 +889,203 @@ function summarizeProfileStatus(
   return { kind: "conditional" };
 }
 
+interface NewlyOwnedMacProbeResult {
+  /** Whether the draft claims at least one formerly unconfigured MAC that could name this range-named device. */
+  namingMatch: boolean;
+  /** Alternative post-edit outcome under a formerly unconfigured MAC when it differs from the no-MAC outcome. */
+  altAfter: SelectionOutcome | null;
+  /** Corresponding pre-edit outcome under that same formerly unconfigured MAC. */
+  altBefore: SelectionOutcome | null;
+}
+
+/**
+ * Precomputes an O(1)-per-slot probe for range-named seen devices (`mayCarryUnconfiguredMac`) when
+ * an edit adds one or more formerly unconfigured MACs onto `draftIndex`, preserving hidden/unconfigured
+ * MAC alternatives across the edit without scanning every new MAC per device.
+ */
+function buildNewlyOwnedMacProbe(
+  beforeCompiled: CompiledClients,
+  beforeAdmissions: CompiledAdmissions,
+  afterCompiled: CompiledClients,
+  afterAdmissions: CompiledAdmissions,
+  draftIndex: number,
+  draft: ClientDef | null,
+  defaultProfile: string | null | undefined,
+): ((ip: ParsedIp | null, afterNoMac: SelectionOutcome) => NewlyOwnedMacProbeResult) | null {
+  if (draftIndex < 0 || draft === null) return null;
+  const newlyOwnedMacs = new Set<string>();
+  for (const [m, owner] of afterCompiled.macOwner) {
+    if (owner === draftIndex && !beforeCompiled.macOwner.has(m)) {
+      newlyOwnedMacs.add(m);
+    }
+  }
+  if (newlyOwnedMacs.size === 0) return null;
+
+  let anyNewMac: string | null = null;
+  for (const m of newlyOwnedMacs) {
+    anyNewMac = m;
+    break;
+  }
+  if (anyNewMac === null) return null;
+
+  const draftProfile = draft.profile ?? null;
+  let repMacInDraftProfile: string | null = null;
+  let passthroughMacs: ReadonlySet<string> = newlyOwnedMacs;
+  if (draftProfile && afterAdmissions.hasProfiles()) {
+    const draftRule = afterAdmissions.getRuleInfo(draftProfile);
+    if (draftRule && draftRule.kind === "rules" && draftRule.macs.size > 0) {
+      const pass = new Set<string>();
+      for (const m of newlyOwnedMacs) {
+        if (draftRule.macs.has(m)) {
+          if (repMacInDraftProfile === null) repMacInDraftProfile = m;
+        } else {
+          pass.add(m);
+        }
+      }
+      passthroughMacs = pass;
+    }
+  }
+
+  const profileHitCache = new Map<string, string | null>();
+  const findPassthroughMacInProfile = (profileId: string): string | null => {
+    const cached = profileHitCache.get(profileId);
+    if (cached !== undefined) return cached;
+    const rule = afterAdmissions.getRuleInfo(profileId);
+    let hit: string | null = null;
+    if (rule && rule.kind === "rules" && rule.macs.size > 0) {
+      if (rule.macs.size <= passthroughMacs.size) {
+        for (const m of rule.macs) {
+          if (passthroughMacs.has(m)) {
+            hit = m;
+            break;
+          }
+        }
+      } else {
+        for (const m of passthroughMacs) {
+          if (rule.macs.has(m)) {
+            hit = m;
+            break;
+          }
+        }
+      }
+    }
+    profileHitCache.set(profileId, hit);
+    return hit;
+  };
+
+  return (ip: ParsedIp | null, afterNoMac: SelectionOutcome): NewlyOwnedMacProbeResult => {
+    const draftNaming: SelectionOutcome["naming"] = { index: draftIndex, entry: draft, matchedBy: "mac" };
+    // 1) Check whether `draft`'s own profile supplies a differing outcome for a newly owned MAC.
+    if (draftProfile) {
+      const ipRes = afterAdmissions.check(draftProfile, null, ip);
+      if (ipRes.status === "admitted") {
+        const altAfter: SelectionOutcome = {
+          naming: draftNaming,
+          profileId: draftProfile,
+          source: "client",
+          profileClient: { index: draftIndex, entry: draft, matchedBy: "mac" },
+        };
+        if (outcomeChanged(afterNoMac, altAfter)) {
+          return {
+            namingMatch: true,
+            altAfter,
+            altBefore: evaluateAt(beforeCompiled, beforeAdmissions, anyNewMac, ip, defaultProfile),
+          };
+        }
+        return { namingMatch: true, altAfter: null, altBefore: null };
+      }
+      if (repMacInDraftProfile !== null) {
+        const altAfter: SelectionOutcome = {
+          naming: draftNaming,
+          profileId: draftProfile,
+          source: "client",
+          profileClient: { index: draftIndex, entry: draft, matchedBy: "mac" },
+        };
+        if (outcomeChanged(afterNoMac, altAfter)) {
+          return {
+            namingMatch: true,
+            altAfter,
+            altBefore: evaluateAt(beforeCompiled, beforeAdmissions, repMacInDraftProfile, ip, defaultProfile),
+          };
+        }
+      } else if (ipRes.status === "unknown") {
+        const altAfter: SelectionOutcome = {
+          naming: draftNaming,
+          profileId: null,
+          source: "unknown",
+          profileClient: null,
+          unknownCause: ipRes.cause,
+          unknownProfile: draftProfile,
+          unknownClientIndex: draftIndex,
+        };
+        if (outcomeChanged(afterNoMac, altAfter)) {
+          return {
+            namingMatch: true,
+            altAfter,
+            altBefore: evaluateAt(beforeCompiled, beforeAdmissions, anyNewMac, ip, defaultProfile),
+          };
+        }
+      }
+    }
+
+    // 2) For newly owned MACs that fall through `draft` (names-only `draft`, or denied by `draft.profile`),
+    //    check whether any range client or default profile admits one of them by MAC before the IP winner.
+    if (passthroughMacs.size > 0) {
+      let stoppedByIpWinner = false;
+      if (ip !== null) {
+        for (const { index } of rangeMatchesForIp(afterCompiled, ip)) {
+          const c = afterCompiled.clients[index];
+          if (!c?.profile) continue;
+          const ipRes = afterAdmissions.check(c.profile, null, ip);
+          if (ipRes.status === "admitted") {
+            stoppedByIpWinner = true;
+            break;
+          }
+          const hitMac = findPassthroughMacInProfile(c.profile);
+          if (hitMac !== null) {
+            const altAfter: SelectionOutcome = {
+              naming: draftNaming,
+              profileId: c.profile,
+              source: "client",
+              profileClient: { index, entry: c, matchedBy: "source_range" },
+            };
+            if (outcomeChanged(afterNoMac, altAfter)) {
+              return {
+                namingMatch: true,
+                altAfter,
+                altBefore: evaluateAt(beforeCompiled, beforeAdmissions, hitMac, ip, defaultProfile),
+              };
+            }
+          }
+        }
+      }
+      if (!stoppedByIpWinner && defaultProfile) {
+        const defIpRes = afterAdmissions.check(defaultProfile, null, ip);
+        if (defIpRes.status !== "admitted") {
+          const hitMac = findPassthroughMacInProfile(defaultProfile);
+          if (hitMac !== null) {
+            const altAfter: SelectionOutcome = {
+              naming: draftNaming,
+              profileId: defaultProfile,
+              source: "default",
+              profileClient: null,
+            };
+            if (outcomeChanged(afterNoMac, altAfter)) {
+              return {
+                namingMatch: true,
+                altAfter,
+                altBefore: evaluateAt(beforeCompiled, beforeAdmissions, hitMac, ip, defaultProfile),
+              };
+            }
+          }
+        }
+      }
+    }
+
+    return { namingMatch: true, altAfter: null, altBefore: null };
+  };
+}
+
 /**
  * Evaluates an unsaved client draft in its intended list position against `devices`, using edge/core's
  * MAC precedence, longest-prefix matching, first-owner canonical prefix ties, profile admission and
@@ -896,6 +1160,16 @@ export function evaluateClientDraft(
     };
   }
 
+  const probeNewMacs = buildNewlyOwnedMacProbe(
+    beforeCompiled,
+    beforeAdmissions,
+    afterCompiled,
+    afterAdmissions,
+    draftIndex,
+    draft,
+    defaultProfile,
+  );
+
   for (const device of devices) {
     const mac = deviceMac(device);
     const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
@@ -919,7 +1193,21 @@ export function evaluateClientDraft(
       const draftMatchesSlot = matchesByMac || matchesByRange;
 
       const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
-      const after = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
+      const after: SelectionOutcome =
+        newMacAlt?.altAfter !== null && newMacAlt?.altAfter !== undefined
+          ? {
+              naming: rawAfter.naming,
+              profileId: null,
+              source: "unknown",
+              profileClient: null,
+              unknownCause: "mac",
+              unknownProfile: newMacAlt.altAfter.profileId ?? newMacAlt.altAfter.unknownProfile,
+              unknownClientIndex:
+                newMacAlt.altAfter.profileClient?.index ?? newMacAlt.altAfter.unknownClientIndex ?? draftIndex,
+            }
+          : rawAfter;
       const wasNamedBySaved = saved !== undefined && savedIndex !== -1 && before.naming?.index === savedIndex;
       const wasProfiledBySaved = saved !== undefined && savedIndex !== -1 && before.profileClient?.index === savedIndex;
       const wasUnknownOnSaved = saved !== undefined && savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex;
@@ -945,8 +1233,9 @@ export function evaluateClientDraft(
           afterAdmissions,
           defaultProfile,
         );
+      const hiddenMacReach = newMacAlt !== null && (newMacAlt.altAfter !== null || newMacAlt.namingMatch);
 
-      if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively && !possibleFallthroughUnknown) continue;
+      if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively && !possibleFallthroughUnknown && !hiddenMacReach) continue;
 
       if (possibleFallthroughUnknown) {
         unknownSlots.push({ address, outcome: after.source === "unknown" ? after : before });
@@ -963,13 +1252,31 @@ export function evaluateClientDraft(
         continue;
       }
 
-      if ((after.profileClient?.index === draftIndex || (after.source === "unknown" && after.unknownClientIndex === draftIndex)) && after.naming) {
+      if ((after.profileClient?.index === draftIndex || (after.source === "unknown" && after.unknownClientIndex === draftIndex)) && after.naming && !hiddenMacReach) {
         profileOnlySlots.push({
           address,
           namedBy: after.naming.entry,
           outcome: after,
           before: saved !== undefined ? before : null,
         });
+        continue;
+      }
+
+      // A range-named seen device could carry a newly claimed formerly unknown MAC: keep it in
+      // `unknown` rather than falsely asserting it leaves the entry or drops to refusal.
+      if (hiddenMacReach) {
+        const outcome: SelectionOutcome =
+          after.source === "unknown"
+            ? after
+            : {
+                naming: after.naming,
+                profileId: null,
+                source: "unknown",
+                profileClient: null,
+                unknownCause: "mac",
+                unknownClientIndex: draftIndex,
+              };
+        unknownSlots.push({ address, outcome });
         continue;
       }
 
@@ -1105,6 +1412,8 @@ function evaluateDeviceSlots(
   afterCompiled: CompiledClients,
   afterAdmissions: CompiledAdmissions,
   defaultProfile: string | null | undefined,
+  nextIndex: number,
+  probeNewMacs: ((ip: ParsedIp | null, afterNoMac: SelectionOutcome) => NewlyOwnedMacProbeResult) | null,
 ): EntryAddressChange[] {
   const mac = deviceMac(device);
   const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
@@ -1113,11 +1422,23 @@ function evaluateDeviceSlots(
   return evalSlots.map((slot) => {
     const ip = slot?.ip ?? null;
     const address = slot?.label ?? null;
-    return {
-      address,
-      before: evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac }),
-      after: evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac }),
-    };
+    const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+    const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+    const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
+    const after: SelectionOutcome =
+      newMacAlt?.altAfter !== null && newMacAlt?.altAfter !== undefined
+        ? {
+            naming: rawAfter.naming,
+            profileId: null,
+            source: "unknown",
+            profileClient: null,
+            unknownCause: "mac",
+            unknownProfile: newMacAlt.altAfter.profileId ?? newMacAlt.altAfter.unknownProfile,
+            unknownClientIndex:
+              newMacAlt.altAfter.profileClient?.index ?? newMacAlt.altAfter.unknownClientIndex ?? nextIndex,
+          }
+        : rawAfter;
+    return { address, before, after };
   });
 }
 
@@ -1142,6 +1463,15 @@ export function evaluateEntryChangeWithSubject(
   const nextIndex = nextRes === null ? -1 : nextRes.draftIndex;
   const afterCompiled = compileClients(afterList);
   const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
+  const probeNewMacs = buildNewlyOwnedMacProbe(
+    beforeCompiled,
+    beforeAdmissions,
+    afterCompiled,
+    afterAdmissions,
+    nextIndex,
+    next,
+    defaultProfile,
+  );
   const changes: EntryDeviceChange[] = [];
   let subject: EntryAddressChange[] | undefined;
   let otherNamedCount = 0;
@@ -1154,13 +1484,30 @@ export function evaluateEntryChangeWithSubject(
     const allSlotsWithIp = evalSlots.map((slot) => {
       const ip = slot?.ip ?? null;
       const address = slot?.label ?? null;
+      const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
+      const after: SelectionOutcome =
+        newMacAlt?.altAfter !== null && newMacAlt?.altAfter !== undefined
+          ? {
+              naming: rawAfter.naming,
+              profileId: null,
+              source: "unknown",
+              profileClient: null,
+              unknownCause: "mac",
+              unknownProfile: newMacAlt.altAfter.profileId ?? newMacAlt.altAfter.unknownProfile,
+              unknownClientIndex:
+                newMacAlt.altAfter.profileClient?.index ?? newMacAlt.altAfter.unknownClientIndex ?? nextIndex,
+            }
+          : rawAfter;
+      const hiddenMacChanged =
+        newMacAlt?.altAfter !== null &&
+        newMacAlt?.altAfter !== undefined &&
+        (newMacAlt.altBefore === null || outcomeChanged(newMacAlt.altBefore, newMacAlt.altAfter));
       return {
         ip,
-        entry: {
-          address,
-          before: evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac }),
-          after: evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac }),
-        },
+        hiddenMacChanged,
+        entry: { address, before, after },
       };
     });
     const allSlots = allSlotsWithIp.map((s) => s.entry);
@@ -1170,7 +1517,8 @@ export function evaluateEntryChangeWithSubject(
       otherNamedCount += 1;
     }
     const addrChanges = allSlotsWithIp
-      .filter(({ ip, entry: { before, after } }) => {
+      .filter(({ ip, hiddenMacChanged, entry: { before, after } }) => {
+        if (hiddenMacChanged) return true;
         const direct =
           next === null
             ? before.naming?.entry.name === saved.name ||
@@ -1205,7 +1553,16 @@ export function evaluateEntryChangeWithSubject(
     }
   }
   if (subjectDevice && subject === undefined) {
-    subject = evaluateDeviceSlots(subjectDevice, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
+    subject = evaluateDeviceSlots(
+      subjectDevice,
+      beforeCompiled,
+      beforeAdmissions,
+      afterCompiled,
+      afterAdmissions,
+      defaultProfile,
+      nextIndex,
+      probeNewMacs,
+    );
   }
   return { changes, subject, otherNamedCount };
 }

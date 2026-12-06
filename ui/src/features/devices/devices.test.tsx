@@ -1543,6 +1543,103 @@ describe("clients and the default profile", () => {
     expect(f7b3.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-10-1");
     v7b3.unmount();
 
+    // 7c) Adding a formerly unknown MAC owner carries hidden-MAC alternatives for a range-named seen device
+    //     rather than claiming it drops to refusal, and ::fffe:0:0/95 excludes mapped ::ffff:0:0/96 from IPv6 fallthrough.
+    const seenRangeLan = {
+      key: "lan",
+      name: "lan",
+      client: "lan",
+      mac: null,
+      macs: [],
+      addresses: ["10.0.0.10"],
+      dhcp_name: null,
+      edge: EDGE,
+      queries: 1,
+      blocked: 0,
+      last_seen: "2026-11-25T01:18:20Z",
+      configured: { profile: null, reason: "none", client: null },
+    };
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenRangeLan], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [{ name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: "unconf-vip", tags: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7c1 = renderApp("/new/client");
+    const f7c1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7c1).getByLabelText(/Name/), "new-owner");
+    await user.type(within(f7c1).getByLabelText("MAC addresses"), `${unconfMac}{Enter}`);
+    await user.click(within(f7c1).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    await waitFor(
+      () =>
+        expect(f7c1.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Whether this entry reaches 1 matching device is not known yet: lan gets an unknown profile (the device's MAC address is not known yet; could get p1).",
+        ),
+      T,
+    );
+    expect(f7c1.querySelector("[data-slot=impact]")).not.toHaveTextContent("no profile (queries refused)");
+    v7c1.unmount();
+
+    const fffe96Prof = { ...DEFAULT, id: "p-fffe96", name: "FFFE96", admitted_sources: [{ network: "fffe96-net" }] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "mid-v6", position: 0, macs: [], source_ips: ["::fffc:0:0/94"], profile: "p-fffe96", tags: [] },
+            { name: "broad-v6", position: 1, macs: [], source_ips: ["::/0"], profile: "p1", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, fffe96Prof], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "fffe96-net", name: "FFFE96", entries: ["::fffe:0:0/96"], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7c2 = renderApp("/new/client");
+    const f7c2 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7c2).getByLabelText(/Name/), "v6-95");
+    await user.type(within(f7c2).getByLabelText("Source ranges"), "::fffe:0:0/95{Enter}");
+    await waitFor(
+      () => expect(f7c2.querySelector("[data-slot=impact]")).toHaveTextContent("such as mid-v6"),
+      T,
+    );
+    expect(f7c2.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-v6");
+    v7c2.unmount();
+
     // 8) Addressless range-only /devices/lan with no client profile and a default admitting an unconfigured MAC
     //    does not falsely promise refusal.
     const rangeOnlyLan = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };

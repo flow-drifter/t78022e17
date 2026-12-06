@@ -3,10 +3,11 @@
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice, SourceRef } from "../../api/types";
 import {
   ALL_V4_INTERVAL,
-  ALL_V6_INTERVAL,
-  MAX_V6_VALUE,
+  NATIVE_V6_INTERVALS,
   compareParsedIp,
+  excludeMappedV6,
   formatIp,
+  isAllNativeV6,
   mergeV4Intervals,
   mergeV6Intervals,
   normalizeMac,
@@ -23,6 +24,7 @@ import {
   v6IntervalsContainPoint,
   v6IntervalsContainRange,
   v6IntervalsIntersect,
+  v6NativeIntervalsOf,
   type ParsedIp,
   type ParsedRange,
   type V4Interval,
@@ -417,17 +419,14 @@ export interface SelectionContext {
 
 const EVERYONE = "everyone";
 const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
-const ALL_V4 = parseRange("0.0.0.0/0");
-const ALL_V6 = parseRange("::/0");
 
 export interface CompiledProfileAdmission {
   kind: "all" | "none" | "rules";
-  ranges: ParsedRange[];
-  /** Coalesced, sorted, disjoint IPv4 intervals admitted by this profile. */
-  v4Intervals: V4Interval[];
-  /** Coalesced, sorted, disjoint IPv6 intervals admitted by this profile. */
-  v6Intervals: V6Interval[];
-  macs: Set<string>;
+  /** Coalesced, sorted, disjoint IPv4 intervals admitted by this profile (shared across identical source sets). */
+  v4Intervals: readonly V4Interval[];
+  /** Coalesced, sorted, disjoint native IPv6 intervals (`::ffff:0:0/96` excluded, shared across identical source sets). */
+  v6Intervals: readonly V6Interval[];
+  macs: ReadonlySet<string>;
   admitsAllV4: boolean;
   admitsAllV6: boolean;
   hasUnknownNetworks: boolean;
@@ -436,6 +435,28 @@ export interface CompiledProfileAdmission {
   /** Lazily cached set of MACs in `macs` not owned by any client entry. */
   unconfiguredMacs?: Set<string>;
 }
+
+interface ParsedSourcePiece {
+  v4Intervals: readonly V4Interval[];
+  v6Intervals: readonly V6Interval[];
+  macs: ReadonlySet<string>;
+}
+
+const EMPTY_V4_INTERVALS: readonly V4Interval[] = [];
+const EMPTY_V6_INTERVALS: readonly V6Interval[] = [];
+const ALL_V4_INTERVALS: readonly V4Interval[] = [ALL_V4_INTERVAL];
+const EMPTY_MAC_SET: ReadonlySet<string> = new Set();
+
+const DENY_ALL_RULE: CompiledProfileAdmission = {
+  kind: "none",
+  v4Intervals: EMPTY_V4_INTERVALS,
+  v6Intervals: EMPTY_V6_INTERVALS,
+  macs: EMPTY_MAC_SET,
+  admitsAllV4: false,
+  admitsAllV6: false,
+  hasUnknownNetworks: false,
+  hasUnconfiguredMac: false,
+};
 
 interface MissingAddressRangeIndex {
   /** Up to 2 distinct profiles whose range clients admit at least one IP in their owned ranges. */
@@ -456,6 +477,13 @@ export class CompiledAdmissions {
   private readonly assumeWithoutProfiles: boolean;
   private readonly treatMissingAddressAsDenied: boolean;
   private readonly cache = new Map<string, CompiledProfileAdmission | null>();
+  /** Shares compiled rules across profiles with identical canonical `admitted_sources` reference sets. */
+  private readonly ruleBySourceKey = new Map<string, CompiledProfileAdmission>();
+  /** Shares coalesced IPv4/IPv6 interval arrays across profiles with identical IP-contributing refs. */
+  private readonly v4IntervalsByRefKey = new Map<string, readonly V4Interval[]>();
+  private readonly v6IntervalsByRefKey = new Map<string, readonly V6Interval[]>();
+  private readonly clientPieceCache = new Map<string, ParsedSourcePiece>();
+  private readonly networkPieceCache = new Map<string, ParsedSourcePiece>();
   private missingAddrIndex?: MissingAddressRangeIndex;
 
   constructor(compiled: CompiledClients, ctx?: SelectionContext) {
@@ -550,15 +578,17 @@ export class CompiledAdmissions {
     return { status: "denied" };
   }
 
-  /** Whether `profileId` is known to unconditionally admit every IP address inside `range` (including via coalesced halves). */
+  /** Whether `profileId` is known to unconditionally admit every reachable IP address inside `range` (including via coalesced halves and excluding mapped `::ffff:0:0/96` for native IPv6). */
   admitsEntireRange(profileId: string | null | undefined, range: ParsedRange): boolean {
     if (!profileId || !this.profilesById) return false;
     const rule = this.getRule(profileId);
     if (rule === null || rule.kind === "none") return false;
     if (rule.kind === "all") return true;
-    return range.family === 4
-      ? v4IntervalsContainRange(rule.v4Intervals, v4IntervalOf(range))
-      : v6IntervalsContainRange(rule.v6Intervals, v6IntervalOf(range));
+    if (range.family === 4) {
+      return v4IntervalsContainRange(rule.v4Intervals, v4IntervalOf(range));
+    }
+    const native = v6NativeIntervalsOf(range);
+    return native.every((iv) => v6IntervalsContainRange(rule.v6Intervals, iv));
   }
 
   /** Whether `rule.macs` contains at least one MAC not owned by any client entry (cached per rule). */
@@ -620,7 +650,9 @@ export class CompiledAdmissions {
     if (rule.v6Intervals.length > 0) {
       const ownedV6: V6Interval[] = [];
       for (const o of ownedRanges) {
-        if (o.family === 6) ownedV6.push(v6IntervalOf(o));
+        if (o.family === 6) {
+          for (const iv of v6NativeIntervalsOf(o)) ownedV6.push(iv);
+        }
       }
       if (ownedV6.length > 0 && v6IntervalsIntersect(mergeV6Intervals(ownedV6), rule.v6Intervals)) {
         return { status: "possible" };
@@ -693,7 +725,9 @@ export class CompiledAdmissions {
       if (!ipHit && rule.v6Intervals.length > 0) {
         const ownedV6: V6Interval[] = [];
         for (const o of ownedRanges) {
-          if (o.family === 6) ownedV6.push(v6IntervalOf(o));
+          if (o.family === 6) {
+            for (const iv of v6NativeIntervalsOf(o)) ownedV6.push(iv);
+          }
         }
         if (ownedV6.length > 0 && v6IntervalsIntersect(mergeV6Intervals(ownedV6), rule.v6Intervals)) {
           ipHit = true;
@@ -766,6 +800,65 @@ export class CompiledAdmissions {
     return { status: "denied" };
   }
 
+  private getClientPiece(clientName: string): ParsedSourcePiece {
+    const cached = this.clientPieceCache.get(clientName);
+    if (cached) return cached;
+    const member = this.compiled.membersByName.get(clientName);
+    if (!member) {
+      const empty: ParsedSourcePiece = { v4Intervals: EMPTY_V4_INTERVALS, v6Intervals: EMPTY_V6_INTERVALS, macs: EMPTY_MAC_SET };
+      this.clientPieceCache.set(clientName, empty);
+      return empty;
+    }
+    const rawV4: V4Interval[] = [];
+    const rawV6: V6Interval[] = [];
+    for (const r of member.ranges) {
+      if (r.family === 4) rawV4.push(v4IntervalOf(r));
+      else rawV6.push(v6IntervalOf(r));
+    }
+    const piece: ParsedSourcePiece = {
+      v4Intervals: rawV4.length > 0 ? mergeV4Intervals(rawV4) : EMPTY_V4_INTERVALS,
+      v6Intervals: rawV6.length > 0 ? excludeMappedV6(mergeV6Intervals(rawV6)) : EMPTY_V6_INTERVALS,
+      macs: member.macs.size > 0 ? member.macs : EMPTY_MAC_SET,
+    };
+    this.clientPieceCache.set(clientName, piece);
+    return piece;
+  }
+
+  private getNetworkPiece(networkId: string): ParsedSourcePiece | null {
+    if (networkId === EVERYONE) {
+      return { v4Intervals: ALL_V4_INTERVALS, v6Intervals: NATIVE_V6_INTERVALS, macs: EMPTY_MAC_SET };
+    }
+    if (!this.networksById) return null;
+    const cached = this.networkPieceCache.get(networkId);
+    if (cached) return cached;
+    const netDef = this.networksById.get(networkId);
+    if (!netDef) {
+      const empty: ParsedSourcePiece = { v4Intervals: EMPTY_V4_INTERVALS, v6Intervals: EMPTY_V6_INTERVALS, macs: EMPTY_MAC_SET };
+      this.networkPieceCache.set(networkId, empty);
+      return empty;
+    }
+    const rawV4: V4Interval[] = [];
+    const rawV6: V6Interval[] = [];
+    const macs = new Set<string>();
+    for (const entry of netDef.entries) {
+      const parsed = parseRange(entry);
+      if (parsed) {
+        if (parsed.family === 4) rawV4.push(v4IntervalOf(parsed));
+        else rawV6.push(v6IntervalOf(parsed));
+        continue;
+      }
+      const m = normalizeMacKey(entry.trim());
+      if (m) macs.add(m);
+    }
+    const piece: ParsedSourcePiece = {
+      v4Intervals: rawV4.length > 0 ? mergeV4Intervals(rawV4) : EMPTY_V4_INTERVALS,
+      v6Intervals: rawV6.length > 0 ? excludeMappedV6(mergeV6Intervals(rawV6)) : EMPTY_V6_INTERVALS,
+      macs: macs.size > 0 ? macs : EMPTY_MAC_SET,
+    };
+    this.networkPieceCache.set(networkId, piece);
+    return piece;
+  }
+
   private getRule(profileId: string): CompiledProfileAdmission | null {
     if (this.cache.has(profileId)) return this.cache.get(profileId) ?? null;
     const profile = this.profilesById?.get(profileId);
@@ -776,92 +869,124 @@ export class CompiledAdmissions {
     const refs = profile.admitted_sources ?? DEFAULT_SOURCES;
     // Explicitly empty admitted_sources always denies all, even without networks loaded.
     if (refs.length === 0) {
-      const none: CompiledProfileAdmission = {
-        kind: "none",
-        ranges: [],
-        v4Intervals: [],
-        v6Intervals: [],
-        macs: new Set(),
-        admitsAllV4: false,
-        admitsAllV6: false,
-        hasUnknownNetworks: false,
-        hasUnconfiguredMac: false,
-      };
-      this.cache.set(profileId, none);
-      return none;
+      this.cache.set(profileId, DENY_ALL_RULE);
+      return DENY_ALL_RULE;
     }
 
-    const ranges: ParsedRange[] = [];
-    const rawV4: V4Interval[] = [];
-    const rawV6: V6Interval[] = [];
-    const seenRangeKeys = new Set<string>();
-    const macs = new Set<string>();
+    // Deduplicate and canonicalize `admitted_sources` references so profiles sharing the same
+    // admissions retain a single shared `CompiledProfileAdmission` and interval arrays.
+    const refKeysSet = new Set<string>();
+    const canonicalRefs: { key: string; ref: SourceRef }[] = [];
+    for (const ref of refs) {
+      const key = "client" in ref ? `c:${ref.client}` : `n:${ref.network}`;
+      if (!refKeysSet.has(key)) {
+        refKeysSet.add(key);
+        canonicalRefs.push({ key, ref });
+      }
+    }
+    canonicalRefs.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    const sourceKey = canonicalRefs.map((x) => x.key).join("\0");
+    const shared = this.ruleBySourceKey.get(sourceKey);
+    if (shared) {
+      this.cache.set(profileId, shared);
+      return shared;
+    }
+
+    const v4Sources: { key: string; ivs: readonly V4Interval[] }[] = [];
+    const v6Sources: { key: string; ivs: readonly V6Interval[] }[] = [];
+    const macSources: ReadonlySet<string>[] = [];
+    let hasEveryone = false;
     let hasUnknownNetworks = false;
 
-    const addRange = (net: ParsedRange) => {
-      if (!seenRangeKeys.has(net.key)) {
-        seenRangeKeys.add(net.key);
-        ranges.push(net);
-        if (net.family === 4) rawV4.push(v4IntervalOf(net));
-        else rawV6.push(v6IntervalOf(net));
-      }
-    };
-
-    for (const ref of refs) {
+    for (const { key, ref } of canonicalRefs) {
       if ("client" in ref) {
-        const member = this.compiled.membersByName.get(ref.client);
-        if (member) {
-          for (const m of member.macs) macs.add(m);
-          for (const r of member.ranges) addRange(r);
-        }
+        const piece = this.getClientPiece(ref.client);
+        if (piece.v4Intervals.length > 0) v4Sources.push({ key, ivs: piece.v4Intervals });
+        if (piece.v6Intervals.length > 0) v6Sources.push({ key, ivs: piece.v6Intervals });
+        if (piece.macs.size > 0) macSources.push(piece.macs);
         continue;
       }
-      // Built-in `everyone` expands to `0.0.0.0/0` and `::/0`; keep iterating so any explicit MACs
-      // in companion refs are still collected for core's missing-address check.
       if (ref.network === EVERYONE) {
-        if (ALL_V4) addRange(ALL_V4);
-        if (ALL_V6) addRange(ALL_V6);
+        hasEveryone = true;
         continue;
       }
-      if (!this.networksById) {
+      const piece = this.getNetworkPiece(ref.network);
+      if (piece === null) {
         hasUnknownNetworks = true;
         continue;
       }
-      const netDef = this.networksById.get(ref.network);
-      if (!netDef) continue;
-      for (const entry of netDef.entries) {
-        const parsed = parseRange(entry);
-        if (parsed) {
-          addRange(parsed);
-          continue;
+      if (piece.v4Intervals.length > 0) v4Sources.push({ key, ivs: piece.v4Intervals });
+      if (piece.v6Intervals.length > 0) v6Sources.push({ key, ivs: piece.v6Intervals });
+      if (piece.macs.size > 0) macSources.push(piece.macs);
+    }
+
+    let v4Intervals: readonly V4Interval[];
+    if (hasEveryone) {
+      v4Intervals = ALL_V4_INTERVALS;
+    } else if (v4Sources.length === 0) {
+      v4Intervals = EMPTY_V4_INTERVALS;
+    } else if (v4Sources.length === 1) {
+      v4Intervals = v4Sources[0]?.ivs ?? EMPTY_V4_INTERVALS;
+    } else {
+      const v4Key = v4Sources.map((s) => s.key).join("\0");
+      const cachedV4 = this.v4IntervalsByRefKey.get(v4Key);
+      if (cachedV4) {
+        v4Intervals = cachedV4;
+      } else {
+        const combined: V4Interval[] = [];
+        for (const s of v4Sources) {
+          for (const iv of s.ivs) combined.push(iv);
         }
-        const m = normalizeMacKey(entry.trim());
-        if (m) macs.add(m);
+        v4Intervals = mergeV4Intervals(combined);
+        this.v4IntervalsByRefKey.set(v4Key, v4Intervals);
       }
     }
 
-    const v4Intervals = mergeV4Intervals(rawV4);
-    const v6Intervals = mergeV6Intervals(rawV6);
+    let v6Intervals: readonly V6Interval[];
+    if (hasEveryone) {
+      v6Intervals = NATIVE_V6_INTERVALS;
+    } else if (v6Sources.length === 0) {
+      v6Intervals = EMPTY_V6_INTERVALS;
+    } else if (v6Sources.length === 1) {
+      v6Intervals = v6Sources[0]?.ivs ?? EMPTY_V6_INTERVALS;
+    } else {
+      const v6Key = v6Sources.map((s) => s.key).join("\0");
+      const cachedV6 = this.v6IntervalsByRefKey.get(v6Key);
+      if (cachedV6) {
+        v6Intervals = cachedV6;
+      } else {
+        const combined: V6Interval[] = [];
+        for (const s of v6Sources) {
+          for (const iv of s.ivs) combined.push(iv);
+        }
+        v6Intervals = excludeMappedV6(mergeV6Intervals(combined));
+        this.v6IntervalsByRefKey.set(v6Key, v6Intervals);
+      }
+    }
+
+    let macs: ReadonlySet<string>;
+    if (macSources.length === 0) {
+      macs = EMPTY_MAC_SET;
+    } else if (macSources.length === 1) {
+      macs = macSources[0] ?? EMPTY_MAC_SET;
+    } else {
+      const mergedMacs = new Set<string>();
+      for (const s of macSources) {
+        for (const m of s) mergedMacs.add(m);
+      }
+      macs = mergedMacs;
+    }
+
     const admitsAllV4 =
       v4Intervals.length === 1 && v4Intervals[0]?.lo === ALL_V4_INTERVAL.lo && v4Intervals[0].hi === ALL_V4_INTERVAL.hi;
-    const admitsAllV6 =
-      v6Intervals.length === 1 && v6Intervals[0]?.lo === ALL_V6_INTERVAL.lo && v6Intervals[0].hi === MAX_V6_VALUE;
+    const admitsAllV6 = isAllNativeV6(v6Intervals);
     const compiledRule: CompiledProfileAdmission =
       admitsAllV4 && admitsAllV6
-        ? { kind: "all", ranges, v4Intervals, v6Intervals, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks }
+        ? { kind: "all", v4Intervals, v6Intervals, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks }
         : !hasUnknownNetworks && v4Intervals.length === 0 && v6Intervals.length === 0 && macs.size === 0
-          ? {
-              kind: "none",
-              ranges,
-              v4Intervals,
-              v6Intervals,
-              macs,
-              admitsAllV4: false,
-              admitsAllV6: false,
-              hasUnknownNetworks: false,
-              hasUnconfiguredMac: false,
-            }
-          : { kind: "rules", ranges, v4Intervals, v6Intervals, macs, admitsAllV4, admitsAllV6, hasUnknownNetworks };
+          ? DENY_ALL_RULE
+          : { kind: "rules", v4Intervals, v6Intervals, macs, admitsAllV4, admitsAllV6, hasUnknownNetworks };
+    this.ruleBySourceKey.set(sourceKey, compiledRule);
     this.cache.set(profileId, compiledRule);
     return compiledRule;
   }

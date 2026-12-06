@@ -173,14 +173,42 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     });
   });
 
-  it("uses the winning owned prefix to infer MAC precedence and preserves uncertainty when MAC vs range is ambiguous", () => {
+  it("preserves MAC-vs-range ambiguity when a MAC+range entry covers the address, including behind a newly preferred narrower range", () => {
     // laptop owns a MAC and 10.0.0.0/8; desk owns the more specific 10.1.2.0/24.
-    // At 10.1.2.3, desk owns the winning prefix, so logged device "laptop" must have matched by MAC.
+    // At 10.1.2.3, laptop could have named the historical record by its /8 range before desk existed,
+    // so MAC (kids) vs range (adults through desk) is uncertain.
     const clients = [
       client("laptop", ["aa:bb:cc:dd:ee:01"], ["10.0.0.0/8"], "kids"),
       client("desk", [], ["10.1.2.0/24"], "adults"),
     ];
     expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "laptop", reason: "mac_or_shadowed_range", altProfile: "adults", altEntry: "desk" },
+    });
+
+    // Former /24 owner with a configured MAC behind a newly preferred /25: uncertain between old /24 MAC profile and new /25 profile.
+    const split24Clients = [
+      client("former24", ["aa:bb:cc:dd:ee:01"], ["10.1.2.0/24"], "kids"),
+      client("newer25", [], ["10.1.2.0/25"], "adults"),
+    ];
+    expect(chooseProfile({ device: "former24", address: "10.1.2.5" }, split24Clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "former24", reason: "mac_or_shadowed_range", altProfile: "adults", altEntry: "newer25" },
+    });
+    // When both paths agree on the same profile (`kids`), the profile is confirmed.
+    const agreed25Clients = [
+      client("former24", ["aa:bb:cc:dd:ee:01"], ["10.1.2.0/24"], "kids"),
+      client("newer25", [], ["10.1.2.0/25"], "kids"),
+    ];
+    expect(chooseProfile({ device: "former24", address: "10.1.2.5" }, agreed25Clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "kids",
+    });
+    // When the MAC client's range does NOT cover the address (e.g. disjoint range), it resolves definitely by MAC.
+    const disjointMacClients = [
+      client("laptop", ["aa:bb:cc:dd:ee:01"], ["192.168.9.0/24"], "kids"),
+      client("desk", [], ["10.1.2.0/24"], "adults"),
+    ];
+    expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, disjointMacClients, profiles, "fallback", NETS)).toMatchObject({
       profileId: "kids",
       through: { kind: "mac_entry", entry: "laptop" },
       passedOver: [],
@@ -199,8 +227,13 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       profileId: null,
       dependsOnMac: { profile: "kids", entry: "laptop", reason: "mac_or_range" },
     });
-    // At 10.1.2.3 with mac-only kids, desk owns the winning prefix so laptop MUST have matched by MAC -> kids applies!
+    // At 10.1.2.3 with mac-only kids, laptop's /8 still covers 10.1.2.3 while desk's /24 is preferred -> uncertain between kids (MAC) and adults (desk).
     expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, clients, macOnlyProfiles, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "laptop", reason: "mac_or_shadowed_range", altProfile: "adults", altEntry: "desk" },
+    });
+    // With a disjoint range on laptop, mac-only kids at 10.1.2.3 must have matched by MAC -> kids applies!
+    expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, disjointMacClients, macOnlyProfiles, "fallback", NETS)).toMatchObject({
       profileId: "kids",
       through: { kind: "mac_entry", entry: "laptop" },
     });
@@ -551,6 +584,29 @@ describe("the record's page", () => {
     );
     expect(now2).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
     expect(why2).not.toHaveTextContent("This differs from the profile applied then.");
+  });
+
+  it("preserves uncertainty on the record page when a former /24 MAC+range owner is now shadowed by a preferred /25", async () => {
+    const net24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    const net25 = `${record.source_addr}/32`;
+    mockApi([
+      withProfile,
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [net24], tags: [], profile: record.profile },
+          { name: "newer-sub", position: 1, macs: [], source_ips: [net25], tags: [], profile: "default" },
+        ]),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now).toHaveTextContent(
+      `Depends on the device's MAC, which the record does not hold: ${record.device} lists both MACs and a source range covering this address, so a MAC match would give profile ${record.profile} while a range match would now give profile default (through newer-sub).`,
+    );
+    expect(why).not.toHaveTextContent("This differs from the profile applied then.");
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

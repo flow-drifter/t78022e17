@@ -235,6 +235,57 @@ export interface V6Interval {
 export const ALL_V4_INTERVAL: V4Interval = { lo: 0, hi: 0xffffffff };
 export const MAX_V6_VALUE = (1n << 128n) - 1n;
 export const ALL_V6_INTERVAL: V6Interval = { lo: 0n, hi: MAX_V6_VALUE };
+/** IPv4-mapped IPv6 prefix `::ffff:0:0/96`; edge/core fold these to IPv4 before IPv6 matching. */
+export const IPV4_MAPPED_V6_INTERVAL: V6Interval = { lo: 0xffff00000000n, hi: 0xffffffffffffn };
+/** Every canonical native IPv6 address (`::/0 \ ::ffff:0:0/96`). */
+export const NATIVE_V6_INTERVALS: readonly V6Interval[] = [
+  { lo: 0n, hi: 0xfffeffffffffn },
+  { lo: 0x1000000000000n, hi: MAX_V6_VALUE },
+];
+
+/** Excludes unreachable IPv4-mapped `::ffff:0:0/96` from sorted IPv6 intervals. */
+export function excludeMappedV6(intervals: readonly V6Interval[]): V6Interval[] {
+  if (intervals.length === 0) return [];
+  const mLo = IPV4_MAPPED_V6_INTERVAL.lo;
+  const mHi = IPV4_MAPPED_V6_INTERVAL.hi;
+  let overlaps = false;
+  for (const iv of intervals) {
+    if (iv.lo <= mHi && iv.hi >= mLo) {
+      overlaps = true;
+      break;
+    }
+  }
+  if (!overlaps) return intervals.slice();
+  const out: V6Interval[] = [];
+  for (const iv of intervals) {
+    if (iv.hi < mLo || iv.lo > mHi) {
+      out.push({ lo: iv.lo, hi: iv.hi });
+      continue;
+    }
+    if (iv.lo < mLo) out.push({ lo: iv.lo, hi: mLo - 1n });
+    if (iv.hi > mHi) out.push({ lo: mHi + 1n, hi: iv.hi });
+  }
+  return out;
+}
+
+/** Whether coalesced native IPv6 intervals cover all canonical IPv6 addresses (`::/0 \ ::ffff:0:0/96`). */
+export function isAllNativeV6(intervals: readonly V6Interval[]): boolean {
+  const a = intervals[0];
+  const b = intervals[1];
+  const n0 = NATIVE_V6_INTERVALS[0];
+  const n1 = NATIVE_V6_INTERVALS[1];
+  return (
+    intervals.length === 2 &&
+    a !== undefined &&
+    b !== undefined &&
+    n0 !== undefined &&
+    n1 !== undefined &&
+    a.lo === n0.lo &&
+    a.hi === n0.hi &&
+    b.lo === n1.lo &&
+    b.hi === n1.hi
+  );
+}
 
 /** Closed `[lo, hi]` interval for an IPv4 `ParsedRange`. */
 export function v4IntervalOf(r: ParsedRange): V4Interval {
@@ -248,6 +299,11 @@ export function v6IntervalOf(r: ParsedRange): V6Interval {
   const lo = typeof r.network === "bigint" ? r.network : BigInt(r.network);
   const hostMask = r.prefixLen === 128 ? 0n : (1n << BigInt(128 - r.prefixLen)) - 1n;
   return { lo, hi: lo + hostMask };
+}
+
+/** Canonical native IPv6 intervals for an IPv6 `ParsedRange`, excluding `::ffff:0:0/96`. */
+export function v6NativeIntervalsOf(r: ParsedRange): V6Interval[] {
+  return excludeMappedV6([v6IntervalOf(r)]);
 }
 
 /** Coalesces overlapping and adjacent IPv4 intervals into sorted, disjoint intervals. */
@@ -572,4 +628,32 @@ export function v6UnionSorted(a: readonly V6Interval[], b: readonly V6Interval[]
     if (y) push(y);
   }
   return out;
+}
+
+/**
+ * Appends sorted disjoint IPv4 intervals whose minimum `lo` is strictly greater than `out`'s last
+ * `hi` (e.g., ordered prefix-tree children), coalescing adjacent endpoints in `O(|src|)` without
+ * copying `out`.
+ */
+export function appendDisjointV4Intervals(out: V4Interval[], src: readonly V4Interval[]): void {
+  for (const iv of src) {
+    const last = out[out.length - 1];
+    if (last && iv.lo <= last.hi + 1) {
+      if (iv.hi > last.hi) last.hi = iv.hi;
+    } else {
+      out.push({ lo: iv.lo, hi: iv.hi });
+    }
+  }
+}
+
+/** IPv6 counterpart of `appendDisjointV4Intervals`. */
+export function appendDisjointV6Intervals(out: V6Interval[], src: readonly V6Interval[]): void {
+  for (const iv of src) {
+    const last = out[out.length - 1];
+    if (last && iv.lo <= last.hi + 1n) {
+      if (iv.hi > last.hi) last.hi = iv.hi;
+    } else {
+      out.push({ lo: iv.lo, hi: iv.hi });
+    }
+  }
 }

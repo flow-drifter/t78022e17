@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types";
 import { isAddressOrRange } from "@/components/patterns/inputs";
+import { parseIp } from "@/lib/net";
 import { isAddressKey, newClientOf, sourceAddressOf } from "./mac";
 import { devicesNamedBy } from "./client-page";
+import { CompiledAdmissions, compileClients, evaluateAt } from "./selection";
 import {
   clientEntryFor,
   configuredSelection,
@@ -1040,5 +1042,188 @@ describe("client draft impact preview (edge selection rules)", () => {
     const elapsedDevs = performance.now() - t2;
     expect(resDevs.named).toHaveLength(N);
     expect(elapsedDevs).toBeLessThan(1000);
+  });
+
+  it("carries hidden/unconfigured MAC alternatives across edits (including adding a formerly unknown MAC owner), excludes ::ffff:0:0/96 from native IPv6 reach, and bounds 256-MAC/2048-host timing and 128-profile shared-interval retention", () => {
+    // 1) Hidden/unconfigured MAC alternatives for range-named seen IPs across edits:
+    const unconfMac = "02:aa:bb:cc:dd:99";
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+      { id: "fffe96", name: "FFFE96", entries: ["::fffe:0:0/96"], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "p1", admitted_sources: [{ network: "everyone" }] },
+      { id: "kids", admitted_sources: [{ network: "everyone" }] },
+      { id: "vip", admitted_sources: [{ network: "unconf-only" }] },
+      { id: "p-fffe96", admitted_sources: [{ network: "fffe96" }] },
+    ];
+    const ctx = { profiles: profs, networks: nets };
+
+    const lanVip = client("lan", { source_ips: ["10.0.0.0/24"], profile: "vip", position: 0 });
+    const seenLan = device("lan", { mac: null, addresses: ["10.0.0.10"] });
+
+    // Adding a formerly unknown MAC owner assigning `kids`: must keep `lan` unknown(mac) rather than claiming refusal in `indirect`.
+    const newOwnerKids = client("owner", { macs: [unconfMac], profile: "kids" });
+    const addOwnerKids = evaluateClientDraft(newOwnerKids, undefined, [lanVip], [seenLan], null, ctx);
+    expect(addOwnerKids.indirect).toEqual([]);
+    expect(addOwnerKids.unknown).toHaveLength(1);
+    expect(addOwnerKids.unknown[0]?.addresses[0]?.outcome).toMatchObject({
+      source: "unknown",
+      unknownCause: "mac",
+      unknownProfile: "kids",
+    });
+
+    // Adding a names-only MAC owner claiming `unconfMac`: `lan` can still get `vip` via fallthrough, so never claim refusal.
+    const newOwnerNone = client("owner", { macs: [unconfMac], profile: null });
+    const addOwnerNone = evaluateClientDraft(newOwnerNone, undefined, [lanVip], [seenLan], null, ctx);
+    expect(addOwnerNone.indirect).toEqual([]);
+    expect(addOwnerNone.unknown).toHaveLength(1);
+    expect(addOwnerNone.unknown[0]?.addresses[0]?.outcome).toMatchObject({
+      source: "unknown",
+      unknownCause: "mac",
+      unknownProfile: "vip",
+    });
+
+    // Editing `lan` itself to add its formerly unconfigured MAC keeps `lan` in `named` with `unknown(mac, vip)` (not false fallback to default).
+    const editLanAddMac = evaluateClientDraft({ ...lanVip, macs: [unconfMac] }, lanVip, [lanVip], [seenLan], "p1", ctx);
+    expect(editLanAddMac.named).toHaveLength(1);
+    expect(editLanAddMac.named[0]?.addresses[0]?.outcome).toMatchObject({
+      source: "unknown",
+      unknownCause: "mac",
+      unknownProfile: "vip",
+    });
+
+    // Adding a formerly unknown MAC owner when `lan` assigns `p1` (everyone) still reports `lan` in `unknown` because its hidden MAC may match `owner`.
+    const lanP1 = client("lan", { source_ips: ["10.0.0.0/24"], profile: "p1", position: 0 });
+    const addOwnerOverP1 = evaluateClientDraft(newOwnerKids, undefined, [lanP1], [seenLan], null, ctx);
+    expect(addOwnerOverP1.unknown).toHaveLength(1);
+    expect(addOwnerOverP1.unknown[0]?.addresses[0]?.outcome).toMatchObject({
+      source: "unknown",
+      unknownCause: "mac",
+      unknownProfile: "kids",
+    });
+
+    // `evaluateEntryChangeWithSubject` adding a formerly unknown MAC onto an existing client carries the hidden-MAC alternative.
+    const existingOther = client("other", { macs: ["02:aa:bb:cc:dd:01"], profile: "kids", position: 1 });
+    const editOther = evaluateEntryChangeWithSubject(
+      existingOther,
+      { ...existingOther, macs: ["02:aa:bb:cc:dd:01", unconfMac] },
+      [lanVip, existingOther],
+      [seenLan],
+      null,
+      ctx,
+    );
+    expect(editOther.changes).toHaveLength(1);
+    expect(editOther.changes[0]?.addresses[0]?.after).toMatchObject({
+      source: "unknown",
+      unknownCause: "mac",
+      unknownProfile: "kids",
+    });
+
+    // 2) Exclude mapped `::ffff:0:0/96` from native IPv6 reach (`::fffe:0:0/95` vs reachable `::fffe:0:0/96`):
+    const draft95 = client("v6-95", { source_ips: ["::fffe:0:0/95"], profile: null });
+    const mid94 = client("mid-94", { source_ips: ["::fffc:0:0/94"], profile: "p-fffe96", position: 0 });
+    const broad0 = client("broad-0", { source_ips: ["::/0"], profile: "p1", position: 1 });
+    expect(evaluateClientDraft(draft95, undefined, [mid94, broad0], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-94"],
+      hasUnknown: false,
+    });
+    // Cross-check against enumeration across both halves of `::fffe:0:0/95` (`::fffe:0:0/96` and folded `::ffff:0:0/96`).
+    const enumCompiled = compileClients([mid94, broad0, draft95]);
+    const enumAdm = new CompiledAdmissions(enumCompiled, ctx);
+    const sampleV6 = ["::fffe:0:0", "::fffe:0:1", "::fffe:ffff:ffff", "::ffff:0.0.0.0", "::ffff:10.0.0.1", "::ffff:255.255.255.255"];
+    const enumHits = new Set<string>();
+    for (const raw of sampleV6) {
+      const ip = parseIp(raw);
+      const out = evaluateAt(enumCompiled, enumAdm, null, ip, null);
+      if (out.naming?.entry.name === "v6-95" && out.source === "client" && out.profileClient?.entry.name) {
+        enumHits.add(out.profileClient.entry.name);
+      }
+    }
+    expect([...enumHits]).toEqual(["mid-94"]);
+    const range95 = parseRange("::fffe:0:0/95");
+    expect(range95).not.toBeNull();
+    if (range95) expect(enumAdm.admitsEntireRange("p-fffe96", range95)).toBe(true);
+
+    // Child owning `::fffe:0:0/96` exhausts all native IPv6 reach of `::fffe:0:0/95` (both for names-only `/95` and for MAC fallthrough).
+    const child96 = client("child-96", { source_ips: ["::fffe:0:0/96"], profile: "p1", position: 0 });
+    expect(evaluateClientDraft(draft95, undefined, [child96, broad0], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: [],
+      hasUnknown: false,
+    });
+    const macDraft = client("mac-only", { macs: ["02:aa:bb:cc:dd:77"], profile: null });
+    const parent95 = client("parent-95", { source_ips: ["::fffe:0:0/95"], profile: "kids", position: 1 });
+    expect(evaluateClientDraft(macDraft, undefined, [child96, parent95], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["child-96"],
+      hasUnknown: false,
+    });
+
+    // 3) Supported 256 draft MACs, 9 admission networks, 2048 disjoint /32 hosts under /8 (no quadratic union copying):
+    const makeMac = (i: number) =>
+      `02:00:00:00:${((i >> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}`;
+    const draftMacs256 = Array.from({ length: 256 }, (_, i) => makeMac(i));
+    const w1Nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...Array.from({ length: 9 }, (_, b) => ({
+        id: `bit-${b}`,
+        name: `Bit ${b}`,
+        entries: draftMacs256.filter((_, idx) => ((idx >> b) & 1) === 1 || (b === 8 && idx % 3 === 0)),
+        system: false,
+      })),
+    ];
+    const w1Profs: ProfileDef[] = [
+      { id: "all", admitted_sources: [{ network: "everyone" }] },
+      ...Array.from({ length: 9 }, (_, b) => ({ id: `pb-${b}`, admitted_sources: [{ network: `bit-${b}` }] })),
+    ];
+    const w1Clients: ClientDef[] = [
+      client("root8", { source_ips: ["10.0.0.0/8"], profile: "all", position: 0 }),
+      ...Array.from({ length: 2048 }, (_, i) =>
+        client(`h-${i}`, { source_ips: [`10.${(i >> 8) & 0xff}.${i & 0xff}.1/32`], profile: `pb-${i % 9}`, position: i + 1 }),
+      ),
+    ];
+    const w1Draft = client("draft-256", { macs: draftMacs256, profile: null });
+    const t0 = performance.now();
+    const w1Res = evaluateClientDraft(w1Draft, undefined, w1Clients, [], null, { profiles: w1Profs, networks: w1Nets });
+    const w1Ms = performance.now() - t0;
+    expect(w1Res.possibleRangeFallthrough.clients).toHaveLength(2049);
+    expect(w1Ms).toBeLessThan(1000);
+
+    // 4) 128 profiles referencing the same 4 clients with 8192 disjoint ranges share one compiled interval array (no 128x duplication):
+    const w2Clients: ClientDef[] = Array.from({ length: 4 }, (_, c) =>
+      client(`big-${c}`, {
+        source_ips: Array.from({ length: 2048 }, (_, i) => `10.${c * 8 + ((i >> 8) & 7)}.${i & 0xff}.1/32`),
+        profile: null,
+        position: c,
+      }),
+    );
+    const w2Profs: ProfileDef[] = Array.from({ length: 128 }, (_, p) => ({
+      id: `prof-${p}`,
+      admitted_sources: [{ client: "big-0" }, { client: "big-1" }, { client: "big-2" }, { client: "big-3" }],
+    }));
+    const w2Compiled = compileClients(w2Clients);
+    const w2Adm = new CompiledAdmissions(w2Compiled, { profiles: w2Profs, networks: [] });
+    const firstRule = w2Adm.getRuleInfo("prof-0");
+    expect(firstRule).not.toBeNull();
+    expect(firstRule?.v4Intervals).toHaveLength(8192);
+    for (let p = 1; p < 128; p++) {
+      expect(w2Adm.getRuleInfo(`prof-${p}`)).toBe(firstRule);
+    }
+    // Profiles sharing the same 4 IP clients while differing only in MAC-only networks also share the same v4Intervals reference.
+    const w2bNets: NetworkDef[] = Array.from({ length: 8 }, (_, p) => ({
+      id: `mnet-${p}`,
+      name: `M${p}`,
+      entries: [makeMac(p)],
+      system: false,
+    }));
+    const w2bProfs: ProfileDef[] = Array.from({ length: 8 }, (_, p) => ({
+      id: `mprof-${p}`,
+      admitted_sources: [{ client: "big-0" }, { client: "big-1" }, { client: "big-2" }, { client: "big-3" }, { network: `mnet-${p}` }],
+    }));
+    const w2bAdm = new CompiledAdmissions(w2Compiled, { profiles: w2bProfs, networks: w2bNets });
+    const firstMacRule = w2bAdm.getRuleInfo("mprof-0");
+    for (let p = 1; p < 8; p++) {
+      expect(w2bAdm.getRuleInfo(`mprof-${p}`)?.v4Intervals).toBe(firstMacRule?.v4Intervals);
+    }
   });
 });

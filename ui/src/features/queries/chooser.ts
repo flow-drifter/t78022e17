@@ -12,7 +12,7 @@
 // whenever the logged identity could have matched by MAC or by source range.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef } from "@/api/types";
-import { parseIp, parseIpExact, v4IntervalsContainPoint, v6IntervalsContainPoint } from "@/lib/net";
+import { parseIp, parseIpExact, rangeContains, v4IntervalsContainPoint, v6IntervalsContainPoint } from "@/lib/net";
 import { CompiledAdmissions, compileClients, rangeMatchesForIp } from "@/features/devices/selection";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
@@ -33,11 +33,20 @@ export interface ProfileChoice {
   /**
    * Set when the choice stops at a profile that admits by MAC and the record cannot say whether
    * the device's MAC is among those admitted (multi-MAC entry with partial admission, an entry
-   * that owns both MACs and the winning source range, a range-named query compatible with an
+   * that owns both MACs and the winning source range, a MAC+range entry whose range is now
+   * shadowed by a more specific range such as a newer /25, a range-named query compatible with an
    * unconfigured source MAC admitted through a network, or a historically logged removed/moved
    * client name whose hidden MAC may now belong to another configured MAC client).
    */
-  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" | "unconfigured_mac" | "hidden_mac" };
+  dependsOnMac?: {
+    profile: string;
+    entry: string;
+    reason?: "partial_macs" | "mac_or_range" | "mac_or_shadowed_range" | "unconfigured_mac" | "hidden_mac";
+    /** For `mac_or_shadowed_range`: the profile a range-only match now yields (or null if refused). */
+    altProfile?: string | null;
+    /** For `mac_or_shadowed_range`: the range client entry now preferred over `entry`, if any. */
+    altEntry?: string;
+  };
   /**
    * Set when the named client still owns the winning source range at this address, yet a hidden MAC
    * from this historical query could now be listed on another client entry whose MAC match (or
@@ -78,17 +87,27 @@ export function chooseProfile(
     }
   }
 
-  // Determine MAC match vs winning-prefix ambiguity:
+  // Determine MAC match vs range ambiguity:
   // - Logged MAC: definitely matched by that MAC's first owner.
-  // - Named client owning MAC(s) when another entry owns the winning prefix (or none holds the IP):
-  //   only MAC precedence could have named the query as `named` at this address.
-  // - Named client owning BOTH MAC(s) and the winning prefix at this address:
-  //   could have matched by MAC or by its winning source range without a MAC (ambiguous).
+  // - Named client owning MAC(s) AND listing a source range that covers `parsedIp`:
+  //   - When it still owns the winning prefix: could have matched by MAC or by its range (`macOrRangeAmbiguous`).
+  //   - When another entry now owns a more specific (or earlier identical) prefix at `parsedIp` (e.g. a newly
+  //     preferred /25 over a former /24 owner): it could still have named the historical query by range, so evaluate
+  //     both the MAC path and the range path and preserve uncertainty whenever they disagree (`macOrShadowedRange`).
+  // - Named client owning MAC(s) with no source range covering `parsedIp`: matched by MAC (`macIdx = namedIdx`).
+  const namedRanges = named ? (compiled.membersByName.get(named.name ?? "")?.ranges ?? []) : [];
+  const namedCoversIp =
+    loggedMac === null &&
+    named !== undefined &&
+    parsedIp !== null &&
+    (byRangeAll.some((x) => x.index === namedIdx) || namedRanges.some((r) => rangeContains(r, parsedIp)));
   const macOrRangeAmbiguous = loggedMac === null && named !== undefined && ownedNamedMacs.length > 0 && winningRange?.index === namedIdx;
+  const macOrShadowedRange =
+    loggedMac === null && named !== undefined && ownedNamedMacs.length > 0 && namedCoversIp && winningRange?.index !== namedIdx;
   const macIdx =
     loggedMac !== null
       ? compiled.macOwner.get(loggedMac)
-      : named !== undefined && ownedNamedMacs.length > 0 && winningRange?.index !== namedIdx
+      : named !== undefined && ownedNamedMacs.length > 0 && !namedCoversIp
         ? namedIdx
         : undefined;
   const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
@@ -264,6 +283,87 @@ export function chooseProfile(
     }
     return choice;
   };
+
+  if (macOrShadowedRange) {
+    const namedClient = named;
+    // Compare the MAC-match path (query carried one of `named`'s MACs) against the range-match path
+    // (query was historically named by `named`'s range before a more specific range like a /25 was preferred).
+    const evalPath = (pathMacs: readonly string[], pathAllowUnconf: boolean, firstMacEntry: ClientDef | undefined): ProfileChoice => {
+      const pathPassed: PassedOver[] = [];
+      const tryPathEntry = (
+        entry: ClientDef,
+      ): { profile: string } | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" } | null => {
+        if (!entry.profile) {
+          pathPassed.push({ entry: entry.name ?? "", why: "no_profile" });
+          return null;
+        }
+        if (admissions.isMissing(entry.profile)) {
+          pathPassed.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
+          return null;
+        }
+        const a = admissions.checkCandidateMacs(entry.profile, pathMacs, parsedIp, {
+          macPresenceUncertain: false,
+          allowUnconfiguredMac: pathAllowUnconf,
+        });
+        if (a.status === "admitted") return { profile: entry.profile };
+        if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
+        pathPassed.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
+        return null;
+      };
+      if (firstMacEntry) {
+        const t = tryPathEntry(firstMacEntry);
+        if (t && "profile" in t) return { profileId: t.profile, through: { kind: "mac_entry", entry: firstMacEntry.name ?? "" }, passedOver: pathPassed };
+        if (t) return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, dependsOnMac: { profile: t.dependsOnMac, entry: firstMacEntry.name ?? "", reason: t.reason } };
+      }
+      const rangesToWalk = firstMacEntry ? byRangeAll.filter((x) => x.index !== namedIdx) : byRangeAll;
+      for (const { index, range } of rangesToWalk) {
+        const entry = clients[index];
+        if (!entry) continue;
+        const t = tryPathEntry(entry);
+        if (t && "profile" in t) return { profileId: t.profile, through: { kind: "range_entry", entry: entry.name ?? "", range }, passedOver: pathPassed };
+        if (t) return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, dependsOnMac: { profile: t.dependsOnMac, entry: entry.name ?? "", reason: t.reason } };
+      }
+      if (defaultProfile) {
+        if (admissions.isMissing(defaultProfile)) {
+          return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, defaultPassedOver: "profile_missing" };
+        }
+        const a = admissions.checkCandidateMacs(defaultProfile, pathMacs, parsedIp, {
+          macPresenceUncertain: false,
+          allowUnconfiguredMac: pathAllowUnconf,
+        });
+        if (a.status === "admitted") return { profileId: defaultProfile, through: { kind: "default" }, passedOver: pathPassed };
+        if (a.status === "depends_on_mac") {
+          return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, dependsOnMac: { profile: defaultProfile, entry: firstMacEntry?.name ?? (namedClient.name ?? ""), reason: a.reason } };
+        }
+        return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, defaultPassedOver: "not_admitted" };
+      }
+      return { profileId: null, through: { kind: "none" }, passedOver: pathPassed };
+    };
+
+    const macChoice = evalPath(ownedNamedMacs, false, namedClient);
+    const rangeChoice = evalPath([], true, undefined);
+    if (macChoice.dependsOnMac) return macChoice;
+    if (rangeChoice.dependsOnMac) return rangeChoice;
+    if (macChoice.profileId !== rangeChoice.profileId) {
+      const mergedPassed = [...macChoice.passedOver];
+      for (const p of rangeChoice.passedOver) {
+        if (!mergedPassed.some((x) => x.entry === p.entry && x.why === p.why)) mergedPassed.push(p);
+      }
+      return {
+        profileId: null,
+        through: { kind: "none" },
+        passedOver: mergedPassed,
+        dependsOnMac: {
+          profile: macChoice.profileId ?? "",
+          entry: namedClient.name ?? "",
+          reason: "mac_or_shadowed_range",
+          altProfile: rangeChoice.profileId,
+          altEntry: rangeChoice.through.kind === "range_entry" ? rangeChoice.through.entry : "",
+        },
+      };
+    }
+    return finish(rangeChoice);
+  }
 
   if (macEntry) {
     const t = tryEntry(macEntry);
