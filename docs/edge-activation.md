@@ -50,15 +50,18 @@ joins a batch leaves `BATCH_RESERVE`, 2% of the budget, beside the batch's plann
 first step leaves none. Set the budget below the device's memory limit with room for the following:
 
 - **An activation's transient heap.** In #88's in-process runs (single-bundle updates, no DNS
-  traffic), live heap ran up to about 1 MiB over the plan's peak, at every budget tried from 24 to
-  384 MiB. A batch's first step has no reserve, so an activation that plans close to the budget can
-  run briefly that far over it, whatever the budget.
+  traffic), the highest sampled live heap was about 1 MiB over the plan's peak, at every budget
+  tried from 24 to 384 MiB. The sampler polls every 500 µs and can miss brief spikes, so that is an
+  observed maximum, not a bound. A batch's first step has no reserve, so an activation that plans
+  close to the budget can run briefly over it by that much or more, whatever the budget.
 - **Allocator retention.** glibc keeps freed heap in its arenas, so RSS sits above the accounted
-  memory: up to 1.4 MiB over the plan's peak in #88's idle runs, and an update window's RSS rose up
-  to 2.2 MiB in the campaign's runs under query load. A long run may hold more. The edge unit caps
-  glibc at four arenas (`MALLOC_ARENA_MAX=4`); decision record 0230 records the allocator choices.
+  memory: up to 1.4 MiB over the plan's peak in #88's idle runs with glibc's default malloc settings
+  (1.7 MiB with lower trim and mmap thresholds), and an update window's RSS rose up to 2.2 MiB in
+  the campaign's runs under query load. A long run may hold more. The edge unit caps glibc at four
+  arenas (`MALLOC_ARENA_MAX=4`); decision record 0230 records the allocator choices.
 - **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM
-  tiers, the overlays (`overlay_budget_mib`) and the runtime are outside the budget.
+  tiers, the verdict sets' overlays and the runtime are outside the budget. The bundles' own
+  overlays count in it, and are also held to `overlay_budget_mib` with the verdict sets' overlays.
 
 The edge unit's `MemoryMax` is 768 MiB (with `MemoryHigh` at 640 MiB on UniFi), against the default
 384 MiB budget. If the kernel kills the edge anyway, the next section applies.
