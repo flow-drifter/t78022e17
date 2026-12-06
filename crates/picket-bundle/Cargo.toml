@@ -45,3 +45,7 @@ allocation-counter.workspace = true
 stats_alloc.workspace = true
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)
 picket-api = { workspace = true, features = ["testkit"] }
+
+# Linux clocks and page-cache advice for the standalone measurement harness.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["param", "time"] }
