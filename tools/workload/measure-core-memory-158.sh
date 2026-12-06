@@ -24,11 +24,11 @@ set -euo pipefail
 raw_out="$1"
 if [[ -e "$raw_out" ]]; then
   if [[ ! -d "$raw_out" ]]; then
-    echo "error: OUT_DIR exists and is not a directory: $raw_out" >&2
+    echo "error: OUT_DIR exists and is not a directory" >&2
     exit 2
   fi
   if [[ -n "$(ls -A "$raw_out")" ]]; then
-    echo "error: OUT_DIR is non-empty; pass a fresh directory to avoid overwriting prior outputs: $raw_out" >&2
+    echo "error: OUT_DIR is non-empty; pass a fresh directory to avoid overwriting prior outputs" >&2
     exit 2
   fi
 fi
@@ -233,6 +233,9 @@ ok = (
     and sc.get("drain_quiet_met") is True
     and sc.get("drain_heartbeat_seen") is True
     and int(sc.get("drain_quiet_samples", 0)) >= 2
+    and int(sc.get("drain_log_resets", 0)) == 0
+    and sc.get("shutdown_graceful") is True
+    and sc.get("shutdown_forced") is False
     and float(sc.get("duration_s", 0.0)) >= settle_s * 0.8
     and int(sc.get("samples", 0)) >= max(2, int(settle_s * 2))
 )
@@ -244,6 +247,10 @@ meta = {
     "window_end_since_core_start_s": sc.get("window_end_since_core_start_s"),
     "drain_quiet_samples": sc.get("drain_quiet_samples"),
     "drain_scrape_failures": sc.get("drain_scrape_failures"),
+    "drain_log_resets": sc.get("drain_log_resets"),
+    "shutdown_graceful": sc.get("shutdown_graceful"),
+    "shutdown_forced": sc.get("shutdown_forced"),
+    "shutdown_exit_code": sc.get("shutdown_exit_code"),
 }
 print(json.dumps(meta))
 sys.exit(0 if ok else 1)

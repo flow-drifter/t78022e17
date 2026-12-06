@@ -70,7 +70,7 @@ for c in "${commits[@]}"; do
   if [[ -n "$bins" && -x "$bins/$short/picket-core" && -x "$bins/$short/picket-edge" ]]; then
     mkdir -p "$dest"
     cp "$bins/$short/picket-core" "$bins/$short/picket-edge" "$dest/"
-    echo "== $short: reusing binaries from $bins/$short"
+    echo "== $short: reusing prebuilt binaries"
     continue
   fi
   echo "== $short: exporting and building (release)"
@@ -86,7 +86,7 @@ done
 
 if [[ -n "$harness_bin" && -x "$harness_bin" ]]; then
   harness="$harness_bin"
-  echo "== reusing harness binary $harness"
+  echo "== reusing prebuilt harness binary"
 else
   echo "== building the harness"
   (cd "$tool" && CARGO_TARGET_DIR="$scratch/target-harness" cargo build --release --locked)
@@ -125,5 +125,5 @@ done
 base=${labels[0]}
 for short in "${labels[@]:1}"; do
   "$harness" compare "$out/$base" "$out/$short" --out "$out/compare-$base-$short.md" > /dev/null
-  echo "== wrote $out/compare-$base-$short.md"
+  echo "== wrote compare-$base-$short.md"
 done

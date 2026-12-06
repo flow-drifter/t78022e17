@@ -324,21 +324,66 @@ impl Core {
             if !families.iter().any(|f| series.starts_with(f)) {
                 continue;
             }
-            if let Ok(v) = value.parse::<f64>() {
+            if let Ok(v) = value.parse::<f64>()
+                && v.is_finite()
+            {
                 out.insert(series.to_string(), v);
             }
         }
         Ok(out)
     }
 
-    /// The sum of every series of `family` (all labels).
-    pub async fn metric_sum(&self, family: &str) -> Result<f64> {
-        let m = self.metrics(&[family]).await?;
-        Ok(m.iter()
-            .filter(|(k, _)| k.as_str() == family || k.starts_with(&format!("{family}{{")))
-            .map(|(_, v)| v)
-            .sum())
+    /// The sum of every series of `family` (all labels), returning `Ok(None)` when the metric
+    /// family is absent and `Err` on malformed, non-finite, or negative counter values.
+    pub async fn metric_counter_sum(&self, family: &str) -> Result<Option<f64>> {
+        let r = self.http.get(format!("{}/metrics", self.base)).send().await?;
+        let st = r.status();
+        let body = r.text().await?;
+        if !st.is_success() {
+            bail!("GET /metrics: {st}");
+        }
+        parse_metric_counter_sum(&body, family)
     }
+}
+
+/// Parses a Prometheus text exposition body and sums all non-negative finite counter series
+/// belonging to `family`. Returns `Ok(None)` when no series for `family` is present, and `Err`
+/// if any matching series has a missing, unparseable, non-finite, or negative value.
+pub fn parse_metric_counter_sum(body: &str, family: &str) -> Result<Option<f64>> {
+    let prefix = format!("{family}{{");
+    let mut sum = 0.0_f64;
+    let mut matched = 0usize;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (series, rest) = if let Some(brace_end) = trimmed.find('}') {
+            (&trimmed[..=brace_end], trimmed[brace_end + 1..].trim_start())
+        } else if let Some(ws) = trimmed.find(char::is_whitespace) {
+            (&trimmed[..ws], trimmed[ws..].trim_start())
+        } else {
+            (trimmed, "")
+        };
+        if series != family && !series.starts_with(&prefix) {
+            continue;
+        }
+        let Some(value_tok) = rest.split_whitespace().next() else {
+            bail!("metrics family {family}: missing value");
+        };
+        let v: f64 = value_tok
+            .parse()
+            .with_context(|| format!("metrics family {family}: invalid counter value"))?;
+        if !v.is_finite() || v < 0.0 {
+            bail!("metrics family {family}: non-finite or negative counter value");
+        }
+        sum += v;
+        if !sum.is_finite() {
+            bail!("metrics family {family}: counter sum overflow");
+        }
+        matched += 1;
+    }
+    if matched == 0 { Ok(None) } else { Ok(Some(sum)) }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -726,5 +771,49 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn parse_metric_counter_sum_distinguishes_absent_valid_and_invalid() {
+        let body = concat!(
+            "# HELP picket_log_records_total Total log records\n",
+            "# TYPE picket_log_records_total counter\n",
+            "picket_log_records_total{edge=\"bench\"} 120.5\n",
+            "picket_log_records_total{edge=\"bench 2\"} 29.5 1700000000000\n",
+            "picket_log_records_total_other 999\n",
+            "picket_queries_total 0\n",
+        );
+        assert_eq!(
+            parse_metric_counter_sum(body, "picket_log_records_total").unwrap(),
+            Some(150.0)
+        );
+        assert_eq!(
+            parse_metric_counter_sum(body, "picket_queries_total").unwrap(),
+            Some(0.0)
+        );
+        // Absent family must return Ok(None), never silent Ok(Some(0.0)).
+        assert_eq!(
+            parse_metric_counter_sum(body, "picket_missing_total").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_metric_counter_sum("", "picket_queries_total").unwrap(),
+            None
+        );
+
+        // Malformed, missing, non-finite, or negative values must fail.
+        for bad in [
+            "picket_queries_total NaN\n",
+            "picket_queries_total +Inf\n",
+            "picket_queries_total -Inf\n",
+            "picket_queries_total -1\n",
+            "picket_queries_total{edge=\"a\"} not_a_number\n",
+            "picket_queries_total{edge=\"a\"}\n",
+        ] {
+            assert!(
+                parse_metric_counter_sum(bad, "picket_queries_total").is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

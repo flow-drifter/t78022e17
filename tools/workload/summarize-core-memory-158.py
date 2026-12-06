@@ -26,16 +26,58 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Named rules so diagnostics never print matched private text.
+# Named structural rules so diagnostics never print matched private text and source contains no
+# private metadata, usernames, model names, or internal identifiers.
 FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("home-unix-path", re.compile(r"/home/[^/\s\"']+", re.IGNORECASE)),
     ("home-macos-path", re.compile(r"/Users/[^/\s\"']+", re.IGNORECASE)),
+    ("root-home-path", re.compile(r"/root/[^\s\"']+", re.IGNORECASE)),
     ("var-tmp-path", re.compile(r"/var/tmp/[^\s\"']*", re.IGNORECASE)),
-    ("campaign-tmp-path", re.compile(r"/tmp/(?:core-mem-158|p158)[^\s\"']*", re.IGNORECASE)),
+    ("campaign-tmp-path", re.compile(r"/tmp/(?:core-mem-158|p158|pwl-)[^\s\"']*", re.IGNORECASE)),
     ("worktree-path", re.compile(r"worktrees?", re.IGNORECASE)),
     ("runner-work-path", re.compile(r"runner/work/", re.IGNORECASE)),
-    ("coauthor-trailer", re.compile(r"co-authored-by:", re.IGNORECASE)),
+    ("dot-cache-path", re.compile(r"/\.cache/[^\s\"']+", re.IGNORECASE)),
+    (
+        "hidden-attribution-comment",
+        re.compile(
+            r"<!--\s*[a-z0-9_-]*(?:attribution|tracking|metadata|session|thread|conversation)[a-z0-9_-]*\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "attribution-trailer",
+        re.compile(
+            r"^(?:co-authored-by|authored-by|signed-off-by|generated-by|assisted-by|x-[a-z0-9-]+-id)\s*:",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+    ),
+    (
+        "conversation-uri",
+        re.compile(r"\b(?:conversation|thread|session|sidecar)://[^\s\"'<>]+", re.IGNORECASE),
+    ),
+    (
+        "conversation-url",
+        re.compile(
+            r"https?://[^\s\"'<>]+/(?:chat|chats|conversation|conversations|thread|threads|session|sessions|project|projects)/[a-z0-9_-]{6,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "private-session-id",
+        re.compile(
+            r"\b(?:conversation_id|thread_id|session_id|project_id|workspace_id)\s*[:=]\s*[\"']?[0-9a-f-]{8,}",
+            re.IGNORECASE,
+        ),
+    ),
 ]
+
+
+def _reject_nonfinite(_token: str) -> Any:
+    raise ValueError("non-finite JSON number")
+
+
+def load_json_strict(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
 
 
 def med_range(vals: list[float]) -> dict[str, Any] | None:
@@ -107,32 +149,51 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
     if cur is not None and "time" in cur and "mem_heap_B" in cur:
         snapshots.append(cur)
 
-    scale_to_s = {"ms": 1e-3, "s": 1.0, "us": 1e-6, "B": None, "i": None}.get(time_unit)
+    scale_to_s = {"ms": 1e-3, "s": 1.0, "us": 1e-6}.get(time_unit)
     peak_mib = max((x["mem_heap_B"] / 1_048_576.0 for x in snapshots), default=0.0)
     end_mib = snapshots[-1]["mem_heap_B"] / 1_048_576.0 if snapshots else 0.0
+    valid_win = (
+        isinstance(win_start_s, (int, float))
+        and isinstance(win_end_s, (int, float))
+        and math.isfinite(win_start_s)
+        and math.isfinite(win_end_s)
+        and 0.0 <= win_start_s < win_end_s
+    )
     result: dict[str, Any] = {
         "time_unit": time_unit,
+        "time_unit_supported": scale_to_s is not None,
         "snapshots": len(snapshots),
+        "trace_start_s": None,
+        "trace_end_s": None,
         "peak_heap_mib": round(peak_mib, 3),
         "end_heap_mib": round(end_mib, 3),
         "window_start_s": win_start_s,
         "window_end_s": win_end_s,
+        "covers_window_end": False,
         "in_window_snapshots": 0,
         "in_window_heap_mib": None,
         "bracketing_heap_mib": None,
     }
-    if scale_to_s is not None and win_start_s is not None and win_end_s is not None and snapshots:
+    if scale_to_s is not None and snapshots:
         timed = [(x["time"] * scale_to_s, x["mem_heap_B"] / 1_048_576.0) for x in snapshots]
-        in_win = [mib for t_s, mib in timed if win_start_s <= t_s <= win_end_s]
-        result["in_window_snapshots"] = len(in_win)
-        result["in_window_heap_mib"] = med_range(in_win)
-        before = [mib for t_s, mib in timed if t_s <= win_start_s]
-        after = [mib for t_s, mib in timed if t_s >= win_end_s]
-        if before or after:
-            result["bracketing_heap_mib"] = {
-                "last_before_start_mib": round(before[-1], 3) if before else None,
-                "first_after_end_mib": round(after[0], 3) if after else None,
-            }
+        trace_start = min(t_s for t_s, _ in timed)
+        trace_end = max(t_s for t_s, _ in timed)
+        result["trace_start_s"] = round(trace_start, 3)
+        result["trace_end_s"] = round(trace_end, 3)
+        if valid_win:
+            assert win_start_s is not None and win_end_s is not None
+            tol_s = min(1.0, (win_end_s - win_start_s) * 0.25)
+            result["covers_window_end"] = trace_end >= (win_end_s - tol_s)
+            in_win = [mib for t_s, mib in timed if win_start_s <= t_s <= win_end_s]
+            result["in_window_snapshots"] = len(in_win)
+            result["in_window_heap_mib"] = med_range(in_win)
+            before = [mib for t_s, mib in timed if t_s <= win_start_s]
+            after = [mib for t_s, mib in timed if t_s >= win_end_s]
+            if before or after:
+                result["bracketing_heap_mib"] = {
+                    "last_before_start_mib": round(before[-1], 3) if before else None,
+                    "first_after_end_mib": round(after[0], 3) if after else None,
+                }
     return result
 
 
@@ -284,7 +345,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     continue
                 whitelisted.append(rel)
                 try:
-                    d = json.loads(rp.read_text(encoding="utf-8"))
+                    d = load_json_strict(rp)
                 except Exception:
                     errors.append(f"{ctx}: invalid JSON")
                     continue
@@ -322,6 +383,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors.append(f"{ctx}: drain_heartbeat_seen is not true")
                 if int(sc.get("drain_quiet_samples", 0)) < 2:
                     errors.append(f"{ctx}: insufficient confirmed quiet drain samples")
+                if int(sc.get("drain_log_resets", 0)) != 0:
+                    errors.append(f"{ctx}: log counter reset observed during drain")
+                if sc.get("shutdown_graceful") is not True:
+                    errors.append(f"{ctx}: core shutdown was not graceful")
+                if sc.get("shutdown_forced") is not False:
+                    errors.append(f"{ctx}: core shutdown required forced termination")
 
                 if sc.get("core_exe_name") != "picket-core":
                     errors.append(f"{ctx}: settled core_exe_name is not picket-core")
@@ -396,7 +463,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     if ht_status_path.is_file():
         whitelisted.append(ht_status_rel)
         try:
-            loaded = json.loads(ht_status_path.read_text(encoding="utf-8"))
+            loaded = load_json_strict(ht_status_path)
             if isinstance(loaded, dict):
                 ht_info.update(loaded)
         except Exception:
@@ -429,15 +496,37 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack: restarted core process run was not verified")
         if ht_info.get("core_exe_name") != "picket-core":
             errors.append("heaptrack: verified core_exe_name is not picket-core")
+        if ht_info.get("shutdown_graceful") is not True:
+            errors.append("heaptrack: profiled core shutdown was not graceful")
+        if ht_info.get("shutdown_forced") is not False:
+            errors.append("heaptrack: profiled core shutdown required forced termination")
+        if int(ht_info.get("drain_log_resets", 0)) != 0:
+            errors.append("heaptrack: log counter reset observed during profiled drain")
+        ws = ht_info.get("window_start_since_core_start_s")
+        we = ht_info.get("window_end_since_core_start_s")
+        if not (
+            isinstance(ws, (int, float))
+            and isinstance(we, (int, float))
+            and math.isfinite(ws)
+            and math.isfinite(we)
+            and 0.0 <= ws < we
+        ):
+            errors.append("heaptrack: invalid settled window bounds relative to core start")
         if not ht_info["summary_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-summary.txt")
         if not ht_info["massif_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-massif.txt")
-        elif (
-            ht_info["massif_alignment"]
-            and ht_info["massif_alignment"].get("snapshots", 0) == 0
-        ):
-            errors.append("heaptrack: massif timeline has zero snapshots")
+        else:
+            ma = ht_info.get("massif_alignment")
+            if isinstance(ma, dict):
+                if ma.get("snapshots", 0) == 0:
+                    errors.append("heaptrack: massif timeline has zero snapshots")
+                if ma.get("time_unit_supported") is not True:
+                    errors.append("heaptrack: massif timeline uses unsupported non-time unit")
+                if ma.get("in_window_snapshots", 0) < 1:
+                    errors.append("heaptrack: massif timeline has no snapshots inside settled window")
+                if ma.get("covers_window_end") is not True:
+                    errors.append("heaptrack: massif timeline ends before settled window end")
 
     summary["heaptrack"] = ht_info
 
@@ -499,7 +588,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         ma = ht_info.get("massif_alignment")
         if isinstance(ma, dict):
             lines.append(
-                f"- **Massif trace**: {ma['snapshots']} snapshots (unit `{ma['time_unit']}`), "
+                f"- **Massif trace**: {ma['snapshots']} snapshots (unit `{ma['time_unit']}`, "
+                f"span {ma['trace_start_s']}–{ma['trace_end_s']} s, covers_window_end={ma['covers_window_end']}), "
                 f"peak heap {ma['peak_heap_mib']:.2f} MiB, end heap {ma['end_heap_mib']:.2f} MiB, "
                 f"in-settled-window snapshots: {ma['in_window_snapshots']} "
                 f"({fmt_mr(ma['in_window_heap_mib'])} MiB).\n"
@@ -582,7 +672,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         os.chmod(staging_dir, 0o755)
         os.replace(staging_dir, publish_dir)
         published = True
-        print(f"validation OK: atomically published {len(whitelisted) + 2} clean files to {publish_dir}")
+        print(f"validation OK: atomically published {len(whitelisted) + 2} clean files to {publish_dir.name}")
         return 0
     finally:
         signal.signal(signal.SIGINT, prev_int)

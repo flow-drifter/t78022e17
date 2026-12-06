@@ -795,6 +795,62 @@ pub fn resolve_descendant_pid(root_pid: u32, target_exe: &str) -> Option<u32> {
     None
 }
 
+/// Parses `(state, ppid, pgrp, starttime_ticks)` from `/proc/<pid>/stat`.
+fn parse_stat_meta(stat: &str) -> Option<(&str, u32, u32, u64)> {
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgrp = fields.next()?.parse::<u32>().ok()?;
+    // Fields 0..=2 already consumed; field 22 of /proc/<pid>/stat is index 19 after `)`.
+    let starttime = fields.nth(16)?.parse::<u64>().ok()?;
+    Some((state, ppid, pgrp, starttime))
+}
+
+/// Kernel-measured elapsed age of `pid` in milliseconds (from `/proc/uptime` and `/proc/<pid>/stat`
+/// `starttime`), used to align profiled child processes onto the sampler clock.
+pub fn proc_start_age_ms(pid: u32, tck: f64) -> Option<u64> {
+    if !tck.is_finite() || tck <= 0.0 {
+        return None;
+    }
+    let uptime_raw = std::fs::read_to_string("/proc/uptime").ok()?;
+    let uptime_s: f64 = uptime_raw.split_whitespace().next()?.parse().ok()?;
+    if !uptime_s.is_finite() || uptime_s < 0.0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, _, _, starttime_ticks) = parse_stat_meta(&stat)?;
+    let start_s = to_f64(starttime_ticks) / tck;
+    let age_s = (uptime_s - start_s).max(0.0);
+    let dur = Duration::try_from_secs_f64(age_s).ok()?;
+    u64::try_from(dur.as_millis()).ok()
+}
+
+/// Returns `true` if any non-zombie process in `/proc` currently belongs to process group `pgid`.
+pub fn pgid_alive(pgid: u32) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if let Some((state, _, pgrp, _)) = parse_stat_meta(&stat)
+            && state != "Z"
+            && pgrp == pgid
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Total bytes of the files under `dir`, and of each top-level entry.
 pub fn dir_sizes(dir: &std::path::Path) -> (u64, BTreeMap<String, u64>) {
     fn walk(p: &std::path::Path) -> u64 {
@@ -957,5 +1013,25 @@ mod tests {
         assert!(summary.total.rss_kib > 0);
         let cat_sum: u64 = summary.categories.values().map(|c| c.rss_kib).sum();
         assert_eq!(cat_sum, summary.total.rss_kib);
+    }
+
+    #[test]
+    fn stat_meta_start_age_and_pgid_alive_work() {
+        let sample_stat =
+            "1234 (picket core) S 100 200 200 0 -1 4194304 1 2 3 4 50 60 0 0 20 0 4 0 987654 100 200";
+        let (state, ppid, pgrp, starttime) = parse_stat_meta(sample_stat).unwrap();
+        assert_eq!(state, "S");
+        assert_eq!(ppid, 100);
+        assert_eq!(pgrp, 200);
+        assert_eq!(starttime, 987_654);
+
+        let pid = std::process::id();
+        let age = proc_start_age_ms(pid, clk_tck());
+        assert!(age.is_some(), "current process start age must be readable");
+
+        let my_stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, _, my_pgrp, _) = parse_stat_meta(&my_stat).unwrap();
+        assert!(pgid_alive(my_pgrp), "current process group must be alive");
+        assert!(!pgid_alive(0));
     }
 }
