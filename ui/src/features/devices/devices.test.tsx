@@ -2080,6 +2080,79 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(impact5()).toHaveTextContent("is not known yet"), T);
     expect(impact5()).not.toHaveTextContent("cannot take effect");
     v5.unmount();
+
+    // 5) Combined prefix-path unread-network shadowing: /8 -> ab (net-a ∨ net-b) covered by two /9 -> only-a
+    //    and four /10 -> only-b with /networks failing proves both draft and seen device unreachable/shadowed,
+    //    while dropping one /10 child keeps both unknown.
+    const onlyAProf = { ...P1, id: "only-a", name: "OnlyA", admitted_sources: [{ network: "net-a" }] };
+    const onlyBProf = { ...P1, id: "only-b", name: "OnlyB", admitted_sources: [{ network: "net-b" }] };
+    const abProf = { ...P1, id: "ab", name: "AB", admitted_sources: [{ network: "net-a" }, { network: "net-b" }] };
+    const combinedClients = [
+      { name: "a0", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: "only-a", tags: [] },
+      { name: "a1", position: 1, macs: [], source_ips: ["10.128.0.0/9"], profile: "only-a", tags: [] },
+      { name: "b0", position: 2, macs: [], source_ips: ["10.0.0.0/10"], profile: "only-b", tags: [] },
+      { name: "b1", position: 3, macs: [], source_ips: ["10.64.0.0/10"], profile: "only-b", tags: [] },
+      { name: "b2", position: 4, macs: [], source_ips: ["10.128.0.0/10"], profile: "only-b", tags: [] },
+      { name: "b3", position: 5, macs: [], source_ips: ["10.192.0.0/10"], profile: "only-b", tags: [] },
+    ];
+    const seenQ0 = {
+      key: "10.0.0.5",
+      mac: null,
+      macs: [],
+      addresses: ["10.0.0.5"],
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: "b0",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 1,
+      blocked: 0,
+      configured: { profile: null, reason: "none" as const, client: null },
+    };
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenQ0], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: combinedClients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v6 = renderApp("/new/client");
+    const f6 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f6).getByLabelText(/Name/), "broad8-ab");
+    await user.type(within(f6).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f6).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "AB (ab)" }));
+    const impact6 = () => f6.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impact6()).toHaveTextContent(
+          "More specific entries already handle every address it covers, so profile ab cannot take effect through this entry unless those entries change.",
+        ),
+      T,
+    );
+    expect(impact6()).toHaveTextContent("1 matching device is matched by another entry's more specific source range, which takes precedence: b0.");
+    expect(impact6()).not.toHaveTextContent("Whether this entry reaches");
+    expect(impact6()).not.toHaveTextContent("Whether profile ab");
+    v6.unmount();
+
+    // Missing child control: drop `b3` (10.192.0.0/10) with seen device at 10.192.0.5 -> stays unknown.
+    const seenQ3 = { ...seenQ0, key: "10.192.0.5", addresses: ["10.192.0.5"], client: "a1" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenQ3], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: combinedClients.slice(0, 5), next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v7 = renderApp("/new/client");
+    const f7 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7).getByLabelText(/Name/), "broad8-ab-gap");
+    await user.type(within(f7).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f7).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "AB (ab)" }));
+    const impact7 = () => f7.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact7()).toHaveTextContent("Whether this entry reaches 1 matching device is not known yet"), T);
+    expect(impact7()).not.toHaveTextContent("cannot take effect");
+    v7.unmount();
   });
 
   it("reorders the list, which decides which entry wins", async () => {

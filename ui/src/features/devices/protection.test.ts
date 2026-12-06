@@ -2066,4 +2066,125 @@ describe("client draft impact preview (edge selection rules)", () => {
       profileOnlyByFallthrough: false,
     });
   });
+
+  it("accounts for combined prefix-path unread admissions (/9 A + /10 B covering /8 A∨B) in selection and reachability with negative controls", () => {
+    const profs: ProfileDef[] = [
+      { id: "only-a", admitted_sources: [{ network: "net-a" }] },
+      { id: "only-b", admitted_sources: [{ network: "net-b" }] },
+      { id: "only-c", admitted_sources: [{ network: "net-c" }] },
+      { id: "ab", admitted_sources: [{ network: "net-a" }, { network: "net-b" }] },
+      { id: "ab-pin", admitted_sources: [{ network: "net-a" }, { network: "net-b" }, { client: "pin" }] },
+      { id: "ab-mac", admitted_sources: [{ network: "net-a" }, { network: "net-b" }, { client: "mac-src" }] },
+    ];
+    const twoNinesA = [
+      client("a0", { source_ips: ["10.0.0.0/9"], profile: "only-a", position: 0 }),
+      client("a1", { source_ips: ["10.128.0.0/9"], profile: "only-a", position: 1 }),
+    ];
+    const fourTensB = [
+      client("b0", { source_ips: ["10.0.0.0/10"], profile: "only-b", position: 2 }),
+      client("b1", { source_ips: ["10.64.0.0/10"], profile: "only-b", position: 3 }),
+      client("b2", { source_ips: ["10.128.0.0/10"], profile: "only-b", position: 4 }),
+      client("b3", { source_ips: ["10.192.0.0/10"], profile: "only-b", position: 5 }),
+    ];
+    const draft8AB = client("wide8", { source_ips: ["10.0.0.0/8"], profile: "ab" });
+    const seenQ0 = device("b0", { mac: null, addresses: ["10.0.0.5"], client: "b0" });
+    const seenQ3 = device("a1", { mac: null, addresses: ["10.192.0.5"], client: "a1" });
+    const ctxUnread = { profiles: profs, networks: undefined };
+
+    // 1) Full combined coverage: two /9 -> A + four /10 -> B cover /8 -> A ∨ B.
+    const fullClients = [...twoNinesA, ...fourTensB];
+    const fullRes = evaluateClientDraft(draft8AB, undefined, fullClients, [seenQ0], null, ctxUnread);
+    expect(fullRes.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+    expect(fullRes.unknown).toHaveLength(0);
+    expect(fullRes.shadowed).toHaveLength(1);
+    expect(fullRes.shadowed[0]?.addresses[0]?.reason).toBe("more_specific_range");
+
+    // Deleting a saved /8 -> ab or changing default null -> ab also recognizes combined prefix shadowing.
+    const savedWide8 = { ...draft8AB, position: 6 };
+    expect(evaluateEntryChange(savedWide8, null, [...fullClients, savedWide8], [seenQ0], null, ctxUnread)).toHaveLength(0);
+    const defImpact = evaluateDefaultChange(null, "ab", fullClients, [seenQ0], ctxUnread);
+    expect(defImpact.changed).toHaveLength(0);
+    expect(defImpact.unknown).toHaveLength(0);
+
+    // 2) Negative control: missing one /10 child (10.192.0.0/10) leaves B uncovered there -> draft and seen device there stay unknown.
+    const missingChildRes = evaluateClientDraft(
+      draft8AB,
+      undefined,
+      [...twoNinesA, ...fourTensB.slice(0, 3)],
+      [seenQ0, seenQ3],
+      null,
+      ctxUnread,
+    );
+    expect(missingChildRes.reachability).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+    expect(missingChildRes.unknown.map((x) => x.device.key)).toEqual(["a1"]);
+    expect(missingChildRes.shadowed.map((x) => x.device.key)).toEqual(["b0"]);
+
+    // 3) Negative control: different unknown ref (`b3` admits C instead of B) keeps draft and device at 10.192.0.5 unknown.
+    const diffRefClients = [...twoNinesA, ...fourTensB.slice(0, 3), { ...fourTensB[3]!, profile: "only-c" }];
+    const diffRefRes = evaluateClientDraft(draft8AB, undefined, diffRefClients, [seenQ3], null, ctxUnread);
+    expect(diffRefRes.reachability).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+    expect(diffRefRes.unknown).toHaveLength(1);
+
+    // 4) Negative control: eligible known sources (known IP inside /8, known MAC in profile, or owned MAC on draft).
+    const pinClient = client("pin", { source_ips: ["10.0.0.5/32"], profile: null, position: 6 });
+    const seenPin = device("pin", { mac: null, addresses: ["10.0.0.5"], client: "pin" });
+    const seenQ1 = device("b1", { mac: null, addresses: ["10.64.0.5"], client: "b1" });
+    const pinRes = evaluateClientDraft(
+      { ...draft8AB, profile: "ab-pin" },
+      undefined,
+      [...fullClients, pinClient],
+      [seenPin, seenQ1],
+      null,
+      ctxUnread,
+    );
+    expect(pinRes.reachability).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+    expect(pinRes.unknown.map((x) => x.device.key)).toEqual(["pin"]);
+    expect(pinRes.shadowed.map((x) => x.device.key)).toEqual(["b1"]);
+
+    const macSrc = client("mac-src", { macs: ["02:00:00:00:00:aa"], profile: null, position: 6 });
+    expect(
+      evaluateClientDraft({ ...draft8AB, profile: "ab-mac" }, undefined, [...fullClients, macSrc], [], null, ctxUnread).reachability,
+    ).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+
+    expect(
+      evaluateClientDraft({ ...draft8AB, macs: ["02:00:00:00:00:bb"] }, undefined, fullClients, [], null, ctxUnread).reachability,
+    ).toMatchObject({ canName: true, profile: "unknown", profileUnknownCause: "networks" });
+
+    // 5) IPv6 combined coverage (/32 -> ab covered by two /33 -> A and four /34 -> B) and missing /34 control.
+    const v6Clients = [
+      client("v6-a0", { source_ips: ["2001:db8::/33"], profile: "only-a", position: 0 }),
+      client("v6-a1", { source_ips: ["2001:db8:8000::/33"], profile: "only-a", position: 1 }),
+      client("v6-b0", { source_ips: ["2001:db8::/34"], profile: "only-b", position: 2 }),
+      client("v6-b1", { source_ips: ["2001:db8:4000::/34"], profile: "only-b", position: 3 }),
+      client("v6-b2", { source_ips: ["2001:db8:8000::/34"], profile: "only-b", position: 4 }),
+      client("v6-b3", { source_ips: ["2001:db8:c000::/34"], profile: "only-b", position: 5 }),
+    ];
+    const draftV6 = client("wide-v6", { source_ips: ["2001:db8::/32"], profile: "ab" });
+    const seenV6 = device("v6-b0", { mac: null, addresses: ["2001:db8::1"], client: "v6-b0" });
+    const v6FullRes = evaluateClientDraft(draftV6, undefined, v6Clients, [seenV6], null, ctxUnread);
+    expect(v6FullRes.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+    expect(v6FullRes.unknown).toHaveLength(0);
+    expect(v6FullRes.shadowed).toHaveLength(1);
+
+    const v6GapRes = evaluateClientDraft(
+      draftV6,
+      undefined,
+      v6Clients.slice(0, 5),
+      [device("v6-a1", { mac: null, addresses: ["2001:db8:c000::1"], client: "v6-a1" })],
+      null,
+      ctxUnread,
+    );
+    expect(v6GapRes.reachability).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
+    expect(v6GapRes.unknown).toHaveLength(1);
+  });
 });

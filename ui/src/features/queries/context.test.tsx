@@ -1674,6 +1674,166 @@ describe("the record's page", () => {
     vFleet.unmount();
   });
 
+  it("renders all collected unconfigured-MAC historical fallback paths (full, partial, refused, and bounded overflow) for formerly range-named MAC-only clients", async () => {
+    const macA = "02:00:00:00:03:01";
+    const macB = "02:00:00:00:03:02";
+    const macC = "02:00:00:00:03:03";
+    const macX = "02:00:00:00:03:91";
+    const macY = "02:00:00:00:03:92";
+    const cidr32 = `${record.source_addr}/32`;
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+
+    const otherProf = { ...stock, id: "other-prof", name: "Other", admitted_sources: [{ network: "everyone" }] };
+    const allowA = { ...stock, id: "allow-a", name: "AllowA", admitted_sources: [{ network: "net-a" }] };
+    const profX = { ...stock, id: "prof-x", name: "ProfX", admitted_sources: [{ network: "net-x" }] };
+    const profYApplied = { ...stock, id: record.profile, name: "AppliedY", admitted_sources: [{ network: "net-y" }] };
+    const profR = { ...stock, id: "prof-r", name: "ProfR", admitted_sources: [{ network: "everyone" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-a", name: "NetA", entries: [macA], system: false },
+      { id: "net-x", name: "NetX", entries: [macX], system: false },
+      { id: "net-y", name: "NetY", entries: [macY], system: false },
+    ];
+
+    // 1) Full named-MAC admission (`record.device` [macA] -> other-prof) with /32 admitting unconfigured X
+    //    and /24 admitting unconfigured Y (`record.profile`) + default fallback:
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, otherProf, profX, profYApplied]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: "other-prof" },
+          { name: "narrow", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: "prof-x" },
+          { name: "broad", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vFull = renderApp(`/queries/${recordId(2)}`);
+    const whyFull = await panel("Why this profile");
+    const nowFull = (await within(whyFull).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowFull).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+    expect(nowFull).toHaveTextContent(
+      `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
+    );
+    expect(whyFull).not.toHaveTextContent("This differs from the profile applied then.");
+    vFull.unmount();
+
+    // 2) Partial named-MAC admission (`record.device` [macA, macB] -> allow-a) with the same /32 + /24 unconfigured fallback:
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, allowA, profX, profYApplied]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA, macB], source_ips: [], tags: [], profile: "allow-a" },
+          { name: "narrow", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: "prof-x" },
+          { name: "broad", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vPartial = renderApp(`/queries/${recordId(2)}`);
+    const whyPartial = await panel("Why this profile");
+    const nowPartial = (await within(whyPartial).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowPartial).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+    expect(nowPartial).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
+    expect(nowPartial).toHaveTextContent(
+      `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise the default profile (default)`,
+    );
+    expect(whyPartial).not.toHaveTextContent("This differs from the profile applied then.");
+    vPartial.unmount();
+
+    // 3) No-profile MAC-only client with no default (both with and without another configured MAC override):
+    //    renders both /32 and /24 unconfigured-MAC fallback paths and qualifies their pass-overs on the MAC path.
+    for (const withOther of [false, true]) {
+      mockApi([
+        { method: "GET", path: "/profiles", body: page([stock, profX, profYApplied, profR]) },
+        { method: "GET", path: "/networks", body: page(nets) },
+        {
+          method: "GET",
+          path: "/settings",
+          body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } },
+        },
+        {
+          method: "GET",
+          path: "/clients",
+          body: page([
+            { name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: null },
+            { name: "narrow", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: "prof-x" },
+            { name: "broad", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: record.profile },
+            ...(withOther ? [{ name: "other1", position: 3, macs: [macC], source_ips: [], tags: [], profile: "prof-r" }] : []),
+          ]),
+        },
+      ]);
+      const vRef = renderApp(`/queries/${recordId(2)}`);
+      const whyRef = await panel("Why this profile");
+      const nowRef = (await within(whyRef).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+      expect(nowRef).toHaveTextContent(
+        `an admitted unconfigured MAC gets profile prof-x through client entry narrow (its source range ${cidr32} holds the address) or profile ${record.profile} through client entry broad (its source range ${cidr24} holds the address); otherwise no profile (refused)`,
+      );
+      if (withOther) {
+        expect(nowRef).toHaveTextContent("listed on another client entry such as other1 (profile prof-r).");
+      }
+      const passed = within(whyRef).getByRole("list", { name: "Client entries passed over" });
+      expect(passed).toHaveTextContent("narrow names this source and sets the profile prof-x, which does not admit this address without a matching MAC.");
+      expect(passed).toHaveTextContent(`broad names this source and sets the profile ${record.profile}, which does not admit this address without a matching MAC.`);
+      expect(whyRef).not.toHaveTextContent("This differs from the profile applied then.");
+      vRef.unmount();
+    }
+
+    // 4) Bounded overflow and recorded-profile visibility across 6 nested unconfigured-MAC fallback ranges
+    //    where the 6th (`/27` -> `record.profile`) matches the recorded profile:
+    const octets = record.source_addr.split(".").map(Number);
+    const ipInt = (((octets[0] ?? 0) << 24) | ((octets[1] ?? 0) << 16) | ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) >>> 0;
+    const nestedCidr = (prefix: number) => {
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      const net = (ipInt & mask) >>> 0;
+      return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefix}`;
+    };
+    const manyNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: `unconf-n-${i}`,
+        name: `UN${i}`,
+        entries: [`02:00:00:00:04:${(i + 1).toString(16).padStart(2, "0")}`],
+        system: false,
+      })),
+    ];
+    const manyProfs = [
+      stock,
+      otherProf,
+      ...Array.from({ length: 5 }, (_, i) => ({ ...stock, id: `up-${i}`, name: `UP${i}`, admitted_sources: [{ network: `unconf-n-${i}` }] })),
+      { ...stock, id: record.profile, name: "AppliedLast", admitted_sources: [{ network: "unconf-n-5" }] },
+    ];
+    const manyClients = [
+      { name: record.device, position: 0, macs: [macA], source_ips: [], tags: [], profile: "other-prof" },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: `rng-${i}`,
+        position: i + 1,
+        macs: [],
+        source_ips: [nestedCidr(32 - i)],
+        tags: [],
+        profile: `up-${i}`,
+      })),
+      { name: "rng-applied", position: 6, macs: [], source_ips: [nestedCidr(27)], tags: [], profile: record.profile },
+    ];
+    mockApi([
+      { method: "GET", path: "/profiles", body: page(manyProfs) },
+      { method: "GET", path: "/networks", body: page(manyNets) },
+      { method: "GET", path: "/clients", body: page(manyClients) },
+    ]);
+    const vMany = renderApp(`/queries/${recordId(2)}`);
+    const whyMany = await panel("Why this profile");
+    const nowMany = (await within(whyMany).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMany).toHaveTextContent(`profile ${record.profile} through client entry rng-applied (its source range ${nestedCidr(27)} holds the address)`);
+    expect(nowMany).toHaveTextContent("or 2 more; otherwise the default profile (default)");
+    expect(nowMany.textContent).not.toContain("rng-4");
+    expect(whyMany).not.toHaveTextContent("This differs from the profile applied then.");
+    vMany.unmount();
+  });
+
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {
     const [bundle, version] = Object.entries(record.versions.bundles)[0]!;
     let builtAt = new Date(Date.parse(record.ts) - 60_000).toISOString();

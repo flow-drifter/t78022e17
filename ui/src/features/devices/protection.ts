@@ -895,12 +895,14 @@ function findPossibleRangeFallthrough(
         if (otherIdx === entryIndex) continue;
         const other = compiled.clients[otherIdx];
         if (!other?.profile) continue;
-        if (seenAncProfiles.some((p) => admissions.ruleSubsumes(p, other.profile))) {
+        if (!admissions.hasProfiles()) {
+          if (!seenAncProfiles.includes(other.profile)) {
+            record(otherIdx, "unknown");
+            seenAncProfiles.push(other.profile);
+          }
           continue;
         }
-        if (!admissions.hasProfiles()) {
-          record(otherIdx, "unknown");
-          seenAncProfiles.push(other.profile);
+        if (seenAncProfiles.some((p) => admissions.ruleSubsumes(p, other.profile))) {
           continue;
         }
         const rule = admissions.getRuleInfo(other.profile);
@@ -930,7 +932,11 @@ function findPossibleRangeFallthrough(
             macProfileIds.push(other.profile);
           }
         }
-        if (!matchedHere && rule.hasUnknownNetworks) {
+        if (
+          !matchedHere &&
+          rule.hasUnknownNetworks &&
+          !admissions.isSubsumedByUnion(seenAncProfiles, other.profile, "networks")
+        ) {
           record(otherIdx, "unknown");
         }
         seenAncProfiles.push(other.profile);
@@ -1143,16 +1149,8 @@ function computeDraftReachability(
   }
 
   // 2) Owned range path: check whether any native IP in an owned range escapes more-specific
-  //    descendants' admissions and can be admitted by `draftRule` (by IP or by MAC).
+  //    descendants' admissions and can be admitted by `draftRule` (by IP, by MAC, or via unread networks).
   const draftUnknownNets = draftRule.unknownNetworkIds;
-  const coversDraftUnknowns = (rule: CompiledProfileAdmission): boolean => {
-    if (draftUnknownNets.size === 0) return false;
-    if (rule.unknownNetworkIds.size < draftUnknownNets.size) return false;
-    for (const netId of draftUnknownNets) {
-      if (!rule.unknownNetworkIds.has(netId)) return false;
-    }
-    return true;
-  };
 
   const checkFamilyProfileReach = <T,>(
     nodes: readonly ForestNodeLike<T>[],
@@ -1162,7 +1160,6 @@ function computeDraftReachability(
     if (ownNodeIds.length === 0) return "unreachable";
     const certainConsumed = new Map<number, T[]>();
     const upperConsumed = new Map<number, T[]>();
-    const unknownNetConsumed = draftRule.hasUnknownNetworks ? new Map<number, T[]>() : null;
 
     const ensureSubtreeConsumed = (rootId: number) => {
       if (certainConsumed.has(rootId)) return;
@@ -1175,7 +1172,6 @@ function computeDraftReachability(
         if (!v) {
           certainConsumed.set(top.id, []);
           upperConsumed.set(top.id, []);
-          unknownNetConsumed?.set(top.id, []);
           continue;
         }
         if (!top.expanded) {
@@ -1192,40 +1188,31 @@ function computeDraftReachability(
         if (vNative.length === 0) {
           certainConsumed.set(top.id, []);
           upperConsumed.set(top.id, []);
-          unknownNetConsumed?.set(top.id, []);
           continue;
         }
         const descCertain: T[] = [];
         const descUpper: T[] = [];
-        const descUnknownNet: T[] = [];
         for (const cid of v.children) {
           const cc = certainConsumed.get(cid);
           if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
           const uc = upperConsumed.get(cid);
           if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
-          if (unknownNetConsumed) {
-            const unc = unknownNetConsumed.get(cid);
-            if (unc && unc.length > 0) ops.appendDisjoint(descUnknownNet, unc);
-          }
         }
         if (v.range.index === entryIndex) {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
-          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
         const other = compiled.clients[v.range.index];
         if (!other?.profile) {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
-          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
         const rule = admissions.getRuleInfo(other.profile);
         if (rule === null || rule.kind === "none") {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
-          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
         // Correlated identical/subsuming admission (including unread networks): any `(mac, ip)`
@@ -1234,7 +1221,6 @@ function computeDraftReachability(
         if (rule.kind === "all" || admissions.ruleSubsumes(other.profile, entry.profile)) {
           certainConsumed.set(top.id, vNative);
           upperConsumed.set(top.id, vNative);
-          unknownNetConsumed?.set(top.id, vNative);
           continue;
         }
         const availCertain = descCertain.length > 0 ? ops.split(vNative, descCertain).remaining : vNative;
@@ -1249,19 +1235,65 @@ function computeDraftReachability(
             : descUpper;
         certainConsumed.set(top.id, nextCertain);
         upperConsumed.set(top.id, nextUpper);
-        if (unknownNetConsumed) {
-          if (coversDraftUnknowns(rule)) {
-            unknownNetConsumed.set(top.id, vNative);
-          } else {
-            const nextUnk = sp.intersected
-              ? sp.remaining.length === 0
-                ? vNative
-                : ops.union(descUnknownNet, sp.admitted)
-              : descUnknownNet;
-            unknownNetConsumed.set(top.id, nextUnk);
+      }
+    };
+
+    // Exact per-unread-network coverage check across combined admissions along every prefix path:
+    // `draftRule`'s unread networks can admit a query on `avail` iff there exists some unread network
+    // `netId ∈ draftUnknownNets` and some IP in `avail` not covered by any descendant referencing `netId`.
+    const hasUncoveredUnknownNetwork = (rootId: number, avail: readonly T[]): boolean => {
+      if (draftUnknownNets.size === 0 || avail.length === 0) return false;
+      const root = nodes[rootId];
+      if (!root || root.children.length === 0) return true;
+      const draftNetList = [...draftUnknownNets];
+      const rawByNet = new Map<string, T[]>();
+      const stack: { id: number; covered: ReadonlySet<string> | null }[] = [];
+      for (let i = root.children.length - 1; i >= 0; i--) {
+        const cid = root.children[i];
+        if (cid !== undefined) stack.push({ id: cid, covered: null });
+      }
+      while (stack.length > 0) {
+        const item = stack.pop();
+        if (!item) break;
+        const v = nodes[item.id];
+        if (!v) continue;
+        const vNative = ops.nativeOf(v.interval);
+        if (vNative.length === 0) continue;
+        let nextCovered = item.covered;
+        if (v.range.index !== entryIndex) {
+          const other = compiled.clients[v.range.index];
+          const rule = other?.profile ? admissions.getRuleInfo(other.profile) : null;
+          if (rule && rule.kind !== "none" && rule.unknownNetworkIds.size > 0) {
+            let added: Set<string> | null = null;
+            for (const netId of draftNetList) {
+              if (nextCovered?.has(netId)) continue;
+              if (rule.unknownNetworkIds.has(netId)) {
+                const list = rawByNet.get(netId);
+                if (list) {
+                  for (const iv of vNative) list.push(iv);
+                } else {
+                  rawByNet.set(netId, [...vNative]);
+                }
+                if (!added) added = new Set(nextCovered ?? []);
+                added.add(netId);
+              }
+            }
+            if (added) nextCovered = added;
           }
         }
+        if (nextCovered && nextCovered.size >= draftNetList.length) continue;
+        for (let i = v.children.length - 1; i >= 0; i--) {
+          const cid = v.children[i];
+          if (cid !== undefined) stack.push({ id: cid, covered: nextCovered });
+        }
       }
+      for (const netId of draftNetList) {
+        const raw = rawByNet.get(netId);
+        if (!raw || raw.length === 0) return true;
+        const merged = ops.merge(raw);
+        if (ops.split(avail, merged).remaining.length > 0) return true;
+      }
+      return false;
     };
 
     const collectMacDescsByRule = (rootId: number): { rule: CompiledProfileAdmission; intervals: T[] }[] => {
@@ -1306,31 +1338,22 @@ function computeDraftReachability(
 
       let possibleAvail: T[];
       let certainAvail: T[];
-      let unknownNetAvail: T[] = uNative;
       if (u.children.length === 0) {
         possibleAvail = uNative;
         certainAvail = uNative;
       } else {
         const descCertain: T[] = [];
         const descUpper: T[] = [];
-        const descUnknownNet: T[] = [];
         for (const cid of u.children) {
           ensureSubtreeConsumed(cid);
           const cc = certainConsumed.get(cid);
           if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
           const uc = upperConsumed.get(cid);
           if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
-          if (unknownNetConsumed) {
-            const unc = unknownNetConsumed.get(cid);
-            if (unc && unc.length > 0) ops.appendDisjoint(descUnknownNet, unc);
-          }
         }
         possibleAvail = descCertain.length > 0 ? ops.split(uNative, descCertain).remaining : uNative;
         if (possibleAvail.length === 0) continue;
         certainAvail = descUpper.length > 0 ? ops.split(uNative, descUpper).remaining : uNative;
-        if (unknownNetConsumed) {
-          unknownNetAvail = descUnknownNet.length > 0 ? ops.split(uNative, descUnknownNet).remaining : uNative;
-        }
       }
 
       if (draftRule.kind === "all") {
@@ -1461,7 +1484,7 @@ function computeDraftReachability(
         }
       }
 
-      if (draftRule.hasUnknownNetworks && unknownNetAvail.length > 0) {
+      if (draftRule.hasUnknownNetworks && !familyUnknown && hasUncoveredUnknownNetwork(ownId, possibleAvail)) {
         familyUnknown = true;
       }
     }
@@ -1542,10 +1565,20 @@ function mayChangeAfterUnknown(
     beforeRanges.every((r, idx) => r.key === afterRanges[idx]?.key);
   if (next !== null && (saved.profile ?? null) === (next.profile ?? null) && sameRanges) return false;
   const beforeCould = Boolean(
-    saved.profile && beforeRanges.length > 0 && beforeAdmissions.mayAdmitInRanges(saved.profile, mac, beforeRanges, { allowUnconfiguredMac }).status !== "no",
+    saved.profile &&
+      beforeRanges.length > 0 &&
+      beforeAdmissions.mayAdmitInRanges(saved.profile, mac, beforeRanges, { allowUnconfiguredMac }).status !== "no" &&
+      (savedIndex < 0 ||
+        (mac !== null && beforeCompiled.macOwner.get(mac) === savedIndex) ||
+        computeDraftReachability(beforeCompiled, beforeAdmissions, savedIndex, saved).profile !== "unreachable"),
   );
   const afterCould = Boolean(
-    next?.profile && afterRanges.length > 0 && afterAdmissions.mayAdmitInRanges(next.profile, mac, afterRanges, { allowUnconfiguredMac }).status !== "no",
+    next?.profile &&
+      afterRanges.length > 0 &&
+      afterAdmissions.mayAdmitInRanges(next.profile, mac, afterRanges, { allowUnconfiguredMac }).status !== "no" &&
+      (nextIndex < 0 ||
+        (mac !== null && afterCompiled.macOwner.get(mac) === nextIndex) ||
+        computeDraftReachability(afterCompiled, afterAdmissions, nextIndex, next).profile !== "unreachable"),
   );
   return beforeCould || afterCould;
 }
@@ -2851,6 +2884,16 @@ export function evaluateDefaultChange(
       const before = evaluateAt(compiled, admissions, mac, ip, currentDefault, { allowUnconfiguredMac });
       const after = evaluateAt(compiled, admissions, mac, ip, nextDefault, { allowUnconfiguredMac });
       if (before.source === "unknown" || after.source === "unknown") {
+        // When earlier unknown prefix entries cover every unread source of both `currentDefault` and
+        // `nextDefault` along this address's path, changing the default cannot affect this address.
+        if (ip !== null && currentDefault !== undefined) {
+          const bf = evaluateAt(compiled, admissions, mac, ip, currentDefault, { skipUnknownExceptIndex: -1, allowUnconfiguredMac });
+          const af = evaluateAt(compiled, admissions, mac, ip, nextDefault, { skipUnknownExceptIndex: -1, allowUnconfiguredMac });
+          if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) {
+            addrRetained.push({ address, before, after });
+            continue;
+          }
+        }
         addrUnknown.push({ address, before, after });
       } else if (outcomeChanged(before, after)) {
         addrChanges.push({ address, before, after });

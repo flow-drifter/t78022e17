@@ -1200,11 +1200,21 @@ export function chooseProfile(
     const hasUnknownFeasible = rangeReach.hasUnknown || ownMacReach.hasUnknown;
     const hasOtherConfiguredMacOwners = compiled.macOwner.size > ownedNamedMacs.length;
 
-    let annotatedChoicePassed: PassedOver[] = choice.passedOver.map((p, idx) =>
-      idx === 0 && macEntryWasPassedOver
-        ? { ...p, conditionalOnMac: true, conditionalReason: "mac_entry_only" as const }
-        : p,
-    );
+    const qualifyMacPathPassedOver = (list: readonly PassedOver[]): PassedOver[] =>
+      list.map((p, idx) => {
+        if (idx === 0 && macEntryWasPassedOver) {
+          return { ...p, conditionalOnMac: true, conditionalReason: "mac_entry_only" as const };
+        }
+        if (p.conditionalReason !== "mac_admits" && p.why === "not_admitted" && p.profile) {
+          const rule = admissions.getRuleInfo(p.profile);
+          if (rule && admissions.hasUnconfiguredAdmittedMac(rule)) {
+            return { ...p, conditionalOnMac: true, conditionalReason: "mac_admits" as const };
+          }
+        }
+        return p;
+      });
+
+    let annotatedChoicePassed: PassedOver[] = qualifyMacPathPassedOver(choice.passedOver);
     let annotatedFallback: NonNullable<ProfileChoice["possibleRangeFallback"]> = {
       ...rawFallback,
       reachableProfiles: rangeReach.profiles,
@@ -1217,11 +1227,7 @@ export function chooseProfile(
 
     if (hasOtherConfiguredMacOwners) {
       const hidden = analyzeHiddenConfiguredMacs(choice.profileId, choice.through, namedIdx, choice.passedOver);
-      annotatedChoicePassed = hidden.annotatedPassedOver.map((p, idx) =>
-        idx === 0 && macEntryWasPassedOver
-          ? { ...p, conditionalOnMac: true, conditionalReason: "mac_entry_only" as const }
-          : p,
-      );
+      annotatedChoicePassed = qualifyMacPathPassedOver(hidden.annotatedPassedOver);
       if (rawFallback.passedOver.length > 0) {
         annotatedFallback = {
           ...annotatedFallback,

@@ -679,6 +679,96 @@ export class CompiledAdmissions {
     return true;
   }
 
+  /**
+   * Whether `targetProfileId` (whose admission check returned `unknown` with `cause`) is guaranteed
+   * to deny the same `(mac, ip)` whenever EVERY earlier unknown profile in `earlierProfiles` denied
+   * it along the same evaluation path (accounting for combined admissions across multiple prefixes,
+   * e.g. `/10 -> B` combined with `/9 -> A` covering `/8 -> A ∨ B`).
+   */
+  isSubsumedByUnion(
+    earlierProfiles: readonly string[],
+    targetProfileId: string | null | undefined,
+    cause: "profiles" | "networks" | "address" | "mac" | undefined,
+  ): boolean {
+    if (!targetProfileId) return true;
+    if (earlierProfiles.length === 0) return false;
+    if (earlierProfiles.includes(targetProfileId)) return true;
+    if (!this.profilesById) return this.assumeWithoutProfiles;
+    const targetRule = this.getRule(targetProfileId);
+    if (targetRule === null || targetRule.kind === "none") return true;
+
+    for (const p of earlierProfiles) {
+      if (this.ruleSubsumes(p, targetProfileId)) return true;
+    }
+
+    if (cause === "networks") {
+      if (targetRule.unknownNetworkIds.size === 0) return false;
+      const coveredNets = new Set<string>();
+      for (const p of earlierProfiles) {
+        const r = this.getRule(p);
+        if (!r) continue;
+        if (r.kind === "all") return true;
+        for (const n of r.unknownNetworkIds) coveredNets.add(n);
+      }
+      for (const n of targetRule.unknownNetworkIds) {
+        if (!coveredNets.has(n)) return false;
+      }
+      return true;
+    }
+
+    if (cause === "mac") {
+      const coveredNets = new Set<string>();
+      const coveredMacPieces: ReadonlySet<string>[] = [];
+      const coveredMacPieceSet = new Set<ReadonlySet<string>>();
+      for (const p of earlierProfiles) {
+        const r = this.getRule(p);
+        if (!r) continue;
+        if (r.kind === "all") return true;
+        for (const n of r.unknownNetworkIds) coveredNets.add(n);
+        for (const mp of r.macPieces) {
+          if (!coveredMacPieceSet.has(mp)) {
+            coveredMacPieceSet.add(mp);
+            coveredMacPieces.push(mp);
+          }
+        }
+      }
+      for (const n of targetRule.unknownNetworkIds) {
+        if (!coveredNets.has(n)) return false;
+      }
+      const targetUnconfPieces = this.getUnconfiguredMacPieces(targetRule);
+      for (const tp of targetUnconfPieces) {
+        if (coveredMacPieceSet.has(tp)) continue;
+        for (const m of tp) {
+          let hit = false;
+          for (const cp of coveredMacPieces) {
+            if (cp.has(m)) {
+              hit = true;
+              break;
+            }
+          }
+          if (!hit) return false;
+        }
+      }
+      return true;
+    }
+
+    const targetKeys = targetRule.canonicalRefKeys;
+    if (!targetKeys) return false;
+    const coveredKeys = new Set<string>();
+    for (const p of earlierProfiles) {
+      const r = this.getRule(p);
+      if (!r) continue;
+      if (r.kind === "all") return true;
+      if (r.canonicalRefKeys) {
+        for (const k of r.canonicalRefKeys) coveredKeys.add(k);
+      }
+    }
+    for (const k of targetKeys) {
+      if (!coveredKeys.has(k)) return false;
+    }
+    return true;
+  }
+
   /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies or missing address/MAC. */
   check(
     profileId: string | null | undefined,
@@ -1607,9 +1697,9 @@ export function evaluateAt(
       };
     }
     if (res.status === "unknown") {
-      // Conditioning on an earlier unknown entry denying `(mac, ip)` also implies any later entry
-      // whose admission is subsumed by it (identical profile/rule or subset of refs) denies `(mac, ip)`.
-      if (skippedUnknownProfiles.some((p) => admissions.ruleSubsumes(p, c.profile))) {
+      // Conditioning on earlier unknown entries along this prefix path denying `(mac, ip)` also
+      // implies any later entry whose unknown admission sources are covered by their union denies `(mac, ip)`.
+      if (admissions.isSubsumedByUnion(skippedUnknownProfiles, c.profile, res.cause)) {
         continue;
       }
       if (skipOtherUnknown === undefined || index === skipOtherUnknown) {
@@ -1647,7 +1737,7 @@ export function evaluateAt(
       };
     } else if (
       res.status === "unknown" &&
-      !skippedUnknownProfiles.some((p) => admissions.ruleSubsumes(p, defaultProfile))
+      !admissions.isSubsumedByUnion(skippedUnknownProfiles, defaultProfile, res.cause)
     ) {
       defaultOutcome = {
         naming,

@@ -244,6 +244,56 @@ function DescribeRangeOutcomesClause({
   );
 }
 
+function DescribePossibleRangeFallbackDependsOnMac({
+  fallback,
+  appliedProfile,
+}: {
+  fallback: NonNullable<ReturnType<typeof chooseProfile>["possibleRangeFallback"]>;
+  appliedProfile?: string | null;
+}) {
+  const outcomes = fallback.outcomes ?? [];
+  const unconf = outcomes.filter((o) => o.byUnconfiguredMac);
+  const nonUnconf = outcomes.filter((o) => !o.byUnconfiguredMac);
+  if (unconf.length === 0) {
+    return (
+      <>
+        it depends on the device&apos;s MAC (profile <SafeText mono>{fallback.dependsOnMac?.profile ?? ""}</SafeText> admits an unconfigured MAC
+        {nonUnconf.length > 0 && (
+          <>
+            ; otherwise <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />
+          </>
+        )}
+        )
+      </>
+    );
+  }
+  if (unconf.length === 1 && unconf[0]) {
+    return (
+      <>
+        it depends on the device&apos;s MAC (<DescribePathOutcome outcome={unconf[0]} /> admits an unconfigured MAC
+        {nonUnconf.length > 0 && (
+          <>
+            ; otherwise <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />
+          </>
+        )}
+        )
+      </>
+    );
+  }
+  return (
+    <>
+      it depends on the device&apos;s MAC (an admitted unconfigured MAC gets{" "}
+      <DescribePathOutcomeList outcomes={unconf} appliedProfile={appliedProfile} />
+      {nonUnconf.length > 0 && (
+        <>
+          ; otherwise <DescribePathOutcomeList outcomes={nonUnconf} appliedProfile={appliedProfile} />
+        </>
+      )}
+      )
+    </>
+  );
+}
+
 function DescribeMacOverride({ override }: { override: MacOverride }) {
   if (override.entry && override.entry === override.macClient) {
     return (
@@ -353,8 +403,6 @@ export function WhyProfile({ r }: { r: LogDetail }) {
     now?.dependsOnMac && now.ownedMacOutcomes
       ? now.ownedMacOutcomes.filter((o) => o.profile !== now.dependsOnMac?.profile)
       : [];
-  const fallbackNonUnconfOutcomes: readonly PathOutcome[] =
-    now?.possibleRangeFallback?.outcomes?.filter((o) => !o.byUnconfiguredMac) ?? [];
   const feasiblePathMatchesApplied =
     same ||
     Boolean(now?.hasUnknownFeasibleProfile) ||
@@ -537,13 +585,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     {" "}If the record was historically named by a source range without that MAC,{" "}
                     {now.possibleRangeFallback.dependsOnMac ? (
                       <>
-                        it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC
-                        {fallbackNonUnconfOutcomes.length > 0 && (
-                          <>
-                            ; otherwise <DescribePathOutcomeList outcomes={fallbackNonUnconfOutcomes} appliedProfile={r.profile} />
-                          </>
-                        )}
-                        ).
+                        <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />.
                       </>
                     ) : now.possibleRangeFallback.profile ? (
                       <>
@@ -587,15 +629,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                   <>
                     {" "}— or, if the record was historically named by a source range without that MAC,{" "}
                     {now.possibleRangeFallback.dependsOnMac ? (
-                      <>
-                        it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC
-                        {fallbackNonUnconfOutcomes.length > 0 && (
-                          <>
-                            ; otherwise <DescribePathOutcomeList outcomes={fallbackNonUnconfOutcomes} appliedProfile={r.profile} />
-                          </>
-                        )}
-                        )
-                      </>
+                      <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />
                     ) : now.possibleRangeFallback.profile ? (
                       <>
                         profile <SafeText mono>{now.possibleRangeFallback.profile}</SafeText> through <DescribeSingleThrough through={now.possibleRangeFallback.through} />
@@ -640,13 +674,8 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     No profile by MAC entry
                     {now.possibleRangeFallback.dependsOnMac ? (
                       <>
-                        {" "}— or, if the record was historically named by a source range without that MAC, it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC
-                        {fallbackNonUnconfOutcomes.length > 0 && (
-                          <>
-                            ; otherwise <DescribePathOutcomeList outcomes={fallbackNonUnconfOutcomes} appliedProfile={r.profile} />
-                          </>
-                        )}
-                        )
+                        {" "}— or, if the record was historically named by a source range without that MAC,{" "}
+                        <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />
                       </>
                     ) : now.possibleRangeFallback.profile ? (
                       <>
@@ -676,13 +705,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 No profile by MAC entry, unless the record was historically named by a source range without that MAC, in which case{" "}
                 {now.possibleRangeFallback.dependsOnMac ? (
                   <>
-                    it depends on the device&apos;s MAC (profile <SafeText mono>{now.possibleRangeFallback.dependsOnMac.profile}</SafeText> admits an unconfigured MAC
-                    {fallbackNonUnconfOutcomes.length > 0 && (
-                      <>
-                        ; otherwise <DescribePathOutcomeList outcomes={fallbackNonUnconfOutcomes} appliedProfile={r.profile} />
-                      </>
-                    )}
-                    ).
+                    <DescribePossibleRangeFallbackDependsOnMac fallback={now.possibleRangeFallback} appliedProfile={r.profile} />.
                   </>
                 ) : (
                   <>
