@@ -3013,10 +3013,8 @@ impl BundleManager {
                     .observe
                     .as_ref()
                     .is_some_and(|observer| observer.planned(&t.object_id, &object));
-                if !consumed {
-                    *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) =
-                        Some((t.object_id.clone(), object.clone()));
-                }
+                let fallback = (!consumed).then(|| (t.object_id.clone(), object.clone()));
+                *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) = fallback;
             }
             *self.executed.lock().unwrap_or_else(|p| p.into_inner()) =
                 executed::Executed::of(&t.object_id, &object);

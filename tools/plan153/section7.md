@@ -461,11 +461,11 @@ predate these fixes):
   Target config staging (`prepare_activation`, held in the child `IsolatedMockCore` process) and
   `RssSampler` startup/warm-up run strictly before BOTH `rss.start_window()` and
   `GLOBAL.start_window()`, and `publish_and_notify` triggers the child swap with zero parent heap
-  allocations or deallocations. Consequently, neither mock-server blob serving, testkit `last_plan`
-  cloning, callback scratch (`executed.ran`, `rss_snap`, `cap.snaps`), background
-  `/proc/self/status` reads, nor test-driver staging perturbs activation-wide `global_peak_bytes`,
-  per-batch live-heap peaks, or OS RSS, and `GLOBAL.take_batch_and_reset()` transitions batches
-  atomically with no inter-batch blind window.
+  allocations or deallocations. The tracked heap peaks exclude the mock server and observer
+  bookkeeping. `GLOBAL.take_batch_and_reset()` transitions between batches atomically.
+  The operating system measures RSS for the entire Edge process. The plan copy, callback
+  scratch space and sampler can therefore increase its observed RSS even while heap tracking
+  is suppressed. The mock server's own resident pages belong to its separate process.
   For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
   calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
   causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
