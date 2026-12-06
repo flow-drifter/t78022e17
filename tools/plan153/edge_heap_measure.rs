@@ -2772,10 +2772,6 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let delta_a = obs_a_cap.snaps[1].batch_peak_heap_bytes - obs_a_cap.snaps[1].batch_start_heap_bytes;
     let trough_a = obs_a_cap.snaps[1].batch_start_heap_bytes - obs_a_cap.snaps[1].batch_min_heap_bytes;
     let act_delta_a = global_peak_a - start_h_a;
-    eprintln!(
-        "callback boundary Part A (executed.ran): delta_a={delta_a} B trough_a={trough_a} B max_rise={} act_delta_a={act_delta_a} B",
-        obs_a_cap.snaps[1].batch_max_rise_heap_bytes
-    );
     assert_eq!(
         delta_a,
         64 * 1024,
@@ -2879,10 +2875,6 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let quiet_b0_delta = quiet_cap.snaps[0].batch_peak_heap_bytes - quiet_cap.snaps[0].batch_start_heap_bytes;
     let quiet_b1_delta = quiet_cap.snaps[1].batch_peak_heap_bytes - quiet_cap.snaps[1].batch_start_heap_bytes;
     let quiet_b1_trough = quiet_cap.snaps[1].batch_start_heap_bytes - quiet_cap.snaps[1].batch_min_heap_bytes;
-    eprintln!(
-        "callback boundary quiet phase (proc_reads={quiet_proc_reads}): act_delta={quiet_act_delta} B b0_delta={quiet_b0_delta} B b1_delta={quiet_b1_delta} B b1_trough={quiet_b1_trough} B b1_rise={}",
-        quiet_cap.snaps[1].batch_max_rise_heap_bytes
-    );
     assert_eq!(
         quiet_act_delta, 0,
         "observer + live /proc sampler inflated activation-wide global_peak on quiet run by {quiet_act_delta} B"
@@ -2942,10 +2934,6 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     let act_delta_b = retained_cap.final_peak_heap.unwrap() - start_h_b;
     let delta_b = retained_cap.snaps[1].batch_peak_heap_bytes - retained_cap.snaps[1].batch_start_heap_bytes;
     let trough_b = retained_cap.snaps[1].batch_start_heap_bytes - retained_cap.snaps[1].batch_min_heap_bytes;
-    eprintln!(
-        "callback boundary retained phase (proc_reads={retained_proc_reads}): act_delta={act_delta_b} B delta_b={delta_b} B trough_b={trough_b} B rise_b={}",
-        retained_cap.snaps[1].batch_max_rise_heap_bytes
-    );
     assert_eq!(
         act_delta_b,
         64 * 1024,
@@ -2973,6 +2961,9 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         GLOBAL.live_bytes(),
         live_before_quiet,
         "dropping retained ObservedCapture must leave GLOBAL.live_bytes() exact"
+    );
+    eprintln!(
+        "callback boundary: first retained={act_delta_a} B; quiet={quiet_act_delta} B ({quiet_proc_reads} reads); last retained={act_delta_b} B ({retained_proc_reads} reads)"
     );
     drop(active);
     drop(edge);
