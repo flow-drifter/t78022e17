@@ -205,6 +205,30 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       profileId: "adults",
       through: { kind: "range_entry", entry: "desk", range: "10.1.2.0/24" },
     });
+
+    // Range-only client naming a query is compatible with an unconfigured MAC admitted through a network:
+    // preserve uncertainty rather than claiming definite fallback, while a MAC owned by another client stays denied.
+    const unconfiguredMac = "02:aa:bb:cc:dd:01";
+    const rangeOnly = [client("lan", [], ["10.0.0.0/8"], "vip")];
+    const vipNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "onlymac", name: "OnlyMAC", entries: [unconfiguredMac], system: false },
+    ];
+    const vipProfiles: ProfileDef[] = [
+      { id: "vip", admitted_sources: [{ network: "onlymac" }] },
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+    ];
+    expect(chooseProfile({ device: "lan", address: "10.0.0.1" }, rangeOnly, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "vip", entry: "lan", reason: "unconfigured_mac" },
+    });
+    // Once another client owns that MAC, a query logged as "lan" cannot carry that MAC -> definite fallback to default.
+    const ownedElsewhere = [...rangeOnly, client("other", [unconfiguredMac], [], "default")];
+    expect(chooseProfile({ device: "lan", address: "10.0.0.1" }, ownedElsewhere, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: "default",
+      through: { kind: "default" },
+      passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip" }],
+    });
   });
 });
 
@@ -267,6 +291,33 @@ describe("the record's page", () => {
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: ${record.device} matches both by MAC and by source range, and the profile ${record.profile} admits by MAC.`);
+  });
+
+  it("explains unconfigured-MAC ambiguity on the record page when a range-named entry uses a MAC-admitting network", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([stock, { ...stock, id: record.profile, name: "Kids", admitted_sources: [{ network: "onlymac" }] }]),
+      },
+      {
+        method: "GET",
+        path: "/networks",
+        body: page([
+          { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+          { id: "onlymac", name: "OnlyMAC", entries: ["02:aa:bb:cc:dd:99"], system: false },
+        ]),
+      },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: record.profile }]),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: the profile ${record.profile} admits a MAC address that is not listed on another client entry.`);
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

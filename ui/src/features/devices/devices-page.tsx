@@ -36,6 +36,7 @@ export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<DeviceL
   let cursor: string | undefined;
   let total = 0;
   let complete = true;
+  let sawDuplicate = false;
   let range: DeviceList["range"] = undefined;
   let nextCursor: string | null = null;
   for (let i = 0; i < MAX_DEVICE_PAGES; i++) {
@@ -45,7 +46,10 @@ export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<DeviceL
         : client.GET("/api/ui/v1/devices", { signal }),
     );
     for (const d of page.items) {
-      if (!seenKeys.has(d.key)) {
+      if (seenKeys.has(d.key)) {
+        // Offset pagination over changing last-seen order overlapped: rows may have been skipped.
+        sawDuplicate = true;
+      } else {
         seenKeys.add(d.key);
         items.push(d);
       }
@@ -62,13 +66,16 @@ export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<DeviceL
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
-  if (nextCursor) complete = false;
+  if (nextCursor || sawDuplicate || items.length < total) complete = false;
   return { items, next_cursor: nextCursor, total: Math.max(total, items.length), complete, range };
 }
 
-/** Whether the loaded seen-devices list is only a prefix of core's retained devices (5,000 cap or remaining cursor). */
-export function isDeviceListPartial(data: Pick<DeviceList, "complete" | "next_cursor"> | undefined): boolean {
-  return data !== undefined && (Object.is(data.complete, false) || Boolean(data.next_cursor));
+/** Whether the loaded seen-devices list is incomplete (cap, remaining cursor, overlap, or fewer unique items than total). */
+export function isDeviceListPartial(data: Pick<DeviceList, "complete" | "next_cursor" | "items" | "total"> | undefined): boolean {
+  return (
+    data !== undefined &&
+    (Object.is(data.complete, false) || Boolean(data.next_cursor) || (typeof data.total === "number" && data.items.length < data.total))
+  );
 }
 
 /** The devices the edges saw in the retained query log (following pages up to core's 5,000-device bound). */
@@ -270,7 +277,7 @@ function DefaultProfile() {
   const next = choice === undefined ? current : choice;
   const changed = choice !== undefined && choice !== current;
   // Who a change of the default reaches: compile clients once and compare current vs next default.
-  const affected = React.useMemo(
+  const defaultImpact = React.useMemo(
     () =>
       changed && devices.data && clients.data
         ? evaluateDefaultChange(current, next, clients.data, devices.data.items, { profiles: profiles.data, networks: networks.data })
@@ -278,6 +285,19 @@ function DefaultProfile() {
     [changed, devices.data, clients.data, current, next, profiles.data, networks.data],
   );
   const partial = isDeviceListPartial(devices.data);
+  const unknownCauseSummary = (() => {
+    if (!defaultImpact || defaultImpact.unknown.length === 0) return "";
+    const causes = new Set<string>();
+    for (const item of defaultImpact.unknown) {
+      for (const a of item.addresses) {
+        const c = a.after.source === "unknown" ? a.after.unknownCause : a.before.unknownCause;
+        if (c === "networks") causes.add("networks are not known yet");
+        else if (c === "profiles") causes.add("profiles are not known yet");
+        else if (c === "address") causes.add("source addresses are not known yet");
+      }
+    }
+    return causes.size > 0 ? [...causes].join("; ") : "admission is not known yet";
+  })();
   const submit = () =>
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, () => {
@@ -307,10 +327,16 @@ function DefaultProfile() {
         {changed && (
           <>
             <ImpactNote
-              unknown={affected === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
+              unknown={defaultImpact === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
               lines={[
-                affected &&
-                  `This changes the profile of ${partial ? "at least " : ""}${affected.length} seen ${affected.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`,
+                defaultImpact &&
+                  (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0
+                    ? `Whether this changes the profile of ${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`
+                    : `This changes the profile of ${partial || defaultImpact.unknown.length > 0 ? "at least " : ""}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`),
+                defaultImpact &&
+                  defaultImpact.changed.length > 0 &&
+                  defaultImpact.unknown.length > 0 &&
+                  `Whether ${partial ? "at least " : ""}${defaultImpact.unknown.length} other seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} also change is not known yet (${unknownCauseSummary}).`,
                 partial && devices.data && `Only the first ${devices.data.items.length} seen devices were loaded from core; more devices in the retained log may also change.`,
                 "Devices a client entry gives a profile keep it.",
                 "Edges use it once they apply the change; an offline edge follows when it reconnects.",

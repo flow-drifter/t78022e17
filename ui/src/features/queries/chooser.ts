@@ -32,10 +32,11 @@ export interface ProfileChoice {
   defaultPassedOver?: "profile_missing" | "not_admitted";
   /**
    * Set when the choice stops at a profile that admits by MAC and the record cannot say whether
-   * the device's MAC is among those admitted (multi-MAC entry with partial admission, or an entry
-   * that owns both MACs and the winning source range at this address).
+   * the device's MAC is among those admitted (multi-MAC entry with partial admission, an entry
+   * that owns both MACs and the winning source range, or a range-named query compatible with an
+   * unconfigured source MAC admitted through a network).
    */
-  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" };
+  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" | "unconfigured_mac" };
 }
 
 export function chooseProfile(
@@ -84,6 +85,11 @@ export function chooseProfile(
         ? namedIdx
         : undefined;
   const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
+  // On the edge (`Clients::log_name`), a query matched by range logs the client's name whether it
+  // arrived with no MAC or with an unconfigured MAC (one owned by no client entry). When no MAC
+  // entry was definitely matched and a range entry covers the address, an unconfigured MAC could
+  // still satisfy a network-based MAC admission rule.
+  const allowUnconfiguredMac = loggedMac === null && macIdx === undefined && winningRange !== undefined;
   const candidateMacs =
     loggedMac !== null
       ? [loggedMac]
@@ -95,7 +101,7 @@ export function chooseProfile(
   const passedOver: PassedOver[] = [];
   const tryEntry = (
     entry: ClientDef,
-  ): { profile: string } | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" } | null => {
+  ): { profile: string } | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" } | null => {
     if (!entry.profile) {
       passedOver.push({ entry: entry.name ?? "", why: "no_profile" });
       return null;
@@ -104,7 +110,10 @@ export function chooseProfile(
       passedOver.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
       return null;
     }
-    const a = admissions.checkCandidateMacs(entry.profile, candidateMacs, parsedIp, macOrRangeAmbiguous);
+    const a = admissions.checkCandidateMacs(entry.profile, candidateMacs, parsedIp, {
+      macPresenceUncertain: macOrRangeAmbiguous,
+      allowUnconfiguredMac,
+    });
     if (a.status === "admitted") return { profile: entry.profile };
     if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
     passedOver.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
@@ -146,7 +155,10 @@ export function chooseProfile(
     if (admissions.isMissing(defaultProfile)) {
       return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "profile_missing" };
     }
-    const a = admissions.checkCandidateMacs(defaultProfile, candidateMacs, parsedIp, macOrRangeAmbiguous);
+    const a = admissions.checkCandidateMacs(defaultProfile, candidateMacs, parsedIp, {
+      macPresenceUncertain: macOrRangeAmbiguous,
+      allowUnconfiguredMac,
+    });
     if (a.status === "admitted") return { profileId: defaultProfile, through: { kind: "default" }, passedOver };
     if (a.status === "depends_on_mac") {
       return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason } };

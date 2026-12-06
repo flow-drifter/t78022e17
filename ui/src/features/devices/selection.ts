@@ -125,13 +125,19 @@ export function canonicalDeviceIps(device: Pick<DeviceIdentity, "key" | "address
 }
 
 export type AdmissionStatus = "admitted" | "denied" | "unknown";
-export type UnknownCause = "profiles" | "networks" | "settings";
+export type UnknownCause = "profiles" | "networks" | "settings" | "address";
 
 export interface SelectionContext {
   profiles?: readonly ProfileDef[];
   networks?: readonly NetworkDef[];
   /** When true, missing `profiles` falls back to allowing assigned profile IDs (for mock/test callers without profile catalog). */
   assumeAdmittedWithoutProfiles?: boolean;
+  /**
+   * When true, missing source IP (`ip === null`) does not match subnet rules (matching core
+   * `logs::protection::configured`). When false (default, for previews), subnet-restricted
+   * admission with no source IP reports `unknown` (`cause: "address"`).
+   */
+  treatMissingAddressAsDenied?: boolean;
 }
 
 const EVERYONE = "everyone";
@@ -152,6 +158,7 @@ export class CompiledAdmissions {
   private readonly networksById: Map<string, NetworkDef> | null;
   private readonly compiled: CompiledClients;
   private readonly assumeWithoutProfiles: boolean;
+  private readonly treatMissingAddressAsDenied: boolean;
   private readonly cache = new Map<string, CompiledProfileAdmission | null>();
 
   constructor(compiled: CompiledClients, ctx?: SelectionContext) {
@@ -159,6 +166,7 @@ export class CompiledAdmissions {
     this.profilesById = ctx?.profiles ? new Map(ctx.profiles.map((p) => [p.id ?? "", p])) : null;
     this.networksById = ctx?.networks ? new Map(ctx.networks.map((n) => [n.id, n])) : null;
     this.assumeWithoutProfiles = ctx?.assumeAdmittedWithoutProfiles === true;
+    this.treatMissingAddressAsDenied = ctx?.treatMissingAddressAsDenied === true;
   }
 
   /** Whether `profileId` is known to exist and admit no sources at all (e.g. `admitted_sources: []`). */
@@ -174,8 +182,8 @@ export class CompiledAdmissions {
     return this.getRule(profileId) === null;
   }
 
-  /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies. */
-  check(profileId: string | null | undefined, mac: string | null, ip: ParsedIp | null): { status: AdmissionStatus; cause?: "profiles" | "networks" } {
+  /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies or missing address. */
+  check(profileId: string | null | undefined, mac: string | null, ip: ParsedIp | null): { status: AdmissionStatus; cause?: "profiles" | "networks" | "address" } {
     if (!profileId) return { status: "denied" };
     if (!this.profilesById) {
       return this.assumeWithoutProfiles ? { status: "admitted" } : { status: "unknown", cause: "profiles" };
@@ -191,6 +199,8 @@ export class CompiledAdmissions {
       }
     } else if (rule.admitsAllV4 && rule.admitsAllV6) {
       return { status: "admitted" };
+    } else if (!this.treatMissingAddressAsDenied && rule.ranges.length > 0) {
+      return { status: "unknown", cause: "address" };
     }
     if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
     return { status: "denied" };
@@ -198,15 +208,15 @@ export class CompiledAdmissions {
 
   /**
    * Checks admission when the exact device MAC is unknown and only a candidate set `macs` is known
-   * (e.g. a query record naming a multi-MAC client entry or an entry that matches by MAC or range).
-   * Returns `"depends_on_mac"` with the cause when admission depends on MAC identity/presence.
+   * (e.g. a query record naming a multi-MAC client entry, an entry matching by MAC or range, or a
+   * range-named query compatible with an unconfigured MAC admitted via a network).
    */
   checkCandidateMacs(
     profileId: string | null | undefined,
     macs: readonly string[],
     ip: ParsedIp | null,
-    macPresenceUncertain = false,
-  ): { status: "admitted" | "denied" | "unknown" } | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" } {
+    opts: { macPresenceUncertain?: boolean; allowUnconfiguredMac?: boolean } = {},
+  ): { status: "admitted" | "denied" | "unknown" } | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" } {
     if (!profileId) return { status: "denied" };
     if (!this.profilesById) {
       return this.assumeWithoutProfiles ? { status: "admitted" } : { status: "unknown" };
@@ -222,9 +232,16 @@ export class CompiledAdmissions {
     if (macs.length > 0) {
       const hits = macs.filter((m) => rule.macs.has(m)).length;
       if (hits > 0) {
-        if (macPresenceUncertain) return { status: "depends_on_mac", reason: "mac_or_range" };
+        if (opts.macPresenceUncertain) return { status: "depends_on_mac", reason: "mac_or_range" };
         if (hits === macs.length) return { status: "admitted" };
         return { status: "depends_on_mac", reason: "partial_macs" };
+      }
+    }
+    if (opts.allowUnconfiguredMac && rule.macs.size > 0) {
+      for (const admittedMac of rule.macs) {
+        if (!this.compiled.macOwner.has(admittedMac)) {
+          return { status: "depends_on_mac", reason: "unconfigured_mac" };
+        }
       }
     }
     if (rule.hasUnknownNetworks) return { status: "unknown" };
@@ -470,6 +487,30 @@ export function clientEntryFor(
 }
 
 /**
+ * Core's `configured` answer worked out at `(mac, last_ip)` from precompiled client and admission
+ * tables. Matches core `logs::protection::configured` (`client: null` on `default` and `none`).
+ */
+export function configuredForCompiled(
+  device: DeviceIdentity,
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  defaultProfile: string | null,
+): SeenDevice["configured"] {
+  const out = evaluateAt(compiled, admissions, deviceMac(device), lastIpOf(device), defaultProfile);
+  if (out.source === "client" && out.profileClient) {
+    return {
+      profile: out.profileId,
+      reason: out.profileClient.matchedBy === "mac" ? "client_mac" : "client_range",
+      client: out.profileClient.entry.name ?? null,
+    };
+  }
+  if (out.source === "default") {
+    return { profile: out.profileId, reason: "default", client: null };
+  }
+  return { profile: null, reason: "none", client: null };
+}
+
+/**
  * Core's `configured` answer worked out at `(mac, last_ip)` from the client list, default profile
  * and optional admission context. Matches core `logs::protection::configured` (`client: null` on
  * `default` and `none`).
@@ -485,17 +526,7 @@ export function configuredSelection(
     ...ctx,
     // Mock/demo stand-in for core: if a test did not stub `/profiles`, allow configured IDs rather than failing the mock.
     assumeAdmittedWithoutProfiles: ctx?.profiles === undefined,
+    treatMissingAddressAsDenied: true,
   });
-  const out = evaluateAt(compiled, admissions, deviceMac(device), lastIpOf(device), defaultProfile);
-  if (out.source === "client" && out.profileClient) {
-    return {
-      profile: out.profileId,
-      reason: out.profileClient.matchedBy === "mac" ? "client_mac" : "client_range",
-      client: out.profileClient.entry.name ?? null,
-    };
-  }
-  if (out.source === "default") {
-    return { profile: out.profileId, reason: "default", client: null };
-  }
-  return { profile: null, reason: "none", client: null };
+  return configuredForCompiled(device, compiled, admissions, defaultProfile);
 }

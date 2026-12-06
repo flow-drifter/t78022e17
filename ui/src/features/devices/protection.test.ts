@@ -615,6 +615,59 @@ describe("client draft impact preview (edge selection rules)", () => {
     for (const d of batch) {
       expect(map.get(d.key)).toEqual(protectionFor(d, [namedOnly], profs, "default", localNets));
     }
-    expect(evaluateDefaultChange(null, "default", [namedOnly], batch, localCtx).map((c) => c.device.key)).toEqual(["192.168.1.20", "named-only"]);
+    expect(evaluateDefaultChange(null, "default", [namedOnly], batch, localCtx).changed.map((c) => c.device.key)).toEqual(["192.168.1.20", "named-only"]);
+  });
+
+  it("distinguishes missing-IP uncertainty for subnet-restricted admission, unread-network default changes, and permanently shadowed prefixes", () => {
+    const mac = "02:aa:bb:cc:dd:01";
+    const subnetVip: ProfileDef = { id: "vip", admitted_sources: [{ network: "office" }] };
+    const macVip: ProfileDef = { id: "mac-vip", admitted_sources: [{ network: "onlymac" }] };
+    const localNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "office", name: "Office", entries: ["10.0.0.0/8"], system: false },
+      { id: "onlymac", name: "OnlyMAC", entries: [mac], system: false },
+    ];
+    const localProfs: ProfileDef[] = [{ id: "default" }, subnetVip, macVip, { id: "deny-all", admitted_sources: [] }];
+
+    // 1) Missing IP on a MAC-matched device against subnet-restricted admission is unknown(address),
+    //    whereas known IPs resolve definitively and direct MAC admission needs no IP.
+    const macClient = client("tablet", { macs: [mac], profile: "vip", position: 0 });
+    const unseen = device("tablet", { mac, addresses: [] });
+    const draftSubnet = evaluateClientDraft(macClient, macClient, [macClient], [unseen], "default", { profiles: localProfs, networks: localNets });
+    expect(draftSubnet.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "unknown", unknownCause: "address", unknownProfile: "vip" });
+    const atInside = evaluateClientDraft(macClient, macClient, [macClient], [device("tablet", { mac, addresses: ["10.1.2.3"] })], "default", { profiles: localProfs, networks: localNets });
+    expect(atInside.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "client", profileId: "vip" });
+    const atOutside = evaluateClientDraft(macClient, macClient, [macClient], [device("tablet", { mac, addresses: ["192.0.2.5"] })], "default", { profiles: localProfs, networks: localNets });
+    expect(atOutside.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "default", profileId: "default" });
+    const draftDirectMac = evaluateClientDraft({ ...macClient, profile: "mac-vip" }, macClient, [macClient], [unseen], "default", { profiles: localProfs, networks: localNets });
+    expect(draftDirectMac.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "client", profileId: "mac-vip" });
+
+    // 2) evaluateDefaultChange reports uncertainty in `unknown` when admission networks have not loaded yet,
+    //    rather than falsely returning zero affected devices.
+    const lan = client("lan", { source_ips: ["10.0.0.0/8"], profile: "mac-vip", position: 0 });
+    const host = device("10.0.0.6", { addresses: ["10.0.0.6"] });
+    const beforeNets = evaluateDefaultChange("default", null, [lan], [host], { profiles: localProfs });
+    expect(beforeNets.changed).toHaveLength(0);
+    expect(beforeNets.unknown.map((x) => x.device.key)).toEqual(["10.0.0.6"]);
+    const afterNets = evaluateDefaultChange("default", null, [lan], [host], { profiles: localProfs, networks: localNets });
+    expect(afterNets.changed.map((x) => x.device.key)).toEqual(["10.0.0.6"]);
+    expect(afterNets.unknown).toHaveLength(0);
+
+    // 3) Permanently shadowed sole prefix vs entry with an additional unowned prefix, and otherNamedCount on unchanged siblings.
+    const first = client("first", { source_ips: ["10.0.0.0/8"], profile: "default", position: 0 });
+    const second = client("second", { source_ips: ["10.0.0.0/8"], profile: "kids", position: 1 });
+    const perm = evaluateClientDraft(second, second, [first, second], [host], "default", { profiles: [...localProfs, { id: "kids" }], networks: localNets });
+    expect(perm.ownedMatchers).toBe(0);
+    expect(perm.permanentlyShadowed).toBe(true);
+    const partialOwned = evaluateClientDraft({ ...second, source_ips: ["10.0.0.0/8", "172.16.0.0/16"] }, second, [first, second], [host], "default", { profiles: [...localProfs, { id: "kids" }], networks: localNets });
+    expect(partialOwned.ownedMatchers).toBe(1);
+    expect(partialOwned.permanentlyShadowed).toBe(false);
+
+    const shared = client("shared", { source_ips: ["10.0.0.0/8"], profile: null, position: 0 });
+    const d1 = device("10.0.0.1", { addresses: ["10.0.0.1"] });
+    const d2 = device("10.0.0.2", { addresses: ["10.0.0.2"] });
+    const unchangedEval = evaluateEntryChangeWithSubject(shared, { ...shared, profile: "deny-all" }, [shared], [d1, d2], "default", { profiles: localProfs, networks: localNets }, d1);
+    expect(unchangedEval.changes).toEqual([]);
+    expect(unchangedEval.otherNamedCount).toBe(1);
   });
 });

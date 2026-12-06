@@ -11,6 +11,7 @@ import { renderApp } from "@/test/render";
 import { protectionAnswer } from "@/test/devices";
 import { W5 } from "@/test/core-w5";
 import { clearFollows } from "@/features/rollout/follow";
+import { fetchAllSeenDevices, isDeviceListPartial } from "./devices-page";
 
 const T = { timeout: 8000 };
 // A followed change is kept across pages: not across tests.
@@ -636,7 +637,7 @@ describe("clients and the default profile", () => {
     expect(within(prot2).queryByLabelText(/Profile assigned by the client entry office/)).toBeNull();
   });
 
-  it("shows indirect admission loss when narrowing or deleting a client referenced by admitted_sources, and accurate broader-range delete copy", async () => {
+  it("shows indirect admission loss when narrowing a referenced client, blocks deleting it with referencing profiles, and shows accurate broader-range delete copy", async () => {
     const user = userEvent.setup();
     const vip = { ...DEFAULT, id: "vip", name: "VIP", admitted_sources: [{ client: "staff-net" }] };
     const staffNet = { name: "staff-net", macs: [], source_ips: ["192.168.0.0/16"], profile: null, tags: [], position: 0 };
@@ -665,10 +666,14 @@ describe("clients and the default profile", () => {
         ),
       T,
     );
+    // Deleting a client named in a profile's admitted_sources is refused by core (unknown_client):
+    // show the referencing profile(s) and do not promise a rollout or offer a destructive confirm button.
     await user.click(within(form).getByRole("button", { name: "Delete client" }));
-    const staffDialog = await screen.findByRole("alertdialog", { name: "Delete the client entry staff-net?" }, T);
-    expect(staffDialog).toHaveTextContent("alice-laptop");
-    expect(staffDialog).toHaveTextContent("goes from profile vip (from alice-laptop) to the default profile (default)");
+    const staffDialog = await screen.findByRole("alertdialog", { name: "The client entry staff-net is in use and cannot be deleted yet" }, T);
+    expect(staffDialog).toHaveTextContent("Core refuses to delete a client entry that profiles still name in their admitted sources.");
+    expect(within(staffDialog).getByRole("link", { name: "VIP" })).toHaveAttribute("href", "/profiles/vip");
+    expect(within(staffDialog).queryByRole("button", { name: "Delete client" })).toBeNull();
+    expect(staffDialog).not.toHaveTextContent(/Once edges apply the change/);
     view1.unmount();
 
     // Deleting narrow with a broader eligible range (broad) says affected devices move to another matching client entry.
@@ -815,7 +820,8 @@ describe("clients and the default profile", () => {
     );
     edit.unmount();
 
-    // 2) Shadowed-only draft shows effective protection of the shadowed device and avoids claiming "Their queries get p1".
+    // 2) Shadowed-only draft: a sole duplicate prefix (192.168.1.0/24) is permanently shadowed, whereas a broader
+    //    prefix (192.168.0.0/16) shows shadowed effective protection on office-pc and applies to other future devices.
     renderApp("/new/client");
     const newForm = await screen.findByRole("form", { name: "New client" }, T);
     await user.type(within(newForm).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
@@ -828,8 +834,170 @@ describe("clients and the default profile", () => {
         ),
       T,
     );
+    expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent("Because earlier entries own all of its MACs and source ranges, its profile assignment does not take effect for any device.");
+    expect(newForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("Their queries get the profile p1.");
+
+    await user.click(within(newForm).getByRole("button", { name: "Remove 192.168.1.0/24" }));
+    await user.type(within(newForm).getByLabelText("Source ranges"), "192.168.0.0/16{Enter}");
+    await waitFor(
+      () =>
+        expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "1 matching device is matched by another entry's more specific source range, which takes precedence: office-pc. Shadowed effective protection: office-pc gets profile default (from narrow).",
+        ),
+      T,
+    );
     expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent("Other devices this entry reaches get the profile p1.");
     expect(newForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("Their queries get the profile p1.");
+  });
+
+  it("carries core's first configured MAC for an unseen named device, marks overlapping offset pages incomplete, and distinguishes shadowed sole prefix, unchanged siblings, and unread default-change networks", async () => {
+    const user = userEvent.setup();
+    const mac = "02:aa:bb:cc:dd:01";
+    const macVip = { ...DEFAULT, id: "vip", name: "VIP", admitted_sources: [{ network: "onlymac" }] };
+    const subnetVip = { ...DEFAULT, id: "office-vip", name: "OfficeVIP", admitted_sources: [{ network: "office" }] };
+    const denyAll = { ...DEFAULT, id: "deny-all", name: "DenyAll", admitted_sources: [] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "onlymac", name: "OnlyMAC", entries: [mac], system: false },
+      { id: "office", name: "Office", entries: ["10.0.0.0/8"], system: false },
+    ];
+
+    // 1) Named device with no retained log rows receives core's first configured MAC as subject identity:
+    //    assigning mac-admitting VIP applies cleanly, while subnet-restricted OfficeVIP reports missing-IP uncertainty.
+    const laptop = { name: "laptop", macs: [mac], source_ips: [], profile: null, tags: [], position: 0 };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [laptop], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macVip, subnetVip], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/laptop/protection",
+        body: {
+          device: "laptop",
+          client: "laptop",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const v1 = renderApp("/devices/laptop");
+    const laptopSelect = await screen.findByLabelText("Profile assigned by the client entry laptop", undefined, T);
+    await user.click(laptopSelect);
+    await user.click(await screen.findByRole("option", { name: "VIP (vip)" }));
+    await waitFor(() => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("This device goes from the default profile (default) to profile vip."), T);
+    await user.click(laptopSelect);
+    await user.click(await screen.findByRole("option", { name: "OfficeVIP (office-vip)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "whether office-vip admits this device depends on its source address, which is not known yet",
+        ),
+      T,
+    );
+    v1.unmount();
+
+    // 2) Overlapping offset pages with live last-seen reorder mark the combined list incomplete,
+    //    and device-page qualifies absence rather than claiming "Not in the retained query log".
+    const h = (key: string) => ({ key, mac: null, macs: [], addresses: [key], name: null, ptr: null, dhcp_name: null, client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 1, blocked: 0, configured: { profile: "default", reason: "default", client: null } });
+    const [a, b] = ["10.0.0.1", "10.0.0.2"].map(h);
+    core([
+      {
+        method: "GET",
+        path: "/devices",
+        body: (c: Call) =>
+          c.query.get("cursor")
+            ? { items: [b], total: 3, next_cursor: null, complete: true }
+            : { items: [a, b], total: 3, next_cursor: "o2", complete: true },
+      },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+    ]);
+    const reordered = await fetchAllSeenDevices();
+    expect(reordered.items.map((d) => d.key)).toEqual(["10.0.0.1", "10.0.0.2"]);
+    expect(isDeviceListPartial(reordered)).toBe(true);
+    const v2 = renderApp("/devices/10.0.0.3");
+    expect(await screen.findByText("Not in the loaded seen-device list", undefined, T)).toBeInTheDocument();
+    expect(screen.queryByText("Not in the retained query log")).toBeNull();
+    v2.unmount();
+
+    // 3) Permanently shadowed sole prefix does not claim future applicability or "Before this change: old";
+    //    unchanged named sibling on ChangeProfile says "No other seen device changes protection" instead of "names no other seen device".
+    const first = { name: "first", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: "default", tags: [] };
+    const second = { name: "second", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "p1", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [a, b], next_cursor: null, total: 2, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [first, second], next_cursor: null } },
+      { method: "GET", path: "/clients/second", body: second },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, denyAll], next_cursor: null } },
+    ]);
+    const v3 = renderApp("/clients/second");
+    const secForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(secForm).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(
+      () =>
+        expect(secForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot match any device unless the list order or earlier entries change.",
+        ),
+      T,
+    );
+    expect(secForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("It still applies to a device that matches later");
+    expect(secForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("Before this change: p1");
+    v3.unmount();
+
+    const shared = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: null, tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [a, b], next_cursor: null, total: 2, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [shared], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, denyAll], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/10.0.0.1/protection",
+        body: {
+          device: "10.0.0.1",
+          client: "lan",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const v4 = renderApp("/devices/10.0.0.1");
+    await user.click(await screen.findByLabelText("Profile assigned by the client entry lan", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "DenyAll (deny-all)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "No other seen device changes protection (the entry lan also names 1 other seen device, whose protection stays the same).",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("The entry lan names no other seen device.");
+    v4.unmount();
+
+    // 4) Unread admission networks on DefaultProfile change report uncertainty instead of 0 affected devices.
+    const lanVip = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: "vip", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [a], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [lanVip], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macVip], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Whether this changes the profile of 1 seen device is not known yet (networks are not known yet).",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("0 seen devices");
   });
 
   it("reorders the list, which decides which entry wins", async () => {

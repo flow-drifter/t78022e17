@@ -95,6 +95,55 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(prot.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
   });
 
+  it("compiles demo clients once per /devices read, updates named-device MAC identity after edit, honors first-owner ties, and refuses deleting referenced clients", () => {
+    // 1) Compiles client ranges once per GET /devices response (not once per device).
+    const s1 = seed({ ...wave5, ...core });
+    let rangeReads = 0;
+    s1.clients = [
+      {
+        name: "lan",
+        macs: [],
+        get source_ips() {
+          rangeReads += 1;
+          return ["10.0.0.0/8"];
+        },
+        tags: [],
+        profile: "default",
+      },
+    ];
+    const listRes = handle(s1, "GET", "/devices", new URLSearchParams(), undefined);
+    expect(listRes.status).toBe(200);
+    expect(s1.devices.length).toBeGreaterThan(1);
+    expect(rangeReads).toBe(1);
+
+    // 2) Editing emma-tablet's only MAC derives its updated MAC identity and configured assignment (matching core).
+    const s2 = seed({ ...wave5, ...core });
+    const newMac = "02:aa:bb:cc:dd:01";
+    const tablet = s2.clients.find((c) => c.name === "emma-tablet")!;
+    expect(handle(s2, "PUT", "/clients/emma-tablet", new URLSearchParams(), { ...tablet, macs: [newMac] }).status).toBe(200);
+    const devsAfterEdit = (handle(s2, "GET", "/devices", new URLSearchParams(), undefined).body as { items: { key: string; mac: string | null; macs: string[]; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
+    const emma = devsAfterEdit.find((d) => d.key === "emma-tablet");
+    expect(emma?.mac).toBe(newMac);
+    expect(emma?.macs).toEqual([newMac]);
+    expect(emma?.configured).toEqual({ profile: "kids", reason: "client_mac", client: "emma-tablet" });
+
+    // 3) First-owner MAC tie: adding an earlier client with the same MAC wins over emma-tablet.
+    s2.clients.unshift({ name: "earlier-owner", macs: [newMac], source_ips: [], profile: "default", tags: [], position: 0 });
+    const devsTied = (handle(s2, "GET", "/devices", new URLSearchParams(), undefined).body as { items: { key: string; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
+    const emmaTied = devsTied.find((d) => d.key === "emma-tablet");
+    expect(emmaTied?.client).toBe("earlier-owner");
+    expect(emmaTied?.configured).toEqual({ profile: "default", reason: "client_mac", client: "earlier-owner" });
+
+    // 4) Deleting or renaming a client referenced in a profile's admitted_sources fails with 422 unknown_client.
+    s2.profiles.push({ ...s2.profiles[0]!, id: "vip", name: "VIP", admitted_sources: [{ client: "emma-tablet" }] });
+    const delRefused = handle(s2, "DELETE", "/clients/emma-tablet", new URLSearchParams(), undefined);
+    expect(delRefused.status).toBe(422);
+    expect(delRefused.body).toMatchObject({ error: { issues: [{ code: "unknown_client", id: "vip" }] } });
+    const renameRefused = handle(s2, "PUT", "/clients/emma-tablet", new URLSearchParams(), { ...tablet, name: "renamed-tablet", macs: [newMac] });
+    expect(renameRefused.status).toBe(422);
+    expect(renameRefused.body).toMatchObject({ error: { issues: [{ code: "unknown_client", id: "vip" }] } });
+  });
+
   it("renames the seeded trust store with its own certificates", () => {
     const request = demo();
     const store = request("GET", "/trust-stores/home-ca").body as { id: string; pem: string; certificates: unknown[] };

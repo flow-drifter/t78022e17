@@ -2,7 +2,7 @@
 // state, applies the changes the validated journeys make (clients, the default profile, profiles, a
 // bundle's feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
-import type { BundleDef, ClientDef, LogRecord, NetworkDef } from "../src/api/types";
+import type { BundleDef, ClientDef, LogRecord, NetworkDef, SeenDevice } from "../src/api/types";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
 import { withNetworks } from "./networks";
@@ -12,11 +12,122 @@ import { withSession } from "./session";
 import { withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
-import { deviceAnswers } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
-import { clientEntryFor, configuredSelection } from "../src/features/devices/selection";
+import { normalizeMac, normalizeMacKey, parseIpExact } from "../src/lib/net";
+import { CompiledAdmissions, compileClients, configuredForCompiled, namingForCompiled } from "../src/features/devices/selection";
 
-const { configuredFor, protectionAnswer, reachAnswer } = deviceAnswers(clientEntryFor, configuredSelection);
+const MAX_DEVICE_MACS = 16;
+
+/**
+ * Compiles the demo's client list and profile admissions once per request and derives each seen
+ * device's current MAC identity, owning client, and `configured` selection the way core does
+ * (`logs/query.rs` + `logs/protection.rs`).
+ */
+function buildDemoDeviceSnapshot(s: DemoState) {
+  const builtInNets = (s.fixtures["/networks"] as { items?: NetworkDef[] } | undefined)?.items ?? [];
+  const compiled = compileClients(s.clients);
+  const admissions = new CompiledAdmissions(compiled, {
+    profiles: s.profiles,
+    networks: [...builtInNets, ...s.networks],
+    treatMissingAddressAsDenied: true,
+  });
+  const clientByName = new Map<string, ClientDef>();
+  for (const c of s.clients) {
+    const n = c.name ?? "";
+    if (n && !clientByName.has(n)) clientByName.set(n, c);
+  }
+  const items: SeenDevice[] = s.devices.map((d) => {
+    const keyMac = normalizeMacKey(d.key);
+    const byAddress = parseIpExact(d.key) !== null;
+    let macs: string[];
+    let mac: string | null;
+    if (keyMac) {
+      macs = [keyMac];
+      mac = keyMac;
+    } else if (byAddress) {
+      macs = d.macs;
+      mac = null;
+    } else {
+      // Client-named device: authoritative MACs come from the current client entry of that name.
+      const named = clientByName.get(d.key);
+      const seen = new Set<string>();
+      macs = [];
+      for (const raw of named?.macs ?? []) {
+        const norm = normalizeMac(raw);
+        if (norm && !seen.has(norm) && macs.length < MAX_DEVICE_MACS) {
+          seen.add(norm);
+          macs.push(norm);
+        }
+      }
+      mac = macs[0] ?? null;
+    }
+    const identity = { key: d.key, mac, addresses: d.addresses };
+    const owner = namingForCompiled(identity, compiled);
+    const configured = configuredForCompiled(identity, compiled, admissions, s.defaultProfile);
+    return {
+      ...d,
+      mac,
+      macs,
+      client: owner?.entry.name ?? null,
+      name: keyMac || byAddress ? d.name : (owner?.entry.name ?? null),
+      configured,
+    };
+  });
+  return { compiled, admissions, clientByName, items };
+}
+
+function demoProtectionAnswer(s: DemoState, path: string): unknown {
+  const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
+  if (!m) return undefined;
+  const key = decodeURIComponent(m[1]);
+  const { compiled, admissions, clientByName, items } = buildDemoDeviceSnapshot(s);
+  const d = items.find((x) => x.key === key);
+  let subject: Pick<SeenDevice, "key" | "mac" | "addresses">;
+  if (d) {
+    subject = d;
+  } else {
+    const keyMac = normalizeMacKey(key);
+    const named = !keyMac && parseIpExact(key) === null ? clientByName.get(key) : undefined;
+    const firstMac = named?.macs?.[0] ? normalizeMac(named.macs[0]) : null;
+    subject = { key, mac: keyMac ?? firstMac, addresses: parseIpExact(key) ? [key] : [] };
+  }
+  const configured = d ? d.configured : configuredForCompiled(subject, compiled, admissions, s.defaultProfile);
+  const namingClient = namingForCompiled(subject, compiled)?.entry.name ?? null;
+  const to = new Date().toISOString();
+  const from = new Date(Date.now() - 86_400_000).toISOString();
+  return {
+    device: key,
+    client: namingClient ?? configured.client ?? null,
+    configured,
+    observed:
+      d && d.queries > 0
+        ? [{ profile: configured.profile ?? null, selected: configured.reason === "none" ? null : configured.reason, edge: d.edge ?? "", listener: "plain-53", queries: d.queries, last_seen: d.last_seen ?? to }]
+        : [],
+    complete: true,
+    range: { from, to, step_s: 86_400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+  };
+}
+
+function demoReachAnswer(s: DemoState, path: string): unknown {
+  const m = /^\/profiles\/([^/]+)\/reach$/.exec(path);
+  if (!m) return undefined;
+  const id = decodeURIComponent(m[1]);
+  const { items } = buildDemoDeviceSnapshot(s);
+  const mine = items.filter((d) => d.configured.profile === id && d.queries > 0);
+  const by_reason: Record<string, number> = {};
+  for (const d of mine) by_reason[d.configured.reason] = (by_reason[d.configured.reason] ?? 0) + 1;
+  const to = new Date().toISOString();
+  return {
+    profile: id,
+    devices: mine.map((d) => ({ device: d.key, selected: d.configured.reason, queries: d.queries, last_seen: d.last_seen ?? to })),
+    by_reason,
+    devices_total: mine.length,
+    complete: true,
+    clients: s.clients.filter((c) => c.profile === id).map((c) => c.name ?? ""),
+    is_default: s.defaultProfile === id,
+    range: { from: new Date(Date.now() - 86_400_000).toISOString(), to, step_s: 86_400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+  };
+}
 
 export interface Answer {
   status: number;
@@ -359,25 +470,13 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const c = s.clients.find((x) => x.name === seg[1]);
       return c ? ok(c) : notFound("client");
     }
-    // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
-    const builtInNets = (s.fixtures["/networks"] as { items?: NetworkDef[] } | undefined)?.items ?? [];
-    const baseLookup = (p: string): unknown =>
-      p === "/clients"
-        ? { items: s.clients }
-        : p === "/settings"
-          ? { settings: { default_profile: s.defaultProfile } }
-          : p === "/profiles"
-            ? { items: s.profiles }
-            : p === "/networks"
-              ? { items: [...builtInNets, ...s.networks] }
-              : undefined;
-    const devicesWithConfigured = () => s.devices.map((d) => ({ ...d, configured: configuredFor(d, baseLookup) }));
-    const lookup = (p: string): unknown => (p === "/devices" ? { items: devicesWithConfigured() } : baseLookup(p));
+    // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4),
+    // compiled once per response from current client and admission data.
     if (path === "/devices") {
-      const items = devicesWithConfigured();
+      const { items } = buildDemoDeviceSnapshot(s);
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
-    const protection = protectionAnswer(path, lookup) ?? reachAnswer(path, lookup);
+    const protection = demoProtectionAnswer(s, path) ?? demoReachAnswer(s, path);
     if (protection !== undefined) return ok(protection);
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
@@ -478,15 +577,57 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     }
     const i = s.clients.findIndex((c) => c.name === seg[1]);
     if (i < 0) return notFound("client");
+    const referencingProfiles = (name: string) =>
+      s.profiles.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === name));
     if (method === "PUT") {
+      if (def.name && def.name !== seg[1]) {
+        const refs = referencingProfiles(seg[1]);
+        if (refs.length > 0) {
+          return {
+            status: 422,
+            body: {
+              error: {
+                code: "validation",
+                message: "validation failed",
+                issues: refs.map((p) => ({
+                  severity: "error",
+                  entity: "profile",
+                  id: p.id,
+                  field: "admitted_sources",
+                  code: "unknown_client",
+                  message: `no client entry "${seg[1]}"`,
+                })),
+              },
+            },
+          };
+        }
+      }
       s.clients[i] = { ...def, position: s.clients[i].position };
-      for (const d of s.devices) if (d.client === seg[1]) d.client = def.name ?? d.client;
       publishConfig(s, now);
       return ok({ id: def.name, entity: s.clients[i], warnings: [] });
     }
     if (method === "DELETE") {
+      const refs = referencingProfiles(seg[1]);
+      if (refs.length > 0) {
+        return {
+          status: 422,
+          body: {
+            error: {
+              code: "validation",
+              message: "validation failed",
+              issues: refs.map((p) => ({
+                severity: "error",
+                entity: "profile",
+                id: p.id,
+                field: "admitted_sources",
+                code: "unknown_client",
+                message: `no client entry "${seg[1]}"`,
+              })),
+            },
+          },
+        };
+      }
       s.clients.splice(i, 1);
-      for (const d of s.devices) if (d.client === seg[1]) d.client = null;
       publishConfig(s, now);
       return ok({ id: seg[1], entity: null, warnings: [] });
     }

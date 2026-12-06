@@ -316,12 +316,30 @@ export interface ClientDraftImpact {
   unknown: DraftUnknownDevice[];
   /** Number of valid MACs and complete, valid source ranges on the draft. */
   validMatchers: number;
+  /** Number of MACs and canonical prefixes actually owned by `draft` in the compiled list (0 when all are owned earlier). */
+  ownedMatchers: number;
+  /** True when `draft` has valid matchers, yet earlier entries permanently own every MAC and canonical prefix it lists. */
+  permanentlyShadowed: boolean;
+  /** Number of MACs and canonical prefixes owned by `saved` prior to this edit (0 when previously permanently shadowed). */
+  savedOwnedMatchers: number;
   /** Known admission status of `draft.profile` itself (e.g. `denies_all` for empty `admitted_sources: []`, or `unknown` when unread). */
   draftProfileStatus: ProfileStatus;
   /** Known admission status of `saved?.profile` against the pre-edit configuration. */
   savedProfileStatus: ProfileStatus;
   /** Known status of `defaultProfile` (distinguishing `none`, `denies_all`, `missing`, and `unknown` when settings/profiles/networks are unread). */
   defaultProfileStatus: ProfileStatus;
+}
+
+function countOwnedMatchers(compiled: CompiledClients, index: number): number {
+  if (index < 0) return 0;
+  let count = 0;
+  for (const owner of compiled.macOwner.values()) {
+    if (owner === index) count += 1;
+  }
+  for (const r of compiled.ranges) {
+    if (r.index === index) count += 1;
+  }
+  return count;
 }
 
 function summarizeProfileStatus(
@@ -337,7 +355,9 @@ function summarizeProfileStatus(
   if (admissions.deniesAll(profileId)) return { kind: "denies_all" };
   const probe = admissions.check(profileId, null, null);
   if (probe.status === "admitted") return { kind: "admitted_all" };
-  if (probe.status === "unknown") return { kind: "unknown", cause: probe.cause ?? "profiles" };
+  if (probe.status === "unknown") {
+    return probe.cause === "address" ? { kind: "conditional" } : { kind: "unknown", cause: probe.cause ?? "profiles" };
+  }
   return { kind: "conditional" };
 }
 
@@ -374,6 +394,9 @@ export function evaluateClientDraft(
     if (net) draftRanges.push(net);
   }
   const validMatchers = draftMacs.size + draftRanges.length;
+  const ownedMatchers = countOwnedMatchers(afterCompiled, draftIndex);
+  const permanentlyShadowed = validMatchers > 0 && ownedMatchers === 0;
+  const savedOwnedMatchers = countOwnedMatchers(beforeCompiled, savedIndex);
 
   const draftProfileStatus = summarizeProfileStatus(draft.profile ?? null, afterAdmissions);
   const savedProfileStatus = summarizeProfileStatus(saved?.profile ?? null, beforeAdmissions);
@@ -387,7 +410,22 @@ export function evaluateClientDraft(
   const unknown: DraftUnknownDevice[] = [];
 
   if (validMatchers === 0 && saved === undefined) {
-    return { draftIndex, named, profileOnly, lost, indirect, shadowed, unknown, validMatchers, draftProfileStatus, savedProfileStatus, defaultProfileStatus };
+    return {
+      draftIndex,
+      named,
+      profileOnly,
+      lost,
+      indirect,
+      shadowed,
+      unknown,
+      validMatchers,
+      ownedMatchers,
+      permanentlyShadowed,
+      savedOwnedMatchers,
+      draftProfileStatus,
+      savedProfileStatus,
+      defaultProfileStatus,
+    };
   }
 
   for (const device of devices) {
@@ -486,7 +524,22 @@ export function evaluateClientDraft(
     if (unknownSlots.length > 0) unknown.push({ device, addresses: unknownSlots });
   }
 
-  return { draftIndex, named, profileOnly, lost, indirect, shadowed, unknown, validMatchers, draftProfileStatus, savedProfileStatus, defaultProfileStatus };
+  return {
+    draftIndex,
+    named,
+    profileOnly,
+    lost,
+    indirect,
+    shadowed,
+    unknown,
+    validMatchers,
+    ownedMatchers,
+    permanentlyShadowed,
+    savedOwnedMatchers,
+    draftProfileStatus,
+    savedProfileStatus,
+    defaultProfileStatus,
+  };
 }
 
 export interface EntryAddressChange {
@@ -505,6 +558,8 @@ export interface EntryChangeEvaluation {
   changes: EntryDeviceChange[];
   /** Every canonical address transition for the focus device (including unchanged addresses). */
   subject?: EntryAddressChange[];
+  /** Seen devices (excluding `subjectDevice`) currently named by `saved`, whether or not their profile changes. */
+  otherNamedCount: number;
 }
 
 export function outcomeChanged(before: SelectionOutcome, after: SelectionOutcome): boolean {
@@ -560,11 +615,14 @@ export function evaluateEntryChangeWithSubject(
   const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
   const changes: EntryDeviceChange[] = [];
   let subject: EntryAddressChange[] | undefined;
+  let otherNamedCount = 0;
 
   for (const device of devices) {
     const allSlots = evaluateDeviceSlots(device, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
     if (subjectDevice && device.key === subjectDevice.key) {
       subject = allSlots;
+    } else if (allSlots.some((s) => s.before.naming?.entry.name === saved.name)) {
+      otherNamedCount += 1;
     }
     const addrChanges = allSlots.filter(({ before, after }) =>
       next === null
@@ -584,7 +642,7 @@ export function evaluateEntryChangeWithSubject(
   if (subjectDevice && subject === undefined) {
     subject = evaluateDeviceSlots(subjectDevice, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
   }
-  return { changes, subject };
+  return { changes, subject, otherNamedCount };
 }
 
 /**
@@ -603,9 +661,17 @@ export function evaluateEntryChange(
   return evaluateEntryChangeWithSubject(saved, next, clients, devices, defaultProfile, ctx).changes;
 }
 
+export interface DefaultChangeImpact {
+  /** Seen devices whose effective protection definitely changes when the default profile changes. */
+  changed: EntryDeviceChange[];
+  /** Seen devices whose admission/fallback depends on unread profiles, networks, or missing addresses. */
+  unknown: EntryDeviceChange[];
+}
+
 /**
- * Computes which seen devices change protection when the default profile changes from `currentDefault`
- * to `nextDefault`, compiling client ranges and admissions once for the entire device list.
+ * Computes which seen devices change protection (or have unknown impact due to unread profiles or
+ * admission networks) when the default profile changes from `currentDefault` to `nextDefault`,
+ * compiling client ranges and admissions once for the entire device list.
  */
 export function evaluateDefaultChange(
   currentDefault: string | null,
@@ -613,28 +679,30 @@ export function evaluateDefaultChange(
   clients: readonly ClientDef[],
   devices: readonly SeenDevice[],
   ctx?: SelectionContext,
-): EntryDeviceChange[] {
+): DefaultChangeImpact {
   const compiled = compileClients(clients);
-  const admissions = new CompiledAdmissions(compiled, {
-    ...ctx,
-    assumeAdmittedWithoutProfiles: ctx?.profiles === undefined,
-  });
-  const out: EntryDeviceChange[] = [];
+  const admissions = new CompiledAdmissions(compiled, ctx);
+  const changed: EntryDeviceChange[] = [];
+  const unknown: EntryDeviceChange[] = [];
   for (const device of devices) {
     const mac = deviceMac(device);
     const canonicalIps = canonicalDeviceIps(device);
     const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
     const addrChanges: EntryAddressChange[] = [];
+    const addrUnknown: EntryAddressChange[] = [];
     for (const slot of evalSlots) {
       const ip = slot?.ip ?? null;
       const address = slot?.label ?? null;
       const before = evaluateAt(compiled, admissions, mac, ip, currentDefault);
       const after = evaluateAt(compiled, admissions, mac, ip, nextDefault);
-      if (outcomeChanged(before, after)) {
+      if (before.source === "unknown" || after.source === "unknown") {
+        addrUnknown.push({ address, before, after });
+      } else if (outcomeChanged(before, after)) {
         addrChanges.push({ address, before, after });
       }
     }
-    if (addrChanges.length > 0) out.push({ device, addresses: addrChanges });
+    if (addrChanges.length > 0) changed.push({ device, addresses: addrChanges });
+    else if (addrUnknown.length > 0) unknown.push({ device, addresses: addrUnknown });
   }
-  return out;
+  return { changed, unknown };
 }

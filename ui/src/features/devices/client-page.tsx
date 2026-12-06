@@ -13,6 +13,7 @@ import { IdSelect } from "@/components/patterns/select";
 import { LoadingState, QueryView } from "@/components/patterns/states";
 import { TagInput } from "@/components/patterns/tag-input";
 import { SafeText } from "@/components/patterns/text";
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
@@ -87,6 +88,7 @@ function formatList(labels: string[], limit: number): string {
 function unknownCauseText(cause: UnknownCause | undefined): string {
   if (cause === "settings") return "the default profile is not known yet";
   if (cause === "networks") return "networks are not known yet";
+  if (cause === "address") return "the device's source address is not known yet";
   return "profiles are not known yet";
 }
 
@@ -286,6 +288,15 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     });
   }, [clientBody, saved, clients.data, deviceItems, def, profiles.data, networks.data]);
 
+  const referencingProfiles = React.useMemo(
+    () =>
+      saved?.name && profiles.data
+        ? profiles.data.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === saved.name))
+        : [],
+    [saved, profiles.data],
+  );
+  const renameBlocked = Boolean(saved?.name && draftName && draftName !== saved.name && referencingProfiles.length > 0);
+
   if (!devices.data || !clients.data || !impact) {
     return <ImpactNote title="Who this entry reaches" lines={[]} unknown="Which seen devices this entry names is not known yet." />;
   }
@@ -361,6 +372,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       return ` Before this change: ${summary}.`;
     }
     if (saved.profile) {
+      if (impact.savedOwnedMatchers === 0) return " Before this change: shadowed earlier in the list.";
       if (impact.savedProfileStatus.kind === "denies_all") return ` Before this change: ${saved.profile} (admits no sources; fell through).`;
       if (impact.savedProfileStatus.kind === "missing") return ` Before this change: ${saved.profile} (does not exist; fell through).`;
       if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
@@ -383,15 +395,17 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       ? "It lists no MAC address and no source range, so it names no device."
       : impact.validMatchers === 0
         ? "None of its MAC addresses or source ranges is complete and valid yet, so it names no device."
-        : impact.named.length > 0
-          ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
-          : partial
-            ? impact.profileOnly.length > 0
-              ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
-              : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
-            : impact.profileOnly.length > 0
-              ? "It names no device seen in the retained query log."
-              : "It names no device seen in the retained query log. It still applies to a device that matches later.";
+        : impact.permanentlyShadowed
+          ? "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot match any device unless the list order or earlier entries change."
+          : impact.named.length > 0
+            ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
+            : partial
+              ? impact.profileOnly.length > 0
+                ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
+                : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
+              : impact.profileOnly.length > 0
+                ? "It names no device seen in the retained query log."
+                : "It names no device seen in the retained query log. It still applies to a device that matches later.";
 
   let knownProfileOnlyDevices = 0;
   const knownProfileOnlyLabels: string[] = [];
@@ -521,6 +535,11 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   })();
 
   const profileLine = (() => {
+    if (impact.permanentlyShadowed) {
+      return draft.profile
+        ? "Because earlier entries own all of its MACs and source ranges, its profile assignment does not take effect for any device."
+        : "Because earlier entries own all of its MACs and source ranges, this entry cannot name devices or affect their profile.";
+    }
     if (draft.profile) {
       if (namedSlots.length === 0) {
         if (impact.draftProfileStatus.kind === "unknown") {
@@ -597,10 +616,15 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     draft.macs.map((m) => normalizeMac(m)).find((m): m is string => m !== null) ??
     draft.source_ips.find((ip) => !ip.includes("/") && parseIp(ip) !== null);
 
+  const renameBlockedLine =
+    renameBlocked &&
+    `Core refuses to rename ${saved?.name} while ${referencingProfiles.length === 1 ? "a profile names" : "profiles name"} it in admitted sources: ${referencingProfiles.map((p) => p.name || p.id || "").join(", ")}. Update those profiles first.`;
+
   return (
     <ImpactNote
       title="Who this entry reaches"
       lines={[
+        renameBlockedLine,
         namingLine,
         profileOnlyLine,
         unknownProfileOnlyLine,
@@ -610,7 +634,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         unknownLine,
         profileLine,
         partial && `Only the first ${loadedCount} seen devices were loaded from core (more exist in the retained query log), so counts are at least and other seen devices may also match or change.`,
-        "Edges use it once they apply the change; an offline edge follows when it reconnects.",
+        !renameBlocked && "Edges use it once they apply the change; an offline edge follows when it reconnects.",
       ]}
       action={
         draftName ? (
@@ -671,6 +695,13 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
   const v = form.values;
   const partialDevices = isDeviceListPartial(devices.data);
   const loadedDevicesCount = devices.data?.items.length ?? 0;
+  const referencingProfiles = React.useMemo(
+    () =>
+      saved?.name && profiles.data
+        ? profiles.data.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === saved.name))
+        : [],
+    [saved, profiles.data],
+  );
   // Defer delete-impact evaluation until the confirmation dialog is actually opened.
   const deletePreview = React.useMemo((): { consumers: Consumers; effect: string } => {
     if (!confirming || !saved) {
@@ -679,13 +710,13 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
       };
     }
-    if (devices.error || clients.error) {
+    if (devices.error || clients.error || profiles.error) {
       return {
-        consumers: { state: "unknown", why: "the seen devices could not be read" },
+        consumers: { state: "unknown", why: profiles.error ? "the profiles could not be read" : "the seen devices could not be read" },
         effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
       };
     }
-    if (!devices.data || !clients.data) {
+    if (!devices.data || !clients.data || !profiles.data) {
       return {
         consumers: { state: "loading" },
         effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
@@ -722,7 +753,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         }),
       },
     };
-  }, [confirming, saved, devices.data, devices.error, clients.data, clients.error, defaultProfile, profiles.data, networks.data, partialDevices, loadedDevicesCount]);
+  }, [confirming, saved, devices.data, devices.error, clients.data, clients.error, defaultProfile, profiles.data, profiles.error, networks.data, partialDevices, loadedDevicesCount]);
   return (
     <>
       <FormShell
@@ -777,33 +808,61 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         <Impact draft={v} saved={saved} />
       </FormShell>
       <OutcomeNote outcome={removal.outcome} onDismiss={removal.clear} className="mt-3" />
-      {saved && (
-        <ConfirmImpact
-          open={confirming}
-          onOpenChange={setConfirming}
-          title={`Delete the client entry ${saved.name}?`}
-          effect={deletePreview.effect}
-          consumers={deletePreview.consumers}
-          none={
-            partialDevices
-              ? `None of the first ${loadedDevicesCount} seen devices loaded is affected by this entry.`
-              : "No device seen in the retained query log is affected by this entry."
-          }
-          confirmLabel="Delete client"
-          destructive
-          onConfirm={() => {
-            followConfigChange(CLIENTS_FOLLOW, `Client entry ${saved.name} deleted`, edges);
-            void removal.run({ doing: "Deleting the client entry…", done: "Client entry deleted", failed: "The client entry was not deleted" }, () => remove.mutateAsync(saved.name ?? "")).then((ok) => {
-              if (ok === undefined) {
-                endFollow(CLIENTS_FOLLOW);
-                return;
-              }
-              guard.allowNext();
-              onDeleted?.();
-            });
-          }}
-        />
-      )}
+      {saved &&
+        (referencingProfiles.length > 0 ? (
+          <AlertDialog open={confirming} onOpenChange={setConfirming}>
+            <AlertDialogContent data-slot="in-use">
+              <AlertDialogHeader>
+                <AlertDialogTitle>The client entry {saved.name} is in use and cannot be deleted yet</AlertDialogTitle>
+                <AlertDialogDescription asChild>
+                  <div className="space-y-2 text-body text-foreground">
+                    <p>Core refuses to delete a client entry that profiles still name in their admitted sources. Remove it from these profiles first, then delete it:</p>
+                    <ul className="max-h-56 space-y-1 overflow-y-auto" aria-label="Referencing profiles">
+                      {referencingProfiles.map((p) => (
+                        <li key={p.id ?? p.name ?? ""} className="flex flex-wrap items-baseline gap-x-1.5">
+                          <span className="text-small text-muted-foreground">Profile</span>
+                          <Link to="/profiles/$profileId" params={{ profileId: p.id ?? "" }} className="font-medium underline underline-offset-2">
+                            <SafeText>{p.name || p.id || ""}</SafeText>
+                          </Link>
+                          <span className="text-small">admits it in its admitted sources</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Close</AlertDialogCancel>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        ) : (
+          <ConfirmImpact
+            open={confirming}
+            onOpenChange={setConfirming}
+            title={`Delete the client entry ${saved.name}?`}
+            effect={deletePreview.effect}
+            consumers={deletePreview.consumers}
+            none={
+              partialDevices
+                ? `None of the first ${loadedDevicesCount} seen devices loaded is affected by this entry.`
+                : "No device seen in the retained query log is affected by this entry."
+            }
+            confirmLabel="Delete client"
+            destructive
+            onConfirm={() => {
+              followConfigChange(CLIENTS_FOLLOW, `Client entry ${saved.name} deleted`, edges);
+              void removal.run({ doing: "Deleting the client entry…", done: "Client entry deleted", failed: "The client entry was not deleted" }, () => remove.mutateAsync(saved.name ?? "")).then((ok) => {
+                if (ok === undefined) {
+                  endFollow(CLIENTS_FOLLOW);
+                  return;
+                }
+                guard.allowNext();
+                onDeleted?.();
+              });
+            }}
+          />
+        ))}
     </>
   );
 }

@@ -118,6 +118,10 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> matches both by MAC and by source range, and the profile{" "}
                     <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits by MAC.
                   </>
+                ) : now.dependsOnMac.reason === "unconfigured_mac" ? (
+                  <>
+                    Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits a MAC address that is not listed on another client entry.
+                  </>
                 ) : (
                   <>
                     Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}

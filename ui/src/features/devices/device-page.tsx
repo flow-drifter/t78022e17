@@ -235,6 +235,7 @@ function ChangeProfile({
     );
   }
   const otherChanges = (evaluation?.changes ?? []).filter((c) => c.device.key !== device.key);
+  const otherNamedCount = evaluation?.otherNamedCount ?? 0;
   const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entry.name));
   const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
   const ownSlots = evaluation?.subject ?? [];
@@ -245,6 +246,11 @@ function ChangeProfile({
     }
     if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
     if (o.source === "unknown") {
+      if (o.unknownCause === "address") {
+        return o.unknownProfile
+          ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its source address, which is not known yet)`
+          : "an unknown fallback profile (the device's source address is not known yet)";
+      }
       return o.unknownProfile
         ? `an unknown outcome (whether ${o.unknownProfile} admits this device is not known yet)`
         : "an unknown fallback profile (not known yet)";
@@ -326,9 +332,13 @@ function ChangeProfile({
             lines={[
               ownLine,
               otherChanges.length === 0
-                ? partial
-                  ? `The entry ${entry.name} affects no other device among the first ${devices.length} seen devices loaded (more exist in the retained log).`
-                  : `The entry ${entry.name} names no other seen device.`
+                ? otherNamedCount > 0
+                  ? partial
+                    ? `No other loaded device changes protection (the entry ${entry.name} also names at least ${otherNamedCount} other seen ${otherNamedCount === 1 ? "device" : "devices"} among the first ${devices.length} loaded; more exist in the retained log).`
+                    : `No other seen device changes protection (the entry ${entry.name} also names ${otherNamedCount} other seen ${otherNamedCount === 1 ? "device" : "devices"}, whose protection stays the same).`
+                  : partial
+                    ? `The entry ${entry.name} names no other device among the first ${devices.length} seen devices loaded (more exist in the retained log).`
+                    : `The entry ${entry.name} names no other seen device.`
                 : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"}, ${anyOtherUnknown ? "whose admission is not fully known yet" : "which change with it"}: ${otherLabels
                     .slice(0, 5)
                     .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`,
@@ -361,31 +371,33 @@ export function DevicePage() {
   const settings = useSettings();
   const seen = devices.data?.items.find((d) => d.key === deviceKey);
   const prot = useProtection(deviceKey);
-  // A device that is not in the retained log is still a subject: its key is all that is known.
-  const device: SeenDevice = React.useMemo(
-    () => seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMacKey(deviceKey), configured: prot.data?.configured ?? { reason: "none" } },
-    [seen, deviceKey, prot.data?.configured],
-  );
+  // A device not in the retained log mirrors core's `identity`: a MAC key is its MAC, and a client
+  // name carries that entry's first configured MAC so both owner resolution and ChangeProfile see it.
+  const device: SeenDevice = React.useMemo(() => {
+    if (seen) return seen;
+    const keyMac = normalizeMacKey(deviceKey);
+    const namedClient = !keyMac && clients.data ? clients.data.find((x) => x.name === deviceKey) : undefined;
+    const firstMac = namedClient?.macs?.[0] ? normalizeMac(namedClient.macs[0]) : null;
+    const mac = keyMac ?? firstMac;
+    return {
+      key: deviceKey,
+      addresses: [],
+      macs: mac ? [mac] : [],
+      queries: 0,
+      blocked: 0,
+      mac,
+      configured: prot.data?.configured ?? { reason: "none" },
+    };
+  }, [seen, deviceKey, clients.data, prot.data?.configured]);
   const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && devices.data !== undefined;
   const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
   const compiledClients = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
   const namingEntry = React.useMemo((): { entry: ClientDef; matchedBy: "mac" | "source_range" } | null => {
-    if (!compiledClients || !clients.data || prot.data?.configured.client) return null;
+    if (!compiledClients || prot.data?.configured.client) return null;
     // Resolve the actual current owner by MAC / observed IP rather than trusting a retained
     // Protection.client name whose original source range may have moved away.
-    const actual = namingForCompiled(device, compiledClients);
-    if (actual) return actual;
-    // For a device not in the retained log (no seen MAC or addresses), mirror core `identity`
-    // only when the named client owns a MAC, still resolving through first-owner MAC ownership.
-    if (!seen && prot.data?.client) {
-      const found = clients.data.find((x) => x.name === prot.data.client);
-      const firstMac = found?.macs?.[0] ? normalizeMac(found.macs[0]) : null;
-      if (firstMac) {
-        return namingForCompiled({ key: deviceKey, mac: firstMac, addresses: [] }, compiledClients);
-      }
-    }
-    return null;
-  }, [compiledClients, clients.data, prot.data, device, seen, deviceKey]);
+    return namingForCompiled(device, compiledClients);
+  }, [compiledClients, prot.data, device]);
   const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data, namingEntry) : null;
   const partial = isDeviceListPartial(devices.data);
   const name = deviceLabel(device);
@@ -413,8 +425,10 @@ export function DevicePage() {
         <AttentionCallout
           item={{
             tone: "info",
-            title: "Not in the retained query log",
-            effect: "No logged query from this device is retained, so its addresses and last activity are not known. Its protection below follows from the client list as it is now.",
+            title: partial ? "Not in the loaded seen-device list" : "Not in the retained query log",
+            effect: partial
+              ? `Only the first ${devices.data.items.length} seen devices were loaded from core, so this device may still have retained activity that was not loaded. Its protection below follows from the client list as it is now.`
+              : "No logged query from this device is retained, so its addresses and last activity are not known. Its protection below follows from the client list as it is now.",
           }}
         />
       )}
