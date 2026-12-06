@@ -3205,6 +3205,7 @@ fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     // One message per admission made, at most one unread; closed when the racer ends.
     let (progress, admissions) = sync_channel::<()>(1);
+    let (running, exited) = std::sync::mpsc::channel::<()>();
     let racer = {
         let (csr, hub, stop) = (csr.clone(), hub.clone(), stop.clone());
         std::thread::spawn(move || {
@@ -3230,11 +3231,20 @@ fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
                     }
                 }
             }
+            drop(running);
         })
     };
     let outcome = change_keys_under_admissions(&f, &hub, &csr, &admissions, &key);
     stop.store(true, Ordering::Release);
     drop(admissions);
+    // The sender drops on normal exit, early return or panic. Bound cleanup even if admit stalls.
+    assert!(
+        matches!(
+            exited.recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "the admission racer did not stop: {outcome:?}"
+    );
     let joined = racer.join();
     if let Err(e) = outcome {
         panic!("{e}");
@@ -3262,10 +3272,11 @@ fn change_keys_under_admissions(
             .of("edge-a", &key(n))
             .ok_or_else(|| format!("change {n}: no current registration"))?;
         // Two admissions reported after the change: the second began after it.
-        while admissions.try_recv().is_ok() {}
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let _ = admissions.try_recv();
         for _ in 0..2 {
             admissions
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .map_err(|e| match e {
                     RecvTimeoutError::Timeout => format!("change {n}: no admission within 10 s"),
                     RecvTimeoutError::Disconnected => format!("change {n}: the racer ended"),
@@ -3324,8 +3335,14 @@ async fn a_csr_whose_registration_cant_be_checked_is_asked_to_retry_and_other_re
     let mut for_other = connect_tls(&a).await;
     let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
     assert!(r.starts_with("HTTP/1.1 "), "{r:?}");
+    let mut for_get_csr = connect_tls(&a).await;
+    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
+    assert!(r.starts_with("HTTP/1.1 405"), "{r:?}");
     registration_unreadable(&c, true).await;
     asked_to_retry(&exchange(&mut for_csr, "POST", "/v1/csr", &body).await);
+    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(!r.to_ascii_lowercase().contains("\r\nretry-after:"));
     let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
     assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
     registration_unreadable(&c, false).await;

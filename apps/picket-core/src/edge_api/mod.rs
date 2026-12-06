@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::response::IntoResponse;
 use hyper_util::rt::TokioIo;
 use rustls::DistinguishedName;
@@ -316,7 +316,9 @@ async fn still_pinned(
     };
     match pinned(&state, &peer).await {
         Pin::Held => {}
-        Pin::Unknown if req.uri().path() == picket_api::edge_api::paths::CSR => {
+        Pin::Unknown
+            if req.method() == Method::POST && req.uri().path() == picket_api::edge_api::paths::CSR =>
+        {
             return api::registration_unknown();
         }
         Pin::Gone | Pin::Unknown => return StatusCode::FORBIDDEN.into_response(),
