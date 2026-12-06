@@ -1974,18 +1974,13 @@ impl FwClient {
     /// Records that `ip` was seen with `mac` now (tests).
     #[cfg(test)]
     fn saw(&self, ip: IpAddr, mac: Mac) {
-        self.saw_at(ip, mac, self.next_sighting());
-    }
-
-    /// Records that `ip` was seen with `mac` ([`Self::owner_mac`]) in the observation `at`, its
-    /// order taken before the table was read ([`Self::next_sighting`]): not over a later
-    /// observation, and bounded as the neighbour table is.
-    fn saw_at(&self, ip: IpAddr, mac: Mac, at: u64) {
         let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let at = self.next_sighting();
         self.put_sighting(&mut g, ip, mac, at);
     }
 
-    /// [`Self::saw_at`] for an owner an answer's flight saw in the observation `since`, recorded
+    /// Records, as [`Self::observe`] does, an owner an answer's flight saw in the observation
+    /// `since`, recorded
     /// with that observation's order (an ack can come after a later observation by another
     /// flight, which must still come out the newer), and not over a sighting recorded after it.
     fn saw_since(&self, ip: IpAddr, mac: Mac, since: u64) {
@@ -2419,8 +2414,11 @@ impl FwClient {
             let mut sh = self.shadow();
             // Serialize the authoritative owner read with grants and cleanup. A new
             // owner's grant cannot land between this read and removal of old access. The read
-            // is an observation ([`Self::observe`]).
-            let (now_mac, at) = self.observe(&mut self.inflight(), ip, true);
+            // is an observation ([`Self::observe`]), which records the owner the table has. With
+            // the address gone from the table (the event delayed past its aging out), the
+            // event's owner still drives the cleanup, but isn't recorded as seen: its order is
+            // unknown, and a later sighting may have recorded another owner since.
+            let (now_mac, _) = self.observe(&mut self.inflight(), ip, true);
             let mac = now_mac.unwrap_or(mac);
             let owner_text = crate::neighbours::format_mac(&mac);
             let owner = owner_of(&owner_text);
@@ -2431,7 +2429,6 @@ impl FwClient {
                 }
                 g.insert(ip, mac).is_none_or(|old| old == mac)
             };
-            self.saw_at(ip, mac, at);
             let moved_allows: Vec<crate::allows::StoredAllow> =
                 listing.into_iter().filter(|a| a.device != owner_text).collect();
             let mut keys: std::collections::HashSet<FwKey> = sh.keys_from(&ip).collect();
@@ -5626,6 +5623,24 @@ mod tests {
             !dns_granted(&c, &k, &b),
             "b's grant on the address m was seen with since"
         );
+    }
+
+    /// A neighbour event handled after its address has aged out of the table doesn't record its
+    /// owner as seen: a sighting made since (here m's) stays the address's last.
+    #[tokio::test]
+    async fn a_delayed_event_does_not_replace_a_later_sighting() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
+        c.neighbours.replace(&[(ip, m)]);
+        assert_eq!(c.owner_mac(&ip), Some(m));
+        c.neighbours.replace(&[]);
+        // b's Gained, from before m took the address, is handled only now.
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip });
+        assert_eq!(c.last_seen.lock().unwrap().get(&ip).map(|e| e.0), Some(m));
+        assert_eq!(c.owner_mac(&ip), Some(m));
     }
 
     /// An observation takes its order and reads the table under the last-seen lock, so no other
