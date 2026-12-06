@@ -43,6 +43,7 @@ struct H {
     fast: FastHandle,
     shared: Arc<Shared>,
     engine: SyncSender<Cmd>,
+    srv: Arc<Server<FakeBackend>>,
     _dir: tempfile::TempDir,
     _stop: watch::Sender<bool>,
 }
@@ -71,13 +72,14 @@ fn harness(cfg: ServerConfig) -> H {
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop, rx) = watch::channel(false);
     let srv = Server::new(b.clone(), shared.clone(), etx.clone(), fast.clone(), cfg);
-    tokio::spawn(srv.serve(l, rx));
+    tokio::spawn(srv.clone().serve(l, rx));
     H {
         path,
         b,
         fast,
         shared,
         engine: etx,
+        srv,
         _dir: dir,
         _stop: stop,
     }
@@ -1671,4 +1673,375 @@ async fn dump_read_half_close_under_reply_backpressure_cancels_cleanup_while_wri
     assert_eq!(r_v4["data"]["entries"].as_array().unwrap().len(), 1);
     assert_eq!(h.b.members(sets::PICKET4).len(), 1);
     assert!(wr_closed.closed().await);
+}
+
+#[tokio::test]
+async fn dump_partial_write_recreation_aborts_stale_stream_while_sibling_recreation_delivers() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use picket_api::helper::sets;
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+        admin_conns: 4,
+        ..admin_cfg()
+    });
+    // Populate `picket6` with 5000 IPv6 pair entries so one 4096-entry page (~700 KiB) exceeds
+    // Unix socket `SO_SNDBUF` and guarantees a partial write while the peer pauses reading.
+    let v6_ops: Vec<SetOp> = (0..5000u32)
+        .map(|i| {
+            let src: Ipv6Addr = format!("fd12:3456:789a:ffff:ffff:ffff:ffff:{i:x}")
+                .parse()
+                .unwrap();
+            let dst: Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+            SetOp {
+                set: sets::PICKET6,
+                elem: Elem::host_pair(src.into(), dst.into()),
+                timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
+            }
+        })
+        .collect();
+    assert!(h.b.ipset_add(&v6_ops).iter().all(Result::is_ok));
+    assert!(
+        h.b.ipset_add(&[SetOp {
+            set: sets::PICKET4,
+            elem: Elem::host_pair(
+                Ipv4Addr::new(192, 168, 7, 1).into(),
+                Ipv4Addr::new(93, 184, 216, 7).into(),
+            ),
+            timeout: Some(300),
+        }])
+        .iter()
+        .all(Result::is_ok)
+    );
+
+    // Part A: Sibling (`picket4`) recreated while `picket6` is mid-partial-write -> `picket6`
+    // completes cleanly once drained, followed by `rules_repaired(picket4)` on the same stream.
+    let mut c_sib = Client::connect(&h).await;
+    let hello = c_sib
+        .call("hello", json!({"proto_version": 1, "events": true}))
+        .await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    let p4_inc0 = h.shared.set_incarnation(sets::PICKET4);
+    let p6_id = c_sib
+        .send("dump", json!({"set": sets::PICKET6, "limit": 4096}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    h.b.destroy_behind_back(sets::PICKET4);
+    h.engine.send(Cmd::Trigger).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl && h.shared.set_incarnation(sets::PICKET4) == p4_inc0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(h.shared.set_incarnation(sets::PICKET4) > p4_inc0);
+
+    let r1 = c_sib
+        .recv()
+        .await
+        .expect("healthy picket6 partial write finishes");
+    let r2 = c_sib.recv().await.expect("sibling rules_repaired follows");
+    assert_eq!(r1["type"], "dump", "{r1}");
+    assert_eq!(r1["id"], p6_id);
+    assert_eq!(r1["data"]["entries"].as_array().unwrap().len(), 4096);
+    assert_eq!(r2["type"], "rules_repaired", "{r2}");
+    assert_eq!(r2["data"]["recreated_sets"], json!([sets::PICKET4]));
+    drop(c_sib);
+
+    // Part B: Same set (`picket6`) recreated while `picket6` is mid-partial-write -> server aborts
+    // the stream mid-frame so the peer hits EOF (never decoding stale rows) and frees the cursor.
+    let p6_inc0 = h.shared.set_incarnation(sets::PICKET6);
+    let mut c_same = Client::connect(&h).await;
+    c_same
+        .send("dump", json!({"set": sets::PICKET6, "limit": 4096}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    h.b.destroy_behind_back(sets::PICKET6);
+    h.engine.send(Cmd::Trigger).unwrap();
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl2 && h.shared.set_incarnation(sets::PICKET6) == p6_inc0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let p6_inc1 = h.shared.set_incarnation(sets::PICKET6);
+    assert!(p6_inc1 > p6_inc0);
+
+    assert!(
+        c_same.recv().await.is_none(),
+        "partial dump write aborted by same-set recreation must end in EOF, never stale rows"
+    );
+
+    // Fresh client sees the recreated empty `picket6` at `p6_inc1` with no leaked dump slots.
+    let mut c_fresh = Client::connect(&h).await;
+    let fresh = c_fresh
+        .call("dump", json!({"set": sets::PICKET6, "limit": 10}))
+        .await;
+    assert_eq!(fresh["type"], "dump", "{fresh}");
+    assert!(fresh["data"]["entries"].as_array().unwrap().is_empty());
+    assert_eq!(fresh["data"]["set_incarnation"].as_u64(), Some(p6_inc1));
+}
+
+#[test]
+fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_readiness() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{Condvar, Mutex};
+
+    use picket_api::helper::{error_code, sets};
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    // Part A: Cap outstanding blocking jobs across cancelled/disconnected peers independently of
+    // socket lifetime; preserve fast/status/hello readiness under saturation and reclaim permits
+    // once running blocking closures exit.
+    let rt_a = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_a.block_on(async {
+        let h = harness(ServerConfig {
+            dump_timeout: Duration::from_millis(400),
+            max_blocking_jobs: 2,
+            admin_conns: 4,
+            ..admin_cfg()
+        });
+        let wide4 = Elem {
+            ip: Ipv4Addr::new(10, 80, 0, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+            cidr2: Some(24),
+        };
+        let wide6 = Elem {
+            ip: "fd80::".parse::<Ipv6Addr>().unwrap().into(),
+            cidr: Some(64),
+            ip2: Some("2001:db8::".parse::<Ipv6Addr>().unwrap().into()),
+            cidr2: Some(64),
+        };
+        assert!(
+            h.b.ipset_add(&[
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: wide4,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: sets::PICKET6,
+                    elem: wide6,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: sets::PICKET_G4,
+                    elem: Elem::ip(Ipv4Addr::new(8, 8, 8, 8).into()),
+                    timeout: Some(300),
+                },
+            ])
+            .iter()
+            .all(Result::is_ok)
+        );
+
+        let gate1 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate2 = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let g1_hook = Arc::clone(&gate1);
+        let g2_hook = Arc::clone(&gate2);
+        {
+            let mut st = h.b.st();
+            st.ctl_del_calls = 0;
+            st.del_ctl_before_acquire_hooks.push_back(Box::new(move |_| {
+                let (m, cv) = &*g1_hook;
+                let mut g = m.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                let (_g, wait) = cv
+                    .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
+                    .unwrap();
+                assert!(!wait.timed_out(), "blocking cap gate 1 released");
+            }));
+            st.del_ctl_before_acquire_hooks.push_back(Box::new(move |_| {
+                let (m, cv) = &*g2_hook;
+                let mut g = m.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                let (_g, wait) = cv
+                    .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
+                    .unwrap();
+                assert!(!wait.timed_out(), "blocking cap gate 2 released");
+            }));
+        }
+
+        let mut c1 = Client::connect(&h).await;
+        let mut c2 = Client::connect(&h).await;
+        c1.send("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
+        c2.send("dump", json!({"set": sets::PICKET6, "limit": 10})).await;
+
+        let w1 = Arc::clone(&gate1);
+        let w2 = Arc::clone(&gate2);
+        tokio::task::spawn_blocking(move || {
+            for gate in [w1, w2] {
+                let (m, cv) = &*gate;
+                let mut g = m.lock().unwrap();
+                while !g.0 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Disconnect BOTH sockets while their blocking workers remain running.
+        drop(c1);
+        drop(c2);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            h.srv.available_blocking_permits(),
+            0,
+            "disconnected peers must NOT release blocking permits while workers are still running"
+        );
+
+        // Even across more sequential connections than `admin_conns`, saturated blocking jobs
+        // refuse extra dumps with BUSY immediately while keeping status/hello/ensure ready.
+        for _ in 0..6 {
+            let mut c = Client::connect(&h).await;
+            let busy = c.call("dump", json!({"set": sets::PICKET_G4, "limit": 10})).await;
+            assert_eq!(busy["type"], "error", "{busy}");
+            assert_eq!(busy["data"]["code"], error_code::BUSY, "{busy}");
+
+            let st = c.call("status", json!({})).await;
+            assert_eq!(
+                st["type"], "status",
+                "status must stay ready via snapshot fallback while blocking jobs are saturated: {st}"
+            );
+            let ens = c
+                .call(
+                    "ensure",
+                    json!({"entries": [{"set": sets::PICKET_G4, "dst": "1.1.1.1", "timeout_s": 60}]}),
+                )
+                .await;
+            assert_eq!(ens["type"], "ensure", "{ens}");
+        }
+        assert_eq!(h.srv.available_blocking_permits(), 0);
+
+        // Release both cancelled workers: they skip cleanup, exit, and reclaim both permits.
+        for gate in [&gate1, &gate2] {
+            let (m, cv) = &**gate;
+            let mut g = m.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        let reclaim_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < reclaim_dl && h.srv.available_blocking_permits() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.srv.available_blocking_permits(), 2);
+        assert_eq!(
+            h.b.st().ctl_del_calls,
+            0,
+            "cancelled saturated workers must abort before submitting foreign cleanup"
+        );
+
+        let mut healthy = Client::connect(&h).await;
+        let g4 = healthy
+            .call("dump", json!({"set": sets::PICKET_G4, "limit": 10}))
+            .await;
+        assert_eq!(g4["type"], "dump", "{g4}");
+        assert_eq!(g4["data"]["entries"].as_array().unwrap().len(), 2);
+    });
+
+    // Part B: With a saturated 1-thread blocking pool and `max_blocking_jobs = 1`, a timed-out
+    // queued dump keeps its deadline, rejects concurrent dumps as BUSY without queueing unbounded
+    // work, and reclaims its queued work + permit without running once the blocking pool frees.
+    let rt_b = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_b.block_on(async {
+        let h = harness(ServerConfig {
+            dump_timeout: Duration::from_millis(180),
+            max_blocking_jobs: 1,
+            admin_conns: 4,
+            ..admin_cfg()
+        });
+        assert!(
+            h.b.ipset_add(&[SetOp {
+                set: sets::PICKET_G4,
+                elem: Elem::ip(Ipv4Addr::new(9, 9, 9, 9).into()),
+                timeout: Some(300),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let blocker = tokio::task::spawn_blocking(move || {
+            let (m, cv) = &*gate_bg;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            while !g.1 {
+                g = cv.wait(g).unwrap();
+            }
+        });
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        h.b.st().ctl_deadline_calls = 0;
+        let mut c1 = Client::connect(&h).await;
+        let id1 = c1
+            .send("dump", json!({"set": sets::PICKET_G4, "limit": 10}))
+            .await;
+        let dl_sat = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl_sat && h.srv.available_blocking_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(h.srv.available_blocking_permits(), 0);
+
+        // Concurrent dump while queued work occupies the sole permit fails fast with BUSY.
+        let mut c2 = Client::connect(&h).await;
+        let busy = c2
+            .call("dump", json!({"set": sets::PICKET_G4, "limit": 10}))
+            .await;
+        assert_eq!(busy["type"], "error", "{busy}");
+        assert_eq!(busy["data"]["code"], error_code::BUSY, "{busy}");
+
+        // First dump hits its 180 ms deadline and aborts its queued blocking task.
+        let r1 = c1.recv().await.expect("timed out dump reply");
+        assert_eq!(r1["type"], "error", "{r1}");
+        assert_eq!(r1["id"], id1);
+        assert_eq!(r1["data"]["code"], error_code::INTERNAL, "{r1}");
+
+        // Release blocker: aborted queued task drops without executing and reclaims permit 1/1.
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        blocker.await.unwrap();
+        let dl_rec = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl_rec && h.srv.available_blocking_permits() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(h.srv.available_blocking_permits(), 1);
+        assert_eq!(
+            h.b.st().ctl_deadline_calls,
+            0,
+            "aborted queued dump must be reclaimed without invoking backend"
+        );
+
+        let ok = c1
+            .call("dump", json!({"set": sets::PICKET_G4, "limit": 10}))
+            .await;
+        assert_eq!(ok["type"], "dump", "{ok}");
+        assert_eq!(ok["data"]["entries"].as_array().unwrap().len(), 1);
+    });
 }

@@ -104,6 +104,22 @@ pub trait Backend: Send + Sync + 'static {
         }
         self.ipset_del_ctl(ops)
     }
+    /// Deletes entries on the control socket within `deadline`/`cancelled`, re-checking
+    /// `allow_send()` while holding the same control serialization lock as
+    /// [`Backend::ipset_create`]/[`Backend::ipset_destroy`] (before opening, before every chunk,
+    /// and on every retry) so stale cleanup never submits deletions into a replacement set.
+    fn ipset_del_ctl_guarded(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
+    ) -> Vec<Result<(), IpsetError>> {
+        if !allow_send() {
+            return vec![Err(IpsetError::Timeout); ops.len()];
+        }
+        self.ipset_del_ctl_before(ops, deadline, cancelled)
+    }
 
     // ipset, fast path (`ensure`, `delete`, the watchdog probe; its own netlink socket)
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
@@ -344,11 +360,24 @@ impl RealBackend {
         r
     }
 
+    fn open_ctl_sock_before<'a>(
+        g: &'a mut CtlGuard<'_>,
+        eff_now: &mut dyn FnMut() -> Duration,
+        eff_deadline: Option<Duration>,
+    ) -> Result<&'a mut NetlinkIpset, IpsetError> {
+        let sock = match g.sock.take() {
+            Some(s) => s,
+            None => NetlinkIpset::open_before(eff_now, eff_deadline)?,
+        };
+        Ok(g.sock.insert(sock))
+    }
+
     fn batch_del_before(
         slot: &CtlSlot,
         ops: &[SetOp],
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
     ) -> Vec<Result<(), IpsetError>> {
         if ops.is_empty() {
             return Vec::new();
@@ -357,6 +386,9 @@ impl RealBackend {
             Ok(g) => g,
             Err(e) => return vec![Err(e); ops.len()],
         };
+        if !allow_send() {
+            return vec![Err(IpsetError::Timeout); ops.len()];
+        }
         let eff_deadline = deadline.or_else(|| cancelled.map(|_| Duration::MAX));
         let mut eff_now = || {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -365,19 +397,22 @@ impl RealBackend {
                 system_mono()
             }
         };
-        let sock = match g.sock.take() {
-            Some(s) => s,
-            None => match NetlinkIpset::open_before(&mut eff_now, eff_deadline) {
-                Ok(s) => s,
-                Err(e) => return vec![Err(e); ops.len()],
-            },
+        let sock = match Self::open_ctl_sock_before(&mut g, &mut eff_now, eff_deadline) {
+            Ok(s) => s,
+            Err(e) => return vec![Err(e); ops.len()],
         };
-        let sock = g.sock.insert(sock);
         const CHUNK: usize = 64;
         let mut out = Vec::with_capacity(ops.len());
         let mut del_buf: Vec<(&str, Elem)> = Vec::with_capacity(ops.len().min(CHUNK));
         let mut drop_sock = false;
         for chunk in ops.chunks(CHUNK) {
+            if !allow_send() {
+                out.extend(std::iter::repeat_n(
+                    Err(IpsetError::Timeout),
+                    ops.len().saturating_sub(out.len()),
+                ));
+                break;
+            }
             del_buf.clear();
             del_buf.extend(chunk.iter().map(|o| (o.set, o.elem)));
             let r = sock.del_before(&del_buf, &mut eff_now, eff_deadline);
@@ -488,7 +523,16 @@ impl Backend for RealBackend {
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
-        Self::batch_del_before(&self.ctl, ops, deadline, cancelled)
+        Self::batch_del_before(&self.ctl, ops, deadline, cancelled, &|| true)
+    }
+    fn ipset_del_ctl_guarded(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
+    ) -> Vec<Result<(), IpsetError>> {
+        Self::batch_del_before(&self.ctl, ops, deadline, cancelled, allow_send)
     }
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.fast, ops, true)
@@ -704,5 +748,39 @@ mod tests {
         let deadline = origin.elapsed() + Duration::from_secs(2);
         let ok = slot.acquire_before(|| origin.elapsed(), Some(deadline), None);
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn ctl_slot_serializes_guarded_del_behind_set_creation_incarnation_bump() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let slot = Arc::new(CtlSlot::new());
+        let incarnation = Arc::new(AtomicU64::new(1));
+        let origin = Instant::now();
+
+        // Creator bumps incarnation before holding `CtlSlot` (as `Engine::create_set` does).
+        incarnation.fetch_add(1, Ordering::SeqCst);
+        let create_guard = slot.acquire();
+
+        let del_slot = Arc::clone(&slot);
+        let del_inc = Arc::clone(&incarnation);
+        let deleter = std::thread::spawn(move || {
+            let deadline = origin.elapsed() + Duration::from_secs(2);
+            let _g = del_slot
+                .acquire_before(|| origin.elapsed(), Some(deadline), None)
+                .unwrap();
+            // Checked while holding the same `CtlSlot` as `ipset_create`.
+            del_inc.load(Ordering::SeqCst) == 1
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        incarnation.fetch_add(1, Ordering::SeqCst);
+        drop(create_guard);
+
+        assert!(
+            !deleter.join().unwrap(),
+            "guarded delete acquiring CtlSlot after creator must observe bumped incarnation"
+        );
     }
 }

@@ -415,7 +415,7 @@ fn stop_requested<B: Backend + ?Sized>(
     cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|limit| b.mono() >= limit)
 }
 
-fn deadline_exceeded_error() -> HelperError {
+pub(crate) fn deadline_exceeded_error() -> HelperError {
     HelperError {
         code: error_code::INTERNAL.into(),
         message: "dump request deadline exceeded".into(),
@@ -521,6 +521,7 @@ fn delete_foreign_with(
 fn cleanup_foreign<B: Backend + ?Sized>(
     b: &B,
     set: &'static str,
+    inc_before: u64,
     foreign: Vec<Elem>,
     foreign_over: usize,
     ctl: DumpCtl<'_>,
@@ -531,6 +532,9 @@ fn cleanup_foreign<B: Backend + ?Sized>(
     if ctl.stopped(b) {
         return Err(deadline_exceeded_error());
     }
+    if ctl.recreated(set, inc_before) {
+        return Err(set_recreated_error());
+    }
     let ops: Vec<SetOp> = foreign
         .into_iter()
         .map(|elem| SetOp {
@@ -539,12 +543,16 @@ fn cleanup_foreign<B: Backend + ?Sized>(
             timeout: None,
         })
         .collect();
+    let allow_send = || !ctl.stopped(b) && !ctl.recreated(set, inc_before);
     let cleanup = delete_foreign_with(
         ops,
-        || ctl.stopped(b),
-        |batch| b.ipset_del_ctl_before(batch, ctl.deadline, ctl.cancelled),
+        || !allow_send(),
+        |batch| b.ipset_del_ctl_guarded(batch, ctl.deadline, ctl.cancelled, &allow_send),
     );
     if cleanup.failed > 0 {
+        if ctl.recreated(set, inc_before) {
+            return Err(set_recreated_error());
+        }
         let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
         tracing::warn!(
             set,
@@ -718,7 +726,7 @@ fn take_with_deadline<B: Backend + ?Sized>(
     if ctl.recreated(set, inc_before) {
         return Err(set_recreated_error());
     }
-    cleanup_foreign(b, set, acc.foreign, acc.foreign_over, ctl)?;
+    cleanup_foreign(b, set, inc_before, acc.foreign, acc.foreign_over, ctl)?;
     Ok((acc.rows, acc.expiry))
 }
 
@@ -2896,6 +2904,184 @@ mod tests {
             "peer hangup probe must abort before cleanup_foreign"
         );
         assert_eq!(b.members("picket4").len(), 3 + 4);
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
+    }
+
+    #[test]
+    fn stale_foreign_cleanup_never_deletes_from_replacement_set_before_or_on_retry() {
+        let wide_elem = |i: u32| Elem {
+            ip: Ipv4Addr::new(10, 220, (i / 256) as u8, (i % 256) as u8).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(1, 1, 1, 1).into()),
+            cidr2: Some(32),
+        };
+        let recreate_with = |b: &FakeBackend, shared: &Shared, keep: Elem| {
+            shared.bump_set_incarnation(sets::PICKET4);
+            b.destroy_behind_back(sets::PICKET4);
+            b.ipset_create(&CreateSpec {
+                name: sets::PICKET4.into(),
+                set_type: SetType::HashNetNet,
+                family: SetFamily::Inet,
+                revision: 0,
+                timeout: Some(300),
+                maxelem: 262_144,
+            })
+            .unwrap();
+            shared.bump_set_incarnation(sets::PICKET4);
+            assert!(
+                b.ipset_add(&[SetOp {
+                    set: sets::PICKET4,
+                    elem: keep,
+                    timeout: Some(300),
+                }])
+                .iter()
+                .all(Result::is_ok)
+            );
+        };
+
+        // 1. Recreation happens AFTER dump's pre-cleanup check, right before `ipset_del_ctl_guarded`
+        //    acquires the control lock. Replacement set contains the exact same wide-prefix member;
+        //    guarded delete MUST abort under ctl serialization with zero deletes submitted.
+        let b = setup(2);
+        let shared = Shared::new();
+        let target_elem = wide_elem(0);
+        assert!(
+            b.ipset_add(&[SetOp {
+                set: sets::PICKET4,
+                elem: target_elem,
+                timeout: Some(300),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let shared_hook = Arc::clone(&shared);
+        {
+            let mut st = b.st();
+            st.ctl_del_calls = 0;
+            st.ctl_log = Some(Vec::new());
+            st.del_ctl_before_acquire_hooks
+                .push_back(Box::new(move |backend| {
+                    recreate_with(backend, &shared_hook, target_elem);
+                }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err =
+            page_before_gated_shared(&store, &b, &shared, &req(None, 10), Some(deadline), &gate).unwrap_err();
+        assert_eq!(err.code, error_code::CURSOR_EXPIRED);
+        assert_eq!(
+            b.st().ctl_del_calls,
+            0,
+            "guarded delete must abort under ctl lock before sending into replacement set"
+        );
+        assert!(b.st().ctl_log.as_ref().unwrap().is_empty());
+        assert_eq!(
+            b.members(sets::PICKET4).len(),
+            1,
+            "replacement set member must remain untouched"
+        );
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // 2. Recreation happens mid-cleanup after chunk 0 (with a transport fault on op 64 that
+        //    would otherwise trigger retry of ops 64..140). Retry/next chunk MUST abort under ctl
+        //    serialization without deleting the replacement set's member and return CURSOR_EXPIRED.
+        let b = Arc::new(setup(2));
+        let shared = Shared::new();
+        let foreign_ops: Vec<SetOp> = (0..140u32)
+            .map(|i| SetOp {
+                set: sets::PICKET4,
+                elem: wide_elem(i),
+                timeout: Some(300),
+            })
+            .collect();
+        assert!(b.ipset_add(&foreign_ops).iter().all(Result::is_ok));
+        let replacement_member = wide_elem(70);
+        let b_hook = Arc::clone(&b);
+        let shared_hook = Arc::clone(&shared);
+        {
+            let mut st = b.st();
+            st.ctl_del_calls = 0;
+            // Transport error at op 64 forces a retry after chunk 0 succeeds on inc 1.
+            st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+            st.on_del_ctl_chunk = Some(Box::new(move |chunk_idx| {
+                if chunk_idx == 0 {
+                    recreate_with(&b_hook, &shared_hook, replacement_member);
+                }
+            }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err = page_before_gated_shared(&store, &*b, &shared, &req(None, 10), Some(deadline), &gate)
+            .unwrap_err();
+        assert_eq!(err.code, error_code::CURSOR_EXPIRED);
+        assert_eq!(
+            b.st().ctl_del_calls,
+            1,
+            "only the initial pre-recreation batch may enter ctl; retry must not touch replacement set"
+        );
+        assert_eq!(
+            b.members(sets::PICKET4),
+            vec![(replacement_member, Some(300))],
+            "replacement set member must survive stale cleanup retry"
+        );
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // 3. Recreation happens right AFTER batch 0 hits a transport fault and BEFORE retry 1
+        //    acquires the control lock (even after passing `delete_foreign_with`'s outer check).
+        //    Retry 1 MUST abort under ctl serialization without deleting the replacement member.
+        let b = setup(2);
+        let shared = Shared::new();
+        let e0 = wide_elem(10);
+        let e1 = wide_elem(11);
+        assert!(
+            b.ipset_add(&[
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: e0,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: e1,
+                    timeout: Some(300),
+                },
+            ])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let shared_hook = Arc::clone(&shared);
+        {
+            let mut st = b.st();
+            st.ctl_del_calls = 0;
+            // Attempt 0 deletes `e0` and fails `e1` with a transport timeout, triggering retry 1.
+            st.del_ctl_faults.push_back((1, IpsetError::Timeout));
+            st.del_ctl_before_acquire_hooks.push_back(Box::new(|_| {}));
+            st.del_ctl_before_acquire_hooks
+                .push_back(Box::new(move |backend| {
+                    recreate_with(backend, &shared_hook, e1);
+                }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err =
+            page_before_gated_shared(&store, &b, &shared, &req(None, 10), Some(deadline), &gate).unwrap_err();
+        assert_eq!(err.code, error_code::CURSOR_EXPIRED);
+        assert_eq!(
+            b.st().ctl_del_calls,
+            1,
+            "retry 1 must abort under ctl lock before recording or applying deletes into replacement set"
+        );
+        assert_eq!(
+            b.members(sets::PICKET4),
+            vec![(e1, Some(300))],
+            "replacement set member must survive stale transport-retry cleanup"
+        );
         assert_eq!(store.lock().unwrap().listing, 0);
         assert!(store.lock().unwrap().snaps.is_empty());
     }

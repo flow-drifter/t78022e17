@@ -342,6 +342,9 @@ pub struct FakeState {
     pub list_after_delay: Duration,
     /// Optional one-shot hook run at the end of `ipset_list` (after all rows are emitted).
     pub on_list_after: Option<ListHook>,
+    /// Optional per-call hooks popped inside `ipset_del_ctl_guarded` right before acquiring the
+    /// control-path lock (models a set recreation winning the ctl lock before initial send or retry).
+    pub del_ctl_before_acquire_hooks: VecDeque<ListHook>,
     /// Optional hook run after each applied 64-entry chunk in `ipset_del_ctl_before` (chunk index).
     pub on_del_ctl_chunk: Option<Box<dyn FnMut(usize) + Send>>,
     /// Sets whose creation fails with a netlink timeout.
@@ -381,6 +384,9 @@ impl FakeState {
 
 pub struct FakeBackend {
     state: Mutex<FakeState>,
+    /// Serializes control-path set creation/destruction and guarded deletes (mirroring
+    /// `RealBackend::ctl`). Lock order is always `ctl_op_lock` -> `state`.
+    ctl_op_lock: Mutex<()>,
     /// While `Some(false)`, restores wait (an iptables-restore held on the xtables lock).
     gate: Arc<(Mutex<Option<bool>>, Condvar)>,
     /// While set, the fast-path probe stalls (a hung netlink call).
@@ -445,6 +451,7 @@ impl FakeBackend {
                 list_dgram_rows: 1,
                 list_after_delay: Duration::ZERO,
                 on_list_after: None,
+                del_ctl_before_acquire_hooks: VecDeque::new(),
                 on_del_ctl_chunk: None,
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
@@ -456,6 +463,7 @@ impl FakeBackend {
                 ctl_log: None,
                 host_mono: false,
             }),
+            ctl_op_lock: Mutex::new(()),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
         }
@@ -784,6 +792,19 @@ impl FakeBackend {
         }
     }
 
+    fn run_del_chunk_hook(&self, chunk_idx: usize) {
+        let mut hook = self.st().on_del_ctl_chunk.take();
+        if let Some(f) = hook.as_mut() {
+            f(chunk_idx);
+        }
+        if let Some(f) = hook {
+            let mut st = self.st();
+            if st.on_del_ctl_chunk.is_none() {
+                st.on_del_ctl_chunk = Some(f);
+            }
+        }
+    }
+
     fn del_ctl_chunked(
         &self,
         ops: &[SetOp],
@@ -791,14 +812,14 @@ impl FakeBackend {
         chunk_delay: Duration,
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
     ) -> Vec<Result<(), IpsetError>> {
         const CHUNK: usize = 64;
         let mut out = Vec::with_capacity(ops.len());
         let mut offset = 0usize;
         for (chunk_idx, chunk) in ops.chunks(CHUNK).enumerate() {
-            if cancelled.is_some_and(|c| c.load(Ordering::Acquire))
-                || deadline.is_some_and(|d| self.mono() >= d)
-            {
+            let timed_out = self.advance_before(chunk_delay, deadline, cancelled).is_err();
+            if timed_out {
                 out.extend(std::iter::repeat_n(
                     Err(IpsetError::Timeout),
                     ops.len() - out.len(),
@@ -809,30 +830,30 @@ impl FakeBackend {
             let hit = fault
                 .as_ref()
                 .and_then(|(at, err)| (*at < end).then(|| (at.saturating_sub(offset), err.clone())));
-            let timed_out = self.advance_before(chunk_delay, deadline, cancelled).is_err();
-            if timed_out {
+            let aborted = {
+                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !allow_send()
+                    || cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+                    || deadline.is_some_and(|d| self.mono() >= d)
+                {
+                    true
+                } else if let Some((split, err)) = hit {
+                    out.extend(self.do_del(&chunk[..split]));
+                    out.extend(std::iter::repeat_n(Err(err), ops.len() - out.len()));
+                    return out;
+                } else {
+                    out.extend(self.do_del(chunk));
+                    false
+                }
+            };
+            if aborted {
                 out.extend(std::iter::repeat_n(
                     Err(IpsetError::Timeout),
                     ops.len() - out.len(),
                 ));
                 break;
             }
-            if let Some((split, err)) = hit {
-                out.extend(self.do_del(&chunk[..split]));
-                out.extend(std::iter::repeat_n(Err(err), ops.len() - out.len()));
-                break;
-            }
-            out.extend(self.do_del(chunk));
-            let mut hook = self.st().on_del_ctl_chunk.take();
-            if let Some(f) = hook.as_mut() {
-                f(chunk_idx);
-            }
-            if let Some(f) = hook {
-                let mut st = self.st();
-                if st.on_del_ctl_chunk.is_none() {
-                    st.on_del_ctl_chunk = Some(f);
-                }
-            }
+            self.run_del_chunk_hook(chunk_idx);
             offset = end;
         }
         out
@@ -845,6 +866,7 @@ impl FakeBackend {
         delay: Duration,
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
     ) -> Vec<Result<(), IpsetError>> {
         if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
             return vec![Err(IpsetError::Timeout); ops.len()];
@@ -852,7 +874,13 @@ impl FakeBackend {
         match fault {
             Some((at, err)) => {
                 let split = at.min(ops.len());
-                let mut r = self.do_del(&ops[..split]);
+                let mut r = {
+                    let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    if !allow_send() {
+                        return vec![Err(IpsetError::Timeout); ops.len()];
+                    }
+                    self.do_del(&ops[..split])
+                };
                 r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
                 // Clamp simulated timeout delay to remaining request deadline.
                 self.advance_before(delay, deadline, cancelled).ok();
@@ -861,6 +889,10 @@ impl FakeBackend {
             None => {
                 if let Err(e) = self.advance_before(delay, deadline, cancelled) {
                     return vec![Err(e); ops.len()];
+                }
+                let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !allow_send() {
+                    return vec![Err(IpsetError::Timeout); ops.len()];
                 }
                 self.do_del(ops)
             }
@@ -1122,6 +1154,7 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
+        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st();
         if st.create_fail.contains(&spec.name) {
             return Err(IpsetError::Timeout);
@@ -1145,6 +1178,7 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError> {
+        let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st();
         if !st.sets.contains_key(name) && !st.list_sets.contains_key(name) {
             return Err(IpsetError::Kernel(2));
@@ -1348,8 +1382,22 @@ impl Backend for FakeBackend {
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
+        self.ipset_del_ctl_guarded(ops, deadline, cancelled, &|| true)
+    }
+
+    fn ipset_del_ctl_guarded(
+        &self,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+        allow_send: &dyn Fn() -> bool,
+    ) -> Vec<Result<(), IpsetError>> {
         if ops.is_empty() {
             return Vec::new();
+        }
+        let pre_hook = self.st().del_ctl_before_acquire_hooks.pop_front();
+        if let Some(f) = pre_hook {
+            f(self);
         }
         if let Err(e) = self.acquire_ctl_before(deadline, cancelled) {
             return vec![Err(e); ops.len()];
@@ -1359,6 +1407,10 @@ impl Backend for FakeBackend {
             return vec![Err(e); ops.len()];
         }
         {
+            let _ctl = self.ctl_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !allow_send() {
+                return vec![Err(IpsetError::Timeout); ops.len()];
+            }
             let mut st = self.st();
             st.ctl_del_calls += 1;
             st.ctl_del_ops += ops.len();
@@ -1378,9 +1430,9 @@ impl Backend for FakeBackend {
             )
         };
         let r = if !chunk_delay.is_zero() || has_chunk_hook {
-            self.del_ctl_chunked(ops, fault, chunk_delay, deadline, cancelled)
+            self.del_ctl_chunked(ops, fault, chunk_delay, deadline, cancelled, allow_send)
         } else {
-            self.del_ctl_whole(ops, fault, batch_delay, deadline, cancelled)
+            self.del_ctl_whole(ops, fault, batch_delay, deadline, cancelled, allow_send)
         };
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
             self.st().ctl_socket_open = false;

@@ -56,6 +56,9 @@ impl Pending {
 pub struct Mailbox {
     pending: Mutex<Pending>,
     pub notify: Notify,
+    /// Dedicated wake for `rules_repaired` so dump writers waiting at 0 bytes transmitted can
+    /// observe repair publication without consuming `notify` permits for `conditions`/`set_full`.
+    repaired_notify: Notify,
 }
 
 impl Mailbox {
@@ -67,6 +70,10 @@ impl Mailbox {
     /// notifications ahead of a `dump` reply without delaying or dropping unrelated events.
     pub fn take_repaired(&self) -> Option<RulesRepaired> {
         lock(&self.pending).repaired.take()
+    }
+
+    pub fn repaired_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.repaired_notify.notified()
     }
 
     fn push_conditions(&self, c: &Conditions) {
@@ -100,6 +107,7 @@ impl Mailbox {
                 }
             }
         }
+        self.repaired_notify.notify_one();
         self.notify.notify_one();
     }
 
@@ -154,6 +162,9 @@ pub struct Shared {
     /// every kernel set creation/recreation so dump captures, cursor pages, responses, and
     /// `rules_repaired` notifications stay strictly ordered.
     set_incarnations: [AtomicU64; 4],
+    /// Wakes dump writers blocked on a nonwritable socket as soon as any timed-set incarnation
+    /// advances so zero-byte and partial stale dump frames fail closed immediately.
+    incarnation_notify: Notify,
 }
 
 impl Default for Shared {
@@ -165,6 +176,7 @@ impl Default for Shared {
             engine_beat: AtomicU64::new(0),
             pending_apply: Mutex::default(),
             set_incarnations: std::array::from_fn(|_| AtomicU64::new(1)),
+            incarnation_notify: Notify::new(),
         }
     }
 }
@@ -268,7 +280,17 @@ impl Shared {
 
     /// Advances and returns the monotonic incarnation for timed set `set`.
     pub fn bump_set_incarnation(&self, set: &str) -> u64 {
-        timed_index(set).map_or(0, |i| self.set_incarnations[i].fetch_add(1, Ordering::SeqCst) + 1)
+        let next =
+            timed_index(set).map_or(0, |i| self.set_incarnations[i].fetch_add(1, Ordering::SeqCst) + 1);
+        if next != 0 {
+            self.incarnation_notify.notify_waiters();
+        }
+        next
+    }
+
+    /// Notifies waiters whenever any timed set's incarnation advances.
+    pub fn incarnation_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.incarnation_notify.notified()
     }
 
     /// Snapshot of all four timed sets' incarnations (for `hello`).
