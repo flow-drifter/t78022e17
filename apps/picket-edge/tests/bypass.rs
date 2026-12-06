@@ -1866,8 +1866,9 @@ async fn a_change_from_an_address_that_moved_meanwhile_is_refused() {
 /// A re-check reads the clock once it has its turn (README §2 Clocks; #134): the activation's
 /// re-check, queued behind another holder of the turn while the clock is synchronised, finds
 /// it unsynchronised when its turn comes and is skipped; it runs once the clock syncs. The
-/// fixture starts from quiet (every re-check started so far has ended) and follows that one
-/// re-check, by its number, from its queueing to its end.
+/// fixture starts from quiet (the initial activation's re-check, the first, has ended, and so
+/// has every one started since) and follows the one it queues, by its number, from its
+/// queueing to its end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
     let e = env(
@@ -1882,10 +1883,10 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
     assert!(
         wait_until(T, || {
             let m = marks();
-            m.ended == m.started
+            m.ended_ids.contains(&1) && m.ended == m.started
         })
         .await,
-        "startup's re-checks ended"
+        "the initial activation's re-check ended, and every one since"
     );
     let armed = marks().started;
     let turn = edge.bypass.hold_turn().await;
@@ -1919,9 +1920,10 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
 }
 
 /// An extension is checked before any grant as a new allow is (#134 item 84): a stored IP
-/// allow whose addresses hold none in its IP's family (they moved away) can't be extended, so
-/// a request extending it is refused, 503 `firewall` at its entry, before the request's other
-/// grant reaches the helper, and nothing changes. Shortening and revoking it need no grant.
+/// allow whose addresses hold none in its IP's family (they moved away), or whose target isn't
+/// an IP (an edited file), can't be extended, so a request extending it is refused, 503
+/// `firewall` at its entry, before the request's other grant reaches the helper, and nothing
+/// changes. Shortening and revoking it need no grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant() {
     use std::sync::atomic::Ordering;
@@ -1937,65 +1939,71 @@ async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant(
     .await;
     let edge = Arc::clone(&e.r.edge);
     assert!(wait_until(T, || edge.fw.state.load().connected).await);
-    // This device's stored IP allow, its addresses gone (an IPv6 one left: none in IPv4).
+    // This device's stored IP allows: one with its addresses gone (an IPv6 one left: none in
+    // IPv4), one whose target can't be read.
     let now_ts = Timestamp::now();
-    let stored = picket_edge::allows::StoredAllow {
-        allow_id: "a-000000000001".into(),
+    let stored = |id: &str, target: &str, addresses: &[&str]| picket_edge::allows::StoredAllow {
+        allow_id: id.into(),
         kind: picket_api::logs::AllowKind::Ip,
         device: "127.0.0.1".into(),
         device_name: None,
         source_addr: "127.0.0.1".into(),
-        target: "1.2.3.4".into(),
+        target: target.into(),
         subdomains: None,
         block_id: None,
         profile: None,
         block_time: None,
         block_ttl: None,
-        addresses: vec!["::1".into()],
+        addresses: addresses.iter().map(|x| (*x).to_owned()).collect(),
         created_at: now_ts,
         expires_at: now_ts + jiff::SignedDuration::from_secs(600),
         extra: Default::default(),
     };
-    edge.allows.upsert(stored.clone()).unwrap();
-    let before = edge.allows.list();
-    gate.held.store(0, Ordering::SeqCst);
-    gate.hold.send_replace(true);
-    let (st, v) = e
-        .ext(
-            "PATCH",
-            Some(json!([
-                {"ip": "5.6.7.8", "expires_at": now() + 600},
-                {"allow_id": stored.allow_id, "expires_at": now() + 1200},
-            ])),
-        )
-        .await;
-    gate.hold.send_replace(false);
-    assert_eq!(st, 503, "{v}");
-    assert_eq!(
-        (&v["error"]["code"], &v["error"]["index"]),
-        (&json!("firewall"), &json!(1)),
-        "{v}"
-    );
-    assert_eq!(gate.held.load(Ordering::SeqCst), 0, "a grant reached the helper");
-    assert_eq!(edge.allows.list(), before);
-    assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
-    // Shortening it needs no grant; nor does revoking it.
-    let (st, v) = e
-        .ext(
-            "PATCH",
-            Some(json!([{"allow_id": stored.allow_id, "expires_at": now() + 120}])),
-        )
-        .await;
-    assert_eq!(st, 200, "{v}");
-    assert!(edge.allows.list()[0].expires_at < stored.expires_at);
-    let (st, v) = e
-        .ext(
-            "PATCH",
-            Some(json!([{"allow_id": stored.allow_id, "expires_at": now() - 1}])),
-        )
-        .await;
-    assert_eq!(st, 200, "{v}");
-    assert!(edge.allows.list().is_empty());
+    for a in [
+        stored("a-000000000001", "1.2.3.4", &["::1"]),
+        stored("a-000000000002", "not-an-ip", &["127.0.0.1"]),
+    ] {
+        edge.allows.upsert(a.clone()).unwrap();
+        let before = edge.allows.list();
+        gate.held.store(0, Ordering::SeqCst);
+        gate.hold.send_replace(true);
+        let (st, v) = e
+            .ext(
+                "PATCH",
+                Some(json!([
+                    {"ip": "5.6.7.8", "expires_at": now() + 600},
+                    {"allow_id": a.allow_id, "expires_at": now() + 1200},
+                ])),
+            )
+            .await;
+        gate.hold.send_replace(false);
+        assert_eq!(st, 503, "{v}");
+        assert_eq!(
+            (&v["error"]["code"], &v["error"]["index"]),
+            (&json!("firewall"), &json!(1)),
+            "{v}"
+        );
+        assert_eq!(gate.held.load(Ordering::SeqCst), 0, "a grant reached the helper");
+        assert_eq!(edge.allows.list(), before);
+        assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
+        // Shortening it needs no grant; nor does revoking it.
+        let (st, v) = e
+            .ext(
+                "PATCH",
+                Some(json!([{"allow_id": a.allow_id, "expires_at": now() + 120}])),
+            )
+            .await;
+        assert_eq!(st, 200, "{v}");
+        assert!(edge.allows.list()[0].expires_at < a.expires_at);
+        let (st, v) = e
+            .ext(
+                "PATCH",
+                Some(json!([{"allow_id": a.allow_id, "expires_at": now() - 1}])),
+            )
+            .await;
+        assert_eq!(st, 200, "{v}");
+        assert!(edge.allows.list().is_empty());
+    }
     e.r.shutdown().await;
 }
 

@@ -1106,24 +1106,6 @@ impl Bypass {
         // If one fails (or the write after them does), each is put back as it was: a new one's
         // entries removed, an extended one's back at its previous expiry (all or nothing).
         // Shortenings and revocations can't fail the request and follow the write.
-        // The grants planned: each new and extended IP allow, with the addresses its pairs go to
-        // (an extension's are the stored allow's).
-        let grants: Vec<(&StoredAllow, Option<&StoredAllow>, IpAddr, Vec<IpAddr>)> = plans
-            .iter()
-            .filter_map(|p| {
-                let (a, prev) = match p {
-                    Plan::Create(a) => (&**a, None),
-                    Plan::Retime { old, new } => (&**new, Some(&**old)),
-                    Plan::Revoke(_) => return None,
-                };
-                if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
-                    return None;
-                }
-                let ip = a.target.parse::<IpAddr>().ok()?.to_canonical();
-                let addrs = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
-                Some((a, prev, ip, addrs))
-            })
-            .collect();
         // The entry that names an allow.
         let entry_of = |a: &StoredAllow| {
             entries.iter().position(|e| {
@@ -1134,13 +1116,35 @@ impl Bypass {
                     || e.allow_id.as_deref() == Some(a.allow_id.as_str())
             })
         };
-        // Checked before any reaches the helper: a grant with no address in its IP's family
-        // can't be made (a pair needs one), an extension's included (its addresses can have
-        // moved away), so the request is refused as that grant would be, with nothing to undo.
-        for (a, _, ip, addrs) in &grants {
+        // The grants planned, each new and extended IP allow with the IP and the addresses its
+        // pairs go to (an extension's are the stored allow's), all checked before any reaches
+        // the helper: one the firewall can't take is refused as its grant would be, with nothing
+        // to undo. A stored allow whose target isn't an IP (the file was edited) can't be
+        // extended, and one with no address in its IP's family (they moved away) can't either:
+        // a pair needs both.
+        let mut grants: Vec<(&StoredAllow, Option<&StoredAllow>, IpAddr, Vec<IpAddr>)> = Vec::new();
+        for p in &plans {
+            let (a, prev) = match p {
+                Plan::Create(a) => (&**a, None),
+                Plan::Retime { old, new } => (&**new, Some(&**old)),
+                Plan::Revoke(_) => continue,
+            };
+            if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
+                continue;
+            }
+            let Ok(ip) = a.target.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
+                return Err(Refusal::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "firewall",
+                    "the firewall didn't take the allow: its target isn't an IP address",
+                    entry_of(a),
+                ));
+            };
+            let addrs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
             if !addrs.iter().any(|x| x.to_canonical().is_ipv4() == ip.is_ipv4()) {
                 return Err(no_family_address(entry_of(a)));
             }
+            grants.push((a, prev, ip, addrs));
         }
         let mut granted: Vec<(Vec<FwKey>, Option<StoredAllow>)> = Vec::new();
         for (a, prev, ip, addrs) in grants {
