@@ -24,8 +24,8 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { CLIENTS_FOLLOW, isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
 import {
-  canonicalDeviceIps,
-  deviceMac,
+  deviceEvalSlots,
+  deviceKnownMacs,
   evaluateClientDraft,
   evaluateEntryChange,
   inRange,
@@ -74,8 +74,7 @@ function validate(v: ClientValues): Record<string, string> {
 export function devicesNamedBy(draft: Pick<ClientDef, "macs" | "source_ips">, devices: SeenDevice[]): SeenDevice[] {
   const macs = new Set((draft.macs ?? []).map((m) => normalizeMac(m)).filter(Boolean));
   return devices.filter((d) => {
-    const own = deviceMac(d);
-    if (own !== null && macs.has(own)) return true;
+    if (deviceKnownMacs(d).some((m) => macs.has(m))) return true;
     const addrs = d.addresses.length > 0 ? d.addresses : parseIp(d.key) ? [d.key] : [];
     return (draft.source_ips ?? []).some((r) => addrs.some((a) => inRange(a, r)));
   });
@@ -327,10 +326,10 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   // Track devices spanning multiple buckets or matching only a strict subset of their canonical IPs
   // so dual-stack labels disambiguate partial reach/loss deterministically.
   const bucketCount = new Map<string, number>();
-  const totalIpsByKey = new Map<string, number>();
+  const totalSlotsByKey = new Map<string, number>();
   const recordDevice = (d: SeenDevice) => {
     bucketCount.set(d.key, (bucketCount.get(d.key) ?? 0) + 1);
-    if (!totalIpsByKey.has(d.key)) totalIpsByKey.set(d.key, canonicalDeviceIps(d).length);
+    if (!totalSlotsByKey.has(d.key)) totalSlotsByKey.set(d.key, deviceEvalSlots(d).slots.length);
   };
   for (const x of impact.named) recordDevice(x.device);
   for (const x of impact.profileOnly) recordDevice(x.device);
@@ -340,7 +339,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   for (const x of impact.unknown) recordDevice(x.device);
 
   const isSplitDevice = (d: SeenDevice, slotCount: number, force = false): boolean =>
-    force || (bucketCount.get(d.key) ?? 0) > 1 || ((totalIpsByKey.get(d.key) ?? 0) > 1 && slotCount < (totalIpsByKey.get(d.key) ?? 0));
+    force || (bucketCount.get(d.key) ?? 0) > 1 || ((totalSlotsByKey.get(d.key) ?? 0) > 1 && slotCount < (totalSlotsByKey.get(d.key) ?? 0));
 
   const labelFor = (d: SeenDevice, address: string | null, split: boolean): string =>
     address !== null && split ? `${deviceLabel(d)} (${address})` : deviceLabel(d);
@@ -899,12 +898,12 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         state: "known",
         incomplete,
         items: deleteChanges.map(({ device: d, addresses }) => {
-          const totalIps = canonicalDeviceIps(d).length;
+          const totalSlots = deviceEvalSlots(d).slots.length;
           const effects = addresses.map((a) => ({ address: a.address, text: describeAddrDelete(a.before, a.after, saved.name) }));
           const distinct = new Set(effects.map((e) => e.text));
-          const partialAddrSubset = totalIps > 1 && addresses.length < totalIps;
+          const partialSlotSubset = totalSlots > 1 && addresses.length < totalSlots;
           const effect =
-            distinct.size === 1 && !partialAddrSubset
+            distinct.size === 1 && !partialSlotSubset
               ? (effects[0]?.text ?? "is no longer named")
               : effects.map((e) => (e.address ? `${e.address}: ${e.text}` : e.text)).join("; ");
           return {

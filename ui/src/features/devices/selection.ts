@@ -371,6 +371,81 @@ export function deviceMac(device: Pick<DeviceIdentity, "key" | "mac">): string |
 }
 
 /**
+ * All authoritative known MACs of a seen device (normalized, deduplicated, in deterministic order).
+ * Excludes "seen at its address" hints on address-keyed devices (`device.mac == null`).
+ */
+export function deviceKnownMacs(device: Pick<DeviceIdentity, "key" | "mac"> & { macs?: readonly string[] }): string[] {
+  const out: string[] = [];
+  const primary = deviceMac(device);
+  if (primary) out.push(primary);
+  if (device.mac !== null && device.mac !== undefined && device.macs) {
+    for (const raw of device.macs) {
+      const m = normalizeMac(raw);
+      if (m && !out.includes(m)) out.push(m);
+    }
+  }
+  return out;
+}
+
+/**
+ * The client name actually retained in the query log for `deviceKey`, or `null` when the log keyed
+ * the device by MAC address or IP address. Unlike `Device.client` (which core derives from today's
+ * client list in list order), `deviceKey` preserves the retained log identity.
+ */
+export function retainedLoggedClient(deviceKey: string | null | undefined): string | null {
+  if (!deviceKey) return null;
+  if (normalizeMacKey(deviceKey) !== null) return null;
+  if (parseIpExact(deviceKey) !== null) return null;
+  return deviceKey;
+}
+
+export interface DeviceEvalSlot {
+  mac: string | null;
+  ip: ParsedIp | null;
+  /** Canonical IP label, or null when the device has no observed IP address. */
+  ipLabel: string | null;
+  /**
+   * Display label for this `(mac, ip)` evaluation slot:
+   * - Single-MAC or MAC-less devices: `ipLabel` (identical to single-MAC per-address evaluation).
+   * - Multi-MAC devices (`knownMacs.length > 1`): `mac`, or `${mac} at ${ipLabel}` when multi-IP.
+   */
+  slotLabel: string | null;
+}
+
+/**
+ * Expands a device into every feasible `(known MAC, canonical IP)` evaluation slot. Single-MAC and
+ * MAC-less devices produce the exact same per-IP slots with zero extra evaluations.
+ */
+export function deviceEvalSlots(
+  device: Pick<DeviceIdentity, "key" | "mac" | "addresses"> & { macs?: readonly string[] },
+): {
+  knownMacs: string[];
+  canonicalIps: CanonicalAddress[];
+  slots: DeviceEvalSlot[];
+} {
+  const knownMacs = deviceKnownMacs(device);
+  const canonicalIps = canonicalDeviceIps(device);
+  const macs: (string | null)[] = knownMacs.length > 0 ? knownMacs : [null];
+  const ips: (CanonicalAddress | null)[] = canonicalIps.length > 0 ? canonicalIps : [null];
+  const multiMac = knownMacs.length > 1;
+  const multiIp = canonicalIps.length > 1;
+  const slots: DeviceEvalSlot[] = [];
+  for (const mac of macs) {
+    for (const ipSlot of ips) {
+      const ip = ipSlot?.ip ?? null;
+      const ipLabel = ipSlot?.label ?? null;
+      const slotLabel = multiMac
+        ? multiIp && ipLabel !== null
+          ? `${mac} at ${ipLabel}`
+          : mac
+        : ipLabel;
+      slots.push({ mac, ip, ipLabel, slotLabel });
+    }
+  }
+  return { knownMacs, canonicalIps, slots };
+}
+
+/**
  * Whether a device identity can represent queries carrying an unconfigured MAC (one owned by no
  * client entry). On the edge (`Clients::log_name`), a MAC-keyed or MAC-owning client has known
  * MAC(s) and an address-keyed device only occurs when `d.mac` is absent; only a range-named client

@@ -108,19 +108,22 @@ describe("seen devices", () => {
     expect(within(tablet).getByText("02:11:22:33:44:55")).toBeInTheDocument();
     expect(within(tablet).getByText("private MAC")).toBeInTheDocument();
     expect(within(tablet).queryByRole("link", { name: /as a client/ })).toBeNull();
-    // An entry that only names its devices leaves them on the default profile.
+    // An entry that only names its devices leaves them on the default profile; `laptop` was keyed
+    // by client name "laptop" in the retained log, which differs from its current range owner `lan`.
     const laptop = row(table, "laptop");
     expect(within(laptop).getByRole("link", { name: "Profile: default" })).toBeInTheDocument();
     expect(laptop).toHaveTextContent("the default profile");
+    expect(laptop).toHaveTextContent("its last queries were logged as client laptop");
     expect(within(laptop).getByText("client")).toBeInTheDocument();
-    // By the configuration as it is now, not by what the log last called the device: the tablet's
-    // second MAC is in no entry, so it gets the default, and the log's name for it is shown as such.
+    // MAC-keyed device `02:aa:bb:cc:dd:01`: its retained key is a MAC (not client "tablet"), so
+    // even when core's derived `Device.client` carried "tablet", the UI must NOT falsely claim
+    // its queries were logged as client tablet.
     const second = within(table)
       .getAllByRole("link", { name: "tablet" })
       .find((a) => a.getAttribute("href") !== "/devices/tablet")!
       .closest("tr")!;
     expect(within(second).getByRole("link", { name: "Profile: default" })).toBeInTheDocument();
-    expect(second).toHaveTextContent("its last queries were logged as client tablet");
+    expect(second.textContent).not.toContain("its last queries were logged as client tablet");
     // No entry: the default profile, and the device can be added.
     const byAddress = row(table, "192.0.2.11");
     expect(within(byAddress).getByRole("link", { name: "Profile: default" })).toBeInTheDocument();
@@ -2654,5 +2657,439 @@ describe("device identity naming vs protection supplier and default-fallback rea
       T,
     );
     vRefuseClosed.unmount();
+  });
+
+  it("evaluates every known MAC of multi-MAC device `radio` across client form, device page, seen-device list, and default change (IPv4/IPv6, loaded/unread)", async () => {
+    const user = userEvent.setup();
+    const mac1 = "02:aa:bb:cc:dd:41";
+    const mac2 = "02:aa:bb:cc:dd:42";
+    const secondOnlyProf = { ...DEFAULT, id: "second-only", name: "SecondOnly", admitted_sources: [{ network: "net-mac2" }] };
+    const radioNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-mac2", name: "NetMac2", entries: [mac2], system: false },
+    ];
+    const radioClient = { name: "radio", position: 0, macs: [mac1, mac2], source_ips: [], profile: null, tags: [] };
+    const radioSeen = {
+      key: "radio",
+      mac: mac1,
+      macs: [mac1, mac2],
+      addresses: ["10.0.0.5"],
+      name: "radio",
+      ptr: null,
+      dhcp_name: null,
+      client: "radio",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 4,
+      blocked: 0,
+      configured: { profile: "default", reason: "default" as const, client: null },
+    };
+
+    // 1) Client edit form `/clients/radio`: assigning `second-only` shows per-MAC split (NOT unchanged default).
+    core([
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioClient], next_cursor: null } },
+      { method: "GET", path: "/clients/radio", body: radioClient },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: radioNets, next_cursor: null } },
+    ]);
+    const vClient = renderApp("/clients/radio");
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(form).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    const impactClient = () => form.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impactClient()).toHaveTextContent(
+          `Effective protection for named devices: radio (${mac1}) gets the default profile (default); radio (${mac2}) gets profile second-only (from radio).`,
+        ),
+      T,
+    );
+    expect(impactClient().textContent).not.toContain("does not apply to radio");
+    vClient.unmount();
+
+    // 2) Device page `/devices/radio`: changing profile to `second-only` shows transition on `mac2` (NOT unchanged default).
+    core([
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioClient], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: radioNets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/radio/protection",
+        body: { device: "radio", client: "radio", configured: radioSeen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vDevChange = renderApp("/devices/radio");
+    await user.click(await screen.findByLabelText("Profile assigned by the client entry radio", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          `This device goes from the default profile (default) to ${mac1} → the default profile (default); ${mac2} → profile second-only.`,
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("does not change");
+    vDevChange.unmount();
+
+    // 3) Seen-device list `/devices` AND `/devices/radio` when `radio` assigns `second-only` (and when default = `second-only`):
+    //    surfaces per-MAC uncertainty instead of claiming sole default or refusal.
+    const radioAssignedClient = { ...radioClient, profile: "second-only" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioAssignedClient], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: radioNets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/radio/protection",
+        body: { device: "radio", client: "radio", configured: radioSeen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vList = renderApp("/devices");
+    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const radioRow = row(table, "radio");
+    await waitFor(() => expect(radioRow).toHaveTextContent("Depends on MAC"), T);
+    expect(radioRow).toHaveTextContent(`${mac1}: default (default); ${mac2}: second-only (radio)`);
+    vList.unmount();
+
+    const vDevWhy = renderApp("/devices/radio");
+    const protWhy = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protWhy).toHaveTextContent(
+          `Protection depends on the device's MAC address: ${mac1} gets the default profile (default); ${mac2} gets profile second-only (from radio).`,
+        ),
+      T,
+    );
+    vDevWhy.unmount();
+
+    // 4) Default profile change `/devices?tab=clients`: setting default from None to `second-only` reports 1 device (NOT 0),
+    //    including IPv6 seen addresses and unread-network uncertainty control.
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+    const radioV6Seen = { ...radioSeen, addresses: ["2001:db8::5"], configured: { profile: null, reason: "none" as const, client: null } };
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioV6Seen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioClient], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: radioNets, next_cursor: null } },
+    ]);
+    const vDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile on some MAC addresses of 1 seen device.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      `Per-MAC effect: radio: ${mac1} keeps no profile (queries refused); ${mac2} goes from no profile (queries refused) to the default profile (second-only).`,
+    );
+    vDef.unmount();
+
+    // Unread networks control on default change: reports unknown rather than 0.
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioV6Seen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioClient], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const vDefUnread = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Whether this changes the profile of 1 seen device is not known yet (networks are not known yet).",
+        ),
+      T,
+    );
+    vDefUnread.unmount();
+  });
+
+  it("never infers historical logged client identity from core's derived Device.client on IP-keyed /24+/8 devices (IPv4 and IPv6)", async () => {
+    const broad4 = { name: "broad4", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: "family", tags: [] };
+    const narrow4 = { name: "narrow4", position: 1, macs: [], source_ips: ["10.1.2.0/24"], profile: null, tags: [] };
+    const broad6 = { name: "broad6", position: 2, macs: [], source_ips: ["2001:db8::/32"], profile: "family", tags: [] };
+    const narrow6 = { name: "narrow6", position: 3, macs: [], source_ips: ["2001:db8:1:2::/64"], profile: null, tags: [] };
+    const ip4Seen = {
+      key: "10.1.2.5",
+      mac: null,
+      macs: [],
+      addresses: ["10.1.2.5"],
+      name: "broad4",
+      ptr: null,
+      dhcp_name: null,
+      // Core logs/query.rs derives Device.client in list order (`broad4` is position 0).
+      client: "broad4",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 5,
+      blocked: 0,
+      configured: { profile: "family", reason: "client_range" as const, client: "broad4" },
+    };
+    const ip6Seen = {
+      key: "2001:db8:1:2::5",
+      mac: null,
+      macs: [],
+      addresses: ["2001:db8:1:2::5"],
+      name: "broad6",
+      ptr: null,
+      dhcp_name: null,
+      client: "broad6",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:19Z",
+      queries: 3,
+      blocked: 0,
+      configured: { profile: "family", reason: "client_range" as const, client: "broad6" },
+    };
+    const retainedDrifted = {
+      key: "former-client",
+      mac: null,
+      macs: [],
+      addresses: ["10.1.2.9"],
+      name: "broad4",
+      ptr: null,
+      dhcp_name: null,
+      client: "broad4",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:18Z",
+      queries: 2,
+      blocked: 0,
+      configured: { profile: "family", reason: "client_range" as const, client: "broad4" },
+    };
+
+    core([
+      { method: "GET", path: "/devices", body: { items: [ip4Seen, ip6Seen, retainedDrifted], next_cursor: null, total: 3, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [broad4, narrow4, broad6, narrow6], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/10.1.2.5/protection",
+        body: { device: "10.1.2.5", client: "broad4", configured: ip4Seen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vTable = renderApp("/devices");
+    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const row4 = within(table).getAllByRole("link", { name: "broad4" }).find((a) => a.getAttribute("href") === "/devices/10.1.2.5")!.closest("tr")!;
+    const row6 = within(table).getAllByRole("link", { name: "broad6" }).find((a) => a.getAttribute("href") === "/devices/2001%3Adb8%3A1%3A2%3A%3A5")!.closest("tr")!;
+    const rowFormer = within(table).getAllByRole("link", { name: "broad4" }).find((a) => a.getAttribute("href") === "/devices/former-client")!.closest("tr")!;
+    await waitFor(() => expect(row4).toHaveTextContent("from the client entry broad4"), T);
+    expect(row4.textContent).not.toContain("its last queries were logged as client");
+    expect(row6).toHaveTextContent("from the client entry broad6");
+    expect(row6.textContent).not.toContain("its last queries were logged as client");
+    // A genuinely client-name-keyed device whose retained key differs from its current owner `narrow4` DOES show its retained key.
+    expect(rowFormer).toHaveTextContent("its last queries were logged as client former-client");
+    expect(rowFormer.textContent).not.toContain("logged as client broad4");
+    vTable.unmount();
+
+    // On `/devices/10.1.2.5`, Identity links naming owner `narrow4` while Protection preserves supplier `broad4`.
+    const vDetail = renderApp("/devices/10.1.2.5");
+    const prot = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    const id = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(prot).toHaveTextContent("because the client entry broad4, whose source range contains its address, assigns it."), T);
+    const idClient = within(id).getByText("Client entry", { selector: "dt" }).nextElementSibling as HTMLElement;
+    expect(within(idClient).getByRole("link", { name: "narrow4" })).toHaveAttribute("href", "/clients/narrow4");
+    expect(within(idClient).queryByRole("link", { name: "broad4" })).toBeNull();
+    vDetail.unmount();
+  });
+
+  it("represents conditional admission truthfully for unseen MACs and unread networks on MAC-admitted default fallback, while keeping denied/missing/names-only controls", async () => {
+    const mac = "02:aa:bb:cc:dd:55";
+    const macDefProf = { ...DEFAULT, id: "mac-def", name: "MacDef", admitted_sources: [{ network: "net-mac55" }] };
+    const ipV4LimitedProf = { ...DEFAULT, id: "ip4-limited", name: "Ip4Limited", admitted_sources: [{ network: "net-lan4" }] };
+    const ipV6LimitedProf = { ...DEFAULT, id: "ip6-limited", name: "Ip6Limited", admitted_sources: [{ network: "net-lan6" }] };
+    const condNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-mac55", name: "NetMac55", entries: [mac], system: false },
+      { id: "net-lan4", name: "NetLan4", entries: ["10.50.0.0/24"], system: false },
+      { id: "net-lan6", name: "NetLan6", entries: ["2001:db8:50::/48"], system: false },
+    ];
+    const macDefSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: "mac-def" } };
+    const defaultFallbackProt = {
+      device: "nursery",
+      client: "nursery",
+      configured: { profile: "mac-def", reason: "default" as const, client: null },
+      observed: [],
+      complete: true,
+      range: protRange,
+    };
+
+    // 1) Unseen MAC (`addresses: []`, networks loaded) with IPv4-limited assigned profile -> conditional on source address (NOT "does not admit").
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "ip4-limited", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, ipV4LimitedProf, ipV6LimitedProf, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: condNets, next_cursor: null } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vUnseenV4 = renderApp("/devices/nursery");
+    const protUnseenV4 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protUnseenV4).toHaveTextContent(
+          "Without a seen source address, this device currently falls back to the default profile mac-def: the client entry nursery names this device and assigns the profile ip4-limited, whose admission depends on the device's source address (not yet seen).",
+        ),
+      T,
+    );
+    expect(protUnseenV4.textContent).not.toContain("does not admit this device");
+    vUnseenV4.unmount();
+
+    // 2) Unseen MAC with IPv6-limited assigned profile -> conditional on source address.
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "ip6-limited", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, ipV6LimitedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: condNets, next_cursor: null } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vUnseenV6 = renderApp("/devices/nursery");
+    const protUnseenV6 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protUnseenV6).toHaveTextContent(
+          "Without a seen source address, this device currently falls back to the default profile mac-def: the client entry nursery names this device and assigns the profile ip6-limited, whose admission depends on the device's source address (not yet seen).",
+        ),
+      T,
+    );
+    expect(protUnseenV6.textContent).not.toContain("does not admit this device");
+    vUnseenV6.unmount();
+
+    // 3) Unread `/networks` (500) -> conditional on unread network definitions (NOT "does not admit").
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "ip4-limited", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, ipV4LimitedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vUnread = renderApp("/devices/nursery");
+    const protUnread = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protUnread).toHaveTextContent(
+          "By the current configuration preview it falls back to the default profile mac-def, though whether that applies is not fully known yet: the client entry nursery names this device and assigns the profile ip4-limited, whose admission is not known yet because network definitions could not be read.",
+        ),
+      T,
+    );
+    expect(protUnread.textContent).not.toContain("does not admit this device");
+    vUnread.unmount();
+
+    // 4) Controls on the SAME unseen MAC + MAC-admitted default:
+    //    4a) Actually denied (`closed` with `admitted_sources: []`): stays definitive "does not admit this device".
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "closed", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: condNets, next_cursor: null } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vDeniedCtrl = renderApp("/devices/nursery");
+    const protDeniedCtrl = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protDeniedCtrl).toHaveTextContent(
+          "By the current configuration it gets the profile mac-def because it is the default profile: the client entry nursery names this device and assigns the profile closed, which does not admit this device.",
+        ),
+      T,
+    );
+    vDeniedCtrl.unmount();
+
+    //    4b) Missing profile (`ghost`): stays definitive "does not exist".
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "ghost", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: condNets, next_cursor: null } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vMissingCtrl = renderApp("/devices/nursery");
+    const protMissingCtrl = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protMissingCtrl).toHaveTextContent(
+          "By the current configuration it gets the profile mac-def because it is the default profile: the client entry nursery names this device and assigns the profile ghost, which does not exist.",
+        ),
+      T,
+    );
+    vMissingCtrl.unmount();
+
+    //    4c) Names-only (`profile: null`): stays "assigns no profile".
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: null, tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: condNets, next_cursor: null } },
+      { method: "GET", path: "/devices/nursery/protection", body: defaultFallbackProt },
+    ]);
+    const vNamesOnlyCtrl = renderApp("/devices/nursery");
+    const protNamesOnlyCtrl = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protNamesOnlyCtrl).toHaveTextContent(
+          "By the current configuration it gets the profile mac-def because it is the default profile: the client entry nursery names this device but assigns no profile.",
+        ),
+      T,
+    );
+    vNamesOnlyCtrl.unmount();
+  });
+
+  it("explains observed multi-address profile differences without claiming configuration changed (durable multi-address fixture)", async () => {
+    const lan4 = { name: "lan4", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: "family", tags: [] };
+    const dualSeen = {
+      key: "dual-box",
+      mac: null,
+      macs: [],
+      addresses: ["2001:db8::5", "10.0.0.5"],
+      name: null,
+      ptr: null,
+      dhcp_name: "dual-box",
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 6,
+      blocked: 0,
+      configured: { profile: "default", reason: "default" as const, client: null },
+    };
+    const observedRange = { profile: "family", selected: "client_range", edge: EDGE, listener: "plain-53", queries: 4, last_seen: "2026-11-25T01:18:10Z" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [dualSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [lan4], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/dual-box/protection",
+        body: { device: "dual-box", client: null, configured: dualSeen.configured, observed: [observedRange], complete: true, range: protRange },
+      },
+    ]);
+    const vDual = renderApp("/devices/dual-box");
+    const protDual = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protDual).toHaveTextContent(
+          "Protection depends on the device's source address: 10.0.0.5 gets profile family (from lan4); 2001:db8::5 gets the default profile (default).",
+        ),
+      T,
+    );
+    expect(protDual.querySelector("[data-slot=observed]")).toHaveTextContent(
+      "These queries used a different profile from the current preview. Selection can vary by source address or MAC.",
+    );
+    expect(protDual).not.toHaveTextContent("it changed after these queries");
+    vDual.unmount();
   });
 });

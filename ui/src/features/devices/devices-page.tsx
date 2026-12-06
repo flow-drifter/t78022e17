@@ -22,7 +22,17 @@ import type { components } from "@/api/schema";
 import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
-import { canonicalDeviceIps, devicesUsingProfile, evaluateDefaultChange, protectionMapFor, type DefaultDeviceChange, type Protection, type SelectionOutcome } from "./protection";
+import {
+  deviceEvalSlots,
+  deviceKnownMacs,
+  devicesUsingProfile,
+  evaluateDefaultChange,
+  protectionMapFor,
+  retainedLoggedClient,
+  type DefaultDeviceChange,
+  type Protection,
+  type SelectionOutcome,
+} from "./protection";
 
 type DeviceList = components["schemas"]["DeviceList"];
 
@@ -111,9 +121,44 @@ export function DevicesPage() {
   );
 }
 
+function describeCompactSlotOutcome(o: SelectionOutcome): string {
+  if (o.source === "client" && o.profileId) {
+    return o.profileClient ? `${o.profileId} (${o.profileClient.entry.name})` : o.profileId;
+  }
+  if (o.source === "default" && o.profileId) return `${o.profileId} (default)`;
+  if (o.source === "unknown") return "not known yet";
+  return "refused";
+}
+
 /** The profile a device gets and how, by the configuration as it is now (features/devices/protection.ts). */
 export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known: boolean; defaultProfile?: string | null }) {
   if (!known) return <span className="text-small text-muted-foreground">Not known yet</span>;
+  if (p.varies) {
+    const variesLabel =
+      p.varies.by === "mac"
+        ? "Depends on MAC"
+        : p.varies.by === "address"
+          ? "Depends on source address"
+          : "Depends on MAC and address";
+    const shown = p.varies.outcomes.slice(0, 3);
+    const hidden = p.varies.outcomes.length - shown.length;
+    const summary = shown
+      .map((s) => (s.label ? `${s.label}: ${describeCompactSlotOutcome(s.outcome)}` : describeCompactSlotOutcome(s.outcome)))
+      .join("; ");
+    return (
+      <span className="flex flex-col items-start gap-0.5">
+        <span className="text-small font-medium text-attention-foreground">{variesLabel}</span>
+        <span className="text-caption text-muted-foreground">
+          <SafeText>{hidden > 0 ? `${summary}; and ${hidden} more` : summary}</SafeText>
+        </span>
+        {p.loggedClient !== null && !p.agrees && (
+          <span className="text-caption text-attention-foreground">
+            its last queries were logged as client <SafeText>{p.loggedClient}</SafeText>
+          </span>
+        )}
+      </span>
+    );
+  }
   return (
     <span className="flex flex-col items-start gap-0.5">
       {p.profileId ? (
@@ -161,19 +206,22 @@ function SeenDevices() {
   const protections = React.useMemo(
     () =>
       deviceItems
-        ? protectionMapFor(deviceItems, clients.data ?? [], profiles.data ?? [], defaultProfile, networks.data)
+        ? protectionMapFor(deviceItems, clients.data ?? [], profiles.data, defaultProfile, networks.data)
         : new Map<string, Protection>(),
     [deviceItems, clients.data, profiles.data, defaultProfile, networks.data],
   );
-  const fallbackProtection = (dev: SeenDevice): Protection => ({
-    entry: null,
-    matchedBy: null,
-    profileId: null,
-    profile: null,
-    source: "none",
-    loggedClient: dev.client ?? null,
-    agrees: (dev.client ?? null) === null,
-  });
+  const fallbackProtection = (dev: SeenDevice): Protection => {
+    const logged = retainedLoggedClient(dev.key);
+    return {
+      entry: null,
+      matchedBy: null,
+      profileId: null,
+      profile: null,
+      source: "none",
+      loggedClient: logged,
+      agrees: logged === null,
+    };
+  };
   const of = (dev: SeenDevice) => protections.get(dev.key) ?? fallbackProtection(dev);
   const partial = isDeviceListPartial(devices.data);
   const columns: Column<SeenDevice>[] = [
@@ -187,7 +235,7 @@ function SeenDevices() {
           <Link to="/devices/$deviceKey" params={{ deviceKey: dev.key }} className="font-medium hover:underline">
             <SafeText>{deviceLabel(dev)}</SafeText>
           </Link>
-          {of(dev).entry && (
+          {(of(dev).namingEntry ?? of(dev).entry) && (
             <Badge variant="secondary" className="ml-2">
               client
             </Badge>
@@ -209,7 +257,7 @@ function SeenDevices() {
       className: "max-sm:w-14",
       align: "right",
       cell: (dev) =>
-        !dev.client && !of(dev).entry ? (
+        known && !of(dev).namingEntry && !of(dev).entry ? (
           <Button asChild size="sm" variant="outline">
             <Link to="/new/client" search={{ device: dev.key }} aria-label={`Add ${deviceLabel(dev)} as a client`}>
               <UserPlusIcon /> <span className="hidden md:inline">Add as client</span>
@@ -288,9 +336,14 @@ function needsPerAddressDefaultDetail(c: DefaultDeviceChange, next: string | nul
 }
 
 function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
+  const anyMultiMac = items.slice(0, 4).some((c) => deviceKnownMacs(c.device).length > 1);
+  const anyNonMultiMac = items.slice(0, 4).some((c) => deviceKnownMacs(c.device).length <= 1);
   const rendered = items.slice(0, 4).map((c) => {
+    const { slots } = deviceEvalSlots(c.device);
     const order = new Map<string, number>();
-    canonicalDeviceIps(c.device).forEach((ip, idx) => order.set(ip.label, idx));
+    slots.forEach((slot, idx) => {
+      if (slot.slotLabel !== null) order.set(slot.slotLabel, idx);
+    });
     const parts: { order: number; text: string }[] = [];
     for (const a of c.retained) {
       const addr = a.address ? `${a.address} ` : "";
@@ -321,7 +374,12 @@ function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
     return `${deviceLabel(c.device)}: ${parts.map((p) => p.text).join("; ")}`;
   });
   const suffix = items.length > 4 ? `; and ${items.length - 4} more` : "";
-  return `Per-address effect: ${rendered.join("; ")}${suffix}.`;
+  const heading = anyMultiMac
+    ? anyNonMultiMac
+      ? "Per-MAC / address effect"
+      : "Per-MAC effect"
+    : "Per-address effect";
+  return `${heading}: ${rendered.join("; ")}${suffix}.`;
 }
 
 function DefaultProfile() {
@@ -377,18 +435,26 @@ function DefaultProfile() {
     : "Future queries that reach the default will use the selected profile only if it admits their source.";
   const summaryLine = (() => {
     if (!defaultImpact) return false;
+    const partialScopeLabel = (items: readonly DefaultDeviceChange[]): string => {
+      const anyMac = items.some((c) => deviceKnownMacs(c.device).length > 1);
+      const anyIp = items.some((c) => deviceKnownMacs(c.device).length <= 1);
+      if (anyMac && anyIp) return "some MACs or observed addresses";
+      if (anyMac) return "some MAC addresses";
+      return "some observed addresses";
+    };
     if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
-      const anyPartialUnknown = defaultImpact.unknown.some((c) => c.retained.length > 0);
-      return `Whether this changes the profile ${anyPartialUnknown ? "on some observed addresses of " : "of "}${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`;
+      const partialUnk = defaultImpact.unknown.filter((c) => c.retained.length > 0);
+      return `Whether this changes the profile ${partialUnk.length > 0 ? `on ${partialScopeLabel(partialUnk)} of ` : "of "}${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`;
     }
     const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
     if (partialAddressChanges.length === 0) {
       return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null && defaultImpact.changed.length > 0 ? ": their queries will be refused" : ""}.`;
     }
+    const scope = partialScopeLabel(partialAddressChanges);
     if (fullChanges.length === 0) {
-      return `This changes the profile on some observed addresses of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}.`;
+      return `This changes the profile on ${scope} of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}.`;
     }
-    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on some observed addresses only).`;
+    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on ${scope} only).`;
   })();
   return (
     <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile, when its admitted sources allow them. With none, their queries are refused.">

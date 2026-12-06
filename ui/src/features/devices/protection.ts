@@ -29,6 +29,8 @@ import {
   clientEntryFor,
   compileClients,
   configuredSelection,
+  deviceEvalSlots,
+  deviceKnownMacs,
   deviceMac,
   evaluateAt,
   getPrefixForest,
@@ -37,9 +39,11 @@ import {
   namingForCompiled,
   rangeMatchesForIp,
   rangesIntersect,
+  retainedLoggedClient,
   ruleHasMac,
   type CompiledClients,
   type CompiledProfileAdmission,
+  type DeviceEvalSlot,
   type OwnedRange,
   type SelectionContext,
   type SelectionOutcome,
@@ -61,6 +65,8 @@ export {
   clientEntryFor,
   compileClients,
   configuredSelection,
+  deviceEvalSlots,
+  deviceKnownMacs,
   deviceMac,
   evaluateAt,
   inRange,
@@ -71,7 +77,9 @@ export {
   parseRange,
   rangeMatchesForIp,
   rangesIntersect,
+  retainedLoggedClient,
   type CompiledClients,
+  type DeviceEvalSlot,
   type SelectionContext,
   type SelectionOutcome,
   type UnknownCause,
@@ -79,22 +87,36 @@ export {
 
 export type ProfileSource = "client" | "default" | "none";
 
+export interface ProtectionSlotOutcome {
+  label: string | null;
+  outcome: SelectionOutcome;
+}
+
+export interface ProtectionVariation {
+  by: "mac" | "address" | "mac_and_address";
+  outcomes: ProtectionSlotOutcome[];
+}
+
 export interface Protection {
   /** The client entry that gives the profile (or names the device when no entry supplies a profile), if any. */
   entry: ClientDef | null;
+  /** The current client entry that names the device (separate from a broader range supplier), if any. */
+  namingEntry?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null;
   /** How the entry was found. */
   matchedBy: "mac" | "source_range" | null;
   /** The profile the client list and the default give; null when queries are refused. */
   profileId: string | null;
   profile: ProfileDef | null;
   source: ProfileSource;
-  /** The client the query log last attributed the device's queries to (evidence, not configuration). */
+  /** The client name retained in the query log (`device.key` when client-named, else null). */
   loggedClient: string | null;
-  /** Whether that agrees with `entry`. False after an edit the device's queries have not met yet, or when core matched differently. */
+  /** Whether `loggedClient` agrees with the current naming owner (or supplier when naming is unknown). */
   agrees: boolean;
+  /** Present when protection differs across the device's feasible known MACs or observed addresses. */
+  varies?: ProtectionVariation;
 }
 
-type DeviceLike = Pick<SeenDevice, "key" | "mac" | "addresses" | "client">;
+type DeviceLike = Pick<SeenDevice, "key" | "mac" | "addresses" | "client"> & { macs?: readonly string[] };
 export type Configured = SeenDevice["configured"];
 
 export type DeviceIdentityNaming =
@@ -206,12 +228,91 @@ export function resolveDeviceIdentityNaming(
   return { kind: "ambiguous", by, entries };
 }
 
+function variationOutcomeKey(o: SelectionOutcome): string {
+  return `${o.source}\0${o.profileId ?? ""}\0${o.profileClient?.entry.name ?? ""}\0${o.unknownCause ?? ""}\0${o.unknownProfile ?? ""}`;
+}
+
+/**
+ * Evaluates all feasible `(known MAC, observed IP)` slots when a device has multiple known MACs or
+ * multiple observed addresses, returning a collapsed variation summary whenever selection differs
+ * across MACs or addresses. Single-slot devices return `undefined` with zero extra evaluations.
+ */
+export function computeProtectionVariation(
+  device: Pick<SeenDevice, "key" | "mac" | "addresses"> & { macs?: readonly string[] },
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  defaultProfile: string | null | undefined,
+): ProtectionVariation | undefined {
+  const { knownMacs, canonicalIps, slots } = deviceEvalSlots(device);
+  if (slots.length <= 1) return undefined;
+  const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
+  const evaluated = slots.map((s) => ({
+    slot: s,
+    outcome: evaluateAt(compiled, admissions, s.mac, s.ip, defaultProfile, { allowUnconfiguredMac }),
+  }));
+  const keys = evaluated.map((e) => variationOutcomeKey(e.outcome));
+  if (new Set(keys).size <= 1) return undefined;
+
+  const macCount = knownMacs.length > 0 ? knownMacs.length : 1;
+  const ipCount = canonicalIps.length > 0 ? canonicalIps.length : 1;
+  let variesByMac = false;
+  if (macCount > 1) {
+    for (let j = 0; j < ipCount && !variesByMac; j++) {
+      const base = keys[j];
+      for (let i = 1; i < macCount; i++) {
+        if (keys[i * ipCount + j] !== base) {
+          variesByMac = true;
+          break;
+        }
+      }
+    }
+  }
+  let variesByIp = false;
+  if (ipCount > 1) {
+    for (let i = 0; i < macCount && !variesByIp; i++) {
+      const base = keys[i * ipCount];
+      for (let j = 1; j < ipCount; j++) {
+        if (keys[i * ipCount + j] !== base) {
+          variesByIp = true;
+          break;
+        }
+      }
+    }
+  }
+  const by: "mac" | "address" | "mac_and_address" =
+    variesByMac && variesByIp ? "mac_and_address" : variesByMac ? "mac" : "address";
+
+  if (by === "mac" && ipCount > 1) {
+    // Outcomes depend only on MAC (identical across IPs): collapse to one entry per MAC.
+    const outcomes: ProtectionSlotOutcome[] = [];
+    for (let i = 0; i < macCount; i++) {
+      const e = evaluated[i * ipCount];
+      if (e) outcomes.push({ label: e.slot.mac, outcome: e.outcome });
+    }
+    return { by, outcomes };
+  }
+  if (by === "address" && macCount > 1) {
+    // Outcomes depend only on IP (identical across MACs): collapse to one entry per IP.
+    const outcomes: ProtectionSlotOutcome[] = [];
+    for (let j = 0; j < ipCount; j++) {
+      const e = evaluated[j];
+      if (e) outcomes.push({ label: e.slot.ipLabel, outcome: e.outcome });
+    }
+    return { by, outcomes };
+  }
+  return {
+    by,
+    outcomes: evaluated.map((e) => ({ label: e.slot.slotLabel, outcome: e.outcome })),
+  };
+}
+
 function protectionOfMaps(
   c: Configured,
   loggedClient: string | null,
   clientByName: ReadonlyMap<string, ClientDef>,
   profileById: ReadonlyMap<string, ProfileDef>,
   namingEntry?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null,
+  varies?: ProtectionVariation,
 ): Protection {
   const byEntry = c.reason === "client_mac" || c.reason === "client_range";
   const configuredEntry = c.client ? (clientByName.get(c.client) ?? null) : null;
@@ -220,12 +321,14 @@ function protectionOfMaps(
   const profileId = c.profile ?? null;
   return {
     entry,
+    ...(namingEntry !== undefined ? { namingEntry } : {}),
     matchedBy,
     profileId,
     profile: profileId ? (profileById.get(profileId) ?? null) : null,
     source: byEntry ? "client" : c.reason === "default" ? "default" : "none",
     loggedClient,
     agrees: loggedClient === ((namingEntry?.entry ?? entry)?.name ?? null),
+    ...(varies ? { varies } : {}),
   };
 }
 
@@ -255,22 +358,32 @@ function protectionForCompiled(
   getAdmissions: () => CompiledAdmissions,
   defaultProfile: string | null | undefined,
 ): Protection {
+  const loggedClient = retainedLoggedClient(device.key);
   if (device.configured) {
     const naming = namingForCompiled(device, compiled);
-    return protectionOfMaps(device.configured, device.client ?? null, clientByName, profileById, naming);
+    const { slots } = deviceEvalSlots(device);
+    const varies =
+      slots.length > 1 ? computeProtectionVariation(device, compiled, getAdmissions(), defaultProfile) : undefined;
+    return protectionOfMaps(device.configured, loggedClient, clientByName, profileById, naming, varies);
   }
-  const out = evaluateAt(compiled, getAdmissions(), deviceMac(device), lastIpOf(device), defaultProfile ?? null);
+  const admissions = getAdmissions();
+  const out = evaluateAt(compiled, admissions, deviceMac(device), lastIpOf(device), defaultProfile ?? null);
   const effectiveEntry = out.profileClient ?? out.naming;
-  const loggedClient = device.client ?? null;
   const source: ProfileSource = out.source === "client" ? "client" : out.source === "default" ? "default" : "none";
+  const naming = out.naming ? { entry: out.naming.entry, matchedBy: out.naming.matchedBy } : null;
+  const { slots } = deviceEvalSlots(device);
+  const varies =
+    slots.length > 1 ? computeProtectionVariation(device, compiled, admissions, defaultProfile ?? null) : undefined;
   return {
     entry: effectiveEntry?.entry ?? null,
+    namingEntry: naming,
     matchedBy: effectiveEntry?.matchedBy ?? null,
     profileId: out.profileId,
     profile: out.profileId ? (profileById.get(out.profileId) ?? null) : null,
     source,
     loggedClient,
     agrees: loggedClient === ((out.naming ?? effectiveEntry)?.entry.name ?? null),
+    ...(varies ? { varies } : {}),
   };
 }
 
@@ -281,19 +394,19 @@ function protectionForCompiled(
 export function protectionMapFor(
   devices: readonly (DeviceLike & { configured?: Configured })[],
   clients: readonly ClientDef[],
-  profiles: readonly ProfileDef[],
+  profiles: readonly ProfileDef[] | undefined,
   defaultProfile: string | null | undefined,
   networks?: readonly NetworkDef[],
 ): Map<string, Protection> {
   const compiled = compileClients(clients);
   const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
-  const profileById = new Map(profiles.map((p) => [p.id ?? "", p]));
+  const profileById = new Map((profiles ?? []).map((p) => [p.id ?? "", p]));
   let admissions: CompiledAdmissions | null = null;
   const getAdmissions = () => {
     admissions ??= new CompiledAdmissions(compiled, {
-      profiles: profiles.length > 0 ? profiles : undefined,
+      profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
       networks,
-      assumeAdmittedWithoutProfiles: profiles.length === 0,
+      assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
     });
     return admissions;
   };
@@ -308,19 +421,19 @@ export function protectionMapFor(
 export function protectionFor(
   device: DeviceLike & { configured?: Configured },
   clients: ClientDef[],
-  profiles: ProfileDef[],
+  profiles: ProfileDef[] | undefined,
   defaultProfile: string | null | undefined,
   networks?: readonly NetworkDef[],
 ): Protection {
   const compiled = compileClients(clients);
   const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
-  const profileById = new Map(profiles.map((p) => [p.id ?? "", p]));
+  const profileById = new Map((profiles ?? []).map((p) => [p.id ?? "", p]));
   let admissions: CompiledAdmissions | null = null;
   const getAdmissions = () => {
     admissions ??= new CompiledAdmissions(compiled, {
-      profiles: profiles.length > 0 ? profiles : undefined,
+      profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
       networks,
-      assumeAdmittedWithoutProfiles: profiles.length === 0,
+      assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
     });
     return admissions;
   };
@@ -2633,10 +2746,8 @@ export function evaluateClientDraft(
   );
 
   for (const device of devices) {
-    const mac = deviceMac(device);
     const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const canonicalIps = canonicalDeviceIps(device);
-    const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+    const { slots: evalSlots } = deviceEvalSlots(device);
 
     const namedSlots: AddressOutcome[] = [];
     const profileOnlySlots: DraftProfileOnlySlot[] = [];
@@ -2645,11 +2756,11 @@ export function evaluateClientDraft(
     const shadowedSlots: DraftShadowedSlot[] = [];
     const unknownSlots: DraftUnknownSlot[] = [];
 
-    const matchesByMac = mac !== null && draftMacs.has(mac);
-
     for (const slot of evalSlots) {
-      const ip = slot?.ip ?? null;
-      const address = slot?.label ?? null;
+      const mac = slot.mac;
+      const ip = slot.ip;
+      const address = slot.slotLabel;
+      const matchesByMac = mac !== null && draftMacs.has(mac);
       const draftBest = ip !== null ? draftRangeIndex.bestPrefixLen(ip) : -1;
       const matchesByRange = draftBest >= 0;
       const draftMatchesSlot = matchesByMac || matchesByRange;
@@ -2863,13 +2974,12 @@ function evaluateDeviceSlots(
   nextIndex: number,
   probeNewMacs: ((ip: ParsedIp | null, afterNoMac: SelectionOutcome) => NewlyOwnedMacProbeResult) | null,
 ): EntryAddressChange[] {
-  const mac = deviceMac(device);
   const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-  const canonicalIps = canonicalDeviceIps(device);
-  const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+  const { slots: evalSlots } = deviceEvalSlots(device);
   return evalSlots.map((slot) => {
-    const ip = slot?.ip ?? null;
-    const address = slot?.label ?? null;
+    const mac = slot.mac;
+    const ip = slot.ip;
+    const address = slot.slotLabel;
     const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
     const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
     const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
@@ -2913,19 +3023,19 @@ export function evaluateEntryChangeWithSubject(
   let otherNamedCount = 0;
 
   for (const device of devices) {
-    const mac = deviceMac(device);
     const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const canonicalIps = canonicalDeviceIps(device);
-    const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+    const { slots: evalSlots } = deviceEvalSlots(device);
     const allSlotsWithIp = evalSlots.map((slot) => {
-      const ip = slot?.ip ?? null;
-      const address = slot?.label ?? null;
+      const mac = slot.mac;
+      const ip = slot.ip;
+      const address = slot.slotLabel;
       const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
       const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
       const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
       const after = mergeHiddenMacAfter(rawAfter, newMacAlt, nextIndex);
       const hiddenMacChanged = newMacAlt?.anyConcreteChange === true;
       return {
+        mac,
         ip,
         hiddenMacChanged,
         entry: { address, before, after },
@@ -2938,7 +3048,7 @@ export function evaluateEntryChangeWithSubject(
       otherNamedCount += 1;
     }
     const addrChanges = allSlotsWithIp
-      .filter(({ ip, hiddenMacChanged, entry: { before, after } }) => {
+      .filter(({ mac, ip, hiddenMacChanged, entry: { before, after } }) => {
         if (hiddenMacChanged) return true;
         const direct =
           next === null
@@ -3392,16 +3502,15 @@ export function evaluateDefaultChange(
   const changed: DefaultDeviceChange[] = [];
   const unknown: DefaultDeviceChange[] = [];
   for (const device of devices) {
-    const mac = deviceMac(device);
     const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const canonicalIps = canonicalDeviceIps(device);
-    const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+    const { slots: evalSlots } = deviceEvalSlots(device);
     const addrChanges: EntryAddressChange[] = [];
     const addrUnknown: EntryAddressChange[] = [];
     const addrRetained: EntryAddressChange[] = [];
     for (const slot of evalSlots) {
-      const ip = slot?.ip ?? null;
-      const address = slot?.label ?? null;
+      const mac = slot.mac;
+      const ip = slot.ip;
+      const address = slot.slotLabel;
       let verdict: CachedSlotVerdict | null = null;
       if (ip !== null) {
         const leafId = findLeafNodeId(ip);

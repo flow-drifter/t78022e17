@@ -186,7 +186,7 @@ describe("protection", () => {
   const clients = [client("tablet", { macs: ["02:aa:bb:cc:dd:01"], profile: "kids" }), client("printer", { source_ips: ["192.168.1.9"] })];
 
   it("is the entry's profile, else the default, else none", () => {
-    const tablet = protectionFor(device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01", client: "tablet" }), clients, profiles, "default");
+    const tablet = protectionFor(device("tablet", { mac: "02:aa:bb:cc:dd:01", client: "tablet" }), clients, profiles, "default");
     expect(tablet).toMatchObject({ profileId: "kids", source: "client", matchedBy: "mac", profile: { id: "kids" }, agrees: true });
     // An entry that names a device without assigning a profile leaves it on the default.
     const printer = protectionFor(device("192.168.1.9", { addresses: ["192.168.1.9"] }), clients, profiles, "default");
@@ -195,12 +195,26 @@ describe("protection", () => {
     expect(other).toMatchObject({ profileId: null, source: "none", entry: null, profile: null, agrees: true });
   });
 
-  it("comes from the configuration as it is now; what the log last called the device is kept as evidence", () => {
-    // The log still names the entry "tablet" for a device whose MAC was since taken out of it.
-    const d = device("02:aa:bb:cc:dd:02", { mac: "02:aa:bb:cc:dd:02", client: "tablet" });
-    const p = protectionFor(d, clients, profiles, "default");
-    expect(p).toMatchObject({ entry: null, profileId: "default", source: "default", loggedClient: "tablet", agrees: false });
-    // And the other way round: an entry added after the device's last query.
+  it("derives retained logged client identity from device.key, never from core's derived Device.client", () => {
+    // Client-name-keyed device whose MAC was taken out of `tablet`: retained key IS "tablet" -> disagrees.
+    const moved = device("tablet", { mac: "02:aa:bb:cc:dd:02", client: null });
+    expect(protectionFor(moved, clients, profiles, "default")).toMatchObject({
+      entry: null,
+      profileId: "default",
+      source: "default",
+      loggedClient: "tablet",
+      agrees: false,
+    });
+    // MAC-keyed device with core-derived `client: "tablet"` does NOT infer retained log identity "tablet".
+    const macKeyed = device("02:aa:bb:cc:dd:02", { mac: "02:aa:bb:cc:dd:02", client: "tablet" });
+    expect(protectionFor(macKeyed, clients, profiles, "default")).toMatchObject({
+      entry: null,
+      profileId: "default",
+      source: "default",
+      loggedClient: null,
+      agrees: true,
+    });
+    // And a newly matched MAC-keyed device has `loggedClient: null`, disagreeing with its current entry.
     const fresh = protectionFor(device("02:aa:bb:cc:dd:01", { mac: "02:aa:bb:cc:dd:01" }), clients, profiles, "default");
     expect(fresh).toMatchObject({ entry: { name: "tablet" }, profileId: "kids", loggedClient: null, agrees: false });
   });
@@ -2435,5 +2449,81 @@ describe("client draft impact preview (edge selection rules)", () => {
         { entry: null, labels: [`${macUnowned} at 192.168.1.5`] },
       ],
     });
+  });
+
+  it("evaluates every known MAC on client draft, entry change, seen-device list, and default change, while keeping deep multi-MAC fleet performance bounded", () => {
+    const mac1 = "02:aa:bb:cc:dd:41";
+    const mac2 = "02:aa:bb:cc:dd:42";
+    const profs: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "second-only", admitted_sources: [{ network: "net-mac2" }] },
+    ];
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"] },
+      { id: "net-mac2", name: "NetMac2", entries: [mac2] },
+    ];
+    const radioClient = client("radio", { macs: [mac1, mac2], profile: null, position: 0 });
+    const radioDev = device("radio", { mac: mac1, macs: [mac1, mac2], addresses: ["10.0.0.5", "2001:db8::5"] });
+    const ctx = { profiles: profs, networks: nets };
+
+    // 1) Client draft assigning `second-only` to `radio` sees `mac2` change on both IP families while `mac1` stays on default.
+    const draftRes = evaluateClientDraft({ ...radioClient, profile: "second-only" }, radioClient, [radioClient], [radioDev], "default", ctx);
+    expect(draftRes.named).toHaveLength(1);
+    expect(draftRes.named[0]!.addresses.filter((a) => a.outcome.profileId === "second-only")).toHaveLength(2);
+    expect(draftRes.named[0]!.addresses.filter((a) => a.outcome.profileId === "default")).toHaveLength(2);
+
+    // 2) Entry change evaluation reports `radio` as affected via `mac2`.
+    const entryRes = evaluateEntryChangeWithSubject(radioClient, { ...radioClient, profile: "second-only" }, [radioClient], [radioDev], "default", ctx, radioDev);
+    expect(entryRes.changes).toHaveLength(1);
+    expect(entryRes.changes[0]!.addresses).toHaveLength(2);
+
+    // 3) Default change `null -> second-only` detects `radio` changing on `mac2` and retaining refusal on `mac1`.
+    const defRes = evaluateDefaultChange(null, "second-only", [radioClient], [radioDev], ctx);
+    expect(defRes.changed).toHaveLength(1);
+    expect(defRes.changed[0]!.addresses).toHaveLength(2);
+    expect(defRes.changed[0]!.retained).toHaveLength(2);
+
+    // 4) Seen-device protection map flags per-MAC variation (collapsing redundant IPs when outcome depends solely on MAC).
+    const protMap = protectionMapFor(
+      [{ ...radioDev, configured: { profile: "default", reason: "default", client: null } }],
+      [{ ...radioClient, profile: "second-only" }],
+      profs,
+      "default",
+      nets,
+    );
+    const radioProt = protMap.get("radio");
+    expect(radioProt?.varies?.by).toBe("mac");
+    expect(radioProt?.varies?.outcomes.map((o) => [o.label, o.outcome.profileId])).toEqual([
+      [mac1, "default"],
+      [mac2, "second-only"],
+    ]);
+
+    // 5) Fleet scaling guard: 1,000 two-MAC seen devices across 100 nested IPv6 prefixes finish in bounded time.
+    const chainClients = Array.from({ length: 100 }, (_, i) =>
+      client(`p6-${i}`, { source_ips: [`2001:db8::/${128 - i}`], profile: "second-only", position: i }),
+    );
+    const fleetDevices = Array.from({ length: 1000 }, (_, i) => {
+      const mA = `02:00:00:01:${((i >> 8) & 255).toString(16).padStart(2, "0")}:${(i & 255).toString(16).padStart(2, "0")}`;
+      const mB = `02:00:00:02:${((i >> 8) & 255).toString(16).padStart(2, "0")}:${(i & 255).toString(16).padStart(2, "0")}`;
+      return device(`fleet-${i}`, {
+        mac: mA,
+        macs: [mA, mB],
+        addresses: ["2001:db8::"],
+        configured: { profile: null, reason: "none", client: null },
+      });
+    });
+    const t0 = performance.now();
+    const fleetDef = evaluateDefaultChange(null, "default", chainClients, fleetDevices, { profiles: profs, networks: nets });
+    const fleetElapsed = performance.now() - t0;
+    expect(fleetDef.changed).toHaveLength(1000);
+    expect(fleetElapsed).toBeLessThan(1000);
+
+    const t1 = performance.now();
+    const fleetProtLoaded = protectionMapFor(fleetDevices, chainClients, profs, "default", nets);
+    const fleetProtUnread = protectionMapFor(fleetDevices, chainClients, profs, "default", undefined);
+    const fleetProtElapsed = performance.now() - t1;
+    expect(fleetProtLoaded.size).toBe(1000);
+    expect(fleetProtUnread.size).toBe(1000);
+    expect(fleetProtElapsed).toBeLessThan(1000);
   });
 });

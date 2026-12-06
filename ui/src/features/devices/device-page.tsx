@@ -28,8 +28,9 @@ import { isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { DeviceMacs, MacBadges, deviceLabel, normalizeMac, normalizeMacKey } from "./mac";
 import {
   CompiledAdmissions,
-  canonicalDeviceIps,
   compileClients,
+  computeProtectionVariation,
+  deviceEvalSlots,
   deviceMac,
   evaluateAt,
   evaluateEntryChangeWithSubject,
@@ -40,8 +41,10 @@ import {
   protectionOf,
   rangeMatchesForIp,
   resolveDeviceIdentityNaming,
+  retainedLoggedClient,
   type DeviceIdentityNaming,
   type Protection,
+  type ProtectionVariation,
   type SelectionOutcome,
 } from "./protection";
 
@@ -147,51 +150,163 @@ function IdentityClientEntry({
   );
 }
 
+function DescribeVariationClause({ variation }: { variation: ProtectionVariation }) {
+  const describeSlotOutcome = (o: SelectionOutcome): React.ReactNode => {
+    if (o.source === "client" && o.profileId && o.profileClient) {
+      return (
+        <>
+          profile <ProfileLink id={o.profileId} /> (from <ClientLink name={o.profileClient.entry.name ?? ""} />)
+        </>
+      );
+    }
+    if (o.source === "default" && o.profileId) {
+      return (
+        <>
+          the default profile (<ProfileLink id={o.profileId} />)
+        </>
+      );
+    }
+    if (o.source === "unknown") {
+      if (o.unknownCause === "networks") return <>not known yet (networks unread)</>;
+      if (o.unknownCause === "address") return <>depends on source address</>;
+      if (o.unknownCause === "mac") return <>depends on MAC address</>;
+      return <>not known yet</>;
+    }
+    return <>no profile (refused)</>;
+  };
+  const groups = new Map<string, { outcome: SelectionOutcome; labels: string[] }>();
+  for (const item of variation.outcomes) {
+    const k = `${item.outcome.source}\0${item.outcome.profileId ?? ""}\0${item.outcome.profileClient?.entry.name ?? ""}\0${item.outcome.unknownCause ?? ""}\0${item.outcome.unknownProfile ?? ""}`;
+    const existing = groups.get(k);
+    const lbl = item.label ?? "default";
+    if (existing) existing.labels.push(lbl);
+    else groups.set(k, { outcome: item.outcome, labels: [lbl] });
+  }
+  const list = [...groups.values()];
+  return (
+    <>
+      {list.map((g, idx) => (
+        <React.Fragment key={idx}>
+          {idx > 0 && "; "}
+          <SafeText mono>{formatIdentityLabels(g.labels)}</SafeText>{" "}
+          {g.labels.length === 1 ? "gets" : "get"} {describeSlotOutcome(g.outcome)}
+        </React.Fragment>
+      ))}
+    </>
+  );
+}
+
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
 function Why({
   p,
   profiles,
+  admissions,
+  primaryMac,
+  lastIp,
+  allowUnconfiguredMac,
+  networksFailed,
   defaultProfile,
   noAddress,
   prediction,
+  variation,
   passedOverRangeEntries,
 }: {
   p: Protection;
   profiles: readonly ProfileDef[];
+  admissions: CompiledAdmissions | null;
+  primaryMac: string | null;
+  lastIp: ReturnType<typeof lastIpOf>;
+  allowUnconfiguredMac: boolean;
+  networksFailed: boolean;
   defaultProfile: string | null | undefined;
   noAddress: boolean;
   prediction: SelectionOutcome | null;
+  variation: ProtectionVariation | undefined;
   passedOverRangeEntries: readonly ClientDef[];
 }) {
   const profileIds = React.useMemo(() => new Set(profiles.map((x) => x.id ?? "")), [profiles]);
+  type NonUseReason = "missing" | "denied" | "unknown_address" | "unknown_networks" | "unknown_mac" | "unknown";
+  const checkNonUse = (profileId: string): NonUseReason => {
+    if (!profileIds.has(profileId)) return "missing";
+    if (!admissions) return "denied";
+    const res = admissions.check(profileId, primaryMac, lastIp, { allowUnconfiguredMac });
+    if (res.status === "denied") return "denied";
+    if (res.status === "unknown") {
+      if (res.cause === "networks") return "unknown_networks";
+      if (res.cause === "address") return "unknown_address";
+      if (res.cause === "mac") return "unknown_mac";
+      return "unknown";
+    }
+    return lastIp === null ? "unknown_address" : "denied";
+  };
+  const renderReasonText = (reason: NonUseReason): string => {
+    if (reason === "missing") return "does not exist";
+    if (reason === "denied") return "does not admit this device";
+    if (reason === "unknown_address") return "depends on the device's source address (not yet seen)";
+    if (reason === "unknown_networks") {
+      return networksFailed
+        ? "is not known yet because network definitions could not be read"
+        : "is not known yet while network definitions are loading";
+    }
+    if (reason === "unknown_mac") return "depends on the device's MAC address (not recorded)";
+    return "is not known yet";
+  };
   const describeAssignedReason = (entry: ClientDef) => {
     const assigned = entry.profile ?? null;
-    if (!assigned) return <>names this device but assigns no profile</>;
-    if (!profileIds.has(assigned)) {
-      return (
-        <>
-          names this device and assigns the profile <SafeText mono>{assigned}</SafeText>, which does not exist
-        </>
-      );
+    if (!assigned) return { conditional: false, reason: null as NonUseReason | null, node: <>names this device but assigns no profile</> };
+    const reason = checkNonUse(assigned);
+    if (reason === "missing") {
+      return {
+        conditional: false,
+        reason,
+        node: (
+          <>
+            names this device and assigns the profile <SafeText mono>{assigned}</SafeText>, which does not exist
+          </>
+        ),
+      };
     }
-    return (
-      <>
-        names this device and assigns the profile <ProfileLink id={assigned} />, which does not admit this device
-      </>
-    );
+    if (reason === "denied") {
+      return {
+        conditional: false,
+        reason,
+        node: (
+          <>
+            names this device and assigns the profile <ProfileLink id={assigned} />, which does not admit this device
+          </>
+        ),
+      };
+    }
+    return {
+      conditional: true,
+      reason,
+      node: (
+        <>
+          names this device and assigns the profile <ProfileLink id={assigned} />, whose admission {renderReasonText(reason)}
+        </>
+      ),
+    };
   };
   const describePassedRange = (entry: ClientDef) => {
     const assigned = entry.profile ?? "";
-    if (!profileIds.has(assigned)) {
+    const reason = checkNonUse(assigned);
+    if (reason === "missing") {
       return (
         <>
           <ClientLink name={entry.name ?? ""} /> assigns <SafeText mono>{assigned}</SafeText>, which does not exist
         </>
       );
     }
+    if (reason === "denied") {
+      return (
+        <>
+          <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which does not admit this device
+        </>
+      );
+    }
     return (
       <>
-        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which does not admit this device
+        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, whose admission {renderReasonText(reason)}
       </>
     );
   };
@@ -217,15 +332,62 @@ function Why({
     return (
       <p className="text-body">
         By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because the client entry <ClientLink name={p.entry.name ?? ""} />, {MATCHED_BY[p.matchedBy ?? "mac"]}, assigns it.
+        {variation && (
+          <>
+            {" "}Selection varies by{" "}
+            {variation.by === "mac"
+              ? "MAC address"
+              : variation.by === "address"
+                ? "source address"
+                : "MAC and source address"}
+            : <DescribeVariationClause variation={variation} />.
+          </>
+        )}
       </p>
     );
-  if (p.source === "default" && p.profileId)
+  if (variation) {
     return (
       <p className="text-body">
-        By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because it is the default profile
-        {p.entry ? (
+        Protection depends on the device&apos;s{" "}
+        {variation.by === "mac"
+          ? "MAC address"
+          : variation.by === "address"
+            ? "source address"
+            : "MAC and source address"}
+        : <DescribeVariationClause variation={variation} />.
+      </p>
+    );
+  }
+  if (p.source === "default" && p.profileId) {
+    const entryInfo = p.entry ? describeAssignedReason(p.entry) : null;
+    const anyPassedRangeConditional = passedOverRangeEntries.some((e) => {
+      const r = e.profile ? checkNonUse(e.profile) : "denied";
+      return r !== "missing" && r !== "denied";
+    });
+    const conditional = (entryInfo?.conditional ?? false) || anyPassedRangeConditional;
+    const isAddressConditional =
+      entryInfo?.reason === "unknown_address" ||
+      (!entryInfo?.conditional && passedOverRangeEntries.some((e) => e.profile && checkNonUse(e.profile) === "unknown_address"));
+    return (
+      <p className="text-body">
+        {conditional ? (
+          isAddressConditional ? (
+            <>
+              Without a seen source address, this device currently falls back to the default profile <ProfileLink id={p.profileId} />
+            </>
+          ) : (
+            <>
+              By the current configuration preview it falls back to the default profile <ProfileLink id={p.profileId} />, though whether that applies is not fully known yet
+            </>
+          )
+        ) : (
           <>
-            : the client entry <ClientLink name={p.entry.name ?? ""} /> {describeAssignedReason(p.entry)}
+            By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because it is the default profile
+          </>
+        )}
+        {p.entry && entryInfo ? (
+          <>
+            : the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
             {renderPassedRangesClause()}.
           </>
         ) : (
@@ -233,6 +395,7 @@ function Why({
         )}
       </p>
     );
+  }
   if (!noAddress && prediction?.unknownCause === "mac") {
     return (
       <p className="text-body text-muted-foreground">
@@ -253,31 +416,44 @@ function Why({
     );
   }
   if (p.entry?.profile || defaultProfile || passedOverRangeEntries.length > 0) {
+    const entryInfo = p.entry ? describeAssignedReason(p.entry) : null;
+    const defaultReason = defaultProfile ? checkNonUse(defaultProfile) : null;
+    const anyConditional =
+      Boolean(entryInfo?.conditional) ||
+      (defaultReason !== null && defaultReason !== "missing" && defaultReason !== "denied") ||
+      passedOverRangeEntries.some((e) => {
+        const r = e.profile ? checkNonUse(e.profile) : "denied";
+        return r !== "missing" && r !== "denied";
+      });
     const defaultClause = defaultProfile ? (
-      profileIds.has(defaultProfile) ? (
+      defaultReason === "missing" ? (
+        <>
+          and the default profile <SafeText mono>{defaultProfile}</SafeText> does not exist
+        </>
+      ) : defaultReason === "denied" ? (
         <>
           and the default profile <ProfileLink id={defaultProfile} /> does not admit this device
         </>
       ) : (
         <>
-          and the default profile <SafeText mono>{defaultProfile}</SafeText> does not exist
+          and admission for the default profile <ProfileLink id={defaultProfile} /> {renderReasonText(defaultReason ?? "unknown")}
         </>
       )
     ) : (
       <>and no default profile is set</>
     );
     return (
-      <p className="text-body text-critical-foreground">
-        No profile applies by the current configuration:{" "}
-        {p.entry ? (
+      <p className={anyConditional ? "text-body text-muted-foreground" : "text-body text-critical-foreground"}>
+        {anyConditional ? "Whether a profile applies is not fully known yet: " : "No profile applies by the current configuration: "}
+        {p.entry && entryInfo ? (
           <>
-            the client entry <ClientLink name={p.entry.name ?? ""} /> {describeAssignedReason(p.entry)}
+            the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
             {renderPassedRangesClause()}
           </>
         ) : (
           <>no client entry names this device</>
         )}
-        , {defaultClause}. Its queries are refused.
+        , {defaultClause}.{!anyConditional && " Its queries are refused."}
       </p>
     );
   }
@@ -452,8 +628,8 @@ function ChangeProfile({
   })();
 
   const otherLabels = otherChanges.map((c) => {
-    const totalIps = canonicalDeviceIps(c.device).length;
-    if (totalIps > 1 && c.addresses.length < totalIps) {
+    const totalSlots = deviceEvalSlots(c.device).slots.length;
+    if (totalSlots > 1 && c.addresses.length < totalSlots) {
       const addrs = c.addresses.map((a) => a.address).filter((a): a is string => a !== null);
       if (addrs.length > 0) return `${deviceLabel(c.device)} (${addrs.join(", ")})`;
     }
@@ -545,17 +721,22 @@ export function DevicePage() {
   const seen = devices.data?.items.find((d) => d.key === deviceKey);
   const prot = useProtection(deviceKey);
   // A device not in the retained log mirrors core's `identity`: a MAC key is its MAC, and a client
-  // name carries that entry's first configured MAC so both owner resolution and ChangeProfile see it.
+  // name carries every configured MAC of that entry so owner resolution, Why, and ChangeProfile see all of them.
   const device: SeenDevice = React.useMemo(() => {
     if (seen) return seen;
     const keyMac = normalizeMacKey(deviceKey);
     const namedClient = !keyMac && clients.data ? clients.data.find((x) => x.name === deviceKey) : undefined;
-    const firstMac = namedClient?.macs?.[0] ? normalizeMac(namedClient.macs[0]) : null;
-    const mac = keyMac ?? firstMac;
+    const namedMacs: string[] = [];
+    for (const raw of namedClient?.macs ?? []) {
+      const m = normalizeMac(raw);
+      if (m && !namedMacs.includes(m)) namedMacs.push(m);
+    }
+    const macs = keyMac ? [keyMac] : namedMacs;
+    const mac = macs[0] ?? null;
     return {
       key: deviceKey,
       addresses: [],
-      macs: mac ? [mac] : [],
+      macs,
       queries: 0,
       blocked: 0,
       mac,
@@ -571,7 +752,7 @@ export function DevicePage() {
     // Protection.client name whose original source range may have moved away.
     return namingForCompiled(device, compiledClients);
   }, [compiledClients, device]);
-  const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data, namingEntry) : null;
+  const p = ready && prot.data ? protectionOf(prot.data.configured, retainedLoggedClient(device.key), clients.data, profiles.data, namingEntry) : null;
   const identityNaming = React.useMemo((): DeviceIdentityNaming | null => {
     if (!seen || !compiledClients) return null;
     const configuredClient = p?.source === "client" && p.entry && p.matchedBy ? { entry: p.entry, matchedBy: p.matchedBy } : null;
@@ -597,16 +778,32 @@ export function DevicePage() {
   const partial = isDeviceListPartial(devices.data);
   const noAddress = device.addresses.length === 0 && parseIpExact(device.key) === null;
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
+  const compiledAdmissions = React.useMemo(
+    () =>
+      compiledClients && ready
+        ? new CompiledAdmissions(compiledClients, {
+            profiles: profiles.data,
+            networks: networks.data,
+          })
+        : null,
+    [compiledClients, ready, profiles.data, networks.data],
+  );
+  const primaryMac = deviceMac(device);
+  const lastIp = lastIpOf(device);
+  const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
   const prediction = React.useMemo(() => {
-    if (!compiledClients || !ready) return null;
-    const admissions = new CompiledAdmissions(compiledClients, {
-      profiles: profiles.data,
-      networks: networks.data,
+    if (!compiledClients || !compiledAdmissions) return null;
+    return evaluateAt(compiledClients, compiledAdmissions, primaryMac, lastIp, defaultProfile, {
+      allowUnconfiguredMac,
     });
-    return evaluateAt(compiledClients, admissions, deviceMac(device), lastIpOf(device), defaultProfile, {
-      allowUnconfiguredMac: mayCarryUnconfiguredMac(device),
-    });
-  }, [compiledClients, ready, profiles.data, networks.data, device, defaultProfile]);
+  }, [compiledClients, compiledAdmissions, primaryMac, lastIp, defaultProfile, allowUnconfiguredMac]);
+  const variation = React.useMemo(
+    () =>
+      compiledClients && compiledAdmissions
+        ? computeProtectionVariation(device, compiledClients, compiledAdmissions, defaultProfile)
+        : undefined,
+    [device, compiledClients, compiledAdmissions, defaultProfile],
+  );
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">
@@ -650,9 +847,15 @@ export function DevicePage() {
               <Why
                 p={p}
                 profiles={profiles.data ?? []}
+                admissions={compiledAdmissions}
+                primaryMac={primaryMac}
+                lastIp={lastIp}
+                allowUnconfiguredMac={allowUnconfiguredMac}
+                networksFailed={Boolean(networks.error)}
                 defaultProfile={defaultProfile}
                 noAddress={noAddress}
                 prediction={prediction}
+                variation={variation}
                 passedOverRangeEntries={passedOverRangeEntries}
               />
               {prot.data && <Observed answer={prot.data} p={p} />}
