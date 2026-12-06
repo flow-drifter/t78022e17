@@ -94,8 +94,25 @@ struct Store {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Check {
     Valid(Authenticated),
-    /// A token was presented, but it names no current session.
+    /// A token was presented, and it positively names no current session (absent, ended, or expired).
     Ended,
+    /// The token matched a stored session, but settings policy kept changing across all bounded
+    /// observation attempts so expiry could not be established coherently; the stored session is
+    /// left intact.
+    Inconclusive,
+}
+
+/// What [`Sessions::if_current`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IfCurrent<T> {
+    /// The session was coherently current and the callback ran under `Sessions.store`.
+    Current(T),
+    /// The session is positively gone (absent, ended, or expired under a coherent policy).
+    Ended,
+    /// The session was present, but settings policy kept changing across all bounded observation
+    /// attempts so expiry could not be established coherently; the callback did not run and the
+    /// stored session is left intact.
+    Inconclusive,
 }
 
 /// An authenticated request: who, and through which session. The guard puts it in the request's
@@ -120,6 +137,8 @@ pub struct Sessions {
     /// WebSockets re-check theirs at once.
     ended: Arc<watch::Sender<u64>>,
     clock: Arc<Clock>,
+    #[cfg(test)]
+    on_policy_retry: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for Sessions {
@@ -206,24 +225,9 @@ impl PolicySnapshot {
 }
 
 /// Maximum attempts to bracket `clock.instant()` within a single unbroken settings publication
-/// before failing closed without spinning or holding `Sessions.store`.
+/// while holding `Sessions.store` (releasing the lock before retrying on mismatch) before
+/// returning an inconclusive result without deleting the stored session.
 const MAX_POLICY_OBSERVATION_ATTEMPTS: usize = 8;
-
-/// Observes `(clock.instant(), limits)` from one unbroken settings publication: loads `before`,
-/// samples `now = clock.instant()`, loads `after`, and returns `(now, before.limits())` only when
-/// `before` and `after` identify the exact same publication. Runs outside `Sessions.store` with a
-/// strict retry bound.
-fn observe_policy(clock: &Clock, mut snapshot: impl FnMut() -> PolicySnapshot) -> Option<(Instant, Limits)> {
-    for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
-        let before = snapshot();
-        let now = clock.instant();
-        let after = snapshot();
-        if before.same_publication(&after) {
-            return Some((now, before.limits()));
-        }
-    }
-    None
-}
 
 fn key_of(token: &str) -> Option<Key> {
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -241,6 +245,8 @@ impl Sessions {
             credentials: Arc::new(Mutex::new(0)),
             ended: Arc::new(watch::channel(0).0),
             clock,
+            #[cfg(test)]
+            on_policy_retry: None,
         }
     }
 
@@ -318,8 +324,9 @@ impl Sessions {
     }
 
     /// [`Self::check`], observing a coherent `(clock, limits)` pair from one unbroken settings
-    /// publication outside `Sessions.store` so a concurrent settings change can neither resurrect
-    /// an already-expired session nor falsely expire a session kept live by an extension in effect.
+    /// publication under `Sessions.store` so `now` is ordered against `e.last_used`/`e.created`
+    /// and a concurrent settings change can neither resurrect an already-expired session nor
+    /// falsely expire a session kept live by an extension in effect.
     pub fn check_with(&self, token: &str, snapshot: impl FnMut() -> PolicySnapshot, touch: bool) -> Check {
         match key_of(token) {
             Some(key) => self.check_key_with(&key, snapshot, touch),
@@ -332,56 +339,100 @@ impl Sessions {
         self.check_key_with(key, || PolicySnapshot::fixed(limits), touch)
     }
 
-    /// [`Self::check_key`] using a coherent `(clock, limits)` observation obtained outside the
-    /// store lock before checking and (when `touch`) updating the session entry under the lock.
-    /// Fails closed without deleting the entry if the bounded observation retries exhaust.
-    pub fn check_key_with(&self, key: &Key, snapshot: impl FnMut() -> PolicySnapshot, touch: bool) -> Check {
-        let Some((now, limits)) = observe_policy(&self.clock, snapshot) else {
-            return Check::Ended;
-        };
-        let Ok(mut s) = self.store.lock() else {
-            return Check::Ended;
-        };
-        let Some(e) = s.map.get_mut(key) else {
-            return Check::Ended;
-        };
-        if !live(e, now, limits) {
-            s.map.remove(key);
-            return Check::Ended;
+    /// [`Self::check_key`] acquiring `Sessions.store` before sampling `clock.instant()` on each
+    /// bounded attempt, bracketing `clock.instant()` by settings publication identity (`before`,
+    /// `now`, `after`), and releasing `Sessions.store` before retrying on mismatch.
+    ///
+    /// Absent keys return [`Check::Ended`] immediately on the first attempt even under policy
+    /// churn. If a present entry exhausts all bounded attempts without a coherent observation, the
+    /// stored session is left intact and [`Check::Inconclusive`] is returned.
+    pub fn check_key_with(
+        &self,
+        key: &Key,
+        mut snapshot: impl FnMut() -> PolicySnapshot,
+        touch: bool,
+    ) -> Check {
+        for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
+            let Ok(mut s) = self.store.lock() else {
+                return Check::Ended;
+            };
+            let Some(e) = s.map.get_mut(key) else {
+                return Check::Ended;
+            };
+            let before = snapshot();
+            let now = self.clock.instant();
+            let after = snapshot();
+            if !before.same_publication(&after) {
+                drop(s);
+                #[cfg(test)]
+                if let Some(hook) = &self.on_policy_retry {
+                    hook();
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            if !live(e, now, before.limits()) {
+                s.map.remove(key);
+                return Check::Ended;
+            }
+            if touch {
+                e.last_used = e.last_used.max(now);
+            }
+            return Check::Valid(Authenticated {
+                identity: e.identity.clone(),
+                key: *key,
+                created_at: e.created_at,
+            });
         }
-        if touch {
-            e.last_used = e.last_used.max(now);
-        }
-        Check::Valid(Authenticated {
-            identity: e.identity.clone(),
-            key: *key,
-            created_at: e.created_at,
-        })
+        Check::Inconclusive
     }
 
     /// Runs `f` while holding the session store lock if `key` is still current under a coherent
-    /// `(clock, limits)` observation (without counting as a use), ordering `f` atomically with
-    /// sign-out, password changes, eviction and expiry. The bounded policy observation runs
-    /// outside `Sessions.store` so retries never contend on the global mutex; `f` runs under the
-    /// store lock and must perform only O(1) synchronous, non-blocking in-memory state transitions
-    /// free of locks that could invert with the session store (never await, wait on backpressure,
-    /// or perform transport I/O or framing inside it).
+    /// `(clock, limits)` observation (without counting as a use), ordering `now` and `f`
+    /// atomically with `last_used` updates, sign-out, password changes, eviction and expiry.
+    ///
+    /// Each attempt acquires `Sessions.store` before sampling `clock.instant()`, brackets the
+    /// sample by publication identity (`before`, `now`, `after`), and releases `Sessions.store`
+    /// before retrying on mismatch. `snapshot` must perform only a cheap read-only publication
+    /// load (e.g. `ArcSwap::load_full`), and `f` must perform only O(1) synchronous, non-blocking
+    /// in-memory state transitions free of locks that could invert with the session store (never
+    /// await, wait on backpressure, or perform transport I/O or framing inside it).
+    ///
+    /// Absent keys return [`IfCurrent::Ended`] immediately even under policy churn. Exhausted
+    /// retries on a present entry leave the stored session intact and return
+    /// [`IfCurrent::Inconclusive`] without running `f`.
     pub fn if_current<T>(
         &self,
         key: &Key,
-        snapshot: impl FnMut() -> PolicySnapshot,
+        mut snapshot: impl FnMut() -> PolicySnapshot,
         f: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let (now, limits) = observe_policy(&self.clock, snapshot)?;
-        let Ok(mut s) = self.store.lock() else {
-            return None;
-        };
-        let e = s.map.get(key)?;
-        if !live(e, now, limits) {
-            s.map.remove(key);
-            return None;
+    ) -> IfCurrent<T> {
+        for _ in 0..MAX_POLICY_OBSERVATION_ATTEMPTS {
+            let Ok(mut s) = self.store.lock() else {
+                return IfCurrent::Ended;
+            };
+            let Some(e) = s.map.get(key) else {
+                return IfCurrent::Ended;
+            };
+            let before = snapshot();
+            let now = self.clock.instant();
+            let after = snapshot();
+            if !before.same_publication(&after) {
+                drop(s);
+                #[cfg(test)]
+                if let Some(hook) = &self.on_policy_retry {
+                    hook();
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            if !live(e, now, before.limits()) {
+                s.map.remove(key);
+                return IfCurrent::Ended;
+            }
+            return IfCurrent::Current(f());
         }
-        Some(f())
+        IfCurrent::Inconclusive
     }
 
     /// Reports whether the global session store mutex is currently unlocked (unit tests).
@@ -501,27 +552,48 @@ pub enum Auth {
     Ok(Authenticated),
     /// No session cookie.
     Missing,
-    /// A session cookie that names no current session.
+    /// Every presented session cookie positively names no current session.
     Ended,
+    /// No presented cookie validated, and at least one matched a stored session whose expiry could
+    /// not be coherently established due to concurrent settings churn.
+    Inconclusive,
 }
 
-/// The session a request presents, checked (and used, when `touch`).
-pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: bool) -> Auth {
+fn authenticate_with(
+    sessions: &Sessions,
+    mut snapshot: impl FnMut() -> PolicySnapshot,
+    headers: &HeaderMap,
+    tls: bool,
+    touch: bool,
+) -> Auth {
     let presented = tokens(headers, tls);
     if presented.is_empty() {
         return Auth::Missing;
     }
+    let mut saw_inconclusive = false;
     for t in &presented {
-        if let Check::Valid(a) =
-            state
-                .auth
-                .sessions
-                .check_with(t, || PolicySnapshot::from_settings(state.settings()), touch)
-        {
-            return Auth::Ok(a);
+        match sessions.check_with(t, &mut snapshot, touch) {
+            Check::Valid(a) => return Auth::Ok(a),
+            Check::Inconclusive => saw_inconclusive = true,
+            Check::Ended => {}
         }
     }
-    Auth::Ended
+    if saw_inconclusive {
+        Auth::Inconclusive
+    } else {
+        Auth::Ended
+    }
+}
+
+/// The session a request presents, checked (and used, when `touch`).
+pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: bool) -> Auth {
+    authenticate_with(
+        &state.auth.sessions,
+        || PolicySnapshot::from_settings(state.settings()),
+        headers,
+        tls,
+        touch,
+    )
 }
 
 /// The `401` for a request without a current session: `session_expired` (clearing the cookie)
@@ -547,6 +619,21 @@ pub fn conn_tls(state: &SharedState, conn: Option<&super::ConnTls>) -> bool {
         Some(super::ConnTls(t)) => *t,
         None => state.settings().web.tls != crate::settings::WebTls::Off,
     }
+}
+
+/// Retryable `503` when a presented session cookie matched a stored session whose expiry could not
+/// be coherently established due to concurrent settings churn. Never clears the cookie or signs
+/// the browser out.
+pub fn policy_unavailable() -> Response {
+    let mut r = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "session policy is updating; try again",
+    )
+    .into_response();
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
 }
 
 /// A sign-in.
@@ -641,6 +728,64 @@ fn peer_ip(peer: Option<axum::Extension<PeerAddr>>) -> std::net::IpAddr {
         .unwrap_or(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED))
 }
 
+/// Result of resolving any existing session presented to `POST session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginSession {
+    /// Every presented cookie resolved coherently; holds the first valid key to replace, if any.
+    Resolved(Option<Key>),
+    /// At least one presented cookie was [`Check::Inconclusive`]; refuse with `503`.
+    Inconclusive,
+}
+
+/// Resolves the existing session (if any) presented to `POST session` so sign-in can replace it
+/// once credentials verify. Returns [`LoginSession::Inconclusive`] if any presented cookie is
+/// [`Check::Inconclusive`] rather than leaving an unverified live session orphaned or evicting an
+/// unrelated session at [`MAX_SESSIONS`].
+fn presented_for_login(
+    sessions: &Sessions,
+    mut snapshot: impl FnMut() -> PolicySnapshot,
+    headers: &HeaderMap,
+    tls: bool,
+) -> LoginSession {
+    let mut replacing = None;
+    for t in tokens(headers, tls) {
+        match sessions.check_with(&t, &mut snapshot, false) {
+            Check::Valid(a) => {
+                replacing.get_or_insert(a.key);
+            }
+            Check::Ended => {}
+            Check::Inconclusive => return LoginSession::Inconclusive,
+        }
+    }
+    LoginSession::Resolved(replacing)
+}
+
+/// Resolves the live sessions presented to `DELETE session`. Returns `None` if any presented
+/// cookie is [`Check::Inconclusive`] so `logout` refuses with `503` rather than confirming
+/// sign-out (`204`) and clearing the cookie while a still-live session could remain in memory.
+/// Missing, unknown, and already-ended cookies return `Some(vec![])` so idempotent sign-out
+/// continues to return `204`.
+fn presented_for_logout(
+    sessions: &Sessions,
+    mut snapshot: impl FnMut() -> PolicySnapshot,
+    headers: &HeaderMap,
+    tls: bool,
+) -> Option<Vec<Authenticated>> {
+    let mut live = Vec::new();
+    for t in tokens(headers, tls) {
+        match sessions.check_with(&t, &mut snapshot, false) {
+            Check::Valid(a) => {
+                if !live.iter().any(|existing: &Authenticated| existing.key == a.key) {
+                    live.push(a);
+                }
+            }
+            Check::Ended => {}
+            Check::Inconclusive => return None,
+        }
+    }
+    Some(live)
+}
+
 /// `POST session`: signs in. A session the request presented ends once the password is
 /// accepted, before the new one is created (so at [`MAX_SESSIONS`] it is the one that makes
 /// room), and the browser holds only the new one.
@@ -654,9 +799,14 @@ pub async fn login(
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
     let limits = Limits::of(&s.settings());
     let ip = peer_ip(peer);
-    let presented = match authenticate(&s, &headers, tls, false) {
-        Auth::Ok(old) => Some(old.key),
-        Auth::Missing | Auth::Ended => None,
+    let presented = match presented_for_login(
+        &s.auth.sessions,
+        || PolicySnapshot::from_settings(s.settings()),
+        &headers,
+        tls,
+    ) {
+        LoginSession::Resolved(key) => key,
+        LoginSession::Inconclusive => return policy_unavailable(),
     };
     match s
         .auth
@@ -693,9 +843,18 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let tls = conn_tls(&s, conn.as_ref().map(|c| &c.0));
-    if let Auth::Ok(a) = authenticate(&s, &headers, tls, false) {
+    let Some(to_end) = presented_for_logout(
+        &s.auth.sessions,
+        || PolicySnapshot::from_settings(s.settings()),
+        &headers,
+        tls,
+    ) else {
+        return policy_unavailable();
+    };
+    let ip = peer_ip(peer);
+    for a in to_end {
         s.auth.sessions.end(&a.key);
-        tracing::info!(peer = %peer_ip(peer), user = %a.identity.subject, "signed out of the UI");
+        tracing::info!(peer = %ip, user = %a.identity.subject, "signed out of the UI");
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
     r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
@@ -882,7 +1041,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(40 * 60)).await;
         assert_eq!(
             s.if_current(&auth.key, || PolicySnapshot::fixed(LIMITS), || 42),
-            Some(42)
+            IfCurrent::Current(42)
         );
         tokio::time::advance(Duration::from_secs(21 * 60)).await;
         assert_eq!(
@@ -891,7 +1050,7 @@ mod tests {
                 || PolicySnapshot::fixed(LIMITS),
                 || panic!("expired session must not run")
             ),
-            None
+            IfCurrent::Ended
         );
         assert_eq!(s.check(&tok, LIMITS, false), Check::Ended);
         assert_eq!(s.count(), 0);
@@ -909,7 +1068,7 @@ mod tests {
                 || PolicySnapshot::fixed(shortened),
                 || { panic!("session expired under shortened limits must not run") }
             ),
-            None
+            IfCurrent::Ended
         );
         assert_eq!(s.count(), 0);
 
@@ -929,15 +1088,16 @@ mod tests {
         // 1. Review regression (CWE-613): if idle changes 5m -> 10m just after a session reaches
         //    10m idle (expired under BOTH policies when each is in effect), straddling the
         //    publication (now=599s before, limits=10m after) must retry and reject rather than
-        //    accepting or touching `last_used`.
+        //    accepting or touching `last_used`. Each attempt acquires `Sessions.store` BEFORE
+        //    sampling `clock.instant()`, ordering `now` with `last_used`/`created` under the lock.
         for use_if_current in [false, true] {
             let (tok_race, auth_race) = ms.create(admin(), ms.generation(), five_min).unwrap();
             manual.advance(Duration::from_secs(599));
             let mut reads = 0usize;
             let mut snap = || {
                 assert!(
-                    ms.store_is_free(),
-                    "policy observation must not hold Sessions.store"
+                    !ms.store_is_free(),
+                    "each attempt must hold Sessions.store across (before, now, after)"
                 );
                 reads += 1;
                 if reads == 1 {
@@ -955,7 +1115,7 @@ mod tests {
                     ms.if_current(&auth_race.key, &mut snap, || panic!(
                         "expired session must not run"
                     )),
-                    None
+                    IfCurrent::Ended
                 );
             } else {
                 assert_eq!(ms.check_with(&tok_race, &mut snap, true), Check::Ended);
@@ -990,7 +1150,7 @@ mod tests {
                 },
                 || "extended-live"
             ),
-            Some("extended-live")
+            IfCurrent::Current("extended-live")
         );
         assert_eq!(reads, 4);
         // `touch = false` (#131 activity=false / WS re-check) still keeps the session live under
@@ -1038,22 +1198,23 @@ mod tests {
         );
         assert_eq!(aba_reads, 4);
 
-        // 4. Bounded retries under persistent publication churn: fails closed after
-        //    `MAX_POLICY_OBSERVATION_ATTEMPTS`, never holds `Sessions.store` across retries, and
-        //    does NOT delete a live session on an inconclusive churn fallback.
+        // 4. Bounded retries under persistent publication churn: returns `Inconclusive` (distinct
+        //    from positively `Ended`) after `MAX_POLICY_OBSERVATION_ATTEMPTS` without deleting the
+        //    live session, whereas an absent key returns `Ended` immediately on attempt 1 with
+        //    zero policy reads.
         let (tok_churn, auth_churn) = ms.create(admin(), ms.generation(), five_min).unwrap();
         let mut ver = 0u64;
         assert_eq!(
             ms.check_with(
                 &tok_churn,
                 || {
-                    assert!(ms.store_is_free());
+                    assert!(!ms.store_is_free());
                     ver += 1;
                     PolicySnapshot::versioned(ver, five_min)
                 },
                 true
             ),
-            Check::Ended
+            Check::Inconclusive
         );
         assert_eq!(ver as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
         let mut ver2 = 100u64;
@@ -1061,13 +1222,13 @@ mod tests {
             ms.if_current(
                 &auth_churn.key,
                 || {
-                    assert!(ms.store_is_free());
+                    assert!(!ms.store_is_free());
                     ver2 += 1;
                     PolicySnapshot::versioned(ver2, five_min)
                 },
-                || panic!("inconclusive churn must fail closed")
+                || panic!("inconclusive churn must not run callback")
             ),
-            None
+            IfCurrent::Inconclusive
         );
         assert_eq!((ver2 - 100) as usize, MAX_POLICY_OBSERVATION_ATTEMPTS * 2);
         // The live session was NOT evicted by inconclusive churn; a coherent check still accepts it.
@@ -1075,6 +1236,79 @@ mod tests {
             ms.check_with(&tok_churn, || PolicySnapshot::fixed(five_min), false),
             Check::Valid(_)
         ));
+        // An absent / unknown key returns `Ended` immediately on attempt 1 without reading policy.
+        let missing_key = [0xAA; 32];
+        let mut absent_reads = 0usize;
+        assert_eq!(
+            ms.check_key_with(
+                &missing_key,
+                || {
+                    absent_reads += 1;
+                    PolicySnapshot::versioned(absent_reads as u64, five_min)
+                },
+                true
+            ),
+            Check::Ended
+        );
+        assert_eq!(
+            ms.if_current(
+                &missing_key,
+                || {
+                    absent_reads += 1;
+                    PolicySnapshot::versioned(absent_reads as u64, five_min)
+                },
+                || panic!("absent session must not run")
+            ),
+            IfCurrent::Ended
+        );
+        assert_eq!(
+            absent_reads, 0,
+            "absent keys must resolve Ended before reading policy"
+        );
+
+        // 5. `Sessions.store` is released between mismatch retries: a deterministic retry hook
+        //    running after `drop(s)` directly verifies `store_is_free()` and runs `end(&key)`
+        //    from another thread before attempt 2 acquires the lock, so attempt 2 observes
+        //    `Ended` immediately (`reads == 2`).
+        for use_if_current in [false, true] {
+            let mut ms_rel = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+            let (_, auth_rel) = ms_rel.create(admin(), ms_rel.generation(), five_min).unwrap();
+            let ms2 = ms_rel.clone();
+            let key_rel = auth_rel.key;
+            ms_rel.on_policy_retry = Some(Arc::new(move || {
+                assert!(
+                    ms2.store_is_free(),
+                    "Sessions.store must be unlocked between policy observation retries"
+                );
+                // Complete `end(&key_rel)` on a second thread before attempt 2 re-acquires.
+                let ms3 = ms2.clone();
+                std::thread::spawn(move || ms3.end(&key_rel)).join().unwrap();
+            }));
+            let mut reads = 0usize;
+            let mut snap = || {
+                assert!(
+                    !ms_rel.store_is_free(),
+                    "Sessions.store must be held during each attempt's policy bracket"
+                );
+                reads += 1;
+                PolicySnapshot::versioned(reads as u64, five_min)
+            };
+            if use_if_current {
+                assert_eq!(
+                    ms_rel.if_current(&auth_rel.key, &mut snap, || panic!("revoked must not run")),
+                    IfCurrent::Ended
+                );
+            } else {
+                assert_eq!(
+                    ms_rel.check_key_with(&auth_rel.key, &mut snap, false),
+                    Check::Ended
+                );
+            }
+            assert_eq!(
+                reads, 2,
+                "store must be released after attempt 1 mismatch so end() completes before attempt 2"
+            );
+        }
 
         // Concurrent `end` is ordered with `if_current` under the store lock: while the callback
         // runs, another thread directly observes `TryLockError::WouldBlock` on `store.try_lock()`,
@@ -1106,7 +1340,7 @@ mod tests {
                     "enqueued"
                 }
             ),
-            Some("enqueued")
+            IfCurrent::Current("enqueued")
         );
         assert_eq!(ended_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         ender.join().unwrap();
@@ -1116,7 +1350,175 @@ mod tests {
                 || PolicySnapshot::fixed(LIMITS),
                 || panic!("revoked session must not run")
             ),
+            IfCurrent::Ended
+        );
+    }
+
+    #[test]
+    fn inconclusive_policy_churn_distinguished_from_ended_across_auth_login_and_logout() {
+        let s = Sessions::default();
+        let (tok_a, auth_a) = s.create(admin(), s.generation(), LIMITS).unwrap();
+        let (tok_b, auth_b) = s.create(admin(), s.generation(), LIMITS).unwrap();
+        let (tok_ended, auth_ended) = s.create(admin(), s.generation(), LIMITS).unwrap();
+        s.end(&auth_ended.key);
+
+        let cookies = |toks: &[&str]| {
+            let mut h = HeaderMap::new();
+            for t in toks {
+                h.append(header::COOKIE, format!("{PLAIN_COOKIE}={t}").parse().unwrap());
+            }
+            h
+        };
+
+        // 1. `policy_unavailable` is retryable 503 with Retry-After and no Set-Cookie.
+        let resp = policy_unavailable();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+
+        // 2. Multi-cookie `authenticate_with` distinguishes Missing / Ended / Inconclusive / Ok.
+        let mut ver = 0u64;
+        let mut churn = || {
+            ver += 1;
+            PolicySnapshot::versioned(ver, LIMITS)
+        };
+        assert_eq!(
+            authenticate_with(&s, &mut churn, &HeaderMap::new(), false, true),
+            Auth::Missing
+        );
+        // Unknown or already-ended cookies resolve positively Ended even during policy churn.
+        assert_eq!(
+            authenticate_with(&s, &mut churn, &cookies(&["bogus", &tok_ended]), false, true),
+            Auth::Ended
+        );
+        // A present cookie under churn is Inconclusive, regardless of sibling unknown cookies.
+        assert_eq!(
+            authenticate_with(&s, &mut churn, &cookies(&[&tok_a]), false, true),
+            Auth::Inconclusive
+        );
+        assert_eq!(
+            authenticate_with(&s, &mut churn, &cookies(&[&tok_ended, &tok_a]), false, true),
+            Auth::Inconclusive
+        );
+        assert_eq!(
+            authenticate_with(&s, &mut churn, &cookies(&[&tok_a, &tok_ended]), false, true),
+            Auth::Inconclusive
+        );
+        // If cookie #1 churns (16 reads) and cookie #2 then observes a coherent policy, Ok wins.
+        let mut calls = 0usize;
+        let mut churn_first_only = || {
+            calls += 1;
+            if calls <= MAX_POLICY_OBSERVATION_ATTEMPTS * 2 {
+                PolicySnapshot::versioned(calls as u64, LIMITS)
+            } else {
+                PolicySnapshot::versioned(999, LIMITS)
+            }
+        };
+        assert_eq!(
+            authenticate_with(
+                &s,
+                &mut churn_first_only,
+                &cookies(&[&tok_a, &tok_b]),
+                false,
+                false
+            ),
+            Auth::Ok(auth_b.clone())
+        );
+
+        // 3. `presented_for_login`: returns Inconclusive (-> 503) whenever ANY presented cookie is
+        //    Inconclusive, so sign-in never leaves an unverified live session orphaned or evicts
+        //    another session.
+        assert_eq!(
+            presented_for_login(&s, &mut churn, &HeaderMap::new(), false),
+            LoginSession::Resolved(None)
+        );
+        assert_eq!(
+            presented_for_login(&s, &mut churn, &cookies(&[&tok_ended]), false),
+            LoginSession::Resolved(None)
+        );
+        assert_eq!(
+            presented_for_login(&s, &mut churn, &cookies(&[&tok_a]), false),
+            LoginSession::Inconclusive
+        );
+        let mut calls = 0usize;
+        assert_eq!(
+            presented_for_login(
+                &s,
+                || {
+                    calls += 1;
+                    if calls <= 2 {
+                        PolicySnapshot::versioned(1, LIMITS)
+                    } else {
+                        PolicySnapshot::versioned(calls as u64, LIMITS)
+                    }
+                },
+                &cookies(&[&tok_a, &tok_b]),
+                false,
+            ),
+            LoginSession::Inconclusive
+        );
+        assert_eq!(
+            presented_for_login(
+                &s,
+                || PolicySnapshot::fixed(LIMITS),
+                &cookies(&[&tok_ended, &tok_a]),
+                false
+            ),
+            LoginSession::Resolved(Some(auth_a.key))
+        );
+
+        // 4. `presented_for_logout`: returns None (-> 503, no 204, no cookie clear, no deletion)
+        //    if ANY presented cookie is Inconclusive; idempotent empty list for missing/ended
+        //    cookies even during churn; deduplicates repeated valid cookies.
+        assert_eq!(
+            presented_for_logout(&s, &mut churn, &HeaderMap::new(), false),
+            Some(vec![])
+        );
+        assert_eq!(
+            presented_for_logout(&s, &mut churn, &cookies(&["bogus", &tok_ended]), false),
+            Some(vec![])
+        );
+        assert_eq!(
+            presented_for_logout(&s, &mut churn, &cookies(&[&tok_a]), false),
             None
+        );
+        assert_eq!(
+            presented_for_logout(&s, &mut churn, &cookies(&[&tok_ended, &tok_a]), false),
+            None
+        );
+        let mut calls = 0usize;
+        assert_eq!(
+            presented_for_logout(
+                &s,
+                || {
+                    calls += 1;
+                    if calls <= 2 {
+                        PolicySnapshot::versioned(1, LIMITS)
+                    } else {
+                        PolicySnapshot::versioned(calls as u64, LIMITS)
+                    }
+                },
+                &cookies(&[&tok_a, &tok_b]),
+                false,
+            ),
+            None,
+            "mixed valid + inconclusive cookies must refuse logout rather than partially confirm 204"
+        );
+        // Both live sessions are still intact in memory after every inconclusive check above.
+        assert_eq!(s.count(), 2);
+        assert_eq!(
+            presented_for_logout(
+                &s,
+                || PolicySnapshot::fixed(LIMITS),
+                &cookies(&[&tok_a, &tok_a, &tok_b]),
+                false
+            ),
+            Some(vec![auth_a, auth_b])
         );
     }
 }

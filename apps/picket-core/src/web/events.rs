@@ -142,12 +142,12 @@ pub async fn upgrade(
 
 /// Checks whether `key` is still current using a coherent `(clock, limits)` observation inside
 /// [`session::Sessions::if_current`] (without counting as a use).
-fn key_current<F: Fn() -> session::PolicySnapshot>(
+fn key_status<F: Fn() -> session::PolicySnapshot>(
     sessions: &session::Sessions,
     key: &session::Key,
     limits: &F,
-) -> bool {
-    sessions.if_current(key, limits, || ()).is_some()
+) -> session::IfCurrent<()> {
+    sessions.if_current(key, limits, || ())
 }
 
 /// Session, clock, and deadline handles used to authorize and pace outbound WebSocket frames.
@@ -157,7 +157,6 @@ struct AuthCtx<'a, F> {
     shutdown: &'a tokio_util::sync::CancellationToken,
     limits: F,
     send_deadline: std::time::Duration,
-    jobs_view: Option<&'a (dyn Fn() -> super::api::JobsView + Sync)>,
     #[cfg(feature = "testkit")]
     events: Option<&'a crate::state::UiEvents>,
 }
@@ -176,15 +175,9 @@ impl<'a, F> AuthCtx<'a, F> {
             shutdown,
             limits,
             send_deadline,
-            jobs_view: None,
             #[cfg(feature = "testkit")]
             events: None,
         }
-    }
-
-    fn with_jobs_view(mut self, jobs_view: &'a (dyn Fn() -> super::api::JobsView + Sync)) -> Self {
-        self.jobs_view = Some(jobs_view);
-        self
     }
 
     #[cfg(feature = "testkit")]
@@ -250,6 +243,9 @@ impl PingSchedule {
 enum ReadyOutcome {
     Ready,
     SessionEnded,
+    /// Policy churn left session validity inconclusive: close cleanly without 4401 and without
+    /// sending an unverified frame.
+    Inconclusive,
     Closed,
     Aborted,
 }
@@ -259,6 +255,9 @@ enum ReadyOutcome {
 enum SendOutcome {
     Sent,
     SessionEnded,
+    /// Policy churn left session validity inconclusive: close cleanly without 4401 and without
+    /// sending an unverified frame.
+    Inconclusive,
     Closed,
     Aborted,
 }
@@ -283,8 +282,10 @@ where
     let mut flushed = false;
     let mut notified_wait = false;
     loop {
-        if !key_current(ctx.sessions, key, &ctx.limits) {
-            return ReadyOutcome::SessionEnded;
+        match key_status(ctx.sessions, key, &ctx.limits) {
+            session::IfCurrent::Current(()) => {}
+            session::IfCurrent::Ended => return ReadyOutcome::SessionEnded,
+            session::IfCurrent::Inconclusive => return ReadyOutcome::Inconclusive,
         }
         let ready = futures_util::future::poll_fn(|cx| {
             let poll = if !flushed {
@@ -308,14 +309,21 @@ where
             biased;
             _ = ctx.shutdown.cancelled() => return ReadyOutcome::Aborted,
             changed = ended.changed() => {
-                if changed.is_err() || !key_current(ctx.sessions, key, &ctx.limits) {
+                if changed.is_err() {
                     return ReadyOutcome::SessionEnded;
+                }
+                match key_status(ctx.sessions, key, &ctx.limits) {
+                    session::IfCurrent::Current(()) => {}
+                    session::IfCurrent::Ended => return ReadyOutcome::SessionEnded,
+                    session::IfCurrent::Inconclusive => return ReadyOutcome::Inconclusive,
                 }
             }
             () = ctx.clock.sleep_until(ping.next) => {
                 ping.mark_due(ctx.clock);
-                if !key_current(ctx.sessions, key, &ctx.limits) {
-                    return ReadyOutcome::SessionEnded;
+                match key_status(ctx.sessions, key, &ctx.limits) {
+                    session::IfCurrent::Current(()) => {}
+                    session::IfCurrent::Ended => return ReadyOutcome::SessionEnded,
+                    session::IfCurrent::Inconclusive => return ReadyOutcome::Inconclusive,
                 }
             }
             () = &mut deadline => return ReadyOutcome::Aborted,
@@ -415,18 +423,20 @@ where
     match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut(), frame.kind).await {
         ReadyOutcome::Ready => {}
         ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
+        ReadyOutcome::Inconclusive => return SendOutcome::Inconclusive,
         ReadyOutcome::Aborted => return SendOutcome::Aborted,
         ReadyOutcome::Closed => return SendOutcome::Closed,
     }
     if ctx.shutdown.is_cancelled() || deadline.as_ref().is_elapsed() {
         return SendOutcome::Aborted;
     }
-    if ctx
+    match ctx
         .sessions
         .if_current(key, &ctx.limits, || handoff.commit(frame.msg))
-        .is_none()
     {
-        return SendOutcome::SessionEnded;
+        session::IfCurrent::Current(()) => {}
+        session::IfCurrent::Ended => return SendOutcome::SessionEnded,
+        session::IfCurrent::Inconclusive => return SendOutcome::Inconclusive,
     }
     let Some(committed) = handoff.take() else {
         return SendOutcome::Sent;
@@ -467,37 +477,19 @@ where
 /// How often an open UI WebSocket is pinged and its session checked again.
 pub const PING: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Replaces the flattened [`super::api::JobsView`] snapshot on a `job` event buffered during the
-/// HTTP 101 handshake window with core's current lane state, keeping all job-lifecycle metadata
-/// (`phase`, `run`, `job`, `kind`, `target`, `outcome`, `ms`, `coalesced`, `dropped`) intact.
-fn refresh_job_snapshot(ev: &mut crate::state::UiEvent, fresh: &super::api::JobsView) {
-    if ev.kind != "job" {
-        return;
-    }
-    if let (Some(dst), Ok(serde_json::Value::Object(src))) =
-        (ev.data.as_object_mut(), serde_json::to_value(fresh))
-    {
-        for (k, v) in src {
-            dst.insert(k, v);
-        }
-    }
-}
-
 async fn pump(
     state: SharedState,
     socket: WebSocket,
     key: session::Key,
     rx: tokio::sync::broadcast::Receiver<crate::state::UiEvent>,
 ) {
-    let jobs_view = || super::api::jobs_view(&state);
     let ctx = AuthCtx::new(
         &state.auth.sessions,
         &state.clock,
         &state.shutdown,
         || session::PolicySnapshot::from_settings(state.settings()),
         SEND_DEADLINE,
-    )
-    .with_jobs_view(&jobs_view);
+    );
     #[cfg(feature = "testkit")]
     let ctx = ctx.with_events(&state.events);
     pump_stream(&ctx, socket, key, rx).await;
@@ -517,24 +509,28 @@ async fn pump_stream<S, E, F>(
     let mut ping = PingSchedule::new(ctx.clock);
     let mut handoff = FrameHandoff::default();
     let mut prefer_rx = false;
-    // Events already queued in `rx` were published during the HTTP 101 upgrade window: keep all
-    // alerts and job lifecycle notifications, but refresh any buffered `job` frame's embedded
-    // `JobsView` snapshot before sending so a reconnecting client does not receive stale pre-pump
-    // queue counters/state.
-    let mut buffered_before_pump = rx.len();
     // The upgrade checked the session before the handshake, but `ended` only reports what ends
     // from here on: a sign-out between the two (the browser's 101 arrives first) would leave the
     // socket open until the next ping. So the session is checked once more now that `ended` is
-    // subscribed, before forwarding anything buffered in `rx`.
-    let session_ended = !key_current(ctx.sessions, &key, &ctx.limits)
-        || loop {
+    // subscribed, before forwarding anything buffered in `rx`. An inconclusive check under policy
+    // churn closes cleanly without 4401 (leaving the stored session intact so the browser
+    // reconnects rather than signing out) and without sending any unverified buffered frames.
+    let session_ended = match key_status(ctx.sessions, &key, &ctx.limits) {
+        session::IfCurrent::Ended => true,
+        session::IfCurrent::Inconclusive => false,
+        session::IfCurrent::Current(()) => loop {
             tokio::select! {
                 biased;
                 _ = ctx.shutdown.cancelled() => break false,
                 changed = ended.changed() => {
                     // A sign-out or a password change ended sessions: this one, maybe.
-                    if changed.is_err() || !key_current(ctx.sessions, &key, &ctx.limits) {
+                    if changed.is_err() {
                         break true;
+                    }
+                    match key_status(ctx.sessions, &key, &ctx.limits) {
+                        session::IfCurrent::Current(()) => {}
+                        session::IfCurrent::Ended => break true,
+                        session::IfCurrent::Inconclusive => break false,
                     }
                 }
                 () = ping.wait_due(ctx.clock) => {
@@ -556,7 +552,7 @@ async fn pump_stream<S, E, F>(
                         SendOutcome::Sent => ping.mark_sent(ctx.clock),
                         SendOutcome::SessionEnded => break true,
                         SendOutcome::Aborted => return,
-                        SendOutcome::Closed => break false,
+                        SendOutcome::Inconclusive | SendOutcome::Closed => break false,
                     }
                 }
                 event = next_data(&mut socket, &mut rx, prefer_rx) => match event {
@@ -571,15 +567,7 @@ async fn pump_stream<S, E, F>(
                     DataEvent::Broadcast(ev) => {
                         prefer_rx = false;
                         match ev {
-                            Ok(mut ev) => {
-                                if buffered_before_pump > 0 {
-                                    buffered_before_pump -= 1;
-                                    if ev.kind == "job"
-                                        && let Some(fresh) = ctx.jobs_view
-                                    {
-                                        refresh_job_snapshot(&mut ev, &fresh());
-                                    }
-                                }
+                            Ok(ev) => {
                                 let Ok(text) = serde_json::to_string(&ev) else { continue };
                                 match send_authorized_to(
                                     ctx,
@@ -598,7 +586,7 @@ async fn pump_stream<S, E, F>(
                                     SendOutcome::Sent => {}
                                     SendOutcome::SessionEnded => break true,
                                     SendOutcome::Aborted => return,
-                                    SendOutcome::Closed => break false,
+                                    SendOutcome::Inconclusive | SendOutcome::Closed => break false,
                                 }
                             }
                             Err(RecvError::Lagged(n)) => {
@@ -620,8 +608,13 @@ async fn pump_stream<S, E, F>(
                                 {
                                     SendOutcome::SessionEnded => break true,
                                     SendOutcome::Aborted => return,
-                                    SendOutcome::Sent => break !key_current(ctx.sessions, &key, &ctx.limits),
-                                    SendOutcome::Closed => break false,
+                                    SendOutcome::Sent => {
+                                        break matches!(
+                                            key_status(ctx.sessions, &key, &ctx.limits),
+                                            session::IfCurrent::Ended
+                                        );
+                                    }
+                                    SendOutcome::Inconclusive | SendOutcome::Closed => break false,
                                 }
                             }
                             Err(RecvError::Closed) => break false,
@@ -629,7 +622,8 @@ async fn pump_stream<S, E, F>(
                     }
                 },
             }
-        };
+        },
+    };
     // A send interrupted by shutdown or its deadline returns directly above: closing the sink would flush the frame again.
     if session_ended {
         let frame = CloseFrame {
@@ -3256,143 +3250,172 @@ mod tests {
         }
     }
 
-    /// A `job` event buffered in `rx` during the HTTP 101 upgrade window keeps its lifecycle
-    /// metadata while refreshing its embedded `JobsView` snapshot before sending; buffered alerts
-    /// and post-pump live `job` frames are delivered untouched.
+    /// Inconclusive policy churn on `pump_stream` never sends unverified frames, leaves the live
+    /// session intact in `Sessions`, and closes cleanly WITHOUT `4401` so the browser reconnects
+    /// instead of signing out; by contrast, an actually ended session still receives `4401` even
+    /// while policy is churning.
     #[tokio::test(start_paused = true)]
-    async fn handshake_buffered_job_refreshes_lanes_snapshot_without_dropping_lifecycle_or_alerts() {
+    async fn inconclusive_policy_churn_closes_cleanly_without_4401_or_sending_unverified_frames() {
         let clock = std::sync::Arc::new(crate::clock::Clock::new());
         let sessions = session::Sessions::new(clock.clone());
-        let shutdown = tokio_util::sync::CancellationToken::new();
         let limits = session::Limits {
             idle: std::time::Duration::from_secs(3600),
             lifetime: std::time::Duration::from_secs(7200),
         };
-        let (_, auth) = sessions
-            .create(
-                super::super::auth::Identity::local_admin(),
-                sessions.generation(),
-                limits,
-            )
+        let admin = super::super::auth::Identity::local_admin();
+
+        // 1. Churn during the initial post-upgrade check: buffered alert is NOT sent, no 4401
+        //    close frame is emitted, and the stored session stays valid once policy stabilizes.
+        let (tok_init, auth_init) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
             .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let events = crate::state::UiEvents::new();
         let rx = events.subscribe();
-
-        // Emitted during the 101 handshake window (before `pump_stream` starts): an older `job`
-        // start snapshot (whose job was superseded before `pump_stream` started, keeping counters
-        // equal!) and an `alert`.
-        let stale_job = serde_json::to_value(JobEvent {
-            phase: "start",
-            run: 42,
-            job: "bundle_build:block-common".into(),
-            kind: "bundle_build".into(),
-            target: "block-common".into(),
-            outcome: None,
-            ms: None,
-            coalesced: 0,
-            dropped: 1,
-            jobs: super::super::api::JobsView {
-                light_depth: 3,
-                light_dropped: 0,
-                heavy_depth: 1,
-                heavy_dropped: 0,
-                heavy_completed: 30,
-                heavy_failed: 0,
-                heavy_running: Some("bundle_build:block-common".into()),
-            },
-        })
-        .unwrap();
-        events.send("job", stale_job);
-        events.send("alert", serde_json::json!({"alerts": [{"id": 7}]}));
-
-        let fresh_jobs = || super::super::api::JobsView {
-            light_depth: 0,
-            light_dropped: 0,
-            heavy_depth: 0,
-            heavy_dropped: 0,
-            heavy_completed: 30,
-            heavy_failed: 0,
-            heavy_running: None,
-        };
+        events.send("alert", serde_json::json!({"seq": "must-not-send-init"}));
         let (sink, ctl) = GateSink::new(true, true);
+        let ver = AtomicU64::new(0);
         let ctx = AuthCtx::new(
             &sessions,
             &clock,
             &shutdown,
-            || session::PolicySnapshot::fixed(limits),
+            || session::PolicySnapshot::versioned(ver.fetch_add(1, Ordering::AcqRel) + 1, limits),
             SEND_DEADLINE,
-        )
-        .with_jobs_view(&fresh_jobs);
-        let pump = pump_stream(&ctx, sink, auth.key, rx);
-        tokio::pin!(pump);
+        );
+        pump_stream(&ctx, sink, auth_init.key, rx).await;
+        assert!(
+            ctl.enqueued.lock().unwrap().is_empty(),
+            "inconclusive initial check must send neither buffered alert nor 4401"
+        );
+        assert!(matches!(
+            sessions.check(&tok_init, limits, false),
+            session::Check::Valid(_)
+        ));
 
-        // Drain the two handshake-buffered frames.
-        assert!(futures_util::poll!(pump.as_mut()).is_pending());
-
-        // Now emit a live post-pump `job` frame: its snapshot must NOT be overwritten by
-        // `fresh_jobs`.
-        let live_job = serde_json::to_value(JobEvent {
-            phase: "start",
-            run: 43,
-            job: "feed_ingest:hagezi".into(),
-            kind: "feed_ingest".into(),
-            target: "hagezi".into(),
-            outcome: None,
-            ms: None,
-            coalesced: 0,
-            dropped: 0,
-            jobs: super::super::api::JobsView {
-                light_depth: 2,
-                light_dropped: 1,
-                heavy_depth: 2,
-                heavy_dropped: 0,
-                heavy_completed: 31,
-                heavy_failed: 0,
-                heavy_running: Some("feed_ingest:hagezi".into()),
+        // 2. Churn during a live broadcast send: the first coherent alert is delivered, the
+        //    second alert under churn is NOT sent, socket closes cleanly without 4401, and the
+        //    session stays intact.
+        let (tok_live, auth_live) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        let (sink, ctl) = GateSink::new(true, true);
+        let churn_now = std::sync::atomic::AtomicBool::new(false);
+        let ver = AtomicU64::new(0);
+        let ctx = AuthCtx::new(
+            &sessions,
+            &clock,
+            &shutdown,
+            || {
+                if churn_now.load(Ordering::Acquire) {
+                    session::PolicySnapshot::versioned(ver.fetch_add(1, Ordering::AcqRel) + 1, limits)
+                } else {
+                    session::PolicySnapshot::fixed(limits)
+                }
             },
-        })
-        .unwrap();
-        events.send("job", live_job);
+            SEND_DEADLINE,
+        );
+        let pump = pump_stream(&ctx, sink, auth_live.key, rx);
+        tokio::pin!(pump);
+        events.send("alert", serde_json::json!({"seq": 1}));
         assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
 
-        shutdown.cancel();
+        churn_now.store(true, Ordering::Release);
+        events.send("alert", serde_json::json!({"seq": "must-not-send-live"}));
         assert!(futures_util::poll!(pump.as_mut()).is_ready());
+        {
+            let sent = ctl.enqueued.lock().unwrap();
+            assert_eq!(
+                sent.len(),
+                1,
+                "must drop unverified second alert and emit no 4401: {sent:?}"
+            );
+        }
+        assert!(matches!(
+            sessions.check(&tok_live, limits, false),
+            session::Check::Valid(_)
+        ));
 
+        // 3. Unrelated session ends while policy is churning: `ended.changed()` triggers re-check,
+        //    finds this live session Inconclusive, and closes cleanly without 4401.
+        let (tok_other, auth_other) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (tok_keep, auth_keep) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        let (sink, ctl) = GateSink::new(true, true);
+        let churn_now = std::sync::atomic::AtomicBool::new(false);
+        let ver = AtomicU64::new(0);
+        let ctx = AuthCtx::new(
+            &sessions,
+            &clock,
+            &shutdown,
+            || {
+                if churn_now.load(Ordering::Acquire) {
+                    session::PolicySnapshot::versioned(ver.fetch_add(1, Ordering::AcqRel) + 1, limits)
+                } else {
+                    session::PolicySnapshot::fixed(limits)
+                }
+            },
+            SEND_DEADLINE,
+        );
+        let pump = pump_stream(&ctx, sink, auth_keep.key, rx);
+        tokio::pin!(pump);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        churn_now.store(true, Ordering::Release);
+        sessions.end(&auth_other.key);
+        assert!(futures_util::poll!(pump.as_mut()).is_ready());
+        assert!(
+            ctl.enqueued.lock().unwrap().is_empty(),
+            "inconclusive re-check on unrelated end must close cleanly without 4401"
+        );
+        assert_eq!(sessions.check(&tok_other, limits, false), session::Check::Ended);
+        assert!(matches!(
+            sessions.check(&tok_keep, limits, false),
+            session::Check::Valid(_)
+        ));
+
+        // 4. Contrast: when THIS session is actually ended, even persistent policy churn still
+        //    resolves `IfCurrent::Ended` immediately and sends `Close(4401)`.
+        let (_, auth_revoked) = sessions.create(admin, sessions.generation(), limits).unwrap();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        let (sink, ctl) = GateSink::new(true, true);
+        let churn_now = std::sync::atomic::AtomicBool::new(false);
+        let ver = AtomicU64::new(0);
+        let ctx = AuthCtx::new(
+            &sessions,
+            &clock,
+            &shutdown,
+            || {
+                if churn_now.load(Ordering::Acquire) {
+                    session::PolicySnapshot::versioned(ver.fetch_add(1, Ordering::AcqRel) + 1, limits)
+                } else {
+                    session::PolicySnapshot::fixed(limits)
+                }
+            },
+            SEND_DEADLINE,
+        );
+        let pump = pump_stream(&ctx, sink, auth_revoked.key, rx);
+        tokio::pin!(pump);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        churn_now.store(true, Ordering::Release);
+        sessions.end(&auth_revoked.key);
+        assert!(futures_util::poll!(pump.as_mut()).is_ready());
         let sent = ctl.enqueued.lock().unwrap();
         assert_eq!(
             sent.len(),
-            3,
-            "expected buffered job, buffered alert, and live job: {sent:?}"
+            1,
+            "revoked session must still receive 4401 close: {sent:?}"
         );
-
-        let Message::Text(t0) = &sent[0] else {
-            panic!("expected buffered job frame, got {:?}", sent[0]);
-        };
-        let f0: serde_json::Value = serde_json::from_str(t0).unwrap();
-        assert_eq!(f0["type"], "job");
-        assert_eq!(f0["data"]["phase"], "start");
-        assert_eq!(f0["data"]["run"], 42);
-        assert_eq!(f0["data"]["job"], "bundle_build:block-common");
-        assert_eq!(f0["data"]["dropped"], 1);
-        assert_eq!(f0["data"]["heavy_running"], serde_json::Value::Null);
-        assert_eq!(f0["data"]["heavy_depth"], 0);
-        assert_eq!(f0["data"]["light_depth"], 0);
-
-        let Message::Text(t1) = &sent[1] else {
-            panic!("expected buffered alert frame, got {:?}", sent[1]);
-        };
-        let f1: serde_json::Value = serde_json::from_str(t1).unwrap();
-        assert_eq!(f1["type"], "alert");
-        assert_eq!(f1["data"]["alerts"][0]["id"], 7);
-
-        let Message::Text(t2) = &sent[2] else {
-            panic!("expected live job frame, got {:?}", sent[2]);
-        };
-        let f2: serde_json::Value = serde_json::from_str(t2).unwrap();
-        assert_eq!(f2["type"], "job");
-        assert_eq!(f2["data"]["run"], 43);
-        assert_eq!(f2["data"]["heavy_completed"], 31);
-        assert_eq!(f2["data"]["heavy_running"], "feed_ingest:hagezi");
-        assert_eq!(f2["data"]["heavy_depth"], 2);
+        match &sent[0] {
+            Message::Close(Some(f)) => assert_eq!(f.code, session::WS_SESSION_ENDED),
+            other => panic!("expected 4401 CloseFrame, got {other:?}"),
+        }
     }
 }

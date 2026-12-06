@@ -7,6 +7,7 @@ import { fetchAllPages } from "../entities";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
+import { ordered } from "../order";
 
 /** Core's identity; read again whenever the event socket opens, for its version (READ_ON_OPEN, app-shell.tsx). */
 export function useIdentity() {
@@ -257,7 +258,8 @@ export function useSecrets() {
 export function useJobs(refetchInterval?: number) {
   return useQuery({
     queryKey: qk.jobs,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/jobs", { signal })),
+    queryFn: ordered((signal) => unwrap(client.GET("/api/ui/v1/jobs", { signal }))),
     refetchInterval,
+    structuralSharing: false,
   });
 }

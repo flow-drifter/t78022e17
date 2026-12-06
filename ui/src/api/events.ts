@@ -8,7 +8,7 @@ import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { API_BASE, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists } from "./queries";
-import { nextOrder } from "./order";
+import { nextOrder, readOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
@@ -97,6 +97,9 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * one keeps its earlier state, marked stale.
  */
 export function invalidateAll(qc: QueryClient) {
+  const sync = jobsSync(qc);
+  sync.afterResync = true;
+  sync.reconciling = false;
   const notManualFile = (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.manualFile("")[0];
   void qc.cancelQueries({ predicate: notManualFile }, { silent: true });
   void qc.invalidateQueries({ predicate: notManualFile });
@@ -157,7 +160,10 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  */
 export function resync(qc: QueryClient, replaced = false) {
   invalidateAll(qc);
-  if (replaced) qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+  if (replaced) {
+    qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
+    qc.removeQueries({ queryKey: qk.jobs, exact: true, type: "inactive" });
+  }
   for (const l of listeners) l({ type: "resync", data: replaced ? { replaced: true } : null });
 }
 
@@ -263,6 +269,7 @@ export function keptByEvents(key: readonly unknown[]): boolean {
 /** What each event invalidates, all in one `invalidateFresh` (a query two of its keys match reads once). */
 export function applyEvent(qc: QueryClient, ev: UiEvent) {
   const stale: QueryFilters[] = [];
+  let reconcileJobs = false;
   const inv = (queryKey: readonly unknown[]) => {
     stale.push({ queryKey });
   };
@@ -342,24 +349,76 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.settings);
       break;
     case "job": {
-      // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent): the
-      // jobs view takes it as it is (no request), unless a fresh `GET jobs` already holds newer
-      // counters (e.g. a buffered handshake or delayed frame arriving after a reconnect's read).
+      // A heavy job's start or end with the lanes' state as `GET jobs` gives it (JobEvent):
+      // steady-state live frames update `qk.jobs` directly without an extra request, while
+      // ambiguous ordering against `GET /jobs` (in-flight read, settled reconnect/poll/post-open
+      // read with equal-counter differences, or decreased counters from delay or rollover/reset)
+      // keeps the cached snapshot intact and reconciles via one bounded `GET /jobs`.
       // A bundle build's start and end still refresh the bundle's status regardless.
       const j = ev.data as JobEvent | null;
       if (!j || typeof j !== "object" || typeof j.kind !== "string") break;
       const next = jobsOf(j);
+      const sync = jobsSync(qc);
       const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
-      const cur = q?.state.data;
-      const fresh = q !== undefined && !q.state.isInvalidated;
-      if (!cur || !fresh || !jobsBehind(next, cur)) {
-        // When `GET jobs` is already in flight (reconnect `resync`, `lagged`, or periodic poll),
-        // avoid overwriting an invalidated resync cache with a delayed frame and reconcile once
-        // the in-flight read settles (`invalidateFresh` adds no request when idle).
-        if (q?.state.fetchStatus === "fetching") {
-          if (!cur || !q.state.isInvalidated) qc.setQueryData<JobsView>(qk.jobs, next);
+      const cur = isJobsView(q?.state.data) ? q.state.data : undefined;
+      const getOrder = cur ? readOrder(cur) : 0;
+
+      if (q?.state.fetchStatus === "fetching") {
+        // Order against the in-flight `GET /jobs` is ambiguous: avoid rolling back or flickering
+        // `cur`, and queue at most one coalesced reconciliation read once it settles.
+        sync.afterResync = false;
+        sync.reconciling = true;
+        sync.reconcileStartedOrder = nextOrder();
+        reconcileJobs = true;
+        inv(qk.jobs);
+      } else if (q?.state.isInvalidated && cur) {
+        // Already marked stale (e.g. an inactive `qk.jobs` after `resync`/`lagged` or a pending
+        // reconciliation): keep it invalidated rather than letting `setQueryData` clear staleness
+        // with an unverified frame.
+        sync.afterResync = false;
+        sync.reconciling = true;
+        sync.reconcileStartedOrder = nextOrder();
+        reconcileJobs = true;
+        inv(qk.jobs);
+      } else if (!cur) {
+        sync.afterResync = false;
+        sync.reconciling = false;
+        qc.setQueryData<JobsView>(qk.jobs, next);
+      } else {
+        if (sync.reconciling && getOrder > sync.reconcileStartedOrder) {
+          sync.reconciling = false;
+          sync.knownGetOrder = Math.max(sync.knownGetOrder, getOrder);
+        }
+        const counterBehind = jobsBehind(next, cur);
+        const unsolicitedGet =
+          sync.afterResync || (getOrder > 0 && sync.knownGetOrder > 0 && getOrder > sync.knownGetOrder);
+
+        if (counterBehind) {
+          // Lower counter than `cur`: delayed older frame OR counter rollover/reset. Keep `cur`
+          // intact and reconcile via bounded `GET /jobs` so delayed frames never roll back truth
+          // while resets/rollovers converge instead of stalling.
+          sync.afterResync = false;
+          sync.reconciling = true;
+          sync.reconcileStartedOrder = nextOrder();
+          if (getOrder > 0) sync.knownGetOrder = Math.max(sync.knownGetOrder, getOrder);
+          reconcileJobs = true;
           inv(qk.jobs);
+        } else if (unsolicitedGet && !jobsAhead(next, cur)) {
+          if (!jobsEqual(next, cur)) {
+            // Equal counters with different `heavy_running` / queue depths after an unsolicited
+            // `GET /jobs`: order is ambiguous, so keep `cur` and reconcile once via `GET /jobs`.
+            sync.afterResync = false;
+            sync.reconciling = true;
+            sync.reconcileStartedOrder = nextOrder();
+            if (getOrder > 0) sync.knownGetOrder = Math.max(sync.knownGetOrder, getOrder);
+            reconcileJobs = true;
+            inv(qk.jobs);
+          }
         } else {
+          // Unambiguously newer (`jobsAhead`) or steady-state live event: apply immediately with
+          // zero extra `GET /jobs` requests.
+          sync.afterResync = false;
+          if (getOrder > 0) sync.knownGetOrder = Math.max(sync.knownGetOrder, getOrder);
           qc.setQueryData<JobsView>(qk.jobs, next);
         }
       }
@@ -414,6 +473,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       break;
   }
   invalidateFresh(qc, stale);
+  if (reconcileJobs) watchJobsReconcile(qc, jobsSync(qc));
 }
 
 /** The statuses and runs a missed `job` report may have changed: bundles' (a build), feeds' and providers' (a run). */
@@ -429,9 +489,80 @@ export function jobsOf(j: JobEvent): JobsView {
   return { light_depth, light_dropped, heavy_depth, heavy_dropped, heavy_completed, heavy_failed, heavy_running: heavy_running ?? null };
 }
 
+interface JobsSync {
+  afterResync: boolean;
+  knownGetOrder: number;
+  reconciling: boolean;
+  reconcileStartedOrder: number;
+}
+
+const jobsSyncByClient = new WeakMap<QueryClient, JobsSync>();
+
+function jobsSync(qc: QueryClient): JobsSync {
+  let s = jobsSyncByClient.get(qc);
+  if (!s) {
+    s = { afterResync: false, knownGetOrder: 0, reconciling: false, reconcileStartedOrder: 0 };
+    jobsSyncByClient.set(qc, s);
+  }
+  return s;
+}
+
+function noteSocketOpen(qc: QueryClient) {
+  const s = jobsSync(qc);
+  if (s.knownGetOrder === 0) s.knownGetOrder = nextOrder();
+}
+
+function watchJobsReconcile(qc: QueryClient, sync: JobsSync) {
+  const q = qc.getQueryCache().find<JobsView>({ queryKey: qk.jobs, exact: true });
+  const read = q?.promise;
+  if (!read) return;
+  const after = () => {
+    if (!sync.reconciling) return;
+    if (q.state.fetchStatus !== "idle") {
+      watchJobsReconcile(qc, sync);
+      return;
+    }
+    const cur = isJobsView(q.state.data) ? q.state.data : undefined;
+    const order = cur ? readOrder(cur) : 0;
+    if (!q.state.isInvalidated && order > sync.reconcileStartedOrder) {
+      sync.reconciling = false;
+      sync.knownGetOrder = Math.max(sync.knownGetOrder, order);
+    } else if (!q.state.isInvalidated) {
+      sync.reconciling = false;
+    }
+  };
+  void read.then(after, after);
+}
+
+function isJobsView(v: unknown): v is JobsView {
+  if (!v || typeof v !== "object") return false;
+  const j = v as Partial<JobsView>;
+  return (
+    typeof j.light_depth === "number" &&
+    typeof j.light_dropped === "number" &&
+    typeof j.heavy_depth === "number" &&
+    typeof j.heavy_dropped === "number" &&
+    typeof j.heavy_completed === "number" &&
+    typeof j.heavy_failed === "number" &&
+    (j.heavy_running === null || j.heavy_running === undefined || typeof j.heavy_running === "string")
+  );
+}
+
+function jobsEqual(a: JobsView, b: JobsView): boolean {
+  return (
+    a.light_depth === b.light_depth &&
+    a.light_dropped === b.light_dropped &&
+    a.heavy_depth === b.heavy_depth &&
+    a.heavy_dropped === b.heavy_dropped &&
+    a.heavy_completed === b.heavy_completed &&
+    a.heavy_failed === b.heavy_failed &&
+    (a.heavy_running ?? null) === (b.heavy_running ?? null)
+  );
+}
+
 /**
- * Whether `next` carries a strictly lower monotonic lane counter than `cur` (within one core
- * process: completed, failed and dropped counters only increase until core restarts).
+ * Whether `next` carries a strictly lower monotonic lane counter than `cur` (either a delayed older
+ * frame or a counter rollover/reset).
  */
 function jobsBehind(next: JobsView, cur: JobsView): boolean {
   return (
@@ -439,6 +570,20 @@ function jobsBehind(next: JobsView, cur: JobsView): boolean {
     next.heavy_failed < cur.heavy_failed ||
     next.heavy_dropped < cur.heavy_dropped ||
     next.light_dropped < cur.light_dropped
+  );
+}
+
+/**
+ * Whether every monotonic lane counter in `next` is at least `cur`'s and at least one is strictly
+ * higher (proving `next` was sampled strictly after `cur` within one core process).
+ */
+function jobsAhead(next: JobsView, cur: JobsView): boolean {
+  return (
+    !jobsBehind(next, cur) &&
+    (next.heavy_completed > cur.heavy_completed ||
+      next.heavy_failed > cur.heavy_failed ||
+      next.heavy_dropped > cur.heavy_dropped ||
+      next.light_dropped > cur.light_dropped)
   );
 }
 
@@ -570,7 +715,10 @@ export function useEventStream(enabled = true): ConnectionState {
         setState("open");
         backoff = MIN_BACKOFF;
         if (wasOpen) resync(qc);
-        else invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
+        else {
+          noteSocketOpen(qc);
+          invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
+        }
         wasOpen = true;
       };
       ws.onmessage = (m) => {
