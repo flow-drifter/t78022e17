@@ -2187,4 +2187,177 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(v6GapRes.reachability).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "networks" });
     expect(v6GapRes.unknown).toHaveLength(1);
   });
+
+  it("shares equivalent leaf prefix paths in evaluateDefaultChange across 1,000 devices x 100 nested IPv6 prefixes without conflating distinct MACs or partial IP splits", () => {
+    const clients: ClientDef[] = [];
+    const profiles: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "target-ab", admitted_sources: [{ network: "net-0" }, { network: "net-1" }] },
+    ];
+    const networks: NetworkDef[] = [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }];
+    for (let i = 0; i < 100; i++) {
+      const netId = `net-${i}`;
+      networks.push({ id: netId, name: netId, entries: [`02:ff:00:00:00:${i.toString(16).padStart(2, "0")}`], system: false });
+      profiles.push({ id: `p-${i}`, admitted_sources: [{ network: netId }] });
+      clients.push(client(`v6-${i}`, { source_ips: [`2001:db8::/${18 + i}`], profile: `p-${i}`, position: i }));
+    }
+    const fleetDevices = Array.from({ length: 1000 }, (_, i) =>
+      device(`rdev-${i}`, { mac: null, addresses: [`2001:db8::${(i + 1).toString(16)}`], client: "v6-99" }),
+    );
+
+    // 1) Loaded unconfigured-MAC 100-level nested IPv6 chain + 1,000 range-named seen devices:
+    const tLoaded = performance.now();
+    const resLoaded = evaluateDefaultChange(null, "target-ab", clients, fleetDevices, { profiles, networks });
+    expect(performance.now() - tLoaded).toBeLessThan(500);
+    expect(resLoaded.changed).toHaveLength(0);
+    expect(resLoaded.unknown).toHaveLength(0);
+
+    // 2) Unread networks on the same 100-level nested IPv6 chain + 1,000 devices:
+    const tUnread = performance.now();
+    const resUnread = evaluateDefaultChange(null, "target-ab", clients, fleetDevices, { profiles, networks: undefined });
+    expect(performance.now() - tUnread).toBeLessThan(500);
+    expect(resUnread.changed).toHaveLength(0);
+    expect(resUnread.unknown).toHaveLength(0);
+
+    // 3) Small control: distinct MACs and partial-IP predicate inside the same leaf are never conflated.
+    const specialMac = "02:aa:bb:cc:dd:77";
+    const otherMac = "02:aa:bb:cc:dd:78";
+    const smallNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "host-1", name: "Host1", entries: ["2001:db8::1/128"], system: false },
+      { id: "mac-s", name: "MacS", entries: [specialMac], system: false },
+    ];
+    const smallProfs: ProfileDef[] = [
+      { id: "default" },
+      { id: "only-h1", admitted_sources: [{ network: "host-1" }] },
+      { id: "only-ms", admitted_sources: [{ network: "mac-s" }] },
+    ];
+    const smallClients = [
+      client("leaf64", { source_ips: ["2001:db8::/64"], profile: "only-h1", position: 0 }),
+      client("mac-c", { macs: [specialMac], profile: "only-ms", position: 1 }),
+    ];
+    const smallDevices = [
+      device("2001:db8::1", { mac: null, addresses: ["2001:db8::1"] }), // stops at leaf64
+      device("2001:db8::2", { mac: null, addresses: ["2001:db8::2"] }), // falls through to default
+      device(specialMac, { mac: specialMac, addresses: ["2001:db8::2"] }), // stops at mac-c
+      device(otherMac, { mac: otherMac, addresses: ["2001:db8::2"] }), // falls through to default
+    ];
+    const smallRes = evaluateDefaultChange(null, "default", smallClients, smallDevices, { profiles: smallProfs, networks: smallNets });
+    expect(smallRes.changed.map((x) => x.device.key)).toEqual(["2001:db8::2", otherMac]);
+    expect(smallRes.unknown).toHaveLength(0);
+  });
+
+  it("excludes impossible wide /29 (/125) suppliers on MAC-only profileless drafts when combined /30+/31 (/126+/127) children intercept A and B", () => {
+    const profs: ProfileDef[] = [
+      { id: "only-a", admitted_sources: [{ network: "net-a" }] },
+      { id: "only-b", admitted_sources: [{ network: "net-b" }] },
+      { id: "ab", admitted_sources: [{ network: "net-a" }, { network: "net-b" }] },
+    ];
+    const draftMac = "02:aa:bb:cc:dd:01";
+    const macDraft = client("mac-only", { macs: [draftMac], source_ips: [], profile: null });
+
+    // IPv4: /29 (A∨B) covered by two /30 (A) and four /31 (B)
+    const v4Clients = [
+      client("wide29", { source_ips: ["10.0.0.0/29"], profile: "ab", position: 0 }),
+      client("a0", { source_ips: ["10.0.0.0/30"], profile: "only-a", position: 1 }),
+      client("a1", { source_ips: ["10.0.0.4/30"], profile: "only-a", position: 2 }),
+      client("b0", { source_ips: ["10.0.0.0/31"], profile: "only-b", position: 3 }),
+      client("b1", { source_ips: ["10.0.0.2/31"], profile: "only-b", position: 4 }),
+      client("b2", { source_ips: ["10.0.0.4/31"], profile: "only-b", position: 5 }),
+      client("b3", { source_ips: ["10.0.0.6/31"], profile: "only-b", position: 6 }),
+    ];
+    const unreadFull = evaluateClientDraft(macDraft, undefined, v4Clients, [], null, { profiles: profs, networks: undefined });
+    expect(unreadFull.possibleRangeFallthrough.clients).not.toContain("wide29");
+    expect(unreadFull.possibleRangeFallthrough.clients).toEqual(["a0", "a1", "b0", "b1", "b2", "b3"]);
+
+    // Gap control (one /31 removed): wide29 becomes reachable on 10.0.0.6/31
+    const unreadGap = evaluateClientDraft(macDraft, undefined, v4Clients.slice(0, 6), [], null, { profiles: profs, networks: undefined });
+    expect(unreadGap.possibleRangeFallthrough.clients).toContain("wide29");
+
+    // Loaded controls: complete coverage excludes wide29; gap admitting 10.0.0.6/31 includes wide29
+    const loadedFull = evaluateClientDraft(macDraft, undefined, v4Clients, [], null, {
+      profiles: profs,
+      networks: [
+        { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+        { id: "net-a", name: "A", entries: [draftMac], system: false },
+        { id: "net-b", name: "B", entries: ["10.0.0.0/29"], system: false },
+      ],
+    });
+    expect(loadedFull.possibleRangeFallthrough.clients).not.toContain("wide29");
+    const loadedGap = evaluateClientDraft(macDraft, undefined, v4Clients.slice(0, 6), [], null, {
+      profiles: profs,
+      networks: [
+        { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+        { id: "net-a", name: "A", entries: [], system: false },
+        { id: "net-b", name: "B", entries: ["10.0.0.6/31"], system: false },
+      ],
+    });
+    expect(loadedGap.possibleRangeFallthrough.clients).toContain("wide29");
+
+    // IPv6: /125 (A∨B) covered by two /126 (A) and four /127 (B), complete vs missing /127
+    const v6Clients = [
+      client("wide125", { source_ips: ["2001:db8::/125"], profile: "ab", position: 0 }),
+      client("v6-a0", { source_ips: ["2001:db8::/126"], profile: "only-a", position: 1 }),
+      client("v6-a1", { source_ips: ["2001:db8::4/126"], profile: "only-a", position: 2 }),
+      client("v6-b0", { source_ips: ["2001:db8::/127"], profile: "only-b", position: 3 }),
+      client("v6-b1", { source_ips: ["2001:db8::2/127"], profile: "only-b", position: 4 }),
+      client("v6-b2", { source_ips: ["2001:db8::4/127"], profile: "only-b", position: 5 }),
+      client("v6-b3", { source_ips: ["2001:db8::6/127"], profile: "only-b", position: 6 }),
+    ];
+    expect(
+      evaluateClientDraft(macDraft, undefined, v6Clients, [], null, { profiles: profs, networks: undefined }).possibleRangeFallthrough.clients,
+    ).not.toContain("wide125");
+    expect(
+      evaluateClientDraft(macDraft, undefined, v6Clients.slice(0, 6), [], null, { profiles: profs, networks: undefined }).possibleRangeFallthrough.clients,
+    ).toContain("wide125");
+  });
+
+  it("proves addressless default change unset -> A∨B unreachable when full IPv4 and IPv6 spaces cover A and B, while preserving gap and MAC controls", () => {
+    const devMac = "02:aa:bb:cc:dd:09";
+    const profs: ProfileDef[] = [
+      { id: "only-a", admitted_sources: [{ network: "net-a" }] },
+      { id: "only-b", admitted_sources: [{ network: "net-b" }] },
+      { id: "ab", admitted_sources: [{ network: "net-a" }, { network: "net-b" }] },
+      { id: "ab-mac", admitted_sources: [{ network: "net-a" }, { network: "net-b" }, { client: "mac-owner" }] },
+    ];
+    const fullSpace = [
+      client("v4-a0", { source_ips: ["0.0.0.0/1"], profile: "only-a", position: 0 }),
+      client("v4-a1", { source_ips: ["128.0.0.0/1"], profile: "only-a", position: 1 }),
+      client("v4-b0", { source_ips: ["0.0.0.0/2"], profile: "only-b", position: 2 }),
+      client("v4-b1", { source_ips: ["64.0.0.0/2"], profile: "only-b", position: 3 }),
+      client("v4-b2", { source_ips: ["128.0.0.0/2"], profile: "only-b", position: 4 }),
+      client("v4-b3", { source_ips: ["192.0.0.0/2"], profile: "only-b", position: 5 }),
+      client("v6-a0", { source_ips: ["::/1"], profile: "only-a", position: 6 }),
+      client("v6-a1", { source_ips: ["8000::/1"], profile: "only-a", position: 7 }),
+      client("v6-b0", { source_ips: ["::/2"], profile: "only-b", position: 8 }),
+      client("v6-b1", { source_ips: ["4000::/2"], profile: "only-b", position: 9 }),
+      client("v6-b2", { source_ips: ["8000::/2"], profile: "only-b", position: 10 }),
+      client("v6-b3", { source_ips: ["c000::/2"], profile: "only-b", position: 11 }),
+    ];
+    const addrless = device("range-only-no-ip", { mac: null, addresses: [] });
+    const ctxUnread = { profiles: profs, networks: undefined };
+
+    // 1) Full IPv4 + IPv6 coverage of A and B: zero affected and zero unknown.
+    const resFull = evaluateDefaultChange(null, "ab", fullSpace, [addrless], ctxUnread);
+    expect(resFull.changed).toHaveLength(0);
+    expect(resFull.unknown).toHaveLength(0);
+
+    // 2) Missing IPv6 quarter (`c000::/2` dropped): stays unknown.
+    const resV6Gap = evaluateDefaultChange(null, "ab", fullSpace.slice(0, 11), [addrless], ctxUnread);
+    expect(resV6Gap.changed).toHaveLength(0);
+    expect(resV6Gap.unknown).toHaveLength(1);
+
+    // 3) Missing IPv4 quarter (`192.0.0.0/2` dropped): stays unknown.
+    const resV4Gap = evaluateDefaultChange(null, "ab", [...fullSpace.slice(0, 5), ...fullSpace.slice(6)], [addrless], ctxUnread);
+    expect(resV4Gap.unknown).toHaveLength(1);
+
+    // 4) Reachable control even WITH MAC: addressless MAC device admitted directly by `ab-mac` stays unknown,
+    //    whereas under `ab` (not admitting that MAC directly) full A+B coverage still gives 0 affected/unknown.
+    const macAddrless = device(devMac, { mac: devMac, addresses: [] });
+    const withMacOwner = [...fullSpace, client("mac-owner", { macs: [devMac], profile: null, position: 12 })];
+    expect(evaluateDefaultChange(null, "ab-mac", withMacOwner, [macAddrless], ctxUnread).unknown).toHaveLength(1);
+    const macCovered = evaluateDefaultChange(null, "ab", withMacOwner, [macAddrless], ctxUnread);
+    expect(macCovered.changed).toHaveLength(0);
+    expect(macCovered.unknown).toHaveLength(0);
+  });
 });

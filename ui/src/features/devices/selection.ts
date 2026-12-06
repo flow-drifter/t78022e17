@@ -1625,6 +1625,120 @@ export interface SelectionOutcome {
 }
 
 /**
+ * Incremental accumulator for earlier unknown profiles skipped along a single `(mac, ip)` path in
+ * `evaluateAt(..., { skipUnknownExceptIndex })`, checking subsumption in O(1) amortized instead of
+ * rebuilding union sets across O(R) prefixes.
+ */
+class UnknownPathUnion {
+  private readonly admissions: CompiledAdmissions;
+  private readonly profileIds = new Set<string>();
+  private readonly rules = new Set<CompiledProfileAdmission>();
+  private readonly coveredNets = new Set<string>();
+  private readonly coveredMacPieceSet = new Set<ReadonlySet<string>>();
+  private readonly coveredMacPieces: ReadonlySet<string>[] = [];
+  private coveredMacUnion: Set<string> | null = null;
+  private coveredKeys: Set<string> | null = null;
+  private hasAll = false;
+
+  constructor(admissions: CompiledAdmissions) {
+    this.admissions = admissions;
+  }
+
+  add(profileId: string): void {
+    if (this.profileIds.has(profileId)) return;
+    this.profileIds.add(profileId);
+    if (!this.admissions.hasProfiles()) return;
+    const rule = this.admissions.getRuleInfo(profileId);
+    if (!rule || rule.kind === "none" || this.rules.has(rule)) return;
+    this.rules.add(rule);
+    if (rule.kind === "all") {
+      this.hasAll = true;
+      return;
+    }
+    for (const n of rule.unknownNetworkIds) this.coveredNets.add(n);
+    for (const mp of rule.macPieces) {
+      if (!this.coveredMacPieceSet.has(mp)) {
+        this.coveredMacPieceSet.add(mp);
+        this.coveredMacPieces.push(mp);
+        if (this.coveredMacUnion) {
+          for (const m of mp) this.coveredMacUnion.add(m);
+        }
+      }
+    }
+    if (this.coveredKeys && rule.canonicalRefKeys) {
+      for (const k of rule.canonicalRefKeys) this.coveredKeys.add(k);
+    }
+  }
+
+  subsumes(targetProfileId: string | null | undefined, cause: "profiles" | "networks" | "address" | "mac" | undefined): boolean {
+    if (!targetProfileId) return true;
+    if (this.profileIds.size === 0) return false;
+    if (this.profileIds.has(targetProfileId) || this.hasAll) return true;
+    if (!this.admissions.hasProfiles()) return false;
+    const targetRule = this.admissions.getRuleInfo(targetProfileId);
+    if (targetRule === null || targetRule.kind === "none") return true;
+    if (this.rules.has(targetRule)) return true;
+
+    if (cause === "networks") {
+      if (targetRule.unknownNetworkIds.size === 0) return false;
+      for (const n of targetRule.unknownNetworkIds) {
+        if (!this.coveredNets.has(n)) return false;
+      }
+      return true;
+    }
+
+    if (cause === "mac") {
+      for (const n of targetRule.unknownNetworkIds) {
+        if (!this.coveredNets.has(n)) return false;
+      }
+      const targetUnconfPieces = this.admissions.getUnconfiguredMacPieces(targetRule);
+      if (targetUnconfPieces.length === 0) return true;
+      if (this.coveredMacPieces.length > 8 && !this.coveredMacUnion) {
+        this.coveredMacUnion = new Set<string>();
+        for (const cp of this.coveredMacPieces) {
+          for (const m of cp) this.coveredMacUnion.add(m);
+        }
+      }
+      for (const tp of targetUnconfPieces) {
+        if (this.coveredMacPieceSet.has(tp)) continue;
+        if (this.coveredMacUnion) {
+          for (const m of tp) {
+            if (!this.coveredMacUnion.has(m)) return false;
+          }
+        } else {
+          for (const m of tp) {
+            let hit = false;
+            for (const cp of this.coveredMacPieces) {
+              if (cp.has(m)) {
+                hit = true;
+                break;
+              }
+            }
+            if (!hit) return false;
+          }
+        }
+      }
+      return true;
+    }
+
+    const targetKeys = targetRule.canonicalRefKeys;
+    if (!targetKeys) return false;
+    if (!this.coveredKeys) {
+      this.coveredKeys = new Set<string>();
+      for (const r of this.rules) {
+        if (r.canonicalRefKeys) {
+          for (const k of r.canonicalRefKeys) this.coveredKeys.add(k);
+        }
+      }
+    }
+    for (const k of targetKeys) {
+      if (!this.coveredKeys.has(k)) return false;
+    }
+    return true;
+  }
+}
+
+/**
  * Evaluates edge/core naming and profile selection for a single `(mac, ip)` pair.
  * `defaultProfile === undefined` means settings are unread (unknown fallback, never false refusal);
  * `defaultProfile === null` means settings are loaded with no default profile (refuse).
@@ -1656,7 +1770,11 @@ export function evaluateAt(
     }
   }
 
-  const skippedUnknownProfiles: string[] = [];
+  const skipped = { union: null as UnknownPathUnion | null };
+  const recordSkippedUnknown = (profileId: string) => {
+    if (!skipped.union) skipped.union = new UnknownPathUnion(admissions);
+    skipped.union.add(profileId);
+  };
 
   if (macIdx !== undefined && macClient && macClient.profile) {
     const res = admissions.check(macClient.profile, mac, ip);
@@ -1680,7 +1798,7 @@ export function evaluateAt(
           unknownClientIndex: macIdx,
         };
       }
-      skippedUnknownProfiles.push(macClient.profile);
+      recordSkippedUnknown(macClient.profile);
     }
   }
 
@@ -1697,12 +1815,12 @@ export function evaluateAt(
       };
     }
     if (res.status === "unknown") {
-      // Conditioning on earlier unknown entries along this prefix path denying `(mac, ip)` also
-      // implies any later entry whose unknown admission sources are covered by their union denies `(mac, ip)`.
-      if (admissions.isSubsumedByUnion(skippedUnknownProfiles, c.profile, res.cause)) {
-        continue;
-      }
       if (skipOtherUnknown === undefined || index === skipOtherUnknown) {
+        // Conditioning on earlier unknown entries along this prefix path denying `(mac, ip)` also
+        // implies any target entry whose unknown admission sources are covered by their union denies `(mac, ip)`.
+        if (skipped.union?.subsumes(c.profile, res.cause)) {
+          continue;
+        }
         return {
           naming,
           profileId: null,
@@ -1713,7 +1831,7 @@ export function evaluateAt(
           unknownClientIndex: index,
         };
       }
-      skippedUnknownProfiles.push(c.profile);
+      recordSkippedUnknown(c.profile);
     }
   }
 
@@ -1735,10 +1853,7 @@ export function evaluateAt(
         source: "default",
         profileClient: null,
       };
-    } else if (
-      res.status === "unknown" &&
-      !admissions.isSubsumedByUnion(skippedUnknownProfiles, defaultProfile, res.cause)
-    ) {
+    } else if (res.status === "unknown" && !skipped.union?.subsumes(defaultProfile, res.cause)) {
       defaultOutcome = {
         naming,
         profileId: null,

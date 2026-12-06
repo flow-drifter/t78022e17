@@ -2153,6 +2153,116 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(impact7()).toHaveTextContent("Whether this entry reaches 1 matching device is not known yet"), T);
     expect(impact7()).not.toHaveTextContent("cannot take effect");
     v7.unmount();
+
+    // 6) MAC-only profileless draft with wide /29 (A∨B) covered by two /30 (A) + four /31 (B) when /networks fails:
+    //    must exclude impossible `wide29` from fallthrough suppliers, and include `wide29` when one /31 is removed.
+    const mac29Clients = [
+      { name: "wide29", position: 0, macs: [], source_ips: ["10.0.0.0/29"], profile: "ab", tags: [] },
+      { name: "a0", position: 1, macs: [], source_ips: ["10.0.0.0/30"], profile: "only-a", tags: [] },
+      { name: "a1", position: 2, macs: [], source_ips: ["10.0.0.4/30"], profile: "only-a", tags: [] },
+      { name: "b0", position: 3, macs: [], source_ips: ["10.0.0.0/31"], profile: "only-b", tags: [] },
+      { name: "b1", position: 4, macs: [], source_ips: ["10.0.0.2/31"], profile: "only-b", tags: [] },
+      { name: "b2", position: 5, macs: [], source_ips: ["10.0.0.4/31"], profile: "only-b", tags: [] },
+      { name: "b3", position: 6, macs: [], source_ips: ["10.0.0.6/31"], profile: "only-b", tags: [] },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: mac29Clients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v8 = renderApp("/new/client");
+    const f8 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f8).getByLabelText(/Name/), "mac-no-prof");
+    await user.type(within(f8).getByLabelText("MAC addresses"), "02:aa:bb:cc:dd:01{Enter}");
+    const impact8 = () => f8.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact8()).toHaveTextContent("matching queries fall through to another matching source range (such as a0, a1, b0, b1 and 2 more)"), T);
+    expect(impact8().textContent).not.toContain("wide29");
+    v8.unmount();
+
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: mac29Clients.slice(0, 6), next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v9 = renderApp("/new/client");
+    const f9 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f9).getByLabelText(/Name/), "mac-no-prof-gap");
+    await user.type(within(f9).getByLabelText("MAC addresses"), "02:aa:bb:cc:dd:01{Enter}");
+    const impact9 = () => f9.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact9()).toHaveTextContent("wide29"), T);
+    v9.unmount();
+
+    // 7) Default-profile editor with addressless seen device: unset -> AB with full IPv4+IPv6 coverage of A & B
+    //    gives zero affected/unknown, whereas dropping one IPv6 quarter (`c000::/2`) reports unknown.
+    const fullSpaceClients = [
+      { name: "v4-a0", position: 0, macs: [], source_ips: ["0.0.0.0/1"], profile: "only-a", tags: [] },
+      { name: "v4-a1", position: 1, macs: [], source_ips: ["128.0.0.0/1"], profile: "only-a", tags: [] },
+      { name: "v4-b0", position: 2, macs: [], source_ips: ["0.0.0.0/2"], profile: "only-b", tags: [] },
+      { name: "v4-b1", position: 3, macs: [], source_ips: ["64.0.0.0/2"], profile: "only-b", tags: [] },
+      { name: "v4-b2", position: 4, macs: [], source_ips: ["128.0.0.0/2"], profile: "only-b", tags: [] },
+      { name: "v4-b3", position: 5, macs: [], source_ips: ["192.0.0.0/2"], profile: "only-b", tags: [] },
+      { name: "v6-a0", position: 6, macs: [], source_ips: ["::/1"], profile: "only-a", tags: [] },
+      { name: "v6-a1", position: 7, macs: [], source_ips: ["8000::/1"], profile: "only-a", tags: [] },
+      { name: "v6-b0", position: 8, macs: [], source_ips: ["::/2"], profile: "only-b", tags: [] },
+      { name: "v6-b1", position: 9, macs: [], source_ips: ["4000::/2"], profile: "only-b", tags: [] },
+      { name: "v6-b2", position: 10, macs: [], source_ips: ["8000::/2"], profile: "only-b", tags: [] },
+      { name: "v6-b3", position: 11, macs: [], source_ips: ["c000::/2"], profile: "only-b", tags: [] },
+    ];
+    const addrlessSeen = {
+      key: "no-ip-seen",
+      mac: null,
+      macs: [],
+      addresses: [],
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 1,
+      blocked: 0,
+      configured: { profile: null, reason: "none" as const, client: null },
+    };
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [addrlessSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: fullSpaceClients, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v10 = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "AB (ab)" }));
+    await waitFor(
+      () => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("This changes the profile of 0 seen devices that no client entry gives one."),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("is not known yet");
+    v10.unmount();
+
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [addrlessSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: fullSpaceClients.slice(0, 11), next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, onlyAProf, onlyBProf, abProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v11 = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "AB (ab)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Whether this changes the profile of 1 seen device is not known yet",
+        ),
+      T,
+    );
+    v11.unmount();
   });
 
   it("reorders the list, which decides which entry wins", async () => {

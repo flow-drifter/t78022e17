@@ -1836,6 +1836,139 @@ describe("the record's page", () => {
     vMany.unmount();
   });
 
+  it("keeps and renders historical range-path refusal when all owned partial-MAC outcomes succeed, avoids redundant overlap, bounds alternatives, and keeps explicit-MAC fast path", async () => {
+    const mac1 = "02:00:00:00:06:01";
+    const mac2 = "02:00:00:00:06:02";
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+
+    const profA = { ...stock, id: record.profile, name: "ProfA", admitted_sources: [{ network: "net-m1" }] };
+    const profB = { ...stock, id: "prof-b", name: "ProfB", admitted_sources: [{ network: "net-m2" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-m1", name: "NetM1", entries: [mac1], system: false },
+      { id: "net-m2", name: "NetM2", entries: [mac2], system: false },
+    ];
+    const noDefault = { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } };
+
+    // 1) All owned MACs succeed (`mac1` -> `record.profile` directly, `mac2` -> `prof-b` through `range-b`),
+    //    while a historical range-only query without those MACs falls through to refusal (`default: null`).
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, profA, profB]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [mac1, mac2], source_ips: [], tags: [], profile: record.profile },
+          { name: "range-b", position: 1, macs: [], source_ips: [cidr24], tags: [], profile: "prof-b" },
+        ]),
+      },
+    ]);
+    const vRefusal = renderApp(`/queries/${recordId(2)}`);
+    const whyRefusal = await panel("Why this profile");
+    const nowRefusal = (await within(whyRefusal).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowRefusal).toHaveTextContent(`the profile ${record.profile} admits some of the MACs of the client entry ${record.device}, not all.`);
+    expect(nowRefusal).toHaveTextContent(`Another MAC of ${record.device} gets profile prof-b through client entry range-b (its source range ${cidr24} holds the address).`);
+    expect(nowRefusal).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    expect(whyRefusal).not.toHaveTextContent("This differs from the profile applied then.");
+    vRefusal.unmount();
+
+    // 2) Genuine refusal overlap control (no `range-b`, so `mac2` already gets refused):
+    //    does NOT repeat a redundant historical range refusal sentence.
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, profA]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: [mac1, mac2], source_ips: [], tags: [], profile: record.profile }]),
+      },
+    ]);
+    const vOverlap = renderApp(`/queries/${recordId(2)}`);
+    const whyOverlap = await panel("Why this profile");
+    const nowOverlap = (await within(whyOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowOverlap).toHaveTextContent(`Another MAC of ${record.device} gets no profile (refused).`);
+    expect(nowOverlap.textContent).not.toContain("historically named by a source range without that MAC");
+    vOverlap.unmount();
+
+    // 3) Bounded alternatives with refusal fallback: 7 owned MACs (`mac1` direct `other-p`, 6 range-supplied
+    //    profiles where the 6th gives `record.profile`, range-only -> refused): bounds owned outcomes to 4
+    //    with `record.profile` promoted and `or 2 more`, while still rendering refusal fallback.
+    const octets = record.source_addr.split(".").map(Number);
+    const ipInt = (((octets[0] ?? 0) << 24) | ((octets[1] ?? 0) << 16) | ((octets[2] ?? 0) << 8) | (octets[3] ?? 0)) >>> 0;
+    const nestedCidr = (prefix: number) => {
+      const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+      const net = (ipInt & mask) >>> 0;
+      return `${(net >>> 24) & 255}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${prefix}`;
+    };
+    const sevenMacs = Array.from({ length: 7 }, (_, i) => `02:00:00:00:07:${(i + 1).toString(16).padStart(2, "0")}`);
+    const boundedNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...sevenMacs.map((m, i) => ({ id: `bm-${i}`, name: `BM${i}`, entries: [m], system: false })),
+    ];
+    const boundedProfs = [
+      stock,
+      { ...stock, id: "first-p", name: "FirstP", admitted_sources: [{ network: "bm-0" }] },
+      ...Array.from({ length: 5 }, (_, i) => ({ ...stock, id: `bp-${i}`, name: `BP${i}`, admitted_sources: [{ network: `bm-${i + 1}` }] })),
+      { ...stock, id: record.profile, name: "AppliedLast", admitted_sources: [{ network: "bm-6" }] },
+    ];
+    const boundedClients = [
+      { name: record.device, position: 0, macs: sevenMacs, source_ips: [], tags: [], profile: "first-p" },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: `br-${i}`,
+        position: i + 1,
+        macs: [],
+        source_ips: [nestedCidr(32 - i)],
+        tags: [],
+        profile: `bp-${i}`,
+      })),
+      { name: "br-applied", position: 6, macs: [], source_ips: [nestedCidr(27)], tags: [], profile: record.profile },
+    ];
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page(boundedProfs) },
+      { method: "GET", path: "/networks", body: page(boundedNets) },
+      { method: "GET", path: "/clients", body: page(boundedClients) },
+    ]);
+    const vBounded = renderApp(`/queries/${recordId(2)}`);
+    const whyBounded = await panel("Why this profile");
+    const nowBounded = (await within(whyBounded).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowBounded).toHaveTextContent(`profile ${record.profile} through client entry br-applied`);
+    expect(nowBounded).toHaveTextContent("or 2 more.");
+    expect(nowBounded).toHaveTextContent("If the record was historically named by a source range without that MAC, it now gets no profile (refused).");
+    expect(nowBounded.textContent).not.toContain("br-4");
+    expect(whyBounded).not.toHaveTextContent("This differs from the profile applied then.");
+    vBounded.unmount();
+
+    // 4) Explicit-MAC control: record carrying `mac2` directly resolves concretely to `prof-b` through `range-b`
+    //    without historical fallback or missing-MAC claims.
+    const explicitDetail = { ...recordDetail(2), device: mac2 };
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: explicitDetail },
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, profA, profB]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [mac1, mac2], source_ips: [], tags: [], profile: record.profile },
+          { name: "range-b", position: 1, macs: [], source_ips: [cidr24], tags: [], profile: "prof-b" },
+        ]),
+      },
+    ]);
+    const vExplicit = renderApp(`/queries/${recordId(2)}`);
+    const whyExplicit = await panel("Why this profile");
+    const nowExplicit = (await within(whyExplicit).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowExplicit).toHaveTextContent(`prof-b, through the client entry range-b (its source range ${cidr24} holds the address)`);
+    expect(nowExplicit.textContent).not.toContain("historically named");
+    expect(whyExplicit).toHaveTextContent("This differs from the profile applied then.");
+    expect(whyExplicit).not.toHaveTextContent(/record does not hold the device.s MAC/);
+    vExplicit.unmount();
+  });
+
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {
     const [bundle, version] = Object.entries(record.versions.bundles)[0]!;
     let builtAt = new Date(Date.parse(record.ts) - 60_000).toISOString();

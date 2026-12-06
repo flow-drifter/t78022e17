@@ -1260,8 +1260,11 @@ export function chooseProfile(
       }
     }
 
+    const ownedHasRefusal = ownMacReach.outcomes.some((o) => o.profile === null);
     const rangeDiffers = choice.dependsOnMac
-      ? annotatedFallback.profile !== null || annotatedFallback.dependsOnMac !== undefined
+      ? annotatedFallback.dependsOnMac !== undefined ||
+        annotatedFallback.profile !== null ||
+        !ownedHasRefusal
       : annotatedFallback.dependsOnMac !== undefined ||
         annotatedFallback.profile !== choice.profileId ||
         !sameSingleThrough(choice.through, annotatedFallback.through);
