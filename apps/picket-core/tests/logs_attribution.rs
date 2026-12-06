@@ -395,10 +395,10 @@ async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() 
             .unwrap();
     };
     let sweep = || async {
-        let b = picket_core::compiler::retention::BundleRetention;
-        while b.step(&s.c.state).await.unwrap() == picket_core::scheduler::Step::More {}
-        let f = picket_core::feeds::retention::FeedRetention;
-        while f.step(&s.c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+        let b = picket_core::compiler::retention::BundleRetention::of(&s.c.state);
+        while b.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
+        let f = picket_core::feeds::retention::FeedRetention::of(&s.c.state);
+        while f.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     };
     backdate().await;
     sweep().await;

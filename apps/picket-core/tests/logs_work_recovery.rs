@@ -39,7 +39,7 @@ async fn a_prune_never_takes_the_progress_of_a_live_partition() {
     let f = dir.join(partition_file_name(&now));
     let hidden = dir.join("hidden.tmp");
     std::fs::rename(&f, &hidden).unwrap();
-    analysis::prune_progress(&s.c.state).await.unwrap();
+    analysis::prune_progress(&s.c.state.db, &s.c.state.settings(), s.c.state.logs.writer().store()).await.unwrap();
     std::fs::rename(&hidden, &f).unwrap();
     assert_eq!(s.drain().await, 0, "nothing is analysed again");
     assert_eq!(s.alert(&key).await.unwrap()["count"], before);
@@ -71,7 +71,7 @@ async fn progress_of_hours_past_the_window_goes() {
         })
         .await
         .unwrap();
-    analysis::prune_progress(&s.c.state).await.unwrap();
+    analysis::prune_progress(&s.c.state.db, &s.c.state.settings(), s.c.state.logs.writer().store()).await.unwrap();
     for t in ["log_progress", "trial_pending", "retro_progress"] {
         assert_eq!(
             s.scalar_core::<i64>(&format!("SELECT count(*) FROM {t} WHERE hour = '{old}'"))

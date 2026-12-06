@@ -329,7 +329,7 @@ async fn run_retention(c: &common::Core) {
     let before = c.state.scheduler.heavy.stats().completed;
     c.state.scheduler.heavy.submit(
         picket_core::scheduler::Priority::P3,
-        Box::new(picket_core::retention::RetentionJob::new(c.state.clone(), false)),
+        Box::new(picket_core::retention::RetentionJob::new(&c.state, false)),
     );
     let end = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     while tokio::time::Instant::now() < end {
@@ -910,12 +910,12 @@ async fn failed_registrations_and_retention_leave_no_unnamed_release_files() {
             .unwrap()
             .is_some()
     };
-    let hook = picket_core::edges::releases::ReleaseRetention;
-    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let hook = picket_core::edges::releases::ReleaseRetention::of(&c.state);
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     assert!(known().await, "a file that can't be removed keeps its row");
     std::fs::remove_dir(&p).unwrap();
     std::fs::write(&p, b"x").unwrap();
-    while hook.step(&c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    while hook.step(&picket_core::retention::RetentionCx::of(&c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     assert!(!known().await);
     assert!(!p.exists());
 }

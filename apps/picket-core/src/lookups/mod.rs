@@ -586,8 +586,10 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     state.lookups.reload(state).await?;
     queue::recover(state).await?;
     answered::recover(state).await?;
-    state.retention.register(Arc::new(verdict_sets::SetRetention));
-    state.retention.register(Arc::new(VerdictRetention));
+    state
+        .retention
+        .register(Arc::new(verdict_sets::SetRetention::of(state)));
+    state.retention.register(Arc::new(VerdictRetention::of(state)));
     // Configuration changes: clients, verdict sets, self-tests on save.
     {
         let state = state.clone();
@@ -831,7 +833,19 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
 /// the sweeping transaction, never from a snapshot taken before it: a flush, save or new provider
 /// committing in between never loses the rows written under it (providers.md §4 Cache
 /// generation).
-pub struct VerdictRetention;
+pub struct VerdictRetention {
+    /// The answers a running scan holds stay until it commits.
+    scan_holds: Arc<answered::ScanHolds>,
+}
+
+impl VerdictRetention {
+    /// With core's own lookups.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            scan_holds: Arc::clone(&state.lookups.scan_holds),
+        }
+    }
+}
 
 impl crate::retention::RetentionHook for VerdictRetention {
     fn name(&self) -> &str {
@@ -840,20 +854,20 @@ impl crate::retention::RetentionHook for VerdictRetention {
 
     fn step<'a>(
         &'a self,
-        state: &'a AppState,
+        cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.query_logs.as_duration();
+            let window = cx.settings.retention.query_logs.as_duration();
             let now = crate::util::now();
             let cutoff = crate::util::window_start(now, window);
             let day_cut = crate::util::day_key(&(now - jiff::SignedDuration::from_hours(24 * 2)));
             let cut_s = crate::util::ts(&cutoff);
             let trace_cut = crate::util::ts(&crate::logs::partition::hour_start(&crate::util::window_start(
-                state.clock.now(),
+                cx.clock.now(),
                 window,
             )));
-            let holds = state.lookups.scan_holds.clone();
-            let n = state
+            let holds = self.scan_holds.clone();
+            let n = cx
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

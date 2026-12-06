@@ -42,18 +42,29 @@ use crate::state::AppState;
 /// Deletes whole hourly partitions whose hour ended before the log retention window
 /// (storage.md §4: "delete whole hourly partition files"), through the partition writer so an
 /// open partition is closed first. Clock-gated like every retention delete.
-pub struct LogRetention;
+pub struct LogRetention {
+    logs: std::sync::Arc<Ingest>,
+}
+
+impl LogRetention {
+    /// With core's own log store.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            logs: std::sync::Arc::clone(&state.logs),
+        }
+    }
+}
 
 impl RetentionHook for LogRetention {
     fn name(&self) -> &str {
         "log_partitions"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, anyhow::Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.query_logs.as_duration();
+            let window = cx.settings.retention.query_logs.as_duration();
             let cutoff = crate::util::window_start(jiff::Timestamp::now(), window);
-            let writer = state.logs.writer().clone();
+            let writer = self.logs.writer().clone();
             let store = writer.store().clone();
             let list = tokio::task::spawn_blocking(move || store.list()).await??;
             for (hour, _) in list {
@@ -63,19 +74,19 @@ impl RetentionHook for LogRetention {
                     writer.delete(hour).await?;
                     // The progress kept for the partition goes with it (logs::analysis,
                     // logs::retro, logs::trial).
-                    analysis::forget_hour(state, hour).await?;
+                    analysis::forget_hour(&cx.db, hour).await?;
                     tracing::info!(hour = %hour, "log partition deleted (retention)");
                 }
             }
             // Progress a stop left behind for partitions already deleted.
-            analysis::prune_progress(state).await?;
+            analysis::prune_progress(&cx.db, &cx.settings, self.logs.writer().store()).await?;
             // Retro-match's record of feed runs: a run older than the window follows no
             // retained answer (core.md §6).
             let c = crate::util::ts(&picket_api::time::saturating_sub(
                 cutoff,
                 jiff::SignedDuration::from_hours(1),
             ));
-            state
+            cx
                 .db
                 .write(move |db| {
                     db.execute(

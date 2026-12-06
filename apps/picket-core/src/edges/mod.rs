@@ -163,8 +163,10 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
         }
     });
     status::spawn_watcher(state.clone());
-    state.retention.register(Arc::new(EdgesRetention::default()));
-    state.retention.register(Arc::new(releases::ReleaseRetention));
+    state.retention.register(Arc::new(EdgesRetention::of(state)));
+    state
+        .retention
+        .register(Arc::new(releases::ReleaseRetention::of(state)));
     Ok(())
 }
 
@@ -189,10 +191,26 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
 /// after them. A short chunk ends the walk for the pass (later steps of the pass, while old
 /// configs remain, skip it), and the next pass starts over, so kept boots are looked at again
 /// once their partitions age out. A run cut short resumes where it stopped.
-#[derive(Default)]
 pub struct EdgesRetention {
+    /// What edges are served now (their manifests, configs and envelopes stay).
+    hub: Arc<hub::Hub>,
+    publisher: Arc<publish::Publisher>,
+    /// Where the boots' log partitions are.
+    logs: Arc<crate::logs::Ingest>,
     /// How far the pass's walk of the boots has got.
     cursor: std::sync::Mutex<BootWalk>,
+}
+
+impl EdgesRetention {
+    /// With core's own handles.
+    pub fn of(state: &crate::state::AppState) -> Self {
+        Self {
+            hub: Arc::clone(&state.edges.hub),
+            publisher: Arc::clone(&state.edges.publisher),
+            logs: Arc::clone(&state.logs),
+            cursor: std::sync::Mutex::default(),
+        }
+    }
 }
 
 /// Where a retention pass is in its walk of the candidate boots.
@@ -219,25 +237,25 @@ impl crate::retention::RetentionHook for EdgesRetention {
 
     fn step<'a>(
         &'a self,
-        state: &'a crate::state::AppState,
+        cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.query_logs.as_duration();
-            let cutoff_at = crate::util::window_start(state.clock.now(), window);
+            let window = cx.settings.retention.query_logs.as_duration();
+            let cutoff_at = crate::util::window_start(cx.clock.now(), window);
             let cutoff = crate::util::ts(&cutoff_at);
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
-            for e in state.edges.hub.edge_ids().iter() {
-                if let Some(p) = state.edges.publisher.current(e) {
+            for e in self.hub.edge_ids().iter() {
+                if let Some(p) = self.publisher.current(e) {
                     current.push(p.id.clone());
                     current.push(p.config_id.clone());
                     current.extend(p.envelope.as_ref().map(|e| e.id.clone()));
                 }
             }
-            let configs = state
+            let configs = cx
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;
@@ -313,7 +331,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             };
             let chunk: Vec<(String, String, String)> = match after {
                 None => Vec::new(),
-                Some(after) => state
+                Some(after) => cx
                     .db
                     .read(move |c| {
                         let mut st = c.prepare(
@@ -342,7 +360,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             } else {
                 // Those no retained partition holds a record of (`logs::LogRetention` keeps a
                 // partition until its whole hour is past the window).
-                let store = state.logs.writer().store().clone();
+                let store = self.logs.writer().store().clone();
                 tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, String)>> {
                     let mut left = candidates;
                     for (hour, _) in store.list()? {
@@ -372,7 +390,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
                 .await??
             };
             if !gone.is_empty() {
-                state
+                cx
                     .db
                     .write(move |c| {
                         let tx = c.transaction()?;

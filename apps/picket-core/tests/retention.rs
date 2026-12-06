@@ -104,7 +104,7 @@ async fn hourly_job_ages_out_foundation_data() {
     let before = c.state.scheduler.heavy.stats();
     c.state.scheduler.heavy.submit(
         Priority::P3,
-        Box::new(picket_core::retention::RetentionJob::new(c.state.clone(), true)),
+        Box::new(picket_core::retention::RetentionJob::new(&c.state, true)),
     );
     for _ in 0..200 {
         let s = c.state.scheduler.heavy.stats();
@@ -190,7 +190,7 @@ pub(crate) async fn run_retention(c: &common::Core) {
     let before = c.state.scheduler.heavy.stats().completed;
     c.state.scheduler.heavy.submit(
         Priority::P3,
-        Box::new(picket_core::retention::RetentionJob::new(c.state.clone(), false)),
+        Box::new(picket_core::retention::RetentionJob::new(&c.state, false)),
     );
     let s = c.state.clone();
     common::wait::Signals::of(&s)

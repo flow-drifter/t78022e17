@@ -791,7 +791,18 @@ fn spawn_pruner(state: crate::state::SharedState) {
 /// first interval to need a baseline for: it goes with its rows, which frees its room in its
 /// edge's share (README §2, capped shares; a later value creates it again). Clock-gated like
 /// every retention delete (it runs inside the retention job).
-pub struct MetricsRetention;
+pub struct MetricsRetention {
+    series: store::SeriesCache,
+}
+
+impl MetricsRetention {
+    /// With core's own series cache.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            series: state.metrics.series.clone(),
+        }
+    }
+}
 
 const METRICS_CHUNK: i64 = 5_000;
 /// Series aged out per step.
@@ -802,12 +813,12 @@ impl RetentionHook for MetricsRetention {
         "metrics"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, anyhow::Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.metrics.as_duration();
+            let window = cx.settings.retention.metrics.as_duration();
             let cutoff = crate::util::window_start(jiff::Timestamp::now(), window).as_millisecond();
-            let cache = state.metrics.series.clone();
-            let n = state
+            let cache = self.series.clone();
+            let n = cx
                 .metrics_db
                 .write(move |c| {
                     let mut n = 0usize;
@@ -882,6 +893,68 @@ impl RetentionHook for MetricsRetention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The metrics hook runs on what it names (#18): `metrics.db`, its series cache and a
+    /// retention context, with no core started. A series with no value in the window goes with its
+    /// rows; one with a value in it stays, with its newest older row as the baseline.
+    #[tokio::test]
+    async fn metrics_retention_runs_on_its_own_handles() {
+        use crate::retention::{RetentionCx, RetentionHook};
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::metrics(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::METRICS).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let now = jiff::Timestamp::now().as_millisecond();
+        let old = now - 30 * 24 * 3600 * 1000;
+        db.write(move |c| {
+            c.execute_batch(&format!(
+                "INSERT INTO series(id, name, labels_json) VALUES (1, 'old', '{{}}'), (2, 'recent', '{{}}');
+                 INSERT INTO points(series_id, ts, value) VALUES (1, {old}, 1.0), (2, {old}, 1.0), (2, {now}, 2.0);"
+            ))?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        let cx = RetentionCx {
+            db: db.clone(),
+            metrics_db: db.clone(),
+            clock: std::sync::Arc::default(),
+            settings: std::sync::Arc::default(),
+            data_dir: d.path().to_path_buf(),
+        };
+        let hook = MetricsRetention {
+            series: store::SeriesCache::default(),
+        };
+        while hook.step(&cx).await.unwrap() == Step::More {}
+        let left = db
+            .read(|c| {
+                let series: Vec<String> = c
+                    .prepare("SELECT name FROM series ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let points: i64 = c.query_row("SELECT count(*) FROM points", [], |r| r.get(0))?;
+                Ok::<_, anyhow::Error>((series, points))
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, (vec!["recent".to_string()], 2), "the old series goes");
+        // Older rows past a series' baseline go.
+        db.write(move |c| {
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (2, ?1, 0.5)",
+                [old - 1000],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        while hook.step(&cx).await.unwrap() == Step::More {}
+        let points: i64 = db
+            .read(|c| Ok::<_, anyhow::Error>(c.query_row("SELECT count(*) FROM points", [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(points, 2, "the recent value and its baseline");
+    }
 
     #[test]
     fn feed_records_is_one_name_and_exports_without_total() {

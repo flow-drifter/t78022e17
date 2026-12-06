@@ -302,17 +302,28 @@ fn unregistered(c: &rusqlite::Connection, candidate: &[String]) -> rusqlite::Res
 }
 
 /// The retention hook for edge releases (module docs).
-pub struct ReleaseRetention;
+pub struct ReleaseRetention {
+    releases: std::sync::Arc<Releases>,
+}
+
+impl ReleaseRetention {
+    /// With core's own releases.
+    pub fn of(state: &crate::state::AppState) -> Self {
+        Self {
+            releases: std::sync::Arc::clone(&state.edges.releases),
+        }
+    }
+}
 
 impl RetentionHook for ReleaseRetention {
     fn name(&self) -> &str {
         "edge_releases"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, anyhow::Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
             // A registration running now goes first; this run leaves releases alone.
-            let Ok(registered) = state.edges.releases.registered.try_lock() else {
+            let Ok(registered) = self.releases.registered.try_lock() else {
                 return Ok(Step::Done);
             };
             let Some(current) = registered.clone() else {
@@ -322,8 +333,8 @@ impl RetentionHook for ReleaseRetention {
             let keep = jiff::SignedDuration::try_from(OTHER_VERSION_KEEP)
                 .unwrap_or(jiff::SignedDuration::from_hours(72));
             let (cutoff, now) = (crate::util::ts(&(now - keep)), crate::util::ts(&now));
-            let data_dir = state.data_dir.clone();
-            let more = state
+            let data_dir = cx.data_dir.clone();
+            let more = cx
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

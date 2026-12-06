@@ -36,14 +36,39 @@ use crate::scheduler::{BoxFuture, Step};
 use crate::state::AppState;
 
 /// The retention hook for bundle versions.
-pub struct BundleRetention;
+pub struct BundleRetention {
+    /// What edges are served now: the heads their manifests name stay.
+    hub: std::sync::Arc<crate::edges::hub::Hub>,
+    publisher: std::sync::Arc<crate::edges::publish::Publisher>,
+}
+
+impl BundleRetention {
+    /// With core's own edges.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            hub: std::sync::Arc::clone(&state.edges.hub),
+            publisher: std::sync::Arc::clone(&state.edges.publisher),
+        }
+    }
+}
 
 /// The retention hook for `bundle_key_hits` (module docs).
-#[derive(Default)]
 pub struct KeyHitRetention {
+    /// The key sets a hit's key is looked up in.
+    keys: super::keyset::Keys,
     /// The last hit a step checked; the next step starts after it. A run cut short resumes there,
     /// and a finished run starts the next from the beginning.
     after: std::sync::Mutex<Option<(String, Vec<u8>)>>,
+}
+
+impl KeyHitRetention {
+    /// With core's own key sets.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            keys: state.keys.clone(),
+            after: std::sync::Mutex::default(),
+        }
+    }
 }
 
 impl RetentionHook for KeyHitRetention {
@@ -51,11 +76,11 @@ impl RetentionHook for KeyHitRetention {
         "bundle_key_hits"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
             let after = self.after.lock().map(|g| g.clone()).unwrap_or_default();
-            let keys = state.keys.clone();
-            let next = state
+            let keys = self.keys.clone();
+            let next = cx
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;
@@ -160,10 +185,10 @@ impl RetentionHook for BundleRetention {
         "bundles"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.bundle_versions.as_duration();
-            let log_window = state.settings().retention.query_logs.as_duration();
+            let window = cx.settings.retention.bundle_versions.as_duration();
+            let log_window = cx.settings.retention.query_logs.as_duration();
             let now = Timestamp::now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
@@ -171,13 +196,13 @@ impl RetentionHook for BundleRetention {
             let now_s = crate::util::ts(&now);
             // Heads named in the configs core serves now.
             let mut named: Vec<(String, String)> = Vec::new();
-            for e in state.edges.hub.edge_ids() {
-                if let Some(p) = state.edges.publisher.current(&e) {
+            for e in self.hub.edge_ids() {
+                if let Some(p) = self.publisher.current(&e) {
                     named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
                 }
             }
-            let data_dir = state.data_dir.clone();
-            let more = state
+            let data_dir = cx.data_dir.clone();
+            let more = cx
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

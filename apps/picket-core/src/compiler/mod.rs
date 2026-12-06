@@ -798,10 +798,12 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     for (bundle, why) in state.keys.registry().damaged() {
         damaged_key_set(state, &bundle, &why);
     }
-    state.retention.register(Arc::new(retention::BundleRetention));
     state
         .retention
-        .register(Arc::new(retention::KeyHitRetention::default()));
+        .register(Arc::new(retention::BundleRetention::of(state)));
+    state
+        .retention
+        .register(Arc::new(retention::KeyHitRetention::of(state)));
     state.compiler.saw_config(start_generation);
     // Warning re-checks a stop interrupted, and a pairing change made while core was down
     // (README §2 Restarts; bundles.md §3 When).

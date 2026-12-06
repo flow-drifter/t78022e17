@@ -430,13 +430,15 @@ async fn start_opened(
     state.scheduler.start(shutdown.clone());
     headless.worker_started();
     state.clock.clone().spawn(shutdown.clone());
-    state.retention.register(Arc::new(crate::logs::LogRetention));
     state
         .retention
-        .register(Arc::new(crate::metrics::MetricsRetention));
+        .register(Arc::new(crate::logs::LogRetention::of(&state)));
     state
         .retention
-        .register(Arc::new(crate::feeds::retention::FeedRetention));
+        .register(Arc::new(crate::metrics::MetricsRetention::of(&state)));
+    state
+        .retention
+        .register(Arc::new(crate::feeds::retention::FeedRetention::of(&state)));
     crate::retention::schedule(state.clone());
     crate::logs::cold_share::schedule(state.clone());
     spawn_ip_refresh(state.clone());
