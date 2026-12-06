@@ -38,8 +38,10 @@ import stat
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 
 import summarise
@@ -1850,7 +1852,25 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, "does not match machine.txt"):
                         vc.validate_stage(stage, runner="hosted-x86", expected_repeats=5, schema="current")
 
+    def test_check_storage_requires_mount_options(self):
+        with _temp_root() as root:
+            sys_block = _make_mock_sys_block(root, "nvme0n1")
+            dev_root = _make_mock_dev_root(root, ("nvme0n1",))
+            args = [
+                sys.executable, str(PLAN153_DIR / "verify_campaign.py"), "check-storage",
+                "/dev/nvme0n1", "ext4", "nvme0n1", "--sys-block", str(sys_block), "--dev-root", str(dev_root),
+            ]
+            control = subprocess.run(args + ["--mount-options", "rw,relatime"], capture_output=True, text=True)
+            self.assertEqual(control.returncode, 0, control.stderr)
+            for extra in ([], ["--mount-options", ""], ["--mount-options", "   "], ["--mount-options", ", ,"]):
+                with self.subTest(options=extra):
+                    result = subprocess.run(args + extra, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("cannot determine storage mount options", result.stderr)
+                    self.assertFalse(result.stdout.strip())
+
     def test_unifi_storage_lineage_aliases_stacked_partitions_and_refusals(self):
+        resolve = partial(vc.resolve_storage_lineage, mount_options="rw,relatime")
         with _temp_root() as root:
             sys_block = _make_mock_sys_block(
                 root,
@@ -1926,7 +1946,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             ]
             for src, fs, exp_lin, exp_res, exp_kind, exp_ev in accepted_online:
                 with self.subTest(online_accept=src):
-                    info = vc.resolve_storage_lineage(
+                    info = resolve(
                         src, fs, "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root)
                     )
                     self.assertEqual(info["lineage"], exp_lin)
@@ -1945,18 +1965,18 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 nodes=("nvme0n1", "nvme0n1p1", "nvme0n1p2"),
                 default_superblock="none",
             )
-            info_ext4_none = vc.resolve_storage_lineage(
+            info_ext4_none = resolve(
                 "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root_no_j)
             )
             self.assertEqual(info_ext4_none["fs_evidence"], "ext4_journal:none")
-            info_ext2_none = vc.resolve_storage_lineage(
+            info_ext2_none = resolve(
                 "/dev/nvme0n1p1", "ext2", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root_no_j)
             )
             self.assertEqual(info_ext2_none["fs_evidence"], "ext2_journal:none")
 
             # ext2 with HAS_JOURNAL superblock feature set -> refused!
             with self.assertRaisesRegex(vc.ValidationError, "HAS_JOURNAL"):
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1", "ext2", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root)
                 )
 
@@ -1979,7 +1999,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         symlinks={"disk/by-uuid/FAKE-SB-UUID-MARKER": "../../nvme0n1p1"},
                     )
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             "/dev/disk/by-uuid/FAKE-SB-UUID-MARKER",
                             "ext4",
                             "nvme0n1",
@@ -1995,7 +2015,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 unreadable_nodes=("nvme0n1p1",),
             )
             with self.assertRaisesRegex(vc.ValidationError, "cannot read ext4 superblock") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/disk/by-uuid/FAKE-UNREAD-EXT4-MARKER",
                     "ext4",
                     "nvme0n1",
@@ -2011,7 +2031,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             ):
                 with self.subTest(ext4_opt=bad_opt):
                     with self.assertRaisesRegex(vc.ValidationError, "external block device mount option") as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
                             "ext4",
                             "nvme0n1",
@@ -2026,7 +2046,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 root / "btrfs_single",
                 {"FAKE-BTRFS-FSID-1111": ("nvme0n1p1",)},
             )
-            info_btrfs_1 = vc.resolve_storage_lineage(
+            info_btrfs_1 = resolve(
                 "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
@@ -2050,7 +2070,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "FAKE-BTRFS-FSID-3333": ("dm-0", "nvme0n1p1"),
                 },
             )
-            info_btrfs_2 = vc.resolve_storage_lineage(
+            info_btrfs_2 = resolve(
                 "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
@@ -2067,7 +2087,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 "btrfs_members:partition:nvme0n1p1->nvme0n1;partition:nvme0n1p2->nvme0n1",
             )
             self.assertNotIn("FAKE-", json.dumps(info_btrfs_2))
-            info_btrfs_mixed = vc.resolve_storage_lineage(
+            info_btrfs_mixed = resolve(
                 "/dev/mapper/FAKE-MAPPER-MARKER-3333[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
@@ -2089,7 +2109,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
 
             # Ambiguous Btrfs match across two filesystems sharing `nvme0n1p1` without `--fs-uuid` -> refused!
             with self.assertRaisesRegex(vc.ValidationError, "ambiguous btrfs member topology") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2105,7 +2125,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 {"FAKE-BTRFS-FSID-4444": ("nvme0n1p1", "sda1")},
             )
             with self.assertRaisesRegex(vc.ValidationError, "unrelated block device") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2119,7 +2139,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             # degraded `missing=1`, active `replace_target=1`, devinfo count mismatch, and unreadable
             # `/sys/fs/btrfs/<FAKE-FSID>/devices` -> ALL REFUSED with ZERO fake marker leakage!
             with self.assertRaisesRegex(vc.ValidationError, "unprovable btrfs member topology") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2134,7 +2154,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 {"FAKE-BTRFS-FSID-5555": ()},
             )
             with self.assertRaisesRegex(vc.ValidationError, "no member devices") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2151,7 +2171,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 omit_devinfo={"FAKE-BTRFS-FSID-NODEVINFO"},
             )
             with self.assertRaisesRegex(vc.ValidationError, "devinfo is missing") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2168,7 +2188,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 omit_missing_file={"FAKE-BTRFS-FSID-NOMISS": {1}},
             )
             with self.assertRaisesRegex(vc.ValidationError, "missing is absent") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2185,7 +2205,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 devinfo_missing={"FAKE-BTRFS-FSID-6666": {1: "1"}},
             )
             with self.assertRaisesRegex(vc.ValidationError, "degraded btrfs filesystem") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2201,7 +2221,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 devinfo_replace_target={"FAKE-BTRFS-FSID-REPL": {1: "1"}},
             )
             with self.assertRaisesRegex(vc.ValidationError, "replace_target") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2217,7 +2237,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 extra_devinfo_ids={"FAKE-BTRFS-FSID-7777": (2,)},
             )
             with self.assertRaisesRegex(vc.ValidationError, "btrfs devinfo lists 2 devices") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
@@ -2233,7 +2253,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 fewer_devinfo={"FAKE-BTRFS-FSID-FEW": 1},
             )
             with self.assertRaisesRegex(vc.ValidationError, "btrfs devinfo lists 1 devices") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1p1",
                     "btrfs",
                     "nvme0n1",
@@ -2256,7 +2276,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         unreadable_rel_paths=(rel_bad,),
                     )
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
                             "btrfs",
                             "nvme0n1",
@@ -2271,7 +2291,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             for bad_fs in ("f2fs", "xfs", "zfs", "bcachefs"):
                 with self.subTest(unsupported_fs=bad_fs):
                     with self.assertRaisesRegex(vc.ValidationError, "unsupported or unprovable filesystem") as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
                             bad_fs,
                             "nvme0n1",
@@ -2292,7 +2312,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 nodes=("nvme0n1", "nvme0n1p1", "nvme0n1p2", "dm-2"),
                 symlinks={"vg0/data": "../dm-2"},
             )
-            info_lvm2 = vc.resolve_storage_lineage(
+            info_lvm2 = resolve(
                 "/dev/vg0/data",
                 "ext4",
                 "nvme0n1",
@@ -2337,7 +2357,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             for src, fs, bdev, err_re in refused_online:
                 with self.subTest(online_refuse=(src, bdev)):
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             src, fs, bdev, sys_block_dir=str(sys_block), dev_root=str(dev_root)
                         )
                     self.assertNotIn("FAKE-", str(cm.exception))
@@ -2359,7 +2379,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         root / f"bus_ok_{disk_name}_{bus_name}",
                         nodes=(disk_name, part_name),
                     )
-                    res = vc.resolve_storage_lineage(
+                    res = resolve(
                         f"/dev/{part_name}", "ext4", disk_name, sys_block_dir=str(sb), dev_root=str(dr)
                     )
                     self.assertEqual(res["block_bus"], bus_name)
@@ -2381,7 +2401,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         **sb_kwargs,
                     )
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
-                        vc.resolve_storage_lineage(
+                        resolve(
                             "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sb_bad), dev_root=str(dev_root)
                         )
                     self.assertNotIn("FAKE-", str(cm.exception))
@@ -2393,7 +2413,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 block_dev_slaves=("FAKE-SLAVE-A", "FAKE-SLAVE-B"),
             )
             with self.assertRaisesRegex(vc.ValidationError, "has underlying slaves") as cm:
-                vc.resolve_storage_lineage(
+                resolve(
                     "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block_hidden)
                 )
             self.assertNotIn("FAKE-", str(cm.exception))
@@ -3131,7 +3151,7 @@ elif [[ "$*" == *"FSTYPE"* ]]; then
 elif [[ "$*" == *"UUID"* ]]; then
   printf '%s\\n' '{mount_uuid or ""}'
 elif [[ "$*" == *"OPTIONS"* ]]; then
-  printf '%s\\n' '{mount_options or "rw,relatime"}'
+  printf '%s\\n' '{mount_options if mount_options is not None else "rw,relatime"}'
 else
   exit 1
 fi
@@ -3776,6 +3796,12 @@ fi
                 },
                 "nvme0n1",
                 "uses an external journal",
+            ),
+            (
+                "blank_mount_options",
+                {"mount_source": "/dev/nvme0n1p1", "mount_options": "   "},
+                "nvme0n1",
+                "cannot determine storage mount options",
             ),
             (
                 "ext4_alternate_superblock",

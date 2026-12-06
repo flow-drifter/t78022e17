@@ -452,9 +452,9 @@ def _check_block_fstype(fstype, context):
 
 
 def _check_mount_options(mount_options, ft, context):
-    if not mount_options:
-        return
-    for raw_opt in str(mount_options).split(","):
+    if not isinstance(mount_options, str) or not any(opt.strip() for opt in mount_options.split(",")):
+        raise ValidationError(f"{context}: cannot determine storage mount options")
+    for raw_opt in mount_options.split(","):
         opt = raw_opt.strip()
         low = opt.lower()
         if ft in EXT_BLOCK_FSTYPES and low.startswith("sb="):
