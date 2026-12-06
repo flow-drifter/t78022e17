@@ -2829,11 +2829,13 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Seeding and the reconcile
 
-    /// Dumps one timed set, page by page (restarting on `cursor_expired`, at most 3 times).
+    /// Dumps one timed set, page by page, allowing up to three attempts on cursor expiry.
     async fn dump_set(self: &Arc<Self>, c: &mut Conn, set: SetId) -> Result<Vec<(FwKey, u32)>, ConnError> {
         let me = Arc::clone(self);
         let mut on_event = move |f: Frame| me.handle_event(f);
-        'restart: for _ in 0..3 {
+        let mut attempts = 0;
+        'restart: loop {
+            attempts += 1;
             let mut out: Vec<(FwKey, u32)> = Vec::new();
             let mut cursor: Option<String> = None;
             loop {
@@ -2847,7 +2849,9 @@ impl FwClient {
                     .await;
                 let r = match r {
                     Ok(r) => r,
-                    Err(ConnError::Helper { code, .. }) if code == error_code::CURSOR_EXPIRED => {
+                    Err(ConnError::Helper { code, .. })
+                        if code == error_code::CURSOR_EXPIRED && attempts < 3 =>
+                    {
                         continue 'restart;
                     }
                     Err(ConnError::Helper { code, .. }) if code == error_code::NO_SET => return Ok(vec![]),
@@ -2875,7 +2879,6 @@ impl FwClient {
                 }
             }
         }
-        Err(ConnError::Io("dump cursor kept expiring".into()))
     }
 
     fn set_seeded(&self, set: SetId) -> bool {
@@ -2966,14 +2969,13 @@ impl FwClient {
     /// usable without tearing down the control session, while returning the failed sets so they
     /// remain visibly unseeded/drifted and are retried with bounded backoff.
     async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<Vec<SetId>, ConnError> {
-        let mut all = Vec::new();
         let mut failed_sets = Vec::new();
         for s in SetId::ALL {
             if self.set_seeded(s) {
                 continue;
             }
             match self.dump_set(c, s).await {
-                Ok(entries) => all.push((s, entries)),
+                Ok(entries) => self.seed_entries(s, &entries),
                 Err(ConnError::Helper { code, message }) => {
                     tracing::warn!(
                         set = s.name(),
@@ -2985,9 +2987,6 @@ impl FwClient {
                 }
                 Err(e) => return Err(e),
             }
-        }
-        for (s, entries) in all {
-            self.seed_entries(s, &entries);
         }
         if !failed_sets.is_empty() {
             self.update_drift_condition(&Diff::default(), &failed_sets, false);
@@ -7801,7 +7800,7 @@ mod tests {
             let mut st = f.st();
             st.fail_dump.insert(
                 sets::PICKET4.into(),
-                (error_code::INTERNAL.into(), "wide-prefix cleanup failed".into()),
+                (error_code::CURSOR_EXPIRED.into(), "listing cursor expired".into()),
             );
             st.dump.insert(sets::PICKET_G4.into(), vec![rogue_g4.entry(120)]);
         }
