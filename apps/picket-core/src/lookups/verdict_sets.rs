@@ -1397,18 +1397,39 @@ async fn compaction(
 /// Retention of verdict-set versions and their blobs (module docs; as `compiler::retention` for
 /// bundle versions).
 pub struct SetRetention {
+    db: crate::db::Db,
+    /// Where the blob files are.
+    data_dir: std::path::PathBuf,
     /// What edges are served and report keeping: those heads stay.
     hub: std::sync::Arc<crate::edges::hub::Hub>,
     publisher: std::sync::Arc<crate::edges::publish::Publisher>,
 }
 
 impl SetRetention {
+    /// Over `core.db` (`db`), the blobs under `data_dir`, and the edges `hub` and `publisher`
+    /// serve.
+    pub fn new(
+        db: crate::db::Db,
+        data_dir: std::path::PathBuf,
+        hub: std::sync::Arc<crate::edges::hub::Hub>,
+        publisher: std::sync::Arc<crate::edges::publish::Publisher>,
+    ) -> Self {
+        Self {
+            db,
+            data_dir,
+            hub,
+            publisher,
+        }
+    }
+
     /// With core's own edges.
     pub fn of(state: &AppState) -> Self {
-        Self {
-            hub: std::sync::Arc::clone(&state.edges.hub),
-            publisher: std::sync::Arc::clone(&state.edges.publisher),
-        }
+        Self::new(
+            state.db.clone(),
+            state.data_dir.clone(),
+            std::sync::Arc::clone(&state.edges.hub),
+            std::sync::Arc::clone(&state.edges.publisher),
+        )
     }
 }
 
@@ -1450,8 +1471,8 @@ impl crate::retention::RetentionHook for SetRetention {
                     used.extend(hs.iter().map(|h| (p.clone(), h.clone())));
                 }
             }
-            let data_dir = cx.data_dir.clone();
-            let more = cx
+            let data_dir = self.data_dir.clone();
+            let more = self
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

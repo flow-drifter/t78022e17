@@ -162,46 +162,68 @@ pub fn floor_of(v: &FeedView, recorded: &Recorded, pinned: Option<u64>, cut: i64
     floor
 }
 
-/// What the stores' maintenance reads and writes (#18): `core.db`, the feed stores and key
-/// sets (through their registries), the maintenance in progress, the clock and the settings.
+/// The stores' own handles (#18): the feed stores' and key sets' registries, and the merge, fold
+/// or scrub in progress.
+#[derive(Clone)]
+pub struct Stores {
+    entries: crate::entries::Entries,
+    keys: crate::compiler::keyset::Keys,
+    pub(super) slot: Arc<Maintain>,
+}
+
+impl Stores {
+    /// The stores of `entries` and `keys`, whose maintenance in progress is `slot`.
+    pub fn new(
+        entries: crate::entries::Entries,
+        keys: crate::compiler::keyset::Keys,
+        slot: Arc<Maintain>,
+    ) -> Self {
+        Self { entries, keys, slot }
+    }
+
+    /// Core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(
+            state.entries.clone(),
+            state.keys.clone(),
+            Arc::clone(&state.feeds.maintain),
+        )
+    }
+
+    /// What one step over these stores uses: `core.db` (`db`), and the retention step's clock and
+    /// settings.
+    pub fn cx(&self, db: &crate::db::Db, r: &crate::retention::RetentionCx) -> MaintainCx {
+        MaintainCx {
+            db: db.clone(),
+            clock: Arc::clone(&r.clock),
+            settings: Arc::clone(&r.settings),
+            stores: self.clone(),
+        }
+    }
+}
+
+/// What one step of the stores' maintenance reads and writes (#18): `core.db`, the clock, the
+/// settings as the step begins, and the [`Stores`].
 #[derive(Clone)]
 pub struct MaintainCx {
     db: crate::db::Db,
-    entries: crate::entries::Entries,
-    keys: crate::compiler::keyset::Keys,
-    feeds: Arc<super::Feeds>,
     clock: Arc<crate::clock::Clock>,
-    config: crate::config::ConfigStore,
+    settings: Arc<crate::settings::Settings>,
+    stores: Stores,
 }
 
 impl MaintainCx {
-    /// Core's own.
+    /// Core's own, with its current settings.
     pub fn of(state: &AppState) -> Self {
-        Self {
-            db: state.db.clone(),
-            entries: state.entries.clone(),
-            keys: state.keys.clone(),
-            feeds: Arc::clone(&state.feeds),
-            clock: Arc::clone(&state.clock),
-            config: state.config.clone(),
-        }
-    }
-
-    fn settings(&self) -> Arc<crate::settings::Settings> {
-        self.config.settings()
-    }
-
-    /// The maintenance in progress.
-    pub(super) fn slot(&self) -> &Maintain {
-        &self.feeds.maintain
+        Stores::of(state).cx(&state.db, &crate::retention::RetentionCx::of(state))
     }
 }
 
 /// The next store with a merge or a fold due, started. Deleted feeds' stores nothing names any
 /// more are removed on the way.
 async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
-    let reg = cx.entries.registry().clone();
-    let window = cx.settings().retention.feed_entries.as_duration();
+    let reg = cx.stores.entries.registry().clone();
+    let window = cx.settings.retention.feed_entries.as_duration();
     let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
     let reg2 = reg.clone();
     // On the writer: the recorded runs are read, and a store removed, in order with the
@@ -295,7 +317,7 @@ fn file_name(seg: &Segment) -> String {
 /// The finished file takes the place of the segments it was made of, when they are still the
 /// store's (module docs).
 async fn publish(cx: &MaintainCx, work: Box<Work>, meta: SegMeta) -> Result<()> {
-    let reg = cx.entries.registry().clone();
+    let reg = cx.stores.entries.registry().clone();
     let Work {
         dir,
         feed,
@@ -414,15 +436,20 @@ async fn publish(cx: &MaintainCx, work: Box<Work>, meta: SegMeta) -> Result<()> 
 /// One of the files `segs` of store `dir` is lost or failed a check: the store is marked
 /// damaged, which starts its rebuild, when those are still its files.
 fn damaged(cx: &MaintainCx, dir: u64, feed: &str, segs: &[Arc<Segment>], e: &crate::store::StoreError) {
-    if cx.entries.registry().found_damage_in(dir, segs, &e.to_string()) {
+    if cx
+        .stores
+        .entries
+        .registry()
+        .found_damage_in(dir, segs, &e.to_string())
+    {
         tracing::error!(feed = %feed, error = %e, "a feed store file is damaged; the feed is rebuilt");
     }
 }
 
 /// One bounded step of the scrub; `Ok(true)` while a segment is being read or another is due.
 async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
-    let slot = &cx.feeds.maintain.scrub;
-    let reg = cx.entries.registry().clone();
+    let slot = &cx.stores.slot.scrub;
+    let reg = cx.stores.entries.registry().clone();
     let now = cx.clock.now().as_second();
     let taken = slot.lock().ok().and_then(|mut s| s.take());
     let work = match taken {
@@ -490,8 +517,8 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
 /// or another is due.
 async fn scrub_key_step(cx: &MaintainCx) -> Result<bool> {
     use crate::store::keys;
-    let slot = &cx.feeds.maintain.key_scrub;
-    let reg = cx.keys.registry().clone();
+    let slot = &cx.stores.slot.key_scrub;
+    let reg = cx.stores.keys.registry().clone();
     let now = cx.clock.now().as_second();
     let taken = slot.lock().ok().and_then(|mut s| s.take());
     let work = match taken {
@@ -583,7 +610,7 @@ pub async fn step(cx: &MaintainCx) -> Result<bool> {
 /// steps); `Ok(true)` while there is more to do.
 #[doc(hidden)]
 pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
-    let slot = &cx.feeds.maintain;
+    let slot = &cx.stores.slot;
     let work = match slot.take() {
         Some(w) => w,
         None => match next(cx).await? {
@@ -617,7 +644,10 @@ pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
 pub fn after_publish(state: &SharedState, view: &FeedView) {
     if view.segs.len() > maintain::MAX_DELTAS + 1 {
         let job = Box::new(MaintainJob {
-            cx: MaintainCx::of(state),
+            db: state.db.clone(),
+            clock: Arc::clone(&state.clock),
+            config: state.config.clone(),
+            stores: Stores::of(state),
         });
         let _ = state.scheduler.heavy.submit(Priority::P3, job);
     }
@@ -625,7 +655,11 @@ pub fn after_publish(state: &SharedState, view: &FeedView) {
 
 /// The stores' merges and folds as a job of its own: steps until none is due.
 struct MaintainJob {
-    cx: MaintainCx,
+    db: crate::db::Db,
+    clock: Arc<crate::clock::Clock>,
+    /// The settings are read again at each step.
+    config: crate::config::ConfigStore,
+    stores: Stores,
 }
 
 impl HeavyJob for MaintainJob {
@@ -642,7 +676,13 @@ impl HeavyJob for MaintainJob {
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
-            Ok(if step_with(&self.cx, ENTRIES_PER_STEP).await? {
+            let cx = MaintainCx {
+                db: self.db.clone(),
+                clock: Arc::clone(&self.clock),
+                settings: self.config.settings(),
+                stores: self.stores.clone(),
+            };
+            Ok(if step_with(&cx, ENTRIES_PER_STEP).await? {
                 Step::More
             } else {
                 Step::Done

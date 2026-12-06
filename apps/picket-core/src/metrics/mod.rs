@@ -792,15 +792,20 @@ fn spawn_pruner(state: crate::state::SharedState) {
 /// edge's share (README §2, capped shares; a later value creates it again). Clock-gated like
 /// every retention delete (it runs inside the retention job).
 pub struct MetricsRetention {
+    metrics_db: crate::db::Db,
+    /// The series ids writers reuse: those deleted go from it.
     series: store::SeriesCache,
 }
 
 impl MetricsRetention {
-    /// With core's own series cache.
+    /// Over `metrics.db` (`metrics_db`) and the `series` cache its writers use.
+    pub fn new(metrics_db: crate::db::Db, series: store::SeriesCache) -> Self {
+        Self { metrics_db, series }
+    }
+
+    /// With core's own `metrics.db` and series cache.
     pub fn of(state: &AppState) -> Self {
-        Self {
-            series: state.metrics.series.clone(),
-        }
+        Self::new(state.metrics_db.clone(), state.metrics.series.clone())
     }
 }
 
@@ -818,7 +823,7 @@ impl RetentionHook for MetricsRetention {
             let window = cx.settings.retention.metrics.as_duration();
             let cutoff = crate::util::window_start(jiff::Timestamp::now(), window).as_millisecond();
             let cache = self.series.clone();
-            let n = cx
+            let n = self
                 .metrics_db
                 .write(move |c| {
                     let mut n = 0usize;
@@ -896,7 +901,8 @@ mod tests {
 
     /// The metrics hook runs on what it names (#18): `metrics.db`, its series cache and a
     /// retention context, with no core started. A series with no value in the window goes with its
-    /// rows; one with a value in it stays, with its newest older row as the baseline.
+    /// rows, and from the cache; one with a value in it stays, with its newest older row as the
+    /// baseline.
     #[tokio::test]
     async fn metrics_retention_runs_on_its_own_handles() {
         use crate::retention::{RetentionCx, RetentionHook};
@@ -904,56 +910,64 @@ mod tests {
         let opts = crate::db::DbOptions::metrics(d.path());
         crate::db::schema::create_fresh(&opts, &crate::db::schema::METRICS).unwrap();
         let db = crate::db::Db::open(opts).unwrap();
+        let series = store::SeriesCache::default();
+        // Each series' id, as a writer resolves it through the cache.
+        let resolve = |name: &'static str| {
+            let series = series.clone();
+            let db = db.clone();
+            async move {
+                db.write(move |c| {
+                    let tx = c.transaction()?;
+                    let mut p = store::Pending::default();
+                    let id = series.resolve(&tx, name, &labels("", &[]), false, &mut p)?;
+                    tx.commit()?;
+                    series.publish(p);
+                    Ok::<_, anyhow::Error>(id.unwrap())
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let (old_id, recent_id) = (resolve("old").await, resolve("recent").await);
         let now = jiff::Timestamp::now().as_millisecond();
         let old = now - 30 * 24 * 3600 * 1000;
         db.write(move |c| {
-            c.execute_batch(&format!(
-                "INSERT INTO series(id, name, labels_json) VALUES (1, 'old', '{{}}'), (2, 'recent', '{{}}');
-                 INSERT INTO points(series_id, ts, value) VALUES (1, {old}, 1.0), (2, {old}, 1.0), (2, {now}, 2.0);"
-            ))?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-        let cx = RetentionCx {
-            db: db.clone(),
-            metrics_db: db.clone(),
-            clock: std::sync::Arc::default(),
-            settings: std::sync::Arc::default(),
-            data_dir: d.path().to_path_buf(),
-        };
-        let hook = MetricsRetention {
-            series: store::SeriesCache::default(),
-        };
-        while hook.step(&cx).await.unwrap() == Step::More {}
-        let left = db
-            .read(|c| {
-                let series: Vec<String> = c
-                    .prepare("SELECT name FROM series ORDER BY id")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                let points: i64 = c.query_row("SELECT count(*) FROM points", [], |r| r.get(0))?;
-                Ok::<_, anyhow::Error>((series, points))
-            })
-            .await
-            .unwrap();
-        assert_eq!(left, (vec!["recent".to_string()], 2), "the old series goes");
-        // Older rows past a series' baseline go.
-        db.write(move |c| {
             c.execute(
-                "INSERT INTO points(series_id, ts, value) VALUES (2, ?1, 0.5)",
-                [old - 1000],
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?3, 1.0), (?2, ?3, 1.0), (?2, ?4, 2.0)",
+                rusqlite::params![old_id, recent_id, old, now],
             )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap();
+        let cx = RetentionCx {
+            clock: std::sync::Arc::default(),
+            settings: std::sync::Arc::default(),
+        };
+        let hook = MetricsRetention::new(db.clone(), series.clone());
         while hook.step(&cx).await.unwrap() == Step::More {}
-        let points: i64 = db
-            .read(|c| Ok::<_, anyhow::Error>(c.query_row("SELECT count(*) FROM points", [], |r| r.get(0))?))
-            .await
-            .unwrap();
-        assert_eq!(points, 2, "the recent value and its baseline");
+        let count = |sql: &'static str| {
+            let db = db.clone();
+            async move {
+                db.read(move |c| Ok::<_, anyhow::Error>(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM series").await,
+            1,
+            "the old series goes"
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM points").await,
+            2,
+            "the recent value and its baseline"
+        );
+        // The cache forgot the series that went, and kept the other: a writer gets a new id for
+        // the first, never the deleted one, and the same id for the second.
+        assert_ne!(resolve("old").await, old_id);
+        assert_eq!(resolve("recent").await, recent_id);
     }
 
     #[test]

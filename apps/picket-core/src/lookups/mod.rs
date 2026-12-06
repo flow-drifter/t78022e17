@@ -834,16 +834,20 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
 /// committing in between never loses the rows written under it (providers.md §4 Cache
 /// generation).
 pub struct VerdictRetention {
+    db: crate::db::Db,
     /// The answers a running scan holds stay until it commits.
     scan_holds: Arc<answered::ScanHolds>,
 }
 
 impl VerdictRetention {
+    /// Over `core.db` (`db`), keeping what the running scans in `scan_holds` hold.
+    pub fn new(db: crate::db::Db, scan_holds: Arc<answered::ScanHolds>) -> Self {
+        Self { db, scan_holds }
+    }
+
     /// With core's own lookups.
     pub fn of(state: &AppState) -> Self {
-        Self {
-            scan_holds: Arc::clone(&state.lookups.scan_holds),
-        }
+        Self::new(state.db.clone(), Arc::clone(&state.lookups.scan_holds))
     }
 }
 
@@ -867,7 +871,7 @@ impl crate::retention::RetentionHook for VerdictRetention {
                 window,
             )));
             let holds = self.scan_holds.clone();
-            let n = cx
+            let n = self
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

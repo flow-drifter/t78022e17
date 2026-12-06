@@ -329,7 +329,7 @@ async fn run_retention(c: &common::Core) {
     let before = c.state.scheduler.heavy.stats().completed;
     c.state.scheduler.heavy.submit(
         picket_core::scheduler::Priority::P3,
-        Box::new(picket_core::retention::RetentionJob::new(&c.state, false)),
+        Box::new(picket_core::retention::RetentionJob::of(&c.state, false)),
     );
     let end = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
     while tokio::time::Instant::now() < end {

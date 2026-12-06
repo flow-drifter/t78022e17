@@ -42,12 +42,13 @@
 //! ends them (`edges::publish`) and deleting an edge drops them (`config::store`), storage.md §4
 //! Pins.
 //!
-//! **What a hook reaches** (#18). A hook is made at start with the handles of its own module
-//! it reads (`X::of(state)`: the edges it keeps heads for, the log store, the key sets...), and
-//! each step gets a [`RetentionCx`]: the databases, the clock, the settings and the data
-//! directory. Nothing else of core's state reaches it, so a hook can be run on just those (a
-//! test can make them without starting core), and a new dependency shows in its fields. The job
-//! itself holds the same context and the handles it reports to.
+//! **What a hook reaches** (#18). A hook holds everything it reads, given when it is made
+//! (`X::new(..)` with those handles; `X::of(state)` takes them from core's state at start): its
+//! database, its directory, its module's handles (the edges it keeps heads for, the log store,
+//! the key sets...). Each step also gets a [`RetentionCx`], the clock and the settings as the step
+//! begins. Nothing else of core's state reaches it, so a hook can be run on just those (a test can
+//! make them without starting core), and a new dependency shows in its fields. The job holds the
+//! same, and the handles it reports to.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -107,28 +108,22 @@ pub struct Maintenance {
     pub wal_bytes_after: u64,
 }
 
-/// What a retention step may use besides the handles its hook holds (#18): the databases, the
-/// clock, the settings and the data directory. A hook holds what else it reads (its module's
-/// handles), given at start, so a step reaches nothing it doesn't name.
+/// What every retention step reads (#18): the clock and the settings as the step begins. A hook
+/// holds everything else it reaches (its databases, directory and module handles), given at
+/// start, so its fields are the whole of what it depends on.
 #[derive(Clone)]
 pub struct RetentionCx {
-    pub db: Db,
-    pub metrics_db: Db,
     pub clock: Arc<Clock>,
     /// The settings when the step began.
     pub settings: Arc<Settings>,
-    pub data_dir: std::path::PathBuf,
 }
 
 impl RetentionCx {
-    /// Core's own, with its current settings.
+    /// Core's own clock, with its current settings.
     pub fn of(state: &AppState) -> Self {
         Self {
-            db: state.db.clone(),
-            metrics_db: state.metrics_db.clone(),
             clock: Arc::clone(&state.clock),
             settings: state.settings(),
-            data_dir: state.data_dir.clone(),
         }
     }
 }
@@ -348,6 +343,8 @@ enum Task {
 pub struct RetentionJob {
     /// What the run's own steps and its hooks read; the settings are read again at each step.
     cx: RetentionCx,
+    db: Db,
+    metrics_db: Db,
     config: ConfigStore,
     retention: Retention,
     metrics: Arc<crate::metrics::Metrics>,
@@ -361,29 +358,58 @@ pub struct RetentionJob {
 impl RetentionJob {
     /// A run: the table rules, the hooks, the vacuum, the checkpoint, then `ANALYZE` when it is
     /// due (a day after the last) or `force_analyze`.
-    pub fn new(state: &AppState, force_analyze: bool) -> Self {
+    ///
+    /// `db` is `core.db`; `retention` has the hooks and keeps the run's report, which also goes to
+    /// `metrics` in `metrics_db`.
+    pub fn new(
+        db: Db,
+        metrics_db: Db,
+        clock: Arc<Clock>,
+        config: ConfigStore,
+        retention: Retention,
+        metrics: Arc<crate::metrics::Metrics>,
+        force_analyze: bool,
+    ) -> Self {
         let mut tasks: VecDeque<Task> = (0..RULES.len()).map(Task::Table).collect();
-        for h in state.retention.hooks() {
+        for h in retention.hooks() {
             tasks.push_back(Task::Hook(h));
         }
         tasks.push_back(Task::Vacuum(0));
         tasks.push_back(Task::Checkpoint);
         tasks.push_back(Task::Analyze);
         Self {
-            cx: RetentionCx::of(state),
-            config: state.config.clone(),
-            retention: state.retention.clone(),
-            metrics: Arc::clone(&state.metrics),
+            cx: RetentionCx {
+                clock,
+                settings: config.settings(),
+            },
+            db,
+            metrics_db,
+            config,
+            retention,
+            metrics,
             tasks,
             force_analyze,
             maintenance: Maintenance::default(),
         }
     }
 
+    /// A run over core's own databases, hooks and metrics.
+    pub fn of(state: &AppState, force_analyze: bool) -> Self {
+        Self::new(
+            state.db.clone(),
+            state.metrics_db.clone(),
+            Arc::clone(&state.clock),
+            state.config.clone(),
+            state.retention.clone(),
+            Arc::clone(&state.metrics),
+            force_analyze,
+        )
+    }
+
     /// The WAL checkpoint (module docs). The WAL's sizes are read on the writer around it: after
     /// is 0 when it finished, since it truncates the WAL.
     async fn checkpoint(&mut self) -> anyhow::Result<()> {
-        let cp = self.cx.db.checkpoint().await?;
+        let cp = self.db.checkpoint().await?;
         let m = &mut self.maintenance;
         m.checkpoint = Some(cp);
         m.wal_bytes_before = cp.wal_bytes_before;
@@ -451,7 +477,7 @@ impl RetentionJob {
                 m.wal_bytes_after as f64,
             ));
         }
-        self.metrics.gauges(&self.cx.metrics_db, gauges).await;
+        self.metrics.gauges(&self.metrics_db, gauges).await;
     }
 
     /// Drops the deletes of this run (they need a synchronised clock); vacuum and `ANALYZE`
@@ -529,7 +555,6 @@ impl HeavyJob for RetentionJob {
                         c = rule.condition
                     );
                     let n = self
-                        .cx
                         .db
                         .write(move |c| Ok::<_, anyhow::Error>(c.execute(&sql, [cutoff])?))
                         .await?;
@@ -548,7 +573,6 @@ impl HeavyJob for RetentionJob {
                     // Down to the reserve, at most VACUUM_PAGES this step.
                     let build_work = self.retention.build_work_peak(self.cx.clock.instant());
                     let (before, freed, reserve, used, page_size): (i64, i64, i64, i64, i64) = self
-                        .cx
                         .db
                         .write(move |c| {
                             let q = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
@@ -586,8 +610,7 @@ impl HeavyJob for RetentionJob {
                 Task::Analyze => {
                     let now = self.cx.clock.instant();
                     if self.force_analyze || self.retention.analyze_due(now) {
-                        self.cx
-                            .db
+                        self.db
                             .write(|c| Ok::<_, anyhow::Error>(c.execute_batch("ANALYZE;")?))
                             .await?;
                         self.retention.analyzed(now);
@@ -612,7 +635,7 @@ pub fn schedule(state: SharedState) -> tokio::task::JoinHandle<()> {
         Duration::from_secs(3600),
         state.shutdown.clone(),
         move |heavy| {
-            heavy.submit(Priority::P3, Box::new(RetentionJob::new(&st, false)));
+            heavy.submit(Priority::P3, Box::new(RetentionJob::of(&st, false)));
         },
     )
 }

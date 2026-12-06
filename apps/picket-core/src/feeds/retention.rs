@@ -52,15 +52,26 @@ use crate::store::feed::FeedView;
 
 /// The feed retention hook (each step finds its own work), with the stores' maintenance it runs.
 pub struct FeedRetention {
-    maintain: super::maintain::MaintainCx,
+    db: crate::db::Db,
+    /// Where raw downloads and stores are.
+    data_dir: std::path::PathBuf,
+    /// The stores it maintains when no merge or fold runs.
+    stores: super::maintain::Stores,
 }
 
 impl FeedRetention {
+    /// Over `core.db` (`db`), the files under `data_dir`, and the `stores`.
+    pub fn new(db: crate::db::Db, data_dir: std::path::PathBuf, stores: super::maintain::Stores) -> Self {
+        Self { db, data_dir, stores }
+    }
+
     /// With core's own stores.
     pub fn of(state: &AppState) -> Self {
-        Self {
-            maintain: super::maintain::MaintainCx::of(state),
-        }
+        Self::new(
+            state.db.clone(),
+            state.data_dir.clone(),
+            super::maintain::Stores::of(state),
+        )
     }
 }
 
@@ -171,8 +182,8 @@ impl RetentionHook for FeedRetention {
             let blobs_cut = cut(s.retention.raw_downloads.as_duration());
             let blobs_previous = s.retention.raw_downloads_previous;
             let drops_cut = cut(s.retention.safety_findings.as_duration());
-            let data_dir = cx.data_dir.clone();
-            let more = cx
+            let data_dir = self.data_dir.clone();
+            let more = self
                 .db
                 .write(move |c| {
                     let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
@@ -267,15 +278,15 @@ impl RetentionHook for FeedRetention {
             // ends the stores' part of this pass. It never ends the pass: the retention of
             // runs, downloads and blobs above is what frees disk, and goes on to its end.
             let now = cx.clock.now().as_second();
-            let stores = if self.maintain.slot().resting(now) {
+            let stores = if self.stores.slot.resting(now) {
                 false
             } else {
-                match super::maintain::step(&self.maintain).await {
+                match super::maintain::step(&self.stores.cx(&self.db, cx)).await {
                     Ok(more) => more,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"),
                             "a step of the feed stores' maintenance failed; the next pass tries again");
-                        self.maintain.slot().rest(now);
+                        self.stores.slot.rest(now);
                         false
                     }
                 }
