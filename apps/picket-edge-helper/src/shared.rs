@@ -7,11 +7,11 @@
 //! lagging reader therefore never loses a `rules_repaired`, and its pending events take a few
 //! KiB whatever happens.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use picket_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus};
+use picket_api::helper::{ApplyResponse, Conditions, InterfaceMode, RulesRepaired, SetStatus, sets};
 use tokio::sync::{Notify, oneshot};
 
 use crate::rules::Desired;
@@ -63,6 +63,12 @@ impl Mailbox {
         std::mem::take(&mut *lock(&self.pending))
     }
 
+    /// Takes only any pending merged `rules_repaired` event so `server.rs` can flush repair
+    /// notifications ahead of a `dump` reply without delaying or dropping unrelated events.
+    pub fn take_repaired(&self) -> Option<RulesRepaired> {
+        lock(&self.pending).repaired.take()
+    }
+
     fn push_conditions(&self, c: &Conditions) {
         lock(&self.pending).conditions = Some(c.clone());
         self.notify.notify_one();
@@ -83,6 +89,12 @@ impl Mailbox {
                         if !m.recreated_sets.contains(s) {
                             m.recreated_sets.push(s.clone());
                         }
+                    }
+                    for (s, &inc) in &r.set_incarnations {
+                        m.set_incarnations
+                            .entry(s.clone())
+                            .and_modify(|cur| *cur = (*cur).max(inc))
+                            .or_insert(inc);
                     }
                     m.gap_ms = m.gap_ms.max(r.gap_ms);
                 }
@@ -126,7 +138,11 @@ impl Counters {
     }
 }
 
-#[derive(Debug, Default)]
+fn timed_index(set: &str) -> Option<usize> {
+    sets::TIMED.iter().position(|&s| s == set)
+}
+
+#[derive(Debug)]
 pub struct Shared {
     snapshot: Mutex<Snapshot>,
     subscribers: Mutex<Vec<Arc<Mailbox>>>,
@@ -134,6 +150,23 @@ pub struct Shared {
     /// Monotonic seconds (backend clock) at which the engine last finished a pass.
     pub engine_beat: AtomicU64,
     pending_apply: Mutex<Option<PendingApply>>,
+    /// Monotonic incarnation per timed set (`sets::TIMED`), starting at 1 and bumped around
+    /// every kernel set creation/recreation so dump captures, cursor pages, responses, and
+    /// `rules_repaired` notifications stay strictly ordered.
+    set_incarnations: [AtomicU64; 4],
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            snapshot: Mutex::default(),
+            subscribers: Mutex::default(),
+            counters: Mutex::default(),
+            engine_beat: AtomicU64::new(0),
+            pending_apply: Mutex::default(),
+            set_incarnations: std::array::from_fn(|_| AtomicU64::new(1)),
+        }
+    }
 }
 
 /// A socket `apply` waiting for the engine. An `apply` replaces the whole desired state, so a
@@ -227,6 +260,36 @@ impl Shared {
     pub fn beat(&self, mono_secs: u64) {
         self.engine_beat.store(mono_secs, Ordering::Relaxed);
     }
+
+    /// Current monotonic incarnation for timed set `set` (`>= 1`; `0` for non-timed sets).
+    pub fn set_incarnation(&self, set: &str) -> u64 {
+        timed_index(set).map_or(0, |i| self.set_incarnations[i].load(Ordering::SeqCst))
+    }
+
+    /// Advances and returns the monotonic incarnation for timed set `set`.
+    pub fn bump_set_incarnation(&self, set: &str) -> u64 {
+        timed_index(set).map_or(0, |i| self.set_incarnations[i].fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Snapshot of all four timed sets' incarnations (for `hello`).
+    pub fn all_set_incarnations(&self) -> BTreeMap<String, u64> {
+        sets::TIMED
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name.to_owned(), self.set_incarnations[i].load(Ordering::SeqCst)))
+            .collect()
+    }
+
+    /// Snapshot of current incarnations for the named recreated timed sets (for `rules_repaired`).
+    pub fn set_incarnations_for(&self, names: &[String]) -> BTreeMap<String, u64> {
+        names
+            .iter()
+            .filter_map(|name| {
+                let idx = timed_index(name)?;
+                Some((name.clone(), self.set_incarnations[idx].load(Ordering::SeqCst)))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +305,11 @@ mod tests {
                 missing: vec![format!("jump4:br{}", i % 3)],
                 gap_ms: i,
                 recreated_sets: if i == 10 { vec!["picket4".into()] } else { vec![] },
+                set_incarnations: if i == 10 {
+                    BTreeMap::from([("picket4".into(), 3)])
+                } else {
+                    BTreeMap::new()
+                },
             });
             s.publish_conditions(&Conditions {
                 helper_disabled: i % 2 == 0,

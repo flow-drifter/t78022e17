@@ -94,7 +94,7 @@ pub mod conn;
 pub mod local_dst;
 pub mod shadow;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{
@@ -674,12 +674,20 @@ const SEED_REVOKED_UNSEEDED: u8 = 1;
 /// Timed set has completed initial seeding or its first clean comparison after revocation.
 const SEED_READY: u8 = 2;
 
+/// Host `CLOCK_MONOTONIC` duration shared with `picket-edge-helper` across processes and restarts.
+fn system_mono() -> Duration {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
+    Duration::new(secs, nanos)
+}
+
 /// The firewall client.
 pub struct FwClient {
     pub tuning: FwTuning,
-    base: Instant,
+    base_mono: Duration,
     #[cfg(test)]
-    clock_offset_s: AtomicU64,
+    clock_offset_ms: AtomicU64,
     shadow: Mutex<Shadow>,
     /// Keys an answer's `ensure` is out for: later answers wait on the same ack. Locked after
     /// the shadow map when both are held.
@@ -726,6 +734,10 @@ pub struct FwClient {
     /// An `ensure` queued before a recreation and acked after it may have gone into the set
     /// that is gone ([`Self::complete`]).
     repairs: [AtomicU32; 4],
+    /// Highest helper timed-set incarnation known in the current control session (`0` = unknown /
+    /// omitted by an older helper), reset from each session's `hello` and advanced on
+    /// `rules_repaired` and `dump` pages.
+    known_incarnation: [AtomicU64; 4],
     apply_now: Notify,
     /// A config without the helper is taking over ([`ReleaseHold`]): the running config's rules
     /// don't go to the helper again.
@@ -826,9 +838,9 @@ impl FwClient {
         let (ctx, crx) = mpsc::channel(64);
         Arc::new(Self {
             tuning,
-            base: Instant::now(),
+            base_mono: system_mono(),
             #[cfg(test)]
-            clock_offset_s: AtomicU64::new(0),
+            clock_offset_ms: AtomicU64::new(0),
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
@@ -854,6 +866,7 @@ impl FwClient {
             reconcile_asked: AtomicU64::new(0),
             reconcile_served: AtomicU64::new(0),
             repairs: Default::default(),
+            known_incarnation: Default::default(),
             apply_now: Notify::new(),
             releasing: AtomicBool::new(false),
             down_since: AtomicU64::new(0),
@@ -875,30 +888,76 @@ impl FwClient {
         })
     }
 
-    /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
-    /// before any reconcile).
-    pub fn now_s(&self) -> u64 {
+    fn mono_elapsed(&self) -> Duration {
+        let real = system_mono().saturating_sub(self.base_mono);
         #[cfg(test)]
         {
-            self.base.elapsed().as_secs() + 1 + self.clock_offset_s.load(SeqCst)
+            real.saturating_add(Duration::from_millis(self.clock_offset_ms.load(SeqCst)))
         }
         #[cfg(not(test))]
         {
-            self.base.elapsed().as_secs() + 1
+            real
         }
+    }
+
+    /// Milliseconds since start on the monotonic clock, from 1000 (`now_ms() / 1000 == now_s()`).
+    fn now_ms(&self) -> u64 {
+        1000u64.saturating_add(picket_api::duration::as_millis_u64(self.mono_elapsed()))
+    }
+
+    /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
+    /// before any reconcile).
+    pub fn now_s(&self) -> u64 {
+        self.mono_elapsed().as_secs() + 1
     }
 
     #[cfg(test)]
     fn advance_clock_s(&self, secs: u64) {
-        self.clock_offset_s.fetch_add(secs, SeqCst);
+        self.clock_offset_ms.fetch_add(secs.saturating_mul(1000), SeqCst);
+    }
+
+    #[cfg(test)]
+    fn advance_clock_ms(&self, ms: u64) {
+        self.clock_offset_ms.fetch_add(ms, SeqCst);
+    }
+
+    #[cfg(test)]
+    fn mono_now_ms(&self) -> u64 {
+        picket_api::duration::as_millis_u64(self.base_mono.saturating_add(self.mono_elapsed()))
     }
 
     fn ms(&self) -> u64 {
-        picket_api::duration::as_millis_u64(self.base.elapsed())
+        picket_api::duration::as_millis_u64(self.mono_elapsed())
     }
 
     fn repairs(&self, set: SetId) -> u32 {
         self.repairs[set.index()].load(SeqCst)
+    }
+
+    fn known_incarnation(&self, set: SetId) -> u64 {
+        self.known_incarnation[set.index()].load(SeqCst)
+    }
+
+    fn note_incarnation(&self, set: SetId, inc: u64) {
+        if inc > 0 {
+            self.known_incarnation[set.index()].fetch_max(inc, SeqCst);
+        }
+    }
+
+    fn note_repaired_incarnations(&self, incarnations: &BTreeMap<String, u64>) {
+        for (name, &inc) in incarnations {
+            if let Some(s) = SetId::from_name(name) {
+                self.note_incarnation(s, inc);
+            }
+        }
+    }
+
+    fn reset_incarnations(&self, incarnations: &BTreeMap<String, u64>) {
+        let _sh = self.shadow();
+        for s in SetId::ALL {
+            let inc = incarnations.get(s.name()).copied().unwrap_or(0);
+            self.known_incarnation[s.index()].store(inc, SeqCst);
+        }
     }
 
     /// Asks the control session for a reconcile pass that begins after this call.
@@ -2952,6 +3011,7 @@ impl FwClient {
                 let ops: Vec<(OpKind, FwKey)> = {
                     let mut sh = self.shadow();
                     let now = self.now_s();
+                    self.note_repaired_incarnations(&r.set_incarnations);
                     let mut v = Vec::new();
                     for s in &recreated {
                         // Under the map's lock, as an ack is taken ([`Self::complete`]): an
@@ -3002,65 +3062,128 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Seeding and the reconcile
 
-    /// Dumps one timed set, page by page, allowing up to three attempts on cursor expiry.
-    ///
-    /// The helper ages each page's `timeout_s` to the instant that page is serialized, so each
-    /// page's rows are anchored to the monotonic observation instant when that page arrives and
-    /// carried forward as [`KernelExpiry`] rather than re-anchored to a later `now`.
-    async fn dump_set(
-        self: &Arc<Self>,
+    fn check_dump_page_incarnation(&self, set: SetId, page_inc: &mut Option<u64>, seen: Option<u64>) -> bool {
+        let Some(inc) = seen else {
+            return true;
+        };
+        if inc < self.known_incarnation(set) {
+            return false;
+        }
+        if let Some(prev) = *page_inc {
+            return prev == inc;
+        }
+        *page_inc = Some(inc);
+        true
+    }
+
+    fn dump_page_lag_ms(sampled_at_ms: Option<u64>, recv_mono_ms: u64) -> u64 {
+        match sampled_at_ms {
+            Some(s_ms) => recv_mono_ms.saturating_sub(s_ms.min(recv_mono_ms)),
+            None => 0,
+        }
+    }
+
+    fn append_dump_entries(
+        set: SetId,
+        r: &DumpResponse,
+        recv_edge_ms: u64,
+        lag_ms: u64,
+        out: &mut Vec<(FwKey, KernelExpiry)>,
+    ) {
+        let fam_ok = |a: &IpAddr| a.is_ipv4() == matches!(set, SetId::P4 | SetId::G4);
+        for e in r.entries.iter().take(MAX_DUMP_LIMIT as usize) {
+            let ok =
+                fam_ok(&e.dst) && (set.is_pair() == e.src.is_some()) && e.src.as_ref().is_none_or(fam_ok);
+            if ok && out.len() < 4 * sets::MAXELEM as usize {
+                out.push((
+                    FwKey {
+                        set,
+                        src: e.src.map(|s| s.to_canonical()),
+                        dst: e.dst.to_canonical(),
+                    },
+                    KernelExpiry::from_dump_ms(recv_edge_ms, lag_ms, e.timeout_s),
+                ));
+            }
+        }
+    }
+
+    async fn dump_set_once(
+        &self,
         c: &mut Conn,
         set: SetId,
-    ) -> Result<Vec<(FwKey, KernelExpiry)>, ConnError> {
-        let me = Arc::clone(self);
-        let mut on_event = move |f: Frame| me.handle_event(f);
-        let mut attempts = 0;
-        'restart: loop {
-            attempts += 1;
-            let mut out: Vec<(FwKey, KernelExpiry)> = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let req = DumpRequest {
-                    set: set.name().to_owned(),
-                    cursor: cursor.clone(),
-                    limit: MAX_DUMP_LIMIT,
-                };
-                let r: Result<DumpResponse, ConnError> = c
-                    .request(kind::DUMP, &req, self.tuning.request_timeout, &mut on_event)
-                    .await;
-                let r = match r {
-                    Ok(r) => r,
-                    Err(ConnError::Helper { code, .. })
-                        if code == error_code::CURSOR_EXPIRED && attempts < 3 =>
-                    {
-                        continue 'restart;
-                    }
-                    Err(ConnError::Helper { code, .. }) if code == error_code::NO_SET => return Ok(vec![]),
-                    Err(e) => return Err(e),
-                };
-                let page_at = self.now_s();
-                for e in r.entries.iter().take(MAX_DUMP_LIMIT as usize) {
-                    let fam_ok = |a: &IpAddr| a.is_ipv4() == matches!(set, SetId::P4 | SetId::G4);
-                    let ok = fam_ok(&e.dst)
-                        && (set.is_pair() == e.src.is_some())
-                        && e.src.as_ref().is_none_or(fam_ok);
-                    if ok && out.len() < 4 * sets::MAXELEM as usize {
-                        out.push((
-                            FwKey {
-                                set,
-                                src: e.src.map(|s| s.to_canonical()),
-                                dst: e.dst.to_canonical(),
-                            },
-                            KernelExpiry::from_dump(page_at, e.timeout_s),
-                        ));
-                    }
+        on_event: &mut (impl FnMut(Frame) + Send),
+        can_retry: bool,
+    ) -> Result<Option<SetDump>, ConnError> {
+        let mut out: Vec<(FwKey, KernelExpiry)> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_inc: Option<u64> = None;
+        loop {
+            let req = DumpRequest {
+                set: set.name().to_owned(),
+                cursor: cursor.clone(),
+                limit: MAX_DUMP_LIMIT,
+            };
+            let r: Result<DumpResponse, ConnError> = c
+                .request(kind::DUMP, &req, self.tuning.request_timeout, on_event)
+                .await;
+            let r = match r {
+                Ok(r) => r,
+                Err(ConnError::Helper { code, .. }) if code == error_code::CURSOR_EXPIRED && can_retry => {
+                    return Ok(None);
                 }
-                match r.next_cursor {
-                    Some(n) if n.len() <= 256 => cursor = Some(n),
-                    _ => return Ok(out),
+                Err(ConnError::Helper { code, .. }) if code == error_code::NO_SET => {
+                    return Ok(Some(SetDump {
+                        entries: vec![],
+                        incarnation: None,
+                    }));
+                }
+                Err(e) => return Err(e),
+            };
+            if !self.check_dump_page_incarnation(set, &mut page_inc, r.set_incarnation) {
+                if can_retry {
+                    return Ok(None);
+                }
+                return Err(ConnError::Helper {
+                    code: error_code::CURSOR_EXPIRED.into(),
+                    message: "set incarnation changed during dump".into(),
+                });
+            }
+            let elapsed = self.mono_elapsed();
+            let recv_edge_ms = 1000u64.saturating_add(picket_api::duration::as_millis_u64(elapsed));
+            let recv_mono_ms = picket_api::duration::as_millis_u64(self.base_mono.saturating_add(elapsed));
+            let lag_ms = Self::dump_page_lag_ms(r.sampled_at_ms, recv_mono_ms);
+            Self::append_dump_entries(set, &r, recv_edge_ms, lag_ms, &mut out);
+            match r.next_cursor {
+                Some(n) if n.len() <= 256 => cursor = Some(n),
+                _ => {
+                    return Ok(Some(SetDump {
+                        entries: out,
+                        incarnation: page_inc,
+                    }));
                 }
             }
         }
+    }
+
+    /// Dumps one timed set, page by page, allowing up to three attempts on cursor expiry or
+    /// set-incarnation change.
+    ///
+    /// When the helper reports `sampled_at_ms` in the shared host `CLOCK_MONOTONIC` domain, each
+    /// page's finite `timeout_s` values are anchored to the true helper sample instant (clamped at
+    /// receipt time so transport delays age deadlines faithfully and skewed timestamps can never
+    /// inflate them). Older helpers omitting `sampled_at_ms` fall back to page receipt time.
+    async fn dump_set(self: &Arc<Self>, c: &mut Conn, set: SetId) -> Result<SetDump, ConnError> {
+        let me = Arc::clone(self);
+        let mut on_event = move |f: Frame| me.handle_event(f);
+        for attempt in 1..=3 {
+            if let Some(dump) = self.dump_set_once(c, set, &mut on_event, attempt < 3).await? {
+                return Ok(dump);
+            }
+        }
+        Err(ConnError::Helper {
+            code: error_code::CURSOR_EXPIRED.into(),
+            message: "dump exhausted retries".into(),
+        })
     }
 
     fn set_seed_state(&self, set: SetId) -> u8 {
@@ -3210,12 +3333,13 @@ impl FwClient {
 
     /// Attempts to adopt one dumped entry into `sh`. Returns `true` when readiness of the set
     /// must be deferred (e.g. permanent entry, pending flight, unconfirmed/expired shadow entry,
-    /// or owner conflict). Finite rows whose monotonic deadline already elapsed before `ctx.now`
-    /// are skipped without adopting or confusing them with permanent (`timeout == 0`) rows.
+    /// or owner conflict). Finite rows whose monotonic deadline already elapsed before `ctx.now_ms`
+    /// (matching helper `dump.rs` half-second rounding) are skipped without adopting or confusing
+    /// them with permanent (`timeout == 0`) rows.
     fn seed_one_entry(&self, ctx: &mut SeedCtx<'_>, k: FwKey, expiry: KernelExpiry) -> bool {
-        let k_exp = match expiry {
+        let exp_ms = match expiry {
             KernelExpiry::Permanent => return true, // permanent: not Picket's; reconcile removes/overwrites it
-            KernelExpiry::Finite(exp) => exp,
+            KernelExpiry::FiniteMs(ms) => ms,
         };
         if ctx.inf.contains_key(&k) {
             return true;
@@ -3225,11 +3349,11 @@ impl FwClient {
         if let Some(e) = ctx.sh.get(&k) {
             return e.exp() <= ctx.now || e.unconfirmed || e.ext != 0;
         }
-        if k_exp <= ctx.now {
-            // Finite row naturally elapsed between page observation and seeding: do not adopt or
+        let Some(rem_s) = KernelExpiry::remaining_s(exp_ms, ctx.now_ms) else {
+            // Finite row naturally elapsed between helper sampling and seeding: do not adopt or
             // fabricate extra lifetime.
             return false;
-        }
+        };
         let mac = match k.src {
             Some(src) => {
                 let res = *ctx.resolved_srcs.entry(src).or_insert_with(|| {
@@ -3242,7 +3366,7 @@ impl FwClient {
             }
             None => None,
         };
-        let exp = k_exp.min(ctx.now.saturating_add(ctx.cap));
+        let exp = ctx.now.saturating_add(rem_s.min(ctx.cap));
         let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
         let owner = match mac {
             Some(m) => {
@@ -3260,13 +3384,13 @@ impl FwClient {
     }
 
     /// Seeds one timed set into the shadow map from its dumped entries and marks it ready.
-    /// Re-checks `SEED_UNSEEDED` and `repairs` under `(shadow, inflight)` so revocations, set
-    /// recreations, pending fast ops, or conflicting committed owners observed before neighbour
-    /// notifications prevent unsafe adoption atomically and defer readiness until a clean
-    /// complete reconcile passes.
-    fn seed_entries(&self, set: SetId, entries: &[(FwKey, KernelExpiry)], repairs_before: u32) -> bool {
+    /// Re-checks `SEED_UNSEEDED`, `repairs`, and set incarnation under `(shadow, inflight)` so
+    /// revocations, set recreations, pending fast ops, or conflicting committed owners observed
+    /// before neighbour notifications prevent unsafe adoption atomically and defer readiness until
+    /// a clean complete reconcile passes.
+    fn seed_entries(&self, set: SetId, dump: &SetDump, repairs_before: u32) -> bool {
         let cap = self.view.load().cap_s.max(1);
-        let stored_owners = if set.is_pair() && !entries.is_empty() {
+        let stored_owners = if set.is_pair() && !dump.entries.is_empty() {
             self.stored_allow_owners_by_ip()
         } else {
             HashMap::new()
@@ -3276,12 +3400,23 @@ impl FwClient {
         if self.set_seed_state(set) != SEED_UNSEEDED {
             return false;
         }
-        if self.repairs(set) != repairs_before {
+        let known_inc = self.known_incarnation(set);
+        let stale_inc = dump.incarnation.is_some_and(|inc| inc < known_inc);
+        let recreated_since = dump
+            .incarnation
+            .is_some_and(|inc| known_inc > 0 && inc > known_inc);
+        if let Some(inc) = dump.incarnation {
+            self.note_incarnation(set, inc);
+        }
+        if self.repairs(set) != repairs_before || stale_inc {
             self.note_unseeded_revocation(set);
             return false;
         }
-        let now = self.now_s();
-        let mut deferred = self.pending_fast_count(set) > 0 || inf.keys().any(|k| k.set == set);
+        let now_ms = self.now_ms();
+        let now = now_ms / 1000;
+        let mut deferred = self.pending_fast_count(set) > 0
+            || inf.keys().any(|k| k.set == set)
+            || (recreated_since && sh.map.iter().any(|(k, e)| k.set == set && e.exp() > now));
         let mut resolved_srcs: HashMap<IpAddr, Result<Option<Mac>, ()>> = HashMap::new();
         let mut ctx = SeedCtx {
             sh: &mut sh,
@@ -3289,9 +3424,10 @@ impl FwClient {
             stored_owners: &stored_owners,
             resolved_srcs: &mut resolved_srcs,
             now,
+            now_ms,
             cap,
         };
-        for &(k, expiry) in entries {
+        for &(k, expiry) in &dump.entries {
             deferred |= self.seed_one_entry(&mut ctx, k, expiry);
         }
         if deferred {
@@ -3341,8 +3477,8 @@ impl FwClient {
             }
             let repairs_before = self.repairs(s);
             match self.dump_set(c, s).await {
-                Ok(entries) => {
-                    self.seed_entries(s, &entries, repairs_before);
+                Ok(dump) => {
+                    self.seed_entries(s, &dump, repairs_before);
                 }
                 Err(ConnError::Helper { code, message }) => {
                     tracing::warn!(
@@ -3397,14 +3533,16 @@ impl FwClient {
         for &s in sets {
             let repairs_before = self.repairs(s);
             match self.dump_set(c, s).await {
-                Ok(entries) => {
+                Ok(dump) => {
                     if self.set_seed_state(s) == SEED_UNSEEDED {
-                        self.seed_entries(s, &entries, repairs_before);
+                        self.seed_entries(s, &dump, repairs_before);
                     }
                     if self.set_seed_state(s) == SEED_REVOKED_UNSEEDED {
                         out.awaiting_clean.push(s);
                     }
-                    out.kernel.push((s, entries));
+                    out.incarnations[s.index()] = dump.incarnation;
+                    out.repairs_before[s.index()] = repairs_before;
+                    out.kernel.push((s, dump.entries));
                 }
                 Err(ConnError::Helper { code, message }) => {
                     tracing::warn!(
@@ -3421,12 +3559,60 @@ impl FwClient {
         Ok(out)
     }
 
+    fn check_reconcile_incarnations(&self, dumps: &ReconcileDumps) -> [bool; 4] {
+        let mut stale = [false; 4];
+        for (s, _) in &dumps.kernel {
+            let idx = s.index();
+            let dumped_inc = dumps.incarnations[idx];
+            let known_inc = self.known_incarnation(*s);
+            let is_stale = dumped_inc.is_some_and(|inc| inc < known_inc)
+                || self.repairs(*s) != dumps.repairs_before[idx];
+            if let Some(inc) = dumped_inc {
+                self.note_incarnation(*s, inc);
+            }
+            stale[idx] = is_stale;
+        }
+        stale
+    }
+
+    fn mark_incomplete_sets(
+        &self,
+        d: &mut Diff,
+        stale_sets: &[bool; 4],
+        pending_before: &[bool; 4],
+        gen_before: &[u64; 4],
+    ) {
+        for s in SetId::ALL {
+            if stale_sets[s.index()]
+                || pending_before[s.index()]
+                || self.pending_fast_count(s) > 0
+                || self.set_gen(s) != gen_before[s.index()]
+            {
+                d.skipped_incomplete[s.index()] = true;
+            }
+        }
+    }
+
+    fn merge_retry_sets(mut failed: Vec<SetId>, deferred: Vec<SetId>, stale_sets: &[bool; 4]) -> Vec<SetId> {
+        for s in deferred {
+            if !failed.contains(&s) {
+                failed.push(s);
+            }
+        }
+        for s in SetId::ALL {
+            if stale_sets[s.index()] && !failed.contains(&s) {
+                failed.push(s);
+            }
+        }
+        failed
+    }
+
     /// One reconcile pass over `sets` (edge-firewall.md §3 "Reconcile").
     ///
     /// Isolates per-set helper errors (`ConnError::Helper`) so healthy sets still converge
     /// without dropping the control connection; any failed set stays visibly reported in
     /// `FW_DRIFT`. Any previously unseeded set without local revocations is seeded BEFORE
-    /// `reconcile_diff` runs; a set that saw a local revocation while unseeded never adopts
+    /// `reconcile_diff_ms` runs; a set that saw a local revocation while unseeded never adopts
     /// surviving kernel rows and becomes ready only on its first clean comparison.
     async fn reconcile_sets(
         self: &Arc<Self>,
@@ -3438,31 +3624,27 @@ impl FwClient {
         let gen_before = SetId::ALL.map(|s| self.set_gen(s));
         let pending_before = SetId::ALL.map(|s| self.pending_fast_count(s) > 0);
         let start = self.now_s();
-        let dumps = self.collect_reconcile_sets(c, sets).await?;
-        let (d, (verify_clean_after, deferred_incomplete)) = {
+        let mut dumps = self.collect_reconcile_sets(c, sets).await?;
+        let (d, stale_sets, (verify_clean_after, deferred_incomplete)) = {
             let mut sh = self.shadow();
-            let now = self.now_s();
+            let now_ms = self.now_ms();
+            let now = now_ms / 1000;
+            let stale_sets = self.check_reconcile_incarnations(&dumps);
+            dumps.kernel.retain(|(s, _)| !stale_sets[s.index()]);
             // Keys an answer is waiting on right now: locked after `shadow` per lock order.
             let inflight: std::collections::HashSet<FwKey> = self.inflight().keys().copied().collect();
-            let mut d = reconcile_diff(&sh, &dumps.kernel, now, start, &inflight);
-            for s in SetId::ALL {
-                if pending_before[s.index()]
-                    || self.pending_fast_count(s) > 0
-                    || self.set_gen(s) != gen_before[s.index()]
-                {
-                    d.skipped_incomplete[s.index()] = true;
-                }
-            }
+            let mut d = reconcile_diff_ms(&sh, &dumps.kernel, now_ms, start, &inflight);
+            self.mark_incomplete_sets(&mut d, &stale_sets, &pending_before, &gen_before);
             // The kernel lacks these, or holds them for less, until the re-send below is
             // acked: answers meanwhile send their own `ensure` and wait for it.
             for k in &d.short {
                 sh.unconfirm(k);
             }
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
-            // Recreation and shadow-path producers update generation under this lock; publish
-            // readiness under the same guard and re-check generation/pending at commit time.
+            // Recreation and shadow-path producers update generation and incarnations under this
+            // lock; publish readiness under the same guard and re-check at commit time.
             let readiness = self.settle_revoked_sets(&dumps.awaiting_clean, &gen_before, &d);
-            (d, readiness)
+            (d, stale_sets, readiness)
         };
         // The ops carry no expiry: each takes the key's when its chunk goes out.
         let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
@@ -3477,17 +3659,16 @@ impl FwClient {
                 }
             });
         }
-        self.update_drift_condition(&d, &dumps.failed_sets, full_pass);
+        let full_clean_pass = full_pass && !stale_sets.iter().any(|&x| x);
+        self.update_drift_condition(&d, &dumps.failed_sets, full_clean_pass);
         if let Some(asked) = asked {
             self.reconcile_served.fetch_max(asked, Relaxed);
         }
-        let mut retry_sets = dumps.failed_sets;
-        for s in deferred_incomplete {
-            if !retry_sets.contains(&s) {
-                retry_sets.push(s);
-            }
-        }
-        Ok(retry_sets)
+        Ok(Self::merge_retry_sets(
+            dumps.failed_sets,
+            deferred_incomplete,
+            &stale_sets,
+        ))
     }
 
     // ------------------------------------------------------------------------------------------
@@ -3591,6 +3772,7 @@ impl FwClient {
             // edge runs; until then core sees only silence, see `logs::ingest`).
             return Err(ConnError::Invalid(self.note_mismatch(&hello, "control")));
         }
+        self.reset_incarnations(&hello.set_incarnations);
         self.state.store(Arc::new(HelperState {
             connected: true,
             rules_ok: hello.rules_ok,
@@ -3971,6 +4153,7 @@ struct SeedCtx<'a> {
     stored_owners: &'a HashMap<IpAddr, Vec<u64>>,
     resolved_srcs: &'a mut HashMap<IpAddr, Result<Option<Mac>, ()>>,
     now: u64,
+    now_ms: u64,
     cap: u64,
 }
 
@@ -4020,28 +4203,49 @@ struct Diff {
 /// Monotonic expiry carried for a kernel row observed on a `dump` page.
 ///
 /// Explicitly distinguishes permanent kernel rows (`timeout_s == 0`) from finite rows whose
-/// monotonic deadline (`observed_at + timeout_s`) may elapse (`deadline <= now`) before
-/// `seed_entries` or `reconcile_diff` runs.
+/// millisecond monotonic deadline (`recv_edge_ms - lag_ms + timeout_s * 1000`) may elapse
+/// (`remaining_s == None`) before `seed_entries` or `reconcile_diff_ms` runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KernelExpiry {
     /// Kernel reported `timeout_s == 0` (permanent / no timeout): never Picket's and never elapses.
     Permanent,
-    /// Kernel reported finite `timeout_s > 0` on a page observed at `observed_at`: expires on the
-    /// edge's monotonic clock at `observed_at + timeout_s`.
-    Finite(u64),
+    /// Kernel reported finite `timeout_s > 0`: expires at `exp_ms` on the edge's monotonic
+    /// millisecond clock (`now_ms` domain, `1000 + elapsed_ms`).
+    FiniteMs(u64),
 }
 
 impl KernelExpiry {
-    fn from_dump(observed_at: u64, timeout_s: u32) -> Self {
+    /// Anchors a dumped entry's `timeout_s` at `recv_edge_ms` minus any helper-to-edge monotonic
+    /// transport lag (`lag_ms = recv_mono_ms.saturating_sub(sampled_at_ms)`).
+    fn from_dump_ms(recv_edge_ms: u64, lag_ms: u64, timeout_s: u32) -> Self {
         if timeout_s == 0 {
             Self::Permanent
         } else {
-            Self::Finite(observed_at.saturating_add(u64::from(timeout_s)))
+            let exp_ms = i128::from(recv_edge_ms) - i128::from(lag_ms) + i128::from(timeout_s) * 1000;
+            Self::FiniteMs(u64::try_from(exp_ms.max(0)).unwrap_or(u64::MAX))
         }
+    }
+
+    #[cfg(test)]
+    fn from_dump(observed_at_s: u64, timeout_s: u32) -> Self {
+        Self::from_dump_ms(observed_at_s.saturating_mul(1000), 0, timeout_s)
+    }
+
+    /// Remaining whole seconds as of `now_ms` using the same half-second rounding as helper
+    /// `dump.rs` (`(rem_ms + 499) / 1000`), or `None` once elapsed (`rem_ms <= 500`).
+    fn remaining_s(exp_ms: u64, now_ms: u64) -> Option<u64> {
+        let rem_ms = exp_ms.saturating_sub(now_ms);
+        let left = rem_ms.saturating_add(499) / 1000;
+        (left > 0).then_some(left)
     }
 }
 
-/// Compares a dump of the timed sets (`kernel`: monotonic expiries from each page's observation)
+struct SetDump {
+    entries: Vec<(FwKey, KernelExpiry)>,
+    incarnation: Option<u64>,
+}
+
+/// Compares a dump of the timed sets (`kernel`: monotonic expiries from each page's helper sample)
 /// with the shadow map (edge-firewall.md §3 "Reconcile"). Keys changed at or after `start` (the
 /// first dump request) and keys an answer waits on don't count, nor differences within
 /// [`RECONCILE_SLACK`] either way: a kernel entry the shadow map let lapse at most that long ago
@@ -4051,6 +4255,8 @@ impl KernelExpiry {
 #[derive(Default)]
 struct ReconcileDumps {
     kernel: Vec<(SetId, Vec<(FwKey, KernelExpiry)>)>,
+    incarnations: [Option<u64>; 4],
+    repairs_before: [u32; 4],
     failed_sets: Vec<SetId>,
     awaiting_clean: Vec<SetId>,
 }
@@ -4103,12 +4309,20 @@ impl UncleanRetry {
     }
 }
 
-fn reconcile_finite_kernel_row(k: FwKey, k_exp: u64, entry: Option<&shadow::Entry>, now: u64, d: &mut Diff) {
-    if k_exp <= now {
-        // Finite row already elapsed by `now` (absent from kernel now; `reconcile_set_shadow`
+fn reconcile_finite_kernel_row(
+    k: FwKey,
+    exp_ms: u64,
+    entry: Option<&shadow::Entry>,
+    now_ms: u64,
+    d: &mut Diff,
+) {
+    let Some(rem_s) = KernelExpiry::remaining_s(exp_ms, now_ms) else {
+        // Finite row already elapsed by `now_ms` (absent from kernel now; `reconcile_set_shadow`
         // compares live shadow keys against it as absent).
         return;
-    }
+    };
+    let now = now_ms / 1000;
+    let k_exp = now.saturating_add(rem_s);
     match entry {
         Some(e) if e.exp() > now => {
             if k_exp > e.exp() + RECONCILE_SLACK {
@@ -4130,11 +4344,12 @@ fn reconcile_set_kernel(
     sh: &Shadow,
     set: SetId,
     entries: &[(FwKey, KernelExpiry)],
-    now: u64,
+    now_ms: u64,
     start: u64,
     inflight: &std::collections::HashSet<FwKey>,
     d: &mut Diff,
 ) {
+    let now = now_ms / 1000;
     let recent = |e: &shadow::Entry| u64::from(e.changed) >= start;
     for &(k, expiry) in entries {
         if inflight.contains(&k) {
@@ -4155,7 +4370,7 @@ fn reconcile_set_kernel(
                     d.deletes.push(k);
                 }
             }
-            KernelExpiry::Finite(k_exp) => reconcile_finite_kernel_row(k, k_exp, entry, now, d),
+            KernelExpiry::FiniteMs(exp_ms) => reconcile_finite_kernel_row(k, exp_ms, entry, now_ms, d),
         }
     }
 }
@@ -4164,11 +4379,12 @@ fn reconcile_set_shadow(
     sh: &Shadow,
     set: SetId,
     held: &HashMap<FwKey, KernelExpiry>,
-    now: u64,
+    now_ms: u64,
     start: u64,
     inflight: &std::collections::HashSet<FwKey>,
     d: &mut Diff,
 ) {
+    let now = now_ms / 1000;
     let recent = |e: &shadow::Entry| u64::from(e.changed) >= start;
     for (k, exp) in sh.live_keys(set, now) {
         if inflight.contains(&k) || sh.get(&k).is_some_and(recent) {
@@ -4176,11 +4392,13 @@ fn reconcile_set_shadow(
             continue;
         }
         let missing = match held.get(&k) {
-            // Absent (or finite row already elapsed by `now`): missing only past ordinary slack.
+            // Absent (or finite row already elapsed by `now_ms`): missing only past ordinary slack.
             None => exp > now + RECONCILE_SLACK,
             Some(KernelExpiry::Permanent) => false,
-            Some(KernelExpiry::Finite(k_exp)) if *k_exp <= now => exp > now + RECONCILE_SLACK,
-            Some(KernelExpiry::Finite(k_exp)) => *k_exp + RECONCILE_SLACK < exp,
+            Some(KernelExpiry::FiniteMs(exp_ms)) => match KernelExpiry::remaining_s(*exp_ms, now_ms) {
+                None => exp > now + RECONCILE_SLACK,
+                Some(rem_s) => now.saturating_add(rem_s).saturating_add(RECONCILE_SLACK) < exp,
+            },
         };
         if missing {
             d.missing += 1;
@@ -4190,10 +4408,10 @@ fn reconcile_set_shadow(
     }
 }
 
-fn reconcile_diff(
+fn reconcile_diff_ms(
     sh: &Shadow,
     kernel: &[(SetId, Vec<(FwKey, KernelExpiry)>)],
-    now: u64,
+    now_ms: u64,
     start: u64,
     inflight: &std::collections::HashSet<FwKey>,
 ) -> Diff {
@@ -4203,10 +4421,21 @@ fn reconcile_diff(
     }
     for (set, entries) in kernel {
         let held: HashMap<FwKey, KernelExpiry> = entries.iter().copied().collect();
-        reconcile_set_kernel(sh, *set, entries, now, start, inflight, &mut d);
-        reconcile_set_shadow(sh, *set, &held, now, start, inflight, &mut d);
+        reconcile_set_kernel(sh, *set, entries, now_ms, start, inflight, &mut d);
+        reconcile_set_shadow(sh, *set, &held, now_ms, start, inflight, &mut d);
     }
     d
+}
+
+#[cfg(test)]
+fn reconcile_diff(
+    sh: &Shadow,
+    kernel: &[(SetId, Vec<(FwKey, KernelExpiry)>)],
+    now: u64,
+    start: u64,
+    inflight: &std::collections::HashSet<FwKey>,
+) -> Diff {
+    reconcile_diff_ms(sh, kernel, now.saturating_mul(1000), start, inflight)
 }
 
 impl View {
@@ -4346,8 +4575,16 @@ mod tests {
         pause_fast_hello: Option<Arc<Notify>>,
         /// `dump` pages per set name.
         dump: HashMap<String, Vec<picket_api::helper::SetEntry>>,
+        /// Optional `set_incarnations` advertised in `hello`.
+        hello_incarnations: BTreeMap<String, u64>,
+        /// Optional per-set `set_incarnation` advertised in `dump`.
+        dump_incarnations: BTreeMap<String, u64>,
+        /// Optional per-set `sampled_at_ms` advertised in `dump`.
+        dump_sampled_at_ms: HashMap<String, u64>,
         /// Per-set `dump` helper error `(code, message)`.
         fail_dump: HashMap<String, (String, String)>,
+        /// One-shot per-set `dump` helper error `(code, message)` (consumed on first hit).
+        fail_dump_once: HashMap<String, (String, String)>,
         /// Close the control connection once when `dump` asks for this set name (simulates `ConnError::Io`).
         drop_dump_once: Option<String>,
         /// Per-set `dump` request counts.
@@ -4487,7 +4724,11 @@ mod tests {
                                 } else {
                                     g.fast_proto.unwrap_or(proto)
                                 };
-                                serde_json::json!({"proto_version": proto, "rules_ok": true, "helper_version": "0.0.9"})
+                                let mut resp = serde_json::json!({"proto_version": proto, "rules_ok": true, "helper_version": "0.0.9"});
+                                if !g.hello_incarnations.is_empty() {
+                                    resp["set_incarnations"] = serde_json::json!(g.hello_incarnations);
+                                }
+                                resp
                             }
                             kind::DUMP => {
                                 let pause = st.lock().unwrap().pause_dump.clone();
@@ -4534,7 +4775,10 @@ mod tests {
                                     g.closed += 1;
                                     return;
                                 }
-                                if let Some((code, message)) = g.fail_dump.get(&r.set).cloned() {
+                                if let Some((code, message)) = g.fail_dump_once.remove(&r.set) {
+                                    reply_kind = kind::ERROR.into();
+                                    serde_json::json!({"code": code, "message": message})
+                                } else if let Some((code, message)) = g.fail_dump.get(&r.set).cloned() {
                                     reply_kind = kind::ERROR.into();
                                     serde_json::json!({"code": code, "message": message})
                                 } else {
@@ -4545,7 +4789,15 @@ mod tests {
                                         .map_or(r.limit as usize, |cap| (r.limit as usize).min(cap));
                                     let to = (from + lim).min(all.len());
                                     let next = (to < all.len()).then(|| to.to_string());
-                                    serde_json::json!({"entries": all[from..to], "next_cursor": next})
+                                    let mut resp =
+                                        serde_json::json!({"entries": all[from..to], "next_cursor": next});
+                                    if let Some(&s_ms) = g.dump_sampled_at_ms.get(&r.set) {
+                                        resp["sampled_at_ms"] = serde_json::json!(s_ms);
+                                    }
+                                    if let Some(&inc) = g.dump_incarnations.get(&r.set) {
+                                        resp["set_incarnation"] = serde_json::json!(inc);
+                                    }
+                                    resp
                                 }
                             }
                             kind::APPLY => {
@@ -10322,5 +10574,371 @@ mod tests {
         assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
         assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
         assert!(c.live_exp(&k_old).is_none());
+    }
+
+    #[tokio::test]
+    async fn dump_sampled_at_ms_handles_transport_delay_rounding_cursor_retry_restart_and_compat() {
+        // 1. Exact half-second rounding matching helper `dump.rs` (`HALF_SEC_MINUS_1_NS`) and
+        //    signed monotonic lag handling (including samples before edge startup and future clamp).
+        assert_eq!(KernelExpiry::remaining_s(10_500, 10_000), None);
+        assert_eq!(KernelExpiry::remaining_s(10_501, 10_000), Some(1));
+        assert_eq!(KernelExpiry::remaining_s(11_500, 10_000), Some(1));
+        assert_eq!(KernelExpiry::remaining_s(11_501, 10_000), Some(2));
+
+        let pre_start_expired = KernelExpiry::from_dump_ms(1_000, 10_000, 4);
+        assert_eq!(pre_start_expired, KernelExpiry::FiniteMs(0));
+        assert_eq!(KernelExpiry::remaining_s(0, 1_000), None);
+
+        let pre_start_live = KernelExpiry::from_dump_ms(1_000, 2_000, 10);
+        assert_eq!(pre_start_live, KernelExpiry::FiniteMs(9_000));
+        assert_eq!(KernelExpiry::remaining_s(9_000, 1_000), Some(8));
+
+        // Future-dated `sampled_at_ms` is clamped to receipt time (lag = 0, never inflates).
+        assert_eq!(FwClient::dump_page_lag_ms(Some(200_000), 100_000), 0);
+        assert_eq!(FwClient::dump_page_lag_ms(Some(94_000), 100_000), 6_000);
+        assert_eq!(FwClient::dump_page_lag_ms(None, 100_000), 0);
+
+        // Transport delay in `reconcile_diff_ms`: sampled at t=100s with timeout_s=4, read at
+        // t=106s (lag=6000ms) -> expired (NOT revived to 110s!), while permanent (timeout=0)
+        // remains distinct and flagged.
+        let mut sh = Shadow::default();
+        let k_elapsed = pkey("192.168.1.40", "4.4.12.1");
+        let k_perm = pkey("192.168.1.40", "4.4.12.2");
+        sh.upsert(k_elapsed, 0, Some(120), owner_of("dev-a"), 50);
+        sh.upsert(k_perm, 0, Some(120), owner_of("dev-a"), 50);
+        let kernel = vec![(
+            SetId::P4,
+            vec![
+                (k_elapsed, KernelExpiry::from_dump_ms(106_000, 6_000, 4)),
+                (k_perm, KernelExpiry::from_dump_ms(106_000, 6_000, 0)),
+            ],
+        )];
+        let diff = reconcile_diff_ms(&sh, &kernel, 106_000, 100, &Default::default());
+        assert_eq!((diff.missing, diff.unknown, diff.longer), (1, 0, 1), "{diff:?}");
+        assert!(diff.short.contains(&k_elapsed));
+        assert!(diff.ensures.iter().any(|(k, _)| *k == k_perm));
+
+        // 2. End-to-end transport delay during `seed`: helper samples `k_exp` (4 s), `k_half_live`
+        //    (7 s -> at +6499 ms has 501 ms left -> rounds to 1 s -> adopted), `k_half_gone`
+        //    (6 s -> at +6499 ms elapsed -> not adopted), and `k_live` (25 s) at `t0`. Reply is
+        //    delayed +6499 ms in transport while edge clock advances to `t0 + 6499 ms`.
+        let f = fake(Duration::ZERO);
+        let k_exp = pkey("192.168.1.41", "4.4.12.10");
+        let k_live = pkey("192.168.1.41", "4.4.12.11");
+        let k_half_live = pkey("192.168.1.41", "4.4.12.13");
+        let p4_entered = Arc::new(Notify::new());
+        let p4_release = Arc::new(Notify::new());
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c.advance_clock_s(100);
+        let t0_s = c.now_s();
+        let t0_mono_ms = c.mono_now_ms();
+        {
+            let mut st = f.st();
+            st.hello_incarnations.insert(sets::PICKET4.into(), 5);
+            st.dump_incarnations.insert(sets::PICKET4.into(), 5);
+            st.dump.insert(
+                sets::PICKET4.into(),
+                vec![k_exp.entry(4), k_live.entry(25), k_half_live.entry(7)],
+            );
+            st.dump_sampled_at_ms.insert(sets::PICKET4.into(), t0_mono_ms);
+            // Also exercise `CURSOR_EXPIRED` retry before delivering the page.
+            st.fail_dump_once.insert(
+                sets::PICKET4.into(),
+                (error_code::CURSOR_EXPIRED.into(), "cursor expired".into()),
+            );
+            st.pause_dump_set = Some((
+                sets::PICKET4.into(),
+                Arc::clone(&p4_entered),
+                Arc::clone(&p4_release),
+            ));
+        }
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+        tokio::time::timeout(Duration::from_secs(5), p4_entered.notified())
+            .await
+            .expect("P4 seed dump reached fake helper");
+        // Advance edge clock +6200 ms before releasing reply (simulates 6.2 s transport delay):
+        // k_exp (4 s) expired 2.2 s ago; k_half_live (7 s) still has ~800 ms (> 500 ms -> 1 s).
+        c.advance_clock_ms(6_200);
+        p4_release.notify_waiters();
+        assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
+
+        assert!(
+            c.live_exp(&k_exp).is_none(),
+            "4 s row sampled 6.2 s ago must NOT be adopted or revived"
+        );
+        assert!(
+            c.live_exp(&k_half_live).is_some(),
+            "7 s row with ~800 ms left (> 500 ms half-second rounding boundary) remains live"
+        );
+        let adopted = c
+            .live_exp(&k_live)
+            .expect("25 s row sampled 6.4 s ago is still live");
+        assert!(
+            adopted.abs_diff(t0_s + 25) <= 2,
+            "25 s row sampled at t0={t0_s} must anchor to ~{} (not +6.4 s inflated), got {adopted}",
+            t0_s + 25
+        );
+
+        // 3. Helper restart resets incarnation from 5 -> 1 while sharing `CLOCK_MONOTONIC`, and
+        //    omitting `sampled_at_ms` (`None`) preserves arrival-time backward compatibility.
+        let k_after_restart = pkey("192.168.1.41", "4.4.12.12");
+        let t1_s = c.now_s();
+        let t1_mono_ms = c.mono_now_ms();
+        {
+            let mut sh = c.shadow();
+            sh.remove(&k_live);
+            sh.remove(&k_half_live);
+            sh.upsert(k_after_restart, 0, Some(t1_s + 25), owner_of("dev-a"), 1);
+            sh.confirm(&k_after_restart);
+        }
+        let ensured_before_restart = f.st().ensured.len();
+        {
+            let mut st = f.st();
+            st.hello_incarnations.insert(sets::PICKET4.into(), 1);
+            st.dump_incarnations.insert(sets::PICKET4.into(), 1);
+            // Sampled at `t1_mono_ms` with `timeout_s = 4`, delayed +6 s -> must detect missing!
+            st.dump
+                .insert(sets::PICKET4.into(), vec![k_after_restart.entry(4)]);
+            st.dump_sampled_at_ms.insert(sets::PICKET4.into(), t1_mono_ms);
+        }
+        c.advance_clock_s(6);
+        f.restart();
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .ensured
+                .iter()
+                .skip(ensured_before_restart)
+                .any(|e| e.dst == k_after_restart.dst))
+            .await,
+            "after helper restart (inc 5 -> 1), shared CLOCK_MONOTONIC must still detect 4 s row sampled 6 s ago as missing"
+        );
+        assert_eq!(c.known_incarnation(SetId::P4), 1);
+
+        // Backward-compatibility check: older helper omits `sampled_at_ms` (`None`) -> falls back
+        // cleanly to arrival time and clears drift.
+        {
+            let mut st = f.st();
+            st.dump_sampled_at_ms.remove(sets::PICKET4);
+            st.dump.insert(
+                sets::PICKET4.into(),
+                vec![k_after_restart.entry((t1_s + 25).saturating_sub(c.now_s()) as u32)],
+            );
+        }
+        let served_before_compat = c.reconcile_served.load(Relaxed);
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || c.reconcile_served.load(Relaxed)
+                > served_before_compat)
+            .await
+        );
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn real_helper_recreation_during_dump_never_adopts_or_resends_stale_entries_and_converges() {
+        use std::net::Ipv4Addr;
+        use std::sync::mpsc::sync_channel;
+        use std::sync::{Condvar, Mutex as StdMutex};
+
+        use picket_edge_helper::backend::{Backend, SetOp};
+        use picket_edge_helper::engine::{self, Cmd, Engine};
+        use picket_edge_helper::fake::FakeBackend;
+        use picket_edge_helper::fast;
+        use picket_edge_helper::ipset::Elem;
+        use picket_edge_helper::iptables::{Family, Platform, TableName};
+        use picket_edge_helper::server::{self, Server, ServerConfig};
+        use picket_edge_helper::shared::Shared;
+
+        let fx = |name: &str| {
+            let p = format!("{}/../../fixtures/unifi/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("helper.sock");
+        let b = Arc::new(FakeBackend::with_host_mono());
+        b.set_table(
+            Family::V4,
+            TableName::Filter,
+            &fx("filter-block-all-reject.rules"),
+        );
+        b.set_table(
+            Family::V6,
+            TableName::Filter,
+            &fx("filter6-block-all-reject.rules"),
+        );
+        let shared = Shared::new();
+        let mut eng = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+        eng.startup();
+        let (etx, erx) = sync_channel::<Cmd>(16);
+        std::thread::spawn(move || engine::run(eng, erx));
+        let fast_h = fast::spawn(b.clone(), shared.clone(), etx.clone()).unwrap();
+        let listener = server::bind(&sock_path, None).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let me = rustix::process::getuid().as_raw();
+        let srv = Server::new(
+            b.clone(),
+            shared.clone(),
+            etx.clone(),
+            fast_h,
+            ServerConfig {
+                edge_uid: Some(me),
+                admin_uid: me,
+                edge_conns: 8,
+                admin_conns: 8,
+                ..ServerConfig::default()
+            },
+        );
+        tokio::spawn(srv.serve(listener, stop_rx));
+
+        // Seed pre-recreation entry `k_stale` in `picket4` and healthy entry `k_g4` in `picket-g4`.
+        let k_stale = pkey("192.168.1.77", "4.4.13.1");
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.13.1".parse().unwrap(),
+        };
+        assert!(
+            b.ipset_add(&[
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: Elem::host_pair(
+                        Ipv4Addr::new(192, 168, 1, 77).into(),
+                        Ipv4Addr::new(4, 4, 13, 1).into(),
+                    ),
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: sets::PICKET_G4,
+                    elem: Elem::ip(Ipv4Addr::new(8, 8, 13, 1).into()),
+                    timeout: Some(240),
+                },
+            ])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let inc0 = shared.set_incarnation(sets::PICKET4);
+
+        // Pause helper `dump(picket4)` right after pre-recreation capture completes.
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        b.st().on_list_after = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "real-helper capture gate released in time");
+        }));
+
+        let (c, _ctl) = client_t(&sock_path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+
+        // Wait until real helper captured `k_stale` from pre-recreation `picket4`.
+        let wait_gate = Arc::clone(&gate);
+        tokio::task::spawn_blocking(move || {
+            let (m, cv) = &*wait_gate;
+            let mut g = m.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Destroy and recreate `picket4` via real helper Engine while dump is paused.
+        b.destroy_behind_back(sets::PICKET4);
+        etx.send(Cmd::Trigger).unwrap();
+        assert!(
+            until(Duration::from_secs(5), || {
+                shared.set_incarnation(sets::PICKET4) > inc0
+                    && b.ipset_header(sets::PICKET4).unwrap().is_some()
+            })
+            .await,
+            "engine must recreate picket4 and advance its incarnation"
+        );
+        let inc1 = shared.set_incarnation(sets::PICKET4);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Release pre-recreation capture: helper MUST flush `rules_repaired` first and return
+        // `cursor_expired`; real FwClient MUST NOT adopt or resend `k_stale`, while `picket-g4`
+        // adopts `k_g4` cleanly and all sets converge to ready.
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        assert!(until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await);
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_READY);
+        assert_eq!(c.known_incarnation(SetId::P4), inc1);
+        assert!(
+            c.live_exp(&k_stale).is_none(),
+            "stale pre-recreation entry must NEVER be adopted into shadow"
+        );
+        assert!(
+            b.members(sets::PICKET4).is_empty(),
+            "stale pre-recreation entry must NEVER be resent into recreated picket4"
+        );
+        assert!(
+            c.live_exp(&k_g4).is_some(),
+            "healthy sibling picket-g4 must still adopt its entry cleanly"
+        );
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await
+        );
+
+        // Now grant a real live entry on `picket4`, recreate `picket4` again with outbox permits
+        // briefly blocked, and verify real helper + real FwClient resend `k_live` and converge.
+        let src: IpAddr = "192.168.1.78".parse().unwrap();
+        let k_live = FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: "4.4.13.2".parse().unwrap(),
+        };
+        let granted = c.grant_allow("dev-real", &[src], k_live.dst, 300).await.unwrap();
+        assert_eq!(granted, vec![k_live]);
+        assert_eq!(b.members(sets::PICKET4).len(), 1);
+
+        let held_permits = c.fast_tx.reserve_many(c.fast_tx.max_capacity()).await.unwrap();
+        b.destroy_behind_back(sets::PICKET4);
+        etx.send(Cmd::Trigger).unwrap();
+        assert!(
+            until(Duration::from_secs(5), || shared.set_incarnation(sets::PICKET4)
+                > inc1)
+            .await
+        );
+        let inc2 = shared.set_incarnation(sets::PICKET4);
+        assert!(until(Duration::from_secs(5), || c.known_incarnation(SetId::P4) == inc2).await);
+        assert!(b.members(sets::PICKET4).is_empty());
+        drop(held_permits);
+        assert!(
+            until(Duration::from_secs(5), || b.members(sets::PICKET4).len() == 1).await,
+            "real edge must resend live allow after outbox unblocks on second recreation"
+        );
+        assert!(
+            until(Duration::from_secs(5), || c.unconfirmed_count() == 0).await,
+            "resent entry must confirm cleanly in recreated incarnation"
+        );
+        stop_tx.send(true).unwrap();
     }
 }

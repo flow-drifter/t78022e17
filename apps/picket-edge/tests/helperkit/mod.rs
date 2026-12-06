@@ -47,7 +47,7 @@ impl Drop for Helper {
 pub fn start() -> Helper {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("helper.sock");
-    let b = Arc::new(FakeBackend::new());
+    let b = Arc::new(FakeBackend::with_host_mono());
     b.set_table(
         Family::V4,
         TableName::Filter,

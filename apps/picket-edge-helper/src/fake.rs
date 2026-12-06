@@ -364,6 +364,19 @@ pub struct FakeState {
     pub del_faults: VecDeque<(usize, IpsetError)>,
     /// When `Some`, records each control-path add/delete batch.
     pub ctl_log: Option<Vec<CtlLog>>,
+    /// When `true`, `mono()` tracks host `CLOCK_MONOTONIC` plus `mono` offset (shared clock
+    /// domain with `picket-edge` in end-to-end integration tests).
+    pub host_mono: bool,
+}
+
+impl FakeState {
+    fn now(&self) -> Duration {
+        if self.host_mono {
+            crate::backend::system_mono().saturating_add(self.mono)
+        } else {
+            self.mono
+        }
+    }
 }
 
 pub struct FakeBackend {
@@ -441,10 +454,23 @@ impl FakeBackend {
                 del_ctl_faults: VecDeque::new(),
                 del_faults: VecDeque::new(),
                 ctl_log: None,
+                host_mono: false,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
         }
+    }
+
+    /// Creates a fake backend whose monotonic clock tracks host `CLOCK_MONOTONIC` (plus any
+    /// manual [`FakeBackend::advance`] offset), matching [`crate::backend::RealBackend`].
+    pub fn with_host_mono() -> Self {
+        let b = Self::new();
+        {
+            let mut st = b.st();
+            st.mono = Duration::ZERO;
+            st.host_mono = true;
+        }
+        b
     }
 
     pub fn st(&self) -> MutexGuard<'_, FakeState> {
@@ -534,7 +560,7 @@ impl FakeBackend {
     /// Live members with their remaining seconds (`None` = permanent).
     pub fn members(&self, set: &str) -> Vec<(Elem, Option<u32>)> {
         let st = self.st();
-        let now = st.mono;
+        let now = st.now();
         st.sets
             .get(set)
             .map(|s| {
@@ -570,7 +596,7 @@ impl FakeBackend {
 
     fn do_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         let mut st = self.st();
-        let now = st.mono;
+        let now = st.now();
         // Expired members are collected once per call (as the kernel's gc would), not per add.
         let mut purged: Vec<&str> = Vec::new();
         ops.iter()
@@ -637,7 +663,7 @@ impl FakeBackend {
             .count() as u32
     }
     fn header_of(st: &mut FakeState, name: &str) -> Option<SetHeader> {
-        let now = st.mono;
+        let now = st.now();
         let refs = Self::references(st, name);
         if let Some(s) = st.sets.get_mut(name) {
             Self::purge(s, now);
@@ -1445,7 +1471,7 @@ impl Backend for FakeBackend {
         self.st().wall_ms
     }
     fn mono(&self) -> Duration {
-        self.st().mono
+        self.st().now()
     }
     fn uptime(&self) -> Option<Duration> {
         self.st().uptime

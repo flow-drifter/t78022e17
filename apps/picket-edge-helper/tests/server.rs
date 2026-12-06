@@ -15,7 +15,7 @@ mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -42,6 +42,7 @@ struct H {
     b: Arc<FakeBackend>,
     fast: FastHandle,
     shared: Arc<Shared>,
+    engine: SyncSender<Cmd>,
     _dir: tempfile::TempDir,
     _stop: watch::Sender<bool>,
 }
@@ -69,13 +70,14 @@ fn harness(cfg: ServerConfig) -> H {
     let l = server::bind(&path, None).unwrap();
     let l = tokio::net::UnixListener::from_std(l).unwrap();
     let (stop, rx) = watch::channel(false);
-    let srv = Server::new(b.clone(), shared.clone(), etx, fast.clone(), cfg);
+    let srv = Server::new(b.clone(), shared.clone(), etx.clone(), fast.clone(), cfg);
     tokio::spawn(srv.serve(l, rx));
     H {
         path,
         b,
         fast,
         shared,
+        engine: etx,
         _dir: dir,
         _stop: stop,
     }
@@ -1299,4 +1301,374 @@ async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdow
         "server shutdown during capture must cancel foreign cleanup"
     );
     assert_eq!(h.b.members("picket4").len(), 2);
+}
+
+#[tokio::test]
+async fn dump_recreation_during_capture_flushes_rules_repaired_and_rejects_stale_page_and_cursor() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    use picket_api::helper::{error_code, sets};
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        admin_conns: 4,
+        ..admin_cfg()
+    });
+    let add_entries = |b: &FakeBackend, octet: u8, n: u8| {
+        let ops: Vec<SetOp> = (1..=n)
+            .map(|i| SetOp {
+                set: sets::PICKET4,
+                elem: Elem::host_pair(
+                    Ipv4Addr::new(192, 168, octet, 10).into(),
+                    Ipv4Addr::new(93, 184, octet, i).into(),
+                ),
+                timeout: Some(300),
+            })
+            .collect();
+        assert!(b.ipset_add(&ops).iter().all(Result::is_ok));
+    };
+    add_entries(&h.b, 1, 6);
+
+    let mut edge = Client::connect(&h).await;
+    let hello = edge
+        .call("hello", json!({"proto_version": 1, "events": true}))
+        .await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    let inc0 = hello["data"]["set_incarnations"]["picket4"]
+        .as_u64()
+        .expect("hello must report timed-set incarnations");
+    assert!(inc0 >= 1);
+
+    // Part A: dump captures pre-recreation rows, pauses in `on_list_after`, engine destroys +
+    // recreates `picket4` (bumping incarnation and queueing `rules_repaired`), then capture
+    // finishes. Server MUST flush `rules_repaired` first and replace the stale dump reply with
+    // `cursor_expired` rather than sending pre-recreation rows.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    h.b.st().on_list_after = Some(Box::new(move |_| {
+        let (m, cv) = &*gate_hook;
+        let mut g = m.lock().unwrap();
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "recreation gate released in time");
+    }));
+
+    let req_id = edge
+        .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
+        .await;
+    let gate_wait = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*gate_wait;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Destroy `picket4` and trigger the engine to recreate it and publish `rules_repaired`.
+    h.b.destroy_behind_back(sets::PICKET4);
+    h.engine.send(Cmd::Trigger).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if h.shared.set_incarnation(sets::PICKET4) > inc0
+            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let inc1 = h.shared.set_incarnation(sets::PICKET4);
+    assert!(inc1 > inc0, "engine recreation must advance incarnation");
+    // Give engine a beat to finish publishing `rules_repaired` to subscriber mailboxes.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    {
+        let (m, cv) = &*gate;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+
+    let first = edge.recv().await.expect("first frame after recreation");
+    let second = edge.recv().await.expect("second frame after recreation");
+    assert_eq!(
+        first["type"], "rules_repaired",
+        "rules_repaired MUST precede the dump reply on the wire: first={first}, second={second}"
+    );
+    assert!(
+        first["data"]["recreated_sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == sets::PICKET4),
+        "{first}"
+    );
+    assert_eq!(
+        first["data"]["set_incarnations"][sets::PICKET4].as_u64(),
+        Some(inc1),
+        "{first}"
+    );
+    assert_eq!(
+        second["type"], "error",
+        "stale dump reply must fail closed: {second}"
+    );
+    assert_eq!(second["id"], req_id);
+    assert_eq!(second["data"]["code"], error_code::CURSOR_EXPIRED, "{second}");
+
+    // Part B: multi-page cursor from `inc1` is invalidated when `picket4` is recreated again,
+    // flushing `rules_repaired` first and returning `cursor_expired` for Page 2.
+    add_entries(&h.b, 2, 6);
+    let p1 = edge.call("dump", json!({"set": sets::PICKET4, "limit": 2})).await;
+    assert_eq!(p1["type"], "dump", "{p1}");
+    assert_eq!(p1["data"]["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["data"]["set_incarnation"].as_u64(), Some(inc1));
+    assert!(p1["data"]["sampled_at_ms"].as_u64().is_some());
+    let cur = p1["data"]["next_cursor"].as_str().unwrap().to_string();
+
+    h.b.destroy_behind_back(sets::PICKET4);
+    h.engine.send(Cmd::Trigger).unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if h.shared.set_incarnation(sets::PICKET4) > inc1
+            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let inc2 = h.shared.set_incarnation(sets::PICKET4);
+    assert!(inc2 > inc1);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let p2_id = edge
+        .send("dump", json!({"set": sets::PICKET4, "limit": 2, "cursor": cur}))
+        .await;
+    let f1 = edge.recv().await.expect("first frame on stale cursor");
+    let f2 = edge.recv().await.expect("second frame on stale cursor");
+    assert_eq!(f1["type"], "rules_repaired", "f1={f1}, f2={f2}");
+    assert_eq!(f1["data"]["set_incarnations"][sets::PICKET4].as_u64(), Some(inc2));
+    assert_eq!(f2["type"], "error", "{f2}");
+    assert_eq!(f2["id"], p2_id);
+    assert_eq!(f2["data"]["code"], error_code::CURSOR_EXPIRED, "{f2}");
+
+    // A fresh dump after recreation sees the new empty set at `inc2`.
+    let fresh = edge
+        .call("dump", json!({"set": sets::PICKET4, "limit": 10}))
+        .await;
+    assert_eq!(fresh["type"], "dump", "{fresh}");
+    assert!(fresh["data"]["entries"].as_array().unwrap().is_empty());
+    assert_eq!(fresh["data"]["set_incarnation"].as_u64(), Some(inc2));
+}
+
+#[tokio::test]
+async fn dump_read_half_close_under_reply_backpressure_cancels_cleanup_while_write_half_close_delivers() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{Condvar, Mutex};
+
+    use picket_api::helper::sets;
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        write_timeout: Duration::from_secs(5),
+        admin_conns: 6,
+        ..admin_cfg()
+    });
+    // Populate `picket6` so one dump page produces a ~260 KiB reply (> sk_sndbuf / 2 on Linux
+    // AF_UNIX, placing the server's socket under reply backpressure once unread while still
+    // completing `write_all` so the server advances to the pipelined `picket4` dump).
+    let v6_ops: Vec<SetOp> = (0..3200u32)
+        .map(|i| {
+            let src: Ipv6Addr = format!("fd12:3456:789a:ffff:ffff:ffff:ffff:{i:x}")
+                .parse()
+                .unwrap();
+            let dst: Ipv6Addr = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap();
+            SetOp {
+                set: sets::PICKET6,
+                elem: Elem::host_pair(src.into(), dst.into()),
+                timeout: Some(picket_api::helper::MAX_TIMEOUT_S),
+            }
+        })
+        .collect();
+    assert!(h.b.ipset_add(&v6_ops).iter().all(Result::is_ok));
+
+    let host = Elem::host_pair(
+        Ipv4Addr::new(192, 168, 1, 30).into(),
+        Ipv4Addr::new(93, 184, 216, 50).into(),
+    );
+    let foreign_ops = |n: u8| -> Vec<SetOp> {
+        (1..=n)
+            .map(|i| SetOp {
+                set: sets::PICKET4,
+                elem: Elem {
+                    ip: Ipv4Addr::new(10, 40 + i, 0, 0).into(),
+                    cidr: Some(24),
+                    ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+                    cidr2: Some(24),
+                },
+                timeout: Some(300),
+            })
+            .collect()
+    };
+    let mut p4_ops = vec![SetOp {
+        set: sets::PICKET4,
+        elem: host,
+        timeout: Some(300),
+    }];
+    p4_ops.extend(foreign_ops(3));
+    assert!(h.b.ipset_add(&p4_ops).iter().all(Result::is_ok));
+
+    // Size the unread `picket6` prefetch reply to ~60% of `sk_sndbuf` (strictly > sk_sndbuf / 2
+    // so `unix_poll()` clears `EPOLLOUT`, and strictly < sk_sndbuf so `write_all` completes and
+    // the server immediately starts the pipelined `picket4` dump).
+    let probe_client = Client::connect(&h).await;
+    let sndbuf = rustix::net::sockopt::socket_send_buffer_size(&probe_client.s).unwrap();
+    drop(probe_client);
+    // Each IPv6 pair JSON entry is ~100 bytes.
+    let v6_limit = ((sndbuf * 3 / 5) / 100).clamp(500, 3200);
+
+    // Part A: Under reply backpressure, peer closes ONLY its read half (`SHUT_RD`, keeping write
+    // half open) while `picket4` capture is paused before foreign cleanup. Server MUST cancel
+    // capture before `cleanup_foreign` runs (`ctl_del_calls == 0`) and free the dump slot.
+    let mut rd_closed = Client::connect(&h).await;
+    rd_closed
+        .send("dump", json!({"set": sets::PICKET6, "limit": v6_limit}))
+        .await;
+    let bp_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < bp_deadline {
+        if rustix::io::ioctl_fionread(&rd_closed.s).unwrap() > (sndbuf / 2) as u64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        rustix::io::ioctl_fionread(&rd_closed.s).unwrap() > (sndbuf / 2) as u64,
+        "unread picket6 reply must exceed sk_sndbuf / 2 to establish reply backpressure"
+    );
+
+    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_a_hook = Arc::clone(&gate_a);
+    {
+        let mut st = h.b.st();
+        st.ctl_del_calls = 0;
+        st.on_list_after = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_a_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "backpressure SHUT_RD gate released in time");
+        }));
+    }
+    rd_closed
+        .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
+        .await;
+
+    let wait_a = Arc::clone(&gate_a);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_a;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Close ONLY the read half (write half stays open!) while unread `picket6` reply backpressures
+    // the server's socket send buffer.
+    rustix::net::shutdown(&rd_closed.s, rustix::net::Shutdown::Read).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let (m, cv) = &*gate_a;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(
+        h.b.st().ctl_del_calls,
+        0,
+        "SHUT_RD under reply backpressure must cancel dump before foreign cleanup runs"
+    );
+    assert_eq!(
+        h.b.members(sets::PICKET4).len(),
+        4,
+        "foreign members must remain untouched after SHUT_RD under backpressure"
+    );
+    drop(rd_closed);
+
+    // Part B: Under the exact same reply backpressure, a healthy one-shot peer that closes ONLY
+    // its write half (`SHUT_WR`) still receives BOTH replies once it drains.
+    let mut wr_closed = Client::connect(&h).await;
+    let id_v6 = wr_closed
+        .send("dump", json!({"set": sets::PICKET6, "limit": v6_limit}))
+        .await;
+    let bp_deadline_b = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < bp_deadline_b {
+        if rustix::io::ioctl_fionread(&wr_closed.s).unwrap() > (sndbuf / 2) as u64 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(rustix::io::ioctl_fionread(&wr_closed.s).unwrap() > (sndbuf / 2) as u64);
+
+    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_b_hook = Arc::clone(&gate_b);
+    h.b.st().on_list_after = Some(Box::new(move |_| {
+        let (m, cv) = &*gate_b_hook;
+        let mut g = m.lock().unwrap();
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "backpressure SHUT_WR gate released in time");
+    }));
+    let id_v4 = wr_closed
+        .send("dump", json!({"set": sets::PICKET4, "limit": 10}))
+        .await;
+    let wait_b = Arc::clone(&gate_b);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_b;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Healthy write-half close (`SHUT_WR`) while unread `picket6` reply sits in socket buffer.
+    rustix::net::shutdown(&wr_closed.s, rustix::net::Shutdown::Write).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let (m, cv) = &*gate_b;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+
+    let r_v6 = wr_closed.recv().await.expect("buffered picket6 reply");
+    let r_v4 = wr_closed.recv().await.expect("picket4 reply after SHUT_WR");
+    assert_eq!(r_v6["type"], "dump", "{r_v6}");
+    assert_eq!(r_v6["id"], id_v6);
+    assert_eq!(r_v4["type"], "dump", "{r_v4}");
+    assert_eq!(r_v4["id"], id_v4);
+    assert_eq!(r_v4["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(h.b.members(sets::PICKET4).len(), 1);
+    assert!(wr_closed.closed().await);
 }

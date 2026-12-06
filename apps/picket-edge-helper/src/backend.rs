@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ipset::client::NetlinkIpset;
 use crate::ipset::{AgedAddResult, CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
@@ -235,11 +235,18 @@ impl Drop for CtlGuard<'_> {
     }
 }
 
+/// Shared host `CLOCK_MONOTONIC` duration, consistent across helper restarts and `picket-edge`.
+pub(crate) fn system_mono() -> Duration {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
+    Duration::new(secs, nanos)
+}
+
 pub struct RealBackend {
     fast: CtlSlot,
     ctl: CtlSlot,
     state_dir: PathBuf,
-    origin: Instant,
 }
 
 impl RealBackend {
@@ -248,7 +255,6 @@ impl RealBackend {
             fast: CtlSlot::new(),
             ctl: CtlSlot::new(),
             state_dir,
-            origin: Instant::now(),
         }
     }
 
@@ -313,18 +319,17 @@ impl RealBackend {
 
     fn with_deadline<T>(
         slot: &CtlSlot,
-        origin: Instant,
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
         f: impl FnOnce(&mut NetlinkIpset, &mut dyn FnMut() -> Duration, Option<Duration>) -> Result<T, IpsetError>,
     ) -> Result<T, IpsetError> {
-        let mut g = slot.acquire_before(|| origin.elapsed(), deadline, cancelled)?;
+        let mut g = slot.acquire_before(system_mono, deadline, cancelled)?;
         let eff_deadline = deadline.or_else(|| cancelled.map(|_| Duration::MAX));
         let mut eff_now = || {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                 Duration::MAX
             } else {
-                origin.elapsed()
+                system_mono()
             }
         };
         let sock = match g.sock.take() {
@@ -341,7 +346,6 @@ impl RealBackend {
 
     fn batch_del_before(
         slot: &CtlSlot,
-        origin: Instant,
         ops: &[SetOp],
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
@@ -349,7 +353,7 @@ impl RealBackend {
         if ops.is_empty() {
             return Vec::new();
         }
-        let mut g = match slot.acquire_before(|| origin.elapsed(), deadline, cancelled) {
+        let mut g = match slot.acquire_before(system_mono, deadline, cancelled) {
             Ok(g) => g,
             Err(e) => return vec![Err(e); ops.len()],
         };
@@ -358,7 +362,7 @@ impl RealBackend {
             if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
                 Duration::MAX
             } else {
-                origin.elapsed()
+                system_mono()
             }
         };
         let sock = match g.sock.take() {
@@ -415,8 +419,7 @@ impl Backend for RealBackend {
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Option<SetHeader>, IpsetError> {
-        let origin = self.origin;
-        Self::with_deadline(&self.ctl, origin, deadline, cancelled, |s, now, dl| {
+        Self::with_deadline(&self.ctl, deadline, cancelled, |s, now, dl| {
             s.header_before(name, now, dl)
         })
     }
@@ -440,8 +443,7 @@ impl Backend for RealBackend {
         cancelled: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        let origin = self.origin;
-        Self::with_deadline(&self.ctl, origin, deadline, cancelled, |s, now, dl| {
+        Self::with_deadline(&self.ctl, deadline, cancelled, |s, now, dl| {
             s.list_observed_before(name, now, dl, sink)
         })
     }
@@ -459,7 +461,6 @@ impl Backend for RealBackend {
         if ops.is_empty() {
             return Vec::new();
         }
-        let origin = self.origin;
         let mut g = self.ctl.acquire();
         let sock = match g.sock.take() {
             Some(s) => s,
@@ -470,7 +471,7 @@ impl Backend for RealBackend {
         };
         let sock = g.sock.insert(sock);
         let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
-        let r = sock.add_aged(&v, &mut || origin.elapsed(), timeout_at);
+        let r = sock.add_aged(&v, &mut system_mono, timeout_at);
         if r.iter()
             .any(|x| matches!(x, AgedAddResult::Err(e) if e.is_transport()))
         {
@@ -487,7 +488,7 @@ impl Backend for RealBackend {
         deadline: Option<Duration>,
         cancelled: Option<&AtomicBool>,
     ) -> Vec<Result<(), IpsetError>> {
-        Self::batch_del_before(&self.ctl, self.origin, ops, deadline, cancelled)
+        Self::batch_del_before(&self.ctl, ops, deadline, cancelled)
     }
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.fast, ops, true)
@@ -541,7 +542,7 @@ impl Backend for RealBackend {
         }
     }
     fn mono(&self) -> Duration {
-        self.origin.elapsed()
+        system_mono()
     }
     fn uptime(&self) -> Option<Duration> {
         let s = fs::read_to_string("/proc/uptime").ok()?;
@@ -610,6 +611,7 @@ impl Backend for RealBackend {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
 
     use super::*;
 

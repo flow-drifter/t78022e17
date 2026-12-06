@@ -1600,6 +1600,23 @@ impl<B: Backend> Engine<B> {
         self.last_ok.retain(|k, _| keep.contains(k));
     }
 
+    fn create_set(&mut self, d: &SetDef) -> SetCheck {
+        if d.timed() {
+            // Bump before AND after creation so any dump started before or straddling
+            // `ipset_create` cannot match the post-recreation incarnation.
+            self.shared.bump_set_incarnation(d.name);
+        }
+        match self.b.ipset_create(&d.spec()) {
+            Ok(()) => {
+                if d.timed() {
+                    self.shared.bump_set_incarnation(d.name);
+                }
+                SetCheck::Created
+            }
+            Err(e) => SetCheck::Failed(e.reason()),
+        }
+    }
+
     fn check_set(&mut self, d: &SetDef) -> SetCheck {
         match self.b.ipset_header(d.name) {
             Ok(Some(h)) if compatible(&h, d) => SetCheck::Ok(h),
@@ -1607,21 +1624,18 @@ impl<B: Backend> Engine<B> {
                 // Ours by name but created differently (an older helper, or by hand). It can be
                 // replaced only while no rule references it.
                 if h.references == Some(0) {
+                    if d.timed() {
+                        self.shared.bump_set_incarnation(d.name);
+                    }
                     if let Err(e) = self.b.ipset_destroy(d.name) {
                         return SetCheck::Failed(format!("incompatible:{}", e.reason()));
                     }
-                    match self.b.ipset_create(&d.spec()) {
-                        Ok(()) => SetCheck::Created,
-                        Err(e) => SetCheck::Failed(e.reason()),
-                    }
+                    self.create_set(d)
                 } else {
                     SetCheck::Failed("incompatible".into())
                 }
             }
-            Ok(None) => match self.b.ipset_create(&d.spec()) {
-                Ok(()) => SetCheck::Created,
-                Err(e) => SetCheck::Failed(e.reason()),
-            },
+            Ok(None) => self.create_set(d),
             Err(e) => SetCheck::Failed(e.reason()),
         }
     }
@@ -2609,6 +2623,7 @@ impl<B: Backend> Engine<B> {
                 missing: rep.repaired.clone(),
                 gap_ms: u64::try_from(rep.gap.as_millis()).unwrap_or(u64::MAX),
                 recreated_sets: rep.recreated.clone(),
+                set_incarnations: self.shared.set_incarnations_for(&rep.recreated),
             };
             tracing::warn!(missing = ?ev.missing, recreated = ?ev.recreated_sets, gap_ms = ev.gap_ms, "rules repaired");
             self.shared.publish_repaired(&ev);

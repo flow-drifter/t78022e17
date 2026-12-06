@@ -73,7 +73,7 @@ rtnetlink.workspace = true
 netlink-packet-route.workspace = true
 sd-notify.workspace = true
 # `param` adds clock_ticks_per_second() for /proc/<pid>/stat CPU times.
-rustix = { workspace = true, features = ["param"] }
+rustix = { workspace = true, features = ["param", "time"] }
 # the helper socket's length-delimited frames (edge-firewall.md §4)
 tokio-util.workspace = true
 # release signatures (edge.md §14)

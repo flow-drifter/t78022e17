@@ -38,7 +38,7 @@ netlink-sys.workspace = true
 netlink-packet-core.workspace = true
 notify.workspace = true
 sd-notify.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 tempfile.workspace = true

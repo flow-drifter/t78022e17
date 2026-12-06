@@ -64,6 +64,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ENGINE_STALL: Duration = Duration::from_secs(300);
 /// How often an unknown peer UID may trigger a fresh lookup of the edge user.
 const RERESOLVE_EVERY: Duration = Duration::from_secs(10);
+/// Bounded fallback probe interval for `AF_UNIX` read-half close (`SHUT_RD`) under reply
+/// backpressure: when `SO_SNDBUF` is full, Linux `unix_poll()` emits no `EPOLLOUT`/`EPOLLHUP`
+/// on peer `SHUT_RD`, whereas non-blocking zero-byte `send()` immediately returns `EPIPE`.
+const PEER_HANGUP_PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The codec both sides use.
 pub fn codec() -> LengthDelimitedCodec {
@@ -136,6 +140,11 @@ impl Drop for DumpReplyGuard {
     }
 }
 
+struct DumpReplyOrder {
+    req_id: Option<u64>,
+    set_inc: Option<(&'static str, u64)>,
+}
+
 struct Reply {
     payload: Vec<u8>,
     /// Optional absolute write deadline (for `dump`: shares the end-to-end request budget across
@@ -143,6 +152,9 @@ struct Reply {
     write_deadline: Option<Instant>,
     /// Cancels/releases any published dump cursor if writing the response fails or times out.
     dump_guard: Option<DumpReplyGuard>,
+    /// Enforces helper-side ordering for `dump` replies: flushes any pending `rules_repaired`
+    /// ahead of the dump frame and rejects pre-recreation pages with `cursor_expired`.
+    dump_order: Option<DumpReplyOrder>,
     /// Set when the peer closed or server shutdown fired while the request was running.
     peer_closed: bool,
 }
@@ -153,15 +165,20 @@ impl Reply {
             payload,
             write_deadline: None,
             dump_guard: None,
+            dump_order: None,
             peer_closed: false,
         }
     }
 
-    fn deadline(payload: Vec<u8>, write_deadline: Instant) -> Self {
+    fn dump_error(payload: Vec<u8>, write_deadline: Instant, req_id: Option<u64>) -> Self {
         Self {
             payload,
             write_deadline: Some(write_deadline),
             dump_guard: None,
+            dump_order: Some(DumpReplyOrder {
+                req_id,
+                set_inc: None,
+            }),
             peer_closed: false,
         }
     }
@@ -171,6 +188,7 @@ impl Reply {
             payload: Vec::new(),
             write_deadline: None,
             dump_guard: None,
+            dump_order: None,
             peer_closed: true,
         }
     }
@@ -186,42 +204,84 @@ fn is_peer_hangup(fd: BorrowedFd<'_>) -> bool {
     )
 }
 
-fn open_hangup_watch(stream: &UnixStream) -> io::Result<UnixStream> {
+fn open_hangup_watch(stream: &UnixStream) -> io::Result<Arc<UnixStream>> {
     let dup = rustix::io::fcntl_dupfd_cloexec(stream, 0).map_err(io::Error::from)?;
     let std_sock = std::os::unix::net::UnixStream::from(dup);
     std_sock.set_nonblocking(true)?;
-    UnixStream::from_std(std_sock)
+    Ok(Arc::new(UnixStream::from_std(std_sock)?))
 }
 
-/// Resolves once the peer fully disconnects (closes its read side) or server `shutdown` fires,
-/// without reading from `stream` or accumulating pipelined user bytes.
+async fn watch_writable(watch: Option<&UnixStream>) {
+    let Some(w) = watch else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    drop(
+        w.async_io(Interest::WRITABLE, || {
+            if is_peer_hangup(w.as_fd()) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        })
+        .await,
+    );
+}
+
+fn make_dump_gate(watch: Option<&Arc<UnixStream>>) -> Arc<DumpGate> {
+    match watch {
+        Some(w) => {
+            let probe = Arc::clone(w);
+            Arc::new(DumpGate::with_peer_probe(Arc::new(move || {
+                is_peer_hangup(probe.as_fd())
+            })))
+        }
+        None => Arc::new(DumpGate::new()),
+    }
+}
+
+/// Resolves once the peer can no longer receive bytes (`close`, `SHUT_RDWR`, or `SHUT_RD` even
+/// under full `SO_SNDBUF` reply backpressure) or server `shutdown` fires, without reading from
+/// `stream` or accumulating pipelined user bytes.
 ///
 /// A peer that sends a complete one-shot request and calls `shutdown(SHUT_WR)` keeps its read
 /// half open (`send(0)` succeeds), so this watcher stays pending and the reply is delivered.
-/// Watching a `CLOEXEC`-duplicated descriptor keeps readiness clearing isolated from the main
-/// connection's `UnixStream` and still observes `EPOLLHUP` even when unread pipelined bytes sit
-/// in the receive buffer.
-async fn peer_hangup(stream: &UnixStream, shutdown: &mut watch::Receiver<bool>) {
+/// Watching a `CLOEXEC`-duplicated descriptor observes `EPOLLHUP` immediately on full close while
+/// the bounded fallback probe detects silent-epoll `SHUT_RD` under reply backpressure (and under
+/// `EMFILE` when no duplicate fd can be opened).
+async fn peer_hangup(
+    stream: &UnixStream,
+    watch: Option<Arc<UnixStream>>,
+    shutdown: &mut watch::Receiver<bool>,
+) {
     if *shutdown.borrow() || is_peer_hangup(stream.as_fd()) {
         return;
     }
-    let Ok(watch) = open_hangup_watch(stream) else {
-        // Under fd exhaustion (`EMFILE`), avoid discarding half-closed peers; wait for shutdown
-        // and let the dump deadline bound the request.
-        match shutdown.changed().await {
-            Ok(()) | Err(_) => return,
+    let mut probe_tick = tokio::time::interval(PEER_HANGUP_PROBE_INTERVAL);
+    probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    probe_tick.tick().await;
+    let writable = watch_writable(watch.as_deref());
+    tokio::pin!(writable);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            () = &mut writable => return,
+            _ = probe_tick.tick() => {
+                if is_peer_hangup(stream.as_fd()) {
+                    return;
+                }
+            }
         }
-    };
-    let probe = watch.async_io(Interest::WRITABLE, || {
-        if is_peer_hangup(watch.as_fd()) {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::WouldBlock.into())
-        }
-    });
-    tokio::select! {
-        _ = shutdown.changed() => {}
-        _ = probe => {}
+    }
+}
+
+async fn wait_peer_gone(
+    peer: Option<(&UnixStream, &mut watch::Receiver<bool>)>,
+    watch: Option<Arc<UnixStream>>,
+) {
+    match peer {
+        Some((stream, shutdown)) => peer_hangup(stream, watch, shutdown).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -450,14 +510,14 @@ impl<B: Backend> Server<B> {
                     Ok(Some(f)) => {
                         started = None;
                         let reply = self
-                            .handle_with_peer(uid, &f, &mut mailbox, peer_hangup(wr.as_ref(), &mut shutdown))
+                            .handle_with_peer(uid, &f, &mut mailbox, Some((wr.as_ref(), &mut shutdown)))
                             .await;
                         drop(f);
                         if reply.peer_closed {
                             drop(reply.dump_guard);
                             return Ok(());
                         }
-                        self.write_reply(&mut wr, reply).await?;
+                        self.write_reply(&mut wr, mailbox.as_deref(), reply).await?;
                         if buf.capacity() > BIG_FRAME && buf.len() < 4096 {
                             buf = BytesMut::from(&buf[..]);
                         }
@@ -531,31 +591,84 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    async fn write_reply(&self, wr: &mut OwnedWriteHalf, reply: Reply) -> Result<(), String> {
+    async fn write_bounded(
+        &self,
+        wr: &mut OwnedWriteHalf,
+        payload: Vec<u8>,
+        deadline: Option<Instant>,
+        allow_nonblocking: bool,
+    ) -> Result<(), String> {
+        match deadline {
+            Some(dl) => match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => {
+                    self.write_with_timeout(wr, payload, rem.min(self.cfg.write_timeout))
+                        .await
+                }
+                // Budget already elapsed: for a small error/control frame (`allow_nonblocking`),
+                // allow a single non-blocking write so healthy peers still receive per-set timeout
+                // errors without tearing down control, while stalled peers never get a fresh timeout.
+                _ if allow_nonblocking => self.try_write_nonblocking(wr, payload),
+                _ => Err("dump response write deadline exceeded".into()),
+            },
+            None => self.write(wr, payload).await,
+        }
+    }
+
+    async fn flush_repaired_before_dump(
+        &self,
+        wr: &mut OwnedWriteHalf,
+        mailbox: Option<&Mailbox>,
+        deadline: Option<Instant>,
+        allow_nonblocking: bool,
+    ) -> Result<(), String> {
+        if let Some(repaired) = mailbox.and_then(Mailbox::take_repaired) {
+            self.write_bounded(
+                wr,
+                frame(kind::RULES_REPAIRED, None, &repaired),
+                deadline,
+                allow_nonblocking,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn write_reply(
+        &self,
+        wr: &mut OwnedWriteHalf,
+        mailbox: Option<&Mailbox>,
+        reply: Reply,
+    ) -> Result<(), String> {
         let Reply {
-            payload,
+            mut payload,
             write_deadline,
-            dump_guard,
+            mut dump_guard,
+            dump_order,
             peer_closed,
         } = reply;
         if peer_closed {
             drop(dump_guard);
             return Ok(());
         }
-        let res = match write_deadline {
-            Some(dl) => match dl.checked_duration_since(Instant::now()) {
-                Some(rem) if !rem.is_zero() => {
-                    self.write_with_timeout(wr, payload, rem.min(self.cfg.write_timeout))
-                        .await
-                }
-                // Budget already elapsed: for a small error reply (`dump_guard.is_none()`), allow
-                // a single non-blocking write so healthy peers still receive per-set timeout errors
-                // without tearing down control, while stalled peers never get a new write timeout.
-                _ if dump_guard.is_none() => self.try_write_nonblocking(wr, payload),
-                _ => Err("dump response write deadline exceeded".into()),
-            },
-            None => self.write(wr, payload).await,
-        };
+        if let Some(order) = dump_order {
+            self.flush_repaired_before_dump(wr, mailbox, write_deadline, dump_guard.is_none())
+                .await?;
+            if let Some((set, inc)) = order.set_inc
+                && self.shared.set_incarnation(set) != inc
+            {
+                drop(dump_guard.take());
+                self.flush_repaired_before_dump(wr, mailbox, write_deadline, true)
+                    .await?;
+                payload = err_frame(
+                    order.req_id,
+                    error_code::CURSOR_EXPIRED,
+                    "set recreated during dump; restart the dump",
+                );
+            }
+        }
+        let res = self
+            .write_bounded(wr, payload, write_deadline, dump_guard.is_none())
+            .await;
         match res {
             Ok(()) => {
                 if let Some(g) = dump_guard {
@@ -620,21 +733,23 @@ impl<B: Backend> Server<B> {
         &self,
         id: Option<u64>,
         req: DumpRequest,
-        peer_gone: impl std::future::Future<Output = ()>,
+        peer: Option<(&UnixStream, &mut watch::Receiver<bool>)>,
     ) -> Reply {
         let budget = self.cfg.dump_timeout;
         let wall_deadline = Instant::now() + budget;
         let mono_deadline = self.b.mono().saturating_add(budget);
-        let gate = Arc::new(DumpGate::new());
+        let timed_set = sets::TIMED.iter().copied().find(|s| *s == req.set);
+        let watch = peer.as_ref().and_then(|(s, _)| open_hangup_watch(s).ok());
+        let gate = make_dump_gate(watch.as_ref());
         let guard = DumpReplyGuard::new(Arc::clone(&gate), Arc::clone(&self.dumps));
         let gate_worker = Arc::clone(&gate);
-        let (b, store) = (self.b.clone(), self.dumps.clone());
+        let (b, shared, store) = (self.b.clone(), self.shared.clone(), self.dumps.clone());
         let task = tokio::task::spawn_blocking(move || {
-            dump::page_before_gated(&store, &*b, &req, Some(mono_deadline), &gate_worker)
+            dump::page_before_gated_shared(&store, &*b, &shared, &req, Some(mono_deadline), &gate_worker)
         });
         let outcome = tokio::select! {
             res = timeout_at(wall_deadline, task) => Some(res),
-            () = peer_gone => None,
+            () = wait_peer_gone(peer, watch) => None,
         };
         let Some(outcome) = outcome else {
             drop(guard);
@@ -642,44 +757,51 @@ impl<B: Backend> Server<B> {
         };
         match outcome {
             Ok(Ok(Ok(r))) if Instant::now() < wall_deadline => {
+                let set_inc = timed_set.zip(r.set_incarnation);
                 let payload = frame(kind::DUMP, id, &r);
                 if Instant::now() < wall_deadline {
                     Reply {
                         payload,
                         write_deadline: Some(wall_deadline),
                         dump_guard: Some(guard),
+                        dump_order: Some(DumpReplyOrder { req_id: id, set_inc }),
                         peer_closed: false,
                     }
                 } else {
                     drop(guard);
-                    Reply::deadline(
+                    Reply::dump_error(
                         err_frame(id, error_code::INTERNAL, "dump request timed out"),
                         wall_deadline,
+                        id,
                     )
                 }
             }
             Ok(Ok(Ok(_))) | Err(_) => {
                 drop(guard);
-                Reply::deadline(
+                Reply::dump_error(
                     err_frame(id, error_code::INTERNAL, "dump request timed out"),
                     wall_deadline,
+                    id,
                 )
             }
             Ok(Ok(Err(e))) => {
                 drop(guard);
-                Reply::deadline(frame(kind::ERROR, id, &e), wall_deadline)
+                Reply::dump_error(frame(kind::ERROR, id, &e), wall_deadline, id)
             }
             Ok(Err(_)) => {
                 drop(guard);
-                Reply::deadline(err_frame(id, error_code::INTERNAL, "dump failed"), wall_deadline)
+                Reply::dump_error(
+                    err_frame(id, error_code::INTERNAL, "dump failed"),
+                    wall_deadline,
+                    id,
+                )
             }
         }
     }
 
     #[cfg(test)]
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Reply {
-        self.handle_with_peer(uid, f, mailbox, std::future::pending())
-            .await
+        self.handle_with_peer(uid, f, mailbox, None).await
     }
 
     async fn handle_with_peer(
@@ -687,7 +809,7 @@ impl<B: Backend> Server<B> {
         uid: u32,
         f: &[u8],
         mailbox: &mut Option<Arc<Mailbox>>,
-        peer_gone: impl std::future::Future<Output = ()>,
+        peer: Option<(&UnixStream, &mut watch::Receiver<bool>)>,
     ) -> Reply {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
@@ -718,6 +840,7 @@ impl<B: Backend> Server<B> {
                         interfaces: s.interfaces,
                         rules_ok: s.rules_ok,
                         conditions: s.conditions,
+                        set_incarnations: self.shared.all_set_incarnations(),
                     },
                 ))
             }
@@ -759,7 +882,7 @@ impl<B: Backend> Server<B> {
                 self.fast_call(id, kind::DELETE, |tx| Job::Delete(req.entries, tx))
                     .await,
             ),
-            Request::Dump(req) => self.dump_call(id, req, peer_gone).await,
+            Request::Dump(req) => self.dump_call(id, req, peer).await,
             Request::Status => {
                 let s = self.shared.snapshot();
                 let (rejects, mon_rejects) = self
@@ -1178,5 +1301,80 @@ mod apply_tests {
             .expect("dump invalid error must propagate original wall_deadline");
         assert!(dl2 <= before2 + Duration::from_millis(400));
         assert!(r_inv.dump_guard.is_none());
+    }
+
+    #[tokio::test]
+    async fn peer_hangup_detects_read_half_close_under_full_reply_backpressure_but_keeps_write_half_close() {
+        let fill_send_buf = |sock: &UnixStream| {
+            let chunk = [0x55u8; 8192];
+            let mut total = 0usize;
+            while total < 16 << 20 {
+                match sock.try_write(&chunk) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected write error filling SO_SNDBUF: {e}"),
+                }
+            }
+            assert!(total > 0, "must saturate server send buffer");
+        };
+
+        // Case 1: Full SO_SNDBUF reply backpressure + peer `SHUT_RD` (write-half stays open).
+        // On Linux `AF_UNIX`, `unix_poll` emits no `EPOLLOUT`/`EPOLLHUP` here, yet `peer_hangup`
+        // and the `DumpGate` probe must both detect inability to receive promptly.
+        let (srv, cli) = UnixStream::pair().unwrap();
+        fill_send_buf(&srv);
+        let watch = open_hangup_watch(&srv).ok();
+        let gate = make_dump_gate(watch.as_ref());
+        assert!(!gate.is_cancelled());
+
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let hangup_task = tokio::spawn(async move {
+            peer_hangup(&srv, watch, &mut stop_rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !hangup_task.is_finished(),
+            "alive backpressured peer must not trigger hangup"
+        );
+
+        rustix::net::shutdown(&cli, rustix::net::Shutdown::Read).unwrap();
+        assert!(
+            gate.is_cancelled(),
+            "synchronous DumpGate probe must immediately detect SHUT_RD under backpressure"
+        );
+        timeout(Duration::from_millis(250), hangup_task)
+            .await
+            .expect("peer_hangup must resolve promptly on SHUT_RD under reply backpressure")
+            .unwrap();
+        drop(cli);
+
+        // Case 2: Full SO_SNDBUF reply backpressure + healthy peer `SHUT_WR` (read-half stays open).
+        // Neither `peer_hangup` nor `DumpGate` may falsely cancel a healthy one-shot client.
+        let (srv2, cli2) = UnixStream::pair().unwrap();
+        fill_send_buf(&srv2);
+        let watch2 = open_hangup_watch(&srv2).ok();
+        let gate2 = make_dump_gate(watch2.as_ref());
+        let (stop_tx2, mut stop_rx2) = watch::channel(false);
+        let hangup_task2 = tokio::spawn(async move {
+            peer_hangup(&srv2, watch2, &mut stop_rx2).await;
+        });
+
+        rustix::net::shutdown(&cli2, rustix::net::Shutdown::Write).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !gate2.is_cancelled(),
+            "healthy SHUT_WR under backpressure must not trip DumpGate probe"
+        );
+        assert!(
+            !hangup_task2.is_finished(),
+            "healthy SHUT_WR under backpressure must not trip peer_hangup"
+        );
+        stop_tx2.send(true).unwrap();
+        timeout(Duration::from_millis(250), hangup_task2)
+            .await
+            .expect("server shutdown must still wake peer_hangup")
+            .unwrap();
+        drop(cli2);
     }
 }

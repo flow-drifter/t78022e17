@@ -17,8 +17,8 @@
 //! `/128`) are deleted on the way.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use picket_api::helper::{
@@ -27,6 +27,7 @@ use picket_api::helper::{
 
 use crate::backend::{Backend, SetOp};
 use crate::ipset::{Elem, IpsetError};
+use crate::shared::Shared;
 
 pub const MAX_SNAPSHOTS: usize = 2;
 pub const CURSOR_TTL: Duration = Duration::from_secs(120);
@@ -217,6 +218,7 @@ impl ExpiryIndex {
 struct Snap {
     id: u64,
     set: &'static str,
+    incarnation: u64,
     used: Duration,
     rows: Rows,
     expiry: ExpiryIndex,
@@ -274,15 +276,15 @@ impl Drop for Listing<'_> {
 
 /// Takes a slot for a new listing: expired copies go, then the least recently used kept ones
 /// until there is room; with every slot holding a listing in progress, `busy`. Checks `deadline`
-/// and `cancelled` under the store lock before evicting kept snapshots or reserving a slot.
+/// and `cancelled` (including peer hangup probe) under the store lock before evicting kept
+/// snapshots or reserving a slot.
 fn reserve<'a, B: Backend + ?Sized>(
     store: &'a Mutex<DumpStore>,
     b: &B,
-    deadline: Option<Duration>,
-    cancelled: Option<&AtomicBool>,
+    ctl: DumpCtl<'_>,
 ) -> Result<Listing<'a>, HelperError> {
     let mut st = lock(store);
-    if stop_requested(b, deadline, cancelled) {
+    if ctl.stopped(b) {
         return Err(deadline_exceeded_error());
     }
     let now = b.mono();
@@ -340,11 +342,15 @@ pub const DUMP_REQUEST_BUDGET: Duration = Duration::from_secs(8);
 ///
 /// Both cancellation checks at publication and cursor rollback run under the [`DumpStore`] mutex,
 /// eliminating any TOCTOU window between caller timeout/disconnect and snapshot publication.
+/// An optional synchronous peer-hangup probe detects read-half closes (`SHUT_RD`) even under
+/// full Unix-socket reply backpressure before foreign-member cleanup or cursor publication runs.
 #[derive(Default)]
 pub struct DumpGate {
     cancelled: AtomicBool,
     /// Snapshot ID published to `DumpStore` by this request (`0` = none published).
     published_id: AtomicU64,
+    /// Optional non-blocking peer-hangup probe (e.g. zero-byte `send` on a dup'd socket fd).
+    peer_gone: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl DumpGate {
@@ -352,8 +358,29 @@ impl DumpGate {
         Self::default()
     }
 
+    pub fn with_peer_probe(peer_gone: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            published_id: AtomicU64::new(0),
+            peer_gone: Some(peer_gone),
+        }
+    }
+
     pub fn flag(&self) -> &AtomicBool {
         &self.cancelled
+    }
+
+    /// Returns `true` if cancellation was already requested or the peer probe reports hangup
+    /// (latching `cancelled = true` so inner backend calls observe cancellation too).
+    pub fn is_cancelled(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.peer_gone.as_ref().is_some_and(|probe| probe()) {
+            self.cancelled.store(true, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     /// Atomically marks the dump cancelled under `store`'s lock and removes any snapshot cursor
@@ -393,6 +420,17 @@ fn deadline_exceeded_error() -> HelperError {
         code: error_code::INTERNAL.into(),
         message: "dump request deadline exceeded".into(),
     }
+}
+
+fn set_recreated_error() -> HelperError {
+    HelperError {
+        code: error_code::CURSOR_EXPIRED.into(),
+        message: "set recreated during dump; restart the dump".into(),
+    }
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 struct ForeignCleanup {
@@ -485,13 +523,12 @@ fn cleanup_foreign<B: Backend + ?Sized>(
     set: &'static str,
     foreign: Vec<Elem>,
     foreign_over: usize,
-    deadline: Option<Duration>,
-    cancelled: Option<&AtomicBool>,
+    ctl: DumpCtl<'_>,
 ) -> Result<(), HelperError> {
     if foreign.is_empty() {
         return Ok(());
     }
-    if stop_requested(b, deadline, cancelled) {
+    if ctl.stopped(b) {
         return Err(deadline_exceeded_error());
     }
     let ops: Vec<SetOp> = foreign
@@ -504,8 +541,8 @@ fn cleanup_foreign<B: Backend + ?Sized>(
         .collect();
     let cleanup = delete_foreign_with(
         ops,
-        || stop_requested(b, deadline, cancelled),
-        |batch| b.ipset_del_ctl_before(batch, deadline, cancelled),
+        || ctl.stopped(b),
+        |batch| b.ipset_del_ctl_before(batch, ctl.deadline, ctl.cancelled),
     );
     if cleanup.failed > 0 {
         let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
@@ -520,8 +557,8 @@ fn cleanup_foreign<B: Backend + ?Sized>(
         // A deletion can race with set replacement. Only a fresh header within the request
         // deadline can confirm absence.
         let code = if cleanup.only_missing_set
-            && !stop_requested(b, deadline, cancelled)
-            && matches!(b.ipset_header_before(set, deadline, cancelled), Ok(None))
+            && !ctl.stopped(b)
+            && matches!(b.ipset_header_before(set, ctl.deadline, ctl.cancelled), Ok(None))
         {
             error_code::NO_SET
         } else {
@@ -565,6 +602,53 @@ pub fn is_host_member(e: &Elem) -> bool {
     host(&e.ip, e.cidr) && e.ip2.as_ref().is_none_or(|ip2| host(ip2, e.cidr2))
 }
 
+struct ListAcc {
+    rows: Rows,
+    expiry: ExpiryIndex,
+    cap: usize,
+    over: usize,
+    foreign: Vec<Elem>,
+    foreign_over: usize,
+}
+
+impl ListAcc {
+    fn record(&mut self, m: crate::ipset::Member, obs: Duration) {
+        if !is_host_member(&m.elem) {
+            if self.foreign.len() < MAX_FOREIGN {
+                self.foreign.push(m.elem);
+            } else {
+                self.foreign_over += 1;
+            }
+            return;
+        }
+        if self.rows.len() >= self.cap {
+            self.over += 1;
+            return;
+        }
+        let t = m.timeout.unwrap_or(0);
+        let row_idx = self.rows.len();
+        match (&mut self.rows, m.elem.ip, m.elem.ip2) {
+            (Rows::V4Pair(v), IpAddr::V4(s), Some(IpAddr::V4(d))) => {
+                let stored = self.expiry.encode(row_idx, t, obs);
+                push(v, (s.octets(), d.octets(), stored), self.cap);
+            }
+            (Rows::V6Pair(v), IpAddr::V6(s), Some(IpAddr::V6(d))) => {
+                let stored = self.expiry.encode(row_idx, t, obs);
+                push(v, (s.octets(), d.octets(), stored), self.cap);
+            }
+            (Rows::V4(v), IpAddr::V4(d), None) => {
+                let stored = self.expiry.encode(row_idx, t, obs);
+                push(v, (d.octets(), stored), self.cap);
+            }
+            (Rows::V6(v), IpAddr::V6(d), None) => {
+                let stored = self.expiry.encode(row_idx, t, obs);
+                push(v, (d.octets(), stored), self.cap);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Lists `set` from the kernel into compact rows, encoding each row's exact expiry from the
 /// observation timestamp captured when its kernel reply datagram was received (before user-space
 /// decode and callback fan-out) so delays before receipt (header reads, kernel/network wait) never
@@ -575,19 +659,19 @@ pub fn is_host_member(e: &Elem) -> bool {
 fn take_with_deadline<B: Backend + ?Sized>(
     b: &B,
     set: &'static str,
-    deadline: Option<Duration>,
-    cancelled: Option<&AtomicBool>,
+    inc_before: u64,
+    ctl: DumpCtl<'_>,
 ) -> Result<(Rows, ExpiryIndex), HelperError> {
-    if stop_requested(b, deadline, cancelled) {
+    if ctl.stopped(b) {
         return Err(deadline_exceeded_error());
     }
     let cap = sets::MAXELEM as usize;
     // Sized from the header (expired entries not yet collected included), so the copy isn't
     // built by doubling; a failed header read just starts small unless the request deadline
     // already elapsed or cancellation fired.
-    let expect = match b.ipset_header_before(set, deadline, cancelled) {
+    let expect = match b.ipset_header_before(set, ctl.deadline, ctl.cancelled) {
         Ok(Some(h)) => (h.elements.unwrap_or(0) as usize).min(cap),
-        Err(e) if stop_requested(b, deadline, cancelled) => {
+        Err(e) if ctl.stopped(b) => {
             return Err(HelperError {
                 code: error_code::INTERNAL.into(),
                 message: e.to_string(),
@@ -595,53 +679,24 @@ fn take_with_deadline<B: Backend + ?Sized>(
         }
         _ => 0,
     };
-    if stop_requested(b, deadline, cancelled) {
+    if ctl.stopped(b) {
         return Err(deadline_exceeded_error());
     }
-    let mut rows = Rows::new(set, expect);
-    let mut expiry = ExpiryIndex::new();
-    let mut over = 0usize;
-    let mut foreign: Vec<Elem> = Vec::new();
-    let mut foreign_over = 0usize;
-    let res = b.ipset_list_observed_before(set, deadline, cancelled, &mut |m, obs| {
-        if !is_host_member(&m.elem) {
-            if foreign.len() < MAX_FOREIGN {
-                foreign.push(m.elem);
-            } else {
-                foreign_over += 1;
-            }
-            return;
-        }
-        if rows.len() >= cap {
-            over += 1;
-            return;
-        }
-        let t = m.timeout.unwrap_or(0);
-        let row_idx = rows.len();
-        match (&mut rows, m.elem.ip, m.elem.ip2) {
-            (Rows::V4Pair(v), IpAddr::V4(s), Some(IpAddr::V4(d))) => {
-                let stored = expiry.encode(row_idx, t, obs);
-                push(v, (s.octets(), d.octets(), stored), cap);
-            }
-            (Rows::V6Pair(v), IpAddr::V6(s), Some(IpAddr::V6(d))) => {
-                let stored = expiry.encode(row_idx, t, obs);
-                push(v, (s.octets(), d.octets(), stored), cap);
-            }
-            (Rows::V4(v), IpAddr::V4(d), None) => {
-                let stored = expiry.encode(row_idx, t, obs);
-                push(v, (d.octets(), stored), cap);
-            }
-            (Rows::V6(v), IpAddr::V6(d), None) => {
-                let stored = expiry.encode(row_idx, t, obs);
-                push(v, (d.octets(), stored), cap);
-            }
-            _ => {}
-        }
+    let mut acc = ListAcc {
+        rows: Rows::new(set, expect),
+        expiry: ExpiryIndex::new(),
+        cap,
+        over: 0,
+        foreign: Vec::new(),
+        foreign_over: 0,
+    };
+    let res = b.ipset_list_observed_before(set, ctl.deadline, ctl.cancelled, &mut |m, obs| {
+        acc.record(m, obs);
     });
-    if over > 0 {
+    if acc.over > 0 {
         tracing::warn!(
             set,
-            over,
+            over = acc.over,
             "dump: set holds more entries than maxelem; the rest are left out"
         );
     }
@@ -660,8 +715,11 @@ fn take_with_deadline<B: Backend + ?Sized>(
             });
         }
     }
-    cleanup_foreign(b, set, foreign, foreign_over, deadline, cancelled)?;
-    Ok((rows, expiry))
+    if ctl.recreated(set, inc_before) {
+        return Err(set_recreated_error());
+    }
+    cleanup_foreign(b, set, acc.foreign, acc.foreign_over, ctl)?;
+    Ok((acc.rows, acc.expiry))
 }
 
 fn parse_cursor(c: &str) -> Option<(u64, usize)> {
@@ -698,16 +756,40 @@ fn slice_rows(
     (entries, i)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct DumpCtl<'a> {
     deadline: Option<Duration>,
     cancelled: Option<&'a AtomicBool>,
     gate: Option<&'a DumpGate>,
+    shared: Option<&'a Shared>,
 }
 
 impl<'a> DumpCtl<'a> {
     fn stopped<B: Backend + ?Sized>(&self, b: &B) -> bool {
-        stop_requested(b, self.deadline, self.cancelled)
+        self.gate.is_some_and(DumpGate::is_cancelled) || stop_requested(b, self.deadline, self.cancelled)
+    }
+
+    fn incarnation(&self, set: &'static str) -> u64 {
+        self.shared.map_or(1, |s| s.set_incarnation(set))
+    }
+
+    fn recreated(&self, set: &'static str, expected: u64) -> bool {
+        self.incarnation(set) != expected
+    }
+
+    fn check_page<B: Backend + ?Sized>(
+        &self,
+        b: &B,
+        set: &'static str,
+        expected_inc: u64,
+    ) -> Result<(), HelperError> {
+        if self.stopped(b) {
+            return Err(deadline_exceeded_error());
+        }
+        if self.recreated(set, expected_inc) {
+            return Err(set_recreated_error());
+        }
+        Ok(())
     }
 }
 
@@ -727,6 +809,7 @@ pub fn page<B: Backend + ?Sized>(
             deadline: Some(deadline),
             cancelled: None,
             gate: None,
+            shared: None,
         },
     )
 }
@@ -748,6 +831,7 @@ pub fn page_before<B: Backend + ?Sized>(
             deadline,
             cancelled,
             gate: None,
+            shared: None,
         },
     )
 }
@@ -770,6 +854,29 @@ pub fn page_before_gated<B: Backend + ?Sized>(
             deadline,
             cancelled: Some(gate.flag()),
             gate: Some(gate),
+            shared: None,
+        },
+    )
+}
+
+/// Serves one `dump` page bound to [`Shared`]'s timed-set incarnation counters and a [`DumpGate`].
+pub fn page_before_gated_shared<B: Backend + ?Sized>(
+    store: &Mutex<DumpStore>,
+    b: &B,
+    shared: &Shared,
+    req: &DumpRequest,
+    deadline: Option<Duration>,
+    gate: &DumpGate,
+) -> Result<DumpResponse, HelperError> {
+    page_before_inner(
+        store,
+        b,
+        req,
+        DumpCtl {
+            deadline,
+            cancelled: Some(gate.flag()),
+            gate: Some(gate),
+            shared: Some(shared),
         },
     )
 }
@@ -781,22 +888,23 @@ fn page_first_inner<B: Backend + ?Sized>(
     limit: usize,
     ctl: DumpCtl<'_>,
 ) -> Result<DumpResponse, HelperError> {
+    let inc_before = ctl.incarnation(set);
     // The slot is taken before the listing, so copies being built count too.
-    let slot = reserve(store, b, ctl.deadline, ctl.cancelled)?;
-    let (rows, expiry) = take_with_deadline(b, set, ctl.deadline, ctl.cancelled)?;
+    let slot = reserve(store, b, ctl)?;
+    let (rows, expiry) = take_with_deadline(b, set, inc_before, ctl)?;
 
-    // Acquire the store lock before slicing and publishing so a concurrent caller timeout or
-    // `DumpGate::cancel_and_release` serializes with publication and page slicing.
+    // Acquire the store lock before slicing and publishing so a concurrent caller timeout,
+    // set recreation, or `DumpGate::cancel_and_release` serializes with publication and slicing.
     let mut st = lock(store);
-    if ctl.stopped(b) {
+    if let Err(e) = ctl.check_page(b, set, inc_before) {
         slot.release(&mut st);
-        return Err(deadline_exceeded_error());
+        return Err(e);
     }
     let now = b.mono();
     let (entries, next_off) = slice_rows(&rows, &expiry, 0, limit, now);
-    if ctl.stopped(b) {
+    if let Err(e) = ctl.check_page(b, set, inc_before) {
         slot.release(&mut st);
-        return Err(deadline_exceeded_error());
+        return Err(e);
     }
     let next_cursor = if next_off < rows.len() {
         slot.into_kept(&mut st);
@@ -810,6 +918,7 @@ fn page_first_inner<B: Backend + ?Sized>(
         st.snaps.push(Snap {
             id,
             set,
+            incarnation: inc_before,
             used: now,
             rows,
             expiry,
@@ -823,7 +932,12 @@ fn page_first_inner<B: Backend + ?Sized>(
         slot.release(&mut st);
         None
     };
-    Ok(DumpResponse { entries, next_cursor })
+    Ok(DumpResponse {
+        entries,
+        next_cursor,
+        sampled_at_ms: Some(duration_ms(now)),
+        set_incarnation: Some(inc_before),
+    })
 }
 
 fn page_cursor_inner<B: Backend + ?Sized>(
@@ -855,13 +969,18 @@ fn page_cursor_inner<B: Backend + ?Sized>(
             message: "dump cursor response still in flight; retry".into(),
         });
     }
+    let snap_inc = st.snaps[pos].incarnation;
+    if ctl.recreated(set, snap_inc) {
+        st.snaps.remove(pos);
+        return Err(set_recreated_error());
+    }
     let (entries, next_off) = {
         let snap = &st.snaps[pos];
         slice_rows(&snap.rows, &snap.expiry, off, limit, now)
     };
-    if ctl.stopped(b) {
+    if let Err(e) = ctl.check_page(b, set, snap_inc) {
         st.snaps.remove(pos);
-        return Err(deadline_exceeded_error());
+        return Err(e);
     }
     let snap_len = st.snaps[pos].rows.len();
     st.snaps[pos].used = now;
@@ -875,7 +994,12 @@ fn page_cursor_inner<B: Backend + ?Sized>(
         st.snaps.remove(pos);
         None
     };
-    Ok(DumpResponse { entries, next_cursor })
+    Ok(DumpResponse {
+        entries,
+        next_cursor,
+        sampled_at_ms: Some(duration_ms(now)),
+        set_incarnation: Some(snap_inc),
+    })
 }
 
 fn page_before_inner<B: Backend + ?Sized>(
@@ -1117,7 +1241,7 @@ mod tests {
         let b = setup(10);
         let store = Mutex::new(DumpStore::default());
         let held: Vec<_> = (0..MAX_SNAPSHOTS)
-            .map(|_| reserve(&store, &b, None, None).unwrap())
+            .map(|_| reserve(&store, &b, DumpCtl::default()).unwrap())
             .collect();
         assert_eq!(page(&store, &b, &req(None, 2)).unwrap_err().code, "busy");
         drop(held);
@@ -2664,5 +2788,115 @@ mod tests {
             page(&store, &b, &req(p2_pinned.next_cursor, 2)).unwrap_err().code,
             error_code::CURSOR_EXPIRED
         );
+    }
+
+    #[test]
+    fn incarnation_binding_and_peer_probe_gate_fail_closed() {
+        let add_foreign = |b: &FakeBackend, n: u32| {
+            let ops: Vec<SetOp> = (0..n)
+                .map(|i| SetOp {
+                    set: "picket4",
+                    elem: Elem {
+                        ip: Ipv4Addr::new(10, 210, (i / 256) as u8, (i % 256) as u8).into(),
+                        cidr: Some(24),
+                        ip2: Some(Ipv4Addr::new(1, 1, 1, 1).into()),
+                        cidr2: Some(32),
+                    },
+                    timeout: Some(100),
+                })
+                .collect();
+            assert!(b.ipset_add(&ops).iter().all(Result::is_ok));
+        };
+
+        // 1. Set incarnation bumped during listing rejects first page with CURSOR_EXPIRED,
+        //    skips foreign cleanup, and leaks no snapshot or listing slot.
+        let b = setup(6);
+        b.advance(Duration::from_millis(2_500));
+        add_foreign(&b, 3);
+        let shared = Shared::new();
+        let shared_hook = Arc::clone(&shared);
+        {
+            let mut st = b.st();
+            st.ctl_log = Some(Vec::new());
+            st.on_list_after = Some(Box::new(move |_| {
+                shared_hook.bump_set_incarnation(sets::PICKET4);
+                shared_hook.bump_set_incarnation(sets::PICKET4);
+            }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err =
+            page_before_gated_shared(&store, &b, &shared, &req(None, 2), Some(deadline), &gate).unwrap_err();
+        assert_eq!(err.code, error_code::CURSOR_EXPIRED);
+        assert!(
+            b.st().ctl_log.as_ref().unwrap().is_empty(),
+            "recreated set during listing must skip foreign cleanup on the new incarnation"
+        );
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // 2. Successful Page 1 carries exact `sampled_at_ms` and `set_incarnation`, and an
+        //    incarnation bump before Page 2 evicts the stale cursor with CURSOR_EXPIRED.
+        let b = setup(6);
+        b.advance(Duration::from_millis(1_250));
+        let shared = Shared::new();
+        let expected_inc = shared.bump_set_incarnation(sets::PICKET4);
+        let store = Mutex::new(DumpStore::default());
+        let gate1 = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let p1 =
+            page_before_gated_shared(&store, &b, &shared, &req(None, 2), Some(deadline), &gate1).unwrap();
+        assert_eq!(p1.sampled_at_ms, Some(duration_ms(b.mono())));
+        assert_eq!(p1.set_incarnation, Some(expected_inc));
+        assert!(p1.next_cursor.is_some());
+        gate1.commit(&store);
+
+        shared.bump_set_incarnation(sets::PICKET4);
+        let gate2 = DumpGate::new();
+        let p2_err = page_before_gated_shared(
+            &store,
+            &b,
+            &shared,
+            &req(p1.next_cursor, 2),
+            Some(deadline),
+            &gate2,
+        )
+        .unwrap_err();
+        assert_eq!(p2_err.code, error_code::CURSOR_EXPIRED);
+        assert!(
+            store.lock().unwrap().snaps.is_empty(),
+            "stale cursor must be evicted when set incarnation advances"
+        );
+
+        // 3. Synchronous peer-hangup probe on DumpGate cancels before cleanup_foreign runs
+        //    even if `cancelled` was not set externally (models silent-epoll SHUT_RD).
+        let b = setup(3);
+        add_foreign(&b, 4);
+        let peer_gone = Arc::new(AtomicBool::new(false));
+        let probe_flag = Arc::clone(&peer_gone);
+        let gate = DumpGate::with_peer_probe(Arc::new(move || probe_flag.load(Ordering::Acquire)));
+        let hook_flag = Arc::clone(&peer_gone);
+        {
+            let mut st = b.st();
+            st.ctl_log = Some(Vec::new());
+            st.on_list_after = Some(Box::new(move |_| {
+                hook_flag.store(true, Ordering::Release);
+            }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let shared = Shared::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err =
+            page_before_gated_shared(&store, &b, &shared, &req(None, 10), Some(deadline), &gate).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert!(gate.flag().load(Ordering::Acquire));
+        assert!(
+            b.st().ctl_log.as_ref().unwrap().is_empty(),
+            "peer hangup probe must abort before cleanup_foreign"
+        );
+        assert_eq!(b.members("picket4").len(), 3 + 4);
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
     }
 }

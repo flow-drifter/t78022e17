@@ -2,6 +2,7 @@
 //! (`tokio-util` `LengthDelimitedCodec`, 1 MiB maximum on both sides), each
 //! `{type, id?, data}`. A response repeats its request's `id`; events have none.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,10 @@ pub struct HelloResponse {
     /// As in [`ApplyResponse::rules_ok`].
     pub rules_ok: bool,
     pub conditions: Conditions,
+    /// Per-timed-set monotonic incarnation counters (`set_name -> incarnation >= 1`) in this
+    /// helper instance, bound to `dump` responses and `rules_repaired` events.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_incarnations: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +225,14 @@ pub struct DumpResponse {
     pub entries: Vec<DumpEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// Helper-side `CLOCK_MONOTONIC` timestamp (milliseconds) when this page's `timeout_s` values
+    /// were sampled/aged, allowing the edge to anchor finite deadlines in the shared host clock
+    /// domain across transport delays and helper restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at_ms: Option<u64>,
+    /// Monotonic incarnation of the dumped timed set in this helper instance at capture time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_incarnation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +328,9 @@ pub struct RulesRepaired {
     /// in place (the largest among them).
     pub gap_ms: u64,
     pub recreated_sets: Vec<String>,
+    /// Post-recreation incarnation per recreated timed set (`set_name -> incarnation >= 1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_incarnations: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
