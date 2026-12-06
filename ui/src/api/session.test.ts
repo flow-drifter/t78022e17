@@ -233,6 +233,15 @@ describe("cookie changes", () => {
 });
 
 describe("what core tells of the session", () => {
+  it("preserves the known session after an unreadable reconnect answer", async () => {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    core = () => ({ view: "<html>unavailable</html>" });
+    await expect(session.confirm()).resolves.toBe("unknown");
+    expect(session.isCurrent(before)).toBe(true);
+    expect(session.view()).toEqual(A);
+  });
+
   it("another session moves the cookie on from that view's request; the same one, or none, doesn't", () => {
     noteSessionView(A, session.mark());
     const sentBefore = session.mark();
@@ -247,10 +256,10 @@ describe("what core tells of the session", () => {
     expect(session.isCurrent(sentBefore)).toBe(false);
     noteSessionView({ ...A, user: "someone" }, session.mark());
     expect(session.generation()).toBe(g + 2);
-    // An answer that can't be read can't show the same session.
-    noteSessionView(null, session.mark());
-    expect(session.generation()).toBe(g + 3);
-    // Nothing to compare with: no move.
+    // Unreadable evidence leaves the last known identity in place.
+    expect(noteSessionView(null, session.mark())).toBe(false);
+    expect(session.generation()).toBe(g + 2);
+    expect(session.view()?.user).toBe("someone");
     noteSessionView(A, session.mark());
     expect(session.generation()).toBe(g + 3);
   });
@@ -350,51 +359,6 @@ describe("session reset", () => {
   });
 });
 
-describe("a page a 401 signed out", () => {
-  it("is signed in again when a request sent after that 401 shows another session (another tab's replacement)", () => {
-    noteSessionView(A, session.mark());
-    noteUnauthenticated("session_expired", session.mark());
-    expect(session.get()).toBe("expired");
-    noteSessionView(B, session.mark());
-    expect(session.get()).toBe("ok");
-  });
-
-  it("stays signed out when a request sent before the 401 arrived shows the same session (that 401 may be its end); a fresh one signs it in", () => {
-    noteSessionView(A, session.mark());
-    const refused = session.mark();
-    const later = session.mark();
-    noteUnauthenticated("session_expired", refused);
-    noteSessionView({ ...A, expires_at: "y" }, later);
-    expect(session.get()).toBe("expired");
-    // Sent after the 401 arrived: the session lives, whatever the 401 said.
-    noteSessionView({ ...A, expires_at: "z" }, session.mark());
-    expect(session.get()).toBe("ok");
-  });
-
-  it("stays signed out when the request that shows another session was sent before the 401's", () => {
-    noteSessionView(A, session.mark());
-    const before = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
-    noteSessionView(B, before);
-    expect(session.get()).toBe("expired");
-  });
-
-  it("stays signed out when it signed out deliberately, or knew no session to compare with", () => {
-    noteSessionView(A, session.mark());
-    session.set("signed_out");
-    noteSessionView(B, session.mark());
-    expect(session.get()).toBe("signed_out");
-    session.reset();
-    const refused = session.mark();
-    const later = session.mark();
-    noteUnauthenticated("session_expired", refused);
-    noteSessionView(B, later);
-    expect(session.get()).toBe("expired");
-    // A fresh read: the cookie the browser holds names a live session.
-    noteSessionView(B, session.mark());
-    expect(session.get()).toBe("ok");
-  });
-});
 
 describe("rechecks", () => {
   it("one asked for while a check is out, in any round, gets its own check: none is lost", async () => {
@@ -516,297 +480,6 @@ describe("a check's owner", () => {
   });
 });
 
-describe("the newest 401 that signed the page out", () => {
-  it("a second one, sent after a read that shows another session, keeps the page out whichever lands last", () => {
-    // The read lands last.
-    noteSessionView(A, session.mark());
-    noteUnauthenticated("session_expired", session.mark());
-    const read = session.mark();
-    const second = session.mark();
-    const sameAfter = session.mark();
-    noteUnauthenticated("session_expired", second);
-    noteSessionView(B, read);
-    expect(session.get()).toBe("expired");
-    // The delayed read identified the cookie already in use at the second 401; another read of
-    // it, sent before that 401 arrived, keeps the page out.
-    noteSessionView(B, sameAfter);
-    expect(session.get()).toBe("expired");
-
-    // The read lands first: the page is signed in again, then the second 401 signs it out again.
-    session.reset();
-    session.setConfirmer(() => Promise.resolve(core()));
-    noteSessionView(A, session.mark());
-    noteUnauthenticated("session_expired", session.mark());
-    const read2 = session.mark();
-    const second2 = session.mark();
-    const sameB = session.mark();
-    const otherC = session.mark();
-    noteSessionView(B, read2);
-    expect(session.get()).toBe("ok");
-    noteUnauthenticated("session_expired", second2);
-    expect(session.get()).toBe("expired");
-    // It concerned B: B again (sent before it arrived) keeps the page out, another session signs it in.
-    noteSessionView({ ...B, expires_at: "y" }, sameB);
-    expect(session.get()).toBe("expired");
-    noteSessionView({ ...B, created_at: "2026-11-24T04:00:00.000000Z" }, otherC);
-    expect(session.get()).toBe("ok");
-  });
-
-  it.each([true, false])("uses the session view from before the 401 when the startup reply arrives first: %s", (startupFirst) => {
-    const startup = session.mark();
-    const refused = session.mark();
-    const latest = session.mark();
-    noteUnauthenticated("session_expired", refused);
-    if (startupFirst) {
-      noteSessionView(A, startup);
-      noteSessionView(B, latest);
-    } else {
-      noteSessionView(B, latest);
-      expect(session.get()).toBe("expired");
-      expect(noteSessionView(A, startup)).toBe(false);
-    }
-    expect(session.view()).toEqual(B);
-    expect(session.get()).toBe("ok");
-  });
-
-  it("keeps the newest evidence about the session that got the 401", () => {
-    const oldest = session.mark();
-    noteSessionView(B, session.mark());
-    const refused = session.mark();
-    const later = session.mark();
-    noteUnauthenticated("session_expired", refused);
-    noteSessionView(B, later);
-    expect(noteSessionView(A, oldest)).toBe(false);
-    expect(session.view()).toEqual(B);
-    expect(session.get()).toBe("expired");
-  });
-
-  it("a late view from before a cookie change made here neither replaces the view held nor tells which session the 401 concerned", async () => {
-    noteSessionView(A, session.mark());
-    const beforeChange = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
-    expect(session.get()).toBe("expired");
-    await session.changeCookie(() => Promise.resolve());
-    expect(noteSessionView(B, beforeChange)).toBe(false);
-    expect(session.view()).toBeNull();
-    expect(session.get()).toBe("expired");
-    // A read sent after the change shows the new cookie works: that, not the late view, signs it in.
-    noteSessionView(A, session.mark());
-    expect(session.get()).toBe("ok");
-  });
-
-  it("a late view of the same session as a later one keeps the page out", () => {
-    const startup = session.mark();
-    const refused = session.mark();
-    const later = session.mark();
-    noteUnauthenticated("session_expired", refused);
-    noteSessionView(B, later);
-    expect(noteSessionView(B, startup)).toBe(false);
-    expect(session.get()).toBe("expired");
-  });
-
-  describe("a check sent before the 401 and a read sent after it, replying in either order", () => {
-    /** A held, then a check (p), the 401 (i) and a read (r), sent in that order; the 401 replies first. */
-    function sent() {
-      noteSessionView(A, session.mark());
-      const p = session.mark();
-      const i = session.mark();
-      const r = session.mark();
-      noteUnauthenticated("session_expired", i);
-      expect(session.get()).toBe("expired");
-      return { p, r };
-    }
-
-    it.each([
-      ["the check first", "p"],
-      ["the read first", "r"],
-    ])("both show B, so the 401 concerned B: the page stays out (%s)", (_, first) => {
-      const { p, r } = sent();
-      if (first === "p") {
-        noteSessionView(B, p);
-        noteSessionView(B, r);
-      } else {
-        noteSessionView(B, r);
-        noteSessionView(B, p);
-      }
-      expect(session.get()).toBe("expired");
-      expect(session.view()).toEqual(B);
-    });
-
-    it.each([
-      ["the check first", "p"],
-      ["the read first", "r"],
-    ])("the check shows C, the read B: B replaced the session the 401 concerned (%s)", (_, first) => {
-      const C = { ...A, created_at: "2026-11-24T03:00:00.000000Z" };
-      const { p, r } = sent();
-      if (first === "p") {
-        noteSessionView(C, p);
-        noteSessionView(B, r);
-      } else {
-        noteSessionView(B, r);
-        noteSessionView(C, p);
-      }
-      expect(session.get()).toBe("ok");
-      expect(session.view()).toEqual(B);
-    });
-
-    it("a sign-out made in between stays one", () => {
-      const { p, r } = sent();
-      noteSessionView(B, r);
-      expect(session.get()).toBe("ok");
-      session.set("signed_out");
-      noteSessionView(B, p);
-      expect(session.get()).toBe("signed_out");
-    });
-
-    it("a cookie change made here in between makes the check's reply moot", async () => {
-      const { p, r } = sent();
-      noteSessionView(B, r);
-      await session.changeCookie(() => Promise.resolve());
-      expect(noteSessionView(B, p)).toBe(false);
-      expect(session.get()).toBe("ok");
-    });
-
-    it("a successful read sent after receipt of the 401 settles the replacement", () => {
-      noteSessionView(A, session.mark());
-      const earlier = session.mark();
-      const refused = session.mark();
-      const concurrent = session.mark();
-      noteUnauthenticated("session_expired", refused);
-      noteSessionView(B, concurrent);
-      noteSessionView(B, session.mark());
-      noteSessionView(B, earlier);
-      expect(session.get()).toBe("ok");
-    });
-
-    it.each([
-      ["shows the same session: the page stays out, never having opened", B, "expired"],
-      ["shows another session: the page opens", { ...A, created_at: "2026-11-24T03:00:00.000000Z" }, "ok"],
-      ["gets no answer: the page opens", null, "ok"],
-    ])("an earlier read still out holds back the release until it settles; it %s", (_, shows, final) => {
-      noteSessionView(A, session.mark());
-      const p = session.mark();
-      const done = session.trackRead(p);
-      const i = session.mark();
-      const r = session.mark();
-      noteUnauthenticated("session_expired", i);
-      noteSessionView(B, r);
-      expect(session.get()).toBe("expired");
-      if (shows) noteSessionView(shows, p);
-      done();
-      expect(session.get()).toBe(final);
-      expect(session.pendingWaits().reads).toBe(0);
-    });
-
-    it("a read sent after the 401 arrived releases it at once, an earlier read still out or not", () => {
-      noteSessionView(A, session.mark());
-      const p = session.mark();
-      const done = session.trackRead(p);
-      noteUnauthenticated("session_expired", session.mark());
-      noteSessionView(B, session.mark());
-      expect(session.get()).toBe("ok");
-      noteSessionView(B, p);
-      done();
-      expect(session.get()).toBe("ok");
-    });
-
-    it("leaves no read out after a retirement, a sign-in, a cookie change or a reset", async () => {
-      let answer!: (c: Confirmation) => void;
-      session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
-      const check = session.confirm();
-      await vi.waitFor(() => expect(answer).toBeDefined());
-      expect(session.pendingWaits().reads).toBe(1);
-      session.setConfirmer(null);
-      await check;
-      expect(session.pendingWaits().reads).toBe(0);
-
-      const ordinary = session.trackRead(session.mark());
-      session.set("ok");
-      await session.changeCookie(() => Promise.resolve());
-      ordinary();
-      expect(session.pendingWaits().reads).toBe(0);
-
-      session.trackRead(session.mark());
-      session.reset();
-      expect(session.pendingWaits().reads).toBe(0);
-    });
-
-    it.each([
-      ["the earlier check, then the fresh read", "check"],
-      ["the fresh read, then the earlier check", "fresh"],
-    ])("a fresh read showing B signs the page in, the earlier check showing B or not: %s", (_, first) => {
-      // A held; a check (passive, out), the 401's request and a read sent; the 401 arrives, then
-      // the read (B), held back while the check is out; then a read sent after the 401 arrived.
-      noteSessionView(A, session.mark());
-      const p = session.mark();
-      const checkDone = session.trackRead(p);
-      const i = session.mark();
-      const r = session.mark();
-      noteUnauthenticated("session_expired", i);
-      noteSessionView(B, r);
-      expect(session.get()).toBe("expired");
-      const fresh = session.mark();
-      if (first === "check") {
-        noteSessionView(B, p);
-        checkDone();
-        expect(session.get()).toBe("expired");
-        noteSessionView(B, fresh);
-      } else {
-        noteSessionView(B, fresh);
-        expect(session.get()).toBe("ok");
-        noteSessionView(B, p);
-        checkDone();
-      }
-      expect(session.get()).toBe("ok");
-      expect(session.view()).toEqual(B);
-    });
-
-    it("a fresh read that gets no answer, or a newer decisive 401, leaves the page out", () => {
-      noteSessionView(A, session.mark());
-      const p = session.mark();
-      const checkDone = session.trackRead(p);
-      const i = session.mark();
-      const r = session.mark();
-      noteUnauthenticated("session_expired", i);
-      noteSessionView(B, r);
-      const freshDone = session.trackRead(session.mark());
-      freshDone();
-      expect(session.get()).toBe("expired");
-      noteSessionView(B, p);
-      checkDone();
-      // A newer 401, sent after a fresh read went out, arrives before it: that read isn't fresh for it.
-      const fresh = session.mark();
-      noteUnauthenticated("session_expired", session.mark());
-      noteSessionView(B, fresh);
-      expect(session.get()).toBe("expired");
-    });
-
-    it("a later read alone never restores the lock a replacement released", () => {
-      const { r } = sent();
-      noteSessionView(B, r);
-      expect(session.get()).toBe("ok");
-      noteSessionView(A, session.mark());
-      expect(session.get()).toBe("ok");
-    });
-  });
-
-  it("an older one doesn't move what a later read must come after", () => {
-    noteSessionView(A, session.mark());
-    const older = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
-    noteUnauthenticated("session_expired", older);
-    noteSessionView(B, session.mark());
-    expect(session.get()).toBe("ok");
-  });
-
-  it("a sign-out made here gets no lock from a 401 after it, and no read undoes it", () => {
-    noteSessionView(A, session.mark());
-    session.set("signed_out");
-    noteUnauthenticated("unauthenticated", session.mark());
-    noteSessionView(B, session.mark());
-    expect(session.get()).toBe("signed_out");
-  });
-});
 
 describe("a retired owner's check", () => {
   it("waiting for a cookie change, ends as soon as the owner is replaced", async () => {
@@ -956,11 +629,11 @@ describe("what checks leave behind", () => {
       const change = renewal();
       const c = session.confirm();
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(session.pendingWaits()).toEqual({ retire: 1, settled: 1, reads: 0 });
+      expect(session.pendingWaits()).toEqual({ retire: 1, settled: 1 });
       change.ok();
       await change.done;
       await c;
-      expect(session.pendingWaits()).toEqual({ retire: 0, settled: 0, reads: 0 });
+      expect(session.pendingWaits()).toEqual({ retire: 0, settled: 0 });
       clear.mockClear();
       detach();
       expect(clear).not.toHaveBeenCalled();
@@ -1035,5 +708,134 @@ describe("shells whose lifetimes overlap in one page", () => {
     session.setConfirmer(() => Promise.resolve({ view: B }));
     await expect(session.confirm()).resolves.toBe("ok");
     expect(session.view()).toEqual(B);
+  });
+});
+
+describe("a page a 401 signed out", () => {
+  const C = { ...A, created_at: "2026-11-24T03:00:00.000000Z" };
+
+  /** A held; a read sent; the 401's request sent and its 401 arrived: the page is out. */
+  function locked() {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    expect(session.get()).toBe("expired");
+    return before;
+  }
+
+  it.each([
+    ["another session", B],
+    ["the same session", A],
+    ["a session the page doesn't know", C],
+  ])("a read sent before the 401 arrived, showing %s, never signs it in: it asks core once", async (_, shows) => {
+    const before = locked();
+    core = () => ({ ended: "session_expired" });
+    noteSessionView(shows, before);
+    expect(session.get()).toBe("expired");
+    await idle();
+    expect(checks).toBe(1);
+    expect(session.get()).toBe("expired");
+  });
+
+  it.each([
+    ["a view: signed in, showing it", (): Confirmation => ({ view: B }), "ok"],
+    ["a 401: still out", (): Confirmation => ({ ended: "session_expired" }), "expired"],
+    ["no answer: still out", (): Confirmation => null, "expired"],
+    ["a page that isn't a view: still out", (): Confirmation => ({ view: "<html>unavailable</html>" }), "expired"],
+  ])("the check it asks for decides; core answers %s", async (_, answer, final) => {
+    const before = locked();
+    core = answer;
+    noteSessionView(B, before);
+    await idle();
+    expect(checks).toBe(1);
+    expect(session.get()).toBe(final);
+    if (final === "ok") expect(session.view()).toEqual(B);
+  });
+
+  it("a read sent after the 401 arrived signs it in, whichever session it shows", () => {
+    locked();
+    noteSessionView(A, session.mark());
+    expect(session.get()).toBe("ok");
+    expect(checks).toBe(0);
+  });
+
+  it("a failed or unreadable read sent after it arrived changes nothing", async () => {
+    locked();
+    expect(noteSessionView("<html>unavailable</html>", session.mark())).toBe(false);
+    await idle();
+    expect(session.get()).toBe("expired");
+    expect(checks).toBe(0);
+  });
+
+  it("a sign-out made here leaves no lock: no read signs it in, and none asks", async () => {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    session.set("signed_out");
+    noteSessionView(B, before);
+    noteSessionView(B, session.mark());
+    await idle();
+    expect(session.get()).toBe("signed_out");
+    expect(checks).toBe(0);
+  });
+
+  it("a newer 401 moves the cut-off: a read sent before it arrived doesn't sign the page in", async () => {
+    locked();
+    const between = session.mark();
+    core = () => null;
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, between);
+    await idle();
+    expect(session.get()).toBe("expired");
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
+  it("a cookie change made here sets aside replies to reads sent before it; one sent after it signs the page in", async () => {
+    const before = locked();
+    await session.changeCookie(() => Promise.resolve());
+    expect(noteSessionView(B, before)).toBe(false);
+    await idle();
+    expect(checks).toBe(0);
+    expect(session.get()).toBe("expired");
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
+  it("many earlier reads coalesce into few checks, paced; none once they stop, and a check never asks for another", async () => {
+    vi.useFakeTimers();
+    try {
+      const before = locked();
+      core = () => null;
+      for (let i = 0; i < 40; i++) {
+        noteSessionView(B, before);
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      expect(checks).toBeGreaterThanOrEqual(2);
+      expect(checks).toBeLessThanOrEqual(4);
+      await vi.advanceTimersByTimeAsync(60_000);
+      const after = checks;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(checks).toBe(after);
+      expect(session.get()).toBe("expired");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a check already waiting its paced turn when the page is signed out still goes for the lock", async () => {
+    vi.useFakeTimers();
+    try {
+      await session.confirm();
+      const waiting = session.confirm();
+      const before = locked();
+      core = () => ({ view: B });
+      noteSessionView(B, before);
+      await vi.advanceTimersByTimeAsync(1000);
+      await waiting;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(session.get()).toBe("ok");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -107,8 +107,10 @@ export function PasswordTab() {
         setTried(false);
       },
     );
-    // A conflicting change may have given this browser a replacement session. Read the current cookie.
-    void qc.invalidateQueries({ queryKey: qk.session });
+    // A conflicting change may have given this browser a replacement session. Read the current
+    // cookie: a read still out (the startup one, say) was sent with the cookie before, so it is
+    // cancelled rather than reused (invalidating alone would wait for it when nothing is cached yet).
+    void qc.cancelQueries({ queryKey: qk.session, exact: true }).then(() => qc.refetchQueries({ queryKey: qk.session, exact: true }));
   };
   return (
     <div className="space-y-4">

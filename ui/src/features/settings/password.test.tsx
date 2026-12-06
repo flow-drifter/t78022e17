@@ -8,6 +8,7 @@ import { qk } from "@/api/queries";
 import { ApiError } from "@/api/errors";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { formatTime } from "@/lib/format";
 import { passwordRefusal } from "./password";
 
 const T = { timeout: 8000 };
@@ -98,6 +99,53 @@ describe("Settings → Password", () => {
     const panel = screen.getByText("This browser's sign-in").closest("section") as HTMLElement;
     expect(within(panel).queryByText("Signed in")).toBeNull();
     expect(within(panel).getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each([
+    ["the old read answers first, then the new one", "old first", true],
+    ["the new read answers first, then the old one", "new first", true],
+    ["the new read gets no answer", "old first", false],
+  ])("a change answered while the startup read of the session is still out reads it again for the new cookie: %s", async (_, order, newAnswers) => {
+    const NEW = { ...SESSION, created_at: "2026-11-24T05:00:00.000000Z", expires_at: "2026-11-24T17:00:00.000000Z" };
+    let answerOld!: () => void;
+    let answerNew!: () => void;
+    let reads = 0;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          reads++ === 0
+            ? new Promise((resolve) => (answerOld = () => resolve(SESSION)))
+            : new Promise((resolve) => (answerNew = () => resolve(newAnswers ? NEW : refusal(503, "unavailable", "session unavailable")))),
+      },
+      { method: "POST", path: "/account/password", status: 204, body: "" },
+    ]);
+    const app = renderApp("/settings?tab=password", { retry: true });
+    await waitFor(() => expect(reads).toBe(1), T);
+    const form = await fill(userEvent.setup(), "the old password", "a new long password");
+    expect(await within(form).findByText(/Password changed\. Every other browser/, undefined, T)).toBeInTheDocument();
+    // Read again for the new cookie, not the read sent before the change.
+    await waitFor(() => expect(reads).toBe(2), T);
+    if (order === "old first") {
+      await act(async () => answerOld());
+      await act(async () => answerNew());
+    } else {
+      await act(async () => answerNew());
+      await act(async () => answerOld());
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    const panel = screen.getByText("This browser's sign-in").closest("section") as HTMLElement;
+    if (newAnswers) {
+      expect(app.queryClient.getQueryData(qk.session)).toEqual(NEW);
+      expect(panel).toHaveTextContent(formatTime(NEW.created_at));
+    } else {
+      expect(panel).not.toHaveTextContent(formatTime(SESSION.created_at));
+      expect(within(panel).getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    }
+    expect(gets(calls, "/session")).toHaveLength(2);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 

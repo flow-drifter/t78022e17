@@ -1132,24 +1132,22 @@ end.
   covered by it, and a `401` after it is sent gets another round. A check belongs to the shell
   that started it. Once that shell unmounts, the check ends at once, whether it is waiting for its
   turn, a cookie change or core, and its answer changes nothing and tells nothing. A page a `401`
-  signed out is signed in again when a request sent after the newest such `401` shows another
-  session than the one it concerned (another tab's replacement). The same session, or a sign-out
-  made here, keeps it signed out. When the event socket connects and no read of the session has
-  answered yet (core was out of reach at startup), the page checks the session then. If that read
-  is still out, the page waits for it, and runs one check only if it settles without an answer.
-  Which session a `401` concerned comes from the newest view from a request sent before it, even if
-  that reply arrives last. So when it turns out to be the same session a later read showed, a page
-  already signed in again by that read is signed out again, and the result follows the order the
-  requests were sent in, not the order their replies came. When the page is signed in again, the
-  view that showed the replacement stays its session view even if the re-read that follows gets no
-  answer. While a read of the session sent before that `401` (an ordinary read or the page's own
-  check) is still out and may show it concerned the same session, the page stays signed out rather
-  than opening and closing again. It opens once that read shows another session or gets no answer,
-  or at once on a read sent after the `401` arrived: such a fresh read showing any live session
-  settles it, the same session included. Settings shows the session's times only for the cookie
-  held now: after a password change whose re-read fails, the old times give way to a retry. When
-  shell lifetimes overlap in one page (a remount, StrictMode), the newest mounted shell does the
-  checks, and an older one still mounted takes over when it unmounts.
+  signed out is signed in again only by a successful read of the session sent after that `401`
+  arrived, or by a sign-in here. A `401` names no session, so a read sent before it arrived proves
+  nothing, whichever session it shows. Such a read instead arranges one check of the session
+  (`activity=false`, paced like the others), sent after the `401` arrived, and that check decides.
+  A failed or unreadable answer (an HTML page, say) changes nothing, and nothing polls. A sign-out
+  made here keeps the page signed out, and a newer `401` moves the cut-off. When the event socket
+  connects and no read of the session has answered yet (core was out of reach at startup), the
+  page checks the session then. If that read is still out, the page waits for it, and runs one
+  check only if it settles without an answer. When the page is signed in again, the view that
+  signed it in stays its session view even if the re-read that follows gets no answer. A session
+  view that can't be read leaves what the page knows of the session as it is. Settings shows the
+  session's times only for the cookie held now: after a password change whose re-read fails, the
+  old times give way to a retry. A password change also cancels a read of the session still out
+  (sent with the cookie before) and reads it again for the new cookie. When shell lifetimes
+  overlap in one page (a remount, StrictMode), the newest mounted shell does the checks, and an
+  older one still mounted takes over when it unmounts.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

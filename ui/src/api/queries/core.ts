@@ -31,17 +31,14 @@ export function useSession() {
     queryKey: qk.session,
     queryFn: async ({ signal }) => {
       const mark = session.mark();
-      // Out until it settles, answered or not: it may tell which session a 401 concerned.
-      const done = session.trackRead(mark);
-      try {
-        const view = await unwrap(client.GET("/api/ui/v1/session", { signal }));
-        // Another session than before: another tab replaced the cookie (api/session.ts). A read sent
-        // with a cookie replaced since answers for that one: the view of the cookie held now stands.
-        if (noteSessionView(view, mark)) return view;
-        return session.view() ?? view;
-      } finally {
-        done();
-      }
+      const view = await unwrap(client.GET("/api/ui/v1/session", { signal }));
+      // Another session than before: another tab replaced the cookie (api/session.ts). A read sent
+      // with a cookie replaced since answers for that one: the view of the cookie held now stands,
+      // and with none known yet, the read is no answer (its Retry reads for the cookie held now).
+      if (noteSessionView(view, mark)) return view;
+      const now = session.view();
+      if (now) return now;
+      throw new ApiError(0, "stale_session_read", "This browser's session changed while it was read. Read it again.");
     },
     staleTime: Infinity,
     retry: false,
