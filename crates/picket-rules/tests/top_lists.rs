@@ -80,6 +80,9 @@ fn is_managed_snapshot_entry_name(name: &std::ffi::OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
+    if s.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
     s.starts_with(".hold.")
         || s.starts_with(".replacing.")
         || s.starts_with(".staging.")
@@ -8249,5 +8252,304 @@ mod manifest_tests {
             verify_snapshot_checked(&nw_b.join("current")),
             Ok(Some(ids[3].clone()))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_mtime_spec(path: &Path, spec: &str) {
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-d", spec, "--", path.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct DelimiterSnapshotFixture {
+        nested_caches: Vec<(PathBuf, String)>,
+        kept_sentinels: Vec<(PathBuf, &'static str)>,
+        debris: Vec<PathBuf>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_delimiter_snapshot_children(
+        rig: &ShellRig,
+        shell_bin: &str,
+        outer_snaps: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) -> DelimiterSnapshotFixture {
+        // Actual nested caches published directly inside `outer/snapshots/` with embedded or
+        // trailing newlines/tabs and suffixes matching synthetic or real 16-hex snapshot IDs.
+        let nested_specs = [
+            ("nested_cache\n0123456789abcdef".to_string(), 0usize),
+            (format!("nested_real\n{}", ids[0]), 1usize),
+            (format!("{}\n", ids[1]), 2usize),
+            (format!("nested_tab\t{}", ids[2]), 0usize),
+        ];
+        let mut nested_caches = Vec::new();
+        for (name, m_idx) in nested_specs {
+            let nested_root = outer_snaps.join(&name);
+            let out = rig.run_with_shell(
+                shell_bin,
+                &nested_root,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[m_idx].to_str().unwrap()],
+            );
+            assert!(
+                out.status.success(),
+                "[{shell_bin}] nested publish into {:?} failed: {}",
+                nested_root,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            set_mtime_spec(&nested_root, "@1700000500.000000000");
+            nested_caches.push((nested_root, ids[m_idx].clone()));
+        }
+
+        // Arbitrary delimiter-laden directories mimicking managed recovery/dotfile prefixes plus
+        // a `.staging.recover.XXXXXX` directory containing an unexpected trailing-newline file.
+        let arbitrary_dirs = [
+            (format!(".replacing.{}.user\n{}", ids[0], ids[1]), "keep.txt"),
+            (format!(".hold.{}.user\n", ids[0]), "keep.txt"),
+            (".staging.recover.ab\ncde".to_string(), "keep.txt"),
+            (".staging.recover.abcdef\n".to_string(), "keep.txt"),
+            (".\n0123456789abcdef".to_string(), "keep.txt"),
+            ("..\n0123456789abcdef".to_string(), "keep.txt"),
+            (".staging.recover.abc123".to_string(), "easylist.txt\n"),
+        ];
+        let mut kept_sentinels = Vec::new();
+        for (dir_name, sentinel) in arbitrary_dirs {
+            let dir = outer_snaps.join(&dir_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(sentinel), b"do-not-delete\n").unwrap();
+            if dir_name == ".staging.recover.abc123" {
+                std::fs::copy(&manifests[0], dir.join(MANIFEST_NAME)).unwrap();
+            }
+            set_mtime_spec(&dir, "@1700000600.000000000");
+            kept_sentinels.push((dir, sentinel));
+        }
+
+        // Genuine managed debris that pruning must still clean up.
+        let bad_rep = outer_snaps.join(format!(".replacing.{}.corrupt", ids[0]));
+        std::fs::create_dir_all(bad_rep.join("old")).unwrap();
+        std::fs::write(bad_rep.join("old").join(MANIFEST_NAME), b"corrupt\n").unwrap();
+        let sym_rep = outer_snaps.join(format!(".replacing.{}.sym", ids[0]));
+        std::os::unix::fs::symlink("nonexistent-target", &sym_rep).unwrap();
+        let junk_hold = outer_snaps.join(".hold.nothex.junk");
+        std::fs::create_dir_all(&junk_hold).unwrap();
+        let empty_rec = outer_snaps.join(".staging.recover.dead01");
+        std::fs::create_dir_all(&empty_rec).unwrap();
+
+        let debris = vec![bad_rep, sym_rep, junk_hold, empty_rec];
+        DelimiterSnapshotFixture {
+            nested_caches,
+            kept_sentinels,
+            debris,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_delimiter_children_intact(rig: &ShellRig, shell_bin: &str, fixture: &DelimiterSnapshotFixture) {
+        for (nested_root, expected_id) in &fixture.nested_caches {
+            assert_eq!(
+                verify_snapshot_checked(&nested_root.join("current")),
+                Ok(Some(expected_id.clone())),
+                "[{shell_bin}] nested cache {:?} damaged after outer prune",
+                nested_root
+            );
+            let ver = rig.run_with_shell(
+                shell_bin,
+                nested_root,
+                None,
+                &[],
+                &["verify", nested_root.join("current").to_str().unwrap()],
+            );
+            assert!(
+                ver.status.success(),
+                "[{shell_bin}] shell verify on nested cache {:?} failed: {}",
+                nested_root,
+                String::from_utf8_lossy(&ver.stderr)
+            );
+        }
+        for (dir, sentinel) in &fixture.kept_sentinels {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(sentinel)).unwrap(),
+                "do-not-delete\n",
+                "[{shell_bin}] arbitrary delimiter entry {:?} was modified or deleted",
+                dir
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arbitrary_newline_children_in_snapshots_do_not_corrupt_pruning_or_nested_caches() {
+        let rig = ShellRig::new("enum-delimiters");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+
+        // Rust/shell parity on rejecting control bytes in managed snapshot entry names.
+        for bad in [
+            "nested_cache\n0123456789abcdef",
+            &format!("{}\n", ids[0]),
+            &format!(".replacing.{}.user\nfoo", ids[0]),
+            &format!(".hold.{}.user\tbar", ids[0]),
+            ".staging.recover.ab\ncde",
+        ] {
+            assert!(
+                !is_managed_snapshot_entry_name(std::ffi::OsStr::new(bad)),
+                "control-byte name unexpectedly treated as managed: {bad:?}"
+            );
+        }
+        assert!(is_managed_snapshot_entry_name(std::ffi::OsStr::new(&ids[0])));
+        assert!(is_managed_snapshot_entry_name(std::ffi::OsStr::new(&format!(
+            ".replacing.{}.ok",
+            ids[0]
+        ))));
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            let outer = rig.tmp.path().join(format!("outer-{label}"));
+            let outer_snaps = outer.join("snapshots");
+            for m in &manifests[0..3] {
+                let out = rig.run_with_shell(
+                    shell_bin,
+                    &outer,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()],
+                );
+                assert!(
+                    out.status.success(),
+                    "[{label}] outer seed failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+
+            let fixture = seed_delimiter_snapshot_children(&rig, shell_bin, &outer_snaps, &ids, &manifests);
+
+            // Set real snapshot mtimes strictly older than all nested/arbitrary entries, spanning
+            // a 1-nanosecond boundary (`.999999999` vs `1.000000000`) to test subsecond ordering.
+            set_mtime_spec(&outer_snaps.join(&ids[0]), "@1700000000.000000042");
+            set_mtime_spec(&outer_snaps.join(&ids[1]), "@1700000000.999999999");
+            set_mtime_spec(&outer_snaps.join(&ids[2]), "@1700000001.000000000");
+
+            // Republish C on outer: only 3 real IDs (A, B, C) exist, so all 3 must survive while
+            // genuine debris is pruned and every nested cache / delimiter child stays untouched.
+            let repub_c = rig.run_with_shell(
+                shell_bin,
+                &outer,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[2].to_str().unwrap()],
+            );
+            assert!(
+                repub_c.status.success(),
+                "[{label}] outer republish C failed: {}",
+                String::from_utf8_lossy(&repub_c.stderr)
+            );
+            for id in &ids[0..3] {
+                assert_eq!(
+                    verify_snapshot_checked(&outer_snaps.join(id)),
+                    Ok(Some(id.clone())),
+                    "[{label}] real snapshot {id} was prematurely pruned by delimiter-named child"
+                );
+            }
+            for junk in &fixture.debris {
+                assert!(
+                    std::fs::symlink_metadata(junk).is_err(),
+                    "[{label}] genuine debris {:?} was not pruned",
+                    junk
+                );
+            }
+            assert_delimiter_children_intact(&rig, shell_bin, &fixture);
+
+            // Enclosing lock chain still protects nested caches under `outer/snapshots` via
+            // `parent_has_current` even with embedded newlines.
+            let nested_snap = fixture.nested_caches[0].0.join("snapshots").join(&ids[0]);
+            assert_eq!(
+                find_snapshots_lock_chain_in(&nested_snap, rig.tmp.path()),
+                Ok(vec![
+                    std::fs::canonicalize(&outer_snaps).unwrap(),
+                    std::fs::canonicalize(fixture.nested_caches[0].0.join("snapshots")).unwrap(),
+                ])
+            );
+
+            // Make B (`1700000000.999999999`) strictly older than C (`1700000001.000000000`) by
+            // 1 nanosecond and older than A (`1700000001.500000000`), then publish 4th ID D.
+            // Subsecond ordering must expire B while keeping D, A, C and all nested caches intact.
+            set_mtime_spec(&outer_snaps.join(&ids[1]), "@1700000000.999999999");
+            set_mtime_spec(&outer_snaps.join(&ids[2]), "@1700000001.000000000");
+            set_mtime_spec(&outer_snaps.join(&ids[0]), "@1700000001.500000000");
+
+            let pub_d = rig.run_with_shell(
+                shell_bin,
+                &outer,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                pub_d.status.success(),
+                "[{label}] outer publish D failed: {}",
+                String::from_utf8_lossy(&pub_d.stderr)
+            );
+            assert!(
+                !outer_snaps.join(&ids[1]).exists(),
+                "[{label}] oldest real snapshot B (1ns older than C) did not expire on 4th ID"
+            );
+            for keep_id in [&ids[0], &ids[2], &ids[3]] {
+                assert_eq!(
+                    verify_snapshot_checked(&outer_snaps.join(keep_id)),
+                    Ok(Some(keep_id.clone())),
+                    "[{label}] retained snapshot {keep_id} missing after 4th ID publish"
+                );
+            }
+            assert_delimiter_children_intact(&rig, shell_bin, &fixture);
+
+            // Recovery of a dangling `current -> snapshots/<id_A>` must ignore a delimiter-named
+            // `.hold.<id_A>.user\n` directory (even when it contains a complete copy of A) and
+            // promote the genuine `.replacing.<id_A>.real/old` backup instead.
+            let fake_hold = outer_snaps.join(format!(".hold.{}.user\n", ids[0]));
+            let real_rep = outer_snaps.join(format!(".replacing.{}.real", ids[0]));
+            let snap_a = outer_snaps.join(&ids[0]);
+            for f in std::fs::read_dir(&snap_a).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), fake_hold.join(f.file_name())).unwrap();
+            }
+            std::fs::create_dir_all(&real_rep).unwrap();
+            std::fs::rename(&snap_a, real_rep.join("old")).unwrap();
+            let cur_link = outer.join("current");
+            std::fs::remove_file(&cur_link).unwrap();
+            std::os::unix::fs::symlink(format!("snapshots/{}", ids[0]), &cur_link).unwrap();
+            assert!(
+                !cur_link.exists(),
+                "[{label}] current should dangle before recovery"
+            );
+
+            let rec_out = rig.run_with_shell(
+                shell_bin,
+                &outer,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", cur_link.join(MANIFEST_NAME).to_str().unwrap()],
+            );
+            assert!(
+                rec_out.status.success(),
+                "[{label}] dangling recovery failed: {}",
+                String::from_utf8_lossy(&rec_out.stderr)
+            );
+            assert_eq!(verify_snapshot_checked(&cur_link), Ok(Some(ids[0].clone())));
+            assert!(
+                !real_rep.exists(),
+                "[{label}] promoted genuine .replacing backup was not cleaned"
+            );
+            assert_eq!(
+                std::fs::read_to_string(fake_hold.join("keep.txt")).unwrap(),
+                "do-not-delete\n",
+                "[{label}] recovery modified or deleted delimiter-named .hold directory"
+            );
+            assert_delimiter_children_intact(&rig, shell_bin, &fixture);
+        }
     }
 }

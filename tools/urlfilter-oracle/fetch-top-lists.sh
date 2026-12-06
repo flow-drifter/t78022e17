@@ -764,7 +764,7 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 reclaim_interrupted_recovery_staging_locked() {
 	for rirs_cand in "./$SNAPSHOTS_DIR"/.staging.recover.*; do
 		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
-		rirs_name=$(basename -- "$rirs_cand")
+		rirs_name="${rirs_cand#"./$SNAPSHOTS_DIR"/}"
 		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
 			remove_tree "./$SNAPSHOTS_DIR/$rirs_name"
 		fi
@@ -789,6 +789,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 
 	for rdcl_cand in "./$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
+		is_safe_managed_name "${rdcl_cand#"./$SNAPSHOTS_DIR"/}" || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
@@ -803,6 +804,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 	done
 	for rdcl_cand in "./$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "./$SNAPSHOTS_DIR/.replacing".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
+		is_safe_managed_name "${rdcl_cand#"./$SNAPSHOTS_DIR"/}" || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
@@ -905,12 +907,14 @@ capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy d
 	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
 		for fbi_cand in "$fbi_snaps_dir/.hold.$fbi_target_id".*; do
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
+			is_safe_managed_name "${fbi_cand#"$fbi_snaps_dir"/}" || continue
 			if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
 				return 0
 			fi
 		done
 		for fbi_cand in "$fbi_snaps_dir/.replacing.$fbi_target_id".* "$fbi_snaps_dir/.replacing".*; do
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
+			is_safe_managed_name "${fbi_cand#"$fbi_snaps_dir"/}" || continue
 			if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
 				return 0
 			fi
@@ -957,30 +961,95 @@ make_hold_copy() { # src-dir hold-dir
 	EOF
 }
 
+# Rejects empty names and any name containing newlines, tabs, carriage returns, or other
+# control bytes so arbitrary caller/nested entries can never collide with managed names or
+# record delimiters.
+is_safe_managed_name() { # basename
+	ismn_name="$1"
+	case "$ismn_name" in
+	"" | *"$nl"* | *"$tab"* | *"$cr"* | *[[:cntrl:]]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+is_prune_candidate_name() { # basename
+	ipcn_name="$1"
+	is_safe_managed_name "$ipcn_name" || return 1
+	case "$ipcn_name" in
+	.staging.recover.* | .hold.* | .replacing.*) return 0 ;;
+	*) is_hex_len "$ipcn_name" 16 ;;
+	esac
+}
+
+# Enumerates intact direct prune-candidate entries under `snaps-dir` without splitting basenames
+# on newlines or tabs, ordered newest-to-oldest by mtime (nanosecond UTC ISO timestamp, tie-broken
+# lexicographically by basename). Non-managed entries and arbitrary names containing control bytes
+# are skipped before stat/sort so nested caches and arbitrary children stay untouched.
+# Sets `enumerated_entries` (newline-separated intact managed basenames).
+enumerate_managed_snapshot_entries() { # snaps-dir
+	emse_snaps="$1"
+	enumerated_entries=""
+	emse_rows=""
+	for emse_path in "$emse_snaps"/* "$emse_snaps"/.[!.]* "$emse_snaps"/..?*; do
+		[ -e "$emse_path" ] || [ -L "$emse_path" ] || continue
+		emse_name="${emse_path#"$emse_snaps"/}"
+		is_prune_candidate_name "$emse_name" || continue
+		emse_mtime=""
+		if ! emse_mtime=$(TZ=UTC0 stat -c '%y' -- "$emse_path" 2>/dev/null); then
+			if [ ! -e "$emse_path" ] && [ ! -L "$emse_path" ]; then
+				continue
+			fi
+			emse_mtime=""
+		fi
+		case "$emse_mtime" in
+		*" "*" "*) emse_mtime="${emse_mtime% *}" ;;
+		*) ;;
+		esac
+		if ! is_safe_managed_name "$emse_mtime"; then
+			err "could not inspect $emse_path"
+			return 1
+		fi
+		case "$emse_mtime" in
+		*.*) ;;
+		*) emse_mtime="${emse_mtime}.000000000" ;;
+		esac
+		emse_rows="${emse_rows}${emse_mtime}${tab}${emse_name}${nl}"
+	done
+	[ -n "$emse_rows" ] || return 0
+	emse_sorted=$(printf '%s' "$emse_rows" | sort -t "$tab" -k1,1r -k2,2) || {
+		err "could not sort snapshot entries in $emse_snaps"
+		return 1
+	}
+	while IFS= read -r emse_line || [ -n "$emse_line" ]; do
+		[ -n "$emse_line" ] || continue
+		enumerated_entries="${enumerated_entries}${emse_line#*"$tab"}${nl}"
+	done <<-EOF
+		$emse_sorted
+	EOF
+	return 0
+}
+
 # Returns 0 iff `name` inside `snaps` is a protocol-created `.staging.recover.XXXXXX` scratch
 # directory containing only regular non-symlink snapshot files (or empty from an immediate crash).
 # Never matches ordinary fetch `.staging.XXXXXX` or caller-owned paths with unexpected entries.
 is_owned_recovery_staging_dir() { # snaps-dir basename
 	iors_snaps="$1"; iors_name="$2"
+	is_safe_managed_name "$iors_name" || return 1
 	case "$iors_name" in
 	.staging.recover.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
 	*) return 1 ;;
 	esac
 	[ "$iors_name" != "${recovery_staging_name:-}" ] || return 1
 	iors_dir="$iors_snaps/$iors_name"
-	[ -d "$iors_dir" ] && [ ! -L "$iors_dir" ] && [ -r "$iors_dir" ] || return 1
-	# shellcheck disable=SC2012 # ls -1Aq replaces control/newline bytes so unexpected names fail
-	iors_entries=$(ls -1Aq "$iors_dir" 2>/dev/null) || return 1
-	while IFS= read -r iors_item || [ -n "$iors_item" ]; do
-		[ -n "$iors_item" ] || continue
+	[ -d "$iors_dir" ] && [ ! -L "$iors_dir" ] && [ -r "$iors_dir" ] && [ -x "$iors_dir" ] || return 1
+	for iors_path in "$iors_dir"/* "$iors_dir"/.[!.]* "$iors_dir"/..?*; do
+		[ -e "$iors_path" ] || [ -L "$iors_path" ] || continue
+		iors_item="${iors_path#"$iors_dir"/}"
 		if [ "$iors_item" != "$MANIFEST_NAME" ] && ! is_expected_name "$iors_item"; then
 			return 1
 		fi
-		iors_path="$iors_dir/$iors_item"
 		[ -f "$iors_path" ] && [ ! -L "$iors_path" ] || return 1
-	done <<-EOF
-		$iors_entries
-	EOF
+	done
 	return 0
 }
 
@@ -991,6 +1060,7 @@ is_owned_recovery_staging_dir() { # snaps-dir basename
 classify_snapshot_entry() { # snapshots-dir basename
 	cse_snaps="$1"; cse_name="$2"
 	entry_id=""; entry_kind=""
+	is_safe_managed_name "$cse_name" || return 0
 	case "$cse_name" in
 	.staging.recover.*)
 		if is_owned_recovery_staging_dir "$cse_snaps" "$cse_name"; then
@@ -1156,6 +1226,7 @@ prune_snapshots_locked() { # current-id display-snaps
 
 	for psl_tmp in ./.current.new.*; do
 		[ -e "$psl_tmp" ] || [ -L "$psl_tmp" ] || continue
+		is_safe_managed_name "${psl_tmp#./}" || continue
 		remove_tree "$psl_tmp"
 	done
 
@@ -1166,8 +1237,7 @@ prune_snapshots_locked() { # current-id display-snaps
 	psl_live_verified_ids=" $psl_current_id "
 	psl_live_checked_ids=" $psl_current_id "
 	psl_classified=""
-	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
-	psl_entries=$(ls -1At "$psl_snaps")
+	enumerate_managed_snapshot_entries "$psl_snaps" || return 1
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
 		[ -n "$psl_name" ] || continue
 		classify_snapshot_entry "$psl_snaps" "$psl_name"
@@ -1193,7 +1263,7 @@ prune_snapshots_locked() { # current-id display-snaps
 			fi
 		fi
 	done <<-EOF
-		$psl_entries
+		$enumerated_entries
 	EOF
 
 	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do
@@ -1446,6 +1516,7 @@ fetch_all() {
 
 is_managed_snapshot_entry_name() { # basename
 	imsen_name="$1"
+	is_safe_managed_name "$imsen_name" || return 1
 	case "$imsen_name" in
 	.hold.* | .replacing.* | .staging.*) return 0 ;;
 	*) is_hex_len "$imsen_name" 16 ;;
