@@ -790,8 +790,10 @@ transition** (owner decision, 16:02 UTC: "Proceed, alert on false blocks"):
   per-bundle order, batched by headroom, with the per-part protections that fit:
   - layers for the block-role allow items;
   - allow unions;
-  - exclude-role bundles in union mode (`in_bundle` for the exclude role matches if either version
-    does; `previous` drops at phase 3);
+  - exclude-role bundles in union mode (`filter::excluded_by` matches if either version does;
+    `previous` drops at phase 3). Union mode protects only the allow list and the exclude role: a
+    bundle that is also in a block list or an include scope swaps there with no protection, like
+    any bundle with two role kinds (below);
   - the **transitional runtime**: each profile's allow list as the old list ∪ the new list,
     published in the journal by the step after the target's new bundles load. Only this fallback
     uses it: on the staged path it can bypass an answer (with `response_checks: all`, an allow-list
@@ -812,7 +814,7 @@ transition** (owner decision, 16:02 UTC: "Proceed, alert on false blocks"):
 **What it can do,** plainly: while the split group swaps, it can **block a name both revisions
 allow** (`transition_false_block`, alerted) and false-allow, in the staged cases: answer changes,
 action flips, ladder and profile changes, client-table changes, scope changes with their provider
-unit. The owner accepts this for this path only. Profiles with no split bundle in their
+unit, and bundles with two role kinds. The owner accepts this for this path only. Profiles with no split bundle in their
 ladder and no attached provider whose unit was split keep the guarantee, and **the normal path keeps
 the never-false-block guarantee**. Core's check (§4) measures every window.
 

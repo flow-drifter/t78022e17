@@ -353,6 +353,10 @@ jobs:
     # Independent of change selection so lint failures cannot suppress security scans.
     runs-on: ubuntu-slim
     timeout-minutes: 10
+    # The same in every job the `ci` gate requires.
+    permissions: &cancel-run-permissions
+      contents: read  # checkout
+      actions: write  # the last step cancels the run when this job fails on a PR
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -376,12 +380,32 @@ jobs:
       - name: actionlint (workflows and embedded shell)
         run: actionlint
 
+      # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
+      # the run so its queued and running jobs free their runners for other runs; the `ci` gate
+      # still runs, fails and names the failed job, which GitHub shows as cancelled too. Pushes to
+      # main and the weekly run finish every job (CodeQL included).
+      - &cancel-run
+        name: Cancel the rest of the run (PR fail-fast)
+        if: failure() && github.event_name == 'pull_request'
+        # Not the job's default directory, which a failed checkout may not have created.
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANCEL_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel
+        run: |
+          if curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$CANCEL_URL"; then
+            echo '::error title=PR fail-fast::This job failed and cancelled the rest of the run, so it shows as cancelled.'
+          else
+            echo '::warning title=PR fail-fast::Could not cancel the run, so its other jobs keep running (a fork PR has a read-only token).'
+          fi
+
   rust:
     name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions: *cancel-run-permissions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -428,12 +452,15 @@ jobs:
           RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
         run: cargo doc --profile ci --workspace --no-deps --locked
 
+      - *cancel-run
+
   rust-independent:
     name: Rust (${{ matrix.check }})
     needs: changes
     if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions: *cancel-run-permissions
     strategy:
       # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
       # weekly run lets every entry finish, to report every failure.
@@ -484,12 +511,15 @@ jobs:
           PICKET_PROVIDER_CHANGED_FILES: ${{ needs.changes.outputs.rust_files }}
         run: scripts/check-provider-workspace.sh
 
+      - *cancel-run
+
   rust-test-build:
     name: Build x86_64 test binaries
     needs: changes
     if: needs.changes.outputs.full == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.workload_smoke == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions: *cancel-run-permissions
     outputs:
       archive: ${{ steps.archive.outputs.artifact-id }}
       core: ${{ steps.core.outputs.artifact-id }}
@@ -551,6 +581,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - *cancel-run
+
   rust-tests:
     name: Rust tests (x86_64, shard ${{ matrix.shard }})
     needs: [changes, rust-test-build]
@@ -560,6 +592,7 @@ jobs:
       (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.archive != '')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     strategy:
       # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
       # weekly run lets every entry finish, to report every failure.
@@ -589,12 +622,15 @@ jobs:
           --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst"
           --extract-to "$GITHUB_WORKSPACE" ${NEXTEST_NO_FAIL_FAST:+--no-fail-fast}
 
+      - *cancel-run
+
   edge-arm64:
     name: ${{ needs.changes.outputs.oracle == 'true' && needs.changes.outputs.edge != 'true' && 'Go oracle parity (arm64)' || 'Build Edge tests (arm64)' }}
     needs: changes
     if: needs.changes.outputs.edge == 'true' || needs.changes.outputs.oracle == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    permissions: *cancel-run-permissions
     outputs:
       archive: ${{ steps.archive.outputs.artifact-id }}
     steps:
@@ -644,12 +680,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - *cancel-run
+
   edge-arm64-tests:
     name: Edge tests (arm64, shard ${{ matrix.shard }})
     needs: [changes, edge-arm64]
     if: needs.changes.outputs.edge == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     strategy:
       # A failing entry cancels its siblings (the job still reports failure to the CI gate). The
       # weekly run lets every entry finish, to report every failure.
@@ -695,12 +734,15 @@ jobs:
             | select(startswith($target + "/")) | ltrimstr($target + "/")' target/nextest/binaries-metadata.json)
           HELPER_KERNEL_TEST_BIN="$GITHUB_WORKSPACE/target/$kernel" scripts/helper-kernel-tests.sh legacy nft
 
+      - *cancel-run
+
   edge-aarch64:
     name: Edge aarch64 cross-build
     needs: changes
     if: needs.changes.outputs.edge == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions: *cancel-run-permissions
     env:
       ZIG_VERSION: 0.16.0
       ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
@@ -827,12 +869,15 @@ jobs:
           path: edge-binary-sizes-main/sizes.txt
           key: edge-binary-sizes-${{ github.sha }}
 
+      - *cancel-run
+
   deny:
     name: cargo deny
     needs: changes
     if: needs.changes.outputs.deny == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     env:
       CARGO_DENY_VERSION: 0.22.1
     steps:
@@ -877,6 +922,8 @@ jobs:
         if: ${{ !cancelled() && steps.install-deny.outcome == 'success' }}
         run: scripts/check-updater-deps.sh
 
+      - *cancel-run
+
   # Change-triggered fuzzing (#159, decision 0011): the canary proves the coverage flags work;
   # each workspace the change reaches is built instrumented, and each of its targets replays its
   # committed corpus and the nightly one (fuzz.yml), then runs a fixed number of mutations from
@@ -894,6 +941,7 @@ jobs:
       matrix:
         group: ${{ fromJSON(needs.changes.outputs.fuzz_parallel == 'true' && '["core","edge","other"]' || '["all"]') }}
     timeout-minutes: 180
+    permissions: *cancel-run-permissions
     env:
       # One target directory: the workspaces share most of their crates.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
@@ -1058,6 +1106,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      - *cancel-run
+
   workload:
     name: Workload harness
     needs: changes
@@ -1066,6 +1116,7 @@ jobs:
       smoke-test: ${{ steps.harness.outputs.artifact-id }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     defaults:
       run:
         working-directory: tools/workload
@@ -1125,12 +1176,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - *cancel-run
+
   workload-smoke:
     name: Workload Core API smoke
     needs: [changes, rust-test-build, workload]
     if: ${{ !cancelled() && needs.changes.outputs.workload_smoke == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions: *cancel-run-permissions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1157,12 +1211,15 @@ jobs:
           chmod +x "$PICKET_CORE_BIN" "$PICKET_WORKLOAD_TEST_BIN"
           scripts/check-workload-smoke.sh
 
+      - *cancel-run
+
   ui:
     name: UI
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1192,12 +1249,15 @@ jobs:
           ./node_modules/.bin/playwright-core install --only-shell chromium
           npm run test:layout
 
+      - *cancel-run
+
   browser-extension:
     name: Browser extension
     needs: changes
     if: needs.changes.outputs.browser_extension == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    permissions: *cancel-run-permissions
     container:
       image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
       options: --ipc=host
@@ -1251,12 +1311,15 @@ jobs:
           path: browser-extension/test-results/
           retention-days: 7
 
+      - *cancel-run
+
   container:
     name: Core container smoke test
     needs: changes
     if: needs.changes.outputs.container == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions: *cancel-run-permissions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1265,12 +1328,15 @@ jobs:
       - name: Build and exercise the container entrypoint
         run: scripts/check-container.sh
 
+      - *cancel-run
+
   dependency-review:
     name: Review dependency changes
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.deps == 'true'
     runs-on: ubuntu-slim  # one API-backed action
     timeout-minutes: 10
+    permissions: *cancel-run-permissions
     steps:
       - name: Check for newly introduced vulnerabilities
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
@@ -1279,6 +1345,8 @@ jobs:
           fail-on-scopes: runtime, development, unknown
           license-check: false
           comment-summary-in-pr: never
+
+      - *cancel-run
 
   # CodeQL publishes from main. The weekly run scans every scope.
   # An explicit status check lets CodeQL run after a lint failure. CI still reports the failure.
@@ -1371,8 +1439,9 @@ jobs:
           category: /language:rust/fuzz
 
   # The one check to require in branch protection. It fails if change selection failed or a
-  # selected job didn't pass (failed, or was cancelled by a matrix's fail-fast); unselected jobs
-  # skip, which passes. CodeQL isn't part of it.
+  # selected job didn't pass (failed, or was cancelled by a matrix's or a PR's fail-fast);
+  # unselected jobs skip, which passes. CodeQL isn't part of it. `always()`, not `!cancelled()`:
+  # it must still run, and fail, after a failed job cancels the run.
   ci:
     # Draft PRs and scoped dispatches publish their own check names.
     name: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft) && 'Draft CI' || (github.event_name == 'workflow_dispatch' && inputs.jobs != 'all') && 'Partial CI' || 'CI' }}
@@ -1397,7 +1466,22 @@ jobs:
     if: always()
     runs-on: ubuntu-slim  # jq over the jobs' results
     timeout-minutes: 5
+    permissions:
+      actions: read  # lists the run's jobs to name the failed ones
     steps:
+      # A job that cancels the run on a PR shows as cancelled, like the jobs it stopped: name each
+      # job with a failed step, on the check and in the run's annotations.
+      - name: Name the failed jobs
+        shell: bash  # pipefail: a failed request warns instead of listing nothing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: ${{ github.api_url }}/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$JOBS_URL" |
+            jq -r '.jobs[] | (.name | gsub("%"; "%25") | gsub(":"; "%3A") | gsub(","; "%2C")) as $job
+              | .steps[]? | select(.conclusion == "failure") | "::error title=\($job) failed::Failed step: \(.name)"' ||
+            echo '::warning title=CI::Could not list the failed jobs.'
+
       - name: Require the selected jobs
         env:
           NEEDS: ${{ toJSON(needs) }}
