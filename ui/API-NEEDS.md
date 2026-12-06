@@ -1127,6 +1127,11 @@ end.
   (`GET /session?activity=false`, once those are settled), and that answer decides. A
   check's view of the current cookie also becomes the page's session view (later reads still
   out land after it), so a startup read that got no answer doesn't keep the sign-out hidden.
+  Checks in close succession wait for each other (250 ms, doubling to 8 s, reset after a quiet
+  spell), so asks coalesce and none is lost. A check belongs to the shell that started it: once
+  that shell unmounts, its answer changes and tells nothing. A page a `401` signed out is signed in
+  again when a request sent after that `401` shows another session (another tab's replacement);
+  the same session, or a sign-out made here, keeps it signed out.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

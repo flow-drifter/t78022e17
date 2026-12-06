@@ -64,19 +64,62 @@ let current: SessionView | null = null;
 let currentSeq = -1;
 /** Cookie changes queued or in flight. */
 let changing = 0;
+/** Outstanding work belongs to the session manager that started it. */
+let lifetime = 0;
 /** The end of the queue of cookie changes: each is sent once the one before it settled. */
 let queue: Promise<unknown> = Promise.resolve();
 let settledWaiters: (() => void)[] = [];
 
-/** Asks core about the session without counting as activity (set by the event stream). */
-let confirmer: (() => Promise<Confirmation>) | null = null;
-/** Hear each view a confirmation told of, for what shows the session (the session query). */
-const viewListeners = new Set<(view: SessionView) => void>();
-/** A confirmation running, and whether another was asked for while it ran. */
+/**
+ * Who asks core about the session without counting as activity, and who hears the views it gets:
+ * set by the page's event stream for as long as it is mounted (`setConfirmer`). A confirmation
+ * belongs to the owner it started under: once that one is replaced (the shell unmounted, another
+ * mounted), whatever it was waiting for (a cookie change, core's answer) changes nothing and is
+ * told to no one.
+ */
+interface Owner {
+  readonly ask: () => Promise<Confirmation>;
+  readonly views: Set<(view: SessionView) => void>;
+}
+let owner: Owner | null = null;
+/** A confirmation running, its owner, and whether another was asked for while it ran. */
 let confirming: Promise<Confirmed> | null = null;
+let confirmingFor: Owner | null = null;
 let confirmAgain = false;
 /** Read through a call: another `confirm` sets it while one awaits core. */
 const askedAgain = () => confirmAgain;
+/**
+ * Checks in close succession wait for each other: the second waits this long after the first,
+ * each next one twice as long up to the cap, until none was made for a while. A first check after
+ * a quiet spell goes at once. So asks that come meanwhile coalesce, and a stream of 401s can't
+ * become a stream of checks.
+ */
+const RECHECK_MIN_MS = 250;
+const RECHECK_MAX_MS = 8000;
+const RECHECK_QUIET_MS = 2 * RECHECK_MAX_MS;
+let recheckWait = 0;
+let lastCheck = -Infinity;
+
+/** Waits until the next check may go (see `RECHECK_MIN_MS`). */
+async function paced() {
+  const since = Date.now() - lastCheck;
+  if (since > RECHECK_QUIET_MS) recheckWait = 0;
+  if (recheckWait > since) await new Promise((r) => setTimeout(r, recheckWait - since));
+}
+
+/** A check was answered (or got none): the next one waits longer. */
+function checked() {
+  lastCheck = Date.now();
+  recheckWait = recheckWait === 0 ? RECHECK_MIN_MS : Math.min(recheckWait * 2, RECHECK_MAX_MS);
+}
+
+/**
+ * What signed the page out after a 401: when that request was sent and the session it was about
+ * (the view held then). A view of another session from a request sent after it shows the browser
+ * holds a replacement (another tab's sign-in or password change), and the page is signed in again.
+ * A deliberate state change (a sign-out, a sign-in) clears it.
+ */
+let lock: { seq: number; about: SessionView | null } | null = null;
 
 function notify() {
   version++;
@@ -90,12 +133,17 @@ function setState(next: SessionState) {
   notify();
 }
 
-function apply(code: string) {
+/** A 401's code, from a request sent at `sentAt` (Infinity: order unknown), signs the page out. */
+function apply(code: string, sentAt: number) {
+  const was = state;
   if (code === "session_expired") setState("expired");
   // A page that held a session and lost it keeps saying so: a later answer may say only
   // `unauthenticated` (a request sent without a cookie).
   else if (code === "unauthenticated" && state !== "expired") setState("signed_out");
+  if (was === "ok" && state !== "ok") lock = { seq: sentAt, about: current };
 }
+
+const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
 
 /** The cookie held now is another, carried from request `from` on: what was known of the one before is over. */
 function newCookie(from: number) {
@@ -124,7 +172,11 @@ export const session = {
     listeners.add(fn);
     return () => void listeners.delete(fn);
   },
-  set: setState,
+  /** A deliberate change of state (a sign-out confirmed, a sign-in): nothing a later read shows undoes it. */
+  set(next: SessionState) {
+    lock = null;
+    setState(next);
+  },
   /** Taken as a request is sent (api/http.ts): its place in the order of this page's requests. */
   mark: (): SessionMark => ({ seq: ++seq, ends }),
   /**
@@ -152,19 +204,22 @@ export const session = {
    * nothing is sent or changed and it resolves `SKIPPED`.
    */
   changeCookie<T>(send: () => Promise<T>, changed?: (out: T) => void, when?: () => boolean): Promise<T | typeof SKIPPED> {
+    const started = lifetime;
     changing++;
     const run = queue.then(async () => {
       try {
-        if (when && !when()) return SKIPPED;
+        if (started !== lifetime || (when && !when())) return SKIPPED;
         const out = await send();
+        if (started !== lifetime) return SKIPPED;
         // Requests sent from now on carry the new cookie.
         newCookie(seq + 1);
         changed?.(out);
         return out;
       } finally {
-        // Never below 0: a test's `reset` may have emptied the queue under a change still out.
-        changing = Math.max(0, changing - 1);
-        if (changing === 0) settle();
+        if (started === lifetime) {
+          changing--;
+          if (changing === 0) settle();
+        }
       }
     });
     queue = run.catch(() => undefined);
@@ -175,41 +230,58 @@ export const session = {
     if (changing === 0) return Promise.resolve();
     return new Promise((resolve) => settledWaiters.push(resolve));
   },
-  /** Sets how the page asks core about its session without counting as activity (`confirm`); null: it can't. */
-  setConfirmer(fn: (() => Promise<Confirmation>) | null) {
-    confirmer = fn;
+  /**
+   * Sets how the page asks core about its session without counting as activity (`confirm`), as a
+   * new owner: confirmations started under the one before change nothing from now on. null: none.
+   */
+  setConfirmer(fn: (() => Promise<Confirmation>) | null): () => void {
+    const mine: Owner | null = fn ? { ask: fn, views: new Set() } : null;
+    owner = mine;
+    // Detaching ends this owner only: one set since stays.
+    return () => {
+      if (owner === mine) owner = null;
+    };
   },
-  /** Hears each view of the cookie held now that a confirmation told of. */
+  /** Hears each view of the cookie held now that a confirmation of the current owner told of. */
   onConfirmedView(fn: (view: SessionView) => void): () => void {
-    viewListeners.add(fn);
-    return () => void viewListeners.delete(fn);
+    const views = owner?.views;
+    views?.add(fn);
+    return () => void views?.delete(fn);
   },
   /**
    * Asks core about the session once no cookie change is out, and acts on its answer: a view is
-   * noted (`noteSessionView`), a 401 signs the page out if nothing changed the cookie meanwhile,
-   * no answer changes nothing. Asked again while one runs, one more runs after it (the first may
-   * have been sent before what asked); a confirmation's own answer never asks for another unless
-   * a change made it ambiguous, at most a few times in a row.
+   * noted (`noteSessionView`) and told to the owner's listeners, a 401 signs the page out if
+   * nothing changed the cookie meanwhile, no answer changes nothing. Asked again while one runs
+   * (by the same owner), one more round runs after it; checks in close succession wait for each
+   * other, longer while asks keep coming (`paced`): none is lost, and many coalesce. A round's own answer never asks for another
+   * unless a change made it unclear. It stops once the page isn't signed in (nothing left to
+   * decide), on reset, or when its owner was replaced.
    */
   confirm(): Promise<Confirmed> {
-    if (confirming) {
+    if (confirming && confirmingFor === owner) {
       confirmAgain = true;
       return confirming;
     }
+    const started = lifetime;
+    const mine = owner;
+    const stale = () => started !== lifetime || owner !== mine;
     const run = async (): Promise<Confirmed> => {
       let outcome: Confirmed = "unknown";
-      for (let round = 0; round < 3; round++) {
+      for (;;) {
         confirmAgain = false;
+        await paced();
+        if (stale()) return "unknown";
         await session.settled();
-        const ask = confirmer;
-        if (!ask) return "unknown";
+        if (stale() || !mine || state !== "ok") return outcome;
         const mark = session.mark();
-        const answer = await ask().catch((): Confirmation => null);
+        const answer = await mine.ask().catch((): Confirmation => null);
+        checked();
+        if (stale()) return "unknown";
         if (answer === null) {
           outcome = "unknown";
         } else if ("ended" in answer) {
           if (decisive(mark)) {
-            apply(answer.ended);
+            apply(answer.ended, mark.seq);
             outcome = "ended";
           } else {
             // A change made meanwhile: what it ended is unclear; ask again after it.
@@ -218,28 +290,43 @@ export const session = {
           }
         } else if (noteSessionView(answer.view, mark)) {
           const view = current;
-          if (view) for (const fn of viewListeners) fn(view);
+          if (view) for (const fn of mine.views) fn(view);
           outcome = "ok";
         }
-        if (!askedAgain()) break;
+        if (!askedAgain()) return outcome;
       }
-      return outcome;
     };
-    confirming = run().finally(() => {
-      confirming = null;
+    const promise: Promise<Confirmed> = run().finally(() => {
+      if (confirming === promise) {
+        confirming = null;
+        confirmingFor = null;
+      }
     });
-    return confirming;
+    confirming = promise;
+    confirmingFor = mine;
+    return promise;
+  },
+  /** Resolves once no cookie change and no check of the session is out (tests). */
+  async idle(): Promise<void> {
+    while (changing > 0 || confirming) {
+      await session.settled();
+      await confirming?.catch(() => undefined);
+    }
   },
   /** Tests: signed in, no cookie change queued, nothing known, no confirmer. */
   reset() {
+    lifetime++;
     current = null;
     currentSeq = -1;
     cookieFrom = seq + 1;
     changing = 0;
     queue = Promise.resolve();
-    confirmer = null;
-    viewListeners.clear();
+    owner = null;
+    lock = null;
+    recheckWait = 0;
+    lastCheck = -Infinity;
     confirming = null;
+    confirmingFor = null;
     confirmAgain = false;
     settle();
     setState("ok");
@@ -255,7 +342,7 @@ export const session = {
  */
 export function noteUnauthenticated(code: string, mark?: SessionMark) {
   if (code !== "session_expired" && code !== "unauthenticated") return;
-  if (mark === undefined || decisive(mark)) apply(code);
+  if (mark === undefined || decisive(mark)) apply(code, mark?.seq ?? Infinity);
   else void session.confirm();
 }
 
@@ -282,9 +369,16 @@ export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   const v = (view && typeof view === "object" ? view : {}) as Partial<SessionView>;
   const readable = typeof v.user === "string" && typeof v.provider === "string" && typeof v.created_at === "string";
   const before = current;
-  const same = before !== null && readable && before.user === v.user && before.provider === v.provider && before.created_at === v.created_at;
+  const same = before !== null && readable && sameSession(before, v);
   if (before !== null && !same) newCookie(sentAt);
   current = readable ? (v as SessionView) : null;
   currentSeq = sentAt;
+  // Signed out by a 401 about one session, and a request sent after it shows another: the browser
+  // holds a replacement (another tab's sign-in or password change). The same session, or one the
+  // page didn't know, keeps it signed out: that 401 may be the session's end.
+  if (lock && state !== "ok" && sentAt > lock.seq && lock.about && readable && !sameSession(lock.about, v)) {
+    lock = null;
+    setState("ok");
+  }
   return true;
 }

@@ -42,8 +42,17 @@ export function SignInDialog() {
   const [busy, setBusy] = React.useState(false);
   // Signed out: what no open page shows leaves the cache. What the page shows stays (hidden by
   // the shell): dropping it would unmount forms behind their loading states, drafts and all.
+  // Signed in again (here, or because a later read showed another tab's replacement session):
+  // everything is read again.
+  const wasOut = React.useRef(false);
   React.useEffect(() => {
-    if (state !== "ok") queryClient.removeQueries({ type: "inactive" });
+    if (state !== "ok") {
+      wasOut.current = true;
+      queryClient.removeQueries({ type: "inactive" });
+    } else if (wasOut.current) {
+      wasOut.current = false;
+      void queryClient.invalidateQueries();
+    }
   }, [state, queryClient]);
   if (state === "ok") return null;
   const expired = state === "expired";
@@ -66,7 +75,6 @@ export function SignInDialog() {
           session.set("ok");
         },
       );
-      void queryClient.invalidateQueries();
     } catch (err) {
       setError(signInError(err));
     } finally {

@@ -784,6 +784,156 @@ describe("the socket's check and the page's own reads of the session", () => {
   });
 });
 
+describe("a 401 and a later read of the session, in either order", () => {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const NOTHING = { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: 0, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" };
+  const signInDialog = () => screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ });
+
+  /**
+   * A read of the attention summary (sent first) and a read of the session (sent after it), both
+   * answered when the test says: the summary with a 401, the session with `later`.
+   */
+  async function twoReads(later: typeof SESSION, extra: Parameters<typeof mockApi>[0] = []) {
+    let answerAttention!: () => void;
+    let answerSession!: () => void;
+    let hold = false;
+    const { calls } = mockApi([
+      ...extra,
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) => (c.query.get("activity") === "false" ? later : hold ? new Promise((resolve) => (answerSession = () => resolve(later))) : SESSION),
+      },
+      { method: "GET", path: "/attention", refuses: true, body: () => (hold ? new Promise((resolve) => (answerAttention = () => resolve(expired()))) : NOTHING) },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    hold = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
+    await waitFor(() => expect(answerAttention).toBeDefined(), T);
+    act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
+    await waitFor(() => expect(answerSession).toBeDefined(), T);
+    hold = false;
+    return { calls, queryClient, answerAttention: () => answerAttention(), answerSession: () => answerSession() };
+  }
+
+  it("the 401 lands first and signs the page out; the later read then shows another tab's replacement: signed in again, everything read again", async () => {
+    const r = await twoReads(SESSION_B);
+    await act(async () => r.answerAttention());
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    const reads = r.calls.length;
+    await act(async () => r.answerSession());
+    await waitFor(() => expect(signInDialog()).toBeNull(), T);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await waitFor(() => expect(gets(r.calls.slice(reads), "/identity").length).toBeGreaterThan(0), T);
+  });
+
+  it("the later read lands first with the replacement; the 401 after it is checked with core and the page stays", async () => {
+    const r = await twoReads(SESSION_B);
+    await act(async () => r.answerSession());
+    await act(async () => r.answerAttention());
+    await waitFor(() => expect(gets(r.calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+    await new Promise((res) => setTimeout(res, 300));
+    expect(signInDialog()).toBeNull();
+  });
+
+  it("the later read shows the same session: the 401 may be its end, and the page stays signed out", async () => {
+    const r = await twoReads(SESSION);
+    await act(async () => r.answerAttention());
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    await act(async () => r.answerSession());
+    await new Promise((res) => setTimeout(res, 300));
+    expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
+  });
+
+  it("a sign-out confirmed here isn't undone by a read sent before it that shows another session", async () => {
+    const user = userEvent.setup();
+    const r = await twoReads(SESSION_B, [{ method: "DELETE", path: "/session", refuses: true, body: () => reply(204, undefined) }]);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    await act(async () => r.answerSession());
+    await act(async () => r.answerAttention());
+    await new Promise((res) => setTimeout(res, 300));
+    expect(screen.getByRole("dialog", { name: "Sign in to Picket" })).toBeInTheDocument();
+  });
+});
+
+describe("a retired shell's check", () => {
+  it("answered after the shell unmounted, tells a newly mounted shell nothing (its own read got no answer)", async () => {
+    let answerOld: (() => void) | null = null;
+    let online = true;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) => {
+          if (c.query.get("activity") === "false" && !answerOld) return new Promise((resolve) => (answerOld = () => resolve(SESSION)));
+          if (!online) throw new TypeError("Failed to fetch");
+          return SESSION;
+        },
+      },
+    ]);
+    const first = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    act(() => socket().open());
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(answerOld).not.toBeNull(), T);
+    first.unmount();
+    // A new shell, offline: its own read of the session gets no answer.
+    online = false;
+    const second = renderApp("/system");
+    await waitFor(() => expect(gets(calls, "/session").filter((c) => !c.query.has("activity")).length).toBeGreaterThan(1), T);
+    await act(async () => answerOld!());
+    await new Promise((r) => setTimeout(r, 300));
+    expect(second.queryClient.getQueryData(qk.session)).toBeUndefined();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+  });
+});
+
+describe("a 401 that comes while a check is out", () => {
+  it("gets a check of its own after it: the session ended between the two", async () => {
+    let answerFirst!: () => void;
+    let ended = false;
+    let checksSent = 0;
+    let holdAttention = false;
+    let answerAttention!: () => void;
+    const NOTHING = { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: 0, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" };
+    mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) => {
+          if (c.query.get("activity") !== "false") return SESSION;
+          if (checksSent++ === 0) return new Promise((resolve) => (answerFirst = () => resolve(SESSION)));
+          return ended ? expired() : SESSION;
+        },
+      },
+      { method: "GET", path: "/attention", refuses: true, body: () => (holdAttention ? new Promise((resolve) => (answerAttention = () => resolve(expired()))) : NOTHING) },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    // A read sent, then a later read of the session sees it current.
+    holdAttention = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
+    await waitFor(() => expect(answerAttention).toBeDefined(), T);
+    holdAttention = false;
+    await act(() => queryClient.invalidateQueries({ queryKey: qk.session }));
+    // The socket breaks: a check goes out.
+    act(() => socket().open());
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(answerFirst).toBeDefined(), T);
+    // The earlier read's 401 comes while the check is out; then the session ends; then the check
+    // (sent before) answers that it stood.
+    await act(async () => answerAttention());
+    ended = true;
+    await act(async () => answerFirst());
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+  });
+});
+
 describe("a password change made here", () => {
   it("stays signed in when the socket's check of the ended session races the change's answer", async () => {
     const user = userEvent.setup();

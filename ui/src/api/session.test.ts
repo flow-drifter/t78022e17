@@ -35,8 +35,8 @@ function renewal() {
 
 /** Lets queued changes and confirmations run. */
 async function idle() {
-  await session.settled();
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
+  await session.idle();
 }
 
 describe("401s", () => {
@@ -314,3 +314,173 @@ describe("what core tells of the session", () => {
     off();
   });
 });
+
+describe("session reset", () => {
+  it("keeps the new confirmation when an earlier one settles", async () => {
+    let release!: (value: Confirmation) => void;
+    const pending = new Promise<Confirmation>((resolve) => { release = resolve; });
+    session.setConfirmer(() => pending);
+    const previous = session.confirm();
+    await Promise.resolve();
+    session.reset();
+    let finish!: (value: Confirmation) => void;
+    const fresh = new Promise<Confirmation>((resolve) => { finish = resolve; });
+    session.setConfirmer(() => fresh);
+    const active = session.confirm();
+    release({ view: A });
+    await previous;
+    expect(session.confirm()).toBe(active);
+    finish({ view: B });
+    await active;
+  });
+
+  it("keeps new waiters pending until their own cookie change settles", async () => {
+    const oldChange = renewal();
+    await Promise.resolve();
+    session.reset();
+    const currentChange = renewal();
+    const settled = vi.fn();
+    const wait = session.settled().then(settled);
+    oldChange.ok();
+    await oldChange.done;
+    expect(settled).not.toHaveBeenCalled();
+    currentChange.ok();
+    await wait;
+    expect(settled).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a page a 401 signed out", () => {
+  it("is signed in again when a request sent after that 401 shows another session (another tab's replacement)", () => {
+    noteSessionView(A, session.mark());
+    noteUnauthenticated("session_expired", session.mark());
+    expect(session.get()).toBe("expired");
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
+  it("stays signed out when the later request shows the same session: that 401 may be its end", () => {
+    noteSessionView(A, session.mark());
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView({ ...A, expires_at: "y" }, session.mark());
+    expect(session.get()).toBe("expired");
+  });
+
+  it("stays signed out when the request that shows another session was sent before the 401's", () => {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, before);
+    expect(session.get()).toBe("expired");
+  });
+
+  it("stays signed out when it signed out deliberately, or knew no session to compare with", () => {
+    noteSessionView(A, session.mark());
+    session.set("signed_out");
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("signed_out");
+    session.reset();
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("expired");
+  });
+});
+
+describe("rechecks", () => {
+  it("one asked for while a check is out, in any round, gets its own check: none is lost", async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: ((c: Confirmation) => void)[] = [];
+      session.setConfirmer(() => {
+        checks++;
+        return new Promise<Confirmation>((resolve) => answers.push(resolve));
+      });
+      const early = session.mark();
+      noteSessionView(A, session.mark());
+      noteUnauthenticated("session_expired", early);
+      // Five rounds, each answered that the session stands, each with a new unclear 401 meanwhile.
+      for (let round = 1; round <= 5; round++) {
+        await vi.waitFor(() => expect(answers).toHaveLength(round));
+        noteUnauthenticated("session_expired", early);
+        answers[round - 1]!({ view: A });
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      // The fifth round's 401 got a sixth check, which finds the session ended.
+      await vi.waitFor(() => expect(answers).toHaveLength(6));
+      answers[5]!({ ended: "session_expired" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.get()).toBe("expired");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a stream of unclear 401s makes a few checks with a growing wait, and none once it stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const early = session.mark();
+      noteSessionView(A, session.mark());
+      for (let i = 0; i < 80; i++) {
+        noteUnauthenticated("session_expired", early);
+        await vi.advanceTimersByTimeAsync(25);
+      }
+      // 2 s of 401s every 25 ms: the first check, then waits of 250, 500 and 1000 ms.
+      expect(checks).toBeGreaterThanOrEqual(3);
+      expect(checks).toBeLessThanOrEqual(5);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const after = checks;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(checks).toBe(after);
+      expect(session.get()).toBe("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a check's owner", () => {
+  it("a check waiting for a cookie change when its owner is replaced asks no one and tells no one", async () => {
+    const asked: string[] = [];
+    session.setConfirmer(() => (asked.push("first"), Promise.resolve({ view: B })));
+    const change = renewal();
+    const old = session.confirm();
+    // The shell unmounts and another mounts: a new owner, with its own listener.
+    const told: unknown[] = [];
+    session.setConfirmer(() => (asked.push("second"), Promise.resolve({ view: B })));
+    session.onConfirmedView((v) => told.push(v));
+    change.ok();
+    await change.done;
+    await expect(old).resolves.toBe("unknown");
+    expect(asked).toEqual([]);
+    expect(told).toEqual([]);
+  });
+
+  it("a check whose owner is replaced while core answers changes nothing and tells no one", async () => {
+    let answer!: (c: Confirmation) => void;
+    session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
+    const old = session.confirm();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    const told: unknown[] = [];
+    session.setConfirmer(() => Promise.resolve(null));
+    session.onConfirmedView((v) => told.push(v));
+    const g = session.generation();
+    answer({ view: B });
+    await expect(old).resolves.toBe("unknown");
+    expect(told).toEqual([]);
+    expect(session.view()).toBeNull();
+    expect(session.generation()).toBe(g);
+  });
+
+  it("detaching ends only its own owner", () => {
+    const detachFirst = session.setConfirmer(() => Promise.resolve(null));
+    session.setConfirmer(() => Promise.resolve({ view: A }));
+    detachFirst();
+    const told: unknown[] = [];
+    session.onConfirmedView((v) => told.push(v));
+    return session.confirm().then((outcome) => {
+      expect(outcome).toBe("ok");
+      expect(told).toEqual([A]);
+    });
+  });
+});
+
