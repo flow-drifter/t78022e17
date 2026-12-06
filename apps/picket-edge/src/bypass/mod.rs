@@ -109,12 +109,18 @@ pub struct Bypass {
     waiting: Arc<Mutex<HashMap<String, usize>>>,
     /// A re-check was skipped on an unsynchronised clock: a full one runs once it syncs.
     skipped: AtomicBool,
-    /// At least one IP allow source expansion was skipped while local-address membership was
-    /// uncertain (truncated, stale, or never loaded): bounded O(1) marker so `run_rechecks` runs a
-    /// `Scope::CatchUp` once a fresh, complete interface table is published.
+    /// Ensures one bounded startup catch-up runs once policy (`active().dns`), a synchronised
+    /// clock, and a fresh complete interface inventory (`has_fresh_complete_local_table()`) are
+    /// all ready, covering restored allows whose device gained addresses before `run_rechecks`
+    /// subscribed or before policy activation.
+    startup_catch_up: AtomicBool,
+    /// At least one IP allow source expansion was skipped while policy was inactive or
+    /// local-address membership was uncertain (truncated, stale, or never loaded): bounded O(1)
+    /// marker so `run_rechecks` runs a `Scope::CatchUp` once clock, policy, and a fresh complete
+    /// interface table are ready.
     deferred_expansion: AtomicBool,
-    /// Wakes `run_rechecks` if a fresh, complete interface table landed between observing
-    /// `LocalMembership::Uncertain` and setting `deferred_expansion`.
+    /// Wakes `run_rechecks` when policy activates or a fresh complete interface table lands while
+    /// a startup or deferred catch-up is pending.
     deferred_retry: tokio::sync::Notify,
     /// Neighbour events the event re-checks have finished with, the re-check each started
     /// included: a test's checkpoint that none it caused is still to come.
@@ -482,6 +488,7 @@ impl Bypass {
             ops: tokio::sync::Mutex::new(()),
             waiting: Arc::new(Mutex::new(HashMap::new())),
             skipped: AtomicBool::new(false),
+            startup_catch_up: AtomicBool::new(true),
             deferred_expansion: AtomicBool::new(false),
             deferred_retry: tokio::sync::Notify::new(),
             #[cfg(feature = "testkit")]
@@ -1316,6 +1323,27 @@ impl Bypass {
     /// activation").
     pub async fn recheck_all(&self, edge: &Edge) {
         self.recheck(edge, Scope::All).await;
+        self.notify_policy_ready();
+    }
+
+    /// Wakes `run_rechecks` when policy becomes active so a pending startup or deferred IP-allow
+    /// catch-up runs once policy, clock, and a fresh complete interface inventory are all ready.
+    pub(crate) fn notify_policy_ready(&self) {
+        if self.startup_catch_up.load(Ordering::SeqCst) || self.deferred_expansion.load(Ordering::SeqCst) {
+            self.deferred_retry.notify_one();
+        }
+    }
+
+    fn take_ready_catch_up(&self, edge: &Edge) -> bool {
+        if !edge.clock.synced()
+            || edge.active().dns.is_none()
+            || !edge.dns.interfaces.has_fresh_complete_local_table()
+        {
+            return false;
+        }
+        let startup = self.startup_catch_up.swap(false, Ordering::SeqCst);
+        let deferred = self.deferred_expansion.swap(false, Ordering::SeqCst);
+        startup || deferred
     }
 
     /// Checks one device's allows (it gained an address), and expands its IP allows to it.
@@ -1325,11 +1353,14 @@ impl Bypass {
         self.events_handled.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_deferred_expansion(&self, interfaces: &Interfaces) {
+    fn record_deferred_expansion(&self, edge: &Edge) {
         self.deferred_expansion.store(true, Ordering::SeqCst);
-        // If a fresh, complete inventory landed between observing `LocalMembership::Uncertain`
-        // and storing the flag, wake `run_rechecks` once so recovery is never missed.
-        if interfaces.has_fresh_complete_local_table() {
+        // If clock, policy, and a fresh, complete inventory became ready between observing
+        // unreadiness and storing the flag, wake `run_rechecks` once so recovery is never missed.
+        if edge.clock.synced()
+            && edge.active().dns.is_some()
+            && edge.dns.interfaces.has_fresh_complete_local_table()
+        {
             self.deferred_retry.notify_one();
         }
     }
@@ -1346,6 +1377,16 @@ impl Bypass {
         on_before_source_grant: impl Fn(&str, IpAddr),
     ) {
         self.recheck_with_source_hook(edge, Scope::Device(device), on_before_source_grant)
+            .await;
+    }
+
+    #[cfg(test)]
+    async fn recheck_catch_up_with_source_hook(
+        &self,
+        edge: &Edge,
+        on_before_source_grant: impl Fn(&str, IpAddr),
+    ) {
+        self.recheck_with_source_hook(edge, Scope::CatchUp, on_before_source_grant)
             .await;
     }
 
@@ -1371,6 +1412,9 @@ impl Bypass {
             }
         }
         let Some(rt) = edge.active().dns.clone() else {
+            if scope != Scope::All {
+                self.record_deferred_expansion(edge);
+            }
             return;
         };
         let only = match scope {
@@ -1543,7 +1587,7 @@ impl Bypass {
                                         }
                                     }
                                     if deferred_uncertain {
-                                        self.record_deferred_expansion(&edge.dns.interfaces);
+                                        self.record_deferred_expansion(edge);
                                     }
                                 }
                             }
@@ -1565,7 +1609,7 @@ impl Bypass {
                                             && (!n.addresses.contains(&x.to_string()) || lacks(x))
                                     });
                                 if has_pending {
-                                    self.record_deferred_expansion(&edge.dns.interfaces);
+                                    self.record_deferred_expansion(edge);
                                 }
                             }
                             ExpandEligibility::Disallowed => {}
@@ -1642,18 +1686,23 @@ impl Bypass {
     }
 
     /// The re-checks that follow events (edge.md §12): a device's allows when it gains an
-    /// address; a full catch-up when neighbour events were missed (the channel overflowed), when
-    /// the clock syncs after a re-check was skipped, and when a fresh complete interface inventory
-    /// recovers after an IP allow expansion was deferred under uncertain local membership.
+    /// address; one bounded startup catch-up once policy, a synchronised clock, and a fresh
+    /// complete interface inventory are all ready; a full catch-up when neighbour events were
+    /// missed (the channel overflowed), when the clock syncs after a re-check was skipped, and
+    /// when a fresh complete interface inventory or policy activation recovers after an IP allow
+    /// expansion was deferred.
     pub async fn run_rechecks(self: Arc<Self>, edge: Arc<Edge>) -> anyhow::Result<()> {
         use tokio::sync::broadcast::error::RecvError;
         let mut rx = edge.neighbours.subscribe();
         let mut clock = edge.clock.subscribe();
         let mut inv = edge.dns.interfaces.subscribe_complete_inventory();
-        // A re-check skipped or deferred before this task subscribed.
-        let mut catch_up = (edge.clock.synced() && self.skipped.swap(false, Ordering::SeqCst))
-            || (edge.dns.interfaces.has_fresh_complete_local_table()
-                && self.deferred_expansion.swap(false, Ordering::SeqCst));
+        // A re-check skipped or deferred before this task subscribed, or the one bounded startup
+        // catch-up when clock, policy, and a fresh complete interface inventory are already ready.
+        let mut catch_up = {
+            let skipped = edge.clock.synced() && self.skipped.swap(false, Ordering::SeqCst);
+            let ready = self.take_ready_catch_up(&edge);
+            skipped || ready
+        };
         let mut clock_open = true;
         let mut inv_open = true;
         loop {
@@ -1687,24 +1736,23 @@ impl Bypass {
                 }
                 r = clock.changed(), if clock_open => {
                     clock_open = r.is_ok();
-                    clock_open
-                        && *clock.borrow_and_update()
-                        && (self.skipped.swap(false, Ordering::SeqCst)
-                            || (edge.dns.interfaces.has_fresh_complete_local_table()
-                                && self.deferred_expansion.swap(false, Ordering::SeqCst)))
+                    if clock_open && *clock.borrow_and_update() {
+                        let skipped = self.skipped.swap(false, Ordering::SeqCst);
+                        let ready = self.take_ready_catch_up(&edge);
+                        skipped || ready
+                    } else {
+                        false
+                    }
                 }
                 r = inv.changed(), if inv_open => {
                     inv_open = r.is_ok();
                     if inv_open {
                         let _ = *inv.borrow_and_update();
                     }
-                    inv_open
-                        && edge.dns.interfaces.has_fresh_complete_local_table()
-                        && self.deferred_expansion.swap(false, Ordering::SeqCst)
+                    inv_open && self.take_ready_catch_up(&edge)
                 }
                 _ = self.deferred_retry.notified() => {
-                    edge.dns.interfaces.has_fresh_complete_local_table()
-                        && self.deferred_expansion.swap(false, Ordering::SeqCst)
+                    self.take_ready_catch_up(&edge)
                 }
             };
         }
@@ -3531,7 +3579,17 @@ mod tests {
         }
 
         let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
-        tokio::task::yield_now().await;
+        // Policy, clock, and fresh complete inventory are all ready at startup: the one bounded
+        // startup catch-up runs immediately and emits zero redundant grants for already-held `src1`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial startup catch-up must complete");
+        assert!(backend.try_recv().is_err());
+        assert!(!bypass.startup_catch_up.load(Ordering::SeqCst));
 
         // 1. Under local-address overflow, `mac1` gains `src_a`. Neighbour event skips expansion
         // and records deferred catch-up without emitting any backend Ensure or busy-looping.
@@ -3545,7 +3603,7 @@ mod tests {
         .await
         .expect("neighbour event under overflow must record deferred expansion");
         assert!(backend.try_recv().is_err());
-        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 0);
+        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 1);
 
         // Further truncated or failed refreshes must NOT trigger catch-up (no busy loop).
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
@@ -3553,7 +3611,7 @@ mod tests {
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 0);
+        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 1);
         assert!(backend.try_recv().is_err());
 
         // 2. Complete inventory recovers -> `run_rechecks` executes ONE catch-up and expands
@@ -3567,7 +3625,7 @@ mod tests {
         assert_eq!(op.key(), pair_key(src_a, dst1));
         op.ack_ok();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -3582,7 +3640,7 @@ mod tests {
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 1);
+        assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 2);
 
         // 3. Ownership move + policy tightening + newly-local target before recovery:
         // Add a second allow targeting `dst_now_local`, mark inventory stale-complete, let `mac1`
@@ -3644,10 +3702,10 @@ mod tests {
         // and NEVER any expansion for `dst_now_local`.
         let mut saw_kept = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while bypass.catchups_completed.load(Ordering::SeqCst) < 2 {
+        while bypass.catchups_completed.load(Ordering::SeqCst) < 3 {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for second catch-up"
+                "timed out waiting for third catch-up"
             );
             while let Ok(op) = backend.try_recv() {
                 assert_ne!(
@@ -3705,7 +3763,7 @@ mod tests {
         }));
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while bypass.catchups_completed.load(Ordering::SeqCst) < 3 {
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 4 {
                 while let Ok(op) = backend.try_recv() {
                     assert!(
                         !op.is_ensure() || op.key().src != Some(src_final),
@@ -3722,5 +3780,541 @@ mod tests {
         assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
 
         rechecks_task.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_catch_up_expands_restored_allows_for_both_readiness_orders_without_redundant_grants_or_busy_loop()
+     {
+        use crate::edge::ActiveState;
+        use std::collections::HashSet;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let dev = "aa:bb:cc:dd:ee:01";
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_pre_sub: IpAddr = "192.168.1.20".parse().unwrap();
+        let src_pre_pol: IpAddr = "192.168.1.21".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.81".parse().unwrap();
+        let pair_key = |src: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst: dst1,
+        };
+
+        for (label, policy_first) in [
+            ("policy_first_then_inventory", true),
+            ("inventory_first_then_policy", false),
+        ] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+
+            // Start with inactive policy (`dns: None`) and unloaded interface inventory, matching
+            // real process startup before config activation and initial netlink refresh.
+            edge.active.store(Arc::new(ActiveState::default()));
+            assert!(!edge.dns.interfaces.has_fresh_complete_local_table());
+
+            // Restored allow lists `src1`, while `neighbours` ALREADY saw `src_pre_sub` before
+            // `run_rechecks` subscribed!
+            edge.neighbours.replace(&[(src1, mac1), (src_pre_sub, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let restored = StoredAllow {
+                allow_id: "a-000000000081".into(),
+                kind: AllowKind::Ip,
+                device: dev.into(),
+                device_name: None,
+                source_addr: src1.to_string(),
+                target: dst1.to_string(),
+                subdomains: None,
+                block_id: None,
+                profile: None,
+                block_time: None,
+                block_ttl: None,
+                addresses: vec![src1.to_string()],
+                created_at: now,
+                expires_at: now + SignedDuration::from_secs(1800),
+                extra: Default::default(),
+            };
+            edge.allows.upsert(restored).unwrap();
+            // Seed already-held `src1 -> dst1` in firewall (e.g., seeded from helper) so startup
+            // catch-up must NOT emit a redundant Ensure for `src1`.
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                let op = backend.recv().await.unwrap();
+                assert_eq!(op.key(), pair_key(src1));
+                op.ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                bypass.catchups_completed.load(Ordering::SeqCst),
+                0,
+                "{label}: neither policy nor inventory ready yet"
+            );
+            assert!(backend.try_recv().is_err());
+
+            if policy_first {
+                // Pre-policy gain arrives while `dns == None`.
+                edge.neighbours
+                    .replace(&[(src1, mac1), (src_pre_sub, mac1), (src_pre_pol, mac1)]);
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 0);
+                assert!(backend.try_recv().is_err());
+
+                // 1) Policy activates first (via `active.store` + `recheck_all`). Inventory is
+                // still unloaded/truncated/failed -> NO catch-up yet and NO busy loop!
+                edge.active.store(Arc::new(ActiveState {
+                    dns: Some(Arc::clone(&rt_on)),
+                    ..Default::default()
+                }));
+                bypass.recheck_all(&edge).await;
+                edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
+                edge.dns.interfaces.mark_unavailable();
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    bypass.catchups_completed.load(Ordering::SeqCst),
+                    0,
+                    "{label}: incomplete/failed inventory must not trigger startup catch-up"
+                );
+                assert!(bypass.startup_catch_up.load(Ordering::SeqCst));
+                assert!(backend.try_recv().is_err());
+
+                // 2) Complete inventory arrives second -> triggers ONE startup catch-up.
+                edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            } else {
+                // 1) Complete inventory arrives first while `dns == None` -> must NOT consume
+                // `startup_catch_up` or run prematurely.
+                edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    bypass.catchups_completed.load(Ordering::SeqCst),
+                    0,
+                    "{label}: inventory alone without policy must not run startup catch-up"
+                );
+                assert!(bypass.startup_catch_up.load(Ordering::SeqCst));
+                assert!(backend.try_recv().is_err());
+
+                // Pre-policy gain while inventory is already complete but `dns == None`.
+                edge.neighbours
+                    .replace(&[(src1, mac1), (src_pre_sub, mac1), (src_pre_pol, mac1)]);
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 0);
+                assert!(backend.try_recv().is_err());
+
+                // 2) Policy activates second -> `recheck_all` wakes `run_rechecks` for ONE catch-up.
+                edge.active.store(Arc::new(ActiveState {
+                    dns: Some(Arc::clone(&rt_on)),
+                    ..Default::default()
+                }));
+                bypass.recheck_all(&edge).await;
+            }
+
+            // Collect ONLY grants for `src_pre_sub` and `src_pre_pol` (never redundant `src1`).
+            let mut granted_srcs = HashSet::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{label}: timed out waiting for startup catch-up"
+                );
+                while let Ok(op) = backend.try_recv() {
+                    assert!(op.is_ensure(), "{label}: unexpected non-ensure op");
+                    let src = op.key().src.expect("pair key has src");
+                    assert_ne!(
+                        src, src1,
+                        "{label}: already-covered src1 must NOT get a redundant Ensure"
+                    );
+                    assert_eq!(op.key().dst, dst1);
+                    assert!(granted_srcs.insert(src), "{label}: duplicate Ensure for {src}");
+                    op.ack_ok();
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                backend.try_recv().is_err(),
+                "{label}: no stray backend ops after startup catch-up"
+            );
+            assert_eq!(
+                granted_srcs,
+                HashSet::from([src_pre_sub, src_pre_pol]),
+                "{label}: both pre-subscription and pre-policy gains must be expanded"
+            );
+            assert!(!bypass.startup_catch_up.load(Ordering::SeqCst));
+            assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            let stored_addrs: HashSet<String> = edge.allows.list()[0].addresses.iter().cloned().collect();
+            assert_eq!(
+                stored_addrs,
+                HashSet::from([src1.to_string(), src_pre_sub.to_string(), src_pre_pol.to_string()]),
+                "{label}: stored allow must list all three owned addresses"
+            );
+
+            // Subsequent healthy refreshes and policy re-checks must NOT re-run catch-up.
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            bypass.recheck_all(&edge).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                bypass.catchups_completed.load(Ordering::SeqCst),
+                1,
+                "{label}: startup catch-up must run exactly once"
+            );
+            assert!(backend.try_recv().is_err());
+
+            rechecks_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_catch_up_respects_policy_changes_ownership_moves_and_mid_catchup_membership_checks() {
+        use crate::edge::ActiveState;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:01").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:02").unwrap();
+        let dev = "aa:bb:cc:dd:ee:01";
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_moved: IpAddr = "192.168.1.25".parse().unwrap();
+        let src_kept: IpAddr = "192.168.1.26".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.91".parse().unwrap();
+        let dst2: IpAddr = "93.184.216.92".parse().unwrap();
+        let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+
+        // 1. Stale policy (shortened `max_duration`), ownership move (`src_moved -> mac2`), and
+        // newly-local target (`dst2`) before startup readiness.
+        {
+            let mut cfg_short = test_bypass_cfg(true, true);
+            cfg_short
+                .profiles
+                .get_mut("lan")
+                .unwrap()
+                .temporary_allows
+                .max_duration = picket_api::duration::DurationStr::secs(300);
+            let (_dir, edge, bypass, rt_short) = build_offline_test_edge(&cfg_short);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg_short)
+                .expect("manual backend available");
+            edge.active.store(Arc::new(ActiveState::default()));
+
+            // Before `run_rechecks` subscribes, `mac1` had `src_moved` and `src_kept`; before
+            // readiness, `src_moved` moves to `mac2`.
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_moved, mac1), (src_kept, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let a1 = StoredAllow {
+                allow_id: "a-000000000091".into(),
+                kind: AllowKind::Ip,
+                device: dev.into(),
+                device_name: None,
+                source_addr: src1.to_string(),
+                target: dst1.to_string(),
+                subdomains: None,
+                block_id: None,
+                profile: None,
+                block_time: None,
+                block_ttl: None,
+                addresses: vec![src1.to_string()],
+                created_at: now,
+                expires_at: now + SignedDuration::from_secs(1800),
+                extra: Default::default(),
+            };
+            let a2 = StoredAllow {
+                allow_id: "a-000000000092".into(),
+                target: dst2.to_string(),
+                ..a1.clone()
+            };
+            edge.allows.upsert(a1).unwrap();
+            edge.allows.upsert(a2).unwrap();
+            for dst in [dst1, dst2] {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst, 1800).await });
+                let op = backend.recv().await.unwrap();
+                assert_eq!(op.key(), pair_key(src1, dst));
+                op.ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            tokio::task::yield_now().await;
+
+            // Ownership moves before policy + inventory readiness.
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_moved, mac2), (src_kept, mac1)]);
+
+            // Activate tightened policy + complete inventory where `dst2` is local.
+            let mut tbl = br0_table();
+            tbl.addrs.insert(dst2, 2);
+            edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt_short),
+                ..Default::default()
+            }));
+            bypass.notify_policy_ready();
+
+            let mut saw_kept = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                assert!(tokio::time::Instant::now() < deadline);
+                while let Ok(op) = backend.try_recv() {
+                    assert_ne!(
+                        op.key().src,
+                        Some(src_moved),
+                        "moved source must NOT be granted on startup catch-up"
+                    );
+                    assert!(
+                        op.key().dst != dst2 || op.key().src == Some(src1),
+                        "newly-local target must NOT be expanded on startup catch-up"
+                    );
+                    if op.is_ensure() && op.key() == pair_key(src_kept, dst1) {
+                        assert!(
+                            op.timeout_s() <= 305,
+                            "startup catch-up must apply shortened max_duration (got {}s)",
+                            op.timeout_s()
+                        );
+                        saw_kept = true;
+                    }
+                    op.ack_ok();
+                }
+                tokio::task::yield_now().await;
+            }
+            while let Ok(op) = backend.try_recv() {
+                assert_ne!(op.key().src, Some(src_moved));
+                assert!(op.key().dst != dst2 || op.key().src == Some(src1));
+                op.ack_ok();
+            }
+            assert!(
+                saw_kept,
+                "still-owned src_kept must be expanded on startup catch-up"
+            );
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_moved, dst1)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_kept, dst2)));
+            assert!(!bypass.startup_catch_up.load(Ordering::SeqCst));
+            assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            rechecks_task.abort();
+        }
+
+        // 2. Policy disabled before startup readiness revokes restored allow with zero grants.
+        {
+            let cfg_off = test_bypass_cfg(false, true);
+            let (_dir, edge, bypass, rt_off) = build_offline_test_edge(&cfg_off);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg_off)
+                .expect("manual backend available");
+            edge.active.store(Arc::new(ActiveState::default()));
+            edge.neighbours.replace(&[(src1, mac1), (src_kept, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows
+                .upsert(StoredAllow {
+                    allow_id: "a-000000000093".into(),
+                    kind: AllowKind::Ip,
+                    device: dev.into(),
+                    device_name: None,
+                    source_addr: src1.to_string(),
+                    target: dst1.to_string(),
+                    subdomains: None,
+                    block_id: None,
+                    profile: None,
+                    block_time: None,
+                    block_ttl: None,
+                    addresses: vec![src1.to_string()],
+                    created_at: now,
+                    expires_at: now + SignedDuration::from_secs(1800),
+                    extra: Default::default(),
+                })
+                .unwrap();
+
+            let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            tokio::task::yield_now().await;
+
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt_off),
+                ..Default::default()
+            }));
+            bypass.notify_policy_ready();
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                    while let Ok(op) = backend.try_recv() {
+                        assert!(
+                            !op.is_ensure(),
+                            "disabled policy on startup catch-up must emit zero Ensure grants"
+                        );
+                        op.ack_ok();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("disabled startup catch-up completes");
+            assert!(edge.allows.list().is_empty());
+            assert!(!bypass.startup_catch_up.load(Ordering::SeqCst));
+            assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            rechecks_task.abort();
+        }
+
+        // 3. Mid-startup-catch-up uncertainty:
+        //    (a) Overflow during Allow 1's grant blocks Allow 2 and re-arms `deferred_expansion`,
+        //        then complete inventory recovery expands Allow 2 cleanly;
+        //    (b) Per-source membership check inside `Scope::CatchUp` blocks `src_b` after `src_a`
+        //        even within the same allow and re-arms `deferred_expansion`.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.active.store(Arc::new(ActiveState::default()));
+            edge.neighbours.replace(&[(src1, mac1), (src_kept, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let a1 = StoredAllow {
+                allow_id: "a-000000000094".into(),
+                kind: AllowKind::Ip,
+                device: dev.into(),
+                device_name: None,
+                source_addr: src1.to_string(),
+                target: dst1.to_string(),
+                subdomains: None,
+                block_id: None,
+                profile: None,
+                block_time: None,
+                block_ttl: None,
+                addresses: vec![src1.to_string()],
+                created_at: now,
+                expires_at: now + SignedDuration::from_secs(1800),
+                extra: Default::default(),
+            };
+            let a2 = StoredAllow {
+                allow_id: "a-000000000095".into(),
+                target: dst2.to_string(),
+                ..a1.clone()
+            };
+            edge.allows.upsert(a1).unwrap();
+            edge.allows.upsert(a2).unwrap();
+            for dst in [dst1, dst2] {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst, 1800).await });
+                let op = backend.recv().await.unwrap();
+                assert_eq!(op.key(), pair_key(src1, dst));
+                op.ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            tokio::task::yield_now().await;
+
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(Arc::clone(&rt_on)),
+                ..Default::default()
+            }));
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+            // First allow's startup expansion reaches backend; flip inventory to overflow BEFORE
+            // acking so the second allow in the same startup catch-up fails closed and re-arms
+            // `deferred_expansion`.
+            let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("first allow startup expansion")
+                .unwrap();
+            assert!(op1.is_ensure());
+            let first_dst = op1.key().dst;
+            let second_dst = if first_dst == dst1 { dst2 } else { dst1 };
+            assert_eq!(op1.key().src, Some(src_kept));
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
+            op1.ack_ok();
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("first startup catch-up completes");
+            assert!(
+                backend.try_recv().is_err(),
+                "second allow must NOT emit Ensure after mid-startup-catch-up overflow"
+            );
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_kept, first_dst)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_kept, second_dst)));
+            assert!(
+                bypass.deferred_expansion.load(Ordering::SeqCst),
+                "blocked second allow must re-arm deferred_expansion"
+            );
+
+            // Complete inventory recovers -> follow-up catch-up expands the remaining allow.
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("recovery catch-up expands blocked allow")
+                .unwrap();
+            assert!(op2.is_ensure());
+            assert_eq!(op2.key(), pair_key(src_kept, second_dst));
+            op2.ack_ok();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 2 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("recovery catch-up completes");
+            assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            rechecks_task.abort();
+
+            // Direct `Scope::CatchUp` per-source check test: flip uncertainty between `src_a` and
+            // `src_b` inside a single allow's catch-up.
+            let src_a: IpAddr = "192.168.1.31".parse().unwrap();
+            let src_b: IpAddr = "192.168.1.32".parse().unwrap();
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_kept, mac1), (src_a, mac1), (src_b, mac1)]);
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let catchup_task = tokio::spawn(async move {
+                let e_hook = Arc::clone(&e);
+                b.recheck_catch_up_with_source_hook(&e, move |_allow_id, src| {
+                    if src == src_b {
+                        e_hook.dns.interfaces.mark_unavailable();
+                    }
+                })
+                .await;
+            });
+            let op_a = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("src_a emits Ensure before flip")
+                .unwrap();
+            assert_eq!(op_a.key().src, Some(src_a));
+            op_a.ack_ok();
+            catchup_task.await.unwrap();
+            while let Ok(op) = backend.try_recv() {
+                assert_ne!(
+                    op.key().src,
+                    Some(src_b),
+                    "Scope::CatchUp per-source membership check must block src_b"
+                );
+                op.ack_ok();
+            }
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_b, dst1)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_b, dst2)));
+            assert!(bypass.deferred_expansion.load(Ordering::SeqCst));
+        }
     }
 }
