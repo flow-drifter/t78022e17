@@ -2429,6 +2429,63 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_failed_list_transfer_never_publishes_its_output() {
+        let rig = ShellRig::new("failed-list-transfer");
+        ShellRig::write_exec(&rig.bin.join("git"), "#!/bin/sh\nprintf '%040d\\tref\\n' 1\n");
+        ShellRig::write_exec(
+            &rig.bin.join("curl"),
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != -o ]; do shift; done
+name=${3##*/}
+if [ "$name" = "${FAIL_LIST:-}" ] && [ "${PARTIAL:-}" = yes ]; then
+    printf 'truncated\n' > "$2"
+else
+    printf '%s %s\n' "$TAG" "$name" > "$2"
+fi
+[ "$name" != "${FAIL_LIST:-}" ] || exit 18
+"#,
+        );
+        for shell in ["dash", "bash"] {
+            let cache = rig.tmp.path().join(shell);
+            let other = rig.tmp.path().join(format!("{shell}-other"));
+            let run = |dir: &Path, env: &[(&str, &str)], args: &[&str]| {
+                rig.run_with_shell(shell, dir, Some(&rig.bin), env, args)
+            };
+            assert!(run(&cache, &[("TAG", "prior")], &["fetch"]).status.success());
+            assert!(run(&other, &[("TAG", "next")], &["fetch"]).status.success());
+            let current = cache.join("current");
+            let prior = std::fs::read_link(&current).unwrap();
+            let manifest = other.join("current").join(MANIFEST_NAME);
+            let reproduce = ["reproduce", manifest.to_str().unwrap()];
+            for (args, name, partial) in [
+                (&["fetch"][..], "easylist.txt", "yes"),
+                (&["fetch"][..], "pro.txt", "yes"),
+                (&reproduce[..], "easylist.txt", "no"),
+            ] {
+                let output = run(
+                    &cache,
+                    &[("TAG", "next"), ("FAIL_LIST", name), ("PARTIAL", partial)],
+                    args,
+                );
+                assert!(
+                    !output.status.success(),
+                    "{shell} {args:?} accepted failed transfer of {name}"
+                );
+                assert_eq!(std::fs::read_link(&current).unwrap(), prior);
+                assert_eq!(std::fs::read_dir(cache.join("snapshots")).unwrap().count(), 1);
+                rig.assert_verify_agrees(shell, &current, true);
+            }
+            assert!(run(&cache, &[("TAG", "next")], &reproduce).status.success());
+            assert_eq!(
+                std::fs::read_link(&current).unwrap(),
+                std::fs::read_link(other.join("current")).unwrap()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn repair_and_interrupted_swap_recovery() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 

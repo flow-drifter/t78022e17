@@ -2175,10 +2175,10 @@ fetch_all() {
 			case "$fa_src" in
 			github:*)
 				fa_pinned=$(pin "$fa_src"); fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
-				get "$fa_url" "./$fa_name"
+				get "$fa_url" "./$fa_name" || exit 1
 				;;
 			*)
-				fa_url="$fa_src"; get "$fa_url" "./$fa_name"
+				fa_url="$fa_src"; get "$fa_url" "./$fa_name" || exit 1
 				fa_rev=$(header_version "./$fa_name")
 				;;
 			esac
@@ -2884,7 +2884,7 @@ reproduce() { # manifest
 		while IFS= read -r rep_line || [ -n "$rep_line" ]; do
 			[ -n "$rep_line" ] || continue
 			split_manifest_row "$rep_line" || die "bad manifest row in $rep_arg: $rep_line"
-			get "$row_url" "./$row_name"
+			get "$row_url" "./$row_name" || exit 1
 			stream_sha_and_bytes "./$row_name" || die "could not hash $row_name"
 			rep_actual_sum="$stream_sha"
 			rep_actual_bytes="$stream_bytes"
