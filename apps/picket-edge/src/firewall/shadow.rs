@@ -160,9 +160,32 @@ pub struct Shadow {
     by_src: HashMap<IpAddr, std::collections::HashSet<FwKey>>,
     /// The last tag given out ([`Shadow::tag`]).
     last_tag: u16,
-    /// Keys removed while a seed's dumps are out ([`Shadow::watch_removals`]): the dumps can
-    /// still list them, and the seed mustn't put them back.
-    removed_while_seeding: Option<std::collections::HashSet<FwKey>>,
+    /// The keys the edge took out or revoked before the seed merged the kernel's dump
+    /// ([`Shadow::note_unseeded_revocation`]): the dump can still list them, and the seed
+    /// mustn't take them in.
+    unseeded: Unseeded,
+}
+
+/// Most keys of one set whose removal before the seed is kept ([`Shadow::note_unseeded_revocation`],
+/// README §2 Bounded): past it, the set's seed takes in no kernel entry the map doesn't hold
+/// (the reconcile after it deletes them, and the answers that still need one ensure it again).
+/// Other sets are unaffected.
+pub const MAX_UNSEEDED_REVOCATIONS: usize = 1024;
+
+/// One set's keys removed before the seed, or `overflowed` past [`MAX_UNSEEDED_REVOCATIONS`].
+#[derive(Debug, Default)]
+struct UnseededSet {
+    keys: std::collections::HashSet<FwKey>,
+    overflowed: bool,
+}
+
+/// The removals the seed mustn't undo, per set, from the client's start until a seed has merged
+/// every set's dump ([`Shadow::seed_merged`]): through dumps that fail, connections that drop
+/// and seeds cut off, to the one that completes.
+#[derive(Debug, Default)]
+struct Unseeded {
+    merged: bool,
+    sets: [UnseededSet; 4],
 }
 
 /// Most devices whose grants are tracked (README §2 Bounded).
@@ -180,15 +203,42 @@ fn stamp(now: u64) -> u32 {
 }
 
 impl Shadow {
-    /// Starts noting the keys removed from now on, until [`Self::take_removals`] (a seed's dumps
-    /// are out).
-    pub fn watch_removals(&mut self) {
-        self.removed_while_seeding = Some(std::collections::HashSet::new());
+    /// Notes that the edge removes `k` or revokes an allow on it, whether or not the map holds
+    /// it (a kernel entry from before a restart, say), until the seed has merged the kernel's
+    /// dump: the dump, taken before the removal reached the kernel or with the helper away, can
+    /// still list it, and the seed doesn't take it in ([`Self::unseeded_revoked`]). Once a seed
+    /// has merged, the map is the kernel's reference and the reconcile deletes what it lacks:
+    /// nothing more is noted. At most [`MAX_UNSEEDED_REVOCATIONS`] keys a set.
+    pub fn note_unseeded_revocation(&mut self, k: &FwKey) {
+        if self.unseeded.merged {
+            return;
+        }
+        let set = &mut self.unseeded.sets[k.set.index()];
+        if set.overflowed || set.keys.contains(k) {
+            return;
+        }
+        if set.keys.len() >= MAX_UNSEEDED_REVOCATIONS {
+            set.overflowed = true;
+            set.keys = Default::default();
+        } else {
+            set.keys.insert(*k);
+        }
     }
 
-    /// The keys removed since [`Self::watch_removals`], and stops noting them.
-    pub fn take_removals(&mut self) -> std::collections::HashSet<FwKey> {
-        self.removed_while_seeding.take().unwrap_or_default()
+    /// Whether the seed must leave out the kernel's entry for `k`: removed or revoked before the
+    /// seed, or in a set with more such keys than are kept.
+    pub fn unseeded_revoked(&self, k: &FwKey) -> bool {
+        let set = &self.unseeded.sets[k.set.index()];
+        set.overflowed || set.keys.contains(k)
+    }
+
+    /// The seed has merged every set's dump: the removals it was to leave out are let go, and no
+    /// more are noted.
+    pub fn seed_merged(&mut self) {
+        self.unseeded = Unseeded {
+            merged: true,
+            ..Default::default()
+        };
     }
 
     pub fn get(&self, k: &FwKey) -> Option<&Entry> {
@@ -450,12 +500,16 @@ impl Shadow {
         }
     }
 
-    /// Removes `k`.
+    /// Removes `k`, the edge's decision: until the seed, the kernel's entry for it isn't taken in
+    /// ([`Self::note_unseeded_revocation`]).
     pub fn remove(&mut self, k: &FwKey) -> Option<Entry> {
+        self.note_unseeded_revocation(k);
+        self.drop_entry(k)
+    }
+
+    /// Removes `k` from the map.
+    fn drop_entry(&mut self, k: &FwKey) -> Option<Entry> {
         let e = self.map.remove(k)?;
-        if let Some(w) = &mut self.removed_while_seeding {
-            w.insert(*k);
-        }
         if let Some(src) = k.src
             && let Some(keys) = self.by_src.get_mut(&src)
         {
@@ -480,8 +534,9 @@ impl Shadow {
             .filter(|(_, e)| e.exp() <= now)
             .map(|(k, _)| *k)
             .collect();
+        // Expired, not removed: the kernel's entry lapses as well.
         for k in dead {
-            self.remove(&k);
+            self.drop_entry(&k);
         }
         let mut count = 0usize;
         self.grants.retain(|_, g| {
@@ -581,6 +636,59 @@ pub fn owner_of_mac(mac: &Mac) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The removals the seed mustn't undo are kept per set, each once, up to
+    /// [`MAX_UNSEEDED_REVOCATIONS`]; past it the set's seed takes in nothing the map lacks, and
+    /// the set holds no keys. Another set is unaffected. A seed that merges lets them all go,
+    /// and nothing is noted after it. Expiry isn't a removal the edge decided.
+    #[test]
+    fn unseeded_revocations_are_bounded_per_set_until_a_seed_merges() {
+        let mut s = Shadow::default();
+        let key = |set: SetId, i: u32| FwKey {
+            set,
+            src: Some(IpAddr::from((0x0a00_0000 | i).to_be_bytes())),
+            dst: "4.4.4.4".parse().unwrap(),
+        };
+        let max = MAX_UNSEEDED_REVOCATIONS as u32;
+        for _ in 0..3 {
+            for i in 0..max {
+                s.note_unseeded_revocation(&key(SetId::P4, i));
+            }
+        }
+        assert!(s.unseeded_revoked(&key(SetId::P4, 0)));
+        assert!(
+            !s.unseeded_revoked(&key(SetId::P4, max)),
+            "noting a key again isn't another"
+        );
+        s.note_unseeded_revocation(&key(SetId::G4, 1));
+        s.note_unseeded_revocation(&key(SetId::P4, max));
+        assert!(
+            s.unseeded_revoked(&key(SetId::P4, max + 1)),
+            "past the bound: the whole set"
+        );
+        assert!(s.unseeded.sets[SetId::P4.index()].keys.is_empty());
+        assert!(s.unseeded_revoked(&key(SetId::G4, 1)));
+        assert!(
+            !s.unseeded_revoked(&key(SetId::G4, 2)),
+            "another set keeps its own"
+        );
+        // An expired entry pruned is not noted; one removed is.
+        let (lapsed, removed) = (key(SetId::G6, 1), key(SetId::G6, 2));
+        s.upsert(lapsed, 10, None, 1, 0);
+        s.upsert(removed, 10, None, 1, 0);
+        s.prune(20);
+        assert!(!s.unseeded_revoked(&lapsed));
+        s.upsert(removed, 30, None, 1, 20);
+        s.remove(&removed);
+        assert!(s.unseeded_revoked(&removed));
+        s.seed_merged();
+        assert!(!s.unseeded_revoked(&key(SetId::P4, 0)));
+        s.note_unseeded_revocation(&key(SetId::P6, 1));
+        assert!(
+            !s.unseeded_revoked(&key(SetId::P6, 1)),
+            "nothing noted after the seed"
+        );
+    }
 
     #[test]
     fn keys_are_indexed_by_source_until_removed() {

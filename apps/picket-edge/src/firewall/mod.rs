@@ -776,6 +776,38 @@ struct CtlReq {
     reply: CtlReply,
 }
 
+/// What a grant ([`FwClient::grant_staged`]) staged: its keys, each with the live entry it had
+/// before and the allow expiry the grant put on it, and the device it was made for.
+#[derive(Clone, Debug)]
+pub struct Granted {
+    owner: u64,
+    keys: Vec<FwKey>,
+    staged: Vec<(Option<shadow::Entry>, u64)>,
+}
+
+impl Granted {
+    /// The keys the grant was made on.
+    pub fn keys(&self) -> &[FwKey] {
+        &self.keys
+    }
+
+    /// Takes the keys `gone` picks out of the grant, and returns them: their allow is ended
+    /// meanwhile (the address moved), so they aren't the grant's to put back.
+    pub fn take(&mut self, mut gone: impl FnMut(&FwKey) -> bool) -> Vec<FwKey> {
+        let mut out = Vec::new();
+        let mut kept = Vec::with_capacity(self.keys.len());
+        for (k, st) in self.keys.drain(..).zip(self.staged.drain(..)) {
+            if gone(&k) {
+                out.push(k);
+            } else {
+                kept.push((k, st));
+            }
+        }
+        (self.keys, self.staged) = kept.into_iter().unzip();
+        out
+    }
+}
+
 /// The firewall client.
 pub struct FwClient {
     pub tuning: FwTuning,
@@ -811,6 +843,11 @@ pub struct FwClient {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub replays_done: AtomicU64,
+    /// While true, [`Self::run_maintenance`] holds the neighbour events it would handle (tests: a
+    /// move the table shows before the firewall's own cleanup of it runs).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub hold_events: tokio::sync::watch::Sender<bool>,
     reconcile_now: Notify,
     /// Reconciles asked for ([`Self::reconcile_soon`], the periodic one too), and the count as
     /// it stood when the last finished pass began. Equal: every pass asked for has run, and
@@ -945,6 +982,8 @@ impl FwClient {
             replay_ready: Notify::new(),
             #[cfg(feature = "testkit")]
             replays_done: AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
+            hold_events: tokio::sync::watch::channel(false).0,
             reconcile_now: Notify::new(),
             reconcile_asked: AtomicU64::new(0),
             reconcile_served: AtomicU64::new(0),
@@ -2082,6 +2121,21 @@ impl FwClient {
         ip: IpAddr,
         secs: u64,
     ) -> Result<Vec<FwKey>, String> {
+        self.grant_staged(owner_text, addrs, ip, secs)
+            .await
+            .map(|g| g.keys)
+    }
+
+    /// [`Self::grant_allow`], returning what the grant staged on each key with what the key held
+    /// before ([`Granted`]): a change that fails after the grant succeeded puts each key back
+    /// with [`Self::undo_grant`], as a failed grant puts back its own.
+    pub async fn grant_staged(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        secs: u64,
+    ) -> Result<Granted, String> {
         if !self.needed() {
             return Err("the firewall isn't in use".into());
         }
@@ -2175,7 +2229,21 @@ impl FwClient {
             self.undo_allow(&keys, &staged, owner);
             return Err(reason);
         }
-        Ok(keys)
+        Ok(Granted { owner, keys, staged })
+    }
+
+    /// Puts back what a grant ([`Self::grant_staged`]) staged, once the change it belongs to fails
+    /// after it succeeded (a later grant refused, the store's write failed), as a failed grant's
+    /// own undo does ([`Self::undo_allow`]): each key whose allow is still what the grant staged
+    /// takes back the allow it had before, with that allow's device (another device's, where
+    /// the address's owner is unknown and several devices' allows list it) and expiry; DNS
+    /// grants keep theirs, but a device the address confirmedly left loses its DNS permission
+    /// there, and a key whose address another device holds now doesn't get the earlier device's
+    /// allow back. A key changed since (a revoke, a move's cleanup, a newer grant) keeps its
+    /// newer state. A change undoes its grants in the reverse of their order: a later grant
+    /// staged on top of an earlier one on a key shared with it.
+    pub fn undo_grant(&self, g: &Granted) {
+        self.undo_allow(&g.keys, &g.staged, g.owner);
     }
 
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
@@ -2563,55 +2631,74 @@ impl FwClient {
         if keys.is_empty() {
             return;
         }
-        let send = self.needed();
-        let owner = owner_of(device);
         let mut out = Outbox::new(self);
         {
             let mut sh = self.shadow();
-            // As an undo, only keys whose allow the device holds: one that moved to another
-            // device's allow meanwhile is that device's.
-            let held: Vec<FwKey> = keys
-                .iter()
-                .filter(|k| sh.get(k).is_some_and(|e| e.allow_owner == Some(owner)))
-                .copied()
-                .collect();
-            if end {
-                self.write_allow_in(&mut sh, &mut out, &held, None, Some(device), false);
-            }
-            let now = self.now_s();
-            for k in &held {
-                let Some(e) = sh.get(k).copied() else { continue };
-                let confirmed = k
-                    .src
-                    .and_then(|ip| self.owner_mac(&ip))
-                    .filter(|mac| !is_disputed(mac))
-                    .map(|mac| owner_of_mac(&mac));
-                let (Some(o), Some(d)) = (confirmed, e.dns_owner) else {
-                    continue;
-                };
-                if d == o {
-                    continue;
-                }
-                let old = e.exp();
-                sh.set_exps(k, 0, None, e.allow_exp, e.allow_owner, now);
-                let new = e.allow_exp;
-                if new == old {
-                    continue;
-                }
-                if send && new < old {
-                    self.undercut(k);
-                }
-                if new <= now {
-                    sh.remove(k);
-                    if send {
-                        out.delete(*k);
-                    }
-                } else if send {
-                    out.ensure(&mut sh, *k, new - now);
-                }
-            }
+            self.settle_departed_in(&mut sh, &mut out, device, keys, end);
         }
         out.finish();
+    }
+
+    /// [`Self::settle_departed`] under the shadow lock, the ops queued on `out`.
+    fn settle_departed_in(
+        &self,
+        sh: &mut Shadow,
+        out: &mut Outbox<'_>,
+        device: &str,
+        keys: &[FwKey],
+        end: bool,
+    ) {
+        let send = self.needed();
+        let owner = owner_of(device);
+        // A revoke, whether or not the map holds the key (or the device's allow on it): the
+        // seed mustn't take in a kernel entry for it ([`Shadow::note_unseeded_revocation`]).
+        if end {
+            for k in keys {
+                sh.note_unseeded_revocation(k);
+            }
+        }
+        // As an undo, only keys whose allow the device holds: one that moved to another
+        // device's allow meanwhile is that device's.
+        let held: Vec<FwKey> = keys
+            .iter()
+            .filter(|k| sh.get(k).is_some_and(|e| e.allow_owner == Some(owner)))
+            .copied()
+            .collect();
+        if end {
+            self.write_allow_in(sh, out, &held, None, Some(device), false);
+        }
+        let now = self.now_s();
+        for k in &held {
+            let Some(e) = sh.get(k).copied() else { continue };
+            let confirmed = k
+                .src
+                .and_then(|ip| self.owner_mac(&ip))
+                .filter(|mac| !is_disputed(mac))
+                .map(|mac| owner_of_mac(&mac));
+            let (Some(o), Some(d)) = (confirmed, e.dns_owner) else {
+                continue;
+            };
+            if d == o {
+                continue;
+            }
+            let old = e.exp();
+            sh.set_exps(k, 0, None, e.allow_exp, e.allow_owner, now);
+            let new = e.allow_exp;
+            if new == old {
+                continue;
+            }
+            if send && new < old {
+                self.undercut(k);
+            }
+            if new <= now {
+                sh.remove(k);
+                if send {
+                    out.delete(*k);
+                }
+            } else if send {
+                out.ensure(sh, *k, new - now);
+            }
+        }
     }
 
     /// Re-times `device`'s IP allow on `keys` to `secs` from now (what is sent as for
@@ -2624,11 +2711,13 @@ impl FwClient {
         self.write_allow(keys, Some(secs), Some(device), true);
     }
 
-    /// Ends `device`'s IP allow on those of `keys` whose address another device owns now
+    /// Releases `device`'s IP allow on those of `keys` whose address another device owns now
     /// ([`Self::owner_mac`]), checked under the shadow lock with the write, as a move's cleanup
-    /// checks, and returns them: a key whose address is `device`'s again is left as it is, and
-    /// so is one whose address is [`DISPUTED`] (no proof of a move). For a caller that picked
-    /// `keys` from a snapshot of the neighbour table, which can be older.
+    /// checks, and returns them: with the allow, the DNS permission there of a device the
+    /// address left goes too, the new owner's stays ([`Self::release_allow`]). A key whose
+    /// address is `device`'s again is left as it is, and so is one whose address is
+    /// [`DISPUTED`] (no proof of a move). For a caller that picked `keys` from a snapshot of the
+    /// neighbour table, which can be older.
     pub fn revoke_moved(&self, device: &str, keys: &[FwKey]) -> Vec<FwKey> {
         let owner = owner_of(device);
         let mut out = Outbox::new(self);
@@ -2644,7 +2733,9 @@ impl FwClient {
                 })
                 .copied()
                 .collect();
-            self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
+            // With the confirmed owner's cleanup, in the same step: the DNS permission there of
+            // a device the address left goes with the allow ([`Self::release_allow`]).
+            self.settle_departed_in(&mut sh, &mut out, device, &moved, true);
             moved
         };
         out.finish();
@@ -2683,6 +2774,11 @@ impl FwClient {
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
         for k in keys {
+            // A revoke, whether or not the map holds the key: the seed mustn't take in a kernel
+            // entry for it.
+            if secs.is_none() {
+                sh.note_unseeded_revocation(k);
+            }
             let Some(e) = sh.get(k).copied() else { continue };
             if let Some(owner) = guard {
                 // A re-time that would keep the allow on longer skips an address another
@@ -3289,33 +3385,22 @@ impl FwClient {
     /// Seeds the shadow map from a dump (edge-firewall.md §3 "Seeding from dump").
     async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<(), ConnError> {
         let cap = self.view.load().cap_s.max(1);
-        // A key the edge takes out of the map while the dumps are out (a revoke, an undone
-        // grant, a move's cleanup: changes can run before the seed) can still be in them: it
-        // stays out, and the reconcile after seeding deletes what the kernel still holds.
-        self.shadow().watch_removals();
         let mut all = Vec::new();
-        let mut failed = None;
         for s in SetId::ALL {
-            match self.dump_set(c, s).await {
-                Ok(entries) => all.push((s, entries)),
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
+            all.push((s, self.dump_set(c, s).await?));
         }
         let now = self.now_s();
         let mut sh = self.shadow();
-        let removed = sh.take_removals();
-        if let Some(e) = failed {
-            return Err(e);
-        }
         for (_, entries) in all {
             for (k, t) in entries {
                 if t == 0 {
                     continue; // permanent: not Picket's; the reconcile deletes it
                 }
-                if removed.contains(&k) {
+                // Removed or revoked by the edge since it started (changes can run before the seed;
+                // the dump can be older, or this seed a retry after one that failed): it stays
+                // out, and the reconcile after seeding deletes what the kernel still holds
+                // ([`Shadow::note_unseeded_revocation`]). Under the shadow lock, as the notes are.
+                if sh.unseeded_revoked(&k) {
                     continue;
                 }
                 // An answer's `ensure` was acked while the dump was out: the map has what the
@@ -3340,6 +3425,7 @@ impl FwClient {
                 sh.mark_seeded(&k);
             }
         }
+        sh.seed_merged();
         Ok(())
     }
 
@@ -3794,7 +3880,14 @@ impl FwClient {
             tokio::select! {
                 _ = tick.tick() => {}
                 e = events.recv() => match e {
-                    Ok(ev) => self.neighbour_event(ev),
+                    Ok(ev) => {
+                        #[cfg(feature = "testkit")]
+                        {
+                            let mut held = self.hold_events.subscribe();
+                            let _released = held.wait_for(|h| !*h).await;
+                        }
+                        self.neighbour_event(ev);
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("{n} neighbour events missed: reconciling with the neighbour table");
                         self.neighbour_catch_up(&neighbours.snapshot());
@@ -7174,9 +7267,8 @@ mod tests {
         assert!(c.live_exp(&k).is_none());
     }
 
-    /// A change's keys that nothing the device holds covers any more (a batch's earlier grants
-    /// undone after a later one is refused, an allow revoked or ended: [`crate::bypass`] settles
-    /// them with what stands) lose, with the device's allow, the DNS permission there of a device
+    /// A committed change's keys that nothing the device holds covers any more (an allow revoked,
+    /// ended or moved: [`crate::bypass`] settles them with what stands) lose, with the device's allow, the DNS permission there of a device
     /// the key's address has left, as the table confirms, as a failed grant's undo takes it
     /// (#134, [`FwClient::release_allow`]). The address's current owner's DNS permission stays,
     /// and so does a departed device's under a dispute (no proof of a move). A key that keeps the
@@ -7219,7 +7311,7 @@ mod tests {
         // x[0] moves to b (the table shows it; the watch's event for it hasn't been handled).
         c.neighbours
             .replace(&[(xs[0], b), (xs[1], a), (xs[2], a), (xs[3], a)]);
-        // The change is undone: of a's allows, only another one on x[3]'s key stands.
+        // The change is settled: of a's allows, only another one on x[3]'s key stands.
         let mut other = crate::allows::tests::allow("a-9", AllowKind::Ip, 900);
         other.device = a_text.clone();
         other.target = ks[3].dst.to_string();
@@ -7261,6 +7353,67 @@ mod tests {
             Some(owner_of_mac(&a)),
             "a dispute is no proof of a move"
         );
+    }
+
+    /// A change that finds a key's address moved to another device ([`FwClient::revoke_moved`]:
+    /// its snapshot of the table shows the move, the watch's event for it not handled yet) takes
+    /// off, with its device's allow, in the same step, the DNS permission there of the device
+    /// the address left (#134), as a failed grant's undo does. The new owner's DNS permission
+    /// stays, and a key whose address is disputed (no proof of a move) is left as it is.
+    #[tokio::test]
+    async fn a_move_a_change_finds_takes_the_departed_devices_dns_permission() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let a_text = crate::neighbours::format_mac(&a);
+        let ks: Vec<FwKey> = (1..=3)
+            .map(|i| pkey(&format!("192.168.1.6{i}"), &format!("100.100.100.11{i}")))
+            .collect();
+        let xs: Vec<IpAddr> = ks.iter().map(|k| k.src.unwrap()).collect();
+        let cr: &FwClient = &c;
+        let settled = |k: FwKey| until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k));
+        // x[1] and x[2] are b's first (the watch hears of x[2]), and b answers on x[1]'s key.
+        c.neighbours.replace(&[(xs[1], b), (xs[2], b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: xs[2] });
+        assert_eq!(ensure_mac(&c, xs[1], b, ks[1].dst, 600).await.refusal, None);
+        assert!(settled(ks[1]).await);
+        // Then the table has each a's: a's DNS permission on x[0]'s and x[2]'s keys, and its
+        // allow on all three.
+        c.neighbours
+            .replace(&xs.iter().map(|&x| (x, a)).collect::<Vec<_>>());
+        for i in [0, 2] {
+            assert_eq!(ensure_mac(&c, xs[i], a, ks[i].dst, 600).await.refusal, None);
+            assert!(settled(ks[i]).await);
+        }
+        for (k, &x) in ks.iter().zip(&xs) {
+            assert_eq!(c.grant_allow(&a_text, &[x], k.dst, 900).await.unwrap(), [*k]);
+        }
+        let dns_of = |k: &FwKey| c.shadow().get(k).and_then(|e| e.dns_owner);
+        assert_eq!(dns_of(&ks[1]), Some(owner_of_mac(&b)));
+        // x[0] and x[1] move to b.
+        c.neighbours.replace(&[(xs[0], b), (xs[1], b), (xs[2], a)]);
+        assert_eq!(c.revoke_moved(&a_text, &ks[..2]), ks[..2]);
+        assert!(c.live_exp(&ks[0]).is_none(), "{:?}", c.shadow().get(&ks[0]));
+        assert!(!c.holds_allow(&a_text, &ks[1]));
+        assert_eq!(dns_of(&ks[1]), Some(owner_of_mac(&b)), "the new owner's stays");
+        assert!(c.live_exp(&ks[1]).is_some());
+        // x[2] leaves, and its departure is pushed out: its records disagree (a dispute).
+        c.neighbours.replace(&[]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert!(c.owner_mac(&xs[2]).is_some_and(|o| is_disputed(&o)));
+        assert!(c.revoke_moved(&a_text, &ks[2..]).is_empty());
+        assert!(c.holds_allow(&a_text, &ks[2]));
+        assert_eq!(dns_of(&ks[2]), Some(owner_of_mac(&a)));
     }
 
     /// The stored allows' replay leaves a key with the device whose allow the map holds there

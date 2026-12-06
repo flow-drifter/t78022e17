@@ -2489,6 +2489,176 @@ async fn the_stored_allows_replay_keeps_a_key_with_its_committed_device() {
     e.r.shutdown().await;
 }
 
+/// A change that fails after a grant on a key another device's allow held (the address's owner
+/// unknown: both devices' allows list it) gives the key back to that device with its end (#134):
+/// each grant is undone from what it staged, the last first, rather than worked out again from
+/// the requesting device's own allows, after a later grant the helper refuses and after a store
+/// write that fails alike, and the stored allows' replay then keeps the key with its device. Two
+/// extensions of the requester's allows that share the key are undone in turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_change_gives_a_contested_key_back_to_its_device() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = refuse_gate(
+        h.path.clone(),
+        d.run.join("refuse.sock"),
+        vec!["9.9.9.9".parse().unwrap()],
+    );
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(gate),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let replays = || edge.fw.replays_done.load(Ordering::SeqCst);
+    assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
+    let target = "203.0.113.80";
+    let timeout_of = || {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let theirs = || timeout_of().is_some_and(|t| t <= 3000 && t + 60 >= 3000);
+    let replayed = || async {
+        let before = replays();
+        edge.fw.request_replay();
+        assert!(wait_until(T, || replays() > before).await, "the replay never ran");
+    };
+    // The requester's two allows for the IP, and another device's longer one, which the replay
+    // gives the key.
+    let r1 = stored_ip_allow("a-000000000081", target, 600);
+    let r2 = stored_ip_allow("a-000000000082", target, 900);
+    let mut c = stored_ip_allow("a-000000000083", target, 3000);
+    c.device = "02:00:00:00:00:0c".into();
+    for a in [&r1, &r2, &c] {
+        edge.allows.upsert(a.clone()).unwrap();
+    }
+    replayed().await;
+    assert!(wait_until(T, theirs).await, "{:?}", timeout_of());
+    // Both extensions are granted, then the helper refuses the new allow after them.
+    let before = edge.allows.list();
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([
+                {"allow_id": r1.allow_id, "expires_at": now() + 1200},
+                {"allow_id": r2.allow_id, "expires_at": now() + 1500},
+                {"ip": "9.9.9.9", "expires_at": now() + 600},
+            ])),
+        )
+        .await;
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(2)),
+        "{v}"
+    );
+    assert_eq!(edge.allows.list(), before);
+    assert!(wait_until(T, theirs).await, "{:?}", timeout_of());
+    replayed().await;
+    assert!(theirs(), "{:?}", timeout_of());
+    // An extension whose write fails: allows.json's place is a non-empty directory.
+    let path = e._d.data.join("allows.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("x")).unwrap();
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": r1.allow_id, "expires_at": now() + 1200}])),
+        )
+        .await;
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(v["error"]["code"], "storage", "{v}");
+    assert!(wait_until(T, theirs).await, "{:?}", timeout_of());
+    replayed().await;
+    assert!(theirs(), "{:?}", timeout_of());
+    e.r.shutdown().await;
+}
+
+/// An address that moves to another device while a new IP allow's grant awaits the helper's ack
+/// loses, as the change takes the allow off it, the DNS permission there of the device it left
+/// (#134), as a failed grant's undo takes it, though the firewall's own cleanup of the move
+/// hasn't run. The device's other address keeps the allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_during_the_ack_wait_takes_the_departed_devices_dns_permission() {
+    use picket_api::edge_config::ProfileFirewall;
+    use picket_edge::dns::{FwAddr, FwRequest};
+    use picket_edge::neighbours::Change;
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    // Startup's replay (and the reconcile after it) is done.
+    assert!(wait_until(T, || edge.fw.replays_done.load(Ordering::SeqCst) >= 1).await);
+    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+    let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
+    let target = "203.0.113.90";
+    // The firewall's handling of neighbour events is held throughout: its own work on them
+    // (backfilling a's DNS grant to y, which would leave the IP unblocked for a there, and the
+    // move's cleanup) doesn't run; the table is what the change and the grants read.
+    edge.fw.hold_events.send_replace(true);
+    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    // a's DNS permission for the IP on x (an answer that waits for its ack).
+    let device = picket_edge::dns::profiles::DeviceKey::Mac(a);
+    let fw = ProfileFirewall {
+        confirm_before_answer: true,
+        ..ProfileFirewall::default()
+    };
+    let addrs = [FwAddr {
+        ip: target.parse().unwrap(),
+        client_ttl: 900,
+    }];
+    let o = edge
+        .fw
+        .ensure(&FwRequest {
+            client: x,
+            device: &device,
+            profile: "p",
+            firewall: &fw,
+            addrs: &addrs,
+        })
+        .await;
+    assert_eq!(o.refusal, None);
+    assert!(h.has("picket4", Some("127.0.0.1"), target));
+    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    // The grant's ack is held until x has moved.
+    gate.hold.send_replace(true);
+    let req = e.ext("PATCH", Some(json!([{"ip": target, "expires_at": now() + 600}])));
+    let mover = async {
+        // The grant's entry on y reaches the helper (its ack held): x moves.
+        assert!(wait_until(T, || h.has("picket4", Some("127.0.0.2"), target)).await);
+        edge.neighbours.apply(&[Change::Upsert { ip: x, mac: b }]);
+        gate.hold.send_replace(false);
+    };
+    let ((st, v), ()) = tokio::join!(req, mover);
+    assert_eq!(st, 200, "{v}");
+    let id = v[0]["allow_id"].as_str().unwrap().to_owned();
+    let stored = edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
+    assert_eq!(stored.addresses, ["127.0.0.2"]);
+    assert!(
+        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), target)).await,
+        "the departed device's DNS permission stayed: {:?}",
+        h.members("picket4")
+    );
+    assert!(h.has("picket4", Some("127.0.0.2"), target));
+    edge.fw.hold_events.send_replace(false);
+    e.r.shutdown().await;
+}
+
 /// A replay asked for that finds the clock unsynchronised once it has the allow changes' turn
 /// doesn't run (#134: expiries are wall-clock times); it is kept, and runs once the clock syncs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -84,7 +84,7 @@ use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
 use crate::edge::Edge;
 use crate::firewall::shadow::{FwKey, SetId};
-use crate::firewall::{FwClient, IpBlock};
+use crate::firewall::{FwClient, Granted, IpBlock};
 use ring::{Entry, Ring, Source};
 
 /// The bypass API's path.
@@ -472,14 +472,15 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
     u64::try_from((end - now).as_secs()).ok().filter(|&s| s >= 1)
 }
 
-/// Sets `device`'s IP allow on each of `keys` (keys a change touched) to what the allows that
-/// stand give it (`standing`: the store as committed after a change, or as it still is when a
-/// change is undone): the latest end among `device`'s IP allows that cover the key, reckoned on
+/// Sets `device`'s IP allow on each of `keys` (keys a committed change touched: a revoke, a
+/// shortening, a re-check) to what the allows that stand give it (`standing`: the store as
+/// committed): the latest end among `device`'s IP allows that cover the key, reckoned on
 /// `now` (the caller's clock read just before, not when the change was decided: grants, acks and
 /// a store write can come between); none (released, [`FwClient::release_allow`]) where none does
 /// or less than a second of it is left, or where the key's address isn't the device's any more.
 /// Two allows of one device for one IP share its keys (a store can hold both): ending or
-/// shortening one, or undoing a grant to it, leaves the other's end.
+/// shortening one leaves the other's end. A change that fails puts back what its grants staged
+/// instead ([`undo_grants`]).
 pub(crate) fn settle_allow_keys(
     fw: &FwClient,
     device: &str,
@@ -1172,8 +1173,8 @@ impl Bypass {
             }
         }
         // The firewall steps that need the helper's ack come first: new and extended IP allows.
-        // If one fails (or the write after them does), each is put back as it was: a new one's
-        // entries removed, an extended one's back at its previous expiry (all or nothing).
+        // If one fails (or the write after them does), each key is put back as it was, with the
+        // device whose allow it held (all or nothing, [`undo_grants`]).
         // Shortenings and revocations can't fail the request and follow the write.
         // The grants planned, each new and extended IP allow with the IP and the addresses its
         // pairs go to (an extension's are the stored allow's), all checked before any reaches
@@ -1220,7 +1221,9 @@ impl Bypass {
         // earlier grants' acks can have taken a while. One whose end has come meanwhile isn't
         // made (its entry would outlive it), and the request is refused as for a grant the
         // firewall refuses: what was granted is undone, nothing is recorded.
-        let mut granted: Vec<Vec<FwKey>> = Vec::new();
+        // What each grant staged, in order: a failure after it puts each key back as it was
+        // ([`undo_grants`]).
+        let mut granted: Vec<Granted> = Vec::new();
         for PlannedGrant {
             allow: a,
             entry,
@@ -1229,13 +1232,13 @@ impl Bypass {
         } in grants
         {
             let result = match secs_left(a.expires_at, self.now()) {
-                Some(secs) => edge.fw.grant_allow(&text, &addrs, ip, secs).await,
+                Some(secs) => edge.fw.grant_staged(&text, &addrs, ip, secs).await,
                 None => Err("its end came before the firewall could take it".to_owned()),
             };
             match result {
-                Ok(keys) => granted.push(keys),
+                Ok(g) => granted.push(g),
                 Err(reason) => {
-                    undo_grants(edge, &text, &granted, self.now());
+                    undo_grants(edge, &granted);
                     return Err(Refusal::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "firewall",
@@ -1265,11 +1268,9 @@ impl Bypass {
                 })
                 .flatten()
                 .collect();
-            for keys in &mut granted {
-                let (kept, moved): (Vec<FwKey>, Vec<FwKey>) =
-                    keys.drain(..).partition(|k| listed.contains(k));
-                edge.fw.revoke_allow(&text, &moved);
-                *keys = kept;
+            for g in &mut granted {
+                let moved = g.take(|k| !listed.contains(k));
+                edge.fw.release_allow(&text, &moved);
             }
         }
         // One write for every change, then the records.
@@ -1302,7 +1303,7 @@ impl Bypass {
             .map_err(crate::diag::cap)
             .and_then(|r| r.map_err(|e| crate::diag::cap_chain(&e)));
         if let Err(e) = r {
-            undo_grants(edge, &text, &granted, self.now());
+            undo_grants(edge, &granted);
             return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "storage", e, None));
         }
         drop_moved_after_write(edge, upserts.iter_mut().map(|(a, _)| a));
@@ -1555,6 +1556,8 @@ impl Bypass {
         // Keys this re-check granted to new addresses, with the device each was granted to (put
         // back if nothing records them). A catch-up re-checks every device's allows.
         let mut granted: DeviceKeys = Vec::new();
+        // What each of those grants staged, in order: put back if the write fails.
+        let mut stagings: Vec<Granted> = Vec::new();
         for a in edge.allows.list() {
             if only.is_some_and(|d| d != a.device) || a.expires_at <= now {
                 continue;
@@ -1662,13 +1665,14 @@ impl Bypass {
                                 let device = n.device.as_str();
                                 let results =
                                     futures_util::future::join_all(added.iter().map(|&x| async move {
-                                        (x, edge.fw.grant_allow(device, &[x], ip, secs).await)
+                                        (x, edge.fw.grant_staged(device, &[x], ip, secs).await)
                                     }))
                                     .await;
                                 for (x, r) in results {
                                     match r {
-                                        Ok(keys) => {
-                                            granted.extend(keys.into_iter().map(|k| (n.device.clone(), k)));
+                                        Ok(g) => {
+                                            granted.extend(g.keys().iter().map(|k| (n.device.clone(), *k)));
+                                            stagings.push(g);
                                             if !n.addresses.contains(&x.to_string()) {
                                                 n.addresses.push(x.to_string());
                                             }
@@ -1712,7 +1716,7 @@ impl Bypass {
         let (granted, moved): (DeviceKeys, DeviceKeys) = granted
             .into_iter()
             .partition(|(d, k)| listed.contains(&(d.as_str(), *k)));
-        revoke_each(edge, &moved);
+        release_each(edge, &moved);
         // Every change takes effect whether or not allows.json takes it, address expansions
         // included (their kernel entries exist already): the memory stays authoritative, so a
         // later revocation removes every address it lists, and the write is retried until it
@@ -1735,9 +1739,9 @@ impl Bypass {
         };
         if let Some(e) = failed {
             tracing::warn!("re-checking temporary allows: {e}");
-            // Nothing recorded: the new addresses' entries go again, but for what the allows that
-            // stand give them.
-            settle_each(&edge.fw, &granted, &edge.allows.list(), self.now());
+            // Nothing recorded: each key the expansions granted goes back to what it held before
+            // ([`undo_grants`]).
+            undo_grants(edge, &stagings);
             return;
         }
         drop_moved_after_write(edge, changes.iter_mut().map(|(a, _)| a));
@@ -1888,14 +1892,16 @@ fn settle_each(fw: &FwClient, keys: &[(String, FwKey)], standing: &[StoredAllow]
     }
 }
 
-/// Ends the IP allow on each key for the device it was granted to.
-fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
+/// Releases the IP allow on each key for the device it was granted to
+/// ([`FwClient::release_allow`]: an address that moved, whose departed device's DNS permission
+/// goes with it).
+fn release_each(edge: &Edge, keys: &[(String, FwKey)]) {
     let mut by_device: HashMap<&str, Vec<FwKey>> = HashMap::new();
     for (device, k) in keys {
         by_device.entry(device.as_str()).or_default().push(*k);
     }
     for (device, keys) in by_device {
-        edge.fw.revoke_allow(device, &keys);
+        edge.fw.release_allow(device, &keys);
     }
 }
 
@@ -1949,19 +1955,20 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
             addresses: moved,
             ..a.clone()
         };
-        edge.fw.revoke_allow(&a.device, &allow_keys(&gone));
+        edge.fw.release_allow(&a.device, &allow_keys(&gone));
         a.addresses = kept;
     }
 }
 
-/// Undoes the grants of a change that failed (`granted`: their keys): each key gets back what
-/// the allows that still stand give it, the store being as it was ([`settle_allow_keys`]): a new
-/// allow's keys go unless another allow of the device covers them, an extended one's take the
-/// latest end among the allows covering them, and a key whose address another device holds now
-/// goes rather than getting an expiry back.
-fn undo_grants(edge: &Edge, device: &str, granted: &[Vec<FwKey>], now: Timestamp) {
-    let keys: Vec<FwKey> = granted.iter().flatten().copied().collect();
-    settle_allow_keys(&edge.fw, device, &keys, &edge.allows.list(), now);
+/// Undoes the grants of a change that failed after they succeeded (`granted`: what each staged,
+/// in the order they were made): each key gets back what it held before, with its device and
+/// expiry, where it still holds what the change staged ([`FwClient::undo_grant`]). The last grant
+/// goes first: one staged on top of an earlier grant's key (two allows of the device for one IP
+/// share it) puts back the earlier grant's state, which that grant then puts back in turn.
+fn undo_grants(edge: &Edge, granted: &[Granted]) {
+    for g in granted.iter().rev() {
+        edge.fw.undo_grant(g);
+    }
 }
 
 /// True for an IP an allow may name (edge.md §12): unicast, and not the edge itself. The

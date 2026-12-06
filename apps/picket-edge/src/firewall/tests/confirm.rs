@@ -841,6 +841,106 @@ async fn a_key_removed_while_the_dumps_are_out_stays_out() {
     quiet(&c).await;
 }
 
+/// A revoke of a key the map never held (its kernel entry is from before the restart), released
+/// or revoked, keeps the seed from taking the entry in (#134), through a seed that fails (the
+/// helper went away while its dump was out) to the one retried on the next connection: the
+/// reconcile after it deletes the entry. A re-time (no revoke) keeps nothing out, and the
+/// kernel's other entries are taken in.
+#[tokio::test]
+async fn a_revoked_key_the_map_never_held_stays_out_of_a_retried_seed() {
+    let f = fake(Duration::ZERO);
+    let hold = Arc::new(Notify::new());
+    f.st().pause_dump = Some(Arc::clone(&hold));
+    let (k, k2, other) = (
+        pkey("192.168.1.10", "4.4.5.6"),
+        pkey("192.168.1.10", "4.4.5.7"),
+        pkey("192.168.1.10", "4.4.5.9"),
+    );
+    f.st().dump.insert(
+        sets::PICKET4.into(),
+        vec![k.entry(600), k2.entry(600), other.entry(600)],
+    );
+    let c = client(&f.path);
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    assert!(until(T, || f.st().dumps_held > 0).await, "the dump is out");
+    c.release_allow("192.168.1.10", &[k]);
+    c.revoke_allow("192.168.1.10", &[k2]);
+    c.retime_allow("192.168.1.10", &[other], 60);
+    assert!(c.shadow().get(&k).is_none());
+    // The helper goes away with the dump out: that seed fails.
+    let held = f.st().dumps_held;
+    f.stop();
+    f.restart();
+    assert!(until(T, || f.st().dumps_held > held).await, "a seed is retried");
+    assert!(!c.seeded.load(Relaxed));
+    f.st().pause_dump = None;
+    hold.notify_waiters();
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    for k in [k, k2] {
+        assert!(
+            c.live_exp(&k).is_none(),
+            "the seed took it in: {:?}",
+            c.shadow().get(&k)
+        );
+        assert!(
+            until(T, || ops_on(&f, &k).last().is_some_and(|(ensure, _)| !ensure)).await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+    }
+    assert!(c.live_exp(&other).is_some());
+    quiet(&c).await;
+}
+
+/// Past the bound of revocations kept for the seed in one set ([`shadow::MAX_UNSEEDED_REVOCATIONS`]),
+/// the seed takes in none of that set's kernel entries the map lacks (#134: none of them can be
+/// told from a revoked one); another set's are taken in, and an entry the map holds live (a grant
+/// made while the dump was out) stays as the map has it.
+#[tokio::test]
+async fn past_the_bound_a_sets_seed_takes_in_only_what_the_map_holds() {
+    let f = fake(Duration::ZERO);
+    let hold = Arc::new(Notify::new());
+    f.st().pause_dump = Some(Arc::clone(&hold));
+    let row4 = pkey("192.168.1.10", "4.4.5.6");
+    let row6 = FwKey {
+        set: SetId::P6,
+        src: Some("fd00::10".parse().unwrap()),
+        dst: "2001:db8::6".parse().unwrap(),
+    };
+    f.st().dump.insert(sets::PICKET4.into(), vec![row4.entry(600)]);
+    f.st().dump.insert(sets::PICKET6.into(), vec![row6.entry(600)]);
+    let c = client(&f.path);
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    up(&c).await;
+    assert!(until(T, || f.st().dumps_held > 0).await, "the dump is out");
+    let (m, x) = ([0x02, 0, 0, 0, 0, 1], "192.168.1.20".parse::<IpAddr>().unwrap());
+    c.neighbours.replace(&[(x, m)]);
+    let m_text = crate::neighbours::format_mac(&m);
+    let live = c
+        .grant_allow(&m_text, &[x], "4.4.5.7".parse().unwrap(), 600)
+        .await
+        .unwrap()[0];
+    let many: Vec<FwKey> = (0..=shadow::MAX_UNSEEDED_REVOCATIONS as u32)
+        .map(|i| FwKey {
+            set: SetId::P4,
+            src: Some(IpAddr::from((0x0a00_0000 | i).to_be_bytes())),
+            dst: "4.4.4.4".parse().unwrap(),
+        })
+        .collect();
+    c.release_allow("10.0.0.1", &many);
+    f.st().pause_dump = None;
+    hold.notify_waiters();
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    assert!(c.live_exp(&row4).is_none(), "{:?}", c.shadow().get(&row4));
+    assert!(c.live_exp(&row6).is_some(), "another set's entry is taken in");
+    assert!(c.holds_allow(&m_text, &live), "the live grant stays");
+    quiet(&c).await;
+}
+
 #[tokio::test]
 async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_without_waiting() {
     let f = fake(Duration::ZERO);
