@@ -408,8 +408,8 @@ impl SharedRss {
 }
 
 struct RssSampler {
-    stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RssSampler {
@@ -418,35 +418,109 @@ impl RssSampler {
     ///
     /// Always call this strictly BEFORE both `rss.start_window()` and `GLOBAL.start_window()` so
     /// thread creation, stack page faults, and initial `/proc` reads precede BOTH baselines.
+    /// Both `finish(self)` and `Drop` signal the condvar and join the thread inside
+    /// `GLOBAL.without_tracking`, preventing background reads from continuing after drop/unwind
+    /// while preserving exact-byte `PeakAlloc` boundaries.
     fn start(rss: Arc<SharedRss>) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(AtomicBool::new(false));
-        let s = Arc::clone(&stop);
-        let r = Arc::clone(&ready);
-        let thread = std::thread::spawn(move || {
-            GLOBAL.without_tracking(|| {
-                // Warm thread stack and `/proc/self/status` read before signalling readiness so
-                // startup page faults occur strictly before `rss.start_window()` / `GLOBAL.start_window()`.
-                rss.sample();
-                r.store(true, Ordering::Release);
-                while !s.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_micros(500));
-                    if s.load(Ordering::Relaxed) {
-                        break;
+        use std::sync::atomic::AtomicU8;
+        const STARTING: u8 = 0;
+        const READY: u8 = 1;
+        const PANICKED: u8 = 2;
+
+        let (stop, ready, thread) = GLOBAL.without_tracking(|| {
+            let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let ready = Arc::new(AtomicU8::new(STARTING));
+            let s = Arc::clone(&stop);
+            let r = Arc::clone(&ready);
+            let thread = std::thread::spawn(move || {
+                struct ReadyAbortGuard(Arc<AtomicU8>);
+                impl Drop for ReadyAbortGuard {
+                    fn drop(&mut self) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort panic signal if sampler unwinds before READY"
+                        )]
+                        let _ = self.0.compare_exchange(
+                            STARTING,
+                            PANICKED,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
                     }
-                    rss.sample();
                 }
+                let _abort_guard = ReadyAbortGuard(Arc::clone(&r));
+                GLOBAL.without_tracking(|| {
+                    // Warm thread stack and `/proc/self/status` read before signalling readiness so
+                    // startup page faults occur strictly before `rss.start_window()` / `GLOBAL.start_window()`.
+                    rss.sample();
+                    r.store(READY, Ordering::Release);
+                    let (lock, cv) = &*s;
+                    loop {
+                        let g = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if *g {
+                            break;
+                        }
+                        let (g, _) = cv
+                            .wait_timeout(g, Duration::from_micros(500))
+                            .unwrap_or_else(|p| p.into_inner());
+                        if *g {
+                            break;
+                        }
+                        drop(g);
+                        rss.sample();
+                    }
+                });
             });
+            (stop, ready, thread)
         });
-        while !ready.load(Ordering::Acquire) {
-            std::thread::yield_now();
+
+        let mut sampler = Self {
+            stop,
+            thread: Some(thread),
+        };
+        loop {
+            match ready.load(Ordering::Acquire) {
+                READY => return sampler,
+                PANICKED => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "join panicked sampler thread before propagating panic"
+                    )]
+                    let _ = sampler.stop_and_join();
+                    panic!("RssSampler thread panicked during warm-up sample");
+                }
+                _ => std::thread::yield_now(),
+            }
         }
-        Self { stop, thread }
     }
 
-    fn finish(self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.thread.join().unwrap();
+    fn stop_and_join(&mut self) -> std::thread::Result<()> {
+        GLOBAL.without_tracking(|| {
+            let (lock, cv) = &*self.stop;
+            {
+                let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+                *stopped = true;
+            }
+            cv.notify_all();
+            match self.thread.take() {
+                Some(handle) => handle.join(),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn finish(mut self) {
+        self.stop_and_join().unwrap();
+    }
+}
+
+impl Drop for RssSampler {
+    fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop must stop and join sampler thread cleanly without double-panicking on unwind"
+        )]
+        let _ = self.stop_and_join();
     }
 }
 
@@ -904,6 +978,77 @@ impl picket_bundle::page::PageReader for ReadOnlyPages<'_> {
 }
 
 const MOCK_CORE_CTL_ENV: &str = "PLAN153_MOCK_CORE_CTL_SOCK";
+const MOCK_CORE_FAULT_ENV: &str = "PLAN153_MOCK_CORE_TEST_FAULT";
+
+/// RAII child-process guard constructed immediately after `Command::spawn()` so ANY handshake
+/// error, EOF before ready, timeout, panic unwind, or normal drop always kills and reaps the child
+/// within a bounded grace period (preventing leaked orphans or unreaped zombies).
+struct ChildGuard {
+    child: Option<std::process::Child>,
+    grace: Duration,
+}
+
+impl ChildGuard {
+    fn new(child: std::process::Child, grace: Duration) -> Self {
+        Self {
+            child: Some(child),
+            grace,
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
+    }
+
+    fn set_grace(&mut self, grace: Duration) {
+        self.grace = grace;
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => {
+                let status = c.try_wait()?;
+                if status.is_some() {
+                    self.child = None;
+                }
+                Ok(status)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn reap(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + self.grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort child process kill/reap on drop or early handshake failure"
+                    )]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
 
 struct IsolatedCtl {
     writer: std::os::unix::net::UnixStream,
@@ -916,8 +1061,8 @@ struct IsolatedCtl {
 /// mock-server tracked heap (`PeakAlloc`) or OS RSS (`VmRSS`/`VmHWM`) in the measured Edge process.
 struct IsolatedMockCore {
     _dir: tempfile::TempDir,
-    child: std::process::Child,
     ctl: Mutex<IsolatedCtl>,
+    child: ChildGuard,
     pid: u32,
     url: String,
     fingerprint: String,
@@ -925,75 +1070,158 @@ struct IsolatedMockCore {
 
 impl IsolatedMockCore {
     fn start() -> Self {
+        Self::try_start_with_fault(None, Duration::from_secs(30), Duration::from_secs(30))
+            .unwrap_or_else(|(_, err)| panic!("{err}"))
+    }
+
+    fn try_start_with_fault(
+        fault_mode: Option<&str>,
+        accept_timeout: Duration,
+        handshake_timeout: Duration,
+    ) -> Result<Self, (Option<u32>, String)> {
         use std::io::{BufRead, BufReader};
         use std::os::unix::net::UnixListener;
 
-        let exe = std::env::current_exe().expect("resolve current_exe for isolated MockCore");
-        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe()
+            .map_err(|e| (None, format!("resolve current_exe for isolated MockCore: {e}")))?;
+        let dir = tempfile::tempdir()
+            .map_err(|e| (None, format!("create isolated MockCore tempdir: {e}")))?;
         let sock_path = dir.path().join("mock-core.sock");
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| (None, format!("bind isolated MockCore control socket: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| (None, format!("configure isolated MockCore listener: {e}")))?;
 
-        let mut child = std::process::Command::new(exe)
-            .args([
-                "isolated_mock_core_child_process",
-                "--exact",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(MOCK_CORE_CTL_ENV, &sock_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit())
-            .spawn()
-            .expect("spawn isolated MockCore child process");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "isolated_mock_core_child_process",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(MOCK_CORE_CTL_ENV, &sock_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+        if let Some(mode) = fault_mode {
+            cmd.env(MOCK_CORE_FAULT_ENV, mode);
+        } else {
+            cmd.env_remove(MOCK_CORE_FAULT_ENV);
+        }
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // Guard the spawned child immediately so ANY error, EOF, timeout, or panic unwind during
+        // handshake kills and reaps it within a bounded grace period.
+        let mut child = ChildGuard::new(
+            cmd.spawn()
+                .map_err(|e| (None, format!("spawn isolated MockCore child process: {e}")))?,
+            Duration::from_millis(50),
+        );
+        let spawned_pid = child.pid();
+
+        let deadline = std::time::Instant::now() + accept_timeout;
         let stream = loop {
             match listener.accept() {
                 Ok((s, _)) => break s,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Some(status) = child.try_wait().unwrap() {
-                        panic!("isolated MockCore child exited early before connecting: {status}");
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| (spawned_pid, format!("poll isolated MockCore child: {e}")))?
+                    {
+                        return Err((
+                            spawned_pid,
+                            format!("isolated MockCore child exited early before connecting: {status}"),
+                        ));
                     }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for isolated MockCore child to connect"
-                    );
+                    if std::time::Instant::now() >= deadline {
+                        return Err((
+                            spawned_pid,
+                            "timed out waiting for isolated MockCore child to connect".into(),
+                        ));
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => panic!("accept isolated MockCore control socket: {e}"),
+                Err(e) => {
+                    return Err((
+                        spawned_pid,
+                        format!("accept isolated MockCore control socket: {e}"),
+                    ));
+                }
             }
         };
-        stream.set_nonblocking(false).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream
+            .set_nonblocking(false)
+            .map_err(|e| (spawned_pid, format!("set blocking on control socket: {e}")))?;
+        stream
+            .set_read_timeout(Some(handshake_timeout))
+            .map_err(|e| (spawned_pid, format!("set handshake read timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(handshake_timeout))
+            .map_err(|e| (spawned_pid, format!("set handshake write timeout: {e}")))?;
 
-        let writer = stream.try_clone().unwrap();
+        let writer = stream
+            .try_clone()
+            .map_err(|e| (spawned_pid, format!("clone control socket: {e}")))?;
         let mut reader = BufReader::new(stream);
         let mut ready_line = String::new();
-        reader.read_line(&mut ready_line).unwrap();
-        let ready: Value = serde_json::from_str(ready_line.trim()).unwrap_or_else(|e| {
-            panic!("invalid isolated MockCore ready banner {ready_line:?}: {e}")
-        });
-        let pid = ready["pid"].as_u64().unwrap() as u32;
-        assert_ne!(
-            pid,
-            std::process::id(),
-            "isolated MockCore must run in a distinct OS process"
-        );
-        let url = ready["url"].as_str().unwrap().to_owned();
-        let fingerprint = ready["fingerprint"].as_str().unwrap().to_owned();
+        let n = reader
+            .read_line(&mut ready_line)
+            .map_err(|e| (spawned_pid, format!("read isolated MockCore ready banner: {e}")))?;
+        if n == 0 {
+            return Err((
+                spawned_pid,
+                "isolated MockCore closed control socket (EOF) before ready banner".into(),
+            ));
+        }
+        let ready: Value = serde_json::from_str(ready_line.trim()).map_err(|e| {
+            (
+                spawned_pid,
+                format!("invalid isolated MockCore ready banner {ready_line:?}: {e}"),
+            )
+        })?;
+        let pid = ready["pid"]
+            .as_u64()
+            .ok_or_else(|| (spawned_pid, "isolated MockCore ready banner missing pid".into()))?
+            as u32;
+        if pid == std::process::id() {
+            return Err((
+                spawned_pid,
+                "isolated MockCore must run in a distinct OS process".into(),
+            ));
+        }
+        let url = ready["url"]
+            .as_str()
+            .ok_or_else(|| (spawned_pid, "isolated MockCore ready banner missing url".into()))?
+            .to_owned();
+        let fingerprint = ready["fingerprint"]
+            .as_str()
+            .ok_or_else(|| {
+                (
+                    spawned_pid,
+                    "isolated MockCore ready banner missing fingerprint".into(),
+                )
+            })?
+            .to_owned();
 
-        Self {
+        // Handshake succeeded: switch to steady-state RPC timeouts and clean shutdown grace.
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| (spawned_pid, format!("set RPC read timeout: {e}")))?;
+        writer
+            .set_write_timeout(Some(Duration::from_secs(60)))
+            .map_err(|e| (spawned_pid, format!("set RPC write timeout: {e}")))?;
+        child.set_grace(Duration::from_millis(500));
+
+        Ok(Self {
             _dir: dir,
-            child,
             ctl: Mutex::new(IsolatedCtl { writer, reader }),
+            child,
             pid,
             url,
             fingerprint,
-        }
+        })
     }
 
     fn rpc(&self, header: &Value, payloads: &[&[u8]]) -> Value {
@@ -1145,26 +1373,7 @@ impl Drop for IsolatedMockCore {
                 let _ = ctl.writer.shutdown(std::net::Shutdown::Both);
             }
         }
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                _ => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort child process kill/reap on drop"
-                    )]
-                    {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                    }
-                    return;
-                }
-            }
-        }
+        self.child.reap();
     }
 }
 
@@ -1204,6 +1413,45 @@ fn isolated_mock_core_child_process() {
     let Some(sock_path) = std::env::var_os(MOCK_CORE_CTL_ENV) else {
         return;
     };
+    if let Ok(fault) = std::env::var(MOCK_CORE_FAULT_ENV) {
+        match fault.as_str() {
+            "hang_before_connect" => {
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            "eof_before_ready" => {
+                let s = UnixStream::connect(&sock_path).unwrap();
+                drop(s);
+                // Linger so the parent must actively kill+reap rather than relying on fast exit.
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            "eof_and_exit" => {
+                let s = UnixStream::connect(&sock_path).unwrap();
+                drop(s);
+                return;
+            }
+            "invalid_banner" => {
+                let mut s = UnixStream::connect(&sock_path).unwrap();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test fault injection writes malformed banner"
+                )]
+                {
+                    let _ = writeln!(s, "not-valid-json");
+                    let _ = s.flush();
+                }
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            "hang_before_ready" => {
+                let _s = UnixStream::connect(&sock_path).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            other => panic!("unknown {MOCK_CORE_FAULT_ENV} mode: {other}"),
+        }
+    }
     let stream = UnixStream::connect(&sock_path).expect("connect to IsolatedMockCore parent");
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
@@ -4217,4 +4465,320 @@ fn isolated_mock_core_4mib_fetch_and_untracked_plan_controls() {
     eprintln!(
         "isolated mock control: 4 MiB fetch inproc PeakAlloc={inproc_heap_peak} B vs isolated PeakAlloc={fetch_heap_peak} B (RSS_delta={fetch_rss_delta} B); ObjectPlan clone={plan_clone_bytes} B excluded by WitnessObserver::planned (0 B tracked)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
+    #[derive(Debug)]
+    struct TogglePlanObserver {
+        consume: AtomicBool,
+        consumed_plan: Mutex<Option<(String, ObjectPlan)>>,
+    }
+
+    impl PublicationObserver for TogglePlanObserver {
+        fn planned(&self, object_id: &str, plan: &ObjectPlan) -> bool {
+            if !self.consume.load(Ordering::Acquire) {
+                return false;
+            }
+            GLOBAL.without_tracking(|| {
+                *self.consumed_plan.lock().unwrap() = Some((object_id.to_owned(), plan.clone()));
+            });
+            true
+        }
+
+        fn published(&self, _edge: &Edge, _state: &ActiveState) {}
+    }
+
+    let make_lines = |tag: &str| -> Vec<String> {
+        (0..48u32)
+            .map(|i| format!("||toggle-{tag}-{i:03}.plan153.example^"))
+            .collect()
+    };
+    let v1_lines = make_lines("v1");
+    let v2_lines = make_lines("v2");
+    let v3_lines = make_lines("v3");
+    let v1_refs: Vec<&str> = v1_lines.iter().map(String::as_str).collect();
+    let v2_refs: Vec<&str> = v2_lines.iter().map(String::as_str).collect();
+    let v3_refs: Vec<&str> = v3_lines.iter().map(String::as_str).collect();
+
+    let b1 = build_sharded("b", &v1_refs, None, 16);
+    let (h2, blobs2, hot2, cold2) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &v2_refs,
+        None,
+        1,
+    );
+    let (h3, blobs3, _, _) = incremental(&h2, &blobs2, &hot2, &cold2, &v3_refs, None, 2);
+
+    let up = FakeUpstream::plain(|m, _| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+    })
+    .await;
+    let core = IsolatedMockCore::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("edge.json");
+    let data = tmp.path().join("data");
+    let run = tmp.path().join("run");
+    write_edge_json_for_core(&config, &core, json!({}));
+
+    let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+    let id2 = publish_isolated(&core, &h2, &blobs2);
+    let id3 = publish_isolated(&core, &h3, &blobs3);
+    let make_cfg = |head_id: &str| {
+        json!({
+            "edge": {"id": "e-01", "name": "toggle-plan", "platform": "debian"},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+            "default_profile": "default",
+            "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+            "upstreams": {"up1": plain_upstream(&up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": {"b": head_id},
+            "logging": {"spool_after_s": 1},
+            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+        })
+    };
+
+    let obs = Arc::new(TogglePlanObserver {
+        consume: AtomicBool::new(false),
+        consumed_plan: Mutex::new(None),
+    });
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    t.bundles.step_by_step = true;
+    t.bundles.observe = Some(Arc::clone(&obs) as Arc<dyn PublicationObserver>);
+    t.firewall.socket = run.join("no-helper.sock");
+
+    // 1. Activation v1 with `consume = false`: fallback `BundleManager::last_plan` MUST record `o1`.
+    let o1 = core.set_config(&make_cfg(&id1));
+    let running = service::start(
+        Options {
+            config: Some(config),
+            data_dir: Some(data),
+            runtime_dir: run,
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o1.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v1 did not load"
+    );
+    assert_eq!(
+        running
+            .edge
+            .bundles
+            .last_plan()
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some(o1.as_str()),
+        "v1 fallback last_plan must hold o1 when observer returns false"
+    );
+    assert!(obs.consumed_plan.lock().unwrap().is_none());
+
+    // 2. Activation v2 with `consume = true`: observer consumes `o2` AND older manager fallback
+    //    (`o1`) MUST be cleared to `None` (regression guard for superseded `self.last_plan`).
+    obs.consume.store(true, Ordering::Release);
+    let p2 = prepare_activation(&core, &make_cfg(&id2));
+    let o2 = p2.object_id.clone();
+    p2.publish_and_notify(&core);
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o2.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v2 did not load"
+    );
+    assert!(
+        running.edge.bundles.last_plan().is_none(),
+        "consuming v2 via observer.planned must clear stale v1 fallback in BundleManager::last_plan"
+    );
+    assert_eq!(
+        obs.consumed_plan
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some(o2.as_str()),
+        "observer must receive o2 plan when consume=true"
+    );
+
+    // 3. Activation v3 back to `consume = false`: fallback `BundleManager::last_plan` populates `o3`
+    //    again while observer keeps its earlier consumed record untouched.
+    obs.consume.store(false, Ordering::Release);
+    let p3 = prepare_activation(&core, &make_cfg(&id3));
+    let o3 = p3.object_id.clone();
+    p3.publish_and_notify(&core);
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o3.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v3 did not load"
+    );
+    assert_eq!(
+        running
+            .edge
+            .bundles
+            .last_plan()
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+        Some(o3.as_str()),
+        "v3 fallback last_plan must hold o3 when observer returns false again"
+    );
+
+    running.shutdown().await;
+    drop(core);
+    drop(up);
+}
+
+#[test]
+fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failures() {
+    // --- Part A: `RssSampler` stops & joins cleanly on Drop, panic unwind, AND explicit finish,
+    //     preserving exact-byte `PeakAlloc` boundaries with 0 reads after drop! ---
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let rss = Arc::new(SharedRss::with_io(
+        Box::new(move || {
+            reads_cb.fetch_add(1, Ordering::Relaxed);
+            (10_000, 10_000)
+        }),
+        Box::new(|| Ok(())),
+    ));
+
+    // A1. Plain `drop(sampler)` (without calling `finish()`): MUST stop immediately (0 reads after).
+    reads.store(0, Ordering::Relaxed);
+    {
+        let _sampler = RssSampler::start(Arc::clone(&rss));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            reads.load(Ordering::Relaxed) >= 2,
+            "sampler must perform live reads while active"
+        );
+    }
+    let reads_at_drop = reads.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(60));
+    let reads_after_drop = reads.load(Ordering::Relaxed);
+    assert_eq!(
+        reads_after_drop, reads_at_drop,
+        "RssSampler continued reading after Drop ({} extra reads in 60ms)",
+        reads_after_drop - reads_at_drop
+    );
+
+    // A2. Panic unwind while `RssSampler` is live: Drop MUST stop & join cleanly (0 reads after).
+    reads.store(0, Ordering::Relaxed);
+    let rss_unwind = Arc::clone(&rss);
+    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _sampler = RssSampler::start(rss_unwind);
+        std::thread::sleep(Duration::from_millis(10));
+        panic!("expected unwind while RssSampler is live");
+    }));
+    assert!(unwind_res.is_err());
+    let reads_at_unwind = reads.load(Ordering::Relaxed);
+    assert!(reads_at_unwind >= 2);
+    std::thread::sleep(Duration::from_millis(60));
+    let reads_after_unwind = reads.load(Ordering::Relaxed);
+    assert_eq!(
+        reads_after_unwind, reads_at_unwind,
+        "RssSampler continued reading after panic unwind ({} extra reads in 60ms)",
+        reads_after_unwind - reads_at_unwind
+    );
+
+    // A3. Explicit `finish()` path: 0 reads after finish.
+    reads.store(0, Ordering::Relaxed);
+    let sampler_fin = RssSampler::start(Arc::clone(&rss));
+    std::thread::sleep(Duration::from_millis(10));
+    sampler_fin.finish();
+    let reads_at_fin = reads.load(Ordering::Relaxed);
+    assert!(reads_at_fin >= 2);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        reads_at_fin,
+        "RssSampler continued reading after finish()"
+    );
+
+    // A4. Exact-byte `PeakAlloc` boundary stability across `RssSampler::start` + `drop(sampler)`:
+    //     zero tracked heap peak, rise, or live-byte drift.
+    let live_before = GLOBAL.live_bytes();
+    let w_start = GLOBAL.start_window();
+    {
+        let _s = RssSampler::start(Arc::clone(&rss));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let w_stats = GLOBAL.take_batch_and_reset();
+    assert_eq!(
+        w_stats.peak_bytes - w_start,
+        0,
+        "RssSampler start+drop leaked tracked heap peak: {w_stats:?}"
+    );
+    assert_eq!(w_stats.max_rise_bytes, 0);
+    assert_eq!(w_stats.end_bytes, w_start);
+    assert_eq!(GLOBAL.live_bytes(), live_before);
+
+    // --- Part B: `IsolatedMockCore` `ChildGuard` reaps subprocess on ALL early failure paths AND
+    //     normal drop (zero lingering orphans and zero unreaped zombies in `/proc/<pid>`) ---
+    let assert_pid_reaped = |pid: u32, label: &str| {
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let stat_path = proc_dir.join("stat");
+        assert!(
+            !stat_path.exists(),
+            "{label}: child pid {pid} was NOT reaped (still exists in /proc: {:?})",
+            std::fs::read_to_string(&stat_path)
+        );
+    };
+
+    for (fault_mode, expected_err) in [
+        ("eof_before_ready", "EOF"),
+        ("eof_and_exit", "EOF"),
+        ("invalid_banner", "invalid isolated MockCore ready banner"),
+        ("hang_before_connect", "timed out waiting for isolated MockCore child to connect"),
+        ("hang_before_ready", "read isolated MockCore ready banner"),
+    ] {
+        let res = IsolatedMockCore::try_start_with_fault(
+            Some(fault_mode),
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+        );
+        let Err((maybe_pid, err_msg)) = res else {
+            panic!("{fault_mode}: expected handshake failure, but start succeeded");
+        };
+        assert!(
+            err_msg.contains(expected_err),
+            "{fault_mode}: expected error containing {expected_err:?}, got {err_msg:?}"
+        );
+        let pid = maybe_pid.unwrap_or_else(|| panic!("{fault_mode}: expected spawned child pid"));
+        assert_pid_reaped(pid, fault_mode);
+    }
+
+    // Normal lifecycle path: spawn, serve RPC, drop -> child cleanly reaped!
+    let normal_pid = {
+        let core = IsolatedMockCore::start();
+        let pid = core.pid;
+        assert_ne!(pid, std::process::id());
+        core.put_object("blobs/lifecycle-check", b"ok");
+        assert!(core.has_object("blobs/lifecycle-check"));
+        pid
+    };
+    assert_pid_reaped(normal_pid, "normal_drop");
 }

@@ -36,6 +36,7 @@ import os
 import shutil
 import stat
 import statistics
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -77,12 +78,12 @@ def _freeze_tree(root: Path) -> None:
 def _unfreeze_tree(root: Path) -> None:
     if not root.exists():
         return
-    root.chmod(0o755)
-    for p in sorted(root.rglob("*")):
-        if p.is_dir() and not p.is_symlink():
-            p.chmod(0o755)
-        elif p.is_file() and not p.is_symlink():
-            p.chmod(0o644)
+    if root.is_dir() and not root.is_symlink():
+        root.chmod(0o755)
+        for p in sorted(root.iterdir()):
+            _unfreeze_tree(p)
+    elif root.is_file() and not root.is_symlink():
+        root.chmod(0o644)
 
 
 @contextlib.contextmanager
@@ -426,9 +427,11 @@ def _build_current_fixture(
     logical_block_size: int = 512,
     mount_source: str | None = None,
     mount_resolved: str | None = None,
+    mount_source_kind: str | None = "direct",
     mount_fstype: str = "ext4",
     block_lineage: str | None = None,
     fs_members: str | None = None,
+    fs_evidence: str | None = None,
     edge_sha256: str | None = None,
     repeats: int = 5,
     rounds: int = 15,
@@ -477,15 +480,33 @@ def _build_current_fixture(
             if mr == f"/dev/{block_dev}"
             else f"partition:{mr[len('/dev/'):]}->{block_dev}"
         )
+        if fs_evidence is None:
+            if mount_fstype == "btrfs":
+                n_mem = len([m for m in (fs_members or "").split(",") if m.strip()]) or 1
+                ev = f"btrfs_devinfo:complete_healthy_{n_mem}"
+            elif mount_fstype == "ext2":
+                ev = "ext2_journal:none"
+            else:
+                ev = f"{mount_fstype}_journal:internal"
+        else:
+            ev = fs_evidence
         m_lines.extend(
             [
                 f"storage_block_dev=/dev/{block_dev}",
                 f"storage_mount_source={ms}",
                 f"storage_mount_resolved={mr}",
+            ]
+        )
+        if mount_source_kind is not None:
+            m_lines.append(f"storage_mount_source_kind={mount_source_kind}")
+        m_lines.extend(
+            [
                 f"storage_mount_fstype={mount_fstype}",
                 f"storage_logical_block_size={logical_block_size}",
             ]
         )
+        if ev != "":
+            m_lines.append(f"storage_fs_evidence={ev}")
         if fs_members is not None:
             m_lines.append(f"storage_fs_members={fs_members}")
         m_lines.extend(
@@ -1176,22 +1197,82 @@ def _make_mock_sys_block(
     return sys_block
 
 
+def _make_ext_superblock(mode: str = "internal") -> bytes:
+    """Build a synthetic 2048-byte ext2/ext3/ext4 superblock image (magic 0xEF53 at 1024+0x38)."""
+    if mode == "truncated":
+        return b"\x00" * 512
+    buf = bytearray(2048)
+    sb_off = 1024
+    if mode == "corrupt_magic":
+        struct.pack_into("<H", buf, sb_off + 0x38, 0x1234)
+        return bytes(buf)
+    struct.pack_into("<H", buf, sb_off + 0x38, 0xEF53)
+    compat = 0
+    incompat = 0
+    journal_inum = 0
+    journal_dev = 0
+    journal_uuid = b"\x00" * 16
+    if mode == "internal":
+        compat = 0x0004
+        journal_inum = 8
+    elif mode == "none":
+        pass
+    elif mode == "external_uuid":
+        compat = 0x0004
+        journal_uuid = b"FAKE_EXT_JRNL_ID"
+    elif mode == "external_dev":
+        compat = 0x0004
+        journal_dev = 0x0801
+    elif mode == "external_both_inum":
+        compat = 0x0004
+        journal_inum = 8
+        journal_uuid = b"FAKE_EXT_JRNL_ID"
+    elif mode == "external_inum0":
+        compat = 0x0004
+        journal_inum = 0
+    elif mode == "journal_dev_incompat":
+        incompat = 0x0008
+    elif mode == "unexpected_meta_no_journal":
+        journal_inum = 8
+    else:
+        raise ValueError(f"unknown ext superblock mode: {mode!r}")
+    struct.pack_into("<I", buf, sb_off + 0x5C, compat)
+    struct.pack_into("<I", buf, sb_off + 0x60, incompat)
+    buf[sb_off + 0xD0 : sb_off + 0xE0] = journal_uuid
+    struct.pack_into("<I", buf, sb_off + 0xE0, journal_inum)
+    struct.pack_into("<I", buf, sb_off + 0xE4, journal_dev)
+    return bytes(buf)
+
+
 def _make_mock_dev_root(
     root: Path,
     nodes: tuple[str, ...] = (),
     symlinks: dict[str, str] | None = None,
+    *,
+    superblocks: dict[str, str | bytes] | None = None,
+    default_superblock: str = "internal",
+    unreadable_nodes: tuple[str, ...] = (),
 ) -> Path:
-    """Create a synthetic `/dev`-shaped root with plain device files and relative symlinks."""
+    """Create a synthetic `/dev`-shaped root with synthetic superblocks and relative symlinks."""
     dev_root = root / "dev_root"
     dev_root.mkdir(parents=True, exist_ok=True)
+    default_sb_bytes = _make_ext_superblock(default_superblock)
     for n in nodes:
         p = dev_root / n
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("")
+        spec = (superblocks or {}).get(n)
+        if spec is None:
+            p.write_bytes(default_sb_bytes)
+        elif isinstance(spec, bytes):
+            p.write_bytes(spec)
+        else:
+            p.write_bytes(_make_ext_superblock(spec))
     for alias, target in (symlinks or {}).items():
         link = dev_root / alias
         link.parent.mkdir(parents=True, exist_ok=True)
         os.symlink(target, link)
+    for n in unreadable_nodes:
+        (dev_root / n).chmod(0o000)
     return dev_root
 
 
@@ -1200,9 +1281,14 @@ def _make_mock_sys_fs_btrfs(
     filesystems: dict[str, tuple[str, ...]] | None = None,
     *,
     devinfo_missing: dict[str, dict[int, str]] | None = None,
+    devinfo_replace_target: dict[str, dict[int, str]] | None = None,
     extra_devinfo_ids: dict[str, tuple[int, ...]] | None = None,
+    omit_devinfo: set[str] | frozenset[str] = frozenset(),
+    omit_missing_file: dict[str, set[int]] | None = None,
+    fewer_devinfo: dict[str, int] | None = None,
+    unreadable_rel_paths: tuple[str, ...] = (),
 ) -> Path:
-    """Create a synthetic `/sys/fs/btrfs`-shaped tree with `<fsid>/devices/<dev>` entries."""
+    """Create a synthetic `/sys/fs/btrfs`-shaped tree with `<fsid>/devices` and `devinfo`."""
     btrfs_root = root / "sys_fs_btrfs"
     btrfs_root.mkdir(parents=True, exist_ok=True)
     for fsid, members in (filesystems or {}).items():
@@ -1210,15 +1296,25 @@ def _make_mock_sys_fs_btrfs(
         d_dir.mkdir(parents=True, exist_ok=True)
         for m in members:
             (d_dir / m).mkdir(parents=True, exist_ok=True)
+        if fsid in omit_devinfo:
+            continue
         di_root = btrfs_root / fsid / "devinfo"
+        di_root.mkdir(parents=True, exist_ok=True)
         missing_map = (devinfo_missing or {}).get(fsid, {})
+        replace_map = (devinfo_replace_target or {}).get(fsid, {})
         extra_ids = (extra_devinfo_ids or {}).get(fsid, ())
-        if missing_map or extra_ids:
-            all_ids = set(range(1, len(members) + 1)) | set(missing_map.keys()) | set(extra_ids)
-            for devid in sorted(all_ids):
-                di = di_root / str(devid)
-                di.mkdir(parents=True, exist_ok=True)
+        omit_missing = (omit_missing_file or {}).get(fsid, set())
+        base_count = (fewer_devinfo or {}).get(fsid, len(members))
+        all_ids = set(range(1, base_count + 1)) | set(missing_map.keys()) | set(extra_ids)
+        for devid in sorted(all_ids):
+            di = di_root / str(devid)
+            di.mkdir(parents=True, exist_ok=True)
+            if devid not in omit_missing:
                 (di / "missing").write_text(f"{missing_map.get(devid, '0')}\n")
+            if devid in replace_map:
+                (di / "replace_target").write_text(f"{replace_map[devid]}\n")
+    for rel in unreadable_rel_paths:
+        (btrfs_root / rel).chmod(0o000)
     return btrfs_root
 
 
@@ -1771,192 +1867,384 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "nvme1n1p1",
                 ),
                 symlinks={
-                    "disk/by-id/nvme-TEST-1TB": "../../nvme0n1",
-                    "disk/by-uuid/1111-2222": "../../nvme0n1p1",
-                    "mapper/vg0-data": "../dm-0",
-                    "mapper/crypt0p1": "../dm-0p1",
-                    "vg0/data": "../dm-two-parts",
-                    "md/data1": "../md0p1",
-                    "disk/by-uuid/dangling": "../../no-such-dev",
+                    "disk/by-id/FAKE-ID-MARKER-1111": "../../nvme0n1",
+                    "disk/by-uuid/FAKE-UUID-MARKER-2222": "../../nvme0n1p1",
+                    "mapper/FAKE-MAPPER-MARKER-3333": "../dm-0",
+                    "mapper/FAKE-CRYPT-MARKER-3334": "../dm-0p1",
+                    "vg0/FAKE-LV-MARKER-3335": "../dm-two-parts",
+                    "md/FAKE-MD-MARKER-3336": "../md0p1",
+                    "disk/by-uuid/FAKE-DANGLING-MARKER-8888": "../../no-such-dev",
                 },
             )
 
-            # --- 1. Online acceptance (whole disk, partition, aliases, stacked partitions) ---
+            # --- 1. Online acceptance (whole disk, partition, aliases, stacked partitions, ext4 internal/none, ext2) ---
             accepted_online = [
-                ("/dev/nvme0n1", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1"),
-                ("/dev/disk/by-id/nvme-TEST-1TB", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1"),
-                ("/dev/nvme0n1p1", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1"),
-                ("/dev/disk/by-uuid/1111-2222", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1"),
-                ("/dev/mapper/vg0-data", "ext4", "stacked_device:dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0"),
-                ("/dev/md0p1", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1"),
-                ("/dev/md/data1", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1"),
-                ("/dev/dm-0p1", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1"),
-                ("/dev/mapper/crypt0p1", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1"),
-                ("/dev/dm-1", "ext4", "stacked_device:dm-1->md0p1->md0->nvme0n1p2->nvme0n1", "/dev/dm-1"),
+                ("/dev/nvme0n1", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1", "direct", "ext4_journal:internal"),
+                ("/dev/disk/by-id/FAKE-ID-MARKER-1111", "ext4", "whole_disk:nvme0n1->nvme0n1", "/dev/nvme0n1", "disk_by_id", "ext4_journal:internal"),
+                ("/dev/nvme0n1p1", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1", "direct", "ext4_journal:internal"),
+                ("/dev/disk/by-uuid/FAKE-UUID-MARKER-2222", "ext4", "partition:nvme0n1p1->nvme0n1", "/dev/nvme0n1p1", "disk_by_uuid", "ext4_journal:internal"),
+                ("/dev/mapper/FAKE-MAPPER-MARKER-3333", "ext4", "stacked_device:dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0", "dev_mapper", "ext4_journal:internal"),
+                ("/dev/md0p1", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1", "direct", "ext4_journal:internal"),
+                ("/dev/md/FAKE-MD-MARKER-3336", "ext4", "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1", "/dev/md0p1", "dev_md", "ext4_journal:internal"),
+                ("/dev/dm-0p1", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1", "direct", "ext4_journal:internal"),
+                ("/dev/mapper/FAKE-CRYPT-MARKER-3334", "ext4", "stacked_device:dm-0p1->dm-0->nvme0n1p2->nvme0n1", "/dev/dm-0p1", "dev_mapper", "ext4_journal:internal"),
+                ("/dev/dm-1", "ext4", "stacked_device:dm-1->md0p1->md0->nvme0n1p2->nvme0n1", "/dev/dm-1", "direct", "ext4_journal:internal"),
             ]
-            for src, fs, exp_lin, exp_res in accepted_online:
+            for src, fs, exp_lin, exp_res, exp_kind, exp_ev in accepted_online:
                 with self.subTest(online_accept=src):
                     info = vc.resolve_storage_lineage(
                         src, fs, "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root)
                     )
                     self.assertEqual(info["lineage"], exp_lin)
+                    # Both mount_source and mount_resolved MUST be canonical kernel paths (never raw alias/UUID).
+                    self.assertEqual(info["mount_source"], exp_res)
                     self.assertEqual(info["mount_resolved"], exp_res)
+                    self.assertEqual(info["mount_source_kind"], exp_kind)
+                    self.assertEqual(info["fs_evidence"], exp_ev)
                     self.assertIsNone(info["fs_members"])
+                    serialized = json.dumps(info)
+                    self.assertNotIn("FAKE-", serialized)
 
-            # --- 1b. Btrfs member enumeration: single-disk, same-disk multi-device, and stacked ---
+            # --- 1a. ext4 without journal + ext2 no-journal accepted; ext4 external journal / corrupt refused ---
+            dev_root_no_j = _make_mock_dev_root(
+                root / "ext_no_journal",
+                nodes=("nvme0n1", "nvme0n1p1", "nvme0n1p2"),
+                default_superblock="none",
+            )
+            info_ext4_none = vc.resolve_storage_lineage(
+                "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root_no_j)
+            )
+            self.assertEqual(info_ext4_none["fs_evidence"], "ext4_journal:none")
+            info_ext2_none = vc.resolve_storage_lineage(
+                "/dev/nvme0n1p1", "ext2", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root_no_j)
+            )
+            self.assertEqual(info_ext2_none["fs_evidence"], "ext2_journal:none")
+
+            # ext2 with HAS_JOURNAL superblock feature set -> refused!
+            with self.assertRaisesRegex(vc.ValidationError, "HAS_JOURNAL"):
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1", "ext2", "nvme0n1", sys_block_dir=str(sys_block), dev_root=str(dev_root)
+                )
+
+            # Every ext4 external-journal / invalid superblock / unreadable superblock case -> REFUSED!
+            for sb_mode, err_re in (
+                ("external_uuid", "uses an external journal"),
+                ("external_dev", "uses an external journal"),
+                ("external_both_inum", "uses an external journal"),
+                ("external_inum0", "uses an external journal"),
+                ("journal_dev_incompat", "JOURNAL_DEV"),
+                ("unexpected_meta_no_journal", "unexpected journal metadata"),
+                ("corrupt_magic", "invalid ext4 superblock magic"),
+                ("truncated", "truncated ext4 superblock"),
+            ):
+                with self.subTest(ext4_bad_sb=sb_mode):
+                    dr = _make_mock_dev_root(
+                        root / f"ext4_bad_{sb_mode}",
+                        nodes=("nvme0n1", "nvme0n1p1"),
+                        superblocks={"nvme0n1p1": sb_mode},
+                        symlinks={"disk/by-uuid/FAKE-SB-UUID-MARKER": "../../nvme0n1p1"},
+                    )
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
+                        vc.resolve_storage_lineage(
+                            "/dev/disk/by-uuid/FAKE-SB-UUID-MARKER",
+                            "ext4",
+                            "nvme0n1",
+                            sys_block_dir=str(sys_block),
+                            dev_root=str(dr),
+                        )
+                    self.assertNotIn("FAKE-", str(cm.exception))
+
+            dr_unreadable = _make_mock_dev_root(
+                root / "ext4_unreadable_sb",
+                nodes=("nvme0n1", "nvme0n1p1"),
+                symlinks={"disk/by-uuid/FAKE-UNREAD-EXT4-MARKER": "../../nvme0n1p1"},
+                unreadable_nodes=("nvme0n1p1",),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "cannot read ext4 superblock") as cm:
+                vc.resolve_storage_lineage(
+                    "/dev/disk/by-uuid/FAKE-UNREAD-EXT4-MARKER",
+                    "ext4",
+                    "nvme0n1",
+                    sys_block_dir=str(sys_block),
+                    dev_root=str(dr_unreadable),
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Explicit ext4 `journal_path=` and `journal_dev=` mount options -> REFUSED without leaking value!
+            for bad_opt in (
+                "rw,relatime,journal_path=/dev/disk/by-uuid/FAKE-JOURNAL-MARKER-6666",
+                "rw,relatime,journal_dev=0x0801",
+            ):
+                with self.subTest(ext4_opt=bad_opt):
+                    with self.assertRaisesRegex(vc.ValidationError, "external block device mount option") as cm:
+                        vc.resolve_storage_lineage(
+                            "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
+                            "ext4",
+                            "nvme0n1",
+                            sys_block_dir=str(sys_block),
+                            dev_root=str(dev_root),
+                            mount_options=bad_opt,
+                        )
+                    self.assertNotIn("FAKE-", str(cm.exception))
+
+            # --- 1b. Btrfs complete member + devinfo health enumeration & sanitized diagnostics ---
             btrfs_single = _make_mock_sys_fs_btrfs(
                 root / "btrfs_single",
-                {"11111111-1111-1111-1111-111111111111": ("nvme0n1p1",)},
+                {"FAKE-BTRFS-FSID-1111": ("nvme0n1p1",)},
             )
             info_btrfs_1 = vc.resolve_storage_lineage(
-                "/dev/nvme0n1p1[/@var]",
+                "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
                 sys_block_dir=str(sys_block),
                 dev_root=str(dev_root),
                 sys_fs_btrfs_dir=str(btrfs_single),
             )
+            self.assertEqual(info_btrfs_1["mount_source"], "/dev/nvme0n1p1")
             self.assertEqual(info_btrfs_1["mount_resolved"], "/dev/nvme0n1p1")
+            self.assertEqual(info_btrfs_1["mount_source_kind"], "disk_by_uuid")
             self.assertEqual(info_btrfs_1["fs_members"], "/dev/nvme0n1p1")
+            self.assertEqual(info_btrfs_1["fs_evidence"], "btrfs_devinfo:complete_healthy_1")
             self.assertEqual(info_btrfs_1["lineage"], "btrfs_members:partition:nvme0n1p1->nvme0n1")
+            self.assertNotIn("FAKE-", json.dumps(info_btrfs_1))
 
             # Same-disk multi-partition Btrfs (`nvme0n1p1` + `nvme0n1p2`) and mixed stacked Btrfs:
             btrfs_same_disk = _make_mock_sys_fs_btrfs(
                 root / "btrfs_same_disk",
                 {
-                    "22222222-2222-2222-2222-222222222222": ("nvme0n1p1", "nvme0n1p2"),
-                    "33333333-3333-3333-3333-333333333333": ("dm-0", "nvme0n1p1"),
+                    "FAKE-BTRFS-FSID-2222": ("nvme0n1p1", "nvme0n1p2"),
+                    "FAKE-BTRFS-FSID-3333": ("dm-0", "nvme0n1p1"),
                 },
             )
             info_btrfs_2 = vc.resolve_storage_lineage(
-                "/dev/nvme0n1p1[/@var]",
+                "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
                 sys_block_dir=str(sys_block),
                 dev_root=str(dev_root),
                 sys_fs_btrfs_dir=str(btrfs_same_disk),
-                fs_uuid="22222222-2222-2222-2222-222222222222",
+                fs_uuid="FAKE-BTRFS-FSID-2222",
             )
+            self.assertEqual(info_btrfs_2["mount_source"], "/dev/nvme0n1p1")
             self.assertEqual(info_btrfs_2["fs_members"], "/dev/nvme0n1p1,/dev/nvme0n1p2")
+            self.assertEqual(info_btrfs_2["fs_evidence"], "btrfs_devinfo:complete_healthy_2")
             self.assertEqual(
                 info_btrfs_2["lineage"],
                 "btrfs_members:partition:nvme0n1p1->nvme0n1;partition:nvme0n1p2->nvme0n1",
             )
+            self.assertNotIn("FAKE-", json.dumps(info_btrfs_2))
             info_btrfs_mixed = vc.resolve_storage_lineage(
-                "/dev/mapper/vg0-data[/@var]",
+                "/dev/mapper/FAKE-MAPPER-MARKER-3333[/@FAKE-SUBVOL-5555]",
                 "btrfs",
                 "nvme0n1",
                 sys_block_dir=str(sys_block),
                 dev_root=str(dev_root),
                 sys_fs_btrfs_dir=str(btrfs_same_disk),
-                fs_uuid="33333333-3333-3333-3333-333333333333",
+                fs_uuid="FAKE-BTRFS-FSID-3333",
             )
+            self.assertEqual(info_btrfs_mixed["mount_source"], "/dev/dm-0")
             self.assertEqual(info_btrfs_mixed["mount_resolved"], "/dev/dm-0")
+            self.assertEqual(info_btrfs_mixed["mount_source_kind"], "dev_mapper")
             self.assertEqual(info_btrfs_mixed["fs_members"], "/dev/dm-0,/dev/nvme0n1p1")
+            self.assertEqual(info_btrfs_mixed["fs_evidence"], "btrfs_devinfo:complete_healthy_2")
             self.assertEqual(
                 info_btrfs_mixed["lineage"],
                 "btrfs_members:stacked_device:dm-0->nvme0n1p2->nvme0n1;partition:nvme0n1p1->nvme0n1",
             )
+            self.assertNotIn("FAKE-", json.dumps(info_btrfs_mixed))
 
             # Ambiguous Btrfs match across two filesystems sharing `nvme0n1p1` without `--fs-uuid` -> refused!
-            with self.assertRaisesRegex(vc.ValidationError, "ambiguous btrfs member topology"):
+            with self.assertRaisesRegex(vc.ValidationError, "ambiguous btrfs member topology") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(btrfs_same_disk),
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
 
             # Cross-disk multi-device Btrfs (`nvme0n1p1` + `sda1`) -> REFUSED!
             btrfs_cross_disk = _make_mock_sys_fs_btrfs(
                 root / "btrfs_cross",
-                {"44444444-4444-4444-4444-444444444444": ("nvme0n1p1", "sda1")},
+                {"FAKE-BTRFS-FSID-4444": ("nvme0n1p1", "sda1")},
             )
-            with self.assertRaisesRegex(vc.ValidationError, "unrelated block device"):
+            with self.assertRaisesRegex(vc.ValidationError, "unrelated block device") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(btrfs_cross_disk),
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
 
-            # Missing `/sys/fs/btrfs`, empty `devices/`, degraded `missing=1`, and devinfo mismatch -> REFUSED!
-            with self.assertRaisesRegex(vc.ValidationError, "unprovable btrfs member topology"):
+            # Missing `/sys/fs/btrfs`, empty `devices/`, omitted `devinfo/`, omitted `missing` file,
+            # degraded `missing=1`, active `replace_target=1`, devinfo count mismatch, and unreadable
+            # `/sys/fs/btrfs/<FAKE-FSID>/devices` -> ALL REFUSED with ZERO fake marker leakage!
+            with self.assertRaisesRegex(vc.ValidationError, "unprovable btrfs member topology") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(root / "no_such_btrfs_sysfs"),
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
             btrfs_empty = _make_mock_sys_fs_btrfs(
                 root / "btrfs_empty",
-                {"55555555-5555-5555-5555-555555555555": ()},
+                {"FAKE-BTRFS-FSID-5555": ()},
             )
-            with self.assertRaisesRegex(vc.ValidationError, "no member devices"):
+            with self.assertRaisesRegex(vc.ValidationError, "no member devices") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(btrfs_empty),
-                    fs_uuid="55555555-5555-5555-5555-555555555555",
+                    fs_uuid="FAKE-BTRFS-FSID-5555",
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            btrfs_no_devinfo = _make_mock_sys_fs_btrfs(
+                root / "btrfs_no_devinfo",
+                {"FAKE-BTRFS-FSID-NODEVINFO": ("nvme0n1p1",)},
+                omit_devinfo={"FAKE-BTRFS-FSID-NODEVINFO"},
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "devinfo is missing") as cm:
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sys_block),
+                    dev_root=str(dev_root),
+                    sys_fs_btrfs_dir=str(btrfs_no_devinfo),
+                    fs_uuid="FAKE-BTRFS-FSID-NODEVINFO",
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            btrfs_no_missing_file = _make_mock_sys_fs_btrfs(
+                root / "btrfs_no_missing_file",
+                {"FAKE-BTRFS-FSID-NOMISS": ("nvme0n1p1",)},
+                omit_missing_file={"FAKE-BTRFS-FSID-NOMISS": {1}},
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "missing is absent") as cm:
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sys_block),
+                    dev_root=str(dev_root),
+                    sys_fs_btrfs_dir=str(btrfs_no_missing_file),
+                    fs_uuid="FAKE-BTRFS-FSID-NOMISS",
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
             btrfs_degraded = _make_mock_sys_fs_btrfs(
                 root / "btrfs_degraded",
-                {"66666666-6666-6666-6666-666666666666": ("nvme0n1p1",)},
-                devinfo_missing={"66666666-6666-6666-6666-666666666666": {2: "1"}},
+                {"FAKE-BTRFS-FSID-6666": ("nvme0n1p1",)},
+                devinfo_missing={"FAKE-BTRFS-FSID-6666": {1: "1"}},
             )
-            with self.assertRaisesRegex(vc.ValidationError, "degraded btrfs filesystem"):
+            with self.assertRaisesRegex(vc.ValidationError, "degraded btrfs filesystem") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(btrfs_degraded),
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            btrfs_replace = _make_mock_sys_fs_btrfs(
+                root / "btrfs_replace",
+                {"FAKE-BTRFS-FSID-REPL": ("nvme0n1p1",)},
+                devinfo_replace_target={"FAKE-BTRFS-FSID-REPL": {1: "1"}},
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "replace_target") as cm:
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sys_block),
+                    dev_root=str(dev_root),
+                    sys_fs_btrfs_dir=str(btrfs_replace),
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
             btrfs_extra_devinfo = _make_mock_sys_fs_btrfs(
                 root / "btrfs_devinfo_mismatch",
-                {"77777777-7777-7777-7777-777777777777": ("nvme0n1p1",)},
-                extra_devinfo_ids={"77777777-7777-7777-7777-777777777777": (2,)},
+                {"FAKE-BTRFS-FSID-7777": ("nvme0n1p1",)},
+                extra_devinfo_ids={"FAKE-BTRFS-FSID-7777": (2,)},
             )
-            with self.assertRaisesRegex(vc.ValidationError, "btrfs devinfo lists 2 devices"):
+            with self.assertRaisesRegex(vc.ValidationError, "btrfs devinfo lists 2 devices") as cm:
                 vc.resolve_storage_lineage(
-                    "/dev/nvme0n1p1[/@var]",
+                    "/dev/nvme0n1p1[/@FAKE-SUBVOL-5555]",
                     "btrfs",
                     "nvme0n1",
                     sys_block_dir=str(sys_block),
                     dev_root=str(dev_root),
                     sys_fs_btrfs_dir=str(btrfs_extra_devinfo),
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
 
-            # Unprovable multi-device filesystems (`zfs`, `bcachefs`) & external log/journal options -> REFUSED!
-            for bad_fs in ("zfs", "bcachefs"):
-                with self.assertRaisesRegex(vc.ValidationError, "unprovable or multi-device filesystem"):
-                    vc.resolve_storage_lineage(
-                        "/dev/nvme0n1p1",
-                        bad_fs,
-                        "nvme0n1",
-                        sys_block_dir=str(sys_block),
-                        dev_root=str(dev_root),
+            btrfs_fewer_devinfo = _make_mock_sys_fs_btrfs(
+                root / "btrfs_fewer_devinfo",
+                {"FAKE-BTRFS-FSID-FEW": ("nvme0n1p1", "nvme0n1p2")},
+                fewer_devinfo={"FAKE-BTRFS-FSID-FEW": 1},
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "btrfs devinfo lists 1 devices") as cm:
+                vc.resolve_storage_lineage(
+                    "/dev/nvme0n1p1",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sys_block),
+                    dev_root=str(dev_root),
+                    sys_fs_btrfs_dir=str(btrfs_fewer_devinfo),
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Unreadable Btrfs paths (`devices`, `devinfo`, `missing`) MUST NOT leak `<FAKE-FSID>`!
+            for rel_bad, err_re in (
+                ("FAKE-BTRFS-FSID-UNREAD/devices", "unreadable btrfs devices directory"),
+                ("FAKE-BTRFS-FSID-UNREAD/devinfo", "unreadable btrfs devinfo directory"),
+                ("FAKE-BTRFS-FSID-UNREAD/devinfo/1/missing", "unreadable btrfs devinfo missing flag"),
+            ):
+                with self.subTest(btrfs_unreadable=rel_bad):
+                    btrfs_unr = _make_mock_sys_fs_btrfs(
+                        root / f"btrfs_unr_{rel_bad.replace('/', '_')}",
+                        {"FAKE-BTRFS-FSID-UNREAD": ("nvme0n1p1",)},
+                        unreadable_rel_paths=(rel_bad,),
                     )
-            for bad_opt in ("rw,noatime,logdev=/dev/sda1", "rw,journal_dev=/dev/sda1"):
-                with self.assertRaisesRegex(vc.ValidationError, "external block device mount option"):
-                    vc.resolve_storage_lineage(
-                        "/dev/nvme0n1p1",
-                        "xfs",
-                        "nvme0n1",
-                        sys_block_dir=str(sys_block),
-                        dev_root=str(dev_root),
-                        mount_options=bad_opt,
-                    )
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
+                        vc.resolve_storage_lineage(
+                            "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
+                            "btrfs",
+                            "nvme0n1",
+                            sys_block_dir=str(sys_block),
+                            dev_root=str(dev_root),
+                            sys_fs_btrfs_dir=str(btrfs_unr),
+                            fs_uuid="FAKE-BTRFS-FSID-UNREAD",
+                        )
+                    self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Unsupported / unprovable filesystems (`f2fs`, `xfs`, `zfs`, `bcachefs`) -> conservatively REFUSED!
+            for bad_fs in ("f2fs", "xfs", "zfs", "bcachefs"):
+                with self.subTest(unsupported_fs=bad_fs):
+                    with self.assertRaisesRegex(vc.ValidationError, "unsupported or unprovable filesystem") as cm:
+                        vc.resolve_storage_lineage(
+                            "/dev/disk/by-uuid/FAKE-UUID-MARKER-2222",
+                            bad_fs,
+                            "nvme0n1",
+                            sys_block_dir=str(sys_block),
+                            dev_root=str(dev_root),
+                        )
+                    self.assertNotIn("FAKE-", str(cm.exception))
 
             # Same physical disk backing two partitions under one LVM volume (using valid dm-2 name):
             sys_block_lvm = _make_mock_sys_block(
@@ -2001,15 +2289,16 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 ("/dev/nvme0n10", "ext4", "nvme0n1", "not /dev/nvme0n1"),
                 ("/dev/dm-bad", "ext4", "nvme0n1", "unrelated block device"),
                 ("/dev/queue", "ext4", "nvme0n1", "not /dev/nvme0n1"),
-                ("/dev/disk/by-uuid/dangling", "ext4", "nvme0n1", "dangling device symlink"),
-                ("/dev/disk/by-uuid/missing", "ext4", "nvme0n1", "unresolved device alias"),
+                ("/dev/disk/by-uuid/FAKE-DANGLING-MARKER-8888", "ext4", "nvme0n1", "dangling device symlink"),
+                ("/dev/disk/by-uuid/FAKE-MISSING-MARKER-8889", "ext4", "nvme0n1", "unresolved device alias"),
             ]
             for src, fs, bdev, err_re in refused_online:
                 with self.subTest(online_refuse=(src, bdev)):
-                    with self.assertRaisesRegex(vc.ValidationError, err_re):
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
                         vc.resolve_storage_lineage(
                             src, fs, bdev, sys_block_dir=str(sys_block), dev_root=str(dev_root)
                         )
+                    self.assertNotIn("FAKE-", str(cm.exception))
 
             # Even a non-dm-named block_dev with underlying slaves in sysfs is rejected!
             sys_block_hidden = _make_mock_sys_block(
@@ -2022,23 +2311,27 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block_hidden)
                 )
 
-            # --- 3. Offline stage acceptance (4Kn whole disk, aliases, stacked partitions) ---
+            # --- 3. Offline stage acceptance (canonical kernel paths + sanitized provenance + fs evidence) ---
             for label, kwargs in (
                 (
-                    "whole_4k_alias",
+                    "whole_4k_disk_by_id_provenance",
                     {
                         "logical_block_size": 4096,
-                        "mount_source": "/dev/disk/by-id/nvme-TEST-1TB",
+                        "mount_source": "/dev/nvme0n1",
                         "mount_resolved": "/dev/nvme0n1",
+                        "mount_source_kind": "disk_by_id",
+                        "fs_evidence": "ext4_journal:internal",
                         "block_lineage": "whole_disk:nvme0n1->nvme0n1",
                     },
                 ),
                 (
-                    "part_uuid_alias",
+                    "part_uuid_provenance_no_journal",
                     {
                         "logical_block_size": 512,
-                        "mount_source": "/dev/disk/by-uuid/1111-2222",
+                        "mount_source": "/dev/nvme0n1p1",
                         "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "disk_by_uuid",
+                        "fs_evidence": "ext4_journal:none",
                         "block_lineage": "partition:nvme0n1p1->nvme0n1",
                     },
                 ),
@@ -2046,8 +2339,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "stacked_md_part",
                     {
                         "logical_block_size": 512,
-                        "mount_source": "/dev/md/data1",
+                        "mount_source": "/dev/md0p1",
                         "mount_resolved": "/dev/md0p1",
+                        "mount_source_kind": "dev_md",
                         "block_lineage": "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1",
                     },
                 ),
@@ -2055,8 +2349,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "stacked_dm_whole",
                     {
                         "logical_block_size": 4096,
-                        "mount_source": "/dev/mapper/luks-nvme",
+                        "mount_source": "/dev/dm-0",
                         "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
                         "block_lineage": "stacked_device:dm-0->nvme0n1",
                     },
                 ),
@@ -2064,8 +2359,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "stacked_luks_on_md_part",
                     {
                         "logical_block_size": 512,
-                        "mount_source": "/dev/mapper/luks-md",
+                        "mount_source": "/dev/dm-1",
                         "mount_resolved": "/dev/dm-1",
+                        "mount_source_kind": "dev_mapper",
                         "block_lineage": "stacked_device:dm-1->md0p1->md0->nvme0n1p2->nvme0n1",
                     },
                 ),
@@ -2075,8 +2371,10 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         "logical_block_size": 512,
                         "mount_source": "/dev/nvme0n1p1",
                         "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "disk_by_uuid",
                         "mount_fstype": "btrfs",
                         "fs_members": "/dev/nvme0n1p1",
+                        "fs_evidence": "btrfs_devinfo:complete_healthy_1",
                         "block_lineage": "btrfs_members:partition:nvme0n1p1->nvme0n1",
                     },
                 ),
@@ -2086,8 +2384,10 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         "logical_block_size": 512,
                         "mount_source": "/dev/nvme0n1p1",
                         "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "direct",
                         "mount_fstype": "btrfs",
                         "fs_members": "/dev/nvme0n1p1,/dev/nvme0n1p2",
+                        "fs_evidence": "btrfs_devinfo:complete_healthy_2",
                         "block_lineage": "btrfs_members:partition:nvme0n1p1->nvme0n1;partition:nvme0n1p2->nvme0n1",
                     },
                 ),
@@ -2095,10 +2395,12 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "btrfs_stacked_mixed_same_disk",
                     {
                         "logical_block_size": 512,
-                        "mount_source": "/dev/mapper/vg0-data",
+                        "mount_source": "/dev/dm-0",
                         "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
                         "mount_fstype": "btrfs",
                         "fs_members": "/dev/dm-0,/dev/nvme0n1p1",
+                        "fs_evidence": "btrfs_devinfo:complete_healthy_2",
                         "block_lineage": "btrfs_members:stacked_device:dm-0->nvme0n1p2->nvme0n1;partition:nvme0n1p1->nvme0n1",
                     },
                 ),
@@ -2115,8 +2417,43 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         expected_block_dev="nvme0n1",
                     )
 
-            # --- 4. Offline stage refusal (CRITICAL: /dev/sda1 claimed as NVMe partition!) ---
+            # --- 4. Offline stage refusal (leaked UUID aliases, missing/forged fs evidence, F2FS, Btrfs) ---
             offline_refusals = [
+                (
+                    "leaked_by_uuid_in_machine_txt",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/disk/by-uuid/FAKE-LEAK-MARKER-9999",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "disk_by_uuid",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "must be a canonical /dev/<kernel_dev> path",
+                ),
+                (
+                    "leaked_mapper_name_in_machine_txt",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/mapper/FAKE-MAPPER-LEAK-9998",
+                        "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
+                        "block_lineage": "stacked_device:dm-0->nvme0n1p2->nvme0n1",
+                    },
+                    "must be a canonical /dev/<kernel_dev> path",
+                ),
+                (
+                    "leaked_subvol_in_machine_txt",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-LEAK]",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "direct",
+                        "mount_fstype": "btrfs",
+                        "fs_members": "/dev/nvme0n1p1",
+                        "block_lineage": "btrfs_members:partition:nvme0n1p1->nvme0n1",
+                    },
+                    "must be a canonical /dev/<kernel_dev> path",
+                ),
                 (
                     "sda1_claimed_as_nvme_partition",
                     {
@@ -2128,14 +2465,70 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "conflicts with storage_mount_resolved",
                 ),
                 (
-                    "mapper_claimed_as_direct_partition",
+                    "mapper_kind_claimed_for_direct_partition",
                     {
                         "block_dev": "nvme0n1",
-                        "mount_source": "/dev/mapper/vg0-data",
+                        "mount_source": "/dev/nvme0n1p1",
                         "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "dev_mapper",
                         "block_lineage": "partition:nvme0n1p1->nvme0n1",
                     },
                     "not a valid alias for partition",
+                ),
+                (
+                    "missing_mount_source_kind",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": None,
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "missing non-empty 'storage_mount_source_kind='",
+                ),
+                (
+                    "missing_ext4_fs_evidence",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "fs_evidence": "",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "missing non-empty 'storage_fs_evidence='",
+                ),
+                (
+                    "ext4_external_journal_evidence",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "fs_evidence": "ext4_journal:external",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_fs_evidence",
+                ),
+                (
+                    "offline_f2fs_refused",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "f2fs",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "unsupported or unprovable filesystem",
+                ),
+                (
+                    "offline_xfs_refused",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "xfs",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "unsupported or unprovable filesystem",
                 ),
                 (
                     "dm_as_block_dev",
@@ -2172,8 +2565,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "forged_stacked_sda1",
                     {
                         "block_dev": "nvme0n1",
-                        "mount_source": "/dev/mapper/vg0-bad",
+                        "mount_source": "/dev/dm-0",
                         "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
                         "block_lineage": "stacked_device:dm-0->sda1->nvme0n1",
                     },
                     "neither a stacked device",
@@ -2188,6 +2582,19 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         "block_lineage": "partition:nvme0n1p1->nvme0n1",
                     },
                     "requires enumerated storage_fs_members",
+                ),
+                (
+                    "offline_btrfs_wrong_devinfo_count",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "btrfs",
+                        "fs_members": "/dev/nvme0n1p1,/dev/nvme0n1p2",
+                        "fs_evidence": "btrfs_devinfo:complete_healthy_1",
+                        "block_lineage": "btrfs_members:partition:nvme0n1p1->nvme0n1;partition:nvme0n1p2->nvme0n1",
+                    },
+                    "invalid storage_fs_evidence",
                 ),
                 (
                     "offline_btrfs_plain_lineage_with_members",
@@ -2234,7 +2641,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         "mount_fstype": "zfs",
                         "block_lineage": "partition:nvme0n1p1->nvme0n1",
                     },
-                    "unprovable or multi-device filesystem",
+                    "unsupported or unprovable filesystem",
                 ),
                 (
                     "offline_ext4_unexpected_fs_members",
@@ -2262,8 +2669,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     "forged_stacked_cycle",
                     {
                         "block_dev": "nvme0n1",
-                        "mount_source": "/dev/mapper/vg0-cyc",
+                        "mount_source": "/dev/dm-0",
                         "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
                         "block_lineage": "stacked_device:dm-0->dm-0->nvme0n1",
                     },
                     "contains a cycle",
@@ -2272,8 +2680,9 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             for label, kwargs, err_re in offline_refusals:
                 with self.subTest(offline_refuse=label):
                     st = _build_current_fixture(root / f"off_bad_{label}", runner="unifi-arm64", **kwargs)
-                    with self.assertRaisesRegex(vc.ValidationError, err_re):
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
                         vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
+                    self.assertNotIn("FAKE-", str(cm.exception))
 
             # Sector granularity refusals (non-512B and non-4Kn)!
             u_bad_sec = _build_current_fixture(root / "u_bad_sec", runner="unifi-arm64", block_dev="nvme0n1")
@@ -2346,7 +2755,13 @@ class RunnerEndToEndTests(unittest.TestCase):
         mount_options: str | None = None,
         btrfs_filesystems: dict[str, tuple[str, ...]] | None = None,
         btrfs_devinfo_missing: dict[str, dict[int, str]] | None = None,
+        btrfs_omit_devinfo: set[str] | frozenset[str] = frozenset(),
+        btrfs_omit_missing_file: dict[str, set[int]] | None = None,
+        btrfs_unreadable_rel_paths: tuple[str, ...] = (),
         create_sys_fs_btrfs: bool = True,
+        dev_superblocks: dict[str, str | bytes] | None = None,
+        default_superblock: str = "internal",
+        unreadable_dev_nodes: tuple[str, ...] = (),
         logical_block_size: int = 512,
         stacked_devices: dict[str, tuple[str, ...]] | None = None,
         stacked_partitions: dict[str, tuple[str, ...]] | None = None,
@@ -2505,12 +2920,22 @@ esac
             | {d for d in (other_disks or {}).keys()}
             | {p for ps in (other_disks or {}).values() for p in ps}
         )
-        dev_root = _make_mock_dev_root(root, nodes=all_nodes, symlinks=dev_symlinks)
+        dev_root = _make_mock_dev_root(
+            root,
+            nodes=all_nodes,
+            symlinks=dev_symlinks,
+            superblocks=dev_superblocks,
+            default_superblock=default_superblock,
+            unreadable_nodes=unreadable_dev_nodes,
+        )
         sys_fs_btrfs = (
             _make_mock_sys_fs_btrfs(
                 root,
                 btrfs_filesystems,
                 devinfo_missing=btrfs_devinfo_missing,
+                omit_devinfo=btrfs_omit_devinfo,
+                omit_missing_file=btrfs_omit_missing_file,
+                unreadable_rel_paths=btrfs_unreadable_rel_paths,
             )
             if create_sys_fs_btrfs
             else (root / "missing_sys_fs_btrfs")
@@ -2668,42 +3093,67 @@ fi
     def test_unifi_runner_accepts_all_valid_storage_topologies_end_to_end(self):
         configs = [
             (
-                "partition_512_uuid_alias",
+                "partition_512_uuid_alias_ext4_internal",
                 {
-                    "mount_source": "/dev/disk/by-uuid/1111-2222",
+                    "mount_source": "/dev/disk/by-uuid/FAKE-BY-UUID-MARKER-9988",
                     "logical_block_size": 512,
-                    "dev_symlinks": {"disk/by-uuid/1111-2222": "../../nvme0n1p1"},
+                    "dev_symlinks": {"disk/by-uuid/FAKE-BY-UUID-MARKER-9988": "../../nvme0n1p1"},
                 },
                 "partition:nvme0n1p1->nvme0n1",
+                "/dev/nvme0n1p1",
+                "disk_by_uuid",
+                "ext4_journal:internal",
             ),
             (
-                "whole_disk_4k",
+                "partition_512_ext4_no_journal",
                 {
-                    "mount_source": "/dev/nvme0n1",
+                    "mount_source": "/dev/nvme0n1p1",
+                    "logical_block_size": 512,
+                    "default_superblock": "none",
+                },
+                "partition:nvme0n1p1->nvme0n1",
+                "/dev/nvme0n1p1",
+                "direct",
+                "ext4_journal:none",
+            ),
+            (
+                "whole_disk_4k_by_id_alias",
+                {
+                    "mount_source": "/dev/disk/by-id/FAKE-DISK-ID-MARKER-1122",
                     "logical_block_size": 4096,
+                    "dev_symlinks": {"disk/by-id/FAKE-DISK-ID-MARKER-1122": "../../nvme0n1"},
                 },
                 "whole_disk:nvme0n1->nvme0n1",
+                "/dev/nvme0n1",
+                "disk_by_id",
+                "ext4_journal:internal",
             ),
             (
                 "stacked_dm_mapper_alias",
                 {
-                    "mount_source": "/dev/mapper/vg0-data",
+                    "mount_source": "/dev/mapper/FAKE-MAPPER-MARKER-7766",
                     "logical_block_size": 512,
                     "stacked_devices": {"dm-0": ("nvme0n1p2",)},
-                    "dev_symlinks": {"mapper/vg0-data": "../dm-0"},
+                    "dev_symlinks": {"mapper/FAKE-MAPPER-MARKER-7766": "../dm-0"},
                 },
                 "stacked_device:dm-0->nvme0n1p2->nvme0n1",
+                "/dev/dm-0",
+                "dev_mapper",
+                "ext4_journal:internal",
             ),
             (
                 "stacked_md_partition_alias",
                 {
-                    "mount_source": "/dev/md/data1",
+                    "mount_source": "/dev/md/FAKE-MD-MARKER-3344",
                     "logical_block_size": 512,
                     "stacked_devices": {"md0": ("nvme0n1p2",)},
                     "stacked_partitions": {"md0": ("md0p1",)},
-                    "dev_symlinks": {"md/data1": "../md0p1"},
+                    "dev_symlinks": {"md/FAKE-MD-MARKER-3344": "../md0p1"},
                 },
                 "stacked_device:md0p1->md0->nvme0n1p2->nvme0n1",
+                "/dev/md0p1",
+                "dev_md",
+                "ext4_journal:internal",
             ),
             (
                 "stacked_dm_whole_disk",
@@ -2713,47 +3163,60 @@ fi
                     "stacked_devices": {"dm-1": ("dm-0",), "dm-0": ("nvme0n1",)},
                 },
                 "stacked_device:dm-1->dm-0->nvme0n1",
+                "/dev/dm-1",
+                "direct",
+                "ext4_journal:internal",
             ),
             (
                 "btrfs_single_partition_subvol",
                 {
-                    "mount_source": "/dev/nvme0n1p1[/@var]",
+                    "mount_source": "/dev/disk/by-uuid/FAKE-BY-UUID-MARKER-9988[/@FAKE-SUBVOL-3322]",
                     "mount_fstype": "btrfs",
-                    "mount_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "mount_uuid": "FAKE-BTRFS-FSID-MARKER-5544",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-BY-UUID-MARKER-9988": "../../nvme0n1p1"},
                     "btrfs_filesystems": {
-                        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee": ("nvme0n1p1",),
+                        "FAKE-BTRFS-FSID-MARKER-5544": ("nvme0n1p1",),
                     },
                 },
                 "btrfs_members:partition:nvme0n1p1->nvme0n1",
+                "/dev/nvme0n1p1",
+                "disk_by_uuid",
+                "btrfs_devinfo:complete_healthy_1",
             ),
             (
                 "btrfs_same_disk_multi_partition",
                 {
-                    "mount_source": "/dev/nvme0n1p1[/@var]",
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-3322]",
                     "mount_fstype": "btrfs",
-                    "mount_uuid": "11111111-2222-3333-4444-555555555555",
+                    "mount_uuid": "FAKE-BTRFS-FSID-MARKER-5545",
                     "btrfs_filesystems": {
-                        "11111111-2222-3333-4444-555555555555": ("nvme0n1p1", "nvme0n1p2"),
+                        "FAKE-BTRFS-FSID-MARKER-5545": ("nvme0n1p1", "nvme0n1p2"),
                     },
                 },
                 "btrfs_members:partition:nvme0n1p1->nvme0n1;partition:nvme0n1p2->nvme0n1",
+                "/dev/nvme0n1p1",
+                "direct",
+                "btrfs_devinfo:complete_healthy_2",
             ),
             (
                 "btrfs_same_disk_mixed_stacked",
                 {
-                    "mount_source": "/dev/mapper/vg0-data[/@var]",
+                    "mount_source": "/dev/mapper/FAKE-MAPPER-MARKER-7766[/@FAKE-SUBVOL-3322]",
                     "mount_fstype": "btrfs",
-                    "mount_uuid": "99999999-8888-7777-6666-555555555555",
+                    "mount_uuid": "FAKE-BTRFS-FSID-MARKER-5546",
                     "stacked_devices": {"dm-0": ("nvme0n1p2",)},
-                    "dev_symlinks": {"mapper/vg0-data": "../dm-0"},
+                    "dev_symlinks": {"mapper/FAKE-MAPPER-MARKER-7766": "../dm-0"},
                     "btrfs_filesystems": {
-                        "99999999-8888-7777-6666-555555555555": ("dm-0", "nvme0n1p1"),
+                        "FAKE-BTRFS-FSID-MARKER-5546": ("dm-0", "nvme0n1p1"),
                     },
                 },
                 "btrfs_members:stacked_device:dm-0->nvme0n1p2->nvme0n1;partition:nvme0n1p1->nvme0n1",
+                "/dev/dm-0",
+                "dev_mapper",
+                "btrfs_devinfo:complete_healthy_2",
             ),
         ]
-        for label, kwargs, expected_lineage in configs:
+        for label, kwargs, expected_lineage, expected_canon, expected_kind, expected_ev in configs:
             with self.subTest(topology=label), _temp_root() as root:
                 work, env, fixtures = self._stage_unifi_stubs(root, **kwargs)
                 before_hashes = _snapshot_tree_hashes(fixtures)
@@ -2768,9 +3231,14 @@ fi
                 self.assertEqual(res.returncode, 0, f"{label}: stdout={res.stdout}\nstderr={res.stderr}")
                 self.assertEqual(_snapshot_tree_hashes(fixtures), before_hashes)
                 m_txt = (out / "machine.txt").read_text()
+                self.assertIn(f"storage_mount_source={expected_canon}", m_txt)
+                self.assertIn(f"storage_mount_resolved={expected_canon}", m_txt)
+                self.assertIn(f"storage_mount_source_kind={expected_kind}", m_txt)
+                self.assertIn(f"storage_fs_evidence={expected_ev}", m_txt)
                 self.assertIn(f"storage_block_lineage={expected_lineage}", m_txt)
-                if kwargs.get("mount_uuid"):
-                    self.assertNotIn(kwargs["mount_uuid"], m_txt)
+                # Verify ZERO fake identifier markers leak across stdout, stderr, or machine.txt!
+                for surface_name, text in (("stdout", res.stdout), ("stderr", res.stderr), ("machine.txt", m_txt)):
+                    self.assertNotIn("FAKE-", text, f"{label}: fake marker leaked to {surface_name}")
                 vc.validate_stage(
                     out,
                     runner="unifi-arm64",
@@ -2933,14 +3401,57 @@ fi
                 "unrelated block device",
             ),
             (
+                "ext4_external_journal_superblock",
+                {
+                    "mount_source": "/dev/disk/by-uuid/FAKE-EXT4-EXTJ-UUID",
+                    "mount_fstype": "ext4",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-EXT4-EXTJ-UUID": "../../nvme0n1p1"},
+                    "dev_superblocks": {"nvme0n1p1": "external_uuid"},
+                },
+                "nvme0n1",
+                "uses an external journal",
+            ),
+            (
+                "ext4_external_journal_path_opt",
+                {
+                    "mount_source": "/dev/disk/by-uuid/FAKE-EXT4-JPATH-SRC",
+                    "mount_fstype": "ext4",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-EXT4-JPATH-SRC": "../../nvme0n1p1"},
+                    "mount_options": "rw,relatime,journal_path=/dev/disk/by-uuid/FAKE-EXT4-JPATH-TGT",
+                },
+                "nvme0n1",
+                "external block device mount option 'journal_path=...'",
+            ),
+            (
+                "ext4_unreadable_superblock",
+                {
+                    "mount_source": "/dev/disk/by-uuid/FAKE-EXT4-UNREAD-SB",
+                    "mount_fstype": "ext4",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-EXT4-UNREAD-SB": "../../nvme0n1p1"},
+                    "unreadable_dev_nodes": ("nvme0n1p1",),
+                },
+                "nvme0n1",
+                "cannot read ext4 superblock",
+            ),
+            (
+                "f2fs_refused_conservatively",
+                {
+                    "mount_source": "/dev/disk/by-uuid/FAKE-F2FS-UUID",
+                    "mount_fstype": "f2fs",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-F2FS-UUID": "../../nvme0n1p1"},
+                },
+                "nvme0n1",
+                "unsupported or unprovable filesystem",
+            ),
+            (
                 "btrfs_multi_device_cross_disk",
                 {
-                    "mount_source": "/dev/nvme0n1p1[/@var]",
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-CROSS]",
                     "mount_fstype": "btrfs",
-                    "mount_uuid": "deadbeef-0000-1111-2222-333333333333",
+                    "mount_uuid": "FAKE-BTRFS-CROSS-UUID",
                     "other_disks": {"sda": ("sda1",)},
                     "btrfs_filesystems": {
-                        "deadbeef-0000-1111-2222-333333333333": ("nvme0n1p1", "sda1"),
+                        "FAKE-BTRFS-CROSS-UUID": ("nvme0n1p1", "sda1"),
                     },
                 },
                 "nvme0n1",
@@ -2949,7 +3460,7 @@ fi
             (
                 "btrfs_unenumerable_missing_sysfs",
                 {
-                    "mount_source": "/dev/nvme0n1p1[/@var]",
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-NOSYS]",
                     "mount_fstype": "btrfs",
                     "create_sys_fs_btrfs": False,
                 },
@@ -2957,16 +3468,59 @@ fi
                 "unprovable btrfs member topology",
             ),
             (
+                "btrfs_missing_devinfo_dir",
+                {
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-NODEVINFO]",
+                    "mount_fstype": "btrfs",
+                    "mount_uuid": "FAKE-BTRFS-NODEVINFO-UUID",
+                    "btrfs_filesystems": {
+                        "FAKE-BTRFS-NODEVINFO-UUID": ("nvme0n1p1",),
+                    },
+                    "btrfs_omit_devinfo": {"FAKE-BTRFS-NODEVINFO-UUID"},
+                },
+                "nvme0n1",
+                "devinfo is missing",
+            ),
+            (
+                "btrfs_missing_devinfo_missing_file",
+                {
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-NOMISS]",
+                    "mount_fstype": "btrfs",
+                    "mount_uuid": "FAKE-BTRFS-NOMISS-UUID",
+                    "btrfs_filesystems": {
+                        "FAKE-BTRFS-NOMISS-UUID": ("nvme0n1p1",),
+                    },
+                    "btrfs_omit_missing_file": {"FAKE-BTRFS-NOMISS-UUID": {1}},
+                },
+                "nvme0n1",
+                "missing is absent",
+            ),
+            (
+                "btrfs_unreadable_devices_sanitized",
+                {
+                    "mount_source": "/dev/disk/by-uuid/FAKE-BTRFS-UNREAD-DEV",
+                    "mount_fstype": "btrfs",
+                    "mount_uuid": "FAKE-BTRFS-UNREAD-FSID",
+                    "dev_symlinks": {"disk/by-uuid/FAKE-BTRFS-UNREAD-DEV": "../../nvme0n1p1"},
+                    "btrfs_filesystems": {
+                        "FAKE-BTRFS-UNREAD-FSID": ("nvme0n1p1",),
+                    },
+                    "btrfs_unreadable_rel_paths": ("FAKE-BTRFS-UNREAD-FSID/devices",),
+                },
+                "nvme0n1",
+                "unreadable btrfs devices directory",
+            ),
+            (
                 "btrfs_degraded_missing_member",
                 {
-                    "mount_source": "/dev/nvme0n1p1[/@var]",
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-SUBVOL-DEG]",
                     "mount_fstype": "btrfs",
-                    "mount_uuid": "cafebabe-0000-1111-2222-333333333333",
+                    "mount_uuid": "FAKE-BTRFS-DEG-UUID",
                     "btrfs_filesystems": {
-                        "cafebabe-0000-1111-2222-333333333333": ("nvme0n1p1",),
+                        "FAKE-BTRFS-DEG-UUID": ("nvme0n1p1",),
                     },
                     "btrfs_devinfo_missing": {
-                        "cafebabe-0000-1111-2222-333333333333": {2: "1"},
+                        "FAKE-BTRFS-DEG-UUID": {1: "1"},
                     },
                 },
                 "nvme0n1",
@@ -2979,17 +3533,17 @@ fi
                     "mount_fstype": "zfs",
                 },
                 "nvme0n1",
-                "unprovable or multi-device filesystem",
+                "unsupported or unprovable filesystem",
             ),
             (
-                "xfs_external_logdev",
+                "xfs_refused_conservatively",
                 {
                     "mount_source": "/dev/nvme0n1p1",
                     "mount_fstype": "xfs",
-                    "mount_options": "rw,relatime,logdev=/dev/sda1",
+                    "mount_options": "rw,relatime,logdev=/dev/disk/by-uuid/FAKE-XFS-LOGDEV",
                 },
                 "nvme0n1",
-                "external block device mount option",
+                "unsupported or unprovable filesystem",
             ),
             (
                 "batch_128m_zero_act_growth",
@@ -3067,6 +3621,8 @@ fi
                 )
                 self.assertNotEqual(res.returncode, 0, f"{label}: unexpectedly succeeded")
                 self.assertIn(expected_err, res.stderr)
+                self.assertNotIn("FAKE-", res.stdout, f"{label}: fake marker leaked to stdout")
+                self.assertNotIn("FAKE-", res.stderr, f"{label}: fake marker leaked to stderr")
                 self.assertFalse((out / "machine.txt").exists())
 
     def test_hosted_runner_end_to_end_acceptance_and_refusal_both_arches(self):
@@ -3209,6 +3765,8 @@ fi
                 )
                 self.assertNotEqual(res.returncode, 0, f"{label}: unexpectedly succeeded")
                 self.assertIn(expected_err, res.stderr)
+                self.assertNotIn("FAKE-", res.stdout, f"{label}: fake marker leaked to stdout")
+                self.assertNotIn("FAKE-", res.stderr, f"{label}: fake marker leaked to stderr")
                 self.assertFalse((out / "machine.txt").exists())
 
     def test_lock_contention_bad_repeats_and_unsupported_arch_fail_fast_on_both_runners(self):

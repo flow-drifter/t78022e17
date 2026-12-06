@@ -38,7 +38,7 @@ sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
 dev_root="${PLAN153_DEV_DIR:-/dev}"
 sys_fs_btrfs="${PLAN153_SYS_FS_BTRFS_DIR:-/sys/fs/btrfs}"
 if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
-  echo "ERROR: physical block device counter unreadable at $sys_block/$block_dev/stat" >&2
+  echo "ERROR: physical block device counter unreadable for /dev/$block_dev" >&2
   exit 1
 fi
 # One run at a time in a work directory: its cargo targets, feeds and their temporary files are
@@ -61,10 +61,11 @@ fi
 [[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
 [[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
 
-# Verify BEFORE claiming out_arg that work_dir resides on a real block filesystem backed solely
-# by the single physical whole disk /dev/$block_dev (whole disk, direct partition, stacked device,
-# partition on a stacked device, or fully enumerated single-disk Btrfs), not tmpfs, a multi-disk
-# dm/md/Btrfs array, an unprovable multi-device filesystem (e.g. ZFS/bcachefs), or an unrelated disk.
+# Verify BEFORE claiming out_arg that work_dir resides on a supported block filesystem with
+# complete physical-write evidence backed solely by the single physical whole disk /dev/$block_dev
+# (ext2/3/4 with superblock-verified internal or no journal, or healthy same-disk Btrfs with full
+# `/sys/fs/btrfs/<fsid>/devices` + `devinfo/*/missing==0` evidence). Sanitized canonical kernel
+# device names and provenance kinds are emitted (never raw volume UUIDs or alias identifiers).
 mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
 mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
 mount_uuid=$(findmnt -n -o UUID --target "$work_dir" 2>/dev/null || true)

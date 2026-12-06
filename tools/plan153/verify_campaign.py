@@ -25,6 +25,7 @@ import math
 import os
 import re
 import stat
+import struct
 import sys
 from pathlib import Path
 
@@ -40,29 +41,23 @@ VALID_ARCHS = ("x86_64", "aarch64")
 SECTOR_BYTES = 512
 U64_MAX = (1 << 64) - 1
 
-# Linux block filesystems that store all data/metadata on a single backing block device
-# (unless mounted with external log/journal/realtime device options, checked separately).
-SINGLE_DEVICE_BLOCK_FSTYPES = frozenset(
-    {
-        "ext2",
-        "ext3",
-        "ext4",
-        "xfs",
-        "f2fs",
-        "jfs",
-        "reiserfs",
-        "nilfs2",
-        "vfat",
-        "exfat",
-        "ntfs",
-        "ntfs3",
-        "udf",
-    }
-)
-# Native multi-device-capable filesystems whose full member set can be enumerated from sysfs.
-# Any other multi-device or unrecognized filesystem (e.g. zfs, bcachefs, ceph) is refused.
-MULTI_DEVICE_ENUMERATED_FSTYPES = frozenset({"btrfs"})
-EXTERNAL_BLOCK_MOUNT_OPTS = ("logdev=", "rtdev=", "journal_dev=")
+# Supported physical block filesystems with complete filesystem-specific physical-write evidence:
+# - ext2/ext3/ext4: verified via on-disk superblock (offset 1024, magic 0xEF53) proving no
+#   external journal (internal journal or no journal) plus absence of external journal mount opts.
+# - btrfs: verified via complete `/sys/fs/btrfs/<fsid>/devices` + mandatory `devinfo/*/missing==0`
+#   enumeration proving every member device is healthy and backed solely by `block_dev`.
+# All other filesystems (including f2fs, xfs, zfs, bcachefs) fail closed conservatively because
+# single-disk physical-write containment cannot be proved without filesystem-specific enumeration.
+EXT_BLOCK_FSTYPES = frozenset({"ext2", "ext3", "ext4"})
+BTRFS_BLOCK_FSTYPES = frozenset({"btrfs"})
+SUPPORTED_BLOCK_FSTYPES = EXT_BLOCK_FSTYPES | BTRFS_BLOCK_FSTYPES
+EXTERNAL_BLOCK_MOUNT_OPTS = ("journal_dev=", "journal_path=", "logdev=", "rtdev=")
+
+EXT_SUPERBLOCK_OFFSET = 1024
+EXT_SUPERBLOCK_SIZE = 1024
+EXT_SUPER_MAGIC = 0xEF53
+EXT_FEATURE_COMPAT_HAS_JOURNAL = 0x0004
+EXT_FEATURE_INCOMPAT_JOURNAL_DEV = 0x0008
 
 # Non-disk / virtual / network filesystems that cannot back physical block-device SSD accounting.
 VIRTUAL_NON_BLOCK_FSTYPES = frozenset(
@@ -254,9 +249,9 @@ def _check_edge_sha_arg(expected_edge_sha256, context="edge_prod_sha256"):
 
 def _check_block_dev_name(dev, context):
     if not isinstance(dev, str) or not dev or "/" in dev or dev in (".", ".."):
-        raise ValidationError(f"{context}: invalid block device name {dev!r}")
+        raise ValidationError(f"{context}: invalid canonical block device name")
     if any(ch.isspace() for ch in dev):
-        raise ValidationError(f"{context}: invalid block device name {dev!r}")
+        raise ValidationError(f"{context}: invalid canonical block device name")
     return dev
 
 
@@ -276,6 +271,15 @@ PARTITION_SHAPED_DEV_RE = re.compile(
     r"(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)p[0-9]+)$"
 )
 DISK_ALIAS_SUBDIRS = ("by-uuid", "by-partuuid", "by-id", "by-path", "by-label", "by-partlabel")
+GENERIC_MOUNT_SOURCE_KINDS = frozenset(
+    {
+        "direct",
+        "dev_block",
+        *(f"disk_{sub.replace('-', '_')}" for sub in DISK_ALIAS_SUBDIRS),
+    }
+)
+STACKED_ONLY_MOUNT_SOURCE_KINDS = frozenset({"dev_mapper", "dev_md", "dev_lvm"})
+ALL_MOUNT_SOURCE_KINDS = GENERIC_MOUNT_SOURCE_KINDS | STACKED_ONLY_MOUNT_SOURCE_KINDS
 NON_LVM_DEV_SUBDIRS = frozenset(
     {
         "disk",
@@ -322,6 +326,13 @@ def _is_partition_of(candidate, parent_dev):
     return bool(re.fullmatch(rf"{re.escape(parent_dev)}[0-9]+", candidate))
 
 
+def _sanitize_os_error(exc):
+    """Return an OS error reason without leaking host paths, volume UUIDs, or symlinks."""
+    if getattr(exc, "strerror", None):
+        return str(exc.strerror)
+    return type(exc).__name__
+
+
 def _check_block_fstype(fstype, context):
     if not isinstance(fstype, str) or not fstype.strip():
         raise ValidationError(f"{context}: missing or empty filesystem type")
@@ -330,10 +341,10 @@ def _check_block_fstype(fstype, context):
         raise ValidationError(
             f"{context}: non-block / virtual filesystem {fstype!r} cannot back physical block-device writes"
         )
-    if ft not in SINGLE_DEVICE_BLOCK_FSTYPES and ft not in MULTI_DEVICE_ENUMERATED_FSTYPES:
+    if ft not in SUPPORTED_BLOCK_FSTYPES:
         raise ValidationError(
-            f"{context}: unprovable or multi-device filesystem topology {fstype!r}; "
-            "cannot prove single physical backing disk"
+            f"{context}: unsupported or unprovable filesystem physical-write topology {fstype!r}; "
+            "cannot prove all physical writes land on a single backing disk"
         )
     return ft
 
@@ -346,100 +357,207 @@ def _check_external_mount_options(mount_options, context):
         low = opt.lower()
         for prefix in EXTERNAL_BLOCK_MOUNT_OPTS:
             if low.startswith(prefix):
+                # Emit only the option key prefix (never the option value, which may contain a
+                # volume UUID or /dev/disk/by-uuid/... path).
                 raise ValidationError(
-                    f"{context}: external block device mount option {opt!r} makes "
+                    f"{context}: external block device mount option '{prefix}...' makes "
                     "single physical backing disk topology unprovable"
                 )
 
 
 def _check_fs_uuid_name(fs_uuid, context):
     if not isinstance(fs_uuid, str) or not fs_uuid or "/" in fs_uuid or fs_uuid in (".", ".."):
-        raise ValidationError(f"{context}: invalid filesystem UUID {fs_uuid!r}")
+        raise ValidationError(f"{context}: invalid btrfs filesystem UUID")
     if any(ch.isspace() for ch in fs_uuid):
-        raise ValidationError(f"{context}: invalid filesystem UUID {fs_uuid!r}")
+        raise ValidationError(f"{context}: invalid btrfs filesystem UUID")
     return fs_uuid
 
 
-def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
-    """Enumerate every member block device of a mounted Btrfs filesystem from sysfs.
-
-    Fail closed whenever `/sys/fs/btrfs` is unavailable, ambiguous, empty, or reports a degraded
-    / missing device in `devinfo/*/missing` or fewer entries in `devices/` than `devinfo/`.
-    """
-    sys_fs_btrfs = Path(sys_fs_btrfs_dir)
-    if not sys_fs_btrfs.is_dir():
+def _verify_ext_superblock(dev_path, resolved_dev, ft, context):
+    """Verify an ext2/ext3/ext4 superblock proves no external journal device is configured."""
+    try:
+        with open(dev_path, "rb") as fh:
+            raw = fh.read(EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE)
+    except OSError as exc:
         raise ValidationError(
-            f"{context}: unprovable btrfs member topology: {sys_fs_btrfs} is missing or unreadable"
+            f"{context}: cannot read {ft} superblock on /dev/{resolved_dev} "
+            f"({_sanitize_os_error(exc)}); physical-write topology unprovable"
+        ) from exc
+
+    if len(raw) < EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE:
+        raise ValidationError(
+            f"{context}: truncated {ft} superblock on /dev/{resolved_dev}; "
+            "physical-write topology unprovable"
+        )
+    sb = raw[EXT_SUPERBLOCK_OFFSET : EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE]
+    (s_magic,) = struct.unpack_from("<H", sb, 0x38)
+    if s_magic != EXT_SUPER_MAGIC:
+        raise ValidationError(
+            f"{context}: invalid {ft} superblock magic on /dev/{resolved_dev}; "
+            "physical-write topology unprovable"
+        )
+    (s_feature_compat,) = struct.unpack_from("<I", sb, 0x5C)
+    (s_feature_incompat,) = struct.unpack_from("<I", sb, 0x60)
+    s_journal_uuid = sb[0xD0:0xE0]
+    (s_journal_inum,) = struct.unpack_from("<I", sb, 0xE0)
+    (s_journal_dev,) = struct.unpack_from("<I", sb, 0xE4)
+
+    if s_feature_incompat & EXT_FEATURE_INCOMPAT_JOURNAL_DEV:
+        raise ValidationError(
+            f"{context}: /dev/{resolved_dev} has EXT4_FEATURE_INCOMPAT_JOURNAL_DEV set; "
+            "external journal device cannot back campaign filesystem"
         )
 
-    def _read_fsid_devices(fsid_dir):
+    has_journal = bool(s_feature_compat & EXT_FEATURE_COMPAT_HAS_JOURNAL)
+    has_ext_journal_meta = (s_journal_dev != 0) or (s_journal_uuid != b"\x00" * 16)
+    if has_journal:
+        if ft == "ext2":
+            raise ValidationError(
+                f"{context}: ext2 mount on /dev/{resolved_dev} has HAS_JOURNAL superblock "
+                "feature set; physical-write topology unprovable"
+            )
+        if s_journal_inum == 0 or has_ext_journal_meta:
+            raise ValidationError(
+                f"{context}: {ft} filesystem on /dev/{resolved_dev} uses an external journal "
+                "(superblock); cannot prove all physical writes land on single backing disk"
+            )
+        return f"{ft}_journal:internal"
+
+    if s_journal_inum != 0 or has_ext_journal_meta:
+        raise ValidationError(
+            f"{context}: {ft} superblock on /dev/{resolved_dev} contains unexpected journal "
+            "metadata without HAS_JOURNAL; physical-write topology unprovable"
+        )
+    return f"{ft}_journal:none"
+
+
+def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
+    """Enumerate every member block device and mandatory `devinfo` health state of Btrfs.
+
+    Fail closed whenever `/sys/fs/btrfs`, `<fsid>/devices`, `<fsid>/devinfo`, or any
+    `<fsid>/devinfo/<devid>/missing` statement is missing, unreadable, non-zero, or mismatched in
+    count, and NEVER include `<fsid>` or raw sysfs override paths in diagnostic messages.
+    """
+    sys_fs_btrfs = Path(sys_fs_btrfs_dir)
+    try:
+        is_btrfs_dir = sys_fs_btrfs.is_dir()
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: /sys/fs/btrfs is unreadable "
+            f"({_sanitize_os_error(exc)})"
+        ) from exc
+    if not is_btrfs_dir:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: /sys/fs/btrfs is missing or unreadable"
+        )
+
+    def _read_fsid_devices_and_health(fsid_dir):
         devices_dir = fsid_dir / "devices"
-        if not devices_dir.is_dir():
-            return None
         try:
             devs = sorted(p.name for p in devices_dir.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return None
         except OSError as exc:
             raise ValidationError(
-                f"{context}: unreadable btrfs devices directory {devices_dir}: {exc}"
+                f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
+                f"{_sanitize_os_error(exc)}"
             ) from exc
         if not devs:
             raise ValidationError(
-                f"{context}: unprovable btrfs member topology: {devices_dir} lists no member devices"
+                f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices "
+                "lists no member devices"
             )
         for d in devs:
             _check_block_dev_name(d, f"{context}:btrfs_member")
 
         devinfo_dir = fsid_dir / "devinfo"
-        if devinfo_dir.is_dir():
+        try:
+            raw_devinfo = list(devinfo_dir.iterdir())
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            raise ValidationError(
+                f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo is missing"
+            ) from exc
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: unreadable btrfs devinfo directory (/sys/fs/btrfs/<fsid>/devinfo): "
+                f"{_sanitize_os_error(exc)}"
+            ) from exc
+
+        devinfo_entries = sorted(
+            (p for p in raw_devinfo if p.is_dir() and p.name.isdigit()),
+            key=lambda p: int(p.name),
+        )
+        if not devinfo_entries:
+            raise ValidationError(
+                f"{context}: unprovable btrfs health: /sys/fs/btrfs/<fsid>/devinfo lists no devices"
+            )
+        if len(devinfo_entries) != len(devs):
+            raise ValidationError(
+                f"{context}: unprovable btrfs health: btrfs devinfo lists {len(devinfo_entries)} "
+                f"devices but devices/ exposes {len(devs)}; topology unprovable"
+            )
+
+        for d_entry in devinfo_entries:
+            missing_file = d_entry / "missing"
             try:
-                devinfo_entries = sorted(
-                    (p for p in devinfo_dir.iterdir() if p.is_dir() and p.name.isdigit()),
-                    key=lambda p: int(p.name),
-                )
+                missing_val = missing_file.read_text().strip()
+            except (FileNotFoundError, IsADirectoryError) as exc:
+                raise ValidationError(
+                    f"{context}: unprovable btrfs health: "
+                    f"/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing is absent"
+                ) from exc
             except OSError as exc:
                 raise ValidationError(
-                    f"{context}: unreadable btrfs devinfo directory {devinfo_dir}: {exc}"
+                    f"{context}: unreadable btrfs devinfo missing flag "
+                    f"(/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/missing): "
+                    f"{_sanitize_os_error(exc)}"
                 ) from exc
-            for d_entry in devinfo_entries:
-                missing_file = d_entry / "missing"
-                if missing_file.exists():
-                    try:
-                        missing_val = missing_file.read_text().strip()
-                    except OSError as exc:
-                        raise ValidationError(
-                            f"{context}: unreadable btrfs devinfo missing flag {missing_file}: {exc}"
-                        ) from exc
-                    if missing_val != "0":
-                        raise ValidationError(
-                            f"{context}: degraded btrfs filesystem has missing member device "
-                            f"(devid {d_entry.name}, missing={missing_val!r}); topology unprovable"
-                        )
-            if len(devinfo_entries) > len(devs):
+            if missing_val != "0":
                 raise ValidationError(
-                    f"{context}: btrfs devinfo lists {len(devinfo_entries)} devices but "
-                    f"devices/ exposes only {len(devs)}; topology unprovable"
+                    f"{context}: degraded btrfs filesystem has missing member device "
+                    f"(devid {d_entry.name}); topology unprovable"
                 )
-        return devs
+
+            replace_file = d_entry / "replace_target"
+            try:
+                replace_val = replace_file.read_text().strip()
+            except FileNotFoundError:
+                replace_val = "0"
+            except OSError as exc:
+                raise ValidationError(
+                    f"{context}: unreadable btrfs devinfo replace_target flag "
+                    f"(/sys/fs/btrfs/<fsid>/devinfo/{d_entry.name}/replace_target): "
+                    f"{_sanitize_os_error(exc)}"
+                ) from exc
+            if replace_val != "0":
+                raise ValidationError(
+                    f"{context}: btrfs filesystem has active replace_target "
+                    f"(devid {d_entry.name}); topology unprovable"
+                )
+
+        return devs, f"btrfs_devinfo:complete_healthy_{len(devs)}"
 
     if fs_uuid is not None and str(fs_uuid).strip():
         clean_uuid = _check_fs_uuid_name(str(fs_uuid).strip(), context)
         fsid_dir = sys_fs_btrfs / clean_uuid
-        devs = _read_fsid_devices(fsid_dir)
-        if devs is None:
+        res = _read_fsid_devices_and_health(fsid_dir)
+        if res is None:
             raise ValidationError(
-                f"{context}: unprovable btrfs member topology: {fsid_dir / 'devices'} not found"
+                f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices not found"
             )
+        devs, evidence = res
         if mount_dev not in devs:
             raise ValidationError(
                 f"{context}: btrfs filesystem members {devs!r} do not include mount device {mount_dev!r}"
             )
-        return devs
+        return devs, evidence
 
     try:
         candidates = sorted(sys_fs_btrfs.iterdir(), key=lambda p: p.name)
     except OSError as exc:
         raise ValidationError(
-            f"{context}: unreadable btrfs sysfs directory {sys_fs_btrfs}: {exc}"
+            f"{context}: unreadable btrfs sysfs directory (/sys/fs/btrfs): "
+            f"{_sanitize_os_error(exc)}"
         ) from exc
 
     matched = []
@@ -447,13 +565,14 @@ def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
         if not entry.is_dir():
             continue
         devices_dir = entry / "devices"
-        if not devices_dir.is_dir():
-            continue
         try:
             names = {p.name for p in devices_dir.iterdir()}
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError as exc:
             raise ValidationError(
-                f"{context}: unreadable btrfs devices directory {devices_dir}: {exc}"
+                f"{context}: unreadable btrfs devices directory (/sys/fs/btrfs/<fsid>/devices): "
+                f"{_sanitize_os_error(exc)}"
             ) from exc
         if mount_dev in names:
             matched.append(entry)
@@ -461,16 +580,19 @@ def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
     if not matched:
         raise ValidationError(
             f"{context}: unprovable btrfs member topology: mount device {mount_dev!r} "
-            f"not found under {sys_fs_btrfs}/*/devices"
+            "not found under /sys/fs/btrfs/*/devices"
         )
     if len(matched) > 1:
         raise ValidationError(
             f"{context}: ambiguous btrfs member topology: mount device {mount_dev!r} "
-            f"matched {len(matched)} filesystems under {sys_fs_btrfs}; provide --fs-uuid"
+            f"matched {len(matched)} filesystems under /sys/fs/btrfs; provide --fs-uuid"
         )
-    devs = _read_fsid_devices(matched[0])
-    assert devs is not None
-    return devs
+    res = _read_fsid_devices_and_health(matched[0])
+    if res is None:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: /sys/fs/btrfs/<fsid>/devices not found"
+        )
+    return res
 
 
 def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
@@ -572,53 +694,75 @@ def _find_partition_parent(dev_name, sys_block):
     return None
 
 
-def _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context):
-    """Ensure `storage_mount_source` is either `/dev/<resolved_dev>` or a valid Linux device alias."""
+def _classify_mount_source(stripped_src, context):
+    """Classify a `/dev/...` mount source into a sanitized provenance kind without echoing identifiers."""
     if not stripped_src.startswith("/dev/"):
-        raise ValidationError(
-            f"{context}: storage_mount_source={stripped_src!r} must be a /dev/ block device"
-        )
+        raise ValidationError(f"{context}: mount source is not a /dev/ block device")
     src_tail = stripped_src[len("/dev/"):]
     parts = src_tail.split("/")
     if any(not p or p in (".", "..") or any(ch.isspace() for ch in p) for p in parts):
-        raise ValidationError(
-            f"{context}: malformed storage_mount_source {stripped_src!r}"
-        )
+        raise ValidationError(f"{context}: malformed mount source path")
 
-    # Direct `/dev/<name>` must match `resolved_dev` verbatim — rejects e.g. `/dev/sda1` claiming
-    # to resolve to `/dev/nvme0n1p1`.
     if len(parts) == 1:
-        if parts[0] != resolved_dev:
+        return "direct"
+    if parts[0] == "disk" and len(parts) == 3 and parts[1] in DISK_ALIAS_SUBDIRS:
+        return f"disk_{parts[1].replace('-', '_')}"
+    if parts[0] == "block" and len(parts) == 2 and re.fullmatch(r"[0-9]+:[0-9]+", parts[1]):
+        return "dev_block"
+    if parts[0] == "mapper" and len(parts) == 2:
+        return "dev_mapper"
+    if parts[0] == "md" and len(parts) == 2:
+        return "dev_md"
+    if len(parts) == 2 and parts[0] not in NON_LVM_DEV_SUBDIRS:
+        return "dev_lvm"
+
+    raise ValidationError(f"{context}: unrecognized /dev/ block device alias layout")
+
+
+def _check_source_kind_for_device(source_kind, resolved_dev, lineage_kind, context):
+    """Verify sanitized `storage_mount_source_kind` is consistent with `(lineage_kind, resolved_dev)`."""
+    if source_kind not in ALL_MOUNT_SOURCE_KINDS:
+        raise ValidationError(
+            f"{context}: invalid storage_mount_source_kind {source_kind!r}"
+        )
+    if source_kind in GENERIC_MOUNT_SOURCE_KINDS:
+        return
+    if lineage_kind == "stacked_device":
+        if source_kind in ("dev_mapper", "dev_lvm") and resolved_dev.startswith("dm-"):
+            return
+        if source_kind == "dev_md" and resolved_dev.startswith("md"):
+            return
+    raise ValidationError(
+        f"{context}: mount source kind {source_kind!r} is not a valid alias for "
+        f"{lineage_kind} device /dev/{resolved_dev}"
+    )
+
+
+def _check_fs_evidence(ft, fs_evidence, context, *, member_count=None):
+    """Verify filesystem-specific physical-write evidence recorded in `storage_fs_evidence`."""
+    if not isinstance(fs_evidence, str) or not fs_evidence.strip():
+        raise ValidationError(
+            f"{context}: missing storage_fs_evidence for {ft} filesystem"
+        )
+    ev = fs_evidence.strip()
+    if ft in EXT_BLOCK_FSTYPES:
+        allowed = (f"{ft}_journal:none",) if ft == "ext2" else (f"{ft}_journal:internal", f"{ft}_journal:none")
+        if ev not in allowed:
             raise ValidationError(
-                f"{context}: direct storage_mount_source={stripped_src!r} conflicts with "
-                f"storage_mount_resolved='/dev/{resolved_dev}'"
+                f"{context}: invalid storage_fs_evidence={ev!r} for {ft} "
+                f"(expected one of {allowed!r})"
             )
         return
-
-    # Valid udev generic block device aliases (`/dev/disk/by-*/*`, `/dev/block/<maj>:<min>`).
-    if parts[0] == "disk" and len(parts) == 3 and parts[1] in DISK_ALIAS_SUBDIRS:
+    if ft == "btrfs":
+        expected = f"btrfs_devinfo:complete_healthy_{member_count}"
+        if ev != expected:
+            raise ValidationError(
+                f"{context}: invalid storage_fs_evidence={ev!r} for btrfs "
+                f"(expected {expected!r})"
+            )
         return
-    if parts[0] == "block" and len(parts) == 2 and re.fullmatch(r"[0-9]+:[0-9]+", parts[1]):
-        return
-
-    # Stacked-device-only aliases (`/dev/mapper/<name>`, `/dev/md/<name>`, `/dev/<vg>/<lv>`).
-    if kind == "stacked_device":
-        if parts[0] == "mapper" and len(parts) == 2 and (
-            resolved_dev.startswith("dm-")
-        ):
-            return
-        if parts[0] == "md" and len(parts) == 2 and resolved_dev.startswith("md"):
-            return
-        if (
-            len(parts) == 2
-            and parts[0] not in NON_LVM_DEV_SUBDIRS
-            and resolved_dev.startswith("dm-")
-        ):
-            return
-
     raise ValidationError(
-        f"{context}: storage_mount_source={stripped_src!r} is not a valid alias for "
-        f"{kind} device /dev/{resolved_dev}"
+        f"{context}: unsupported or unprovable filesystem physical-write topology {ft!r}"
     )
 
 
@@ -640,31 +784,30 @@ def resolve_storage_lineage(
          `logical_block_size`, not a partition, not a virtual/stacked device, zero `slaves`).
       2. `mount_source` resolves to a real block device (supporting direct paths, `/dev/disk/by-*`,
          `/dev/mapper/*`, `/dev/<vg>/<lv>`, `/dev/md/*`, `/dev/block/<maj>:<min>`, and `[subvol]`
-         suffixes) with no external log/journal/realtime block device mount options.
-      3. For `btrfs`, enumerates EVERY filesystem member under `/sys/fs/btrfs/<fsid>/devices`
-         (refusing missing, unreadable, empty, ambiguous, or degraded/missing-device topologies),
-         and proves EVERY member device terminates exclusively on `block_dev`. Other multi-device
-         or unrecognized filesystems (e.g. `zfs`, `bcachefs`) are refused fail-closed.
-      4. Walking partition parents and stacked `slaves/` terminates exclusively on `block_dev`
-         (accepting whole disk, direct partition, single/multi-layer stacked devices, valid
-         partitions on stacked devices, and single/multi-member same-disk btrfs; rejecting
-         `tmpfs`, unrelated disks, multi-disk arrays, and cross-disk btrfs).
+         suffixes) with no external journal/log/realtime mount options (`journal_dev=`,
+         `journal_path=`, `logdev=`, `rtdev=`).
+      3. Filesystem-specific physical-write evidence:
+         - `ext2`/`ext3`/`ext4`: reads the on-disk superblock (`0xEF53` at offset 1024) on the
+           resolved block device and proves either an internal journal or no journal (refusing
+           external journal superblocks, `JOURNAL_DEV`, or unreadable/corrupt superblocks).
+         - `btrfs`: enumerates EVERY member under `/sys/fs/btrfs/<fsid>/devices`, requires
+           complete `/sys/fs/btrfs/<fsid>/devinfo/<devid>/missing == 0` matching member count, and
+           proves EVERY member terminates exclusively on `block_dev`.
+         - All other filesystems (`f2fs`, `xfs`, `zfs`, `bcachefs`, `tmpfs`, ...) are refused.
+      4. Output metadata and error diagnostics are strictly sanitized: canonical kernel device
+         names and alias-kind provenance are recorded, while volume UUIDs, disk serials, subvol
+         names, custom mapper/VG/LV names, and sysfs override paths are never echoed.
     """
-    ctx = f"storage({mount_source!r} on {block_dev!r})"
+    _check_block_dev_name(block_dev, "storage:block_dev")
+    ctx = f"storage(block_dev=/dev/{block_dev})"
     _check_physical_whole_disk_name(block_dev, ctx)
     ft = _check_block_fstype(mount_fstype, ctx)
     _check_external_mount_options(mount_options, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
         raise ValidationError(f"{ctx}: missing or empty mount source")
     stripped_src = _strip_mount_subvol(mount_source)
-    if not stripped_src.startswith("/dev/"):
-        raise ValidationError(
-            f"{ctx}: mount source {mount_source!r} is not a /dev/ block device"
-        )
+    source_kind = _classify_mount_source(stripped_src, ctx)
     rel_src = stripped_src[len("/dev/"):]
-    rel_parts = rel_src.split("/")
-    if any(not p or p in (".", "..") or any(ch.isspace() for ch in p) for p in rel_parts):
-        raise ValidationError(f"{ctx}: malformed mount source path {mount_source!r}")
 
     sys_block = Path(sys_block_dir)
     dev_sys = sys_block / block_dev
@@ -673,11 +816,12 @@ def resolve_storage_lineage(
         stat_fields = stat_path.read_text().split()
     except OSError as exc:
         raise ValidationError(
-            f"{ctx}: physical block device counter unreadable at {stat_path}: {exc}"
+            f"{ctx}: physical block device counter unreadable for /dev/{block_dev} "
+            f"({_sanitize_os_error(exc)})"
         ) from exc
     if len(stat_fields) < 7 or not all(f.isdigit() for f in stat_fields[:7]):
         raise ValidationError(
-            f"{ctx}: invalid /sys/block stat format at {stat_path}: {stat_fields!r}"
+            f"{ctx}: invalid /sys/block/{block_dev}/stat format"
         )
     if (dev_sys / "partition").exists():
         raise ValidationError(
@@ -696,8 +840,9 @@ def resolve_storage_lineage(
         lbs_raw = lbs_path.read_text().strip()
         lbs = int(lbs_raw)
     except (OSError, ValueError) as exc:
+        reason = _sanitize_os_error(exc) if isinstance(exc, OSError) else "invalid integer"
         raise ValidationError(
-            f"{ctx}: unreadable or invalid logical_block_size at {lbs_path}: {exc}"
+            f"{ctx}: unreadable or invalid /sys/block/{block_dev}/queue/logical_block_size ({reason})"
         ) from exc
     if not _is_valid_logical_block_size(lbs):
         raise ValidationError(
@@ -711,13 +856,25 @@ def resolve_storage_lineage(
     )
     host_dev_root = Path(os.path.realpath(dev_root))
     candidate = Path(dev_root) / rel_src
-    if candidate.is_symlink() and not candidate.exists():
-        raise ValidationError(f"{ctx}: dangling device symlink {stripped_src!r}")
-    if candidate.exists():
-        st = os.stat(candidate)
+    try:
+        is_sym = candidate.is_symlink()
+        cand_exists = candidate.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{ctx}: cannot inspect mount source ({source_kind}): {_sanitize_os_error(exc)}"
+        ) from exc
+    if is_sym and not cand_exists:
+        raise ValidationError(f"{ctx}: dangling device symlink ({source_kind})")
+    if cand_exists:
+        try:
+            st = os.stat(candidate)
+        except OSError as exc:
+            raise ValidationError(
+                f"{ctx}: cannot stat mount source ({source_kind}): {_sanitize_os_error(exc)}"
+            ) from exc
         if live_host_mode and not stat.S_ISBLK(st.st_mode):
             raise ValidationError(
-                f"{ctx}: mount source {stripped_src!r} is not a block device node"
+                f"{ctx}: mount source ({source_kind}) is not a block device node"
             )
         if stat.S_ISBLK(st.st_mode) and os.path.realpath(sys_block_dir) == os.path.realpath(
             "/sys/block"
@@ -725,7 +882,7 @@ def resolve_storage_lineage(
             sys_dev_entry = Path("/sys/dev/block") / f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
             if not sys_dev_entry.exists():
                 raise ValidationError(
-                    f"{ctx}: block device {stripped_src!r} has no /sys/dev/block entry"
+                    f"{ctx}: block device ({source_kind}) has no /sys/dev/block entry"
                 )
             mount_dev = os.path.basename(os.path.realpath(sys_dev_entry))
         else:
@@ -734,53 +891,66 @@ def resolve_storage_lineage(
                 mount_dev = resolved_path.relative_to(host_dev_root).as_posix()
             except ValueError as exc:
                 raise ValidationError(
-                    f"{ctx}: resolved mount source {str(resolved_path)!r} escapes {dev_root!r}"
+                    f"{ctx}: resolved mount source ({source_kind}) escapes device root"
                 ) from exc
     else:
         if live_host_mode:
-            raise ValidationError(f"{ctx}: mount source device does not exist: {stripped_src!r}")
+            raise ValidationError(f"{ctx}: mount source device ({source_kind}) does not exist")
         if "/" in rel_src:
             raise ValidationError(
-                f"{ctx}: unresolved device alias {stripped_src!r} not found under {dev_root!r}"
+                f"{ctx}: unresolved device alias ({source_kind}) not found under device root"
             )
         mount_dev = rel_src
 
     _check_block_dev_name(mount_dev, f"{ctx}:resolved_mount_dev")
 
     if ft == "btrfs":
-        member_devs = _enumerate_btrfs_members(
+        member_devs, fs_evidence = _enumerate_btrfs_members(
             mount_dev,
             sys_fs_btrfs_dir=sys_fs_btrfs_dir,
             fs_uuid=fs_uuid,
             context=ctx,
         )
         member_lineages = []
+        mount_kind = None
         for mdev in member_devs:
-            _, mlin = _resolve_single_device_lineage(mdev, block_dev, sys_block, ft, ctx)
+            mkind, mlin = _resolve_single_device_lineage(mdev, block_dev, sys_block, ft, ctx)
             member_lineages.append(mlin)
+            if mdev == mount_dev:
+                mount_kind = mkind
+        assert mount_kind is not None
         fs_members_str = ",".join(f"/dev/{mdev}" for mdev in member_devs)
         lineage = "btrfs_members:" + ";".join(member_lineages)
     else:
-        _, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
+        mount_kind, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
+        superblock_path = Path("/dev") / mount_dev if live_host_mode else (Path(dev_root) / mount_dev)
+        fs_evidence = _verify_ext_superblock(superblock_path, mount_dev, ft, ctx)
         fs_members_str = None
 
-    # Guarantee online output strictly satisfies the offline validator contract too.
+    _check_source_kind_for_device(source_kind, mount_dev, mount_kind, ctx)
+
+    canonical_dev = f"/dev/{mount_dev}"
+    # Guarantee online output strictly satisfies the sanitized offline validator contract too.
     _validate_offline_storage_lineage(
-        stripped_src,
+        canonical_dev,
         ft,
         block_dev,
-        f"/dev/{mount_dev}",
+        canonical_dev,
         lineage,
         ctx,
         fs_members=fs_members_str,
+        mount_source_kind=source_kind,
+        fs_evidence=fs_evidence,
     )
 
     return {
-        "mount_source": stripped_src,
-        "mount_resolved": f"/dev/{mount_dev}",
+        "mount_source": canonical_dev,
+        "mount_resolved": canonical_dev,
+        "mount_source_kind": source_kind,
         "mount_fstype": ft,
         "block_dev": block_dev,
         "logical_block_size": lbs,
+        "fs_evidence": fs_evidence,
         "lineage": lineage,
         "fs_members": fs_members_str,
     }
@@ -882,32 +1052,44 @@ def _validate_offline_storage_lineage(
     context,
     *,
     fs_members=None,
+    mount_source_kind=None,
+    fs_evidence=None,
 ):
     _check_physical_whole_disk_name(block_dev, context)
     ft = _check_block_fstype(mount_fstype, context)
-    stripped_src = _strip_mount_subvol(mount_source)
-    if not stripped_src.startswith("/dev/"):
-        raise ValidationError(
-            f"{context}: storage_mount_source={mount_source!r} must be a /dev/ block device"
-        )
-    src_tail = stripped_src[len("/dev/"):]
 
-    if mount_resolved is not None:
-        if not mount_resolved.startswith("/dev/"):
-            raise ValidationError(
-                f"{context}: storage_mount_resolved={mount_resolved!r} must start with '/dev/'"
-            )
-        resolved_dev = _check_block_dev_name(
-            mount_resolved[len("/dev/"):], f"{context}:storage_mount_resolved"
+    # Published `machine.txt` must record ONLY sanitized canonical `/dev/<kernel_dev>` paths —
+    # never raw `/dev/disk/by-uuid/...`, `/dev/disk/by-id/...`, `/dev/mapper/...`, or `[subvol]`.
+    if not isinstance(mount_source, str) or not mount_source.startswith("/dev/") or "[" in mount_source:
+        raise ValidationError(
+            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
+            "(unsanitized alias or subvol paths are forbidden)"
         )
-    else:
-        resolved_dev = src_tail
+    src_tail = mount_source[len("/dev/"):]
+    if "/" in src_tail or not src_tail or src_tail in (".", "..") or any(ch.isspace() for ch in src_tail):
+        raise ValidationError(
+            f"{context}: storage_mount_source must be a canonical /dev/<kernel_dev> path "
+            "(unsanitized alias paths such as /dev/disk/by-uuid/... or /dev/mapper/... are forbidden)"
+        )
+
+    if mount_resolved is None or not mount_resolved.startswith("/dev/"):
+        raise ValidationError(
+            f"{context}: storage_mount_resolved must be a canonical /dev/<kernel_dev> path"
+        )
+    resolved_dev = _check_block_dev_name(
+        mount_resolved[len("/dev/"):], f"{context}:storage_mount_resolved"
+    )
+    if src_tail != resolved_dev:
+        raise ValidationError(
+            f"{context}: canonical storage_mount_source='/dev/{src_tail}' conflicts with "
+            f"storage_mount_resolved='/dev/{resolved_dev}'"
+        )
+
+    if mount_source_kind is None or not str(mount_source_kind).strip():
+        raise ValidationError(f"{context}: missing storage_mount_source_kind")
+    clean_source_kind = str(mount_source_kind).strip()
 
     if ft == "btrfs":
-        if mount_resolved is None:
-            raise ValidationError(
-                f"{context}: btrfs filesystem requires storage_mount_resolved"
-            )
         if not fs_members or not str(fs_members).strip():
             raise ValidationError(
                 f"{context}: btrfs filesystem requires enumerated storage_fs_members "
@@ -954,7 +1136,8 @@ def _validate_offline_storage_lineage(
             if mdev == resolved_dev:
                 mount_kind = mkind
         assert mount_kind is not None
-        _check_mount_source_matches_resolved(stripped_src, resolved_dev, mount_kind, context)
+        _check_source_kind_for_device(clean_source_kind, resolved_dev, mount_kind, context)
+        _check_fs_evidence(ft, fs_evidence, context, member_count=len(member_devs))
         return
 
     if fs_members is not None and str(fs_members).strip():
@@ -962,31 +1145,17 @@ def _validate_offline_storage_lineage(
             f"{context}: unexpected storage_fs_members={fs_members!r} for non-btrfs filesystem {ft!r}"
         )
 
-    if block_lineage is not None:
-        if block_lineage.startswith("btrfs_members:"):
-            raise ValidationError(
-                f"{context}: btrfs_members lineage is only valid for btrfs, not {ft!r}"
-            )
-        kind = _validate_single_member_offline_lineage(
-            resolved_dev, block_dev, block_lineage, context
+    if not block_lineage:
+        raise ValidationError(f"{context}: missing storage_block_lineage")
+    if block_lineage.startswith("btrfs_members:"):
+        raise ValidationError(
+            f"{context}: btrfs_members lineage is only valid for btrfs, not {ft!r}"
         )
-        if kind == "stacked_device" and mount_resolved is None:
-            raise ValidationError(
-                f"{context}: stacked_device lineage requires storage_mount_resolved"
-            )
-        _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
-    else:
-        # Without explicit stacked lineage, mount source itself must be the block device or a
-        # direct Linux partition of it (rejecting unrelated devices like /dev/sda1 or /dev/nvme0n10).
-        if "/" in resolved_dev or (
-            resolved_dev != block_dev and not _is_partition_of(resolved_dev, block_dev)
-        ):
-            raise ValidationError(
-                f"{context}: workload mount source {mount_source!r} is unrelated to "
-                f"selected physical block device /dev/{block_dev}"
-            )
-        expected_kind = "whole_disk" if resolved_dev == block_dev else "partition"
-        _check_mount_source_matches_resolved(stripped_src, resolved_dev, expected_kind, context)
+    kind = _validate_single_member_offline_lineage(
+        resolved_dev, block_dev, block_lineage, context
+    )
+    _check_source_kind_for_device(clean_source_kind, resolved_dev, kind, context)
+    _check_fs_evidence(ft, fs_evidence, context)
 
 
 def _reject_duplicate_keys(pairs):
@@ -2863,8 +3032,10 @@ def validate_machine_txt(
                 [
                     "storage_mount_source",
                     "storage_mount_resolved",
+                    "storage_mount_source_kind",
                     "storage_mount_fstype",
                     "storage_logical_block_size",
+                    "storage_fs_evidence",
                     "storage_block_lineage",
                 ]
             )
@@ -2921,6 +3092,16 @@ def validate_machine_txt(
                 if kv.get("storage_mount_resolved") and kv["storage_mount_resolved"][0].strip()
                 else None
             )
+            mount_source_kind = (
+                kv["storage_mount_source_kind"][0].strip()
+                if kv.get("storage_mount_source_kind") and kv["storage_mount_source_kind"][0].strip()
+                else None
+            )
+            fs_evidence = (
+                kv["storage_fs_evidence"][0].strip()
+                if kv.get("storage_fs_evidence") and kv["storage_fs_evidence"][0].strip()
+                else None
+            )
             block_lineage = (
                 kv["storage_block_lineage"][0].strip()
                 if kv.get("storage_block_lineage") and kv["storage_block_lineage"][0].strip()
@@ -2939,6 +3120,8 @@ def validate_machine_txt(
                 block_lineage,
                 ctx,
                 fs_members=fs_members,
+                mount_source_kind=mount_source_kind,
+                fs_evidence=fs_evidence,
             )
     return edge_sha, parsed_block_dev, logical_block_size
 
@@ -3237,8 +3420,10 @@ def main(argv=None):
             )
             print(f"storage_mount_source={info['mount_source']}")
             print(f"storage_mount_resolved={info['mount_resolved']}")
+            print(f"storage_mount_source_kind={info['mount_source_kind']}")
             print(f"storage_mount_fstype={info['mount_fstype']}")
             print(f"storage_logical_block_size={info['logical_block_size']}")
+            print(f"storage_fs_evidence={info['fs_evidence']}")
             if info["fs_members"] is not None:
                 print(f"storage_fs_members={info['fs_members']}")
             print(f"storage_block_lineage={info['lineage']}")

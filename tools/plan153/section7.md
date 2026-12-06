@@ -458,14 +458,16 @@ predate these fixes):
   remain untracked even if resized or freed in another scope or thread, while real product
   allocations remain tracked even if resized or freed during observer bookkeeping; witness lookups
   read cold page files via a read-only `FilePages` wrapper so they never mutate `edge.metrics.cold`.
-  Target config staging (`prepare_activation`, held in the child `IsolatedMockCore` process) and
-  `RssSampler` startup/warm-up run strictly before BOTH `rss.start_window()` and
-  `GLOBAL.start_window()`, and `publish_and_notify` triggers the child swap with zero parent heap
-  allocations or deallocations. The tracked heap peaks exclude the mock server and observer
-  bookkeeping. `GLOBAL.take_batch_and_reset()` transitions between batches atomically.
-  The operating system measures RSS for the entire Edge process. The plan copy, callback
-  scratch space and sampler can therefore increase its observed RSS even while heap tracking
-  is suppressed. The mock server's own resident pages belong to its separate process.
+  Target config staging (`prepare_activation`, held in the child `IsolatedMockCore` process, whose
+  spawned subprocess is guarded immediately by an RAII `ChildGuard` through handshake, EOF/timeout
+  errors, panic unwinds, and normal drop) and `RssSampler` startup/warm-up (stopped and joined by
+  both `Drop` and explicit `finish` inside `GLOBAL.without_tracking`) run strictly before BOTH
+  `rss.start_window()` and `GLOBAL.start_window()`, and `publish_and_notify` triggers the child
+  swap with zero parent heap allocations or deallocations. The tracked heap peaks exclude the mock
+  server and observer bookkeeping. `GLOBAL.take_batch_and_reset()` transitions between batches
+  atomically. The operating system measures RSS for the entire Edge process. The plan copy,
+  callback scratch space and sampler can therefore increase its observed RSS even while heap
+  tracking is suppressed. The mock server's own resident pages belong to its separate process.
   For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
   calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
   causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
@@ -501,13 +503,15 @@ predate these fixes):
   `PLAN153_REPEATS`, and a readable physical `/sys/block/<block_dev>/stat` counter up front before
   claiming the work lock, and verifies workload-filesystem -> single physical backing-disk lineage
   (`verify_campaign.py check-storage`, proving `/dev/<block_dev>` is a single physical whole disk
-  with no slaves, enumerating every Btrfs member device under `/sys/fs/btrfs/<fsid>/devices`
-  without writing volume UUIDs to `machine.txt`, refusing unenumerable/degraded Btrfs, refusing
-  unprovable multi-device filesystems such as `zfs`/`bcachefs` and external `logdev=`/`rtdev=`/
-  `journal_dev=` options, and proving that the work directory's mounted source — direct path,
-  udev/LVM/md/mapper alias, whole disk, direct partition, stacked device, partition on a stacked
-  device, or every member of a same-disk Btrfs filesystem — resolves exclusively to
-  `/dev/<block_dev>` rather than `tmpfs`, a multi-disk `dm`/`md`/Btrfs array, or an unrelated disk)
+  with no slaves; requiring complete filesystem-specific physical-write evidence — `ext2`/`ext3`/
+  `ext4` superblock verification at offset 1024 proving an internal or absent journal with no
+  `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy same-disk `btrfs`
+  with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched `devinfo/*/missing == 0`
+  evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`, `bcachefs`, degraded/missing-
+  `devinfo` Btrfs, external-journal ext4, `tmpfs`, multi-disk `dm`/`md`/Btrfs arrays, and unrelated
+  disks; and emitting strictly sanitized canonical kernel device paths, provenance kind
+  `storage_mount_source_kind`, and `storage_fs_evidence` with zero volume UUIDs, disk serials,
+  subvol names, mapper/VG names, or raw Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
   before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
@@ -530,11 +534,13 @@ predate these fixes):
   sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt` and all four
   live-edge logs, validates runner architecture across `machine.txt` and every artifact (requiring
   `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a single physical
-  whole-disk `block_dev`, verified source/parent/member single-disk storage lineage (requiring
-  `storage_fs_members` and `btrfs_members:` chains for `btrfs`, refusing unenumerated Btrfs,
-  multi-disk `dm`/`md`/Btrfs arrays, unprovable multi-device filesystems such as `zfs`/`bcachefs`,
-  mismatched direct sources such as `/dev/sda1` claimed as an NVMe partition, and `tmpfs`), and
-  sector-aligned positive `block_dev_host_write_bytes` counters (`% 512 == 0` and
+  whole-disk `block_dev`, sanitized canonical source/parent/member single-disk storage lineage and
+  filesystem evidence (`storage_mount_source == storage_mount_resolved`, `storage_mount_source_kind`,
+  `storage_fs_evidence`, plus `storage_fs_members` and `btrfs_members:` chains for `btrfs`;
+  refusing leaked alias paths such as `/dev/disk/by-uuid/...`, missing/external-journal ext4
+  evidence, unenumerated or missing-`devinfo` Btrfs, `f2fs`/`xfs`/`zfs`/`bcachefs`, multi-disk
+  `dm`/`md`/Btrfs arrays, mismatched direct sources such as `/dev/sda1` claimed as an NVMe
+  partition, and `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters (`% 512 == 0` and
   `% storage_logical_block_size == 0`) on every active write window of `compaction_ssd_x86.json`
   for `unifi-arm64`.
 
