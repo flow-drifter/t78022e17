@@ -69,7 +69,8 @@ emit_pair() { ep_a="$1"; ep_b="$2"; printf '%s\t%s\n' "$ep_a" "$ep_b"; }
 
 get() {
 	get_url="$1"; get_out="$2"
-	curl --globoff -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$get_out" "$get_url"
+	# -q must come first so a curlrc cannot add another URL or redirect the output.
+	curl -q --globoff -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$get_out" "$get_url"
 }
 
 file_bytes() {

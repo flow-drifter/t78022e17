@@ -2429,6 +2429,67 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn curl_configuration_cannot_add_a_snapshot_source() {
+        let rig = ShellRig::new("curl-config");
+        ShellRig::write_exec(&rig.bin.join("git"), "#!/bin/sh\nprintf '%040d\\tref\\n' 1\n");
+        // Preserve curl's arguments and their order. Only map the HTTPS sources to local files.
+        ShellRig::write_exec(
+            &rig.bin.join("curl"),
+            r#"#!/bin/bash
+set -eu
+args=("$@")
+for i in "${!args[@]}"; do
+    case "${args[i]}" in
+        =https) args[i]='=file' ;;
+        https://*) source=${args[i]##*/}; args[i]='file:///dev/fd/3' ;;
+    esac
+done
+command -p curl "${args[@]}" 3<"$STUB_CURL_SRC/$source" 4<"$STUB_CURL_SRC/extra"
+"#,
+        );
+        std::fs::write(rig.upstream.join(".curlrc"), "url = \"file:///dev/fd/4\"\n").unwrap();
+        std::fs::write(rig.upstream.join("extra"), b"configured source\n").unwrap();
+        let lists = fixture_lists("expected");
+        for (source, (_, bytes)) in [
+            "filter.txt",
+            "easylist.txt",
+            "pro.txt",
+            "tif.txt",
+            "firehol_level1.netset",
+        ]
+        .into_iter()
+        .zip(&lists)
+        {
+            std::fs::write(rig.upstream.join(source), bytes).unwrap();
+        }
+        for shell in ["dash", "bash"] {
+            let cache = rig.tmp.path().join(shell);
+            let output = rig.run_with_shell(
+                shell,
+                &cache,
+                Some(&rig.bin),
+                &[("CURL_HOME", rig.upstream.to_str().unwrap())],
+                &["fetch"],
+            );
+            assert!(
+                output.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let current = cache.join("current");
+            for (name, bytes) in &lists {
+                assert_eq!(
+                    std::fs::read(current.join(name)).unwrap(),
+                    *bytes,
+                    "{shell}: {name}"
+                );
+            }
+            rig.assert_verify_agrees(shell, &current, true);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_failed_list_transfer_never_publishes_its_output() {
         let rig = ShellRig::new("failed-list-transfer");
         ShellRig::write_exec(
