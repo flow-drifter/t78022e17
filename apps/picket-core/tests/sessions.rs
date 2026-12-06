@@ -621,6 +621,63 @@ async fn an_expired_session_closes_its_websocket_at_the_next_ping() {
     assert_eq!(code(r).await, "session_expired");
 }
 
+/// #131: the UI's check of its session while its event socket can't connect
+/// (`GET session?activity=false`) doesn't renew the session's idle time, so an idle page that
+/// keeps retrying its socket doesn't keep the session alive; a plain `GET session` still counts
+/// as a use, like any request. Driven by a manual clock (`web.session_idle` is 1 h).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_check_is_not_activity() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = start_core_at(plain(), &time).await;
+    let base = c.base("http");
+    let check = |cookie: String| {
+        client()
+            .get(format!("{base}/api/ui/v1/session?activity=false"))
+            .header("cookie", cookie)
+            .send()
+    };
+    let probed = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+    let used = cookie_for(&set_session(&sign_in(&base, &c.init.password).await).unwrap());
+    time.advance(Duration::from_secs(50 * 60));
+    // Within the idle time both stand; one is checked, the other read as usual.
+    let r = check(probed.clone()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["cache-control"], "no-store");
+    let view: Value = r.json().await.unwrap();
+    assert_eq!(view["user"], "admin");
+    assert_eq!(get_session(&base, &used).await.status(), StatusCode::OK);
+    // Checks every few minutes, as a socket's retries would: none renews the idle time.
+    for _ in 0..2 {
+        time.advance(Duration::from_secs(5 * 60));
+        assert_eq!(check(probed.clone()).await.unwrap().status(), StatusCode::OK);
+    }
+    time.advance(Duration::from_secs(5 * 60) + Duration::from_secs(1));
+    // 65 min since its sign-in, its last use: ended. The other was used 15 min ago: current.
+    let r = check(probed.clone()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(code(r).await, "session_expired");
+    assert_eq!(get_session(&base, &used).await.status(), StatusCode::OK);
+    // `activity=true` (or left out) is an ordinary read; a value it can't read is refused.
+    let r = client()
+        .get(format!("{base}/api/ui/v1/session?activity=true"))
+        .header("cookie", &used)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    time.advance(Duration::from_secs(59 * 60));
+    assert_eq!(check(used.clone()).await.unwrap().status(), StatusCode::OK);
+    let r = client()
+        .get(format!("{base}/api/ui/v1/session?activity=maybe"))
+        .header("cookie", &used)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(code(r).await, "bad_request");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_password_changes_from_one_current_password() {
     // #142 (the password-change race): two changes made with the same current password, sent

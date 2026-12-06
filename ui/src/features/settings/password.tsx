@@ -96,8 +96,9 @@ export function PasswordTab() {
         try {
           // Core ends every session, this browser's too, and answers with this browser's new one.
           // Until that answer lands, a check of the ended one (the event socket's, a read in
-          // flight) waits for it, so the page stays signed in (api/session.ts).
-          await sessionState.renew(() => unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } })));
+          // flight) waits for it, so the page stays signed in; a sign-out asked meanwhile is sent
+          // after it (api/session.ts).
+          await sessionState.changeCookie(() => unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } })));
         } catch (err) {
           refusal = err;
           throw new Error(passwordRefusal(err), { cause: err });

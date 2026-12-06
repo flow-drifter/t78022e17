@@ -210,8 +210,10 @@ pub async fn guard(State(state): State<SharedState>, mut req: Request, next: Nex
 
     // 5. A session on the UI API, then authorization.
     if class == PathClass::Api && !signs_in_or_out(req.method(), req.uri().path()) {
-        // The UI WebSocket's upgrade doesn't count as a use: an open socket isn't activity.
-        let touch = req.uri().path() != EVENTS_PATH;
+        // The UI WebSocket's upgrade doesn't count as a use: an open socket isn't activity. Nor
+        // does a `GET session?activity=false`: the UI's check while its socket can't connect.
+        let touch =
+            req.uri().path() != EVENTS_PATH && !session::SessionQuery::not_activity(req.method(), req.uri());
         match session::authenticate(&state, req.headers(), tls, touch) {
             Auth::Ok(a) => {
                 if !super::auth::authorize(&a.identity) {

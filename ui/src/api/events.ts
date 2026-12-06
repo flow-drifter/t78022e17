@@ -573,11 +573,12 @@ export function useEventStream(enabled = true): ConnectionState {
     // (one ends every session, the socket's included, and gives this browser a new one: asked
     // before its answer lands, core would see the ended cookie). A 401 signs the page out
     // (api/errors.ts; `enabled` then turns false until the sign-in, which connects anew); a 200
-    // reconnects; no answer (offline, core down) keeps reconnecting with the backoff.
+    // reconnects; no answer (offline, core down) keeps reconnecting with the backoff. The check
+    // is `activity=false`: an idle page retrying its socket doesn't keep its session alive.
     const revalidate = () => {
       void session
         .settled()
-        .then(() => (stopped ? undefined : request("GET", "/session")))
+        .then(() => (stopped ? undefined : request("GET", "/session", { query: { activity: false } })))
         .then(schedule, () => {
           if (session.get() === "ok") schedule();
         });

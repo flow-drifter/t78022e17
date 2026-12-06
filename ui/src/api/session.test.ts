@@ -1,7 +1,8 @@
-// #131: the page's sign-in state when a sign-in or a password change made here replaces this
-// browser's session cookie while other requests are out (api/session.ts). The page's state only:
+// #131: the page's sign-in state when a sign-in, a password change or a sign-out made here changes
+// this browser's session cookie while other requests are out, and the order those changes are
+// sent and applied in (api/session.ts). The page's state only:
 // core's cookie handling (a `session_expired` sets no cookie) is core's tests/sessions.rs.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { noteUnauthenticated, session } from "./session";
 
 /** A renewal the test settles: `ok()` as core's 204 with the new cookie, `fail()` as a refusal. */
@@ -12,7 +13,7 @@ function renewal() {
     ok = resolve;
     fail = () => reject(new Error("refused"));
   });
-  const done = session.renew(() => answered).catch(() => undefined);
+  const done = session.changeCookie(() => answered).catch(() => undefined);
   return { ok, fail, done };
 }
 
@@ -49,7 +50,7 @@ describe("the page's session across a renewal", () => {
   });
 
   it("the renewal's own 401 (its session had ended) signs the page out once it settles", async () => {
-    const answered = session.renew(() => {
+    const answered = session.changeCookie(() => {
       noteUnauthenticated("session_expired", session.mark());
       expect(session.get()).toBe("ok");
       return Promise.reject(new Error("401"));
@@ -77,5 +78,47 @@ describe("the page's session across a renewal", () => {
   it("codes that are not about the session change nothing", () => {
     noteUnauthenticated("invalid_credentials", session.mark());
     expect(session.get()).toBe("ok");
+  });
+
+  it("cookie changes are sent one at a time in the order asked, each applied before the next is sent", async () => {
+    const log: string[] = [];
+    const held: Record<string, () => void> = {};
+    const step = (name: string) => () => {
+      log.push(`send ${name}`);
+      return new Promise<string>((resolve) => (held[name] = () => resolve(name)));
+    };
+    // A password change is out; a sign-out is asked meanwhile.
+    const change = session.changeCookie(step("password"), () => log.push("applied password"));
+    const signOut = session.changeCookie(step("sign-out"), () => {
+      log.push("applied sign-out");
+      session.set("signed_out");
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(log).toEqual(["send password"]);
+    held.password!();
+    await change;
+    await vi.waitFor(() => expect(log).toContain("send sign-out"));
+    expect(log).toEqual(["send password", "applied password", "send sign-out"]);
+    held["sign-out"]!();
+    await signOut;
+    expect(log.at(-1)).toBe("applied sign-out");
+    expect(session.get()).toBe("signed_out");
+  });
+
+  it("a change that fails is not applied, and the one queued after it is still sent", async () => {
+    const applied: string[] = [];
+    const failed = session.changeCookie(() => Promise.reject(new Error("no answer")), () => applied.push("first"));
+    const next = session.changeCookie(() => Promise.resolve("ok"), () => applied.push("second"));
+    await expect(failed).rejects.toThrow("no answer");
+    await expect(next).resolves.toBe("ok");
+    expect(applied).toEqual(["second"]);
+  });
+
+  it("a late 401 for the cookie a confirmed sign-out ended doesn't turn the sign-in's wording into 'ended'", async () => {
+    const before = session.mark();
+    await session.changeCookie(() => Promise.resolve(), () => session.set("signed_out"));
+    noteUnauthenticated("session_expired", before);
+    expect(session.get()).toBe("signed_out");
   });
 });

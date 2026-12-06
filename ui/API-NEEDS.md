@@ -1107,10 +1107,13 @@ end.
 - Sign-in sends `POST /api/ui/v1/session` with `{"user": "admin", "password": "…"}`; a `401`
   there is shown as "That password was not accepted.", a `429`/`503` with core's message and
   `Retry-After`. After success every query is read again.
-- Sign-out sends `DELETE /api/ui/v1/session`; once core answers `204` the page drops the query
-  cache and shows the sign-in. When the request fails or its answer is lost, the page stays as
-  it is and says the sign-out wasn't confirmed (this browser may still hold the session), with
-  *Try again* (#131).
+- Sign-out sends `DELETE /api/ui/v1/session`; only core's `204` confirms it, and then the page
+  drops the query cache and shows the sign-in. When the request fails, its answer is lost or it
+  is anything else (a `200` page from a proxy), the page stays as it is and says the sign-out
+  wasn't confirmed (this browser may still hold the session), with *Try again* (#131).
+- Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
+  time, in the order asked, and applies each one's outcome to the page before sending the next,
+  so a late answer never overrides a later change (`api/session.ts` `changeCookie`).
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
 - The event socket closes with 4401 when its session ends. The shell then asks `GET /session`
@@ -1118,7 +1121,8 @@ end.
   password; a `200` (the browser that changed the password holds the new session) reconnects.
   A browser shows a refused upgrade only as an abnormal close (`1006`) of a socket that never
   opened, so such closes are checked the same way; with no answer (offline) the socket keeps
-  reconnecting with its backoff (#131).
+  reconnecting with its backoff (#131). These checks send `activity=false`, so they don't renew
+  the session's idle time: an idle page retrying its socket doesn't keep its session alive.
 - Every `/api/ui/v1` answer carries `Cache-Control: no-store` (#131).
 - `403` is shown where the action was taken as "This sign-in is not allowed to do that."
 - The password change (`POST /account/password`) is on the Settings page's Password tab.

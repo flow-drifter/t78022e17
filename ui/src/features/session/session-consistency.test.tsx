@@ -44,6 +44,68 @@ describe("sign-out", () => {
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session", "DELETE /session"]);
     answers = [];
   });
+
+  it("only core's 204 confirms it: a 200 page from something in between is unconfirmed", async () => {
+    const user = userEvent.setup();
+    let html = true;
+    mockApi([
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        headers: { "content-type": "text/html" },
+        body: () => (html ? reply(200, "<!doctype html><title>Picket</title>") : reply(204, undefined)),
+      },
+    ]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    expect(note).toHaveTextContent("Sign-out not confirmed");
+    expect(note).toHaveTextContent("was not core's confirmation (HTTP 200)");
+    expect(screen.queryByRole("dialog", { name: "Sign in to Picket" })).toBeNull();
+    html = false;
+    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+  });
+
+  it("asked while a password change made here is out, it is sent after the change's answer, and wins", async () => {
+    const user = userEvent.setup();
+    let answer!: () => void;
+    const order: string[] = [];
+    const { calls } = mockApi([
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () =>
+          new Promise((resolve) => {
+            answer = () => {
+              order.push("password answered");
+              resolve(reply(204, undefined));
+            };
+          }),
+      },
+      { method: "DELETE", path: "/session", refuses: true, body: () => (order.push("DELETE sent"), reply(204, undefined)) },
+    ]);
+    renderApp("/settings?tab=password");
+    const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+    await user.type(within(form).getByLabelText("Current password"), "the old password");
+    await user.type(within(form).getByLabelText("New password"), "a new long password");
+    await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+    await user.click(within(form).getByRole("button", { name: "Change password" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
+    await new Promise((r) => setTimeout(r, 300));
+    // The DELETE waits: sent now, it could reach core before the change and leave the change's new cookie.
+    expect(order).toEqual([]);
+    act(() => answer());
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(order).toEqual(["password answered", "DELETE sent"]);
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session"]);
+    // The change's own outcome, which came first, doesn't bring the page back.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(screen.getByRole("dialog", { name: "Sign in to Picket" })).toBeInTheDocument();
+  });
 });
 
 describe("a password change made here", () => {
@@ -94,6 +156,9 @@ describe("a password change made here", () => {
     await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
     expect(order[0]).toBe("password changed");
     expect(order).toContain("GET /session");
+    // The page's own reads of the session still count as activity; the socket's check doesn't.
+    expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true);
+    expect(gets(calls, "/session")[0]!.query.has("activity")).toBe(false);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
@@ -112,6 +177,8 @@ describe("a refused reconnect", () => {
     act(() => socket().onclose?.({ code: 1006 }));
     expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
     expect(gets(calls, "/session")).toHaveLength(reads + 1);
+    // The check doesn't count as activity: retrying doesn't keep an idle session alive.
+    expect(gets(calls, "/session").at(-1)!.query.get("activity")).toBe("false");
     // No reconnect while signed out.
     await new Promise((r) => setTimeout(r, 1500));
     expect(FakeWebSocket.instances.length).toBe(before);

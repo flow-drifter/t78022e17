@@ -89,7 +89,10 @@ there. The page never holding the token keeps it out of reach of script running 
   least the idle time, at most 30 d) are read at each check, so a change applies at once. Idle
   time counts from the last API request of any open tab. The lifetime is a hard bound. There is
   no separate user-inactivity timer: an open tab that keeps reading keeps its session until the
-  lifetime ends. The UI WebSocket doesn't count as activity, its upgrade included. Ages are read
+  lifetime ends. The UI WebSocket doesn't count as activity, its upgrade included. Nor does
+  `GET session?activity=false`, which the UI sends to check its session while its socket can't
+  connect, so an idle page retrying its socket doesn't keep the session alive. A plain
+  `GET session` counts like any other request. Ages are read
   on core's clock (`Clock::instant`), so tests drive them with a manual time.
 - Shortening the lifetime below the current session's age signs that browser out at its next
   request. The Settings page warns about this before the save (`LifetimeWarning`, from

@@ -2242,12 +2242,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The session this request used: who, since when, and when it ends at the latest (401 when signed out) */
+        /** The session this request used: who, since when, and when it ends at the latest (401 when signed out). With activity=false the read doesn't renew the session's idle time */
         get: operations["getSession"];
         put?: never;
         /** Sign in (needs no session): checks the password and starts a session, whose token comes only in the HttpOnly session cookie (`__Host-picket-session` over TLS, `picket-session` with web.tls off; SameSite=Strict). A session the request presented ends */
         post: operations["signIn"];
-        /** Sign out (needs no session): ends the session the request presents, if any, and clears its cookie */
+        /** Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out */
         delete: operations["signOut"];
         options?: never;
         head?: never;
@@ -16659,7 +16659,15 @@ export interface operations {
     };
     getSession: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `false`: this read doesn't count as a use of the session, so its idle time isn't renewed
+                 *     (the UI's check of its session while its event socket can't connect, which an idle page
+                 *     would otherwise repeat for as long as it stays open). Left out or `true`: a request like
+                 *     any other.
+                 */
+                activity?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

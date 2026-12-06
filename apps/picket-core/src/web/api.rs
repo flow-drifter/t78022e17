@@ -1740,9 +1740,10 @@ pub fn routes() -> Routes {
             Op::get(
                 "/session",
                 "getSession",
-                "The session this request used: who, since when, and when it ends at the latest (401 when signed out)",
+                "The session this request used: who, since when, and when it ends at the latest (401 when signed out). With activity=false the read doesn't renew the session's idle time",
                 "session",
             )
+            .query::<session::SessionQuery>()
             .ok::<session::SessionView>(),
             session::current,
         )
@@ -1750,7 +1751,7 @@ pub fn routes() -> Routes {
             Op::delete(
                 "/session",
                 "signOut",
-                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie",
+                "Sign out (needs no session): ends the session the request presents, if any, and clears its cookie. Only this 204 confirms the sign-out",
                 "session",
             )
             .public()

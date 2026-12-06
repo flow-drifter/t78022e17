@@ -53,10 +53,15 @@ export function SignInDialog() {
     setError(null);
     try {
       // One account: admin (the hidden field below names it for password managers).
-      // A new cookie: 401s for the one this browser held before are about a replaced cookie (api/session.ts).
-      await session.renew(() => request<SessionView>("POST", "/session", { body: { user: "admin", password } }));
-      setPassword("");
-      session.set("ok");
+      // A new cookie: 401s for the one this browser held before are about a replaced cookie, and
+      // the page is signed in before any later cookie change is sent (api/session.ts).
+      await session.changeCookie(
+        () => request<SessionView>("POST", "/session", { body: { user: "admin", password } }),
+        () => {
+          setPassword("");
+          session.set("ok");
+        },
+      );
       void queryClient.invalidateQueries();
     } catch (err) {
       setError(signInError(err));
@@ -114,34 +119,53 @@ export function SignInDialog() {
   );
 }
 
-/** Where a sign-out stands: none asked, waiting for core, or core's answer said it failed or never arrived. */
+/** Where a sign-out stands: none asked, waiting for core, or core's answer said it failed, never arrived or wasn't its 204. */
 type SignOut = { state: "idle" } | { state: "pending" } | { state: "unconfirmed"; reason: string };
+
+/** The one answer that confirms a sign-out is core's `204` (DELETE /session); any other is not a confirmation. */
+export async function signOutConfirmed(): Promise<void> {
+  const r = await request<Response>("DELETE", "/session", { raw: true });
+  if (r.status === 204) return;
+  // Something other than core's own answer (a proxy's page, say): what happened is unknown.
+  void r.body?.cancel().catch(() => undefined);
+  throw new Error(`The answer to the sign-out was not core's confirmation (HTTP ${r.status}).`);
+}
 
 /**
  * This browser's session in the top bar, shown while core says it holds one (GET /session): the
  * way to the password (Settings, Password; only a session checked against Picket's own password
  * has one to change) and the sign-out. The page counts as signed out only once core confirmed it
  * (DELETE /session answered 204): core ended the session and cleared the cookie. When the
- * DELETE fails or its answer is lost, this browser may still hold the session, so the page stays
- * as it is and says so, with Try again.
+ * DELETE fails, its answer is lost or it is anything but that 204, this browser may still hold
+ * the session, so the page stays as it is and says so, with Try again. A sign-out waits for a
+ * sign-in or password change sent before it (api/session.ts `changeCookie`), and only the latest
+ * attempt's outcome is shown.
  */
 export function SignOutButton() {
   const state = useSessionState();
   const current = useSession();
   const queryClient = useQueryClient();
   const [signOut, setSignOut] = React.useState<SignOut>({ state: "idle" });
+  const attempts = React.useRef(0);
   if (state !== "ok" || !current.data) return null;
   const send = () => {
+    const attempt = ++attempts.current;
+    const latest = () => attempt === attempts.current;
     setSignOut({ state: "pending" });
-    request("DELETE", "/session").then(
-      () => {
-        setSignOut({ state: "idle" });
+    session
+      .changeCookie(signOutConfirmed, () => {
         // What was read belongs to the session that ended.
         queryClient.clear();
         session.set("signed_out");
-      },
-      (e: unknown) => setSignOut({ state: "unconfirmed", reason: errorMessage(e) }),
-    );
+      })
+      .then(
+        () => {
+          if (latest()) setSignOut({ state: "idle" });
+        },
+        (e: unknown) => {
+          if (latest()) setSignOut({ state: "unconfirmed", reason: errorMessage(e) });
+        },
+      );
   };
   const pending = signOut.state === "pending";
   return (

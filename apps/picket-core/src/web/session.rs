@@ -8,8 +8,8 @@
 //! log line or an export; core keeps only its BLAKE3 hash, in memory.
 //!
 //! **Lifetime.** A session ends `web.session_idle` after the last request that used it (from any
-//! tab: there is no separate user-inactivity timer, and the UI WebSocket doesn't count as
-//! activity) and `web.session_lifetime` after it began, whatever the activity. Both are read at
+//! tab: there is no separate user-inactivity timer; the UI WebSocket and a `GET session` with
+//! `activity=false`, the UI's check while its socket can't connect, don't count as activity) and `web.session_lifetime` after it began, whatever the activity. Both are read at
 //! each check, so shortening them applies at once, also to the session that saved the change.
 //! Signing out ends the session; a password change ends every session and gives the browser
 //! that made it a new one; a restart ends every session (they live only in memory). At most
@@ -548,10 +548,33 @@ pub async fn login(
     }
 }
 
-/// `GET session`: the session this request used (the guard has checked it).
+/// `GET session`'s query string.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct SessionQuery {
+    /// `false`: this read doesn't count as a use of the session, so its idle time isn't renewed
+    /// (the UI's check of its session while its event socket can't connect, which an idle page
+    /// would otherwise repeat for as long as it stays open). Left out or `true`: a request like
+    /// any other.
+    pub activity: Option<bool>,
+}
+
+impl SessionQuery {
+    /// Whether a request is a `GET session` that asks not to count as activity
+    /// (`activity=false`). The guard reads it before checking the session; one whose query
+    /// string can't be read counts as activity (and the handler refuses it: `400`).
+    pub fn not_activity(method: &axum::http::Method, uri: &axum::http::Uri) -> bool {
+        method == axum::http::Method::GET
+            && uri.path() == "/api/ui/v1/session"
+            && axum::extract::Query::<Self>::try_from_uri(uri).is_ok_and(|q| q.0.activity == Some(false))
+    }
+}
+
+/// `GET session`: the session this request used (the guard has checked it, without counting it as
+/// a use when the query says `activity=false`).
 pub async fn current(
     State(s): State<SharedState>,
     auth: Option<axum::Extension<Authenticated>>,
+    super::error::ApiQuery(_): super::error::ApiQuery<SessionQuery>,
 ) -> Result<Json<SessionView>, ApiError> {
     let a =
         auth.ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first"))?;
