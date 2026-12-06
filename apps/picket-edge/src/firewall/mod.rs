@@ -2941,6 +2941,7 @@ impl FwClient {
                         // Under the map's lock, as an ack is taken ([`Self::complete`]): an
                         // `ensure` queued before this may have gone into the set that is gone.
                         self.repairs[s.index()].fetch_add(1, Relaxed);
+                        self.bump_set_gen(*s);
                         for (k, _) in sh.live_keys(*s, now) {
                             sh.unconfirm(&k);
                             v.push((OpKind::Ensure, k));
@@ -3400,7 +3401,7 @@ impl FwClient {
             .keys()
             .copied()
             .collect();
-        let d = {
+        let (d, (verify_clean_after, deferred_incomplete)) = {
             let mut sh = self.shadow();
             let mut d = reconcile_diff(&sh, &dumps.kernel, now, start, &inflight);
             for s in SetId::ALL {
@@ -3417,9 +3418,11 @@ impl FwClient {
                 sh.unconfirm(k);
             }
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
-            d
+            // Recreation changes the generation under this lock. Publish the comparison
+            // while the generation checked above still describes that same set.
+            let readiness = self.settle_revoked_sets(&dumps.awaiting_clean, &d);
+            (d, readiness)
         };
-        let (verify_clean_after, deferred_incomplete) = self.settle_revoked_sets(&dumps.awaiting_clean, &d);
         // The ops carry no expiry: each takes the key's when its chunk goes out.
         let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
         ops.extend(d.ensures.iter().map(|(k, _)| (OpKind::Ensure, *k)));
@@ -5417,6 +5420,22 @@ mod tests {
         assert!(until(Duration::from_secs(3), || c.live_exp(&k).is_some()).await);
         // And nothing is left in flight for the key.
         assert!(c.inflight.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recreation_invalidates_only_its_sets_before_a_resend_is_queued() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        let before = SetId::ALL.map(|s| c.set_gen(s));
+        c.handle_event(Frame {
+            kind: kind::RULES_REPAIRED.into(),
+            id: None,
+            data: serde_json::json!({"missing": ["set picket4"], "gap_ms": 5, "recreated_sets": ["picket4"]}),
+        });
+        // Empty shadow, so no queued operation can account for a change to the generation.
+        for s in SetId::ALL {
+            assert_eq!(c.set_gen(s) != before[s.index()], s == SetId::P4);
+        }
     }
 
     #[tokio::test]
