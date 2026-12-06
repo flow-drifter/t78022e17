@@ -511,4 +511,39 @@ garbage line
         );
         assert!(firmware_warning(None, &mins).is_some());
     }
+
+    mod firmware_build_support {
+        include!("../../../build-support/firmware.rs");
+
+        #[test]
+        fn packaged_firmware_and_rules_match_updater_compare_versions() {
+            assert!(validate_firmware(super::FIRMWARE_JSON).is_ok());
+            let max = u64::MAX.to_string();
+            let over = (u128::from(u64::MAX) + 1).to_string();
+            for v in [
+                "0.0.0",
+                "6.0.17",
+                &format!("{max}.0.0"),
+                "",
+                "6",
+                "6.0",
+                "6.0.17.1",
+                "6..17",
+                "v6.0.17",
+                "+6.0.17",
+                "6.0.17-rc1",
+                "6.0.17\n",
+                &format!("{over}.0.0"),
+                &format!("0.{over}.0"),
+                &format!("0.0.{over}"),
+            ] {
+                let json = serde_json::json!([{"target": "UCGF", "min": v}]).to_string();
+                assert_eq!(
+                    validate_firmware(&json).is_ok(),
+                    crate::api::compare_versions(v, v).is_some(),
+                    "{v:?}"
+                );
+            }
+        }
+    }
 }

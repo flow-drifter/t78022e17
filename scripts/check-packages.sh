@@ -529,16 +529,40 @@ e2_at() { # core base URL, package-transitions.py arguments
 		python3 -I "$root/scripts/package-transitions.py" "$@"
 }
 
+# Reads the first line of a file directly when the current user can read it (e.g.
+# the non-root contents stage), and uses as_root for root-owned lifecycle files.
+read_first_line() { # path
+	if [ -f "$1" ] && [ -r "$1" ]; then
+		head -n 1 "$1"
+	else
+		as_root head -n 1 "$1"
+	fi
+}
+
 # Signs in as admin with the first password (decision 0009: POST /api/ui/v1/session with
 # X-Picket-UI: 1), keeping the session cookie in $work/cookies, and checks the session answers.
 sign_in() { # base URL, password file
 	sign_in_base=$1
 	sign_in_password=$2
 	umask 077
-	as_root head -n 1 "$sign_in_password" | python3 -c 'import json, sys; print(json.dumps({"user": "admin", "password": sys.stdin.read().strip()}))' > "$work/sign-in.json"
+	sign_in_rc=0
+	read_first_line "$sign_in_password" | python3 -c '
+import json, sys
+pw = sys.stdin.read().strip()
+if not pw:
+    sys.exit(1)
+print(json.dumps({"user": "admin", "password": pw}))
+' > "$work/sign-in.json" || sign_in_rc=$?
 	umask 022
-	core_curl -sSf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
-		--data-binary @"$work/sign-in.json" -o /dev/null "$sign_in_base/api/ui/v1/session" || return 1
+	if [ "$sign_in_rc" -ne 0 ]; then
+		rm -f "$work/sign-in.json"
+		return "$sign_in_rc"
+	fi
+	if ! core_curl -sSf --max-time 20 -c "$work/cookies" -H 'X-Picket-UI: 1' -H 'Content-Type: application/json' \
+		--data-binary @"$work/sign-in.json" -o /dev/null "$sign_in_base/api/ui/v1/session"; then
+		rm -f "$work/sign-in.json"
+		return 1
+	fi
 	rm -f "$work/sign-in.json"
 	grep -q 'picket-session' "$work/cookies" &&
 		[ "$(core_curl -sS -b "$work/cookies" -o /dev/null -w '%{http_code}' "$sign_in_base/api/ui/v1/session")" = 200 ]
@@ -733,16 +757,35 @@ units_match() {
 	EOF
 }
 
-wait_active() { # seconds, units...
-	t=$1
+# True only when every named unit is active (`systemctl is-active` with multiple
+# units exits 0 if any one of them is active).
+all_active() { # units...
+	[ "$#" -gt 0 ] || return 1
+	for active_unit in "$@"; do
+		systemctl is-active --quiet "$active_unit" || return 1
+	done
+}
+
+edge_current_link=/opt/picket/bin/current
+current_and_active() { # version, units...
+	expect_ver=$1
 	shift
-	i=0
-	while [ "$i" -lt "$t" ]; do
-		if systemctl is-active --quiet "$@"; then return 0; fi
-		i=$((i + 1))
+	[ "$(readlink "$edge_current_link")" = "$expect_ver" ] && all_active "$@"
+}
+
+wait_active() { # seconds, units...
+	wait_secs=$1
+	shift
+	[ "$#" -gt 0 ] || return 1
+	wait_i=0
+	while [ "$wait_i" -lt "$wait_secs" ]; do
+		if all_active "$@"; then return 0; fi
+		wait_i=$((wait_i + 1))
 		sleep 1
 	done
-	systemctl is-active "$@" >&2 || true
+	for active_unit in "$@"; do
+		printf '%s: %s\n' "$active_unit" "$(systemctl is-active "$active_unit" || true)" >&2
+	done
 	return 1
 }
 
@@ -1043,8 +1086,8 @@ core_offline() {
 	check "the operator's update to $vn: success" expect_result "$req" 400 ok ""
 	# At the moment the updater reports success, not after the edge settles.
 	e2_answers "at the update's success"
-	check "updated: bin/current -> $vn, services active" sh -c "
-		[ \"\$(readlink /opt/picket/bin/current)\" = '$vn' ] && systemctl is-active --quiet picket-edge-helper.service picket-edge.service"
+	check "updated: bin/current -> $vn, services active" \
+		current_and_active "$vn" picket-edge-helper.service picket-edge.service
 	check "updated: the edge reports $vn" e2 wait-running "$edge" "$vn" 180
 	check "updated: release state same" e2 versions "$edge" "$vn" "$vn" same none
 	e2_answers "core $vn, edge $vn"

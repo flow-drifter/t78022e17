@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+include!("../../build-support/firmware.rs");
 include!("../../build-support/release_keys.rs");
 
 fn main() {
@@ -45,40 +46,4 @@ fn fail_firmware(src: &Path, problem: &str) -> ! {
         src.display()
     );
     std::process::exit(1);
-}
-
-/// `firmware.json`'s shape: a non-empty array of objects with exactly a non-empty `target`
-/// string and a `min` version of dot-separated numbers, each target once.
-fn validate_firmware(content: &str) -> Result<(), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(content).map_err(|e| format!("not valid JSON: {e}"))?;
-    let entries = value.as_array().ok_or("not a JSON array")?;
-    if entries.is_empty() {
-        return Err("the array is empty".into());
-    }
-    let mut targets = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
-        let object = entry.as_object().ok_or(format!("entry {i} is not an object"))?;
-        if let Some(key) = object.keys().find(|k| *k != "target" && *k != "min") {
-            return Err(format!("entry {i} has an unknown field {key:?}"));
-        }
-        let target = object
-            .get("target")
-            .and_then(serde_json::Value::as_str)
-            .filter(|t| !t.is_empty())
-            .ok_or(format!("entry {i} has no non-empty \"target\" string"))?;
-        let min = object
-            .get("min")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(format!("entry {i} has no \"min\" string"))?;
-        let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        if !min.split('.').all(numeric) {
-            return Err(format!("entry {i}: \"min\" {min:?} is not a version like 6.0.17"));
-        }
-        if targets.contains(&target) {
-            return Err(format!("target {target:?} is listed twice"));
-        }
-        targets.push(target);
-    }
-    Ok(())
 }
