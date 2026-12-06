@@ -896,7 +896,7 @@ acquire_publish_locks() { # display-snaps
 # when `./current` still holds our exact symlink inode `expected-id`. Used when an external
 # uncooperative actor replaces `./snapshots` in the window between pre-`mv` coherence and `mv -T`,
 # so a newer `./current` installed by another actor is never overwritten.
-rollback_detached_current_switch() { # expected-id prev-kind prev-target tmp-link
+rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-link new-target
 	rdcs_new_id="$1"; rdcs_prev_kind="$2"; rdcs_prev_target="$3"; rdcs_tmp="$4"
 	[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] || return 0
 	case "$rdcs_prev_kind" in
@@ -909,7 +909,10 @@ rollback_detached_current_switch() { # expected-id prev-kind prev-target tmp-lin
 		# detached `snapshots/` inode.
 		case "$rdcs_prev_target" in
 		"$SNAPSHOTS_DIR"/.hold.*)
-			if [ ! -e "./$rdcs_prev_target" ] && ( verify_dir "./$CURRENT_LINK" ) >/dev/null 2>&1; then
+			rdcs_named_id=${5#"$SNAPSHOTS_DIR"/}
+			if [ ! -e "./$rdcs_prev_target" ] && [ "$5" = "$SNAPSHOTS_DIR/$rdcs_named_id" ] &&
+				is_hex_len "$rdcs_named_id" 16 && [ ! -L "./$SNAPSHOTS_DIR" ] &&
+				( verify_dir "./$5" "$rdcs_named_id" ) >/dev/null 2>&1; then
 				return 1
 			fi
 			;;
@@ -985,7 +988,7 @@ switch_current_coherent() { # rel-target display-snaps
 	fi
 	clear_current_tmp_vars
 	if ! check_root_snapshots_coherent "$scc_display"; then
-		if rollback_detached_current_switch "$scc_new_id" "$scc_prev_kind" "$scc_prev_target" "$scc_tmp_link"; then
+		if rollback_detached_current_switch "$scc_new_id" "$scc_prev_kind" "$scc_prev_target" "$scc_tmp_link" "$scc_rel"; then
 			current_switch_committed=0
 		elif [ "$(stat_id "./$CURRENT_LINK" || true)" = "$scc_new_id" ]; then
 			current_switch_committed=1
