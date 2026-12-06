@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Measurement driver for issue #158: captures post-restart core VmHWM, fixed-window post-drain
-# settled RSS, /proc/<pid>/smaps per-mapping breakdown, ELF section sizes, and an isolated
-# heaptrack allocation profile on one machine.
+# settled RSS, /proc/<pid>/smaps per-mapping breakdown, ELF section sizes, artifact hashes, and
+# an isolated heaptrack allocation profile on one machine.
 #
 # Usage:
 #   tools/workload/measure-core-memory-158.sh OUT_DIR [SCRATCH_PARENT_DIR]
@@ -9,7 +9,7 @@
 # OUT_DIR must either not exist or be empty (prior outputs are never overwritten).
 # All scratch builds, private raw diagnostics, and short edge runtime dirs live in exclusively
 # owned mode-0700 mktemp directories cleaned on EXIT; caller-supplied parent directories are never
-# deleted.
+# deleted. SIGTERM/SIGINT immediately cancels any running harness and its descendants.
 #
 # Environment knobs:
 #   BASE_COMMIT       earlier in-repo commit for same-machine ABBA comparison (default: e56249f)
@@ -46,7 +46,81 @@ chmod 700 "$run_scratch" "$rt_scratch"
 diag_dir="$run_scratch/diag"
 mkdir -p "$diag_dir"
 chmod 700 "$diag_dir"
-trap 'rm -rf "$run_scratch" "$rt_scratch"' EXIT
+
+active_child_pid=""
+cleanup_all() {
+  if [[ -n "$active_child_pid" ]]; then
+    kill -TERM "$active_child_pid" 2>/dev/null || true
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  rm -rf "$run_scratch" "$rt_scratch"
+}
+on_signal() {
+  local sig="$1"
+  if [[ -n "$active_child_pid" ]]; then
+    kill -TERM "$active_child_pid" 2>/dev/null || true
+    local i=0
+    while kill -0 "$active_child_pid" 2>/dev/null && (( i < 150 )); do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$active_child_pid" 2>/dev/null; then
+      kill -KILL "$active_child_pid" 2>/dev/null || true
+    fi
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  exit $((128 + sig))
+}
+trap 'on_signal 15' TERM
+trap 'on_signal 2' INT
+trap 'cleanup_all' EXIT
+
+run_logged() {
+  local log_file="$1"; shift
+  "$@" >"$log_file" 2>&1 &
+  active_child_pid=$!
+  local rc=0
+  wait "$active_child_pid" || rc=$?
+  active_child_pid=""
+  return "$rc"
+}
+
+discover_preload_lib() {
+  if [[ -n "${HEAPTRACK_PRELOAD_LIB:-}" && -r "${HEAPTRACK_PRELOAD_LIB}" ]]; then
+    echo "${HEAPTRACK_PRELOAD_LIB}"
+    return 0
+  fi
+  local ht_bin
+  ht_bin=$(command -v heaptrack 2>/dev/null || true)
+  if [[ -n "$ht_bin" && -r "$ht_bin" ]]; then
+    local ht_dir rel cand
+    ht_dir=$(cd "$(dirname "$ht_bin")" && pwd)
+    rel=$(awk -F= '/LIB_REL_PATH=/{gsub(/["'\'']/,"",$2); print $2; exit}' "$ht_bin" 2>/dev/null || true)
+    if [[ -n "$rel" && -r "$ht_dir/$rel/libheaptrack_preload.so" ]]; then
+      echo "$ht_dir/$rel/libheaptrack_preload.so"
+      return 0
+    fi
+  fi
+  for cand in \
+    /usr/lib/x86_64-linux-gnu/heaptrack/libheaptrack_preload.so \
+    /usr/lib/aarch64-linux-gnu/heaptrack/libheaptrack_preload.so \
+    /usr/lib/heaptrack/libheaptrack_preload.so \
+    /usr/lib64/heaptrack/libheaptrack_preload.so; do
+    if [[ -r "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  local found
+  found=$(find /usr/lib /usr/lib64 -maxdepth 4 -type f -name 'libheaptrack_preload.so' 2>/dev/null | head -n 1 || true)
+  if [[ -n "$found" && -r "$found" ]]; then
+    echo "$found"
+    return 0
+  fi
+  return 1
+}
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tool="$repo/tools/workload"
@@ -94,7 +168,7 @@ if [[ "$target_sha" != "$base_sha" ]]; then
   commits+=("$target_sha")
 fi
 
-# Record machine, cgroup, and immutable SHA context (no private host/workspace paths).
+# Record strict allowlisted machine, cgroup, and immutable SHA context (no private paths).
 {
   echo "utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "base_ref=$base_ref"
@@ -129,11 +203,9 @@ for sha in "${commits[@]}"; do
   mkdir -p "$src"
   echo "== building release binaries for $short ($sha)"
   git -C "$repo" archive "$sha" | tar -x -C "$src"
-  if ! (
-    cd "$src"
-    CARGO_TARGET_DIR="$run_scratch/target-$short" \
-      cargo build --release --locked -p picket-core -p picket-edge
-  ) >"$diag_dir/build-$short.log" 2>&1; then
+  if ! run_logged "$diag_dir/build-$short.log" \
+    env CARGO_TARGET_DIR="$run_scratch/target-$short" \
+      cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge; then
     echo "error: release build failed for $short" >&2
     exit 1
   fi
@@ -144,16 +216,24 @@ done
 
 # Build the workload harness ONCE and reuse across standard, fanout, and heaptrack runs.
 echo "== building picket-workload harness once ($harness_sha)"
-if ! (
-  cd "$tool"
-  CARGO_TARGET_DIR="$run_scratch/target-harness" cargo build --release --locked
-) >"$diag_dir/build-harness.log" 2>&1; then
+if ! run_logged "$diag_dir/build-harness.log" \
+  env CARGO_TARGET_DIR="$run_scratch/target-harness" \
+    cargo build --manifest-path "$tool/Cargo.toml" --release --locked; then
   echo "error: harness build failed" >&2
   exit 1
 fi
 harness_bin="$bins_dir/picket-workload"
 cp "$run_scratch/target-harness/release/picket-workload" "$harness_bin"
 rm -rf "$run_scratch/target-harness"
+
+# Record cryptographic SHA-256 artifact hashes with sanitized relative names.
+{
+  (cd "$bins_dir" && sha256sum "picket-workload")
+  for sha in "${commits[@]}"; do
+    short=${sha:0:7}
+    (cd "$bins_dir" && sha256sum "$short/picket-core" "$short/picket-edge")
+  done
+} > "$out_dir/artifact-hashes.txt"
 
 # Record ELF sizes with sanitized relative labels.
 size_bins=()
@@ -164,15 +244,16 @@ done
 
 # Standard profile ABBA campaign with fixed settled window + smaps (reusing single harness build).
 echo "== running standard profile ($std_repeats ABBA repeats, settle_s=$settle_s)"
-if ! TMPDIR="$rt_scratch" "$tool/baseline.sh" \
-  --profile standard \
-  --repeat "$std_repeats" \
-  --settle-s "$settle_s" \
-  --bins "$bins_dir" \
-  --harness "$harness_bin" \
-  --out "$out_dir/standard" \
-  --scratch "$run_scratch/scratch-standard" \
-  "${commits[@]}" >"$diag_dir/standard.log" 2>&1; then
+if ! run_logged "$diag_dir/standard.log" \
+  env TMPDIR="$rt_scratch" "$tool/baseline.sh" \
+    --profile standard \
+    --repeat "$std_repeats" \
+    --settle-s "$settle_s" \
+    --bins "$bins_dir" \
+    --harness "$harness_bin" \
+    --out "$out_dir/standard" \
+    --scratch "$run_scratch/scratch-standard" \
+    "${commits[@]}"; then
   echo "error: standard profile campaign failed" >&2
   exit 1
 fi
@@ -180,24 +261,26 @@ fi
 # Fanout profile ABBA campaign (no restart) for cross-check (reusing single harness build).
 if (( fanout_repeats > 0 )); then
   echo "== running fanout profile ($fanout_repeats ABBA repeats, settle_s=$settle_s)"
-  if ! TMPDIR="$rt_scratch" "$tool/baseline.sh" \
-    --profile fanout \
-    --repeat "$fanout_repeats" \
-    --settle-s "$settle_s" \
-    --bins "$bins_dir" \
-    --harness "$harness_bin" \
-    --out "$out_dir/fanout" \
-    --scratch "$run_scratch/scratch-fanout" \
-    "${commits[@]}" >"$diag_dir/fanout.log" 2>&1; then
+  if ! run_logged "$diag_dir/fanout.log" \
+    env TMPDIR="$rt_scratch" "$tool/baseline.sh" \
+      --profile fanout \
+      --repeat "$fanout_repeats" \
+      --settle-s "$settle_s" \
+      --bins "$bins_dir" \
+      --harness "$harness_bin" \
+      --out "$out_dir/fanout" \
+      --scratch "$run_scratch/scratch-fanout" \
+      "${commits[@]}"; then
     echo "error: fanout profile campaign failed" >&2
     exit 1
   fi
 fi
 
 # Isolated heaptrack allocation profile on TARGET_COMMIT's restarted core process (run #2 only).
-# Uses `heaptrack --raw` during execution and runs archive integrity verification,
-# `heaptrack_interpret`, compression, and `heaptrack_print` explicitly afterwards so Ubuntu's
-# heaptrack wrapper cannot mask interpreter or compressor failures behind core's exit status.
+# Preloads libheaptrack_preload.so directly with a monitored FIFO and explicit raw compressor so
+# Ubuntu's /usr/bin/heaptrack wrapper cannot mask compressor failures (e.g. exit 73) behind core's
+# exit status. Interpretation, re-compression, archive verification, and heaptrack_print run
+# explicitly afterwards with full exit-code and stderr validation.
 ht_dir="$out_dir/heaptrack"
 mkdir -p "$ht_dir"
 if [[ "$run_heaptrack" == "1" ]]; then
@@ -205,8 +288,12 @@ if [[ "$run_heaptrack" == "1" ]]; then
   mkdir -p "$ht_work"
   chmod 700 "$ht_work"
   ht_workload_ok=0
+  target_core_sha=$(awk -v k="$target_short/picket-core" '$2==k{print $1}' "$out_dir/artifact-hashes.txt")
+  target_edge_sha=$(awk -v k="$target_short/picket-edge" '$2==k{print $1}' "$out_dir/artifact-hashes.txt")
+  preload_lib=$(discover_preload_lib || true)
+  raw_comp_bin=$(command -v zstd 2>/dev/null || command -v gzip 2>/dev/null || true)
 
-  if command -v heaptrack >/dev/null 2>&1 && command -v heaptrack_print >/dev/null 2>&1; then
+  if [[ -n "$preload_lib" && -n "$raw_comp_bin" ]] && command -v heaptrack_print >/dev/null 2>&1; then
     echo "== running isolated heaptrack allocation profile on $target_short (restarted core only)"
 
     cat > "$ht_work/core-heaptrack-wrapper.sh" <<'WRAPPER'
@@ -214,6 +301,8 @@ if [[ "$run_heaptrack" == "1" ]]; then
 set -euo pipefail
 real_core="${REAL_CORE_BIN:?}"
 prof_dir="${HEAPTRACK_OUT_DIR:?}"
+preload_lib="${HEAPTRACK_PRELOAD_LIB:?}"
+raw_comp_bin="${HEAPTRACK_RAW_COMP_BIN:?}"
 counter_file="$prof_dir/run-count"
 if [[ "${1:-}" == "run" ]]; then
   n=0
@@ -222,31 +311,73 @@ if [[ "${1:-}" == "run" ]]; then
   fi
   n=$((n + 1))
   echo "$n" > "$counter_file"
-  # Profile only run #2 (the restarted core process after step 5 restart) using --raw so
-  # interpretation and compression exit codes are collected and verified explicitly afterwards.
+  # Profile only run #2 (the restarted core process after step 5 restart).
   if [[ "$n" -eq 2 ]]; then
     echo "$$" > "$prof_dir/restarted-wrapper-pid"
-    exec heaptrack --raw -o "$prof_dir/picket-core-run-2" "$real_core" "$@" > "$prof_dir/heaptrack-raw.stdout"
+    trap ':' TERM
+    fifo="$prof_dir/heaptrack.fifo"
+    rm -f "$fifo"
+    mkfifo -m 600 "$fifo"
+    case "$(basename "$raw_comp_bin")" in
+      zstd*) raw_ext="zst" ;;
+      *)     raw_ext="gz" ;;
+    esac
+    raw_out="$prof_dir/picket-core-run-2.raw.$raw_ext"
+    (
+      set +e
+      "$raw_comp_bin" -c < "$fifo" > "$raw_out" 2> "$prof_dir/raw-compressor.stderr"
+      rc=$?
+      echo "$rc" > "$prof_dir/raw-compressor.rc"
+      exit "$rc"
+    ) &
+    comp_pid=$!
+    # Hold a write descriptor open in the wrapper so the compressor never deadlocks if preload fails;
+    # close it in the child (3>&-) and right after wait "$core_pid" so the compressor receives clean EOF.
+    exec 3>"$fifo"
+    set +e
+    LD_PRELOAD="$preload_lib${LD_PRELOAD:+:$LD_PRELOAD}" \
+      DUMP_HEAPTRACK_OUTPUT="$fifo" \
+      "$real_core" "$@" 3>&- &
+    core_pid=$!
+    wait "$core_pid"
+    core_rc=$?
+    exec 3>&-
+    wait "$comp_pid"
+    comp_rc=$?
+    set -e
+    echo "$core_rc" > "$prof_dir/raw-core.rc"
+    echo "$comp_rc" > "$prof_dir/raw-compressor.rc"
+    rm -f "$fifo"
+    if [[ "$core_rc" -ne 0 ]]; then
+      exit "$core_rc"
+    fi
+    if [[ "$comp_rc" -ne 0 ]]; then
+      exit "$comp_rc"
+    fi
+    exit 0
   fi
 fi
 exec "$real_core" "$@"
 WRAPPER
     chmod +x "$ht_work/core-heaptrack-wrapper.sh"
 
-    if TMPDIR="$rt_scratch" \
-      REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
-      HEAPTRACK_OUT_DIR="$ht_work" \
-      "$harness_bin" run \
-        --core-bin "$ht_work/core-heaptrack-wrapper.sh" \
-        --edge-bin "$bins_dir/$target_short/picket-edge" \
-        --out "$ht_work/workload" \
-        --label "${target_short}-heaptrack" \
-        --commit "$target_sha" \
-        --harness-rev "${harness_sha:0:7}" \
-        --profile standard \
-        --repeat 1 \
-        --settle-s "$settle_s" \
-        --work-dir "$ht_work/run-work" >"$diag_dir/heaptrack-workload.log" 2>&1; then
+    if run_logged "$diag_dir/heaptrack-workload.log" \
+      env TMPDIR="$rt_scratch" \
+        REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
+        HEAPTRACK_OUT_DIR="$ht_work" \
+        HEAPTRACK_PRELOAD_LIB="$preload_lib" \
+        HEAPTRACK_RAW_COMP_BIN="$raw_comp_bin" \
+        "$harness_bin" run \
+          --core-bin "$ht_work/core-heaptrack-wrapper.sh" \
+          --edge-bin "$bins_dir/$target_short/picket-edge" \
+          --out "$ht_work/workload" \
+          --label "${target_short}-heaptrack" \
+          --commit "$target_sha" \
+          --harness-rev "${harness_sha:0:7}" \
+          --profile standard \
+          --repeat 1 \
+          --settle-s "$settle_s" \
+          --work-dir "$ht_work/run-work"; then
       ht_workload_ok=1
     fi
   fi
@@ -255,6 +386,10 @@ WRAPPER
     --ht-work "$ht_work" \
     --ht-dir "$ht_dir" \
     --target-sha "$target_sha" \
+    --harness-sha "$harness_sha" \
+    --core-bin "$bins_dir/$target_short/picket-core" \
+    --core-sha256 "$target_core_sha" \
+    --edge-sha256 "$target_edge_sha" \
     --settle-s "$settle_s" \
     --scratch-root "$run_scratch" \
     --repo-root "$repo" \
@@ -276,8 +411,9 @@ fi
 
 echo "loadavg_end=$(cat /proc/loadavg)" >> "$out_dir/machine.txt"
 
-# Strictly validate completeness, identity, restarted PID/exe/clock, confirmed drain, graceful
-# shutdown, settled window, smaps, heaptrack pipeline/massif alignment, and privacy; atomically
+# Strictly validate completeness, schema-selected environment/limits, artifact hashes, per-repeat
+# provenance binding, restarted PID/exe/clock, confirmed drain, graceful shutdown, settled window,
+# smaps, heaptrack pipeline/allocations/executable/massif alignment, and privacy; atomically
 # publish ONLY if all checks succeed.
 python3 -B "$tool/summarize-core-memory-158.py" summarize \
   --out-dir "$out_dir" \

@@ -53,10 +53,53 @@ done
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tool="$repo/tools/workload"
 out=${out:-$tool/results}
+own_scratch=0
 if [[ -z "$scratch" ]]; then
   scratch=$(mktemp -d)
-  [[ $keep -eq 1 ]] || trap 'rm -rf "$scratch"' EXIT
+  own_scratch=1
 fi
+
+active_child_pid=""
+cleanup_baseline() {
+  if [[ -n "$active_child_pid" ]]; then
+    kill -TERM "$active_child_pid" 2>/dev/null || true
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  if [[ $own_scratch -eq 1 && $keep -eq 0 && -n "$scratch" ]]; then
+    rm -rf "$scratch"
+  fi
+}
+on_signal_baseline() {
+  local sig="$1"
+  if [[ -n "$active_child_pid" ]]; then
+    kill -TERM "$active_child_pid" 2>/dev/null || true
+    local i=0
+    while kill -0 "$active_child_pid" 2>/dev/null && (( i < 100 )); do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$active_child_pid" 2>/dev/null; then
+      kill -KILL "$active_child_pid" 2>/dev/null || true
+    fi
+    wait "$active_child_pid" 2>/dev/null || true
+    active_child_pid=""
+  fi
+  exit $((128 + sig))
+}
+trap 'on_signal_baseline 15' TERM
+trap 'on_signal_baseline 2' INT
+trap 'cleanup_baseline' EXIT
+
+run_child() {
+  "$@" &
+  active_child_pid=$!
+  local rc=0
+  wait "$active_child_pid" || rc=$?
+  active_child_pid=""
+  return "$rc"
+}
+
 mkdir -p "$scratch/bins" "$out"
 rustc_v=$(rustc --version)
 harness_rev=$(git -C "$repo" rev-parse --short HEAD)
@@ -77,7 +120,8 @@ for c in "${commits[@]}"; do
   src="$scratch/src-$short"
   rm -rf "$src" && mkdir -p "$src"
   git -C "$repo" archive "$sha" | tar -x -C "$src"
-  (cd "$src" && CARGO_TARGET_DIR="$scratch/target-$short" cargo build --release --locked -p picket-core -p picket-edge)
+  run_child env CARGO_TARGET_DIR="$scratch/target-$short" \
+    cargo build --manifest-path "$src/Cargo.toml" --release --locked -p picket-core -p picket-edge
   mkdir -p "$dest"
   cp "$scratch/target-$short/release/picket-core" "$scratch/target-$short/release/picket-edge" "$dest/"
   rm -rf "$src" "$scratch/target-$short"
@@ -89,7 +133,8 @@ if [[ -n "$harness_bin" && -x "$harness_bin" ]]; then
   echo "== reusing prebuilt harness binary"
 else
   echo "== building the harness"
-  (cd "$tool" && CARGO_TARGET_DIR="$scratch/target-harness" cargo build --release --locked)
+  run_child env CARGO_TARGET_DIR="$scratch/target-harness" \
+    cargo build --manifest-path "$tool/Cargo.toml" --release --locked
   harness="$scratch/target-harness/release/picket-workload"
 fi
 
@@ -110,7 +155,7 @@ for ((i = 1; i <= repeat; i++)); do
     if [[ -n "$settle_s" ]]; then
       settle_args=(--settle-s "$settle_s")
     fi
-    "$harness" run \
+    run_child "$harness" run \
       --core-bin "$scratch/bins/$short/picket-core" \
       --edge-bin "$scratch/bins/$short/picket-edge" \
       --out "$out/$short" --label "$short" --commit "$sha" \

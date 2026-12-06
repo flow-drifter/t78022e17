@@ -226,7 +226,7 @@ pub struct InputFile {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binary {
     /// The binary's file name (where it was built is no part of the result; `sha256` identifies
     /// it).
@@ -457,6 +457,9 @@ pub struct SettledMemory {
 pub struct RunResult {
     pub repeat: usize,
     pub started_unix_s: i64,
+    /// Provenance binding this repeat to its binaries, harness, ordered inputs, seed, and profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
     pub phases: Vec<Phase>,
     pub import: Import,
     pub changes: Vec<Change>,
@@ -829,19 +832,42 @@ struct Instance {
     upstream: Upstream,
 }
 
+/// Justified kernel tick and syscall quantization tolerance for child start-time alignment:
+/// `/proc/uptime` (10 ms) + `/proc/<pid>/stat` `starttime` (1 clock tick) + syscall read jitter.
+fn start_clock_tolerance_ms(tck: f64) -> u64 {
+    let tick_ms = if tck.is_finite() && tck > 0.0 {
+        Duration::try_from_secs_f64(2.0 / tck)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+            .unwrap_or(20)
+    } else {
+        20
+    };
+    tick_ms.saturating_add(80)
+}
+
 /// Aligns the verified `picket-core` child's start timestamp on the sampler clock using kernel
-/// `/proc/<pid>/stat` `starttime` bounded within `[spawn_before_ms, spawn_healthy_ms]`.
-/// Returns `None` rather than falling back to the launcher's spawn time when the child clock
-/// cannot be read.
+/// `/proc/<pid>/stat` `starttime` within `[spawn_before_ms, spawn_healthy_ms]`.
+/// Rejects (`None`) estimates outside the justified kernel tick/measurement tolerance rather than
+/// silently clamping arbitrary or stale process ages into the spawn window.
 fn aligned_core_start_ms(
     spawn_before_ms: u64,
     spawn_healthy_ms: u64,
     now_after_ms: u64,
     proc_age_ms: Option<u64>,
+    tol_ms: u64,
 ) -> Option<u64> {
     let age_ms = proc_age_ms?;
     let hi = spawn_healthy_ms.max(spawn_before_ms);
-    Some(now_after_ms.saturating_sub(age_ms).clamp(spawn_before_ms, hi))
+    let est = i128::from(now_after_ms) - i128::from(age_ms);
+    let lo_i = i128::from(spawn_before_ms);
+    let hi_i = i128::from(hi);
+    let tol_i = i128::from(tol_ms);
+    if est < lo_i - tol_i || est > hi_i + tol_i {
+        return None;
+    }
+    let clamped = est.clamp(lo_i, hi_i);
+    u64::try_from(clamped).ok()
 }
 
 impl Instance {
@@ -896,10 +922,16 @@ impl Instance {
             if Some(pid) != spawned_pid {
                 sampler.track("core", pid);
             }
-            let proc_age_ms = procstat::proc_start_age_ms(pid, procstat::clk_tck());
+            let tck = procstat::clk_tck();
+            let proc_age_ms = procstat::proc_start_age_ms(pid, tck);
             let now_after_ms = sampler.now_ms();
-            self.core_started_at_ms =
-                aligned_core_start_ms(spawn_before_ms, spawn_healthy_ms, now_after_ms, proc_age_ms);
+            self.core_started_at_ms = aligned_core_start_ms(
+                spawn_before_ms,
+                spawn_healthy_ms,
+                now_after_ms,
+                proc_age_ms,
+                start_clock_tolerance_ms(tck),
+            );
         }
         Ok(())
     }
@@ -1686,6 +1718,33 @@ async fn joined(h: tokio::task::JoinHandle<load::Recorded>, what: &str) -> Resul
     h.await.map_err(|e| anyhow!("{what} load: {e}"))
 }
 
+/// Runs `work` under a blocking open-loop load that stops promptly via [`AbortOnDrop`] if the
+/// future is cancelled (e.g. on harness `SIGTERM`/`SIGINT`), while normal completion uses `stop`
+/// and joins the worker cleanly.
+async fn run_cancellable_load<T, Fut>(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+    work: Fut,
+) -> Result<(T, load::Recorded)>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, stop_w, abort_w) = (socks.to_vec(), stop.clone(), abort.0.clone());
+    let load = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(target, &socks, qgen, rate, secs, Some(&stop_w), Some(&abort_w))
+    });
+    let value = work.await;
+    stop.store(true, Ordering::Relaxed);
+    let rec = joined(load, what).await?;
+    Ok((value, rec))
+}
+
 /// Signals `abort` on drop so future cancellation or unwinding interrupts the restart load worker
 /// promptly. Because `Drop` cannot await the blocking `JoinHandle`, guaranteed join applies to
 /// normal (`Ok`) and error (`Err`) returns from [`run_restart_load`], while cancellation detaches
@@ -2034,49 +2093,52 @@ async fn run_once(
 
     // 4. churn
     let from = sampler.now_ms();
-    let stop = Arc::new(AtomicBool::new(false));
     let load_start = Instant::now();
-    let churn_load = open_loop_thread(
+    let mut hot = inputs.hot.names.clone();
+    let cold: HashSet<String> = inputs.cold.names.iter().cloned().collect();
+    let ((changes, windows, churn_errors), rec) = run_cancellable_load(
+        "churn",
         inst.dns,
         &socks,
         qgen.fork(args.seed, &format!("churn-{rep}")),
         rate,
         3600.0,
-        Some(stop.clone()),
-    );
-    let mut hot = inputs.hot.names.clone();
-    let cold: HashSet<String> = inputs.cold.names.iter().cloned().collect();
-    let mut windows = Vec::new();
-    {
-        let cx = ChangeCtx {
-            inst: &inst,
-            probers: &probers,
-            sampler: &sampler,
-            tck,
-            steady_core_cores,
-        };
-        for k in 0..p.churn_changes {
+        async {
+            let mut changes = Vec::new();
+            let mut windows = Vec::new();
+            let mut churn_errors = Vec::new();
+            let cx = ChangeCtx {
+                inst: &inst,
+                probers: &probers,
+                sampler: &sampler,
+                tck,
+                steady_core_cores,
+            };
+            for k in 0..p.churn_changes {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let n = p.churn_rules;
+                let add = &inputs.churn_pool
+                    [(k * n).min(inputs.churn_pool.len())..((k + 1) * n).min(inputs.churn_pool.len())];
+                let remove = &inputs.churn_remove
+                    [(k * n).min(inputs.churn_remove.len())..((k + 1) * n).min(inputs.churn_remove.len())];
+                let base_ms = ms_since(load_start);
+                let c = change(&cx, k, &mut hot, add, remove, &cold).await;
+                if let (Some(from_ms), Some(total)) = (c.committed_at_ms, c.total_ms) {
+                    // Load-relative window: the commit to one second after the last edge applied it.
+                    windows.push((k, base_ms + from_ms, base_ms + total + 1000.0));
+                }
+                if let Some(e) = &c.error {
+                    churn_errors.push(format!("change {k}: {e}"));
+                }
+                changes.push(c);
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let n = p.churn_rules;
-            let add = &inputs.churn_pool
-                [(k * n).min(inputs.churn_pool.len())..((k + 1) * n).min(inputs.churn_pool.len())];
-            let remove = &inputs.churn_remove
-                [(k * n).min(inputs.churn_remove.len())..((k + 1) * n).min(inputs.churn_remove.len())];
-            let base_ms = ms_since(load_start);
-            let c = change(&cx, k, &mut hot, add, remove, &cold).await;
-            if let (Some(from_ms), Some(total)) = (c.committed_at_ms, c.total_ms) {
-                // Load-relative window: the commit to one second after the last edge applied it.
-                windows.push((k, base_ms + from_ms, base_ms + total + 1000.0));
-            }
-            if let Some(e) = &c.error {
-                r.errors.push(format!("change {k}: {e}"));
-            }
-            r.changes.push(c);
-        }
-    }
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    stop.store(true, Ordering::Relaxed);
-    let rec = joined(churn_load, "churn").await?;
+            (changes, windows, churn_errors)
+        },
+    )
+    .await?;
+    r.changes = changes;
+    r.errors.extend(churn_errors);
     let to = sampler.now_ms();
     answered += served(&rec);
     for (k, f, t) in windows {
@@ -3098,9 +3160,37 @@ fn read_runs(dir: &Path) -> Result<Vec<RunResult>> {
     Ok(runs)
 }
 
+/// Verifies that every repeat carrying provenance metadata matches the expected binaries,
+/// harness, commit, seed, ordered input files, and profile before aggregating.
+fn verify_run_binding(expected: &Meta, runs: &[RunResult]) -> Result<()> {
+    let expected_profile = serde_json::to_value(&expected.profile)?;
+    for r in runs {
+        let Some(rm) = &r.meta else {
+            continue;
+        };
+        if rm.harness != expected.harness || rm.harness_rev != expected.harness_rev {
+            bail!("run-{}: harness provenance mismatch", r.repeat);
+        }
+        if rm.generator != expected.generator || rm.label != expected.label || rm.commit != expected.commit {
+            bail!("run-{}: commit or label provenance mismatch", r.repeat);
+        }
+        if rm.core != expected.core || rm.edge != expected.edge {
+            bail!("run-{}: binary provenance mismatch", r.repeat);
+        }
+        if rm.seed != expected.seed || rm.inputs != expected.inputs || rm.mix != expected.mix {
+            bail!("run-{}: inputs or seed provenance mismatch", r.repeat);
+        }
+        if serde_json::to_value(&rm.profile)? != expected_profile {
+            bail!("run-{}: profile provenance mismatch", r.repeat);
+        }
+    }
+    Ok(())
+}
+
 pub fn summarize_dir(dir: &Path) -> Result<()> {
     let s: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json"))?)?;
     let runs = read_runs(dir)?;
+    verify_run_binding(&s.meta, &runs)?;
     let s = summary_of(s.meta, &runs);
     write_summary(dir, &s, &runs)
 }
@@ -3157,7 +3247,8 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let r = run_once(&args, &p, &inputs, &mix, rep, &work).await;
         let (l2, _, _) = procstat::loadavg();
         match r {
-            Ok(r) => {
+            Ok(mut r) => {
+                r.meta = Some(meta.clone());
                 eprintln!(
                     "run {rep}: import {:.1}s, steady p99 {} µs, load average {l1:.2}→{l2:.2}{}",
                     r.import.effective_ms / 1000.0,
@@ -3188,6 +3279,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     }
     // Every run in the directory, earlier invocations' included.
     let all = read_runs(&args.out)?;
+    verify_run_binding(&meta, &all)?;
     let s = summary_of(meta, &all);
     write_summary(&args.out, &s, &all)?;
     eprintln!("wrote summary.md ({} runs)", all.len());
@@ -3897,15 +3989,127 @@ mod tests {
     }
 
     #[test]
-    fn aligned_core_start_bounds_estimate_within_spawn_window() {
+    fn aligned_core_start_rejects_out_of_tolerance_estimates() {
+        let tol = start_clock_tolerance_ms(100.0);
+        assert!((80..=150).contains(&tol), "unexpected tolerance {tol}");
         // Exact child start inside [1000, 1600]: now=1700, age=400 -> 1300.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(400)), Some(1300));
-        // Clamped below to spawn_before_ms when kernel tick quantization overshoots.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(900)), Some(1000));
-        // Clamped above to spawn_healthy_ms.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(20)), Some(1600));
+        assert_eq!(
+            aligned_core_start_ms(1000, 1600, 1700, Some(400), tol),
+            Some(1300)
+        );
+        // Small kernel tick quantization overshoot within tolerance clamps cleanly to boundary.
+        assert_eq!(
+            aligned_core_start_ms(1000, 1600, 1700, Some(740), tol),
+            Some(1000)
+        );
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(60), tol), Some(1600));
+        // Estimates outside tolerance (stale process or mismatched clock) MUST be rejected!
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(1200), tol), None);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(50_000), tol), None);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 2500, Some(100), tol), None);
         // Missing child clock must return None rather than falling back to launcher spawn time.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, None), None);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, None, tol), None);
+    }
+
+    #[test]
+    fn churn_load_stops_promptly_on_future_cancellation() {
+        let echo = ObservingEcho::start();
+        let socks = load::bind_clients(1, 60).unwrap();
+        let rt = test_runtime();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let churn_fut =
+                run_cancellable_load("churn", echo.addr, &socks, test_qgen(), 0.5, 3600.0, async {
+                    echo.wait_first_sent_and_second_scheduled(&socks[0]).await;
+                    let _ = ready_tx.send(());
+                    std::future::pending::<()>().await
+                });
+            tokio::select! {
+                _ = churn_fut => panic!("pending churn should not finish"),
+                res = ready_rx => res.unwrap(),
+            }
+            until(
+                "cancelled churn load worker exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { Arc::strong_count(&socks[0]) == 1 },
+            )
+            .await
+            .unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(echo.count(), 1, "cancelled churn must abort before query 2");
+    }
+
+    #[test]
+    fn verify_run_binding_rejects_mismatched_provenance() {
+        let base_meta = Meta {
+            harness: HARNESS.into(),
+            harness_rev: Some("3fd66eb".into()),
+            generator: feedgen::GENERATOR.into(),
+            label: "abcdef0".into(),
+            commit: Some("abcdef0222222222222222222222222222222222".into()),
+            build: String::new(),
+            core: Binary {
+                path: "picket-core".into(),
+                sha256: "a".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 1000,
+            },
+            edge: Binary {
+                path: "picket-edge".into(),
+                sha256: "b".repeat(64),
+                version: "0.1.0".into(),
+                bytes: 900,
+            },
+            profile: profile("standard").unwrap(),
+            seed: 1,
+            mix: json!({"popular": 0.5}),
+            inputs: vec![
+                InputFile {
+                    feed: "bench-hot".into(),
+                    format: "adblock".into(),
+                    rules: 10,
+                    bytes: 100,
+                    sha256: "c".repeat(64),
+                },
+                InputFile {
+                    feed: "bench-cold".into(),
+                    format: "plain".into(),
+                    rules: 20,
+                    bytes: 200,
+                    sha256: "d".repeat(64),
+                },
+            ],
+            machine: procstat::machine(),
+        };
+        let ok_run = RunResult {
+            repeat: 1,
+            meta: Some(base_meta.clone()),
+            ..RunResult::default()
+        };
+        assert!(verify_run_binding(&base_meta, std::slice::from_ref(&ok_run)).is_ok());
+
+        // Mismatched binary hash fails.
+        let mut bad_bin = ok_run.clone();
+        bad_bin.meta.as_mut().unwrap().core.sha256 = "f".repeat(64);
+        assert!(verify_run_binding(&base_meta, &[bad_bin]).is_err());
+
+        // Swapped input order fails.
+        let mut bad_order = ok_run.clone();
+        bad_order.meta.as_mut().unwrap().inputs.reverse();
+        assert!(verify_run_binding(&base_meta, &[bad_order]).is_err());
+
+        // Changed seed fails.
+        let mut bad_seed = ok_run.clone();
+        bad_seed.meta.as_mut().unwrap().seed = 2;
+        assert!(verify_run_binding(&base_meta, &[bad_seed]).is_err());
+
+        // Changed profile fails.
+        let mut bad_prof = ok_run;
+        bad_prof.meta.as_mut().unwrap().profile = profile("fanout").unwrap();
+        assert!(verify_run_binding(&base_meta, &[bad_prof]).is_err());
     }
 
     #[test]

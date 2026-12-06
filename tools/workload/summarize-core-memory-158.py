@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Validator, heaptrack pipeline finalizer, massif aligner, and atomic publisher for #158.
 
-Validates completeness, commit/profile/environment identity, confirmed drain outcome,
-restarted-core executable/PID/verified child clock, graceful shutdown, usable fixed settled
-window, /proc/<pid>/smaps integrity, explicit heaptrack recording/interpretation/compression/print
-pipeline status and settled-window Massif coverage, and privacy cleanliness across every
-allowlisted publishable file.
+Validates completeness, schema-selected environment/cgroup limits, artifact hashes, per-repeat
+provenance binding (binaries, harness, ordered inputs, seed, profile), finite non-null required
+metrics, confirmed drain outcome, restarted-core executable/PID/verified child clock, graceful
+shutdown, usable fixed settled window, /proc/<pid>/smaps integrity, explicit heaptrack raw
+recorder/compressor/interpreter/re-compressor/print outcomes (readable trace structure, clean
+diagnostics, genuine allocations, expected executable, settled-window Massif coverage), and
+privacy cleanliness across every allowlisted publishable file.
 
-Stages outputs into an exclusively owned private sibling directory (mode 0700) and
-atomically renames it into place ONLY when all validation and privacy checks succeed.
-All errors emit field or rule identifiers only, never raw private values or host paths.
+Stages schema-selected/validated outputs into an exclusively owned private sibling directory
+(mode 0700) and atomically renames it into place ONLY when all validation and privacy checks
+succeed. All errors emit field or rule identifiers only, never raw private values or host paths.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -30,6 +33,8 @@ from typing import Any
 
 # Named structural rules so diagnostics never print matched private text and source contains no
 # private metadata, usernames, model names, or internal identifiers.
+# Any URI/URL scheme (http://, https://, conversation://, thread://, etc.) is forbidden in
+# published artifacts rather than relying on a narrow URL path denylist.
 FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("home-unix-path", re.compile(r"/home/[^/\s\"']+", re.IGNORECASE)),
     ("home-macos-path", re.compile(r"/Users/[^/\s\"']+", re.IGNORECASE)),
@@ -39,6 +44,7 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("worktree-path", re.compile(r"worktrees?", re.IGNORECASE)),
     ("runner-work-path", re.compile(r"runner/work/", re.IGNORECASE)),
     ("dot-cache-path", re.compile(r"/\.cache/[^\s\"']+", re.IGNORECASE)),
+    ("any-uri", re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://[^\s\"'<>]+", re.IGNORECASE)),
     (
         "hidden-attribution-comment",
         re.compile(
@@ -54,17 +60,6 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
-        "conversation-uri",
-        re.compile(r"\b(?:conversation|thread|session|sidecar)://[^\s\"'<>]+", re.IGNORECASE),
-    ),
-    (
-        "conversation-url",
-        re.compile(
-            r"https?://[^\s\"'<>]+/(?:chat|chats|conversation|conversations|thread|threads|session|sessions|project|projects)/[a-z0-9_-]{6,}",
-            re.IGNORECASE,
-        ),
-    ),
-    (
         "private-session-id",
         re.compile(
             r"""["']?\b(?:conversation|thread|session|project|workspace|environment)(?:[_-]?id)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{8,}""",
@@ -73,9 +68,103 @@ FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-SUMMARY_MARKERS = ("peak heap memory consumption", "PEAK MEMORY CONSUMERS", "total runtime")
-PRINT_STDERR_ERROR_RE = re.compile(
-    r"corrupt|truncat|unexpected\s+eof|premature\s+end|failed\s+to\s+(?:parse|read|open)|cannot\s+open",
+SMAPS_CATEGORIES = {
+    "heap",
+    "stack",
+    "other",
+    "anon_rw",
+    "data_files",
+    "binary_text",
+    "binary_data",
+    "binary_rodata",
+    "shared_lib_text",
+    "shared_lib_data",
+    "shared_lib_rodata",
+}
+
+MACHINE_ALLOWED_KEYS = (
+    "utc",
+    "base_ref",
+    "base_sha",
+    "target_ref",
+    "target_sha",
+    "harness_sha",
+    "arch",
+    "kernel",
+    "cpus",
+    "cpu_model",
+    "mem_total_kib",
+    "cgroup_cpu_max",
+    "cgroup_memory_max",
+    "loadavg_start",
+    "loadavg_end",
+    "rustc",
+    "settle_s",
+    "standard_repeats",
+    "fanout_repeats",
+    "run_heaptrack",
+)
+MACHINE_ALLOWED_SET = set(MACHINE_ALLOWED_KEYS)
+
+HT_STATUS_ALLOWED_KEYS = (
+    "requested",
+    "collected",
+    "verified_restarted_run",
+    "pipeline_verified",
+    "raw_core_exit_code",
+    "raw_compressor_exit_code",
+    "raw_compressor_stderr_clean",
+    "raw_archive_verified",
+    "raw_decompress_exit_code",
+    "interpret_exit_code",
+    "interpret_stderr_clean",
+    "trace_executable",
+    "trace_positive_alloc_infos",
+    "trace_alloc_events",
+    "trace_clock_events",
+    "compress_exit_code",
+    "archive_verified",
+    "print_exit_code",
+    "print_stderr_clean",
+    "target_sha",
+    "core_sha256",
+    "edge_sha256",
+    "profile",
+    "settle_s",
+    "core_exe_name",
+    "core_pid",
+    "launcher_pid",
+    "core_start_clock_verified",
+    "window_start_since_core_start_s",
+    "window_end_since_core_start_s",
+    "drain_quiet_samples",
+    "drain_scrape_failures",
+    "drain_log_resets",
+    "shutdown_graceful",
+    "shutdown_forced",
+    "shutdown_exit_code",
+    "reason",
+)
+
+MIN_CPUS = 2
+MIN_MEM_MIB = 4096
+MIN_MEM_KIB = MIN_MEM_MIB * 1024
+MIN_CGROUP_CPU_CORES = 2.0
+MIN_CGROUP_MEM_BYTES = MIN_MEM_MIB * 1024 * 1024
+
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
+LOADAVG_RE = re.compile(r"^\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?(?:\s+\d+/\d+\s+\d+)?$")
+STDERR_DIAG_ERROR_RE = re.compile(
+    r"error|fail|corrupt|truncat|unexpected|premature|cannot|could\s+not|invalid|unknown|parse|abort|fatal|warning\s*:|broken\s+pipe|no\s+space",
+    re.IGNORECASE,
+)
+SUMMARY_RUNTIME_RE = re.compile(r"total\s+runtime\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE)
+SUMMARY_CALLS_RE = re.compile(r"calls\s+to\s+allocation\s+functions\s*:\s*([0-9]+)", re.IGNORECASE)
+SUMMARY_PEAK_RE = re.compile(
+    r"peak\s+heap\s+memory\s+consumption\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B|[KMGTP])",
     re.IGNORECASE,
 )
 
@@ -86,6 +175,14 @@ def _reject_nonfinite(_token: str) -> Any:
 
 def load_json_strict(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def strict_float(
@@ -158,13 +255,158 @@ def sanitize_text(text: str, scratch_root: str | None, repo_root: str | None) ->
             norm = prefix.rstrip("/")
             if norm:
                 out = out.replace(norm, token)
+    out = re.sub(r"(?:<scratch>|(?:/var)?/tmp(?:/[^\s:\"']*)?)/bins/[0-9a-f]+/picket-core", "<core-bin>", out)
     out = re.sub(r"/home/[^/\s:\"']+", "<home>", out)
     out = re.sub(r"/Users/[^/\s:\"']+", "<home>", out)
     out = re.sub(r"/root(?=/|\b)", "<root>", out)
     out = re.sub(r"/var/tmp/[^\s:\"']+", "<var-tmp>", out)
     out = re.sub(r"/tmp/[^\s:\"']+", "<tmp>", out)
-    out = re.sub(r"(<scratch>|<tmp>)/bins/[0-9a-f]+/picket-core", "<core-bin>", out)
     return out
+
+
+def stderr_is_clean(path: Path) -> bool:
+    if not path.is_file():
+        return True
+    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return True
+    return STDERR_DIAG_ERROR_RE.search(text) is None
+
+
+def validate_heaptrack_summary_text(text: str) -> tuple[bool, str | None]:
+    """Verify heaptrack_print summary text has positive runtime, positive alloc calls, and positive peak heap."""
+    if not text.strip():
+        return False, "heaptrack summary is empty"
+    m_rt = SUMMARY_RUNTIME_RE.search(text)
+    if not m_rt:
+        return False, "heaptrack summary missing total runtime"
+    try:
+        rt_s = float(m_rt.group(1))
+    except ValueError:
+        return False, "heaptrack summary has invalid runtime"
+    if not math.isfinite(rt_s) or rt_s <= 0.0:
+        return False, "heaptrack summary has non-positive runtime"
+
+    m_calls = SUMMARY_CALLS_RE.search(text)
+    if not m_calls:
+        return False, "heaptrack summary missing allocation call count"
+    try:
+        calls = int(m_calls.group(1))
+    except ValueError:
+        return False, "heaptrack summary has invalid allocation call count"
+    if calls <= 0:
+        return False, "heaptrack summary recorded zero allocation calls"
+
+    m_peak = SUMMARY_PEAK_RE.search(text)
+    if not m_peak:
+        return False, "heaptrack summary missing peak heap memory consumption"
+    try:
+        peak_val = float(m_peak.group(1))
+    except ValueError:
+        return False, "heaptrack summary has invalid peak heap consumption"
+    if not math.isfinite(peak_val) or peak_val <= 0.0:
+        return False, "heaptrack summary recorded zero peak heap consumption"
+    return True, None
+
+
+def validate_interpreted_trace(path: Path, expected_exe: str = "picket-core") -> dict[str, Any]:
+    """Validate interpreted heaptrack 1.5 text trace structure, executable, and genuine allocations."""
+    info: dict[str, Any] = {
+        "valid": False,
+        "executable": None,
+        "positive_alloc_infos": 0,
+        "alloc_events": 0,
+        "clock_events": 0,
+        "reason": "unreadable interpreted trace",
+    }
+    if not path.is_file() or path.stat().st_size == 0:
+        info["reason"] = "interpreted trace is missing or empty"
+        return info
+
+    has_version = False
+    exe_basename: str | None = None
+    positive_alloc_infos = 0
+    alloc_events = 0
+    clock_events = 0
+    valid_alloc_indices: set[int] = set()
+    next_alloc_idx = 0
+
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("v "):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            int(parts[1], 16)
+                            has_version = True
+                        except ValueError:
+                            info["reason"] = "malformed heaptrack version header"
+                            return info
+                elif line.startswith("X "):
+                    cmd_rest = line[2:].strip()
+                    if cmd_rest:
+                        first_tok = cmd_rest.split()[0]
+                        exe_basename = Path(first_tok).name
+                elif line.startswith("a "):
+                    parts = line.split()
+                    if len(parts) < 3:
+                        info["reason"] = "malformed heaptrack allocation info record"
+                        return info
+                    try:
+                        size_b = int(parts[1], 16)
+                        int(parts[2], 16)
+                    except ValueError:
+                        info["reason"] = "malformed heaptrack allocation info hex fields"
+                        return info
+                    if size_b > 0:
+                        positive_alloc_infos += 1
+                        valid_alloc_indices.add(next_alloc_idx)
+                    next_alloc_idx += 1
+                elif line.startswith("+ "):
+                    parts = line.split()
+                    if len(parts) < 2:
+                        info["reason"] = "malformed heaptrack allocation event"
+                        return info
+                    try:
+                        idx = int(parts[1], 16)
+                    except ValueError:
+                        info["reason"] = "malformed heaptrack allocation event index"
+                        return info
+                    if idx in valid_alloc_indices:
+                        alloc_events += 1
+                elif line.startswith("c "):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            int(parts[1], 16)
+                            clock_events += 1
+                        except ValueError:
+                            info["reason"] = "malformed heaptrack clock record"
+                            return info
+    except OSError:
+        return info
+
+    info["executable"] = exe_basename
+    info["positive_alloc_infos"] = positive_alloc_infos
+    info["alloc_events"] = alloc_events
+    info["clock_events"] = clock_events
+
+    if not has_version:
+        info["reason"] = "interpreted trace lacks valid version record"
+    elif exe_basename != expected_exe:
+        info["reason"] = "interpreted trace executable does not match expected target"
+    elif positive_alloc_infos < 1 or alloc_events < 1:
+        info["reason"] = "interpreted trace recorded zero genuine allocations"
+    elif clock_events < 1:
+        info["reason"] = "interpreted trace lacks clock timestamp records"
+    else:
+        info["valid"] = True
+        info["reason"] = "ok"
+    return info
 
 
 def massif_number(value: str) -> float:
@@ -175,13 +417,19 @@ def massif_number(value: str) -> float:
 
 
 def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
-    """Parse Massif snapshots and relate them to the settled window relative to core start."""
+    """Parse Massif snapshots, command header, and settled-window coverage relative to core start."""
     time_unit = None
+    cmd_exe: str | None = None
     snapshots: list[dict[str, float]] = []
     cur: dict[str, float] | None = None
     for line in text.splitlines():
         s = line.strip()
-        if s.startswith("time_unit:"):
+        if s.startswith("cmd:"):
+            cmd_rest = s.split(":", 1)[1].strip()
+            if cmd_rest:
+                first_tok = cmd_rest.split()[0]
+                cmd_exe = first_tok if first_tok == "<core-bin>" else Path(first_tok).name
+        elif s.startswith("time_unit:"):
             time_unit = s.split(":", 1)[1].strip()
         elif s.startswith("snapshot="):
             if cur is not None and "time" in cur and "mem_heap_B" in cur:
@@ -207,6 +455,7 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
         and 0.0 <= win_start_s < win_end_s
     )
     result: dict[str, Any] = {
+        "cmd_matches_core": cmd_exe in ("picket-core", "<core-bin>"),
         "time_unit": time_unit,
         "time_unit_supported": scale_to_s is not None,
         "snapshots": len(snapshots),
@@ -259,8 +508,9 @@ def sanitize_heaptrack_file(
     if not cleaned.strip():
         return 1, [f"sanitized heaptrack {kind} is empty"]
     if kind == "summary":
-        if not any(m in cleaned for m in SUMMARY_MARKERS):
-            return 1, ["heaptrack summary lacks expected allocation markers"]
+        ok, reason = validate_heaptrack_summary_text(cleaned)
+        if not ok:
+            return 1, [reason or "invalid heaptrack summary"]
     elif kind == "massif":
         if "snapshot=" not in cleaned or "mem_heap_B=" not in cleaned:
             return 1, ["heaptrack massif lacks expected snapshot markers"]
@@ -298,6 +548,11 @@ def discover_heaptrack_interpret(explicit: str | None) -> str | None:
                 cand_path = Path(m.group(1)) / "heaptrack_interpret"
                 if cand_path.is_file() and os.access(cand_path, os.X_OK):
                     return str(cand_path)
+            m2 = re.search(r'LIBEXEC_REL_PATH\s*=\s*["\']?([^"\'\s]+)', script)
+            if m2:
+                cand_path = Path(ht_bin).resolve().parent / m2.group(1) / "heaptrack_interpret"
+                if cand_path.is_file() and os.access(cand_path, os.X_OK):
+                    return str(cand_path)
         except OSError:
             pass
     for root in (Path("/usr/lib"), Path("/usr/libexec")):
@@ -309,35 +564,21 @@ def discover_heaptrack_interpret(explicit: str | None) -> str | None:
     return None
 
 
-def _interpreted_trace_looks_valid(path: Path) -> bool:
-    """Verify interpreted heaptrack text is non-empty and contains version + event records."""
-    try:
-        if not path.is_file() or path.stat().st_size == 0:
-            return False
-        has_version = False
-        has_event = False
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, line in enumerate(fh):
-                if line.startswith("v "):
-                    has_version = True
-                elif line.startswith(("+ ", "- ", "c ", "t ", "a ")):
-                    has_event = True
-                if has_version and has_event:
-                    return True
-                if idx > 50000:
-                    break
-        return has_version and has_event
-    except OSError:
-        return False
-
-
 def _write_ht_status(ht_dir: Path, doc: dict[str, Any]) -> None:
     ht_dir.mkdir(parents=True, exist_ok=True)
-    (ht_dir / "status.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    filtered = {k: doc[k] for k in HT_STATUS_ALLOWED_KEYS if k in doc}
+    (ht_dir / "status.json").write_text(json.dumps(filtered, indent=2) + "\n", encoding="utf-8")
+
+
+def _read_rc_file(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
 
 
 def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
-    """Verify restarted workload run, raw archive, explicit interpret+compress pipeline, and print."""
+    """Verify raw recorder/compressor, explicit interpret+compress pipeline, trace, and print."""
     ht_work = Path(args.ht_work)
     ht_dir = Path(args.ht_dir)
     settle_s = float(args.settle_s)
@@ -346,13 +587,24 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         "collected": False,
         "verified_restarted_run": False,
         "pipeline_verified": False,
+        "raw_core_exit_code": None,
+        "raw_compressor_exit_code": None,
+        "raw_compressor_stderr_clean": False,
         "raw_archive_verified": False,
         "raw_decompress_exit_code": None,
         "interpret_exit_code": None,
+        "interpret_stderr_clean": False,
+        "trace_executable": None,
+        "trace_positive_alloc_infos": 0,
+        "trace_alloc_events": 0,
+        "trace_clock_events": 0,
         "compress_exit_code": None,
         "archive_verified": False,
         "print_exit_code": None,
+        "print_stderr_clean": False,
         "target_sha": args.target_sha,
+        "core_sha256": args.core_sha256,
+        "edge_sha256": args.edge_sha256,
         "profile": "standard",
         "settle_s": settle_s,
         "reason": "not started",
@@ -363,8 +615,28 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         _write_ht_status(ht_dir, doc)
         return 1
 
+    # Always collect actual raw recorder/compressor exit codes even when workload failed.
+    raw_core_rc = _read_rc_file(ht_work / "raw-core.rc")
+    raw_comp_rc = _read_rc_file(ht_work / "raw-compressor.rc")
+    raw_comp_stderr_clean = stderr_is_clean(ht_work / "raw-compressor.stderr")
+    doc["raw_core_exit_code"] = raw_core_rc
+    doc["raw_compressor_exit_code"] = raw_comp_rc
+    doc["raw_compressor_stderr_clean"] = raw_comp_stderr_clean
+
+    if args.core_bin and args.core_sha256:
+        core_bin_path = Path(args.core_bin)
+        if not core_bin_path.is_file() or sha256_file(core_bin_path) != args.core_sha256:
+            doc["reason"] = "profiled core binary SHA-256 mismatch"
+            _write_ht_status(ht_dir, doc)
+            return 1
+
     if args.workload_ok != 1:
         doc["reason"] = "heaptrack workload run failed or tools missing"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
+    if raw_core_rc != 0 or raw_comp_rc != 0 or not raw_comp_stderr_clean:
+        doc["reason"] = "raw recorder core or compressor exited non-zero or logged errors"
         _write_ht_status(ht_dir, doc)
         return 1
 
@@ -372,15 +644,9 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     wrapper_pid_path = ht_work / "restarted-wrapper-pid"
     run_json_path = ht_work / "workload" / "run-1.json"
 
-    try:
-        run_count = int(run_count_path.read_text(encoding="utf-8").strip())
-        wrapper_pid = int(wrapper_pid_path.read_text(encoding="utf-8").strip())
-    except Exception:
-        doc["reason"] = "missing or invalid heaptrack wrapper metadata"
-        _write_ht_status(ht_dir, doc)
-        return 1
-
-    if run_count != 2 or wrapper_pid <= 0 or not run_json_path.is_file():
+    run_count = _read_rc_file(run_count_path)
+    wrapper_pid = _read_rc_file(wrapper_pid_path)
+    if run_count != 2 or wrapper_pid is None or wrapper_pid <= 0 or not run_json_path.is_file():
         doc["reason"] = "restarted core profile run count or run-1.json check failed"
         _write_ht_status(ht_dir, doc)
         return 1
@@ -394,6 +660,34 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
 
     if not isinstance(run_doc, dict):
         doc["reason"] = "invalid heaptrack workload run-1.json structure"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
+    run_meta = run_doc.get("meta")
+    if isinstance(run_meta, dict):
+        if run_meta.get("commit") != args.target_sha:
+            doc["reason"] = "heaptrack run commit SHA mismatch"
+            _write_ht_status(ht_dir, doc)
+            return 1
+        if args.harness_sha:
+            hrev = run_meta.get("harness_rev")
+            if not isinstance(hrev, str) or len(hrev) < 7 or not args.harness_sha.startswith(hrev):
+                doc["reason"] = "heaptrack run harness_rev mismatch"
+                _write_ht_status(ht_dir, doc)
+                return 1
+        if args.edge_sha256:
+            edge_obj = run_meta.get("edge")
+            if not isinstance(edge_obj, dict) or edge_obj.get("sha256") != args.edge_sha256:
+                doc["reason"] = "heaptrack run edge binary SHA-256 mismatch"
+                _write_ht_status(ht_dir, doc)
+                return 1
+        prof_obj = run_meta.get("profile")
+        if not isinstance(prof_obj, dict) or prof_obj.get("name") != "standard" or prof_obj.get("restart") is not True:
+            doc["reason"] = "heaptrack run profile mismatch"
+            _write_ht_status(ht_dir, doc)
+            return 1
+    else:
+        doc["reason"] = "heaptrack run missing provenance meta"
         _write_ht_status(ht_dir, doc)
         return 1
 
@@ -484,20 +778,22 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
 
     # Step 1: Verify raw archive integrity and decompress explicitly.
     raw_uncompressed = ht_work / "raw-uncompressed.txt"
+    raw_verify_err = ht_work / "raw-verify.stderr"
+    raw_decomp_err = ht_work / "raw-decompress.stderr"
     if raw_file.name.endswith(".raw.zst"):
         zstd_bin = shutil.which("zstd")
         if not zstd_bin:
             doc["reason"] = "zstd unavailable to verify raw heaptrack archive"
             _write_ht_status(ht_dir, doc)
             return 1
-        with (ht_work / "raw-verify.stderr").open("wb") as errf:
+        with raw_verify_err.open("wb") as errf:
             vrc = subprocess.run([zstd_bin, "-t", str(raw_file)], stdout=subprocess.DEVNULL, stderr=errf).returncode
-        doc["raw_archive_verified"] = vrc == 0
-        if vrc != 0:
+        doc["raw_archive_verified"] = vrc == 0 and stderr_is_clean(raw_verify_err)
+        if not doc["raw_archive_verified"]:
             doc["reason"] = "raw zstd heaptrack archive integrity check failed"
             _write_ht_status(ht_dir, doc)
             return 1
-        with raw_uncompressed.open("wb") as outf, (ht_work / "raw-decompress.stderr").open("wb") as errf:
+        with raw_uncompressed.open("wb") as outf, raw_decomp_err.open("wb") as errf:
             drc = subprocess.run([zstd_bin, "-dc", str(raw_file)], stdout=outf, stderr=errf).returncode
     elif raw_file.name.endswith(".raw.gz"):
         gzip_bin = shutil.which("gzip")
@@ -505,14 +801,14 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
             doc["reason"] = "gzip unavailable to verify raw heaptrack archive"
             _write_ht_status(ht_dir, doc)
             return 1
-        with (ht_work / "raw-verify.stderr").open("wb") as errf:
+        with raw_verify_err.open("wb") as errf:
             vrc = subprocess.run([gzip_bin, "-t", str(raw_file)], stdout=subprocess.DEVNULL, stderr=errf).returncode
-        doc["raw_archive_verified"] = vrc == 0
-        if vrc != 0:
+        doc["raw_archive_verified"] = vrc == 0 and stderr_is_clean(raw_verify_err)
+        if not doc["raw_archive_verified"]:
             doc["reason"] = "raw gzip heaptrack archive integrity check failed"
             _write_ht_status(ht_dir, doc)
             return 1
-        with raw_uncompressed.open("wb") as outf, (ht_work / "raw-decompress.stderr").open("wb") as errf:
+        with raw_uncompressed.open("wb") as outf, raw_decomp_err.open("wb") as errf:
             drc = subprocess.run([gzip_bin, "-dc", str(raw_file)], stdout=outf, stderr=errf).returncode
     elif raw_file.name.endswith(".raw"):
         doc["raw_archive_verified"] = True
@@ -524,27 +820,40 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         return 1
 
     doc["raw_decompress_exit_code"] = drc
-    if drc != 0 or not raw_uncompressed.is_file() or raw_uncompressed.stat().st_size == 0:
+    if (
+        drc != 0
+        or not stderr_is_clean(raw_decomp_err)
+        or not raw_uncompressed.is_file()
+        or raw_uncompressed.stat().st_size == 0
+    ):
         doc["reason"] = "raw heaptrack decompression failed or produced empty trace"
         _write_ht_status(ht_dir, doc)
         return 1
 
-    # Step 2: Run heaptrack_interpret explicitly and capture its real exit status.
+    # Step 2: Run heaptrack_interpret explicitly; check exit code, stderr diagnostics, AND trace structure.
     interpret_bin = discover_heaptrack_interpret(args.interpret_bin)
     if not interpret_bin:
         doc["reason"] = "heaptrack_interpret binary not found"
         _write_ht_status(ht_dir, doc)
         return 1
     interpreted_txt = ht_work / "interpreted.txt"
-    with (
-        raw_uncompressed.open("rb") as inf,
-        interpreted_txt.open("wb") as outf,
-        (ht_work / "heaptrack-interpret.stderr").open("wb") as errf,
-    ):
+    interp_err = ht_work / "heaptrack-interpret.stderr"
+    with raw_uncompressed.open("rb") as inf, interpreted_txt.open("wb") as outf, interp_err.open("wb") as errf:
         irc = subprocess.run([interpret_bin], stdin=inf, stdout=outf, stderr=errf).returncode
     doc["interpret_exit_code"] = irc
-    if irc != 0 or not _interpreted_trace_looks_valid(interpreted_txt):
-        doc["reason"] = "heaptrack_interpret failed or produced incomplete trace"
+    doc["interpret_stderr_clean"] = stderr_is_clean(interp_err)
+    if irc != 0 or not doc["interpret_stderr_clean"]:
+        doc["reason"] = "heaptrack_interpret exited non-zero or logged parse/diagnostic errors"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
+    trace_chk = validate_interpreted_trace(interpreted_txt, "picket-core")
+    doc["trace_executable"] = trace_chk["executable"]
+    doc["trace_positive_alloc_infos"] = trace_chk["positive_alloc_infos"]
+    doc["trace_alloc_events"] = trace_chk["alloc_events"]
+    doc["trace_clock_events"] = trace_chk["clock_events"]
+    if not trace_chk["valid"]:
+        doc["reason"] = trace_chk["reason"]
         _write_ht_status(ht_dir, doc)
         return 1
 
@@ -559,27 +868,25 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         return 1
     ext = "zst" if Path(comp_bin).name.startswith("zstd") else "gz"
     final_prof = ht_work / f"picket-core-run-2.{ext}"
-    with (
-        interpreted_txt.open("rb") as inf,
-        final_prof.open("wb") as outf,
-        (ht_work / "compress.stderr").open("wb") as errf,
-    ):
+    comp_err = ht_work / "compress.stderr"
+    with interpreted_txt.open("rb") as inf, final_prof.open("wb") as outf, comp_err.open("wb") as errf:
         crc = subprocess.run([comp_bin, "-c"], stdin=inf, stdout=outf, stderr=errf).returncode
     doc["compress_exit_code"] = crc
-    if crc != 0 or not final_prof.is_file() or final_prof.stat().st_size == 0:
+    if crc != 0 or not stderr_is_clean(comp_err) or not final_prof.is_file() or final_prof.stat().st_size == 0:
         doc["reason"] = "heaptrack archive compression failed"
         _write_ht_status(ht_dir, doc)
         return 1
 
-    with (ht_work / "archive-verify.stderr").open("wb") as errf:
+    arch_verify_err = ht_work / "archive-verify.stderr"
+    with arch_verify_err.open("wb") as errf:
         avrc = subprocess.run([comp_bin, "-t", str(final_prof)], stdout=subprocess.DEVNULL, stderr=errf).returncode
-    doc["archive_verified"] = avrc == 0
-    if avrc != 0:
+    doc["archive_verified"] = avrc == 0 and stderr_is_clean(arch_verify_err)
+    if not doc["archive_verified"]:
         doc["reason"] = "compressed heaptrack archive integrity check failed"
         _write_ht_status(ht_dir, doc)
         return 1
 
-    # Step 4: Run heaptrack_print explicitly and check exit status + stderr parse errors.
+    # Step 4: Run heaptrack_print explicitly and check exit status + stderr diagnostics.
     print_bin = args.print_bin or shutil.which("heaptrack_print")
     if not print_bin or not os.path.isfile(print_bin) or not os.access(print_bin, os.X_OK):
         doc["reason"] = "heaptrack_print binary not found"
@@ -604,13 +911,13 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
             stderr=errf,
         ).returncode
     doc["print_exit_code"] = prc
-    print_stderr = print_stderr_path.read_text(encoding="utf-8", errors="replace")
-    if prc != 0 or PRINT_STDERR_ERROR_RE.search(print_stderr):
-        doc["reason"] = "heaptrack_print failed or reported archive corruption"
+    doc["print_stderr_clean"] = stderr_is_clean(print_stderr_path)
+    if prc != 0 or not doc["print_stderr_clean"]:
+        doc["reason"] = "heaptrack_print failed or reported archive diagnostics"
         _write_ht_status(ht_dir, doc)
         return 1
 
-    # Step 5: Sanitize and privacy-check both summary and massif outputs.
+    # Step 5: Sanitize, verify positive allocations/executable/coverage, and privacy-check outputs.
     out_sum = ht_dir / "restarted-core-summary.txt"
     out_mas = ht_dir / "restarted-core-massif.txt"
     rc_s, _ = sanitize_heaptrack_file(summary_raw, out_sum, "summary", args.scratch_root, args.repo_root)
@@ -623,18 +930,40 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         _write_ht_status(ht_dir, doc)
         return 1
 
+    try:
+        ma = parse_massif_timeline(out_mas.read_text(encoding="utf-8", errors="replace"), ws, we)
+    except Exception:
+        for p in (out_sum, out_mas):
+            if p.exists():
+                p.unlink()
+        doc["reason"] = "invalid Massif timeline after heaptrack_print"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
+    in_win_mr = ma.get("in_window_heap_mib")
+    if (
+        ma.get("cmd_matches_core") is not True
+        or ma.get("time_unit_supported") is not True
+        or ma.get("snapshots", 0) < 1
+        or ma.get("peak_heap_mib", 0.0) <= 0.0
+        or ma.get("covers_window_start") is not True
+        or ma.get("covers_window_end") is not True
+        or ma.get("in_window_snapshots", 0) < 1
+        or not isinstance(in_win_mr, dict)
+        or in_win_mr.get("max", 0.0) <= 0.0
+    ):
+        for p in (out_sum, out_mas):
+            if p.exists():
+                p.unlink()
+        doc["reason"] = "massif timeline failed executable, non-zero heap, or settled-window coverage checks"
+        _write_ht_status(ht_dir, doc)
+        return 1
+
     doc["pipeline_verified"] = True
     doc["collected"] = True
     doc["reason"] = "ok"
     _write_ht_status(ht_dir, doc)
     return 0
-
-
-SMAPS_CATEGORIES = {
-    "heap", "stack", "other", "anon_rw", "data_files",
-    "binary_text", "binary_data", "binary_rodata",
-    "shared_lib_text", "shared_lib_data", "shared_lib_rodata",
-}
 
 
 def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bool:
@@ -672,44 +1001,113 @@ def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bo
     return True
 
 
-def validate_machine_txt(
+def _validate_cgroup_cpu(val: str | None, ctx: str, errors: list[str]) -> None:
+    if val is None or val == "-":
+        return
+    parts = val.split()
+    if len(parts) != 2:
+        errors.append(f"{ctx}: invalid cgroup_cpu_max format")
+        return
+    quota_s, period_s = parts
+    try:
+        period = int(period_s)
+    except ValueError:
+        errors.append(f"{ctx}: invalid cgroup_cpu_max period")
+        return
+    if period <= 0:
+        errors.append(f"{ctx}: non-positive cgroup_cpu_max period")
+        return
+    if quota_s == "max":
+        return
+    try:
+        quota = int(quota_s)
+    except ValueError:
+        errors.append(f"{ctx}: invalid cgroup_cpu_max quota")
+        return
+    if quota <= 0 or (quota / period) < MIN_CGROUP_CPU_CORES:
+        errors.append(f"{ctx}: cgroup_cpu_max below minimum required cores")
+
+
+def _validate_cgroup_mem(val: str | None, ctx: str, errors: list[str]) -> None:
+    if val is None or val in ("-", "max"):
+        return
+    try:
+        limit_bytes = int(val)
+    except ValueError:
+        errors.append(f"{ctx}: invalid cgroup_memory_max format")
+        return
+    if limit_bytes < MIN_CGROUP_MEM_BYTES:
+        errors.append(f"{ctx}: cgroup_memory_max below minimum required memory")
+
+
+def validate_and_select_machine(
     machine_path: Path,
     args: argparse.Namespace,
     settle_s: float,
     errors: list[str],
-) -> None:
+) -> tuple[dict[str, str], str]:
+    """Schema-validate machine.txt, gate CPU/RAM/cgroup limits, and return clean allowlisted text."""
     text = machine_path.read_text(encoding="utf-8", errors="replace")
     kv: dict[str, str] = {}
-    for line in text.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            kv[k.strip()] = v.strip()
-    required_keys = (
-        "utc",
-        "base_sha",
-        "target_sha",
-        "harness_sha",
-        "arch",
-        "kernel",
-        "cpus",
-        "mem_total_kib",
-        "rustc",
-        "settle_s",
-        "standard_repeats",
-        "fanout_repeats",
-        "run_heaptrack",
-        "loadavg_start",
-        "loadavg_end",
-    )
-    for k in required_keys:
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if "=" not in ln:
+            errors.append("machine.txt: malformed non-key-value line")
+            continue
+        k, v = ln.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k not in MACHINE_ALLOWED_SET:
+            errors.append("machine.txt: unknown non-schema field present")
+            continue
+        if k in kv:
+            errors.append(f"machine.txt: duplicate field {k}")
+            continue
+        kv[k] = v
+
+    for k in MACHINE_ALLOWED_KEYS:
         if not kv.get(k):
             errors.append(f"machine.txt: missing or empty field {k}")
-    if kv.get("base_sha") and kv["base_sha"] != args.base_sha:
-        errors.append("machine.txt: base_sha mismatch")
-    if kv.get("target_sha") and kv["target_sha"] != args.target_sha:
-        errors.append("machine.txt: target_sha mismatch")
-    if kv.get("harness_sha") and kv["harness_sha"] != args.harness_sha:
-        errors.append("machine.txt: harness_sha mismatch")
+
+    if kv.get("utc") and not UTC_RE.match(kv["utc"]):
+        errors.append("machine.txt: invalid utc timestamp")
+    for sha_k, expected_sha in (
+        ("base_sha", args.base_sha),
+        ("target_sha", args.target_sha),
+        ("harness_sha", args.harness_sha),
+    ):
+        if kv.get(sha_k):
+            if not HEX40_RE.match(kv[sha_k]) or kv[sha_k] != expected_sha:
+                errors.append(f"machine.txt: {sha_k} mismatch")
+    for tok_k in ("base_ref", "target_ref", "arch", "kernel"):
+        if kv.get(tok_k) and not SAFE_TOKEN_RE.match(kv[tok_k]):
+            errors.append(f"machine.txt: invalid characters in field {tok_k}")
+    for la_k in ("loadavg_start", "loadavg_end"):
+        if kv.get(la_k) and not LOADAVG_RE.match(kv[la_k]):
+            errors.append(f"machine.txt: invalid format in field {la_k}")
+
+    if kv.get("cpus"):
+        try:
+            cpus = int(kv["cpus"])
+            if cpus < MIN_CPUS:
+                errors.append("machine.txt: cpus below minimum required count")
+        except ValueError:
+            errors.append("machine.txt: invalid integer field cpus")
+    if kv.get("mem_total_kib"):
+        try:
+            mem_kib = int(kv["mem_total_kib"])
+            if mem_kib < MIN_MEM_KIB:
+                errors.append("machine.txt: mem_total_kib below minimum required RAM")
+        except ValueError:
+            errors.append("machine.txt: invalid integer field mem_total_kib")
+
+    if kv.get("cgroup_cpu_max"):
+        _validate_cgroup_cpu(kv["cgroup_cpu_max"], "machine.txt", errors)
+    if kv.get("cgroup_memory_max"):
+        _validate_cgroup_mem(kv["cgroup_memory_max"], "machine.txt", errors)
+
     for k, expected in (
         ("standard_repeats", int(args.standard_repeats)),
         ("fanout_repeats", int(args.fanout_repeats)),
@@ -729,21 +1127,25 @@ def validate_machine_txt(
         except ValueError:
             errors.append("machine.txt: invalid numeric field settle_s")
 
+    clean_lines = [f"{k}={kv[k]}" for k in MACHINE_ALLOWED_KEYS if k in kv]
+    return kv, "\n".join(clean_lines) + "\n"
 
-def validate_elf_sizes_txt(elf_path: Path, shorts: list[str], errors: list[str]) -> None:
+
+def validate_and_select_elf_sizes(elf_path: Path, shorts: list[str], errors: list[str]) -> str:
     text = elf_path.read_text(encoding="utf-8", errors="replace")
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         errors.append("elf-sizes.txt: empty file")
-        return
+        return ""
     header_tokens = lines[0].split()
-    if len(header_tokens) < 6 or header_tokens[:5] != ["text", "data", "bss", "dec", "hex"]:
+    if len(header_tokens) < 6 or header_tokens[:6] != ["text", "data", "bss", "dec", "hex", "filename"]:
         errors.append("elf-sizes.txt: missing expected size header")
-        return
-    found: set[str] = set()
+        return ""
+    expected_labels = {f"{s}/picket-core" for s in shorts}
+    rows: dict[str, tuple[int, int, int, int, str]] = {}
     for ln in lines[1:]:
         parts = ln.split()
-        if len(parts) < 6:
+        if len(parts) != 6:
             errors.append("elf-sizes.txt: malformed row")
             continue
         try:
@@ -758,11 +1160,153 @@ def validate_elf_sizes_txt(elf_path: Path, shorts: list[str], errors: list[str])
         if text_sz <= 0 or data_sz < 0 or bss_sz < 0 or dec_sz <= 0:
             errors.append("elf-sizes.txt: non-positive ELF size")
             continue
-        found.add(parts[5])
+        label = parts[5]
+        if label not in expected_labels:
+            errors.append("elf-sizes.txt: unexpected binary row")
+            continue
+        if label in rows:
+            errors.append("elf-sizes.txt: duplicate binary row")
+            continue
+        rows[label] = (text_sz, data_sz, bss_sz, dec_sz, parts[4].lower())
     for short in shorts:
-        expected_label = f"{short}/picket-core"
-        if expected_label not in found:
+        if f"{short}/picket-core" not in rows:
             errors.append(f"elf-sizes.txt: missing binary row for {short}")
+    out_lines = ["   text    data     bss     dec     hex filename"]
+    for short in shorts:
+        lbl = f"{short}/picket-core"
+        if lbl in rows:
+            t, d, b, dec, hx = rows[lbl]
+            out_lines.append(f"{t:7d} {d:7d} {b:7d} {dec:7d} {hx:>7s} {lbl}")
+    return "\n".join(out_lines) + "\n"
+
+
+def validate_and_select_artifact_hashes(
+    hashes_path: Path, shorts: list[str], errors: list[str]
+) -> tuple[dict[str, str], str]:
+    expected_keys = ["picket-workload"]
+    for s in shorts:
+        expected_keys.extend([f"{s}/picket-core", f"{s}/picket-edge"])
+    expected_set = set(expected_keys)
+    found: dict[str, str] = {}
+    for raw_ln in hashes_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        parts = ln.split()
+        if len(parts) != 2:
+            errors.append("artifact-hashes.txt: malformed row")
+            continue
+        digest, name = parts[0].lower(), parts[1]
+        if not HEX64_RE.match(digest):
+            errors.append("artifact-hashes.txt: invalid sha256 digest")
+            continue
+        if name not in expected_set:
+            errors.append("artifact-hashes.txt: unexpected artifact entry")
+            continue
+        if name in found:
+            errors.append("artifact-hashes.txt: duplicate artifact entry")
+            continue
+        found[name] = digest
+    for k in expected_keys:
+        if k not in found:
+            errors.append(f"artifact-hashes.txt: missing hash for {k}")
+    clean = "\n".join(f"{found[k]}  {k}" for k in expected_keys if k in found) + "\n"
+    return found, clean
+
+
+def _norm_cgroup(v: Any) -> str | None:
+    if v is None or v == "-":
+        return None
+    return str(v).strip() or None
+
+
+def _validate_inputs_list(inputs: Any, ctx: str, errors: list[str]) -> list[tuple[str, str, int, int, str]] | None:
+    if not isinstance(inputs, list) or not inputs:
+        errors.append(f"{ctx}: missing or empty inputs list")
+        return None
+    norm: list[tuple[str, str, int, int, str]] = []
+    for idx, item in enumerate(inputs):
+        if not isinstance(item, dict):
+            errors.append(f"{ctx}: invalid input entry at index {idx}")
+            return None
+        feed = item.get("feed")
+        fmt = item.get("format")
+        sha = item.get("sha256")
+        rules = strict_int(item, "rules", f"{ctx}.inputs[{idx}]", errors, non_negative=True)
+        nbytes = strict_int(item, "bytes", f"{ctx}.inputs[{idx}]", errors, non_negative=True)
+        if not isinstance(feed, str) or not feed or not isinstance(fmt, str) or not fmt:
+            errors.append(f"{ctx}: invalid input feed/format at index {idx}")
+            return None
+        if not isinstance(sha, str) or not HEX64_RE.match(sha):
+            errors.append(f"{ctx}: invalid input sha256 at index {idx}")
+            return None
+        if rules is None or rules <= 0 or nbytes is None or nbytes <= 0:
+            errors.append(f"{ctx}: non-positive input size at index {idx}")
+            return None
+        norm.append((feed, fmt, rules, nbytes, sha))
+    return norm
+
+
+def _validate_machine_obj(
+    mobj: Any, machine_kv: dict[str, str], ctx: str, errors: list[str]
+) -> None:
+    if not isinstance(mobj, dict):
+        errors.append(f"{ctx}: missing machine object")
+        return
+    cpus = strict_int(mobj, "cpus", f"{ctx}.machine", errors, non_negative=True)
+    mem_mib = strict_int(mobj, "mem_total_mib", f"{ctx}.machine", errors, non_negative=True)
+    if cpus is not None and cpus < MIN_CPUS:
+        errors.append(f"{ctx}: machine.cpus below minimum required count")
+    if mem_mib is not None and mem_mib < MIN_MEM_MIB:
+        errors.append(f"{ctx}: machine.mem_total_mib below minimum required RAM")
+    _validate_cgroup_cpu(_norm_cgroup(mobj.get("cgroup_cpu_max")), f"{ctx}.machine", errors)
+    _validate_cgroup_mem(_norm_cgroup(mobj.get("cgroup_memory_max")), f"{ctx}.machine", errors)
+    if machine_kv:
+        if mobj.get("arch") != machine_kv.get("arch"):
+            errors.append(f"{ctx}: machine.arch mismatch with machine.txt")
+        if mobj.get("kernel") != machine_kv.get("kernel"):
+            errors.append(f"{ctx}: machine.kernel mismatch with machine.txt")
+        if cpus is not None and machine_kv.get("cpus") and str(cpus) != machine_kv["cpus"]:
+            errors.append(f"{ctx}: machine.cpus mismatch with machine.txt")
+        if mem_mib is not None and machine_kv.get("mem_total_kib"):
+            try:
+                if mem_mib != int(machine_kv["mem_total_kib"]) // 1024:
+                    errors.append(f"{ctx}: machine.mem_total_mib mismatch with machine.txt")
+            except ValueError:
+                pass
+        if _norm_cgroup(mobj.get("cgroup_cpu_max")) != _norm_cgroup(machine_kv.get("cgroup_cpu_max")):
+            errors.append(f"{ctx}: machine.cgroup_cpu_max mismatch with machine.txt")
+        if _norm_cgroup(mobj.get("cgroup_memory_max")) != _norm_cgroup(machine_kv.get("cgroup_memory_max")):
+            errors.append(f"{ctx}: machine.cgroup_memory_max mismatch with machine.txt")
+
+
+def _validate_binary_obj(
+    bobj: Any, expected_sha: str | None, ctx: str, name: str, errors: list[str]
+) -> tuple[str, int] | None:
+    if not isinstance(bobj, dict):
+        errors.append(f"{ctx}: missing binary metadata {name}")
+        return None
+    sha = bobj.get("sha256")
+    nbytes = strict_int(bobj, "bytes", f"{ctx}.{name}", errors, non_negative=True)
+    if not isinstance(sha, str) or not HEX64_RE.match(sha):
+        errors.append(f"{ctx}: invalid {name}.sha256")
+        return None
+    if nbytes is None or nbytes <= 0:
+        errors.append(f"{ctx}: non-positive {name}.bytes")
+        return None
+    if expected_sha is not None and sha != expected_sha:
+        errors.append(f"{ctx}: {name}.sha256 mismatch with artifact-hashes.txt")
+        return None
+    return (sha, nbytes)
+
+
+REQUIRED_SUMMARY_METRICS = (
+    "run.core.hwm",
+    "settle.core.rss_median",
+    "settle.core.rss_anon_median",
+    "settle.core.rss_file_median",
+    "settle.core.hwm",
+)
 
 
 def validate_commit_summary_files(
@@ -773,12 +1317,15 @@ def validate_commit_summary_files(
     harness_sha: str,
     expected_n: int,
     expect_restart: bool,
+    machine_kv: dict[str, str],
+    artifact_hashes: dict[str, str],
     errors: list[str],
     whitelisted: list[Path],
-) -> None:
+) -> dict[str, Any] | None:
     sjson_rel = Path(profile) / short / "summary.json"
     smd_rel = Path(profile) / short / "summary.md"
     ctx = f"{profile}/{short}"
+    parsed_summary: dict[str, Any] | None = None
 
     if not (out_dir / sjson_rel).is_file():
         errors.append(f"{ctx}: missing summary.json")
@@ -790,6 +1337,7 @@ def validate_commit_summary_files(
             errors.append(f"{ctx}/summary.json: invalid JSON")
             sj = None
         if isinstance(sj, dict):
+            parsed_summary = sj
             runs_n = strict_int(sj, "runs", f"{ctx}/summary.json", errors, non_negative=True)
             if runs_n is not None and runs_n != expected_n:
                 errors.append(f"{ctx}/summary.json: runs count mismatch")
@@ -797,6 +1345,10 @@ def validate_commit_summary_files(
             if not isinstance(meta, dict):
                 errors.append(f"{ctx}/summary.json: missing meta object")
             else:
+                if not isinstance(meta.get("harness"), str) or not meta["harness"]:
+                    errors.append(f"{ctx}/summary.json: missing meta.harness")
+                if not isinstance(meta.get("generator"), str) or not meta["generator"]:
+                    errors.append(f"{ctx}/summary.json: missing meta.generator")
                 if meta.get("commit") != full_sha:
                     errors.append(f"{ctx}/summary.json: commit SHA mismatch")
                 if meta.get("label") != short:
@@ -804,6 +1356,15 @@ def validate_commit_summary_files(
                 hrev = meta.get("harness_rev")
                 if not isinstance(hrev, str) or len(hrev) < 7 or not harness_sha.startswith(hrev):
                     errors.append(f"{ctx}/summary.json: harness_rev mismatch")
+                strict_int(meta, "seed", f"{ctx}/summary.json.meta", errors, non_negative=True)
+                _validate_inputs_list(meta.get("inputs"), f"{ctx}/summary.json.meta", errors)
+                _validate_binary_obj(
+                    meta.get("core"), artifact_hashes.get(f"{short}/picket-core"), f"{ctx}/summary.json.meta", "core", errors
+                )
+                _validate_binary_obj(
+                    meta.get("edge"), artifact_hashes.get(f"{short}/picket-edge"), f"{ctx}/summary.json.meta", "edge", errors
+                )
+                _validate_machine_obj(meta.get("machine"), machine_kv, f"{ctx}/summary.json.meta", errors)
                 prof_meta = meta.get("profile")
                 if not isinstance(prof_meta, dict):
                     errors.append(f"{ctx}/summary.json: missing meta.profile")
@@ -816,9 +1377,25 @@ def validate_commit_summary_files(
             if not isinstance(mets, dict) or not mets:
                 errors.append(f"{ctx}/summary.json: missing metrics map")
             else:
-                for req_metric in ("run.core.hwm", "settle.core.rss_median"):
-                    if req_metric not in mets:
-                        errors.append(f"{ctx}/summary.json: missing metric {req_metric}")
+                for req_metric in REQUIRED_SUMMARY_METRICS:
+                    mval = mets.get(req_metric)
+                    if not isinstance(mval, dict):
+                        errors.append(f"{ctx}/summary.json: missing or invalid metric {req_metric}")
+                        continue
+                    strict_float(mval, "median", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    strict_float(mval, "min", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    strict_float(mval, "max", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    strict_float(mval, "spread_pct", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    vals = mval.get("values")
+                    if (
+                        not isinstance(vals, list)
+                        or len(vals) != expected_n
+                        or any(
+                            isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x))
+                            for x in vals
+                        )
+                    ):
+                        errors.append(f"{ctx}/summary.json: invalid values array for {req_metric}")
         elif sj is not None:
             errors.append(f"{ctx}/summary.json: root must be a JSON object")
 
@@ -829,6 +1406,76 @@ def validate_commit_summary_files(
         smd_text = (out_dir / smd_rel).read_text(encoding="utf-8", errors="replace").strip()
         if not smd_text or "# Workload baseline:" not in smd_text or short not in smd_text:
             errors.append(f"{ctx}/summary.md: missing expected baseline header or commit label")
+
+    return parsed_summary
+
+
+def _validate_repeat_meta_binding(
+    run_doc: dict[str, Any],
+    summary_meta: dict[str, Any] | None,
+    machine_kv: dict[str, str],
+    artifact_hashes: dict[str, str],
+    short: str,
+    full_sha: str,
+    harness_sha: str,
+    profile: str,
+    expect_restart: bool,
+    ctx: str,
+    errors: list[str],
+) -> None:
+    rm = run_doc.get("meta")
+    if not isinstance(rm, dict):
+        errors.append(f"{ctx}: missing per-repeat provenance meta")
+        return
+    if rm.get("commit") != full_sha or rm.get("label") != short:
+        errors.append(f"{ctx}: repeat commit/label provenance mismatch")
+    hrev = rm.get("harness_rev")
+    if not isinstance(hrev, str) or len(hrev) < 7 or not harness_sha.startswith(hrev):
+        errors.append(f"{ctx}: repeat harness_rev provenance mismatch")
+    _validate_binary_obj(rm.get("core"), artifact_hashes.get(f"{short}/picket-core"), f"{ctx}.meta", "core", errors)
+    _validate_binary_obj(rm.get("edge"), artifact_hashes.get(f"{short}/picket-edge"), f"{ctx}.meta", "edge", errors)
+    r_inputs = _validate_inputs_list(rm.get("inputs"), f"{ctx}.meta", errors)
+    r_seed = strict_int(rm, "seed", f"{ctx}.meta", errors, non_negative=True)
+    _validate_machine_obj(rm.get("machine"), machine_kv, f"{ctx}.meta", errors)
+    r_prof = rm.get("profile")
+    if not isinstance(r_prof, dict) or r_prof.get("name") != profile or r_prof.get("restart") is not expect_restart:
+        errors.append(f"{ctx}: repeat profile provenance mismatch")
+
+    if isinstance(summary_meta, dict):
+        for k in ("harness", "harness_rev", "generator", "label", "commit", "profile", "mix"):
+            if rm.get(k) != summary_meta.get(k):
+                errors.append(f"{ctx}: repeat meta.{k} does not match summary.json")
+        if r_seed is not None and rm.get("seed") != summary_meta.get("seed"):
+            errors.append(f"{ctx}: repeat meta.seed does not match summary.json")
+        if r_inputs is not None and rm.get("inputs") != summary_meta.get("inputs"):
+            errors.append(f"{ctx}: repeat ordered inputs do not match summary.json")
+        if rm.get("core") != summary_meta.get("core") or rm.get("edge") != summary_meta.get("edge"):
+            errors.append(f"{ctx}: repeat binary metadata does not match summary.json")
+
+
+def _check_summary_aggregate_matches(
+    summary_doc: dict[str, Any] | None,
+    recomputed: dict[str, list[float]],
+    ctx: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(summary_doc, dict) or not isinstance(summary_doc.get("metrics"), dict):
+        return
+    mets = summary_doc["metrics"]
+    for key, vals in recomputed.items():
+        if not vals:
+            continue
+        mval = mets.get(key)
+        if not isinstance(mval, dict):
+            continue
+        exp_med = statistics.median(vals)
+        exp_min = min(vals)
+        exp_max = max(vals)
+        for field, exp in (("median", exp_med), ("min", exp_min), ("max", exp_max)):
+            got = mval.get(field)
+            if isinstance(got, (int, float)) and not isinstance(got, bool) and math.isfinite(float(got)):
+                if abs(float(got) - exp) > 0.02:
+                    errors.append(f"{ctx}: summary.json {key}.{field} disagrees with repeat values")
 
 
 def _write_private_diag(out_dir: Path, report_text: str, summary_text: str) -> None:
@@ -851,6 +1498,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     errors: list[str] = []
     privacy_errors: list[str] = []
     whitelisted: list[Path] = []
+    generated_overrides: dict[Path, str] = {}
 
     base_short = args.base_sha[:7]
     target_short = args.target_sha[:7]
@@ -875,22 +1523,34 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 
     machine_path = out_dir / "machine.txt"
     elf_path = out_dir / "elf-sizes.txt"
+    hashes_path = out_dir / "artifact-hashes.txt"
+    machine_kv: dict[str, str] = {}
+    clean_machine_text = ""
+    clean_elf_text = ""
+    artifact_hashes: dict[str, str] = {}
+
     if not machine_path.is_file():
         errors.append("missing machine.txt")
     else:
-        whitelisted.append(Path("machine.txt"))
-        validate_machine_txt(machine_path, args, settle_s, errors)
+        machine_kv, clean_machine_text = validate_and_select_machine(machine_path, args, settle_s, errors)
+        generated_overrides[Path("machine.txt")] = clean_machine_text
     if not elf_path.is_file():
         errors.append("missing elf-sizes.txt")
     else:
-        whitelisted.append(Path("elf-sizes.txt"))
-        validate_elf_sizes_txt(elf_path, shorts, errors)
+        clean_elf_text = validate_and_select_elf_sizes(elf_path, shorts, errors)
+        generated_overrides[Path("elf-sizes.txt")] = clean_elf_text
+    if not hashes_path.is_file():
+        errors.append("missing artifact-hashes.txt")
+    else:
+        artifact_hashes, clean_hashes_text = validate_and_select_artifact_hashes(hashes_path, shorts, errors)
+        generated_overrides[Path("artifact-hashes.txt")] = clean_hashes_text
 
     summary: dict[str, Any] = {
         "base_sha": args.base_sha,
         "target_sha": args.target_sha,
         "harness_sha": args.harness_sha,
         "settle_s": settle_s,
+        "artifact_hashes": artifact_hashes,
         "profiles": {},
         "heaptrack": None,
         "complete": False,
@@ -921,12 +1581,14 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             else:
                 errors.append(f"{profile}: missing comparison file {cmp_rel}")
 
+        profile_baseline_binding: dict[str, Any] | None = None
+
         for short, full_sha in commit_pairs:
             cdir = pdir / short
             if not cdir.is_dir():
                 errors.append(f"{profile}/{short}: missing commit results directory")
                 continue
-            validate_commit_summary_files(
+            parsed_summary = validate_commit_summary_files(
                 out_dir,
                 profile,
                 short,
@@ -934,9 +1596,26 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 args.harness_sha,
                 expected_n,
                 expect_restart,
+                machine_kv,
+                artifact_hashes,
                 errors,
                 whitelisted,
             )
+            summary_meta = parsed_summary.get("meta") if isinstance(parsed_summary, dict) else None
+            if isinstance(summary_meta, dict):
+                cur_binding = {
+                    "harness": summary_meta.get("harness"),
+                    "harness_rev": summary_meta.get("harness_rev"),
+                    "generator": summary_meta.get("generator"),
+                    "seed": summary_meta.get("seed"),
+                    "profile": summary_meta.get("profile"),
+                    "inputs": summary_meta.get("inputs"),
+                    "mix": summary_meta.get("mix"),
+                }
+                if profile_baseline_binding is None:
+                    profile_baseline_binding = cur_binding
+                elif cur_binding != profile_baseline_binding:
+                    errors.append(f"{profile}/{short}: harness/inputs/seed/profile differs across commits")
 
             expected_run_files = {f"run-{r}.json" for r in range(1, expected_n + 1)}
             actual_run_files = {p.name for p in cdir.glob("run-*.json") if p.is_file()}
@@ -945,6 +1624,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 errors.append(f"{profile}/{short}: unexpected extra repeat files present")
 
             hwm: list[float] = []
+            settle_hwm: list[float] = []
             rss_med: list[float] = []
             rss_min: list[float] = []
             rss_max: list[float] = []
@@ -984,6 +1664,20 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors.append(f"{ctx}: invalid errors field")
                 elif run_errs:
                     errors.append(f"{ctx}: run recorded {len(run_errs)} error(s)")
+
+                _validate_repeat_meta_binding(
+                    d,
+                    summary_meta if isinstance(summary_meta, dict) else None,
+                    machine_kv,
+                    artifact_hashes,
+                    short,
+                    full_sha,
+                    args.harness_sha,
+                    profile,
+                    expect_restart,
+                    ctx,
+                    errors,
+                )
 
                 raw_phases = d.get("phases")
                 if not isinstance(raw_phases, list):
@@ -1063,6 +1757,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 if nsamp is not None and nsamp < min_samples:
                     errors.append(f"{ctx}: too few settled samples ({nsamp} < {min_samples})")
 
+                h_end = strict_float(sc, "hwm_end_mib", ctx, errors, non_negative=True)
                 r_med = strict_float(sc, "rss_median_mib", ctx, errors, non_negative=True)
                 r_min = strict_float(sc, "rss_min_mib", ctx, errors, non_negative=True)
                 r_max = strict_float(sc, "rss_max_mib", ctx, errors, non_negative=True)
@@ -1071,12 +1766,13 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 a_med = strict_float(sc, "rss_anon_median_mib", ctx, errors, non_negative=True)
                 f_med = strict_float(sc, "rss_file_median_mib", ctx, errors, non_negative=True)
 
-                if None not in (dur, nsamp, r_med, r_min, r_max, r_start, r_end, a_med, f_med):
-                    assert dur is not None and nsamp is not None
+                if None not in (dur, nsamp, h_end, r_med, r_min, r_max, r_start, r_end, a_med, f_med):
+                    assert dur is not None and nsamp is not None and h_end is not None
                     assert r_med is not None and r_min is not None and r_max is not None
                     assert r_start is not None and r_end is not None and a_med is not None and f_med is not None
                     settle_dur.append(dur)
                     settle_samples.append(float(nsamp))
+                    settle_hwm.append(h_end)
                     rss_med.append(r_med)
                     rss_min.append(r_min)
                     rss_max.append(r_max)
@@ -1094,8 +1790,23 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     if not top_sample and isinstance(sm.get("top_mappings"), list):
                         top_sample = sm["top_mappings"][:12]
 
-            if len(rss_med) != expected_n:
-                errors.append(f"{profile}/{short}: incomplete valid settled repeat count ({len(rss_med)}/{expected_n})")
+            if len(rss_med) != expected_n or len(hwm) != expected_n:
+                errors.append(
+                    f"{profile}/{short}: incomplete valid settled repeat count ({len(rss_med)}/{expected_n})"
+                )
+            else:
+                _check_summary_aggregate_matches(
+                    parsed_summary,
+                    {
+                        "run.core.hwm": hwm,
+                        "settle.core.rss_median": rss_med,
+                        "settle.core.rss_anon_median": anon_med,
+                        "settle.core.rss_file_median": file_med,
+                        "settle.core.hwm": settle_hwm,
+                    },
+                    f"{profile}/{short}",
+                    errors,
+                )
 
             summary["profiles"][profile][short] = {
                 "expected_runs": expected_n,
@@ -1118,7 +1829,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 "sample_top_mappings": top_sample,
             }
 
-    # Validate heaptrack attribution status, explicit pipeline status, summary markers, and massif alignment.
+    # Validate heaptrack attribution status (schema-selected), pipeline, allocations, executable, massif.
     ht_requested = args.heaptrack_requested == 1
     ht_status_rel = Path("heaptrack/status.json")
     ht_status_path = out_dir / ht_status_rel
@@ -1133,11 +1844,15 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         "reason": "not requested" if not ht_requested else "missing heaptrack/status.json",
     }
     if ht_status_path.is_file():
-        whitelisted.append(ht_status_rel)
         try:
             loaded = load_json_strict(ht_status_path)
             if isinstance(loaded, dict):
-                ht_info.update(loaded)
+                unknown_ht = set(loaded.keys()) - set(HT_STATUS_ALLOWED_KEYS)
+                if unknown_ht:
+                    errors.append("heaptrack/status.json: unknown non-schema field present")
+                selected_ht = {k: loaded[k] for k in HT_STATUS_ALLOWED_KEYS if k in loaded}
+                ht_info.update(selected_ht)
+                generated_overrides[ht_status_rel] = json.dumps(selected_ht, indent=2) + "\n"
             else:
                 errors.append("heaptrack/status.json: root must be a JSON object")
         except Exception:
@@ -1149,11 +1864,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     ht_mas_rel = Path("heaptrack/restarted-core-massif.txt")
     ht_info["summary_present"] = (out_dir / ht_sum_rel).is_file()
     ht_info["massif_present"] = (out_dir / ht_mas_rel).is_file()
-    ht_summary_valid = False
+    ht_summary_ok = False
+    ht_summary_reason: str | None = None
     if ht_info["summary_present"]:
         whitelisted.append(ht_sum_rel)
         sum_text = (out_dir / ht_sum_rel).read_text(encoding="utf-8", errors="replace")
-        ht_summary_valid = bool(sum_text.strip()) and any(m in sum_text for m in SUMMARY_MARKERS)
+        ht_summary_ok, ht_summary_reason = validate_heaptrack_summary_text(sum_text)
     if ht_info["massif_present"]:
         whitelisted.append(ht_mas_rel)
         try:
@@ -1171,6 +1887,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack/status.json: target_sha mismatch")
         if ht_info.get("profile") != "standard":
             errors.append("heaptrack/status.json: profile must be standard")
+        exp_core_sha = artifact_hashes.get(f"{target_short}/picket-core")
+        exp_edge_sha = artifact_hashes.get(f"{target_short}/picket-edge")
+        if exp_core_sha and ht_info.get("core_sha256") != exp_core_sha:
+            errors.append("heaptrack/status.json: core_sha256 mismatch with artifact-hashes.txt")
+        if exp_edge_sha and ht_info.get("edge_sha256") != exp_edge_sha:
+            errors.append("heaptrack/status.json: edge_sha256 mismatch with artifact-hashes.txt")
         ht_settle = strict_float(ht_info, "settle_s", "heaptrack/status.json", errors, non_negative=True)
         if ht_settle is not None and abs(ht_settle - settle_s) > 1e-6:
             errors.append("heaptrack/status.json: settle_s mismatch")
@@ -1191,9 +1913,18 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack: log counter reset observed during profiled drain")
         if ht_info.get("pipeline_verified") is not True:
             errors.append("heaptrack: recording/interpretation/compression pipeline not verified")
-        if ht_info.get("raw_archive_verified") is not True:
-            errors.append("heaptrack: raw archive integrity not verified")
+        for flag_k in (
+            "raw_compressor_stderr_clean",
+            "raw_archive_verified",
+            "interpret_stderr_clean",
+            "archive_verified",
+            "print_stderr_clean",
+        ):
+            if ht_info.get(flag_k) is not True:
+                errors.append(f"heaptrack: {flag_k} is not true")
         for rc_key in (
+            "raw_core_exit_code",
+            "raw_compressor_exit_code",
             "raw_decompress_exit_code",
             "interpret_exit_code",
             "compress_exit_code",
@@ -1202,8 +1933,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             rc_val = strict_int(ht_info, rc_key, "heaptrack/status.json", errors, non_negative=True)
             if rc_val is not None and rc_val != 0:
                 errors.append(f"heaptrack: stage {rc_key} non-zero")
-        if ht_info.get("archive_verified") is not True:
-            errors.append("heaptrack: compressed archive integrity not verified")
+        if ht_info.get("trace_executable") != "picket-core":
+            errors.append("heaptrack: trace_executable is not picket-core")
+        for cnt_k in ("trace_positive_alloc_infos", "trace_alloc_events", "trace_clock_events"):
+            cnt_v = strict_int(ht_info, cnt_k, "heaptrack/status.json", errors, non_negative=True)
+            if cnt_v is not None and cnt_v < 1:
+                errors.append(f"heaptrack: {cnt_k} must be >= 1")
 
         ws = strict_float(ht_info, "window_start_since_core_start_s", "heaptrack/status.json", errors, non_negative=True)
         we = strict_float(ht_info, "window_end_since_core_start_s", "heaptrack/status.json", errors, non_negative=True)
@@ -1211,19 +1946,26 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack: invalid settled window bounds relative to core start")
         if not ht_info["summary_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-summary.txt")
-        elif not ht_summary_valid:
-            errors.append("heaptrack: restarted-core-summary.txt lacks expected readable summary markers")
+        elif not ht_summary_ok:
+            errors.append(f"heaptrack: {ht_summary_reason or 'invalid summary'}")
         if not ht_info["massif_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-massif.txt")
         else:
             ma = ht_info.get("massif_alignment")
             if isinstance(ma, dict):
+                if ma.get("cmd_matches_core") is not True:
+                    errors.append("heaptrack: massif cmd header does not match picket-core")
                 if ma.get("snapshots", 0) == 0:
                     errors.append("heaptrack: massif timeline has zero snapshots")
                 if ma.get("time_unit_supported") is not True:
                     errors.append("heaptrack: massif timeline uses unsupported non-time unit")
+                if ma.get("peak_heap_mib", 0.0) <= 0.0:
+                    errors.append("heaptrack: massif timeline recorded zero peak heap")
                 if ma.get("in_window_snapshots", 0) < 1:
                     errors.append("heaptrack: massif timeline has no snapshots inside settled window")
+                in_win_mr = ma.get("in_window_heap_mib")
+                if not isinstance(in_win_mr, dict) or in_win_mr.get("max", 0.0) <= 0.0:
+                    errors.append("heaptrack: massif timeline recorded zero in-window heap")
                 if ma.get("covers_window_start") is not True:
                     errors.append("heaptrack: massif timeline begins after settled window start")
                 if ma.get("covers_window_end") is not True:
@@ -1237,10 +1979,10 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         f"- **Target commit**: `{args.target_sha}`\n"
         f"- **Harness commit**: `{args.harness_sha}`\n"
     )
-    if machine_path.is_file():
-        lines.append("## Environment\n\n```text\n" + machine_path.read_text(encoding="utf-8").strip() + "\n```\n")
-    if elf_path.is_file():
-        lines.append("## ELF sizes (`picket-core`)\n\n```text\n" + elf_path.read_text(encoding="utf-8").strip() + "\n```\n")
+    if clean_machine_text.strip():
+        lines.append("## Environment\n\n```text\n" + clean_machine_text.strip() + "\n```\n")
+    if clean_elf_text.strip():
+        lines.append("## ELF sizes (`picket-core`)\n\n```text\n" + clean_elf_text.strip() + "\n```\n")
 
     for profile, entry_map in summary["profiles"].items():
         lines.append(f"## Profile: `{profile}`\n")
@@ -1312,8 +2054,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             f"reason={ht_info.get('reason')}).\n"
         )
 
-    # Stage allowlisted files into a private (0700) sibling directory and atomically rename ONLY
-    # after every validation and privacy check succeeds.
+    # Stage allowlisted + schema-selected files into a private (0700) sibling directory and
+    # atomically rename ONLY after every validation and privacy check succeeds.
     publish_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix=".publish-staging-", dir=str(publish_dir.parent)))
     os.chmod(staging_dir, 0o700)
@@ -1326,6 +2068,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     prev_term = signal.signal(signal.SIGTERM, _abort_handler)
 
     try:
+        for rel, content in generated_overrides.items():
+            dst = staging_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(content, encoding="utf-8")
+            privacy_errors.extend(check_privacy_text(content, str(rel)))
+
         for rel in whitelisted:
             src = out_dir / rel
             dst = staging_dir / rel
@@ -1382,7 +2130,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         os.chmod(staging_dir, 0o755)
         os.replace(staging_dir, publish_dir)
         published = True
-        print(f"validation OK: atomically published {len(whitelisted) + 2} clean files to {publish_dir.name}")
+        total_published = len(generated_overrides) + len(whitelisted) + 2
+        print(f"validation OK: atomically published {total_published} clean files to {publish_dir.name}")
         return 0
     finally:
         signal.signal(signal.SIGINT, prev_int)
@@ -1406,6 +2155,10 @@ def main() -> int:
     p_fin.add_argument("--ht-work", required=True)
     p_fin.add_argument("--ht-dir", required=True)
     p_fin.add_argument("--target-sha", required=True)
+    p_fin.add_argument("--harness-sha", default=None)
+    p_fin.add_argument("--core-bin", default=None)
+    p_fin.add_argument("--core-sha256", default=None)
+    p_fin.add_argument("--edge-sha256", default=None)
     p_fin.add_argument("--settle-s", type=float, required=True)
     p_fin.add_argument("--scratch-root", default=None)
     p_fin.add_argument("--repo-root", default=None)
