@@ -346,7 +346,7 @@ fn facts_of(wire: &[u8]) -> Option<AnswerValues> {
 
 impl Rec {
     pub fn time(&self) -> Option<Timestamp> {
-        crate::util::parse_ts(&self.ts)
+        crate::util::parse_stored_ts(&self.ts)
     }
 
     pub fn decision(&self) -> Option<Decision> {
@@ -451,11 +451,53 @@ impl Rec {
     }
 }
 
+/// Loads `(edge, boot, seq)` from partition `hour`, falling back to its pre-epoch legacy
+/// neighbour `hour_end(hour)` when `hour < Timestamp::UNIX_EPOCH` and the record was filed there
+/// by pre-fix `hour_start`. Returns the physical [`Partition`] alongside the [`Rec`] so callers
+/// read partition-local tables (`attribution`, `would_blocks`, `trace_json`) from the same file.
+pub(crate) fn load_in_hour_or_legacy(
+    store: &super::partition::LogStore,
+    hour: &Timestamp,
+    edge: &str,
+    boot: &str,
+    seq: i64,
+) -> anyhow::Result<Option<(Partition, Rec)>> {
+    if let Some(p) = store.open(hour, false)?
+        && let Some(r) = load(
+            &p,
+            "WHERE e.edge_id = ?1 AND e.boot = ?2 AND e.seq = ?3",
+            &[&edge, &boot, &seq],
+        )?
+        .into_iter()
+        .next()
+    {
+        return Ok(Some((p, r)));
+    }
+    if *hour < Timestamp::UNIX_EPOCH {
+        let legacy = super::partition::hour_end(hour);
+        if let Some(p) = store.open(&legacy, false)?
+            && let Some(r) = load(
+                &p,
+                "WHERE e.edge_id = ?1 AND e.boot = ?2 AND e.seq = ?3",
+                &[&edge, &boot, &seq],
+            )?
+            .into_iter()
+            .next()
+            && r.time().and_then(|t| super::partition::possible_legacy_hour(&t)) == Some(legacy)
+        {
+            return Ok(Some((p, r)));
+        }
+    }
+    Ok(None)
+}
+
 /// A record id for the API: base64url of `hour \t edge \t boot \t seq`, so any edge id or boot
 /// text survives a URL path.
 pub fn record_id(ts: &str, edge: &str, boot: &str, seq: i64) -> String {
     use base64::Engine;
-    let hour = ts.get(..13).unwrap_or("");
+    let parsed = crate::util::parse_stored_ts(ts)
+        .map(|t| super::partition::hour_key(&super::partition::hour_start(&t)));
+    let hour = parsed.as_deref().unwrap_or_else(|| ts.get(..13).unwrap_or(""));
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{hour}\t{edge}\t{boot}\t{seq}"))
 }
 
@@ -489,6 +531,21 @@ mod tests {
         let (h, e, b, s) = parse_record_id(&id).unwrap();
         assert_eq!(crate::util::ts(&h), "2026-11-13T10:00:00.000000Z");
         assert_eq!((e.as_str(), b.as_str(), s), ("e-01", "7f3a91", 1042));
+        for (ts, want_hour) in [
+            ("1969-12-31T23:59:59.500000Z", "1969-12-31T23:00:00.000000Z"),
+            ("-000001-12-31T23:59:59.500000Z", "-000001-12-31T23:00:00.000000Z"),
+            ("-001000-06-01T03:45:12.000000Z", "-001000-06-01T03:00:00.000000Z"),
+        ] {
+            let id = record_id(ts, "e-01", "7f3a91", 7);
+            let (h, e, b, s) = parse_record_id(&id).unwrap();
+            assert_eq!(crate::util::ts(&h), want_hour, "round-trip {ts}");
+            assert_eq!((e.as_str(), b.as_str(), s), ("e-01", "7f3a91", 7));
+            let rec = Rec {
+                ts: ts.into(),
+                ..Default::default()
+            };
+            assert_eq!(rec.time().map(|t| crate::util::ts(&t)).as_deref(), Some(ts));
+        }
         assert!(parse_record_id("!!").is_none());
         assert!(parse_record_id("").is_none());
         use base64::Engine;

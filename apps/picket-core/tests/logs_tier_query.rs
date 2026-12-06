@@ -711,3 +711,193 @@ async fn bundle_cold_share_waits_for_its_threshold_both_ways() {
     let rows: i64 = s.scalar_core("SELECT count(*) FROM cold_share_state").await;
     assert_eq!(rows, 0, "nothing held, nothing kept");
 }
+
+/// #130/#144: Offline-seeded schema-6 legacy neighbour (`1970-01-01T00.db`) alongside post-upgrade
+/// schema-7 (`1969-12-31T23.db`): `logs::query::search` globally orders rows across both
+/// partitions, paginates cleanly at `limit = 1` without skipping or duplicating, `totals` matches,
+/// `detail` loads each physical row's partition-local `attribution` and `would_blocks`, and
+/// `edges::grants::create` resolves a legacy-neighbour blocked record by its API record id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_schema6_legacy_neighbour_search_detail_and_grants() {
+    use picket_core::logs::query::{LogQuery, detail, search, totals};
+    use std::time::Duration as StdDuration;
+
+    let s = Setup::new(None).await;
+    let store = s.c.state.logs.writer().store().clone();
+    let h_23: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+    let h_00: Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+    let now: Timestamp = "1970-01-01T00:10:00Z".parse().unwrap();
+    let retention = StdDuration::from_secs(72 * 3600);
+    let boot = "boot-s6-adj";
+
+    // Seed `1970-01-01T00.db` as an offline schema-6 partition (`PRAGMA user_version = 6`, no
+    // `transition_only*` tables) containing pre-fix misfiled rows 2 and 1, with partition-local
+    // `attribution`, `would_blocks`, and a `block_id` on row 2 for grant lookup.
+    {
+        let p00 = store.open(&h_00, true).unwrap().unwrap();
+        p00.conn
+            .execute_batch(
+                "DROP TABLE transition_only;
+                 DROP TABLE transition_only_seen;
+                 DROP TABLE transition_only_totals;
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+    }
+    {
+        let p00 = store.open(&h_00, false).unwrap().unwrap();
+        assert_eq!(p00.schema_version, 6);
+        let reason_2 = json!({
+            "step": 2,
+            "bundle": "b1",
+            "key": "two.example",
+            "kind": "exact",
+            "stage": "query",
+            "block_id": "blk-legacy-2"
+        })
+        .to_string();
+        p00.conn
+            .execute(
+                "INSERT INTO events(
+                     edge_id, boot, seq, ts, listener, proto, client_ip, profile,
+                     qname, qtype, rcode, decision, reason_json, step, bundle, rule_key, match_kind, stage, block_id
+                 ) VALUES (?1, ?2, 2, '1969-12-31T23:59:59.500000Z', 'udp', 'udp', '192.0.2.10', 'p1',
+                           'two.example', 'A', 'NXDOMAIN', 'block', ?3, 2, 'b1', 'two.example', 'exact', 'query', 'blk-legacy-2')",
+                rusqlite::params![s.edge.id, boot, reason_2],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO attribution(edge_id, boot, seq, matches_json, status)
+                 VALUES (?1, ?2, 2, '{\"matches\":[],\"self_check\":\"ok\"}', 'complete')",
+                rusqlite::params![s.edge.id, boot],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO would_blocks(edge_id, boot, seq, bundle_id, head_id, key, stage, status)
+                 VALUES (?1, ?2, 2, 'trial-b', 'head-s6', 'two.example', 'query', 'complete')",
+                rusqlite::params![s.edge.id, boot],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO events(
+                     edge_id, boot, seq, ts, listener, proto, client_ip, profile,
+                     qname, qtype, rcode, decision
+                 ) VALUES (?1, ?2, 1, '1969-12-31T23:59:59.000000Z', 'udp', 'udp', '192.0.2.10', 'p1',
+                           'one.example', 'A', 'NOERROR', 'allow')",
+                rusqlite::params![s.edge.id, boot],
+            )
+            .unwrap();
+    }
+
+    // Seed post-upgrade schema-7 `1969-12-31T23.db` with corrected rows 4 and 3.
+    {
+        let p23 = store.open(&h_23, true).unwrap().unwrap();
+        assert_eq!(p23.schema_version, 7);
+        for (seq, ts_s, qname, decision) in [
+            (4i64, "1969-12-31T23:59:59.900000Z", "four.example", "block"),
+            (3, "1969-12-31T23:59:59.700000Z", "three.example", "allow"),
+        ] {
+            p23.conn
+                .execute(
+                    "INSERT INTO events(
+                         edge_id, boot, seq, ts, listener, proto, client_ip, profile,
+                         qname, qtype, rcode, decision
+                     ) VALUES (?1, ?2, ?3, ?4, 'udp', 'udp', '192.0.2.10', 'p1',
+                               ?5, 'A', 'NOERROR', ?6)",
+                    rusqlite::params![s.edge.id, boot, seq, ts_s, qname, decision],
+                )
+                .unwrap();
+        }
+    }
+
+    // Paginate with `limit = 1` across both schema-6 and schema-7 partitions -> must yield [4, 3, 2, 1].
+    let mut collected = Vec::new();
+    let mut cursor = None;
+    loop {
+        let q = LogQuery {
+            from: Some("1969-12-31T23:00:00Z".into()),
+            to: Some("1970-01-01T00:00:00Z".into()),
+            cursor,
+            limit: Some(1),
+            ..LogQuery::default()
+        };
+        let page = search(&store, &q, retention, now).unwrap();
+        collected.extend(page.items);
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    let seqs: Vec<i64> = collected.iter().map(|r| r.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![4, 3, 2, 1],
+        "global descending order across schema-6 and schema-7"
+    );
+    let tot = totals(
+        &store,
+        &LogQuery {
+            from: Some("1969-12-31T23:00:00Z".into()),
+            to: Some("1970-01-01T00:00:00Z".into()),
+            ..LogQuery::default()
+        },
+        retention,
+        now,
+    )
+    .unwrap();
+    assert_eq!(tot.total, 4);
+
+    // Every returned id resolves via `detail` against real `core.db`, including row 2's
+    // partition-local `attribution` and `would_blocks` in schema-6 `1970-01-01T00.db` and
+    // truncated-second row 1.
+    let mut id_of_row_2 = None;
+    for item in &collected {
+        let store_c = store.clone();
+        let id = item.id.clone();
+        let det =
+            s.c.state
+                .db
+                .read(move |conn| detail(&store_c, conn, &id))
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("detail failed for seq {}", item.seq));
+        assert_eq!(det.record.id, item.id);
+        assert_eq!(det.record.seq, item.seq);
+        assert_eq!(det.record.qname, item.qname);
+        if item.seq == 2 {
+            assert_eq!(
+                det.attribution.as_ref().map(|a| a.state.as_str()),
+                Some("complete"),
+                "legacy partition attribution loaded"
+            );
+            assert_eq!(det.would_blocks.len(), 1, "legacy partition would_blocks loaded");
+            assert_eq!(det.would_blocks[0].bundle, "trial-b");
+            id_of_row_2 = Some(item.id.clone());
+        }
+    }
+
+    // `edges::grants::create` also resolves row 2 from legacy `1970-01-01T00.db` using its API id.
+    let rec2_id = id_of_row_2.unwrap();
+    let res = picket_core::edges::grants::create(
+        &s.c.state,
+        &s.edge.id,
+        picket_core::edges::grants::GrantBody {
+            record: rec2_id,
+            duration_s: 300,
+            subdomains: false,
+        },
+    )
+    .await;
+    // The default Setup profile has `self_service = false`, which proves `grants::create`
+    // successfully loaded the physical record from `1970-01-01T00.db` and reached profile policy
+    // validation (instead of failing with `NotFound`).
+    match res {
+        Err(picket_core::error::CoreError::Forbidden(msg)) => {
+            assert!(msg.contains("self_service"), "unexpected forbidden: {msg}");
+        }
+        other => panic!("expected record load to succeed and hit profile self_service policy, got {other:?}"),
+    }
+}

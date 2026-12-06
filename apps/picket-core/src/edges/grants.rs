@@ -183,16 +183,10 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
     }
     let store = state.logs.writer().store().clone();
     let rec = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<crate::logs::record::Rec>> {
-        let Some(p) = store.open(&hour, false)? else {
-            return Ok(None);
-        };
-        Ok(crate::logs::record::load(
-            &p,
-            "WHERE e.edge_id = ?1 AND e.boot = ?2 AND e.seq = ?3",
-            &[&rec_edge, &boot, &seq],
-        )?
-        .into_iter()
-        .next())
+        Ok(
+            crate::logs::record::load_in_hour_or_legacy(&store, &hour, &rec_edge, &boot, seq)?
+                .map(|(_, r)| r),
+        )
     })
     .await
     .map_err(|e| CoreError::Other(anyhow::anyhow!("grant record task: {e}")))?
