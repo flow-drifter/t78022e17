@@ -329,12 +329,12 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v, saved);
       const key = listenerFollowKey(body.id ?? "");
-      followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
+      const followId = followConfigChange(key, saved ? "Listener saved" : "Listener created", statuses);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
       guard.allowNext();
@@ -393,9 +393,9 @@ function ListenerForm({ saved, startEdge, onSaved, onDeleted }: { saved?: Listen
         : "No edge runs it, so no device loses its answers.",
     none: "Nothing in the configuration depends on this listener.",
     run: () => {
-      followConfigChange(LISTENERS_FOLLOW, `Listener ${saved?.name || saved?.id} deleted`, statuses);
+      const followId = followConfigChange(LISTENERS_FOLLOW, `Listener ${saved?.name || saved?.id} deleted`, statuses);
       return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(LISTENERS_FOLLOW);
+        endFollow(LISTENERS_FOLLOW, followId);
         throw e;
       });
     },

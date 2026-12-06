@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { formatRelative } from "@/lib/format";
 import { ROLLOUT_REASON, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FOLLOW_MAX_MS, endFollow, startFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, dismissFollow, startFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "./follow";
 
 // Where a change is on its way to the edges (DESIGN §6.4), as core states it (API-NEEDS A-3): each
 // edge's status carries its rollout items (published, applied, state and why not), the same items
@@ -257,13 +257,13 @@ export function ConfigRollout({ followKey, title = "Delivery to edges" }: { foll
   const now = noDelivery || (!follow.pendingWrite && rolloutSettled(list));
   if (reset || now !== track.settled) setTrack({ followId, settled: now });
   const applied = appliedStage(list);
-  const published = list.filter((e) => e.state === "applied" || e.state === "pending").length;
+  const published = list.filter((e) => e.state === "applied" || e.state === "pending" || e.state === "failed").length;
   const stages: Stage[] = [{ id: "saved", state: "done", detail: follow.what }, publishedStage(list, published), applied];
   return (
     <section className="space-y-3 rounded-lg border bg-card p-4" data-slot="config-rollout" aria-label={title}>
       <div className="flex items-start justify-between gap-2">
         <h2 className="text-section font-semibold">{title}</h2>
-        <Button type="button" variant="ghost" size="sm" onClick={() => endFollow(followKey, follow.id)}>
+        <Button type="button" variant="ghost" size="sm" onClick={() => dismissFollow(followKey, follow.id)}>
           Dismiss
         </Button>
       </div>

@@ -404,9 +404,26 @@ export function BundleDelivery({
   const settledBuild = built.state === "done";
   const expectsBuild = follow?.effects ? follow.effects.builds.includes(id) : true;
   const effectEdges = follow?.effects?.edges ?? [];
-  const edgeConfigSettled =
-    effectEdges.length === 0 ||
-    rolloutSettled(configRollout(statuses, follow, clock.late).filter((e) => effectEdges.includes(e.edge)));
+  const edgeOnlyFollow =
+    follow !== null &&
+    !follow.pendingWrite &&
+    follow.effects !== undefined &&
+    !follow.effects.none &&
+    !expectsBuild &&
+    effectEdges.length > 0;
+  const configRolloutByEdge = new Map(
+    effectEdges.length > 0
+      ? configRollout(statuses, follow, clock.late)
+          .filter((e) => effectEdges.includes(e.edge))
+          .map((e) => [e.edge, e] as const)
+      : [],
+  );
+  const configEdges = effectEdges.map(
+    (edgeId) => configRolloutByEdge.get(edgeId) ?? { edge: edgeId, name: edgeId, state: "unconfirmed" as const, reason: "Reading its status…" },
+  );
+  const configByEdge = new Map(configEdges.map((e) => [e.edge, e] as const));
+  const configPublished = configEdges.filter((e) => e.state === "applied" || e.state === "pending" || e.state === "failed").length;
+  const edgeConfigSettled = effectEdges.length === 0 || rolloutSettled(configEdges);
   const bundleEdgesSettled =
     !delivered || (total === 0 ? edgeConfigSettled : publishedTo === total && rolloutSettled(edges));
   // The followed change is through when core says it has nothing to deliver, once edge-only
@@ -422,14 +439,25 @@ export function BundleDelivery({
   if (reset || nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt) {
     setTrack({ followId, settled: nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
   }
+  const showEdgeStages = delivered || edgeOnlyFollow;
+  const visibleEdges = edgeOnlyFollow
+    ? [...edges.map((e) => configByEdge.get(e.edge) ?? e), ...configEdges.filter((e) => !edges.some((b) => b.edge === e.edge))]
+    : edges;
   const stages: Stage[] = [
     { id: "saved", state: "done", detail: `${(bundle.feeds ?? []).length} ${(bundle.feeds ?? []).length === 1 ? "feed" : "feeds"}` },
     built,
-    ...(delivered
-      ? [
-          settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? "Waiting for the build" : "No edge uses it" } as Stage),
-          settledBuild && publishedTo === total ? appliedStage(edges) : ({ id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" } as Stage),
-        ]
+    ...(showEdgeStages
+      ? edgeOnlyFollow
+        ? [
+            publishedStage(configEdges, configPublished),
+            configPublished === configEdges.length
+              ? appliedStage(configEdges)
+              : ({ id: "applied", state: "waiting", detail: "After it is published" } as Stage),
+          ]
+        : [
+            settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? "Waiting for the build" : "No edge uses it" } as Stage),
+            settledBuild && publishedTo === total ? appliedStage(edges) : ({ id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" } as Stage),
+          ]
       : []),
   ];
   return (
@@ -463,12 +491,12 @@ export function BundleDelivery({
             actions={<SafeText multiline className="block w-full font-mono text-small">{d.error}</SafeText>}
           />
         )}
-        {delivered && (
+        {showEdgeStages && (
           <>
-            <EdgeRolloutList edges={edges} />
-            {statuses.edges && statuses.edges.length > total && (
+            <EdgeRolloutList edges={visibleEdges} />
+            {statuses.edges && statuses.edges.length > visibleEdges.length && (
               <Explain>
-                {statuses.edges.length - total} of {statuses.edges.length} edges serve no profile that uses this bundle, so they do not receive it.
+                {statuses.edges.length - visibleEdges.length} of {statuses.edges.length} edges serve no profile that uses this bundle, so they do not receive it.
               </Explain>
             )}
           </>

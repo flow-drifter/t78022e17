@@ -3338,6 +3338,370 @@ async fn first_build_failure_alert_and_subsequent_failure_distinguish_previous_v
     assert_eq!(ref2["details"]["has_published_version"], json!(false));
 }
 
+/// Regression for Blocker (2): holding completion of a `1 MiB` tier proposal while saving `2 MiB`
+/// then `1 MiB` three minutes later (and also repeating `2 MiB -> 1 MiB` at equal frozen timestamps
+/// across a restart) must never apply the older report or replay window to the newer registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_tier_proposal_owns_start_completion_and_release_across_equal_timestamps_and_restart() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n||b.example^\n").await;
+    idle(&c).await;
+
+    let body_mib = |mib: u32| {
+        json!({
+            "id": "b-prop",
+            "name": "Prop",
+            "purpose": "block",
+            "hot_max_mib": mib,
+            "feeds": [{"feed": "f", "tier": "auto"}],
+        })
+    };
+
+    // 1. Pause completion of the first `1 MiB` dry run at T0.
+    let (at_store_tx, at_store_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_store_tx, release_store_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_dry_run_store(Box::pin(async move {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = at_store_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = release_store_rx.await;
+    }));
+
+    let create1 = ui(&c, Method::POST, "/bundles")
+        .json(&body_mib(1))
+        .send()
+        .await
+        .unwrap();
+    assert!(create1.status().is_success());
+    let out1: serde_json::Value = create1.json().await.unwrap();
+    let hash_1mib = out1["effects"]["build_definitions"]["b-prop"]
+        .as_str()
+        .expect("1mib hash")
+        .to_string();
+
+    tokio::time::timeout(common::wait::LIMIT, at_store_rx)
+        .await
+        .expect("first 1 MiB dry run paused before storing completion")
+        .unwrap();
+    let (_, st_t0) = get(&c, "/bundles/b-prop/status").await;
+    let t0_started = st_t0["dry_run"]["started_at"]
+        .as_str()
+        .expect("T0 started_at")
+        .to_string();
+    let t0_window_to = st_t0["dry_run"]["window_to"]
+        .as_str()
+        .expect("T0 window_to")
+        .to_string();
+
+    // 2. Save 2 MiB at +1 min, then save 1 MiB again at +3 min while DryRunJob #1 is still held.
+    time.advance(std::time::Duration::from_secs(60));
+    let put_2 = ui(&c, Method::PUT, "/bundles/b-prop")
+        .json(&body_mib(2))
+        .send()
+        .await
+        .unwrap();
+    assert!(put_2.status().is_success());
+    common::wait::Signals::of(&c.state)
+        .until("2 MiB proposal registered", || async {
+            let (code, st) = get(&c, "/bundles/b-prop/status").await;
+            code == reqwest::StatusCode::OK && st["dry_run"]["proposed"]["hot_max_mib"] == json!(2)
+        })
+        .await;
+
+    time.advance(std::time::Duration::from_secs(120));
+    let put_1_again = ui(&c, Method::PUT, "/bundles/b-prop")
+        .json(&body_mib(1))
+        .send()
+        .await
+        .unwrap();
+    assert!(put_1_again.status().is_success());
+    common::wait::Signals::of(&c.state)
+        .until("newer 1 MiB registration recorded at T+3m", || async {
+            let (code, st) = get(&c, "/bundles/b-prop/status").await;
+            code == reqwest::StatusCode::OK
+                && st["dry_run"]["status"] == "running"
+                && st["dry_run"]["proposed"]["hot_max_mib"] == json!(1)
+                && st["dry_run"]["started_at"].as_str() != Some(t0_started.as_str())
+        })
+        .await;
+    let (_, st_t3_reg) = get(&c, "/bundles/b-prop/status").await;
+    let t3_started = st_t3_reg["dry_run"]["started_at"]
+        .as_str()
+        .expect("T3 started_at")
+        .to_string();
+    assert!(
+        t3_started > t0_started,
+        "newer registration ({t3_started}) must be strictly after T0 ({t0_started})"
+    );
+
+    // 3. Release old DryRunJob #1 (from T0): its stale completion must be rejected while the
+    //    newer T+3m registration runs its own replay window and releases 1 MiB.
+    release_store_tx.send(()).unwrap();
+    common::wait::Signals::of(&c.state)
+        .until("newer 1 MiB dry run and build complete", || async {
+            let (code, st) = get(&c, "/bundles/b-prop/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && st["built_definition_hash"].as_str() == Some(hash_1mib.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c).await;
+
+    let (_, st_done) = get(&c, "/bundles/b-prop/status").await;
+    assert_eq!(
+        st_done["dry_run"]["started_at"].as_str(),
+        Some(t3_started.as_str()),
+        "old T0 report must not overwrite newer T3 started_at: {st_done}"
+    );
+    assert_ne!(
+        st_done["dry_run"]["window_to"].as_str(),
+        Some(t0_window_to.as_str()),
+        "old T0 replay window must not be applied to newer T3 registration: {st_done}"
+    );
+    assert!(
+        st_done["dry_run"]["window_to"].as_str().expect("window_to") >= t3_started.as_str(),
+        "newer replay window must reflect T3, not T0: {st_done}"
+    );
+    assert!(
+        st_done["dry_run"]["detail"].get("_picket_owner").is_none(),
+        "internal ownership metadata must never leak into API response: {st_done}"
+    );
+
+    // 4. Equal timestamps (clock frozen!) + restart: saving `2 MiB -> 1 MiB` while dry runs are
+    //    paused invalidates the previous equal-timestamp report durably across restart and mints a
+    //    distinct durable ownership token on recomputation.
+    let old_detail_raw: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = 'b-prop'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    c.state.compiler.set_dry_runs_paused(true);
+    assert!(
+        ui(&c, Method::PUT, "/bundles/b-prop")
+            .json(&body_mib(2))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        ui(&c, Method::PUT, "/bundles/b-prop")
+            .json(&body_mib(1))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    idle(&c).await;
+    let (_, st_invalidated) = get(&c, "/bundles/b-prop/status").await;
+    assert!(
+        st_invalidated["dry_run"].is_null(),
+        "equal-timestamp 2 MiB -> 1 MiB must invalidate older 1 MiB dry_run: {st_invalidated}"
+    );
+    let due_before_restart =
+        picket_core::compiler::tier::dry_runs_due(&picket_core::compiler::BuildCx::of(&c.state))
+            .await
+            .unwrap();
+    assert!(
+        due_before_restart.iter().any(|s| s.id == "b-prop"),
+        "repeated equal-timestamp proposal must be due"
+    );
+
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+
+    // Restart at the EXACT same frozen clock timestamp: recomputes with a new ownership token.
+    let c2 = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    settled(&c2).await;
+    common::wait::Signals::of(&c2.state)
+        .until("restarted equal-timestamp 1 MiB dry run completes", || async {
+            let (code, st) = get(&c2, "/bundles/b-prop/status").await;
+            code == reqwest::StatusCode::OK && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c2).await;
+    let new_detail_raw: String = c2
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = 'b-prop'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        new_detail_raw, old_detail_raw,
+        "newer registration at equal timestamp across restart must persist distinct durable ownership"
+    );
+}
+
+/// Regression for Blocker (3): predecessor-compatible recovery with a recreated bundle, a
+/// completed previous `tier_dry_runs` row lacking ownership proof, and no `bundle_builds` row
+/// must NOT inherit the old start/release, must recompute a fresh dry run, and must persist
+/// durable ownership that survives subsequent restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn predecessor_recovery_without_build_row_recomputes_dry_run_instead_of_inheriting_old_start() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n||b.example^\n").await;
+    idle(&c).await;
+
+    let cold_body = json!({
+        "id": "b-rec",
+        "name": "Recover",
+        "purpose": "block",
+        "feeds": [{"feed": "f", "tier": "cold"}],
+    });
+    let create = ui(&c, Method::POST, "/bundles")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(create.status().is_success());
+    let out: serde_json::Value = create.json().await.unwrap();
+    let hash_cold = out["effects"]["build_definitions"]["b-rec"]
+        .as_str()
+        .expect("cold hash")
+        .to_string();
+    common::wait::Signals::of(&c.state)
+        .until("initial b-rec cold build and dry run done", || async {
+            let (code, st) = get(&c, "/bundles/b-rec/status").await;
+            code == reqwest::StatusCode::OK
+                && st["built_definition_hash"].as_str() == Some(hash_cold.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c).await;
+
+    // Snapshot and mutate SQLite into the exact Blocker (3) predecessor recovery state:
+    // recreated bundle incarnation, NO `bundle_builds` row, and an old completed `tier_dry_runs`
+    // row carrying predecessor detail JSON (no `_picket_owner`).
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+
+    let old_ts = "2026-11-10T00:00:00Z";
+    {
+        let conn = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+        conn.execute("DELETE FROM bundle_builds WHERE bundle_id = 'b-rec'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE bundles SET incarnation = incarnation + 777 WHERE id = 'b-rec'",
+            [],
+        )
+        .unwrap();
+        let prop: String = conn
+            .query_row(
+                "SELECT proposed_json FROM tier_dry_runs WHERE bundle_id = 'b-rec'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE tier_dry_runs
+             SET status = 'done', started_at = ?1, finished_at = ?1,
+                 detail_json = '{\"by_tier\":{},\"top_cold_keys\":[]}',
+                 released_json = ?2
+             WHERE bundle_id = 'b-rec'",
+            rusqlite::params![old_ts, prop],
+        )
+        .unwrap();
+        // Verify direct read/release paths reject the ambiguous predecessor row before startup too.
+        let inc2 = picket_core::compiler::store::incarnation(&conn, "b-rec")
+            .unwrap()
+            .expect("inc2");
+        assert!(
+            picket_core::compiler::tier::last_dry_run_for(&conn, "b-rec", inc2)
+                .unwrap()
+                .is_none()
+        );
+        let model = picket_core::config::store::load_model(&conn).unwrap();
+        let spec = picket_core::compiler::spec::Spec::of(&model.bundles["b-rec"], &model);
+        let (eff, rel) =
+            picket_core::compiler::tier::effective_in_for(&conn, &spec, time.now(), Some(inc2)).unwrap();
+        assert_ne!(
+            eff.def_hash, spec.def_hash,
+            "must hold hot on ambiguous predecessor row"
+        );
+        assert!(!rel);
+    }
+
+    time.advance(std::time::Duration::from_secs(300));
+    let c2 = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    settled(&c2).await;
+    common::wait::Signals::of(&c2.state)
+        .until("recomputed b-rec dry run and cold release complete", || async {
+            let (code, st) = get(&c2, "/bundles/b-rec/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && st["built_definition_hash"].as_str() == Some(hash_cold.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c2).await;
+
+    let (_, st_rec) = get(&c2, "/bundles/b-rec/status").await;
+    let rec_started = st_rec["dry_run"]["started_at"]
+        .as_str()
+        .expect("recomputed started_at");
+    let rec_finished = st_rec["dry_run"]["finished_at"]
+        .as_str()
+        .expect("recomputed finished_at");
+    assert_ne!(
+        rec_started, old_ts,
+        "recovered bundle must NOT inherit predecessor started_at: {st_rec}"
+    );
+    assert_ne!(
+        rec_finished, old_ts,
+        "recovered bundle must NOT inherit predecessor finished_at: {st_rec}"
+    );
+    assert!(
+        rec_started > old_ts,
+        "recomputed started_at ({rec_started}) must be strictly newer than predecessor ({old_ts})"
+    );
+}
+
 fn request_bundle(c: &Core, bundle: &str, reason: &str, force: bool) {
     c.state.compiler.request(
         &picket_core::compiler::BuildCx::of(&c.state),

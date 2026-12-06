@@ -586,7 +586,7 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
     none: "Nothing uses it, so nothing changes for any device or lookup.",
     fixed: id === SYSTEM_GROUP ? "built in" : undefined,
     run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
+      const followId = followConfigChange(UPSTREAMS_FOLLOW, `Upstream group ${name} deleted`, edges);
       return remove.mutateAsync(id).then(
         async (outcome) => {
           // Its preset's members went with it.
@@ -594,7 +594,7 @@ function useGroupDelete(saved: UpstreamGroupDef | undefined, hasPreset: boolean,
           return outcome;
         },
         (e: unknown) => {
-          endFollow(UPSTREAMS_FOLLOW);
+          endFollow(UPSTREAMS_FOLLOW, followId);
           throw e;
         },
       );
@@ -678,12 +678,12 @@ export function GroupForm({
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v);
       const key = groupFollowKey(v.id);
-      followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
+      const followId = followConfigChange(key, saved ? "Upstream group saved" : "Upstream group created", edges);
       let entity: UpstreamGroupDef;
       try {
         entity = saved ? await updateGroup(save.mutateAsync, v.id, body, base ?? view, overwrite) : await createGroup(save.mutateAsync, body);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
       // The group's members are upstreams too: they come and go with its preset and `exclude`.

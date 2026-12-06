@@ -362,13 +362,19 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             let existing = store::build_state(tx, &b)?;
             let existed = existing.is_some();
             let mut cur_state = existing.unwrap_or_default();
-            let _ = store::reset_if_stale_incarnation(&mut cur_state, incarnation, existed);
+            let reset = store::reset_if_stale_incarnation(&mut cur_state, incarnation, existed);
+            if reset {
+                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&b])?;
+            } else if !existed {
+                super::tier::purge_unowned_row(tx, &b, incarnation)?;
+            }
             let mut next_state = st.clone();
             next_state.incarnation = Some(incarnation);
             next_state.attempt = cur_state.attempt.saturating_add(1);
             next_state.attempt_definition_hash = Some(def_hash.clone());
             next_state.attempt_saved_definition_hash = Some(saved_def_hash.clone());
             next_state.config_seq = cur_state.config_seq;
+            next_state.tier_proposal_seq = cur_state.tier_proposal_seq;
             next_state.attempt_config_seq = cur_state.attempt_config_seq.max(observed_config_seq);
             next_state.built_config_seq = if def_hash == saved_def_hash {
                 cur_state.built_config_seq.max(observed_config_seq)

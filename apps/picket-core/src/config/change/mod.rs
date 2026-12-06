@@ -734,14 +734,21 @@ fn apply_kind<H: Handler>(
         let spec = crate::compiler::spec::Spec::of(def, &after);
         builds.push(bundle_id.to_string());
         build_definitions.insert(bundle_id.to_string(), spec.def_hash);
-        if stamp_revisions
-            && let Some((inc, seq)) = crate::compiler::store::record_config_change(tx, bundle_id)
-                .map_err(|e| CoreError::Other(e.into()))?
-        {
-            build_revisions.insert(
-                bundle_id.to_string(),
-                crate::compiler::store::format_request_id(inc, seq),
-            );
+        if stamp_revisions {
+            let tier_changed = def.purpose == crate::config::model::BundlePurpose::Block
+                && before
+                    .bundles
+                    .get(bundle_id)
+                    .is_none_or(|old| !crate::compiler::tier::same_proposal(old, def));
+            if let Some((inc, seq)) =
+                crate::compiler::store::record_config_change_with_tier(tx, bundle_id, tier_changed)
+                    .map_err(|e| CoreError::Other(e.into()))?
+            {
+                build_revisions.insert(
+                    bundle_id.to_string(),
+                    crate::compiler::store::format_request_id(inc, seq),
+                );
+            }
         }
     }
     let build_delta = Some(BuildDelta {

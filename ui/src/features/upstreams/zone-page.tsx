@@ -66,11 +66,11 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
     save: async (v, { overwrite, base }) => {
       const body: ForwardZoneDef = { ...(saved ?? {}), id: saved?.id ?? v.id, zone: v.zone.trim(), group: v.group, fallback: v.fallback };
       const key = zoneFollowKey(body.id ?? "");
-      followConfigChange(key, saved ? "Forward zone saved" : "Forward zone created", edges);
+      const followId = followConfigChange(key, saved ? "Forward zone saved" : "Forward zone created", edges);
       try {
         await save.mutateAsync(saved ? { id: saved.id ?? "", body, base: overwrite ? undefined : base } : { body });
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
       guard.allowNext();
@@ -87,9 +87,9 @@ function ZoneForm({ saved, onSaved, onDeleted }: { saved?: ForwardZoneDef; onSav
     effect: "Names in the zone are resolved like any other name again.",
     none: "No profile lists it, so it routes nothing and nothing changes for any device.",
     run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Forward zone ${saved?.zone || saved?.id} deleted`, edges);
+      const followId = followConfigChange(UPSTREAMS_FOLLOW, `Forward zone ${saved?.zone || saved?.id} deleted`, edges);
       return remove.mutateAsync(saved?.id ?? "").catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW);
+        endFollow(UPSTREAMS_FOLLOW, followId);
         throw e;
       });
     },

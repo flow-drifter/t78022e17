@@ -112,6 +112,11 @@ pub struct BuildState {
     /// build whose effective definition matched the saved originating definition (not bumped while
     /// a tiering dry-run hold builds an older split).
     pub built_config_seq: u64,
+    /// Monotonic per-incarnation sequence bumped atomically in SQLite whenever a configuration
+    /// save changes a block bundle's tiering proposal (`hot_max_mib` or feed tiers), distinguishing
+    /// repeated equal proposals (e.g. `1 MiB -> 2 MiB -> 1 MiB`) even at equal timestamps and
+    /// across restarts.
+    pub tier_proposal_seq: u64,
 }
 
 /// Follow-up work discovered inside a completed build attempt's transaction.
@@ -357,6 +362,8 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
         if reset {
             tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        } else {
+            super::tier::purge_unowned_row(tx, bundle, inc)?;
         }
     }
     if reset {
@@ -385,6 +392,16 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
 /// When taking over a stale or absent `bundle_builds` row for a new incarnation, also clears any
 /// unretired shard bookkeeping (`bundle_shards`, `bundle_ip_shards`) in the same transaction.
 pub fn record_config_change(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
+    record_config_change_with_tier(tx, bundle, false)
+}
+
+/// [`record_config_change`] that also bumps `tier_proposal_seq` atomically when a block bundle's
+/// tiering proposal changed in the same save transaction.
+pub fn record_config_change_with_tier(
+    tx: &Transaction<'_>,
+    bundle: &str,
+    tier_proposal_changed: bool,
+) -> rusqlite::Result<Option<(i64, u64)>> {
     let Some(inc) = incarnation(tx, bundle)? else {
         return Ok(None);
     };
@@ -393,6 +410,9 @@ pub fn record_config_change(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     let mut st = existing.unwrap_or_default();
     let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
     st.config_seq = st.config_seq.saturating_add(1);
+    if tier_proposal_changed {
+        st.tier_proposal_seq = st.tier_proposal_seq.saturating_add(1);
+    }
     let seq = st.config_seq;
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     if reset || is_new_row {
@@ -400,6 +420,8 @@ pub fn record_config_change(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
         if reset {
             tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        } else {
+            super::tier::purge_unowned_row(tx, bundle, inc)?;
         }
     }
     if reset {
@@ -481,6 +503,8 @@ pub fn record_failure_attempt(
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
         if reset {
             tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        } else if let Some(inc) = current_inc {
+            super::tier::purge_unowned_row(tx, bundle, inc)?;
         }
     }
     if reset {

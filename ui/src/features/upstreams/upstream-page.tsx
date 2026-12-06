@@ -435,9 +435,9 @@ function useUpstreamDelete(saved: UpstreamDef | undefined, onDeleted: () => void
     effect: "No query is sent to it any more.",
     none: "No upstream group lists it, so nothing changes for any device.",
     run: () => {
-      followConfigChange(UPSTREAMS_FOLLOW, `Upstream ${name} deleted`, edges);
+      const followId = followConfigChange(UPSTREAMS_FOLLOW, `Upstream ${name} deleted`, edges);
       return remove.mutateAsync(id).catch((e: unknown) => {
-        endFollow(UPSTREAMS_FOLLOW);
+        endFollow(UPSTREAMS_FOLLOW, followId);
         throw e;
       });
     },
@@ -465,12 +465,12 @@ function UpstreamForm({ saved, view, onSaved, onDeleted }: { saved?: UpstreamDef
     save: async (v, { overwrite, base }) => {
       const body = bodyOf(v, source);
       const key = upstreamFollowKey(v.id);
-      followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
+      const followId = followConfigChange(key, saved ? "Upstream saved" : "Upstream created", edges);
       try {
         const outcome = saved ? await updateUpstream(save.mutateAsync, v.id, body, base ?? view, overwrite) : await save.mutateAsync({ body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
       guard.allowNext();

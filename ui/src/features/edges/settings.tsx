@@ -300,12 +300,12 @@ export function EdgeSettings({ edge, status, statusLoading, active, guard, onDel
     validate: (v) => validateEdge(v, id, listeners.data),
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
-      followConfigChange(key, "Edge settings saved", statuses);
+      const followId = followConfigChange(key, "Edge settings saved", statuses);
       try {
         const outcome = await save.mutateAsync({ body: bodyOf(v, edge), base: overwrite ? undefined : base });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
     },

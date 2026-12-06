@@ -1,11 +1,12 @@
-import { act, fireEvent, renderHook, screen } from "@testing-library/react";
+import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
-import { mockApi } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
-import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, dismissFollow, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { bundleRollout, configBaseline, configRollout, edgeVersions, followConfigChange, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
 // from core's statuses, and how long a page keeps asking.
@@ -282,6 +283,271 @@ describe("following a change", () => {
       endFollow("profile:kids", failedWriteId);
     });
     expect(here.result.current).toMatchObject({ id: newerWriteId, what: "Newer write" });
+  });
+
+  it("preserves the latest successful save on competing failure across reserveFollow, pendingWrite, and followConfigChange in both completion orders", () => {
+    const empty = statuses({});
+    const effA = { builds: ["b-ads"], build_revisions: { "b-ads": "1:2" }, edges: ["e1"], none: false };
+    const effB = { builds: [], edges: ["e2"], none: false };
+
+    // 1. reserveFollow: forward (A succeeds, then B fails) AND reverse (B fails, then A succeeds).
+    {
+      const key = "settings:default-profile";
+      const here = renderHook(() => useFollow(key));
+      let a = 0;
+      let b = 0;
+      act(() => {
+        a = reserveFollow(key);
+        b = reserveFollow(key);
+        startFollow(key, { what: "Save A", since: SAVED }, a);
+      });
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A" });
+      act(() => endFollow(key, b));
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A" });
+
+      act(() => {
+        clearFollows();
+        a = reserveFollow(key);
+        b = reserveFollow(key);
+        endFollow(key, b);
+      });
+      expect(here.result.current).toBeNull();
+      act(() => {
+        startFollow(key, { what: "Save A", since: SAVED + 1_000 }, a);
+      });
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A" });
+
+      // Reverse success (B succeeds first, then stale A succeeds late): B stays displayed.
+      act(() => {
+        clearFollows();
+        a = reserveFollow(key);
+        b = reserveFollow(key);
+        startFollow(key, { what: "Save B", since: SAVED + 2_000 }, b);
+        startFollow(key, { what: "Save A", since: SAVED + 1_000 }, a);
+      });
+      expect(here.result.current).toMatchObject({ id: b, what: "Save B" });
+
+      // Prior displayed + A succeeds + B fails -> promotes from Prior to A (both orders).
+      let prior = 0;
+      act(() => {
+        clearFollows();
+        prior = startFollow(key, { what: "Prior", since: SAVED });
+        a = reserveFollow(key);
+        b = reserveFollow(key);
+        startFollow(key, { what: "Save A", since: SAVED + 1_000 }, a);
+      });
+      expect(here.result.current).toMatchObject({ id: prior, what: "Prior" });
+      act(() => endFollow(key, b));
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A" });
+    }
+
+    // 2. pendingWrite: true (e.g. bundle Settings): preserves pending UI while A is still in flight
+    //    and preserves A's committed effects when B fails (in both completion orders).
+    {
+      const key = "bundle:b-ads";
+      const here = renderHook(() => useFollow(key));
+      let a = 0;
+      let b = 0;
+      // Forward: A commits effects while B is still pending, then B fails -> A preserved.
+      act(() => {
+        a = followConfigChange(key, "Save A", empty, { pendingWrite: true });
+        b = followConfigChange(key, "Save B", empty, { pendingWrite: true });
+      });
+      expect(here.result.current).toMatchObject({ id: b, what: "Save B", pendingWrite: true });
+      act(() => followEffects(key, effA, a));
+      expect(here.result.current).toMatchObject({ id: b, what: "Save B", pendingWrite: true });
+      act(() => endFollow(key, b));
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A", pendingWrite: false, effects: effA });
+
+      // Reverse: B fails while A is still pending -> A stays pendingWrite: true, then commits effects.
+      act(() => {
+        clearFollows();
+        a = followConfigChange(key, "Save A", empty, { pendingWrite: true });
+        b = followConfigChange(key, "Save B", empty, { pendingWrite: true });
+        endFollow(key, b);
+      });
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A", pendingWrite: true });
+      act(() => followEffects(key, effA, a));
+      expect(here.result.current).toMatchObject({ id: a, what: "Save A", pendingWrite: false, effects: effA });
+    }
+
+    // 3. Pre-started followConfigChange (non-pendingWrite, e.g. edges/listeners/upstreams):
+    //    forward & reverse failure preserves A, and dismissFollow clears superseded history without
+    //    cancelling a newer reservation.
+    {
+      const key = "edge:edge-1";
+      const here = renderHook(() => useFollow(key));
+      let a = 0;
+      let b = 0;
+      act(() => {
+        a = followConfigChange(key, "Edge save A", empty);
+        b = followConfigChange(key, "Edge save B", empty);
+        followEffects(key, effA, a);
+        endFollow(key, b);
+      });
+      expect(here.result.current).toMatchObject({ id: a, what: "Edge save A", effects: effA });
+
+      act(() => {
+        clearFollows();
+        a = followConfigChange(key, "Edge save A", empty);
+        b = followConfigChange(key, "Edge save B", empty);
+        endFollow(key, b);
+        followEffects(key, effA, a);
+      });
+      expect(here.result.current).toMatchObject({ id: a, what: "Edge save A", effects: effA });
+
+      // Dismissing a newer unconfirmed follow clears older superseded history without cancelling a newer reservation.
+      let c = 0;
+      act(() => {
+        clearFollows();
+        a = followConfigChange(key, "Historical A", empty);
+        b = followConfigChange(key, "Displayed B", empty);
+        c = reserveFollow(key);
+        dismissFollow(key, b);
+      });
+      expect(here.result.current).toBeNull();
+      act(() => {
+        startFollow(key, { what: "Newer C", since: SAVED + 5_000, effects: effB }, c);
+      });
+      expect(here.result.current).toMatchObject({ id: c, what: "Newer C", effects: effB });
+    }
+  });
+
+  it("preserves a successful default-profile save when a competing save submitted after navigating away and back fails 503", async () => {
+    const T = { timeout: 5_000 };
+    clearFollows();
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseSettingsView = base["/settings"] as { settings: Record<string, unknown> };
+    let settingsDoc: Record<string, unknown> = { ...baseSettingsView.settings };
+    let writeCount = 0;
+    let finishA!: () => void;
+    let finishB!: () => void;
+    const gateA = new Promise<void>((r) => (finishA = r));
+    const gateB = new Promise<void>((r) => (finishB = r));
+    mockApi([
+      { method: "GET", path: "/settings", pure: true, body: () => ({ ...baseSettingsView, settings: settingsDoc }) },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: async (c: Call) => {
+          writeCount += 1;
+          const n = writeCount;
+          if (n === 1) {
+            await gateA;
+            settingsDoc = { ...settingsDoc, ...(c.body as Record<string, unknown>) };
+            return { ...baseSettingsView, settings: settingsDoc };
+          }
+          await gateB;
+          return reply(503, { error: { code: "unavailable", message: "core busy on save B" } });
+        },
+      },
+    ]);
+
+    const { router, unmount } = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+
+    // Submit save A (in flight).
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await user.click(screen.getByRole("button", { name: "Save default profile" }));
+    await waitFor(() => expect(writeCount).toBe(1), T);
+
+    // Navigate away and back while save A is still in flight, then submit competing save B.
+    // Save B reserves ownership immediately and queues behind save A in `serialised("settings")`.
+    await act(async () => {
+      await router.navigate({ to: "/alerts" });
+    });
+    await act(async () => {
+      await router.navigate({ to: "/devices", search: { tab: "clients" } });
+    });
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await user.click(screen.getByRole("button", { name: "Save default profile" }));
+    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent("Saving the default profile…"), T);
+
+    // Save A succeeds 200 -> queued save B runs and fails 503.
+    await act(async () => finishA());
+    await waitFor(() => expect(writeCount).toBe(2), T);
+    await act(async () => finishB());
+
+    expect(await screen.findByText("The default profile was not saved", undefined, T)).toBeInTheDocument();
+    // Save A already updated settings to null (matching the draft), so DefaultProfile immediately
+    // renders its ConfigRollout region preserving Save A's follow despite Save B's 503 failure.
+    const region = await screen.findByRole("region", { name: "The default profile's way to the edges" }, T);
+    expect(region).toHaveTextContent("Default profile saved");
+    unmount();
+  });
+
+  it("preserves a successful clients:list write when a concurrent write on the same follow key fails in either order (forward and reverse)", async () => {
+    const T = { timeout: 5_000 };
+    const tablet = { name: "tablet", macs: ["aa:bb:cc:dd:ee:01"], source_ips: [], profile: "default", tags: [], position: 0 };
+    const lan = { name: "lan", macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [], position: 1 };
+    for (const order of ["delete-then-order", "order-then-delete"] as const) {
+      clearFollows();
+      const user = userEvent.setup();
+      let deleteStarted = 0;
+      let orderStarted = 0;
+      let finishDelete!: () => void;
+      let finishOrder!: () => void;
+      const gateDelete = new Promise<void>((r) => (finishDelete = r));
+      const gateOrder = new Promise<void>((r) => (finishOrder = r));
+      mockApi([
+        { method: "GET", path: "/clients", pure: true, body: { items: [tablet, lan], next_cursor: null } },
+        { method: "GET", path: "/clients/tablet", pure: true, body: tablet },
+        {
+          method: "DELETE",
+          path: "/clients/tablet",
+          refuses: true,
+          body: async () => {
+            deleteStarted += 1;
+            await gateDelete;
+            return reply(200, { id: "tablet", entity: null, warnings: [] });
+          },
+        },
+        {
+          method: "PUT",
+          path: "/clients/order",
+          refuses: true,
+          body: async () => {
+            orderStarted += 1;
+            await gateOrder;
+            return reply(503, { error: { code: "unavailable", message: "order failed 503" } });
+          },
+        },
+      ]);
+
+      // Start write A (delete client `tablet` -> follows `clients:list`, serialised on `clients:tablet`).
+      const { router, unmount } = renderApp("/clients/tablet");
+      await screen.findByRole("form", { name: "Edit client" }, T);
+      await user.click(screen.getByRole("button", { name: "Delete client" }));
+      const dialog = await screen.findByRole("alertdialog", undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Delete client" }));
+      await waitFor(() => expect(deleteStarted).toBe(1), T);
+
+      // Navigate to /devices?tab=clients while delete A is still in flight and start write B
+      // (`PUT /clients/order` -> also follows `clients:list`, runs concurrently with delete A).
+      await act(async () => {
+        await router.navigate({ to: "/devices", search: { tab: "clients" } });
+      });
+      const table = await screen.findByRole("table", { name: "Clients" }, T);
+      await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+      await waitFor(() => expect(orderStarted).toBe(1), T);
+
+      if (order === "delete-then-order") {
+        await act(async () => finishDelete());
+        await act(async () => finishOrder());
+      } else {
+        await act(async () => finishOrder());
+        await act(async () => finishDelete());
+      }
+
+      const region = await screen.findByRole("region", { name: "The client list's way to the edges" }, T);
+      expect(region).toHaveTextContent("Client entry tablet deleted");
+      unmount();
+    }
   });
 
   it("polls while the change is on its way, says it is late after the settle time, and stops asking in the end", () => {

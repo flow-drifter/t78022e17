@@ -54,70 +54,204 @@ export const FOLLOW_MAX_MS = 120_000;
 export const SETTLE_MS = 45_000;
 export const FOLLOW_POLL_MS = 3_000;
 
-const follows = new Map<string, Follow>();
-/** Latest writer id that reserved or started a follow under `key` (prevents older in-flight writes from replacing newer follows). */
-const owners = new Map<string, number>();
+interface KeyState {
+  /** Cached displayed follow for `useSyncExternalStore` referential stability. */
+  current: Follow | null;
+  /** Monotonic ids of in-flight writes reserved via `reserveFollow` (no Follow object yet). */
+  reserved: Set<number>;
+  /** In-flight pre-started follows (`pendingWrite: true`), keyed by id. */
+  pending: Map<number, Follow>;
+  /** Committed (or non-pendingWrite pre-started) follows, keyed by id. */
+  committed: Map<number, Follow>;
+  /** Committed ids whose write has confirmed success (`startFollow(..., expectedId)` or `followEffects`). */
+  confirmed: Set<number>;
+}
+
+const states = new Map<string, KeyState>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
 let nextFollowId = 0;
 
+function stateOf(key: string): KeyState {
+  let st = states.get(key);
+  if (!st) {
+    st = { current: null, reserved: new Set(), pending: new Map(), committed: new Map(), confirmed: new Set() };
+    states.set(key, st);
+  }
+  return st;
+}
+
+function maxIdOf<T>(map: Map<number, T>): number {
+  let max = 0;
+  for (const id of map.keys()) if (id > max) max = id;
+  return max;
+}
+
+function maxIdIn(set: Set<number>): number {
+  let max = 0;
+  for (const id of set) if (id > max) max = id;
+  return max;
+}
+
+function pruneCommittedBelow(st: KeyState, id: number) {
+  for (const k of st.committed.keys()) {
+    if (k < id) {
+      st.committed.delete(k);
+      st.confirmed.delete(k);
+    }
+  }
+}
+
+function recompute(key: string, st: KeyState) {
+  const maxPending = maxIdOf(st.pending);
+  const maxReserved = maxIdIn(st.reserved);
+  const maxInFlight = Math.max(maxPending, maxReserved);
+  const maxCommitted = maxIdOf(st.committed);
+
+  let next: Follow | null = null;
+  if (maxPending > 0 && maxPending >= maxCommitted) {
+    next = st.pending.get(maxPending) ?? null;
+  } else if (maxCommitted > maxInFlight) {
+    next = st.committed.get(maxCommitted) ?? null;
+    if (next && st.confirmed.has(maxCommitted) && !next.effects?.none) {
+      pruneCommittedBelow(st, maxCommitted);
+    }
+  } else {
+    const curId = st.current?.id;
+    if (curId !== undefined && st.committed.has(curId)) {
+      next = st.committed.get(curId) ?? null;
+    } else if (curId !== undefined && st.pending.has(curId)) {
+      next = st.pending.get(curId) ?? null;
+    } else if (maxPending > 0) {
+      next = st.pending.get(maxPending) ?? null;
+    } else if (maxCommitted > 0) {
+      next = st.committed.get(maxCommitted) ?? null;
+    }
+  }
+
+  const changed = next !== st.current;
+  st.current = next;
+  if (st.current === null && st.reserved.size === 0 && st.pending.size === 0 && st.committed.size === 0) {
+    states.delete(key);
+  }
+  if (changed) emit();
+}
+
 /**
  * Reserves ownership for a write starting on `key` without prematurely showing a rollout banner.
- * Pass the returned id to `startFollow` on success and `endFollow` on failure so an older write
- * finishing late cannot overwrite or clear a newer writer's follow.
+ * Pass the returned id to `startFollow` on success and `endFollow` on failure so competing writes
+ * preserve the latest successful save even when a newer write fails (in either completion order).
  */
 export function reserveFollow(key: string): number {
   const id = ++nextFollowId;
-  owners.set(key, id);
+  stateOf(key).reserved.add(id);
   return id;
 }
 
 export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }, expectedId?: number): number {
+  const st = stateOf(key);
   if (expectedId !== undefined) {
-    if (owners.get(key) !== expectedId) return expectedId;
-    follows.set(key, { ...follow, id: expectedId, since: follow.since ?? Date.now() });
-    emit();
+    if (!st.reserved.has(expectedId)) return expectedId;
+    st.reserved.delete(expectedId);
+    const entry: Follow = { ...follow, id: expectedId, since: follow.since ?? Date.now() };
+    if (entry.pendingWrite) {
+      st.pending.set(expectedId, entry);
+    } else {
+      st.committed.set(expectedId, entry);
+      st.confirmed.add(expectedId);
+    }
+    recompute(key, st);
     return expectedId;
   }
   const id = ++nextFollowId;
-  owners.set(key, id);
-  follows.set(key, { ...follow, id, since: follow.since ?? Date.now() });
-  emit();
+  const entry: Follow = { ...follow, id, since: follow.since ?? Date.now() };
+  if (entry.pendingWrite) {
+    st.pending.set(id, entry);
+  } else {
+    st.committed.set(id, entry);
+  }
+  recompute(key, st);
   return id;
 }
 
 /** Adds what core said the followed save sets in motion: the edges it changes, the bundles it builds. */
 export function followEffects(key: string, effects: Follow["effects"] | null | undefined, id?: number) {
-  const f = follows.get(key);
-  if (!f) return;
-  if (id !== undefined && f.id !== id) return;
-  if (!effects && !f.pendingWrite) return;
-  follows.set(key, { ...f, ...(effects ? { effects } : {}), pendingWrite: false });
-  emit();
+  const st = states.get(key);
+  if (!st) return;
+  const targetId = id ?? st.current?.id;
+  if (targetId === undefined) return;
+  const pendingEntry = st.pending.get(targetId);
+  if (pendingEntry) {
+    st.pending.delete(targetId);
+    const updated: Follow = { ...pendingEntry, ...(effects ? { effects } : {}), pendingWrite: false };
+    st.committed.set(targetId, updated);
+    st.confirmed.add(targetId);
+    recompute(key, st);
+    return;
+  }
+  const committedEntry = st.committed.get(targetId);
+  if (!committedEntry) return;
+  if (!effects && !committedEntry.pendingWrite) {
+    st.confirmed.add(targetId);
+    recompute(key, st);
+    return;
+  }
+  const updated: Follow = { ...committedEntry, ...(effects ? { effects } : {}), pendingWrite: false };
+  st.committed.set(targetId, updated);
+  st.confirmed.add(targetId);
+  recompute(key, st);
 }
 
 export function endFollow(key: string, id?: number) {
+  const st = states.get(key);
+  if (!st) return;
   if (id === undefined) {
-    owners.delete(key);
-    if (follows.delete(key)) emit();
+    const had = st.current !== null;
+    st.pending.clear();
+    st.committed.clear();
+    st.confirmed.clear();
+    st.current = null;
+    if (st.reserved.size === 0) states.delete(key);
+    if (had) emit();
     return;
   }
-  const cur = follows.get(key);
-  if (cur?.id === id) {
-    if (owners.get(key) === id) owners.delete(key);
-    follows.delete(key);
-    emit();
-  } else if (owners.get(key) === id) {
-    if (cur?.id !== undefined) owners.set(key, cur.id);
-    else owners.delete(key);
+  const removed = st.reserved.delete(id) || st.pending.delete(id) || st.committed.delete(id);
+  st.confirmed.delete(id);
+  if (removed) recompute(key, st);
+}
+
+/**
+ * Dismisses the displayed follow (and any older historical follows `<= id`) without cancelling
+ * newer in-flight writes reserved or started after it.
+ */
+export function dismissFollow(key: string, id?: number) {
+  if (id === undefined) {
+    endFollow(key);
+    return;
   }
+  const st = states.get(key);
+  if (!st) return;
+  let removed = false;
+  for (const k of [...st.pending.keys()]) {
+    if (k <= id) {
+      st.pending.delete(k);
+      removed = true;
+    }
+  }
+  for (const k of [...st.committed.keys()]) {
+    if (k <= id) {
+      st.committed.delete(k);
+      st.confirmed.delete(k);
+      removed = true;
+    }
+  }
+  if (removed) recompute(key, st);
 }
 
 /** For tests: nothing is followed. */
 export function clearFollows() {
-  follows.clear();
-  owners.clear();
+  states.clear();
   emit();
 }
 
@@ -128,7 +262,7 @@ export function useFollow(key: string): Follow | null {
       listeners.add(fn);
       return () => void listeners.delete(fn);
     },
-    () => follows.get(key) ?? null,
+    () => states.get(key)?.current ?? null,
     () => null,
   );
 }

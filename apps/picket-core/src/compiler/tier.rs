@@ -375,6 +375,174 @@ pub fn proposed(spec: &Spec) -> serde_json::Value {
     })
 }
 
+/// True when two bundle definitions declare the exact same tiering proposal (`hot_max_mib` and
+/// each member feed's effective tier on a block bundle).
+pub(crate) fn same_proposal(
+    old: &crate::config::model::BundleDef,
+    now: &crate::config::model::BundleDef,
+) -> bool {
+    if old.purpose != now.purpose {
+        return false;
+    }
+    if old.purpose != crate::config::model::BundlePurpose::Block {
+        return true;
+    }
+    if old.hot_max_mib != now.hot_max_mib || old.feeds.len() != now.feeds.len() {
+        return false;
+    }
+    fn map_of(b: &crate::config::model::BundleDef) -> std::collections::BTreeMap<&str, Tier> {
+        b.feeds
+            .iter()
+            .map(|f| (f.feed.as_str(), f.tier.unwrap_or(Tier::Hot)))
+            .collect()
+    }
+    map_of(old) == map_of(now)
+}
+
+/// Internal ownership envelope stored inside `tier_dry_runs.detail_json` (stripped before exposing
+/// `DryRun.detail` in the API) so every persisted dry-run row carries durable per-proposal
+/// ownership across restarts, `recovery/backup.rs` (`progress_json = NULL`), equal inputs, equal
+/// timestamps, different bundle incarnations, and absent `bundle_builds` rows without modifying
+/// `db/schema.rs`.
+const OWNER_KEY: &str = "_picket_owner";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DryRunOwner {
+    pub incarnation: i64,
+    pub proposal_seq: u64,
+    pub token: String,
+}
+
+fn parse_owner(detail_json: Option<&str>) -> Option<DryRunOwner> {
+    let raw = detail_json?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let owner = val.get(OWNER_KEY)?.clone();
+    serde_json::from_value(owner).ok()
+}
+
+fn public_detail(detail_json: Option<&str>) -> Option<serde_json::Value> {
+    let raw = detail_json?;
+    let mut val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove(OWNER_KEY);
+        if obj.is_empty() {
+            return None;
+        }
+    }
+    Some(val)
+}
+
+fn encode_detail(public: Option<&serde_json::Value>, owner: &DryRunOwner) -> Result<String> {
+    let mut obj = match public {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    obj.insert(OWNER_KEY.into(), serde_json::to_value(owner)?);
+    Ok(serde_json::Value::Object(obj).to_string())
+}
+
+fn new_token(c: &Connection) -> rusqlite::Result<String> {
+    c.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveBuildOwnership {
+    has_owned_build: bool,
+    proposal_seq: u64,
+}
+
+fn live_build_ownership(c: &Connection, bundle: &str, live_inc: i64) -> rusqlite::Result<LiveBuildOwnership> {
+    match super::store::build_state(c, bundle)? {
+        Some(st) if super::store::row_matches_incarnation(&st, Some(live_inc)) => Ok(LiveBuildOwnership {
+            has_owned_build: true,
+            proposal_seq: st.tier_proposal_seq,
+        }),
+        _ => Ok(LiveBuildOwnership {
+            has_owned_build: false,
+            proposal_seq: 0,
+        }),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowOwnership {
+    /// Row has no proven ownership for the live bundle incarnation (deleted/recreated bundle,
+    /// wrong embedded incarnation, or predecessor/ambiguous row with no proof).
+    Unowned,
+    /// Row is proven owned by `live_inc` (so `released_json` still reflects `live_inc`'s last
+    /// applied split), but belongs to an earlier `tier_proposal_seq`.
+    SameIncarnationOlderProposal,
+    /// Row is proven owned by the current `(live_inc, proposal_seq)` (or bare unit-test DB with no
+    /// `bundles` row, or raw-SQL test row with `detail_json IS NULL` paired with an owned build row).
+    CurrentProposal(Option<DryRunOwner>),
+}
+
+fn classify_row_ownership(
+    c: &Connection,
+    bundle: &str,
+    detail_json: Option<&str>,
+    expected_inc: Option<i64>,
+) -> rusqlite::Result<RowOwnership> {
+    let live_inc = super::store::incarnation(c, bundle)?;
+    if let Some(exp) = expected_inc
+        && live_inc != Some(exp)
+    {
+        return Ok(RowOwnership::Unowned);
+    }
+    let Some(live) = live_inc else {
+        // Bare unit-test SQLite DB with empty `bundles` and `expected_inc == None`.
+        return Ok(RowOwnership::CurrentProposal(parse_owner(detail_json)));
+    };
+    let build = live_build_ownership(c, bundle, live)?;
+    Ok(classify_with_build(live, build, detail_json))
+}
+
+fn classify_with_build(live_inc: i64, build: LiveBuildOwnership, detail_json: Option<&str>) -> RowOwnership {
+    if let Some(owner) = parse_owner(detail_json) {
+        if owner.incarnation != live_inc {
+            return RowOwnership::Unowned;
+        }
+        if owner.proposal_seq != build.proposal_seq {
+            return RowOwnership::SameIncarnationOlderProposal;
+        }
+        return RowOwnership::CurrentProposal(Some(owner));
+    }
+    // No embedded `_picket_owner` in `detail_json`: only an already-owned `bundle_builds` row
+    // paired with a raw-SQL test row (`detail_json IS NULL`) is accepted. Predecessor completed
+    // rows carrying `detail_json` without `_picket_owner` and rows with no owned `bundle_builds`
+    // row are treated as ambiguous (`Unowned`) and recomputed.
+    if build.has_owned_build && detail_json.is_none() {
+        return RowOwnership::CurrentProposal(None);
+    }
+    RowOwnership::Unowned
+}
+
+/// Removes any `tier_dry_runs` row for `bundle` that does not already carry durable ownership for
+/// `live_inc` before inserting a brand-new `bundle_builds` row, so creating a fresh `bundle_builds`
+/// row can never launder a pre-existing predecessor/ambiguous `tier_dry_runs` row while preserving
+/// any legitimate fresh first dry run that already persisted ownership for `live_inc`.
+pub(crate) fn purge_unowned_row(
+    tx: &rusqlite::Transaction<'_>,
+    bundle: &str,
+    live_inc: i64,
+) -> rusqlite::Result<()> {
+    let detail: Option<Option<String>> = tx
+        .query_row(
+            "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+            [bundle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(detail_json) = detail else {
+        return Ok(());
+    };
+    let owned = parse_owner(detail_json.as_deref()).is_some_and(|o| o.incarnation == live_inc);
+    if !owned {
+        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+    }
+    Ok(())
+}
+
 fn parse_tier(s: &str) -> Tier {
     match s {
         "cold" => Tier::Cold,
@@ -389,54 +557,70 @@ struct HoldRow {
     status: String,
     started_at: String,
     released: Option<String>,
-}
-
-/// True when `bundle`'s `tier_dry_runs` row is valid for `expected_inc` (or its live incarnation).
-///
-/// - When `expected_inc` is `Some(exp)`: the live `bundles.incarnation` MUST equal `Some(exp)`.
-/// - When a live bundle row exists AND `bundle_builds` holds a row belonging to a different or
-///   unowned incarnation, any leftover `tier_dry_runs` row cannot belong to the live incarnation.
-/// - When `expected_inc` is `None` and no `bundles` row exists (bare unit-test SQLite DB), allows
-///   reading `tier_dry_runs` directly.
-fn dry_run_row_owned(c: &Connection, bundle: &str, expected_inc: Option<i64>) -> rusqlite::Result<bool> {
-    let live_inc = super::store::incarnation(c, bundle)?;
-    if let Some(exp) = expected_inc
-        && live_inc != Some(exp)
-    {
-        return Ok(false);
-    }
-    if let Some(live) = live_inc
-        && let Some(st) = super::store::build_state(c, bundle)?
-        && !super::store::row_matches_incarnation(&st, Some(live))
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    /// True only when this row's report belongs to the live incarnation's current proposal.
+    report_current: bool,
+    owner: Option<DryRunOwner>,
 }
 
 fn hold_row(c: &Connection, bundle: &str, expected_inc: Option<i64>) -> rusqlite::Result<Option<HoldRow>> {
-    if !dry_run_row_owned(c, bundle, expected_inc)? {
-        return Ok(None);
+    struct RawHold {
+        proposed: String,
+        status: String,
+        started_at: String,
+        released: Option<String>,
+        detail_json: Option<String>,
     }
-    c.query_row(
-        "SELECT proposed_json, status, started_at, released_json FROM tier_dry_runs WHERE bundle_id = ?1",
-        [bundle],
-        |r| {
-            Ok(HoldRow {
-                proposed: r.get(0)?,
-                status: r.get(1)?,
-                started_at: r.get(2)?,
-                released: r.get(3)?,
-            })
-        },
-    )
-    .optional()
+    let raw: Option<RawHold> = c
+        .query_row(
+            "SELECT proposed_json, status, started_at, released_json, detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+            [bundle],
+            |r| {
+                Ok(RawHold {
+                    proposed: r.get(0)?,
+                    status: r.get(1)?,
+                    started_at: r.get(2)?,
+                    released: r.get(3)?,
+                    detail_json: r.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(RawHold {
+        proposed,
+        status,
+        started_at,
+        released,
+        detail_json,
+    }) = raw
+    else {
+        return Ok(None);
+    };
+    match classify_row_ownership(c, bundle, detail_json.as_deref(), expected_inc)? {
+        RowOwnership::Unowned => Ok(None),
+        RowOwnership::SameIncarnationOlderProposal => Ok(Some(HoldRow {
+            proposed,
+            status,
+            started_at,
+            released,
+            report_current: false,
+            owner: None,
+        })),
+        RowOwnership::CurrentProposal(owner) => Ok(Some(HoldRow {
+            proposed,
+            status,
+            started_at,
+            released,
+            report_current: true,
+            owner,
+        })),
+    }
 }
 
 impl HoldRow {
     /// The dry run of `proposal` reported, or stopped holding it ([`DRY_RUN_HOLD`]).
     fn releases(&self, proposal: &str, now: jiff::Timestamp) -> bool {
-        self.proposed == proposal
+        self.report_current
+            && self.proposed == proposal
             && (self.status == "done"
                 || self.status == "failed"
                 || crate::util::parse_ts(&self.started_at).is_none_or(|t| {
@@ -505,15 +689,25 @@ pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result
 }
 
 /// [`effective_in`] scoped to a specific live bundle incarnation (`expected_inc`), ignoring any
-/// leftover `tier_dry_runs` row from a deleted or superseded incarnation.
+/// leftover `tier_dry_runs` row from a deleted, recreated, or unowned incarnation.
 pub fn effective_in_for(
     c: &Connection,
     spec: &Spec,
     now: jiff::Timestamp,
     expected_inc: Option<i64>,
 ) -> Result<(Spec, bool)> {
+    let (eff, release, _) = effective_in_with_owner(c, spec, now, expected_inc)?;
+    Ok((eff, release))
+}
+
+fn effective_in_with_owner(
+    c: &Connection,
+    spec: &Spec,
+    now: jiff::Timestamp,
+    expected_inc: Option<i64>,
+) -> Result<(Spec, bool, Option<DryRunOwner>)> {
     if spec.purpose != crate::config::model::BundlePurpose::Block {
-        return Ok((spec.clone(), false));
+        return Ok((spec.clone(), false, None));
     }
     let p = proposed(spec).to_string();
     let row = hold_row(c, &spec.id, expected_inc)?;
@@ -521,16 +715,22 @@ pub fn effective_in_for(
         .as_ref()
         .is_some_and(|r| r.released.as_deref() == Some(p.as_str()));
     if released_already {
-        return Ok((spec.clone(), false));
+        return Ok((spec.clone(), false, None));
     }
     if !splits(spec, row.as_ref().and_then(|r| r.released.as_deref())) {
-        // Every key hot, as the split last applied: nothing to hold. Remembered, so a later
-        // proposal waits on this split.
-        return Ok((spec.clone(), row.is_some()));
+        // Every key hot, as the split last applied: nothing to hold. Remembered only when the
+        // current proposal's row exists.
+        let release = row.as_ref().is_some_and(|r| r.report_current);
+        let owner = row.and_then(|r| r.owner);
+        return Ok((spec.clone(), release, owner));
     }
     match row {
-        Some(r) if r.releases(&p, now) => Ok((spec.clone(), true)),
-        r => Ok((held(spec, r.as_ref().and_then(|r| r.released.as_deref())), false)),
+        Some(r) if r.releases(&p, now) => Ok((spec.clone(), true, r.owner)),
+        r => Ok((
+            held(spec, r.as_ref().and_then(|r| r.released.as_deref())),
+            false,
+            None,
+        )),
     }
 }
 
@@ -540,7 +740,8 @@ pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
 }
 
 /// [`effective_spec`] strictly scoped to `expected_inc`, ensuring a build for an older incarnation
-/// never releases or updates `tier_dry_runs.released_json` on a recreated incarnation.
+/// or earlier proposal registration never releases or updates `tier_dry_runs.released_json` on a
+/// newer registration or recreated incarnation.
 pub(crate) async fn effective_spec_for(cx: &BuildCx, spec: Spec, expected_inc: i64) -> Result<Spec> {
     effective_spec_inner(cx, spec, Some(expected_inc)).await
 }
@@ -548,14 +749,18 @@ pub(crate) async fn effective_spec_for(cx: &BuildCx, spec: Spec, expected_inc: i
 async fn effective_spec_inner(cx: &BuildCx, spec: Spec, expected_inc: Option<i64>) -> Result<Spec> {
     let s = spec.clone();
     let now = cx.clock.now();
-    let (live_inc, eff, release) = cx
+    let (live_inc, observed_seq, observed_owner, eff, release) = cx
         .db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
             let live = super::store::incarnation(&tx, &s.id)?;
             let target = expected_inc.or(live);
-            let (eff, release) = effective_in_for(&tx, &s, now, target)?;
-            Ok::<_, anyhow::Error>((target, eff, release))
+            let seq = target
+                .map(|inc| live_build_ownership(&tx, &s.id, inc))
+                .transpose()?
+                .map_or(0, |b| b.proposal_seq);
+            let (eff, release, owner) = effective_in_with_owner(&tx, &s, now, target)?;
+            Ok::<_, anyhow::Error>((target, seq, owner, eff, release))
         })
         .await?;
     if release {
@@ -563,11 +768,28 @@ async fn effective_spec_inner(cx: &BuildCx, spec: Spec, expected_inc: Option<i64
         cx.db
             .write(move |c| {
                 let tx = c.transaction()?;
-                if let Some(inc) = live_inc
-                    && (super::store::incarnation(&tx, &b)? != Some(inc)
-                        || !dry_run_row_owned(&tx, &b, Some(inc))?)
-                {
-                    return Ok::<_, anyhow::Error>(());
+                if let Some(inc) = live_inc {
+                    if super::store::incarnation(&tx, &b)? != Some(inc) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    let build = live_build_ownership(&tx, &b, inc)?;
+                    if build.proposal_seq != observed_seq {
+                        return Ok(());
+                    }
+                    let detail: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                            [&b],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(detail_json) = detail else {
+                        return Ok(());
+                    };
+                    match classify_with_build(inc, build, detail_json.as_deref()) {
+                        RowOwnership::CurrentProposal(cur_owner) if cur_owner == observed_owner => {}
+                        _ => return Ok(()),
+                    }
                 }
                 tx.execute(
                     "UPDATE tier_dry_runs SET released_json = ?2 WHERE bundle_id = ?1",
@@ -595,19 +817,38 @@ pub async fn dry_runs_due(cx: &BuildCx) -> Result<Vec<Spec>> {
         .collect())
 }
 
-async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, i64)>> {
+#[derive(Clone, Copy, Debug)]
+struct TargetProposal {
+    incarnation: i64,
+    proposal_seq: u64,
+}
+
+struct DryRunSummary {
+    proposed: String,
+    status: String,
+    detail: Option<String>,
+    released: Option<String>,
+}
+
+async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, TargetProposal)>> {
     cx.db
         .read(|c| {
             let tx = c.unchecked_transaction()?;
             let model = crate::config::store::load_model(&tx)?;
             let incs = super::store::incarnations(&tx)?;
-            let build_rows = super::store::build_rows(&tx)?;
-            let mut st = tx.prepare("SELECT bundle_id, proposed_json, status FROM tier_dry_runs")?;
-            let last: HashMap<String, (String, String)> = st
+            let mut st = tx.prepare(
+                "SELECT bundle_id, proposed_json, status, detail_json, released_json FROM tier_dry_runs",
+            )?;
+            let last: HashMap<String, DryRunSummary> = st
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                        DryRunSummary {
+                            proposed: r.get(1)?,
+                            status: r.get(2)?,
+                            detail: r.get(3)?,
+                            released: r.get(4)?,
+                        },
                     ))
                 })?
                 .collect::<rusqlite::Result<HashMap<_, _>>>()?;
@@ -619,17 +860,35 @@ async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, i64)>>
                 let Some(live_inc) = incs.get(&def.id).copied() else {
                     continue;
                 };
-                let stale = build_rows
-                    .get(&def.id)
-                    .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, Some(live_inc)));
+                let existing = last.get(&def.id);
+                let maybe_cold = def.feeds.iter().any(|f| {
+                    matches!(f.tier, Some(Tier::Cold))
+                        || (matches!(f.tier, Some(Tier::Auto)) && def.hot_max_mib.is_some())
+                });
+                if existing.is_none() && !maybe_cold {
+                    continue;
+                }
+                let build = live_build_ownership(&tx, &def.id, live_inc)?;
                 let spec = Spec::of(def, &model);
                 let p = proposed(&spec).to_string();
-                let current = if stale { None } else { last.get(&spec.id) };
-                match current {
-                    Some((prev, status)) if *prev == p && status != "running" => {}
-                    Some(_) => due.push((spec, live_inc)),
-                    None if spec.cold_capable() => due.push((spec, live_inc)),
-                    None => {}
+                let is_due = match existing {
+                    Some(row) => match classify_with_build(live_inc, build, row.detail.as_deref()) {
+                        RowOwnership::CurrentProposal(_) => row.proposed != p || row.status == "running",
+                        RowOwnership::SameIncarnationOlderProposal => {
+                            spec.cold_capable() || released_cold(row.released.as_deref())
+                        }
+                        RowOwnership::Unowned => spec.cold_capable(),
+                    },
+                    None => spec.cold_capable(),
+                };
+                if is_due {
+                    due.push((
+                        spec,
+                        TargetProposal {
+                            incarnation: live_inc,
+                            proposal_seq: build.proposal_seq,
+                        },
+                    ));
                 }
             }
             Ok::<_, anyhow::Error>(due)
@@ -638,7 +897,7 @@ async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, i64)>>
 }
 
 enum RegisterOutcome {
-    Registered,
+    Registered(DryRunOwner),
     Paused,
     Stale,
 }
@@ -659,28 +918,28 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
         // after it.
         Ok(_) if cx.compiler.dry_runs_paused() => return,
         Ok(due) => {
-            for (spec, incarnation) in due {
+            for (spec, target) in due {
                 if let Some(p) = cx.compiler.take_dry_run_register_pause() {
                     p.await;
                 }
                 // Seen now: the split's wait counts from here, not from when the lane gets to it.
-                match register(cx, &spec, incarnation).await {
-                    Ok(RegisterOutcome::Registered) => {}
+                let owner = match register(cx, &spec, target).await {
+                    Ok(RegisterOutcome::Registered(owner)) => owner,
                     // Paused (tests): nothing more is registered or submitted.
                     Ok(RegisterOutcome::Paused) => return,
-                    // Bundle deleted or recreated since `dry_runs_due`: skip without touching the new incarnation.
+                    // Bundle deleted, recreated, or superseded by a newer proposal since `dry_runs_due`.
                     Ok(RegisterOutcome::Stale) => continue,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), bundle = %spec.id, "cannot record a proposed split");
                         continue;
                     }
-                }
+                };
                 if cx.compiler.dry_runs_paused() {
                     return;
                 }
                 cx.heavy.submit(
                     crate::scheduler::Priority::P2,
-                    Box::new(DryRunJob::new_for_incarnation(cx.clone(), spec, incarnation)),
+                    Box::new(DryRunJob::new_for_owner(cx.clone(), spec, owner)),
                 );
             }
         }
@@ -694,25 +953,42 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
     }
 }
 
+const FORGET_UNCONFIGURED_SQL: &str = "SELECT d.bundle_id, d.detail_json, b.incarnation FROM tier_dry_runs d
+     LEFT JOIN bundles b ON b.id = d.bundle_id AND b.purpose = 'block'";
+
+const RELEASE_REPORTED_SQL: &str =
+    "SELECT d.bundle_id, d.proposed_json, d.status, d.started_at, d.released_json,
+            d.detail_json, b.incarnation
+     FROM tier_dry_runs d
+     CROSS JOIN bundles b ON b.id = d.bundle_id AND b.purpose = 'block'";
+
 /// Drops the `tier_dry_runs` rows of bundles the configuration no longer has as block bundles
-/// (deleted, or gone in an instance recovery) or whose persisted state belongs to an older
-/// incarnation.
+/// (deleted, or gone in an instance recovery) or whose persisted row lacks proven ownership for
+/// the live bundle incarnation. Reads only retained `tier_dry_runs` rows (no bundle scan when empty).
 async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
     cx.db
         .write(|c| {
             let tx = c.transaction()?;
             let candidates = {
-                let mut st = tx.prepare(
-                    "SELECT d.bundle_id, b.incarnation FROM tier_dry_runs d
-                     LEFT JOIN bundles b ON b.id = d.bundle_id AND b.purpose = 'block'",
-                )?;
-                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                let mut st = tx.prepare(FORGET_UNCONFIGURED_SQL)?;
+                st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for (id, live_inc) in candidates {
+            for (id, detail_json, live_inc) in candidates {
                 let keep = match live_inc {
-                    Some(inc) => super::store::build_state(&tx, &id)?
-                        .is_none_or(|st| super::store::row_matches_incarnation(&st, Some(inc))),
+                    Some(inc) => {
+                        let build = live_build_ownership(&tx, &id, inc)?;
+                        !matches!(
+                            classify_with_build(inc, build, detail_json.as_deref()),
+                            RowOwnership::Unowned
+                        )
+                    }
                     None => false,
                 };
                 if !keep {
@@ -725,11 +1001,14 @@ async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
         .await
 }
 
-/// Records `spec`'s proposal as seen (a `running` row from now) for `expected_inc`, unless its dry
-/// run is already recorded for this incarnation; the split last applied stays. Returns `Paused`
-/// with nothing written while dry runs are paused, or `Stale` if the bundle was deleted or
-/// recreated under another incarnation.
-async fn register(cx: &BuildCx, spec: &Spec, expected_inc: i64) -> Result<RegisterOutcome> {
+/// Records `spec`'s proposal as seen (a `running` row from now) for `(expected_inc, expected_seq)`,
+/// minting a fresh durable [`DryRunOwner`] token whenever a new proposal replaces an earlier one
+/// (even with identical inputs or timestamps); the split last applied for `expected_inc` stays.
+/// Returns `Paused` with nothing written while dry runs are paused, or `Stale` if the bundle was
+/// deleted, recreated, or already advanced to a newer proposal sequence.
+async fn register(cx: &BuildCx, spec: &Spec, target: TargetProposal) -> Result<RegisterOutcome> {
+    let expected_inc = target.incarnation;
+    let expected_seq = target.proposal_seq;
     let (id, hash, p, now) = (
         spec.id.clone(),
         spec.def_hash.clone(),
@@ -749,53 +1028,157 @@ async fn register(cx: &BuildCx, spec: &Spec, expected_inc: i64) -> Result<Regist
             if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
                 return Ok(RegisterOutcome::Stale);
             }
-            if !dry_run_row_owned(&tx, &id, Some(expected_inc))? {
-                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+            let build = live_build_ownership(&tx, &id, expected_inc)?;
+            if build.proposal_seq != expected_seq {
+                return Ok(RegisterOutcome::Stale);
             }
-            tx.execute(
-                "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at)
-                 VALUES (?1, ?2, ?3, 'running', ?4)
-                 ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
-                    proposed_json = excluded.proposed_json, status = 'running', started_at = excluded.started_at,
-                    finished_at = NULL, window_from = NULL, window_to = NULL, blocks = NULL, cold_blocks = NULL,
-                    detail_json = NULL, error = NULL, progress_json = NULL
-                 WHERE tier_dry_runs.proposed_json <> excluded.proposed_json",
-                params![id, hash, p, now],
-            )?;
+            let existing: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT proposed_json, status, detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let existing_class = existing.as_ref().map(|(prev_p, status, detail_json)| {
+                (
+                    prev_p.as_str(),
+                    status.as_str(),
+                    classify_with_build(expected_inc, build, detail_json.as_deref()),
+                )
+            });
+            let owner = match existing_class {
+                Some((prev_p, _, RowOwnership::CurrentProposal(Some(existing_owner)))) if prev_p == p => {
+                    // Already registered for this exact `(incarnation, proposal_seq, proposed)`:
+                    // keep its original `started_at`, `progress_json`, and token so restarts resume.
+                    existing_owner
+                }
+                Some((prev_p, "running", RowOwnership::CurrentProposal(None))) if prev_p == p => {
+                    // Raw-SQL `running` row for the same proposal: attach durable ownership in-place
+                    // while preserving its `started_at` and `released_json`.
+                    let owner = DryRunOwner {
+                        incarnation: expected_inc,
+                        proposal_seq: expected_seq,
+                        token: new_token(&tx)?,
+                    };
+                    let detail = encode_detail(None, &owner)?;
+                    tx.execute(
+                        "UPDATE tier_dry_runs SET definition_hash = ?2, detail_json = ?3 WHERE bundle_id = ?1",
+                        params![id, hash, detail],
+                    )?;
+                    owner
+                }
+                Some((_, _, RowOwnership::SameIncarnationOlderProposal | RowOwnership::CurrentProposal(_))) => {
+                    // Same live incarnation, new proposal (or repeated proposal under a newer
+                    // `proposal_seq`): replace the row with fresh `started_at` and fresh token,
+                    // preserving `released_json` (this incarnation's last applied split).
+                    let owner = DryRunOwner {
+                        incarnation: expected_inc,
+                        proposal_seq: expected_seq,
+                        token: new_token(&tx)?,
+                    };
+                    let detail = encode_detail(None, &owner)?;
+                    tx.execute(
+                        "UPDATE tier_dry_runs SET definition_hash = ?2, proposed_json = ?3, status = 'running',
+                            started_at = ?4, finished_at = NULL, window_from = NULL, window_to = NULL,
+                            blocks = NULL, cold_blocks = NULL, detail_json = ?5, error = NULL, progress_json = NULL
+                         WHERE bundle_id = ?1",
+                        params![id, hash, p, now, detail],
+                    )?;
+                    owner
+                }
+                Some((_, _, RowOwnership::Unowned)) | None => {
+                    // Absent or unowned/stale row (different incarnation or predecessor ambiguous
+                    // row): delete any leftover row (including stale `released_json`) and insert fresh.
+                    tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+                    let owner = DryRunOwner {
+                        incarnation: expected_inc,
+                        proposal_seq: expected_seq,
+                        token: new_token(&tx)?,
+                    };
+                    let detail = encode_detail(None, &owner)?;
+                    tx.execute(
+                        "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, detail_json)
+                         VALUES (?1, ?2, ?3, 'running', ?4, ?5)",
+                        params![id, hash, p, now, detail],
+                    )?;
+                    owner
+                }
+            };
             tx.commit()?;
-            Ok(RegisterOutcome::Registered)
+            Ok(RegisterOutcome::Registered(owner))
         })
         .await
 }
 
+struct ReleaseCandidate {
+    id: String,
+    proposed: String,
+    status: String,
+    started_at: String,
+    released: Option<String>,
+    detail: Option<String>,
+    live_inc: i64,
+}
+
 /// Asks for a build of every bundle whose current proposal waits no more but isn't applied yet.
+/// Reads only retained `tier_dry_runs` rows first so empty tables perform no model load or bundle scan.
 async fn release_reported(cx: &BuildCx) -> Result<()> {
     let now = cx.clock.now();
     let ready: Vec<Spec> = cx
         .db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
+            let candidates = {
+                let mut st = tx.prepare(RELEASE_REPORTED_SQL)?;
+                st.query_map([], |r| {
+                    Ok(ReleaseCandidate {
+                        id: r.get(0)?,
+                        proposed: r.get(1)?,
+                        status: r.get(2)?,
+                        started_at: r.get(3)?,
+                        released: r.get(4)?,
+                        detail: r.get(5)?,
+                        live_inc: r.get(6)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if candidates.is_empty() {
+                return Ok::<_, anyhow::Error>(Vec::new());
+            }
             let model = crate::config::store::load_model(&tx)?;
-            let incs = super::store::incarnations(&tx)?;
             let mut out = Vec::new();
-            for def in model.bundles.values() {
+            for cand in candidates {
+                let Some(def) = model.bundles.get(&cand.id) else {
+                    continue;
+                };
                 if def.purpose != crate::config::model::BundlePurpose::Block {
                     continue;
                 }
-                let Some(live_inc) = incs.get(&def.id).copied() else {
+                let build = live_build_ownership(&tx, &cand.id, cand.live_inc)?;
+                let RowOwnership::CurrentProposal(owner) =
+                    classify_with_build(cand.live_inc, build, cand.detail.as_deref())
+                else {
                     continue;
+                };
+                let r = HoldRow {
+                    proposed: cand.proposed,
+                    status: cand.status,
+                    started_at: cand.started_at,
+                    released: cand.released,
+                    report_current: true,
+                    owner,
                 };
                 let s = Spec::of(def, &model);
                 let p = proposed(&s).to_string();
-                if let Some(r) = hold_row(&tx, &s.id, Some(live_inc))?
-                    && r.released.as_deref() != Some(p.as_str())
+                if r.released.as_deref() != Some(p.as_str())
                     && splits(&s, r.released.as_deref())
                     && r.releases(&p, now)
                 {
                     out.push(s);
                 }
             }
-            Ok::<_, anyhow::Error>(out)
+            Ok(out)
         })
         .await?;
     for s in ready {
@@ -804,21 +1187,31 @@ async fn release_reported(cx: &BuildCx) -> Result<()> {
     Ok(())
 }
 
-/// [`splits`] for `spec` and the split its builds last applied, scoped to `expected_inc`.
-async fn needs_split(cx: &BuildCx, spec: &Spec, expected_inc: i64) -> bool {
+/// [`splits`] for `spec` and the split its builds last applied, scoped to `expected_owner`.
+async fn needs_split(cx: &BuildCx, spec: &Spec, expected_owner: &DryRunOwner) -> bool {
     let id = spec.id.clone();
     let cold_capable = spec.cold_capable();
+    let expected = expected_owner.clone();
     cx.db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
-            if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+            if super::store::incarnation(&tx, &id)? != Some(expected.incarnation) {
                 return Ok::<_, anyhow::Error>(false);
+            }
+            let build = live_build_ownership(&tx, &id, expected.incarnation)?;
+            if build.proposal_seq != expected.proposal_seq {
+                return Ok(false);
+            }
+            let Some(r) = hold_row(&tx, &id, Some(expected.incarnation))? else {
+                return Ok(false);
+            };
+            if !r.report_current || r.owner.as_ref() != Some(&expected) {
+                return Ok(false);
             }
             if cold_capable {
                 return Ok(true);
             }
-            let released = hold_row(&tx, &id, Some(expected_inc))?.and_then(|r| r.released);
-            Ok(released_cold(released.as_deref()))
+            Ok(released_cold(r.released.as_deref()))
         })
         .await
         .unwrap_or(false)
@@ -935,7 +1328,7 @@ struct Progress {
 pub struct DryRunJob {
     cx: BuildCx,
     spec: Spec,
-    incarnation: Option<i64>,
+    owner: Option<DryRunOwner>,
     started: bool,
 }
 
@@ -944,16 +1337,16 @@ impl DryRunJob {
         Self {
             cx,
             spec,
-            incarnation: None,
+            owner: None,
             started: false,
         }
     }
 
-    pub(crate) fn new_for_incarnation(cx: BuildCx, spec: Spec, incarnation: i64) -> Self {
+    pub(crate) fn new_for_owner(cx: BuildCx, spec: Spec, owner: DryRunOwner) -> Self {
         Self {
             cx,
             spec,
-            incarnation: Some(incarnation),
+            owner: Some(owner),
             started: false,
         }
     }
@@ -974,8 +1367,8 @@ impl crate::scheduler::HeavyJob for DryRunJob {
             self.started = true;
             let b = self.spec.id.clone();
             let want = proposed(&self.spec);
-            let pinned_inc = self.incarnation;
-            let live_inc = self
+            let pinned_owner = self.owner.clone();
+            let live = self
                 .cx
                 .db
                 .read(move |c| {
@@ -983,8 +1376,22 @@ impl crate::scheduler::HeavyJob for DryRunJob {
                     let Some(inc) = super::store::incarnation(&tx, &b)? else {
                         return Ok::<_, anyhow::Error>(None);
                     };
-                    if pinned_inc.is_some_and(|p| p != inc) {
-                        return Ok(None);
+                    let build = live_build_ownership(&tx, &b, inc)?;
+                    if let Some(pin) = &pinned_owner {
+                        if pin.incarnation != inc || pin.proposal_seq != build.proposal_seq {
+                            return Ok(None);
+                        }
+                        let detail: Option<Option<String>> = tx
+                            .query_row(
+                                "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                                [&b],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let cur_owner = detail.flatten().and_then(|d| parse_owner(Some(&d)));
+                        if cur_owner.as_ref() != Some(pin) {
+                            return Ok(None);
+                        }
                     }
                     let model = crate::config::store::load_model(&tx)?;
                     let current = model
@@ -995,20 +1402,32 @@ impl crate::scheduler::HeavyJob for DryRunJob {
                     if current.as_ref() != Some(&want) {
                         return Ok(None);
                     }
-                    Ok(Some(inc))
+                    Ok(Some(TargetProposal {
+                        incarnation: inc,
+                        proposal_seq: build.proposal_seq,
+                    }))
                 })
                 .await?;
-            let Some(incarnation) = live_inc else {
-                // Bundle deleted, recreated as another incarnation, or proposal changed: stop.
+            let Some(target) = live else {
+                // Bundle deleted, recreated as another incarnation, or proposal superseded: stop.
                 return Ok(crate::scheduler::Step::Done);
             };
-            self.incarnation = Some(incarnation);
-            let done = dry_run_step(&self.cx, &self.spec, incarnation, self.cx.clock.now(), first).await?;
-            Ok(if done.is_some() {
-                crate::scheduler::Step::Done
-            } else {
-                crate::scheduler::Step::More
-            })
+            match dry_run_step(
+                &self.cx,
+                &self.spec,
+                target,
+                self.owner.as_ref(),
+                self.cx.clock.now(),
+                first,
+            )
+            .await?
+            {
+                DryRunStepOutcome::Done(_) => Ok(crate::scheduler::Step::Done),
+                DryRunStepOutcome::More(owner) => {
+                    self.owner = Some(owner);
+                    Ok(crate::scheduler::Step::More)
+                }
+            }
         })
     }
 
@@ -1017,89 +1436,168 @@ impl crate::scheduler::HeavyJob for DryRunJob {
     }
 }
 
+enum DryRunStepOutcome {
+    Done(Box<DryRun>),
+    More(DryRunOwner),
+}
+
 /// Runs the dry run of `spec`'s proposed split over the log window ending `now` to its end (or
 /// returns the finished one), and stores it.
 pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
     let id = spec.id.clone();
-    let Some(incarnation) = cx
+    let Some(target) = cx
         .db
-        .read(move |c| Ok::<_, anyhow::Error>(super::store::incarnation(c, &id)?))
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let Some(inc) = super::store::incarnation(&tx, &id)? else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let seq = live_build_ownership(&tx, &id, inc)?.proposal_seq;
+            Ok(Some(TargetProposal {
+                incarnation: inc,
+                proposal_seq: seq,
+            }))
+        })
         .await?
     else {
         return Ok(DryRun::default());
     };
     let mut first = true;
+    let mut owner: Option<DryRunOwner> = None;
     loop {
-        if let Some(r) = dry_run_step(cx, spec, incarnation, now, first).await? {
-            return Ok(r);
+        match dry_run_step(cx, spec, target, owner.as_ref(), now, first).await? {
+            DryRunStepOutcome::Done(r) => return Ok(*r),
+            DryRunStepOutcome::More(o) => {
+                owner = Some(o);
+                first = false;
+            }
         }
-        first = false;
     }
 }
 
-/// One step of `spec`'s dry run for `expected_inc`; `Some(report)` once it has finished (or when
-/// superseded by a newer proposal or bundle incarnation). A first step that finds a finished dry
-/// run of the same proposal for the same incarnation returns it; one that finds a running one
-/// resumes it; otherwise it starts a new one over the window ending `now` (keeping when core first
-/// saw this incarnation's proposal).
+struct LiveRow {
+    run: Box<DryRun>,
+    owner: Option<DryRunOwner>,
+    progress: Option<String>,
+}
+
+/// One step of `spec`'s dry run for `target` (and `pinned_owner` once registered/started).
+/// A first step that finds a finished dry run for the same proposal ownership returns it; one
+/// that finds a running one resumes it; otherwise it starts a new one over the window ending `now`.
 async fn dry_run_step(
     cx: &BuildCx,
     spec: &Spec,
-    expected_inc: i64,
+    target: TargetProposal,
+    pinned_owner: Option<&DryRunOwner>,
     now: jiff::Timestamp,
     first: bool,
-) -> Result<Option<DryRun>> {
+) -> Result<DryRunStepOutcome> {
+    let expected_inc = target.incarnation;
+    let expected_seq = target.proposal_seq;
     let lock = cx.compiler.dry_run_lock(&spec.id);
     let _g = lock.lock().await;
     let id = spec.id.clone();
     let p = proposed(spec).to_string();
-    // The run's row, strictly scoped to `expected_inc`.
+    let pinned = pinned_owner.cloned();
+    // The run's row, strictly scoped to `(expected_inc, expected_seq)` and `pinned_owner`.
     enum LiveDryRun {
         Stale,
-        Live(Option<(Box<DryRun>, Option<String>)>),
+        Live(Option<LiveRow>),
     }
     let row = {
         let id = id.clone();
+        let pinned = pinned.clone();
         cx.db
             .read(move |c| {
                 let tx = c.unchecked_transaction()?;
                 if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
                     return Ok::<_, anyhow::Error>(LiveDryRun::Stale);
                 }
-                let d = last_dry_run_for(&tx, &id, expected_inc)?;
-                let prog: Option<String> = if d.is_some() {
-                    tx.query_row(
-                        "SELECT progress_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                let build = live_build_ownership(&tx, &id, expected_inc)?;
+                if build.proposal_seq != expected_seq {
+                    return Ok(LiveDryRun::Stale);
+                }
+                let raw: Option<(DryRun, Option<String>, Option<String>)> = tx
+                    .query_row(
+                        "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from,
+                                window_to, blocks, cold_blocks, detail_json, error, progress_json
+                         FROM tier_dry_runs WHERE bundle_id = ?1",
                         [&id],
-                        |r| r.get(0),
+                        |r| {
+                            let detail_json: Option<String> = r.get(9)?;
+                            let d = DryRun {
+                                definition_hash: r.get(0)?,
+                                proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                                status: r.get(2)?,
+                                started_at: r.get(3)?,
+                                finished_at: r.get(4)?,
+                                window_from: r.get(5)?,
+                                window_to: r.get(6)?,
+                                blocks: r.get(7)?,
+                                cold_blocks: r.get(8)?,
+                                detail: public_detail(detail_json.as_deref()),
+                                error: r.get(10)?,
+                            };
+                            Ok((d, detail_json, r.get(11)?))
+                        },
                     )
-                    .optional()?
-                    .flatten()
-                } else {
-                    None
+                    .optional()?;
+                let Some((d, detail_json, prog)) = raw else {
+                    return Ok(if pinned.is_some() {
+                        LiveDryRun::Stale
+                    } else {
+                        LiveDryRun::Live(None)
+                    });
                 };
-                Ok(LiveDryRun::Live(d.map(|d| (Box::new(d), prog))))
+                match classify_with_build(expected_inc, build, detail_json.as_deref()) {
+                    RowOwnership::CurrentProposal(cur_owner) => {
+                        if let Some(pin) = &pinned
+                            && cur_owner.as_ref() != Some(pin)
+                        {
+                            return Ok(LiveDryRun::Stale);
+                        }
+                        Ok(LiveDryRun::Live(Some(LiveRow {
+                            run: Box::new(d),
+                            owner: cur_owner,
+                            progress: prog,
+                        })))
+                    }
+                    RowOwnership::SameIncarnationOlderProposal | RowOwnership::Unowned => {
+                        if pinned.is_some() {
+                            Ok(LiveDryRun::Stale)
+                        } else {
+                            Ok(LiveDryRun::Live(None))
+                        }
+                    }
+                }
             })
             .await?
     };
     let LiveDryRun::Live(row) = row else {
-        // Bundle deleted or recreated under another incarnation.
-        return Ok(Some(DryRun::default()));
+        // Bundle deleted, recreated under another incarnation, or proposal superseded.
+        return Ok(DryRunStepOutcome::Done(Box::default()));
     };
     let running = row
         .as_ref()
-        .filter(|(d, _)| d.proposed == proposed(spec))
-        .map(|(d, prog)| ((**d).clone(), prog.clone()));
-    let (run, mut prog) = match running {
-        Some((d, _)) if d.status == "done" || d.status == "failed" => return Ok(Some(d)),
-        Some((d, Some(prog))) => (d, serde_json::from_str::<Progress>(&prog).unwrap_or_default()),
+        .filter(|r| r.run.proposed == proposed(spec))
+        .map(|r| ((*r.run).clone(), r.owner.clone(), r.progress.clone()));
+    let (run, active_owner, mut prog) = match running {
+        Some((d, _, _)) if d.status == "done" || d.status == "failed" => {
+            return Ok(DryRunStepOutcome::Done(Box::new(d)));
+        }
+        Some((d, Some(owner), Some(prog))) => (
+            d,
+            owner,
+            serde_json::from_str::<Progress>(&prog).unwrap_or_default(),
+        ),
         other => {
             if !first && other.is_none() {
                 // Replaced by a newer proposal's run: this one stops.
-                return Ok(Some(DryRun::default()));
+                return Ok(DryRunStepOutcome::Done(Box::default()));
             }
-            let Some(started) = start_run(cx, spec, expected_inc, now, other.map(|(d, _)| d)).await? else {
-                return Ok(Some(DryRun::default()));
+            let same = other.map(|(d, o, _)| (d, o));
+            let Some(started) = start_run(cx, spec, target, pinned.as_ref(), now, same).await? else {
+                return Ok(DryRunStepOutcome::Done(Box::default()));
             };
             started
         }
@@ -1121,14 +1619,14 @@ async fn dry_run_step(
             out.status = "failed".into();
             out.error = Some(format!("{e:#}"));
             out.finished_at = Some(cx.clock.now_ts());
-            if !store_run(cx, &id, expected_inc, &out, None).await? {
-                return Ok(Some(DryRun::default()));
+            if !store_completed_run(cx, &id, &active_owner, &out).await? {
+                return Ok(DryRunStepOutcome::Done(Box::default()));
             }
             // A failed dry run holds the split no longer.
-            if needs_split(cx, spec, expected_inc).await {
+            if needs_split(cx, spec, &active_owner).await {
                 request_split(cx, spec);
             }
-            return Ok(Some(out));
+            return Ok(DryRunStepOutcome::Done(Box::new(out)));
         }
     };
     #[cfg(feature = "testkit")]
@@ -1136,10 +1634,10 @@ async fn dry_run_step(
         pause.await;
     }
     if !finished {
-        if !store_progress(cx, &id, expected_inc, &p, &prog).await? {
-            return Ok(Some(DryRun::default()));
+        if !store_progress(cx, &id, &active_owner, &p, &prog).await? {
+            return Ok(DryRunStepOutcome::Done(Box::default()));
         }
-        return Ok(None);
+        return Ok(DryRunStepOutcome::More(active_owner));
     }
     let mut out = run;
     out.status = "done".into();
@@ -1153,28 +1651,31 @@ async fn dry_run_step(
         "top_cold_keys": top.iter().map(|(k, n)| serde_json::json!({"key": k, "blocks": n})).collect::<Vec<_>>(),
     }));
     out.finished_at = Some(cx.clock.now_ts());
-    if !store_run(cx, &id, expected_inc, &out, None).await? {
-        return Ok(Some(DryRun::default()));
+    if !store_completed_run(cx, &id, &active_owner, &out).await? {
+        return Ok(DryRunStepOutcome::Done(Box::default()));
     }
     tracing::info!(bundle = %id, blocks = ?out.blocks, cold = ?out.cold_blocks, "tiering dry run");
     // The split waited for this report: build it now.
-    if needs_split(cx, spec, expected_inc).await {
+    if needs_split(cx, spec, &active_owner).await {
         request_split(cx, spec);
     }
-    Ok(Some(out))
+    Ok(DryRunStepOutcome::Done(Box::new(out)))
 }
 
-/// Starts a dry run of `spec`'s proposal for `expected_inc`: the window, the cutoff, a `running`
-/// row (keeping when core first saw this incarnation's proposal, and the split last applied).
-/// Returns `Ok(None)` without writing if the bundle was deleted or recreated under another
-/// incarnation.
+/// Starts a dry run of `spec`'s proposal for `(expected_inc, expected_seq)`: the window, the
+/// cutoff, a `running` row with durable [`DryRunOwner`] ownership (keeping when core first saw
+/// this exact proposal registration, and the split last applied for `expected_inc`). Returns
+/// `Ok(None)` without writing if deleted, recreated, or superseded by a newer registration.
 async fn start_run(
     cx: &BuildCx,
     spec: &Spec,
-    expected_inc: i64,
+    target: TargetProposal,
+    pinned_owner: Option<&DryRunOwner>,
     now: jiff::Timestamp,
-    same: Option<DryRun>,
-) -> Result<Option<(DryRun, Progress)>> {
+    same: Option<(DryRun, Option<DryRunOwner>)>,
+) -> Result<Option<(DryRun, DryRunOwner, Progress)>> {
+    let expected_inc = target.incarnation;
+    let expected_seq = target.proposal_seq;
     let window = cx
         .settings()
         .retention
@@ -1191,17 +1692,22 @@ async fn start_run(
             if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
                 return Ok::<_, anyhow::Error>(None);
             }
+            if live_build_ownership(&tx, &id, expected_inc)?.proposal_seq != expected_seq {
+                return Ok(None);
+            }
             Ok(Some(it_cutoff(&keys.head(&tx, &id), mib, &from_s)?))
         })
         .await?;
     let Some(cutoff) = cutoff else {
         return Ok(None);
     };
-    let run = DryRun {
+    let same_started_at = same.as_ref().map(|(d, _)| d.started_at.clone());
+    let fallback_started_at = cx.clock.now_ts();
+    let mut run = DryRun {
         definition_hash: spec.def_hash.clone(),
         proposed: proposed(spec),
         status: "running".into(),
-        started_at: same.map(|d| d.started_at).unwrap_or_else(|| cx.clock.now_ts()),
+        started_at: same_started_at.unwrap_or_else(|| fallback_started_at.clone()),
         window_from: Some(crate::util::ts(&from)),
         window_to: Some(crate::util::ts(&now)),
         ..Default::default()
@@ -1210,40 +1716,148 @@ async fn start_run(
         cutoff: Some(cutoff),
         ..Default::default()
     };
-    if !store_run(cx, &spec.id, expected_inc, &run, Some(&prog)).await? {
-        return Ok(None);
-    }
-    Ok(Some((run, prog)))
-}
-
-async fn store_run(
-    cx: &BuildCx,
-    bundle: &str,
-    expected_inc: i64,
-    o: &DryRun,
-    prog: Option<&Progress>,
-) -> Result<bool> {
-    let o = o.clone();
-    let id = bundle.to_string();
-    let prog = prog.map(serde_json::to_string).transpose()?;
-    cx.db
+    let id = spec.id.clone();
+    let p = run.proposed.to_string();
+    let prog_json = serde_json::to_string(&prog)?;
+    let pinned = pinned_owner.cloned();
+    let run_write = run.clone();
+    let stored = cx
+        .db
         .write(move |c| {
             let tx = c.transaction()?;
             if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
-                return Ok::<_, anyhow::Error>(false);
+                return Ok::<_, anyhow::Error>(None);
             }
-            if !dry_run_row_owned(&tx, &id, Some(expected_inc))? {
-                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+            let build = live_build_ownership(&tx, &id, expected_inc)?;
+            if build.proposal_seq != expected_seq {
+                return Ok(None);
             }
+            let existing: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT proposed_json, started_at, detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let existing_class = existing.as_ref().map(|(prev_p, prev_started, detail_json)| {
+                (
+                    prev_p.as_str(),
+                    prev_started.as_str(),
+                    classify_with_build(expected_inc, build, detail_json.as_deref()),
+                )
+            });
+            let (owner, started_at) = if let Some(pin) = pinned {
+                // Must still match the exact registered row; never overwrite a newer registration.
+                match existing_class {
+                    Some((prev_p, prev_started, RowOwnership::CurrentProposal(Some(cur))))
+                        if prev_p == p && cur == pin =>
+                    {
+                        (pin, prev_started.to_string())
+                    }
+                    _ => return Ok(None),
+                }
+            } else {
+                match existing_class {
+                    Some((prev_p, prev_started, RowOwnership::CurrentProposal(Some(cur)))) if prev_p == p => {
+                        (cur, prev_started.to_string())
+                    }
+                    Some((prev_p, prev_started, RowOwnership::CurrentProposal(None))) if prev_p == p => (
+                        DryRunOwner {
+                            incarnation: expected_inc,
+                            proposal_seq: expected_seq,
+                            token: new_token(&tx)?,
+                        },
+                        prev_started.to_string(),
+                    ),
+                    Some((_, _, RowOwnership::SameIncarnationOlderProposal | RowOwnership::CurrentProposal(_))) => (
+                        DryRunOwner {
+                            incarnation: expected_inc,
+                            proposal_seq: expected_seq,
+                            token: new_token(&tx)?,
+                        },
+                        fallback_started_at.clone(),
+                    ),
+                    Some((_, _, RowOwnership::Unowned)) | None => {
+                        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+                        (
+                            DryRunOwner {
+                                incarnation: expected_inc,
+                                proposal_seq: expected_seq,
+                                token: new_token(&tx)?,
+                            },
+                            fallback_started_at.clone(),
+                        )
+                    }
+                }
+            };
+            let detail = encode_detail(None, &owner)?;
             tx.execute(
                 "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, finished_at,
                     window_from, window_to, blocks, cold_blocks, detail_json, error, progress_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 VALUES (?1, ?2, ?3, 'running', ?4, NULL, ?5, ?6, NULL, NULL, ?7, NULL, ?8)
                  ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
-                    proposed_json = excluded.proposed_json, status = excluded.status, started_at = excluded.started_at,
-                    finished_at = excluded.finished_at, window_from = excluded.window_from, window_to = excluded.window_to,
-                    blocks = excluded.blocks, cold_blocks = excluded.cold_blocks, detail_json = excluded.detail_json,
-                    error = excluded.error, progress_json = excluded.progress_json",
+                    proposed_json = excluded.proposed_json, status = 'running', started_at = excluded.started_at,
+                    finished_at = NULL, window_from = excluded.window_from, window_to = excluded.window_to,
+                    blocks = NULL, cold_blocks = NULL, detail_json = excluded.detail_json,
+                    error = NULL, progress_json = excluded.progress_json",
+                params![
+                    id,
+                    run_write.definition_hash,
+                    p,
+                    started_at,
+                    run_write.window_from,
+                    run_write.window_to,
+                    detail,
+                    prog_json
+                ],
+            )?;
+            tx.commit()?;
+            Ok(Some((owner, started_at)))
+        })
+        .await?;
+    let Some((owner, started_at)) = stored else {
+        return Ok(None);
+    };
+    run.started_at = started_at;
+    Ok(Some((run, owner, prog)))
+}
+
+async fn store_completed_run(
+    cx: &BuildCx,
+    bundle: &str,
+    expected_owner: &DryRunOwner,
+    o: &DryRun,
+) -> Result<bool> {
+    let o = o.clone();
+    let id = bundle.to_string();
+    let expected = expected_owner.clone();
+    let detail = encode_detail(o.detail.as_ref(), &expected)?;
+    cx.db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected.incarnation) {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            let build = live_build_ownership(&tx, &id, expected.incarnation)?;
+            if build.proposal_seq != expected.proposal_seq {
+                return Ok(false);
+            }
+            let cur_detail: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let cur_owner = cur_detail.flatten().and_then(|d| parse_owner(Some(&d)));
+            if cur_owner.as_ref() != Some(&expected) {
+                return Ok(false);
+            }
+            let updated = tx.execute(
+                "UPDATE tier_dry_runs SET definition_hash = ?2, proposed_json = ?3, status = ?4,
+                    started_at = ?5, finished_at = ?6, window_from = ?7, window_to = ?8,
+                    blocks = ?9, cold_blocks = ?10, detail_json = ?11, error = ?12, progress_json = NULL
+                 WHERE bundle_id = ?1",
                 params![
                     id,
                     o.definition_hash,
@@ -1255,13 +1869,12 @@ async fn store_run(
                     o.window_to,
                     o.blocks,
                     o.cold_blocks,
-                    o.detail.as_ref().map(|d| d.to_string()),
-                    o.error,
-                    prog
+                    detail,
+                    o.error
                 ],
             )?;
             tx.commit()?;
-            Ok(true)
+            Ok(updated > 0)
         })
         .await
 }
@@ -1269,7 +1882,7 @@ async fn store_run(
 async fn store_progress(
     cx: &BuildCx,
     bundle: &str,
-    expected_inc: i64,
+    expected_owner: &DryRunOwner,
     proposal: &str,
     prog: &Progress,
 ) -> Result<bool> {
@@ -1278,13 +1891,27 @@ async fn store_progress(
         proposal.to_string(),
         serde_json::to_string(prog)?,
     );
+    let expected = expected_owner.clone();
     cx.db
         .write(move |c| {
             let tx = c.transaction()?;
-            if super::store::incarnation(&tx, &id)? != Some(expected_inc)
-                || !dry_run_row_owned(&tx, &id, Some(expected_inc))?
-            {
+            if super::store::incarnation(&tx, &id)? != Some(expected.incarnation) {
                 return Ok::<_, anyhow::Error>(false);
+            }
+            let build = live_build_ownership(&tx, &id, expected.incarnation)?;
+            if build.proposal_seq != expected.proposal_seq {
+                return Ok(false);
+            }
+            let cur_detail: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT detail_json FROM tier_dry_runs WHERE bundle_id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let cur_owner = cur_detail.flatten().and_then(|d| parse_owner(Some(&d)));
+            if cur_owner.as_ref() != Some(&expected) {
+                return Ok(false);
             }
             let updated = tx.execute(
                 "UPDATE tier_dry_runs SET progress_json = ?3 WHERE bundle_id = ?1 AND proposed_json = ?2 AND status = 'running'",
@@ -1482,30 +2109,39 @@ fn last_dry_run_inner(
     bundle: &str,
     expected_inc: Option<i64>,
 ) -> rusqlite::Result<Option<DryRun>> {
-    if !dry_run_row_owned(c, bundle, expected_inc)? {
+    let raw: Option<(DryRun, Option<String>)> = c
+        .query_row(
+            "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from, window_to, blocks,
+                    cold_blocks, detail_json, error FROM tier_dry_runs WHERE bundle_id = ?1",
+            [bundle],
+            |r| {
+                let detail_json: Option<String> = r.get(9)?;
+                Ok((
+                    DryRun {
+                        definition_hash: r.get(0)?,
+                        proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                        status: r.get(2)?,
+                        started_at: r.get(3)?,
+                        finished_at: r.get(4)?,
+                        window_from: r.get(5)?,
+                        window_to: r.get(6)?,
+                        blocks: r.get(7)?,
+                        cold_blocks: r.get(8)?,
+                        detail: public_detail(detail_json.as_deref()),
+                        error: r.get(10)?,
+                    },
+                    detail_json,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((dry_run, detail_json)) = raw else {
         return Ok(None);
+    };
+    match classify_row_ownership(c, bundle, detail_json.as_deref(), expected_inc)? {
+        RowOwnership::CurrentProposal(_) => Ok(Some(dry_run)),
+        RowOwnership::SameIncarnationOlderProposal | RowOwnership::Unowned => Ok(None),
     }
-    c.query_row(
-        "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from, window_to, blocks,
-                cold_blocks, detail_json, error FROM tier_dry_runs WHERE bundle_id = ?1",
-        [bundle],
-        |r| {
-            Ok(DryRun {
-                definition_hash: r.get(0)?,
-                proposed: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                status: r.get(2)?,
-                started_at: r.get(3)?,
-                finished_at: r.get(4)?,
-                window_from: r.get(5)?,
-                window_to: r.get(6)?,
-                blocks: r.get(7)?,
-                cold_blocks: r.get(8)?,
-                detail: r.get::<_, Option<String>>(9)?.and_then(|s| serde_json::from_str(&s).ok()),
-                error: r.get(10)?,
-            })
-        },
-    )
-    .optional()
 }
 
 #[cfg(test)]
@@ -1576,5 +2212,226 @@ mod tests {
         )
         .unwrap();
         assert_eq!(it_cutoff(&head(&c), Some(1), "z").unwrap(), Cutoff::AllCold);
+    }
+
+    fn ownership_db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE bundles(
+                 id TEXT PRIMARY KEY,
+                 purpose TEXT NOT NULL DEFAULT 'block',
+                 incarnation INTEGER NOT NULL
+             );
+             CREATE TABLE bundle_builds(
+                 bundle_id TEXT PRIMARY KEY,
+                 feed_runs_json TEXT NOT NULL DEFAULT '{}',
+                 definition_hash TEXT NOT NULL DEFAULT '',
+                 head_id TEXT,
+                 built_at TEXT,
+                 status TEXT NOT NULL DEFAULT 'never',
+                 error TEXT,
+                 failed_at TEXT,
+                 stats_json TEXT,
+                 state_json TEXT
+             );
+             CREATE TABLE tier_dry_runs(
+                 bundle_id TEXT PRIMARY KEY,
+                 definition_hash TEXT NOT NULL,
+                 proposed_json TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 window_from TEXT,
+                 window_to TEXT,
+                 blocks INTEGER,
+                 cold_blocks INTEGER,
+                 detail_json TEXT,
+                 error TEXT,
+                 progress_json TEXT,
+                 released_json TEXT
+             );",
+        )
+        .unwrap();
+        c
+    }
+
+    /// Blocker (3): a predecessor/ambiguous `tier_dry_runs` row without a matching `bundle_builds`
+    /// row must NEVER inherit old start/release evidence, whereas a legitimate fresh first run
+    /// (also with no `bundle_builds` row yet) persists `_picket_owner` in `detail_json`, passes
+    /// every ownership check, strips `_picket_owner` from public `DryRun.detail`, and survives
+    /// `purge_unowned_row` for its live incarnation.
+    #[test]
+    fn predecessor_recovery_unowned_row_is_rejected_and_fresh_first_run_persists_ownership() {
+        let mut c = ownership_db();
+        c.execute(
+            "INSERT INTO bundles(id, purpose, incarnation) VALUES ('b', 'block', 42)",
+            [],
+        )
+        .unwrap();
+        // 1. Predecessor completed row with NO `_picket_owner` and NO `bundle_builds` row.
+        c.execute(
+            "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at,
+                 finished_at, blocks, cold_blocks, detail_json, released_json)
+             VALUES ('b', 'd-old', '{\"hot_max_mib\":1,\"tiers\":{\"f\":\"auto\"}}', 'done',
+                 '2026-11-01T00:00:00Z', '2026-11-01T00:01:00Z', 10, 4,
+                 '{\"by_tier\":{\"auto\":10},\"top_cold\":[]}',
+                 '{\"hot_max_mib\":1,\"tiers\":{\"f\":\"auto\"}}')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            classify_row_ownership(
+                &c,
+                "b",
+                Some("{\"by_tier\":{\"auto\":10},\"top_cold\":[]}"),
+                Some(42),
+            )
+            .unwrap(),
+            RowOwnership::Unowned
+        );
+        assert!(hold_row(&c, "b", Some(42)).unwrap().is_none());
+        assert!(last_dry_run_for(&c, "b", 42).unwrap().is_none());
+        assert!(last_dry_run(&c, "b").unwrap().is_none());
+
+        // 2. Even a `detail_json IS NULL` row with NO `bundle_builds` row is rejected as Unowned.
+        c.execute(
+            "UPDATE tier_dry_runs SET status = 'running', detail_json = NULL WHERE bundle_id = 'b'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            classify_row_ownership(&c, "b", None, Some(42)).unwrap(),
+            RowOwnership::Unowned
+        );
+        assert!(hold_row(&c, "b", Some(42)).unwrap().is_none());
+        assert!(last_dry_run_for(&c, "b", 42).unwrap().is_none());
+
+        // 3. `purge_unowned_row` removes the unowned predecessor row.
+        {
+            let tx = c.transaction().unwrap();
+            purge_unowned_row(&tx, "b", 42).unwrap();
+            tx.commit().unwrap();
+        }
+        let remaining: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM tier_dry_runs WHERE bundle_id = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        // 4. Legitimate fresh first run (STILL with NO `bundle_builds` row) persists `_picket_owner`
+        //    for `(incarnation = 42, proposal_seq = 0)` and passes all read/release checks while
+        //    stripping `_picket_owner` from public `DryRun.detail`.
+        let owner = DryRunOwner {
+            incarnation: 42,
+            proposal_seq: 0,
+            token: new_token(&c).unwrap(),
+        };
+        let running_detail = encode_detail(None, &owner).unwrap();
+        assert!(public_detail(Some(&running_detail)).is_none());
+        let done_public = serde_json::json!({"by_tier": {"auto": 7}, "top_cold": []});
+        let done_detail = encode_detail(Some(&done_public), &owner).unwrap();
+        assert_eq!(public_detail(Some(&done_detail)), Some(done_public.clone()));
+        c.execute(
+            "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at,
+                 finished_at, blocks, cold_blocks, detail_json)
+             VALUES ('b', 'd-fresh', '{\"hot_max_mib\":1,\"tiers\":{\"f\":\"auto\"}}', 'done',
+                 '2026-12-06T00:00:00Z', '2026-12-06T00:00:05Z', 7, 2, ?1)",
+            [&done_detail],
+        )
+        .unwrap();
+        assert_eq!(
+            classify_row_ownership(&c, "b", Some(&done_detail), Some(42)).unwrap(),
+            RowOwnership::CurrentProposal(Some(owner.clone()))
+        );
+        let hr = hold_row(&c, "b", Some(42)).unwrap().expect("owned fresh run");
+        assert!(hr.report_current);
+        assert_eq!(hr.owner, Some(owner));
+        let dr = last_dry_run_for(&c, "b", 42).unwrap().expect("visible dry run");
+        assert_eq!(dr.detail, Some(done_public));
+        assert!(
+            !dr.detail
+                .as_ref()
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key(OWNER_KEY),
+            "internal owner envelope must never leak into API DryRun.detail"
+        );
+
+        // `purge_unowned_row` keeps the fresh run for its live incarnation (42) and drops it for another (99).
+        {
+            let tx = c.transaction().unwrap();
+            purge_unowned_row(&tx, "b", 42).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(last_dry_run_for(&c, "b", 42).unwrap().is_some());
+        {
+            let tx = c.transaction().unwrap();
+            purge_unowned_row(&tx, "b", 99).unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(last_dry_run_for(&c, "b", 42).unwrap().is_none());
+    }
+
+    /// Preserves `6433bc99`'s non-scanning 256-bundle property: both `forget_unconfigured` and
+    /// `release_reported` drive from `tier_dry_runs` and probe `bundles` by primary key, so with
+    /// 256 configured bundles and an empty `tier_dry_runs` table neither query scans `bundles` or
+    /// decodes `bundle_builds`.
+    #[test]
+    fn forget_unconfigured_and_release_queries_drive_from_dry_runs_on_256_bundles() {
+        let mut c = ownership_db();
+        {
+            let tx = c.transaction().unwrap();
+            for i in 0..256i64 {
+                tx.execute(
+                    "INSERT INTO bundles(id, purpose, incarnation) VALUES (?1, 'block', ?2)",
+                    params![format!("b-{i:03}"), i + 1],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO bundle_builds(bundle_id, status, state_json) VALUES (?1, 'ok', ?2)",
+                    params![format!("b-{i:03}"), format!("{{\"incarnation\":{}}}", i + 1)],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let plan_of = |sql: &str| -> Vec<String> {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            st.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        for (name, sql) in [
+            ("forget_unconfigured", FORGET_UNCONFIGURED_SQL),
+            ("release_reported", RELEASE_REPORTED_SQL),
+        ] {
+            let plan = plan_of(sql);
+            assert!(
+                plan.iter()
+                    .any(|p| p.contains("SCAN d") || p.contains("SCAN tier_dry_runs")),
+                "{name} must drive from tier_dry_runs, got plan: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|p| p.contains("SCAN b") || p.contains("SCAN bundles")),
+                "{name} must NOT scan bundles on 256-bundle installs, got plan: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|p| p.contains("SEARCH b") || p.contains("SEARCH bundles")),
+                "{name} must probe bundles by primary key, got plan: {plan:?}"
+            );
+            let mut st = c.prepare(sql).unwrap();
+            let count = st.query_map([], |_| Ok(())).unwrap().count();
+            assert_eq!(count, 0, "{name} returns 0 rows when tier_dry_runs is empty");
+        }
     }
 }

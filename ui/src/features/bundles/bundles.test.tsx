@@ -2315,34 +2315,34 @@ describe("adding feeds to a bundle", () => {
       expect(setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length).toBe(pollsBeforeOverview);
 
       // 3. Save with `effects.edges` non-empty (no rebuild of this bundle) keeps polling at 3s
-      //    until the affected edge applies its new configuration, even when the bundle is already ok.
+      //    AND reflects actual edge config rollout stages & edge rows (unconfirmed -> pending ->
+      //    failed -> applied) rather than showing the previous bundle head's Applied state.
+      const bundleEdgeItem = {
+        kind: "bundle",
+        target: "b-ads",
+        published: "h-1",
+        published_at: "2026-12-06T00:00:00Z",
+        applied: "h-1",
+        applied_at: "2026-12-06T00:00:00Z",
+        state: "applied",
+        reason: null,
+        detail: null,
+        mixed: false,
+      };
       statusBody = {
         ...statusBody,
         status: "ok",
         head: "h-1",
         built_at: "2026-12-06T00:00:00Z",
         feed_runs: { "manual-block": 7 },
-        edges: { "edge-1": { published: "h-1", active: "h-1" } },
+        edges: { "edge-1": bundleEdgeItem },
       };
       edgeStatus = {
         ...edgeStatus,
         rollout: {
           state: "applied",
           config: edgeItem("cfg-1", true),
-          bundles: [
-            {
-              kind: "bundle",
-              target: "b-ads",
-              published: "h-1",
-              published_at: "2026-12-06T00:00:00Z",
-              applied: "h-1",
-              applied_at: "2026-12-06T00:00:00Z",
-              state: "applied",
-              reason: null,
-              detail: null,
-              mixed: false,
-            },
-          ],
+          bundles: [bundleEdgeItem],
           verdict_sets: [],
         },
       };
@@ -2350,7 +2350,12 @@ describe("adding feeds to a bundle", () => {
         await queryClient.invalidateQueries({ queryKey: qk.bundle("b-ads", "status") });
         await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
       });
-      await waitFor(() => expect(within(screen.getByRole("list", { name: "Delivery to edges" })).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      const edgeList = () => screen.getByRole("list", { name: "Edges" });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+      await waitFor(() => expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done"), T);
+      await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done"), T);
+      await waitFor(() => expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveAttribute("data-state", "applied"), T);
 
       act(() => {
         startFollow(followKey, {
@@ -2359,22 +2364,208 @@ describe("adding feeds to a bundle", () => {
           effects: { builds: [], edges: ["edge-1"], none: false },
         });
       });
+      // Immediately unconfirmed while core still names cfg-1 (previous bundle head h-1 must NOT show Applied).
       await waitFor(() => expect(edgePolling()).toBe(true), T);
+      expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "waiting");
+      expect(within(chain()).getByText("Published").closest("li")).toHaveTextContent("To 0 of 1 edge");
+      expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "waiting");
+      expect(within(chain()).getByText("Applied").closest("li")).toHaveTextContent("After it is published");
+      expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveAttribute("data-state", "unconfirmed");
+      expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveTextContent("Waiting for core to publish the new configuration to this edge…");
 
-      // Once edge-1 applies the new config `cfg-2`, 3s polling settles cleanly.
+      // Core publishes cfg-2 (edge pending): Published -> done, Applied -> active, row -> pending, still polling.
       edgeStatus = {
         ...edgeStatus,
         rollout: {
           ...(edgeStatus.rollout as Rec),
-          config: edgeItem("cfg-2", true),
+          config: edgeItem("cfg-2", false),
         },
       };
       await act(async () => {
         await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
       });
+      await waitFor(() => expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done"), T);
+      expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "active");
+      expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveAttribute("data-state", "pending");
+      expect(edgePolling()).toBe(true);
+
+      // Edge refuses cfg-2 (failed): Published -> done, Applied -> failed, row -> failed, polling settles.
+      edgeStatus = {
+        ...edgeStatus,
+        rollout: {
+          ...(edgeStatus.rollout as Rec),
+          config: {
+            ...edgeItem("cfg-2", false),
+            state: "failed",
+            reason: "rejected",
+            detail: "bad config",
+          },
+        },
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
+      });
+      await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "failed"), T);
+      expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+      expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveAttribute("data-state", "failed");
       await waitFor(() => expect(edgePolling()).toBe(false), T);
+
+      // Next config cfg-3 is applied: Published -> done, Applied -> done, row -> applied, polling stays settled.
+      edgeStatus = {
+        ...edgeStatus,
+        rollout: {
+          ...(edgeStatus.rollout as Rec),
+          config: edgeItem("cfg-3", true),
+        },
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
+      });
+      await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done"), T);
+      expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "done");
+      expect(within(edgeList()).getByText("edge-1").closest("li")).toHaveAttribute("data-state", "applied");
+      expect(edgePolling()).toBe(false);
     } finally {
       setIntervalSpy.mockRestore();
     }
+  });
+
+  it("preserves a successful bundle Settings save (pendingWrite) when a competing save submitted after navigating away and back fails, and keeps pending UI active in reverse completion", async () => {
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254741009";
+    clearFollows();
+    const user = userEvent.setup();
+    let bundleDoc: Rec = {
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }],
+      hot_max_mib: null,
+      id: "b-ads",
+      max_shard_keys: 1_000_000,
+      name: "Ads",
+    };
+    const statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      head: "h-1",
+      built_at: "2026-12-06T00:00:00Z",
+      built_definition_hash: "H_1",
+      attempt_definition_hash: "H_1",
+      attempt_saved_definition_hash: "H_1",
+      attempt_config_seq: 1,
+      built_config_seq: 1,
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    let writeCount = 0;
+    let finishA!: () => void;
+    const gateA = new Promise<void>((r) => (finishA = r));
+    core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        refuses: true,
+        body: async (c: Call) => {
+          writeCount += 1;
+          const n = writeCount;
+          if (n === 1) {
+            await gateA;
+            bundleDoc = c.body as Rec;
+            return {
+              id: "b-ads",
+              entity: bundleDoc,
+              warnings: [],
+              effects: {
+                builds: ["b-ads"],
+                build_definitions: { "b-ads": "H_A" },
+                build_revisions: { "b-ads": `${inc}:2` },
+                edges: [],
+                none: false,
+              },
+            };
+          }
+          return reply(503, { error: { code: "unavailable", message: "save B unavailable" } });
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+
+    const { result: followSnap } = renderHook(() => useFollow("bundle:b-ads"));
+    const { router, unmount } = renderApp("/bundles/b-ads?tab=settings");
+    const nameInputA = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInputA);
+    await user.type(nameInputA, "Ads A");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(writeCount).toBe(1), T);
+    const idA = followSnap.current?.id;
+    expect(idA).toBeDefined();
+    expect(followSnap.current?.pendingWrite).toBe(true);
+
+    // Navigate away (confirming the unsaved-changes guard while save A is still in flight) and
+    // back to Settings, then submit competing save B. Save B pre-starts its own pendingWrite
+    // follow and queues behind save A in `serialised("bundles:b-ads")`.
+    const navAway = router.navigate({ to: "/alerts" });
+    await user.click(await screen.findByRole("button", { name: "Discard" }, T));
+    await act(async () => {
+      await navAway;
+    });
+    await act(async () => {
+      await router.navigate({ to: "/bundles/$bundleId", params: { bundleId: "b-ads" }, search: { tab: "settings" } });
+    });
+    const nameInputB = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInputB);
+    await user.type(nameInputB, "Ads B");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(followSnap.current?.id).not.toBe(idA), T);
+    expect(followSnap.current?.pendingWrite).toBe(true);
+
+    // Save A succeeds 200 -> queued save B runs and fails (stale conflict because save A moved the
+    // bundle): save A's committed follow (including build_revisions `${inc}:2`) is preserved!
+    await act(async () => finishA());
+    await waitFor(
+      () =>
+        expect(followSnap.current).toMatchObject({
+          id: idA,
+          pendingWrite: false,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "H_A" }, build_revisions: { "b-ads": `${inc}:2` } },
+        }),
+      T,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Also verify mounted Overview reverse completion (`pendingWrite: true` A & B -> B fails first
+    // while A is still in flight -> Built stays waiting and pending UI stays active until A lands).
+    let pendingA = 0;
+    let pendingB = 0;
+    act(() => {
+      pendingA = startFollow("bundle:b-ads", { what: "Pending A", pendingWrite: true });
+      pendingB = startFollow("bundle:b-ads", { what: "Pending B", pendingWrite: true });
+      endFollow("bundle:b-ads", pendingB);
+    });
+    expect(followSnap.current).toMatchObject({ id: pendingA, what: "Pending A", pendingWrite: true });
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+    act(() => {
+      followEffects(
+        "bundle:b-ads",
+        { builds: ["b-ads"], build_definitions: { "b-ads": "H_REV" }, build_revisions: { "b-ads": `${inc}:3` }, edges: [], none: false },
+        pendingA,
+      );
+    });
+    expect(followSnap.current).toMatchObject({
+      id: pendingA,
+      pendingWrite: false,
+      effects: { builds: ["b-ads"], build_revisions: { "b-ads": `${inc}:3` } },
+    });
+    unmount();
   });
 });
