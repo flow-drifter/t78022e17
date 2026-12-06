@@ -16,7 +16,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
 | 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired, and a scripted boot that fires them is open. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
-| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query lost or wrong. In-window p99 and the comparison with `d309166` are closed unmeasured. `BATCH_RESERVE`: #88. |
+| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). In-window p99 and the comparison with `d309166` are closed unmeasured. `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
 #29 stays open for item 2's physical writes and fixed partitions, item 6 on real configs and a
@@ -43,7 +43,8 @@ difference between two builds, never a refusal at load.
 
 The live load is five query classes, 20% each: hits, blocked subdomains, misses, exact-only
 subdomain misses, and a name the activation layer's `@@` exception allows. The harness asserts
-that no query times out or answers wrongly; a violation would have failed the run.
+that no query times out or gets the wrong response code; a violation would have failed the run. It
+compares response codes only, not the addresses in an answer.
 
 ## Item 1 — the update window
 

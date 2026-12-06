@@ -113,9 +113,9 @@ The hosted-runner campaign of [§7](../plans/153-activation-plan.md)
 ([`section7.md`](../../tools/plan153/section7.md), at `main` `aa1b531`) settles IP range deltas and
 whole-base replacement, above. It accepts the update window on its absolute cost: median 44–69 ms of
 CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2
-MiB at most), and no query lost or wrong. There is no uncontended machine to compare it with
-`d309166`, and the in-window p99 is unmeasured. Counts from deployed edges are closed, since Picket
-won't have any.
+MiB at most), and no query timed out or got the wrong response code (the campaign compared response
+codes, not answers). There is no uncontended machine to compare it with `d309166`, and the in-window
+p99 is unmeasured. Counts from deployed edges are closed, since Picket won't have any.
 
 A later run on the supported Cortex-A73 gateway (#107, #108) settles cold-probe CPU. Front coding
 adds 5.0–5.3 µs of CPU to a cold hit, about 21–24 µs against 16–19 µs, while a cold miss costs under
