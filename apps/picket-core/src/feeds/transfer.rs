@@ -163,7 +163,7 @@ pub async fn misp_type_of(state: &SharedState, feed: &str) -> Option<String> {
 }
 
 /// [`misp_type_of`] on a connection (inside the caller's read transaction).
-fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
+pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
     super::store::accepted_run(c, feed)
         .ok()
         .flatten()
@@ -1369,9 +1369,19 @@ pub async fn import(
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
             state.feeds.reload(state).await;
+            let new_source_gen = manual::manual_source_gen(state, &id).await?;
             let lock = state.feeds.save_lock(&id);
             let _g = lock.lock().await;
-            let r = manual::store_and_check(state, &id, made.file, None, actor).await?;
+            let guard = manual::ManualGuard {
+                source_gen: new_source_gen,
+                format: manual::ManualFormatGuard::Import(super::store::ImportBinding {
+                    format: def.format,
+                    format_options: def.format_options.clone(),
+                    misp_type: None,
+                }),
+                base_version: None,
+            };
+            let r = manual::store_and_check(state, &id, made.file, None, guard, actor).await?;
             Ok(Imported {
                 feed: id,
                 created: true,
@@ -1397,12 +1407,12 @@ pub async fn import(
                 None
             };
             same_format(&def, &made, target_type.as_deref())?;
+            let binding = super::store::ImportBinding {
+                format: def.format,
+                format_options: def.format_options.clone(),
+                misp_type: target_type,
+            };
             if !def.is_manual() {
-                let binding = super::store::ImportBinding {
-                    format: def.format,
-                    format_options: def.format_options.clone(),
-                    misp_type: target_type,
-                };
                 return merge_provider(state, &def, source_gen, binding, made).await;
             }
             let lock = state.feeds.save_lock(&feed);
@@ -1450,7 +1460,12 @@ pub async fn import(
                 .await
                 .map_err(|e| anyhow::anyhow!("the merge failed: {e}"))??
             };
-            let r = manual::store_and_check(state, &feed, file, current, actor).await?;
+            let guard = manual::ManualGuard {
+                source_gen,
+                format: manual::ManualFormatGuard::Import(binding),
+                base_version,
+            };
+            let r = manual::store_and_check(state, &feed, file, current, guard, actor).await?;
             Ok(Imported {
                 feed,
                 created: false,
@@ -1515,65 +1530,108 @@ async fn merge_provider(
         feed: def.id.clone(),
     };
     let mut file = made.file;
-    let data_dir = state.data_dir.clone();
-    let feed = def.id.clone();
-    let b2 = binding.clone();
+    let b3 = file.blake3().to_string();
     let (cap, _) = manual::caps(state);
     let max_bytes = cap.saturating_mul(MAX_WAITING_IMPORT_CAPS);
-    let accepted = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let fmt: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT format, format_options_json FROM feeds WHERE id = ?1",
-                    [&feed],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let same_feed = super::store::source_current(&tx, &feed, source_gen)?;
-            let same_format = fmt.is_some_and(|(f, o)| {
-                match (
-                    serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
-                    serde_json::from_str::<FormatOptions>(&o).ok(),
-                ) {
-                    (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b2.format, &b2.format_options),
-                    _ => false,
-                }
-            });
-            let same_type =
-                b2.format != FeedFormat::MispWarninglist || misp_type_in(&tx, &feed) == b2.misp_type;
-            if !(same_feed && same_format && same_type) {
-                return Ok::<_, anyhow::Error>(Err(Refused::Changed));
-            }
-            // Imports a source edit left behind can never run (their run drops them): they hold
-            // no place.
-            tx.execute(
-                "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
-                rusqlite::params![feed, source_gen],
-            )?;
-            let waiting: i64 = tx.query_row(
-                "SELECT count(*) FROM feed_imports WHERE feed_id = ?1",
-                [&feed],
-                |r| r.get(0),
-            )?;
-            if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
-                return Ok(Err(Refused::FeedFull));
-            }
-            let held: i64 = tx.query_row(
-                "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob",
-                [],
-                |r| r.get(0),
-            )?;
-            if crate::util::nonneg(held).saturating_add(file.size()) > max_bytes {
-                return Ok(Err(Refused::BytesFull));
-            }
-            let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
-            let id = super::store::add_import(&tx, &feed, &blob, source_gen, &b2)?;
-            tx.commit()?;
-            Ok(Ok(id))
+    enum ProviderAdopt {
+        Done(Result<i64, Refused>),
+        Retry(crate::modules::download::StagedFile),
+    }
+    let mut accepted = None;
+    for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let data_dir = state.data_dir.clone();
+        let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
+            let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+            Ok::<_, anyhow::Error>((file, plan))
         })
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("preparing provider import blob stopped: {e}"))??;
+        file = prepared_file;
+        let data_dir = state.data_dir.clone();
+        let feed = def.id.clone();
+        let b2 = binding.clone();
+        let step = state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let fmt: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT format, format_options_json FROM feeds WHERE id = ?1",
+                        [&feed],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let same_feed = super::store::source_current(&tx, &feed, source_gen)?;
+                let same_format = fmt.is_some_and(|(f, o)| {
+                    match (
+                        serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
+                        serde_json::from_str::<FormatOptions>(&o).ok(),
+                    ) {
+                        (Some(f), Some(o)) => {
+                            FormatOptions::reads_alike(f, &o, b2.format, &b2.format_options)
+                        }
+                        _ => false,
+                    }
+                });
+                let same_type =
+                    b2.format != FeedFormat::MispWarninglist || misp_type_in(&tx, &feed) == b2.misp_type;
+                if !(same_feed && same_format && same_type) {
+                    return Ok::<_, anyhow::Error>(ProviderAdopt::Done(Err(Refused::Changed)));
+                }
+                // Imports a source edit left behind can never run (their run drops them): they hold
+                // no place.
+                tx.execute(
+                    "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
+                    rusqlite::params![feed, source_gen],
+                )?;
+                let waiting: i64 = tx.query_row(
+                    "SELECT count(*) FROM feed_imports WHERE feed_id = ?1",
+                    [&feed],
+                    |r| r.get(0),
+                )?;
+                if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
+                    return Ok(ProviderAdopt::Done(Err(Refused::FeedFull)));
+                }
+                let held: i64 = tx.query_row(
+                    "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if crate::util::nonneg(held).saturating_add(file.size()) > max_bytes {
+                    return Ok(ProviderAdopt::Done(Err(Refused::BytesFull)));
+                }
+                let blob = match super::check::adopt_prepared(
+                    &tx,
+                    &data_dir,
+                    &mut file,
+                    plan,
+                    crate::blobs::kind::DOWNLOAD,
+                ) {
+                    Ok(blob) => blob,
+                    Err(crate::blobs::AdoptError::Changed) => return Ok(ProviderAdopt::Retry(file)),
+                    Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+                };
+                let id = super::store::add_import(&tx, &feed, &blob, source_gen, &b2)?;
+                tx.commit()?;
+                Ok(ProviderAdopt::Done(Ok(id)))
+            })
+            .await?;
+        match step {
+            ProviderAdopt::Done(res) => {
+                accepted = Some(res);
+                break;
+            }
+            ProviderAdopt::Retry(returned) => {
+                file = returned;
+            }
+        }
+    }
+    let accepted = accepted.ok_or_else(|| {
+        SaveError::Other(anyhow::anyhow!(
+            "provider import blob {b3} changed concurrently while adopting after {} attempts",
+            crate::blobs::MAX_ADOPT_RETRIES
+        ))
+    })?;
     let import = match accepted {
         Ok(id) => id,
         Err(Refused::Changed) => {

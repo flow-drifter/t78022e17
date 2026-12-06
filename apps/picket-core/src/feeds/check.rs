@@ -298,18 +298,25 @@ impl Download {
     }
 }
 
-/// Moves a staged download into the blob store, durably and in its gzip form
-/// (`blobs/<b3[0:2]>/<b3>.gz`, [`crate::blobs::store_staged`]; the caller compressed it before this
-/// write), and registers it. A stored blob (a manual save) is only registered.
-pub(crate) fn adopt(
+/// Adopts a staged download previously inspected and pre-compressed off the SQLite writer thread
+/// ([`crate::blobs::prepare_staged_text`]), validating both blob representations' identities in
+/// O(1) before placing/reusing and registering in `blobs`. Returns [`crate::blobs::AdoptError::Changed`]
+/// (leaving `file` intact) if a representation changed concurrently so the caller retries off-writer.
+pub(crate) fn adopt_prepared(
     c: &rusqlite::Transaction<'_>,
     data_dir: &std::path::Path,
     file: &mut StagedFile,
+    plan: crate::blobs::TextPlan,
     kind: &str,
-) -> Result<String> {
+) -> std::result::Result<String, crate::blobs::AdoptError> {
     let b3 = file.blake3().to_string();
-    crate::blobs::store_staged(data_dir, file).context("move a download into the blob store")?;
-    crate::blobs::register(c, &b3, kind, file.size())?;
+    crate::blobs::adopt_prepared_staged(data_dir, file, plan).map_err(|e| match e {
+        crate::blobs::AdoptError::Changed => crate::blobs::AdoptError::Changed,
+        crate::blobs::AdoptError::Other(err) => {
+            crate::blobs::AdoptError::Other(err.context("move a download into the blob store"))
+        }
+    })?;
+    crate::blobs::register(c, &b3, kind, file.size()).map_err(crate::blobs::AdoptError::Other)?;
     Ok(b3)
 }
 
@@ -1123,24 +1130,31 @@ async fn finish_feeds(
                 bytes,
                 method,
             }) => {
-                if let Some(file) = file {
-                    repair_retained_blob(&fc, file).await?;
+                let repair_err = if let Some(file) = file {
+                    repair_retained_blob(&fc, file).await.err()
+                } else {
+                    None
+                };
+                if let Some(e) = repair_err {
+                    on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
+                    false
+                } else {
+                    let times = checked_times(&observed, before.st.last_ok_at, now_done);
+                    let new_last = match (&before.st.last, new_state) {
+                        (Some(l), Some(s)) => Some(LastRun {
+                            state: s,
+                            ..l.clone()
+                        }),
+                        _ => None,
+                    };
+                    // The module says the source still serves `last`'s version.
+                    let seen = Seen {
+                        blob: None,
+                        version: before.st.last.as_ref().map(|l| l.version.clone()),
+                        full: crate::modules::download::is_full_download(method),
+                    };
+                    on_unchanged(&fc, bytes, method, times, new_last, seen).await?
                 }
-                let times = checked_times(&observed, before.st.last_ok_at, now_done);
-                let new_last = match (&before.st.last, new_state) {
-                    (Some(l), Some(s)) => Some(LastRun {
-                        state: s,
-                        ..l.clone()
-                    }),
-                    _ => None,
-                };
-                // The module says the source still serves `last`'s version.
-                let seen = Seen {
-                    blob: None,
-                    version: before.st.last.as_ref().map(|l| l.version.clone()),
-                    full: crate::modules::download::is_full_download(method),
-                };
-                on_unchanged(&fc, bytes, method, times, new_last, seen).await?
             }
             Ok(CheckOutcome::Changed {
                 updated_at,
@@ -1160,7 +1174,13 @@ async fn finish_feeds(
                     bytes,
                     method,
                 };
-                on_changed(&fc, c).await?
+                match on_changed(&fc, c).await {
+                    Ok(submitted) => submitted,
+                    Err(e) => {
+                        on_failure(&fc, CheckError::Failed(e), suppress_down).await?;
+                        false
+                    }
+                }
             }
         };
         if submitted {
@@ -1411,61 +1431,83 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
     }
 }
 
-/// Repairs a missing or corrupted retained blob when a check downloaded identical content
-/// (`CheckOutcome::Unchanged { file: Some(..) }` or `on_changed` with `identical == true`).
-/// Avoids compression and DB write locking when the stored file already verifies intact.
-async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool> {
+/// Repairs any missing or corrupted retained blob representation when a check downloaded identical
+/// content (`CheckOutcome::Unchanged { file: Some(..) }` or `on_changed` with `identical == true`).
+/// Keeps all decode/hash scans and gzip compression off the SQLite writer thread and retries on
+/// concurrent filesystem identity changes.
+async fn repair_retained_blob(fc: &FeedCtx<'_>, mut file: StagedFile) -> Result<bool> {
+    enum StepOutcome {
+        Repaired,
+        Skipped,
+        Retry(StagedFile),
+    }
+
     let state = fc.state;
     let b3 = file.blake3().to_string();
-    let size = file.size();
-    let data_dir = state.data_dir.clone();
-    let b3_check = b3.clone();
-    let existing =
-        tokio::task::spawn_blocking(move || crate::blobs::inspect_text(&data_dir, &b3_check, Some(size)))
-            .await
-            .context("checking retained feed blob stopped")??;
-    if existing.is_valid() {
-        return Ok(false);
-    }
-    let mut file = if existing == crate::blobs::ExistingText::CorruptPlain {
-        file
-    } else {
-        file.compressed().await?
-    };
     let feed = fc.feed().to_string();
     let sgen = fc.source_gen;
-    let data_dir = state.data_dir.clone();
-    let b3_write = b3.clone();
-    let repaired = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction()?;
-            if !store::source_current(&tx, &feed, sgen)? {
-                return Ok::<_, anyhow::Error>(false);
-            }
-            // Only repair a blob that is still registered in the blob store; never drop an
-            // unregistered file if retention already collected the row.
-            if crate::blobs::info(&tx, &b3_write)?.is_none() {
-                return Ok(false);
-            }
-            crate::blobs::store_staged(&data_dir, &mut file)?;
-            tx.commit()?;
-            Ok(true)
+    for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let data_dir = state.data_dir.clone();
+        let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
+            let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+            Ok::<_, anyhow::Error>((file, plan))
         })
-        .await?;
-    if repaired {
-        tracing::warn!(
-            feed = %fc.feed(),
-            blob = %b3,
-            "repaired a damaged retained feed blob from a fresh download"
-        );
-        let reg = state.entries.registry();
-        if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
-            state.feeds.want_rebuild(state, fc.feed());
-            reg.notify_damage();
+        .await
+        .context("checking retained feed blob stopped")??;
+        file = prepared_file;
+        if !plan.needs_write() {
+            file.discard();
+            return Ok(false);
+        }
+        let data_dir = state.data_dir.clone();
+        let feed_w = feed.clone();
+        let b3_write = b3.clone();
+        let step = state
+            .db
+            .write(move |db| {
+                let tx = db.transaction()?;
+                if !store::source_current(&tx, &feed_w, sgen)? {
+                    return Ok::<_, anyhow::Error>(StepOutcome::Skipped);
+                }
+                // Only repair a blob that is still registered in the blob store; never drop an
+                // unregistered file if retention already collected the row.
+                if crate::blobs::info(&tx, &b3_write)?.is_none() {
+                    return Ok(StepOutcome::Skipped);
+                }
+                match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
+                    Ok(()) => {
+                        tx.commit()?;
+                        Ok(StepOutcome::Repaired)
+                    }
+                    Err(crate::blobs::AdoptError::Changed) => Ok(StepOutcome::Retry(file)),
+                    Err(crate::blobs::AdoptError::Other(e)) => Err(e),
+                }
+            })
+            .await?;
+        match step {
+            StepOutcome::Repaired => {
+                tracing::warn!(
+                    feed = %fc.feed(),
+                    blob = %b3,
+                    "repaired a damaged retained feed blob from a fresh download"
+                );
+                let reg = state.entries.registry();
+                if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
+                    state.feeds.want_rebuild(state, fc.feed());
+                    reg.notify_damage();
+                }
+                return Ok(true);
+            }
+            StepOutcome::Skipped => return Ok(false),
+            StepOutcome::Retry(returned) => {
+                file = returned;
+            }
         }
     }
-    Ok(repaired)
+    anyhow::bail!(
+        "retained feed blob {b3} changed concurrently during repair after {} attempts",
+        crate::blobs::MAX_ADOPT_RETRIES
+    )
 }
 
 async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
@@ -1515,7 +1557,6 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         expires_s: None,
     };
     let tr = fc.train(0, Some(&obs), download);
-    let data_dir = state.data_dir.clone();
     let rec = CheckRecord {
         feed: feed.clone(),
         at: now,
@@ -1531,49 +1572,101 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         origin: "check",
         provider_check_id: fc.provider_check_id,
     };
-    let f = feed.clone();
-    let alerts = state.alerts.clone();
     let sgen = fc.source_gen;
     let summary = tr.summary.clone();
     let stale_in = fc.stale_input(&tr);
-    let mut file = c.file.compressed().await?;
     let ask = tr.ask;
-    let (s2, trained) = (state.clone(), tr.learner);
-    let stored = state
-        .db
-        .write(move |db| {
-            let tx = db.transaction()?;
-            if !store::source_current(&tx, &f, sgen)? {
-                // Deleted or edited meanwhile: the staged file goes with `file`.
-                return Ok::<_, anyhow::Error>(None);
+    let mut file = c.file;
+    let mut trained = tr.learner;
+    enum AdoptStep {
+        Stored(String, AlertChanges),
+        Stale,
+        Retry(StagedFile, Option<super::Learner>),
+    }
+    let stored = {
+        let mut out = None;
+        for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+            let data_dir = state.data_dir.clone();
+            let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
+                let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+                Ok::<_, anyhow::Error>((file, plan))
+            })
+            .await
+            .context("preparing feed download blob stopped")??;
+            file = prepared_file;
+            let data_dir = state.data_dir.clone();
+            let f = feed.clone();
+            let alerts = state.alerts.clone();
+            let rec_w = rec.clone();
+            let summary_w = summary.clone();
+            let stale_w = stale_in.clone();
+            let s2 = state.clone();
+            let trained_w = trained.take();
+            let step = state
+                .db
+                .write(move |db| {
+                    let tx = db.transaction()?;
+                    if !store::source_current(&tx, &f, sgen)? {
+                        // Deleted or edited meanwhile: the staged file goes with `file`.
+                        return Ok::<_, anyhow::Error>(AdoptStep::Stale);
+                    }
+                    let blob =
+                        match adopt_prepared(&tx, &data_dir, &mut file, plan, crate::blobs::kind::DOWNLOAD) {
+                            Ok(blob) => blob,
+                            Err(crate::blobs::AdoptError::Changed) => {
+                                return Ok(AdoptStep::Retry(file, trained_w));
+                            }
+                            Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+                        };
+                    store::record_check(&tx, &rec_w)?;
+                    store::set_ask(&tx, &f, ask)?;
+                    store::set_seen_blake3(&tx, &f, &blob)?;
+                    if let Some(s) = &summary_w {
+                        tx.execute(
+                            "UPDATE feed_state SET learner_json = ?2 WHERE feed_id = ?1",
+                            rusqlite::params![f, s.to_string()],
+                        )?;
+                    }
+                    let mut ch = AlertChanges::default();
+                    alerts.resolve_in(
+                        &tx,
+                        &format!("feed_down:{f}"),
+                        Some(&json!({"cleared": crate::util::now_ts()})),
+                        &mut ch,
+                    )?;
+                    stale::after_check(&tx, &alerts, &stale_w, &mut ch)?;
+                    tx.commit()?;
+                    alerts.committed(&ch);
+                    // In the writer, before any later transaction (a retarget among them) can run.
+                    if let Some(l) = trained_w {
+                        s2.feeds.install_learner(&f, l);
+                    }
+                    Ok(AdoptStep::Stored(blob, ch))
+                })
+                .await?;
+            match step {
+                AdoptStep::Stored(blob, ch) => {
+                    out = Some(Some((blob, ch)));
+                    break;
+                }
+                AdoptStep::Stale => {
+                    out = Some(None);
+                    break;
+                }
+                AdoptStep::Retry(returned_file, returned_learner) => {
+                    file = returned_file;
+                    trained = returned_learner;
+                }
             }
-            let blob = adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
-            store::record_check(&tx, &rec)?;
-            store::set_ask(&tx, &f, ask)?;
-            store::set_seen_blake3(&tx, &f, &blob)?;
-            if let Some(s) = &summary {
-                tx.execute(
-                    "UPDATE feed_state SET learner_json = ?2 WHERE feed_id = ?1",
-                    rusqlite::params![f, s.to_string()],
-                )?;
-            }
-            let mut ch = AlertChanges::default();
-            alerts.resolve_in(
-                &tx,
-                &format!("feed_down:{f}"),
-                Some(&json!({"cleared": crate::util::now_ts()})),
-                &mut ch,
-            )?;
-            stale::after_check(&tx, &alerts, &stale_in, &mut ch)?;
-            tx.commit()?;
-            alerts.committed(&ch);
-            // In the writer, before any later transaction (a retarget among them) can run.
-            if let Some(l) = trained {
-                s2.feeds.install_learner(&f, l);
-            }
-            Ok(Some((blob, ch)))
-        })
-        .await?;
+        }
+        match out {
+            Some(v) => v,
+            None => anyhow::bail!(
+                "feed download blob {b3} changed concurrently while adopting after {} attempts",
+                crate::blobs::MAX_ADOPT_RETRIES
+            ),
+        }
+    };
     let Some((blob, ch)) = stored else {
         tracing::info!(feed = %feed, "the feed was deleted or its source changed during the check; nothing was stored");
         return Ok(false);

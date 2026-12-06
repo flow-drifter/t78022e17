@@ -94,16 +94,112 @@ pub struct SaveResult {
 pub struct FileInfo {
     pub version: String,
     pub saved_at: Timestamp,
-    /// The size of its text.
+    /// The size of its text (0 when its `blobs` registry row is missing).
     pub size: u64,
     pub blake3: String,
+    /// True when `blobs` holds a registry row for `blake3`.
+    pub blob_registered: bool,
+}
+
+/// Format precondition enforced inside the SQLite transaction for each manual write operation.
+#[derive(Clone, Debug)]
+pub(crate) enum ManualFormatGuard {
+    /// Any manual feed format (`PUT feeds/{id}/file`).
+    Any,
+    /// Line-format manual feeds only (`POST feeds/{id}/file/lines`: refuses `misp-warninglist`).
+    LineFormat,
+    /// Must still read alike and keep the same MISP type (`POST feeds/{id}/import`).
+    Import(super::store::ImportBinding),
+}
+
+/// Authoritative identity, generation, kind, format, and optimistic `base_version` guard enforced
+/// inside SQLite before any repair, registration, `manual_files` write, scheduling, or unchanged /
+/// empty return.
+#[derive(Clone, Debug)]
+pub(crate) struct ManualGuard {
+    pub source_gen: Option<i64>,
+    pub format: ManualFormatGuard,
+    pub base_version: Option<String>,
+}
+
+/// Verifies feed existence, manual kind (`provider_id IS NULL`), `source_gen`, operation format
+/// constraints, and `base_version` against live SQLite rows.
+pub(crate) fn verify_manual_guard(
+    c: &rusqlite::Connection,
+    feed: &str,
+    guard: &ManualGuard,
+) -> Result<Option<(String, String, Timestamp)>, SaveError> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(Option<String>, String, String)> = c
+        .query_row(
+            "SELECT provider_id, format, format_options_json FROM feeds WHERE id = ?1",
+            [feed],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(anyhow::Error::from)?;
+    let Some((provider_id, format_str, opts_str)) = row else {
+        return Err(SaveError::NotFound(feed.to_string()));
+    };
+    if provider_id.is_some() {
+        return Err(SaveError::Invalid(format!(
+            "{feed:?} is a provider feed: its file comes from its provider"
+        )));
+    }
+    if !super::store::source_current(c, feed, guard.source_gen).map_err(anyhow::Error::from)? {
+        return Err(SaveError::Conflict {
+            current:
+                "the feed was deleted or recreated while this write was in progress; reload it and try again"
+                    .into(),
+        });
+    }
+    let fmt =
+        serde_json::from_value::<crate::config::model::FeedFormat>(serde_json::Value::String(format_str))
+            .map_err(|e| anyhow::anyhow!("invalid stored feed format: {e}"))?;
+    let opts = serde_json::from_str::<crate::config::model::FormatOptions>(&opts_str)
+        .map_err(|e| anyhow::anyhow!("invalid stored format_options: {e}"))?;
+    match &guard.format {
+        ManualFormatGuard::Any => {}
+        ManualFormatGuard::LineFormat => {
+            if fmt == crate::config::model::FeedFormat::MispWarninglist {
+                return Err(SaveError::Invalid(
+                    "a misp-warninglist feed's file is JSON: lines can't be appended; save the file or import instead"
+                        .into(),
+                ));
+            }
+        }
+        ManualFormatGuard::Import(binding) => {
+            let same_format = crate::config::model::FormatOptions::reads_alike(
+                fmt,
+                &opts,
+                binding.format,
+                &binding.format_options,
+            );
+            let same_type = binding.format != crate::config::model::FeedFormat::MispWarninglist
+                || super::transfer::misp_type_in(c, feed) == binding.misp_type;
+            if !(same_format && same_type) {
+                return Err(SaveError::Conflict {
+                    current: "the feed's format changed while the import was read; import it again".into(),
+                });
+            }
+        }
+    }
+    let live = super::store::manual_file(c, feed).map_err(anyhow::Error::from)?;
+    match (&live, guard.base_version.as_deref()) {
+        (None, None) => Ok(None),
+        (Some((_, v, _)), Some(b)) if v == b => Ok(live),
+        (Some((_, v, _)), _) => Err(SaveError::Conflict { current: v.clone() }),
+        (None, Some(_)) => Err(SaveError::Conflict {
+            current: String::new(),
+        }),
+    }
 }
 
 /// The feed's current file as `manual_files` records it, if it has one.
 ///
-/// Follows the authoritative `manual_files` row even when the underlying blob file on disk is
-/// damaged or missing so optimistic `base_version` checks stay consistent with
-/// `GET feeds/{id}/status` and full replacements can repair the file.
+/// Follows the authoritative `manual_files` row even when the underlying blob file on disk or its
+/// `blobs` registry row is damaged or missing so optimistic `base_version` checks stay consistent
+/// with `GET feeds/{id}/status` and full replacements can repair the file and registry.
 pub async fn file_info(state: &SharedState, feed: &str) -> anyhow::Result<Option<FileInfo>> {
     let f = feed.to_string();
     state
@@ -112,15 +208,26 @@ pub async fn file_info(state: &SharedState, feed: &str) -> anyhow::Result<Option
             let Some((b, v, at)) = super::store::manual_file(c, &f)? else {
                 return Ok(None);
             };
-            let size = crate::blobs::info(c, &b)?.map_or(0, |(_, size, _)| size);
+            let reg = crate::blobs::info(c, &b)?;
+            let size = reg.as_ref().map_or(0, |(_, size, _)| *size);
             Ok::<_, anyhow::Error>(Some(FileInfo {
                 version: v,
                 saved_at: at,
                 size,
                 blake3: b,
+                blob_registered: reg.is_some(),
             }))
         })
         .await
+}
+
+pub(crate) async fn manual_source_gen(state: &SharedState, feed: &str) -> Result<Option<i64>, SaveError> {
+    let f = feed.to_string();
+    state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(super::store::source_gen(c, &f)?))
+        .await
+        .map_err(SaveError::Other)
 }
 
 pub(crate) async fn check_manual(
@@ -430,8 +537,9 @@ pub async fn save(
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
     check_manual(state, feed).await?;
+    let source_gen = manual_source_gen(state, feed).await?;
     // A stale or missing base_version is refused before the body is read; it is checked again
-    // under the feed's lock, where it counts.
+    // under the feed's lock and inside the publishing transaction, where it counts.
     check_base(file_info(state, feed).await?.as_ref(), base_version.as_deref())?;
     let (max, _) = caps(state);
     let body_max = file_body_cap(max);
@@ -455,7 +563,12 @@ pub async fn save(
     .map_err(|e| anyhow::anyhow!("the save failed: {e}"))??;
     let current = file_info(state, feed).await?;
     check_base(current.as_ref(), base_version.as_deref())?;
-    store_and_check(state, feed, file, current, actor).await
+    let guard = ManualGuard {
+        source_gen,
+        format: ManualFormatGuard::Any,
+        base_version,
+    };
+    store_and_check(state, feed, file, current, guard, actor).await
 }
 
 /// A save's `base_version` against the feed's file: the file's version, or none while it has
@@ -488,6 +601,7 @@ pub async fn append(
             "a misp-warninglist feed's file is JSON: lines can't be appended; save the file or import instead".into(),
         ));
     }
+    let source_gen = manual_source_gen(state, feed).await?;
     let (max, body_max) = caps(state);
     let gzip = gzip_of(encoding)?;
     let mut upload = admit(state, body_max)?;
@@ -547,13 +661,25 @@ pub async fn append(
     })
     .await
     .map_err(|e| anyhow::anyhow!("the append failed: {e}"))??;
+    let guard = ManualGuard {
+        source_gen,
+        format: ManualFormatGuard::LineFormat,
+        base_version: current.as_ref().map(|c| c.version.clone()),
+    };
     match out {
-        None => Ok(SaveResult {
-            saved_at: current.as_ref().map(|c| crate::util::ts(&c.saved_at)),
-            version: current.map(|c| c.version).unwrap_or_default(),
-            changed: false,
-        }),
-        Some(file) => store_and_check(state, feed, file, current, actor).await,
+        None => {
+            let f = feed.to_string();
+            let live = state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(verify_manual_guard(c, &f, &guard)))
+                .await??;
+            Ok(SaveResult {
+                saved_at: live.as_ref().map(|(_, _, at)| crate::util::ts(at)),
+                version: live.map(|(_, v, _)| v).unwrap_or_default(),
+                changed: false,
+            })
+        }
+        Some(file) => store_and_check(state, feed, file, current, guard, actor).await,
     }
 }
 
@@ -584,93 +710,199 @@ fn after(prev: Option<Timestamp>, now: Timestamp) -> Timestamp {
 }
 
 /// Stores a new file (unless identical), replaces `manual_files`, and starts its run.
+/// Keeps decode/hash inspection and gzip compression off the SQLite writer thread and enforces
+/// `guard` inside SQLite before any repair, registration, write, scheduling, or unchanged return.
 pub(crate) async fn store_and_check(
     state: &SharedState,
     feed: &str,
-    file: StagedFile,
+    mut file: StagedFile,
     current: Option<FileInfo>,
+    guard: ManualGuard,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
     if let Some(c) = &current
         && c.blake3 == file.blake3()
     {
-        let data_dir = state.data_dir.clone();
         let b3 = c.blake3.clone();
         let size = file.size();
-        let existing =
-            tokio::task::spawn_blocking(move || crate::blobs::inspect_text(&data_dir, &b3, Some(size)))
-                .await
-                .map_err(|e| anyhow::anyhow!("checking manual feed file stopped: {e}"))??;
-        if !existing.is_valid() {
-            let mut file = if existing == crate::blobs::ExistingText::CorruptPlain {
-                file
-            } else {
-                file.compressed().await.map_err(anyhow::Error::from)?
-            };
+        let mut need_registry = !c.blob_registered;
+        enum RepairStep {
+            Done(String, Timestamp),
+            Retry(StagedFile),
+        }
+        for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
             let data_dir = state.data_dir.clone();
-            let b3 = c.blake3.clone();
-            state
+            let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
+                let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+                Ok::<_, anyhow::Error>((file, plan))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("checking manual feed file stopped: {e}"))??;
+            file = prepared_file;
+            if !plan.needs_write() && !need_registry {
+                let f = feed.to_string();
+                let b3_r = b3.clone();
+                let g = guard.clone();
+                let verified = state
+                    .db
+                    .read(move |conn| {
+                        let live = match verify_manual_guard(conn, &f, &g) {
+                            Ok(live) => live,
+                            Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
+                        };
+                        let registered = crate::blobs::info(conn, &b3_r)?.is_some();
+                        Ok(Ok((live, registered)))
+                    })
+                    .await??;
+                let (live, registered) = verified;
+                if !registered {
+                    need_registry = true;
+                } else {
+                    file.discard();
+                    let (_, version, saved_at) = live.ok_or_else(|| SaveError::Conflict {
+                        current: String::new(),
+                    })?;
+                    return Ok(SaveResult {
+                        version,
+                        saved_at: Some(crate::util::ts(&saved_at)),
+                        changed: false,
+                    });
+                }
+            }
+            let data_dir = state.data_dir.clone();
+            let f = feed.to_string();
+            let b3_w = b3.clone();
+            let g = guard.clone();
+            let step = state
                 .db
                 .write(move |conn| {
                     let tx = conn.transaction()?;
-                    crate::blobs::store_staged(&data_dir, &mut file)?;
-                    if crate::blobs::info(&tx, &b3)?.is_none() {
-                        crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size)?;
+                    let live = match verify_manual_guard(&tx, &f, &g) {
+                        Ok(live) => live,
+                        Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
+                    };
+                    let Some((live_b3, version, saved_at)) = live else {
+                        return Ok(Err(SaveError::Conflict {
+                            current: String::new(),
+                        }));
+                    };
+                    if live_b3 != b3_w {
+                        return Ok(Err(SaveError::Conflict { current: version }));
+                    }
+                    match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
+                        Ok(()) => {}
+                        Err(crate::blobs::AdoptError::Changed) => {
+                            return Ok(Ok(RepairStep::Retry(file)));
+                        }
+                        Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+                    }
+                    if crate::blobs::info(&tx, &b3_w)?.is_none() {
+                        crate::blobs::register(&tx, &b3_w, crate::blobs::kind::MANUAL_FILE, size)?;
                     }
                     tx.commit()?;
-                    Ok::<_, anyhow::Error>(())
+                    Ok(Ok(RepairStep::Done(version, saved_at)))
                 })
-                .await?;
-            tracing::warn!(
-                feed = %feed,
-                version = %c.version,
-                "repaired a damaged manual feed file from an identical replacement"
-            );
-            let reg = state.entries.registry();
-            if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
-                state.feeds.want_rebuild(state, feed);
-                reg.notify_damage();
+                .await??;
+            match step {
+                RepairStep::Done(version, saved_at) => {
+                    tracing::warn!(
+                        feed = %feed,
+                        version = %version,
+                        "repaired a damaged or unregistered manual feed file from an identical replacement"
+                    );
+                    let reg = state.entries.registry();
+                    if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
+                        state.feeds.want_rebuild(state, feed);
+                        reg.notify_damage();
+                    }
+                    state.feeds.trigger_manual(state, feed);
+                    return Ok(SaveResult {
+                        version,
+                        saved_at: Some(crate::util::ts(&saved_at)),
+                        changed: false,
+                    });
+                }
+                RepairStep::Retry(returned) => {
+                    file = returned;
+                }
             }
-            state.feeds.trigger_manual(state, feed);
         }
-        // The same text: Unchanged, no new version (providers.md §3).
-        return Ok(SaveResult {
-            version: c.version.clone(),
-            saved_at: Some(crate::util::ts(&c.saved_at)),
-            changed: false,
-        });
+        return Err(SaveError::Other(anyhow::anyhow!(
+            "manual feed blob {b3} changed concurrently during repair after {} attempts",
+            crate::blobs::MAX_ADOPT_RETRIES
+        )));
     }
-    let mut file = file.compressed().await.map_err(anyhow::Error::from)?;
     let b3 = file.blake3().to_string();
     let size = file.size();
     let version = picket_api::ids::short_id(&b3).to_string();
-    let data_dir = state.data_dir.clone();
-    let (f, v) = (feed.to_string(), version.clone());
+    enum SaveStep {
+        Saved(String),
+        Retry(StagedFile),
+    }
     // Stored and returned as one string, so the run's `updated_at` equals it.
-    let saved_at = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            crate::blobs::store_staged(&data_dir, &mut file)?;
-            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size)?;
-            let at = next_saved_at(&tx, &f)?;
-            tx.execute(
-                "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
-                rusqlite::params![f, b3, v, at],
-            )?;
-            crate::config::journal::record(
-                &tx,
-                actor.ip.as_deref(),
-                &actor.source,
-                crate::config::EntityKind::Feed,
-                &f,
-                &serde_json::json!({"op": "update", "file": "saved", "version": v, "size": size}),
-            )?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(at)
+    let mut saved_at = None;
+    for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let data_dir = state.data_dir.clone();
+        let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
+            let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+            Ok::<_, anyhow::Error>((file, plan))
         })
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("preparing manual feed file stopped: {e}"))??;
+        file = prepared_file;
+        let data_dir = state.data_dir.clone();
+        let (f, v, b3_w) = (feed.to_string(), version.clone(), b3.clone());
+        let g = guard.clone();
+        let actor_w = actor.clone();
+        let step = state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                if let Err(e) = verify_manual_guard(&tx, &f, &g) {
+                    return Ok::<_, anyhow::Error>(Err(e));
+                }
+                match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
+                    Ok(()) => {}
+                    Err(crate::blobs::AdoptError::Changed) => {
+                        return Ok(Ok(SaveStep::Retry(file)));
+                    }
+                    Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
+                }
+                crate::blobs::register(&tx, &b3_w, crate::blobs::kind::MANUAL_FILE, size)?;
+                let at = next_saved_at(&tx, &f)?;
+                tx.execute(
+                    "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
+                    rusqlite::params![f, b3_w, v, at],
+                )?;
+                crate::config::journal::record(
+                    &tx,
+                    actor_w.ip.as_deref(),
+                    &actor_w.source,
+                    crate::config::EntityKind::Feed,
+                    &f,
+                    &serde_json::json!({"op": "update", "file": "saved", "version": v, "size": size}),
+                )?;
+                tx.commit()?;
+                Ok(Ok(SaveStep::Saved(at)))
+            })
+            .await??;
+        match step {
+            SaveStep::Saved(at) => {
+                saved_at = Some(at);
+                break;
+            }
+            SaveStep::Retry(returned) => {
+                file = returned;
+            }
+        }
+    }
+    let saved_at = saved_at.ok_or_else(|| {
+        SaveError::Other(anyhow::anyhow!(
+            "manual feed blob {b3} changed concurrently during save after {} attempts",
+            crate::blobs::MAX_ADOPT_RETRIES
+        ))
+    })?;
     state.feeds.trigger_manual(state, feed);
     Ok(SaveResult {
         version,
@@ -697,5 +929,181 @@ mod saved_at_tests {
             t + jiff::SignedDuration::from_micros(1)
         );
         assert_eq!(super::after(None, t), t);
+    }
+
+    #[test]
+    fn verify_manual_guard_checks_existence_kind_generation_format_and_base() {
+        use super::{ManualFormatGuard, ManualGuard, SaveError, verify_manual_guard};
+        use crate::config::model::{DomainsAs, FeedFormat, FormatOptions};
+        use crate::feeds::store::{ImportBinding, new_source_gen};
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let c = crate::db::open_connection(&opts, 1024).unwrap();
+
+        // Missing feed -> NotFound.
+        let missing = verify_manual_guard(
+            &c,
+            "m1",
+            &ManualGuard {
+                source_gen: None,
+                format: ManualFormatGuard::Any,
+                base_version: None,
+            },
+        );
+        assert!(matches!(missing, Err(SaveError::NotFound(_))));
+
+        // Seed manual plain feed with source_gen.
+        c.execute(
+            "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json, modes_json, rule_policy_json, update_gates_json)
+             VALUES ('m1', 'M1', 'mixed', 1, NULL, NULL, 'plain', '{}', '{}', '{}', '{}')",
+            [],
+        )
+        .unwrap();
+        let g1 = new_source_gen(&c, "m1").unwrap();
+
+        // Valid empty feed passes Any, LineFormat, and matching Import binding.
+        let binding = ImportBinding {
+            format: FeedFormat::Plain,
+            format_options: FormatOptions {
+                domains_as: Some(DomainsAs::Exact),
+                ..Default::default()
+            },
+            misp_type: None,
+        };
+        assert!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::LineFormat,
+                    base_version: None,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Import(binding.clone()),
+                    base_version: None,
+                },
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Stale base_version when feed has no file -> Conflict.
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Any,
+                    base_version: Some("v1".into()),
+                },
+            ),
+            Err(SaveError::Conflict { .. })
+        ));
+
+        // Insert manual_files row: omitted or wrong base_version -> Conflict; exact version -> Ok.
+        let b3 = picket_api::ids::object_id(b"a.example\n");
+        let v1 = picket_api::ids::short_id(&b3).to_string();
+        c.execute(
+            "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES ('m1', ?1, ?2, '2026-11-24T12:00:00Z')",
+            rusqlite::params![b3, v1],
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Any,
+                    base_version: None,
+                },
+            ),
+            Err(SaveError::Conflict { .. })
+        ));
+        assert!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Any,
+                    base_version: Some(v1.clone()),
+                },
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Format changed to misp-warninglist -> LineFormat and Import(plain) refused.
+        c.execute("UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'm1'", [])
+            .unwrap();
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::LineFormat,
+                    base_version: Some(v1.clone()),
+                },
+            ),
+            Err(SaveError::Invalid(_))
+        ));
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Import(binding),
+                    base_version: Some(v1.clone()),
+                },
+            ),
+            Err(SaveError::Conflict { .. })
+        ));
+
+        // Recreated feed (new source_gen) -> Conflict.
+        let _g2 = new_source_gen(&c, "m1").unwrap();
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(g1),
+                    format: ManualFormatGuard::Any,
+                    base_version: Some(v1.clone()),
+                },
+            ),
+            Err(SaveError::Conflict { .. })
+        ));
+
+        // Provider feed kind -> Invalid.
+        c.execute("UPDATE feeds SET provider_id = 'p1' WHERE id = 'm1'", [])
+            .unwrap();
+        assert!(matches!(
+            verify_manual_guard(
+                &c,
+                "m1",
+                &ManualGuard {
+                    source_gen: Some(_g2),
+                    format: ManualFormatGuard::Any,
+                    base_version: Some(v1),
+                },
+            ),
+            Err(SaveError::Invalid(_))
+        ));
     }
 }

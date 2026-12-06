@@ -3014,10 +3014,9 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
         ["dns:example.alpha", "dns:example.beta"]
     );
     let mut restored = String::new();
-    picket_core::blobs::open_verified_text(&c.state.data_dir, &blob, 1 << 20)
-        .unwrap()
-        .read_to_string(&mut restored)
-        .unwrap();
+    let mut verified = picket_core::blobs::open_verified_text(&c.state.data_dir, &blob, 1 << 20).unwrap();
+    assert_eq!(verified.size, original.len() as u64);
+    verified.reader.read_to_string(&mut restored).unwrap();
     assert_eq!(restored, original);
 
     // Path B: legacy plain <b3> corrupted on disk + cleared provider last state so http returns
@@ -3378,6 +3377,257 @@ async fn manual_file_get_failure_and_full_replacement_recovery() {
     assert_eq!(
         get_json(&c, "/feeds/man-rec/file").await["content"],
         replaced_text
+    );
+
+    // 5. Missing blobs registry row while manual_files + verified bytes remain on disk:
+    //    GET /file returns the verified actual byte size (not 0), stale base_version is refused
+    //    without registering the row, and same-digest PUT with authoritative base_version repairs
+    //    the blobs registry row cleanly.
+    c.state
+        .db
+        .write({
+            let b = blob2.clone();
+            move |db| {
+                db.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    let got_unreg = get_json(&c, "/feeds/man-rec/file").await;
+    assert_eq!(got_unreg["version"], v2);
+    assert_eq!(got_unreg["content"], replaced_text);
+    assert_eq!(got_unreg["size"], replaced_text.len());
+
+    assert_eq!(
+        put_file(&c, "man-rec", replaced_text, Some("deadbeef00000000"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let still_missing = c
+        .state
+        .db
+        .read({
+            let b = blob2.clone();
+            move |db| picket_core::blobs::info(db, &b)
+        })
+        .await
+        .unwrap();
+    assert!(
+        still_missing.is_none(),
+        "stale base_version must not register missing blobs row"
+    );
+
+    let repair_reg = put_file(&c, "man-rec", replaced_text, Some(&v2)).await;
+    assert_eq!(repair_reg.status(), StatusCode::OK);
+    assert_eq!(repair_reg.json::<Value>().await.unwrap()["changed"], false);
+    let restored_row = c
+        .state
+        .db
+        .read({
+            let b = blob2.clone();
+            move |db| picket_core::blobs::info(db, &b)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        restored_row.map(|(k, sz, _)| (k, sz)),
+        Some((
+            picket_core::blobs::kind::MANUAL_FILE.to_string(),
+            replaced_text.len() as u64
+        ))
+    );
+
+    // 6. Empty append on a misp-warninglist feed (and on deleted feed) is refused by guard.
+    create_feed(
+        &c,
+        json!({"id": "man-misp", "name": "Manual MISP", "provider": "manual", "format": "misp-warninglist"}),
+    )
+    .await;
+    let empty_misp = ui(&c, Method::POST, "/feeds/man-misp/file/lines")
+        .json(&json!({"lines": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_misp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    assert_eq!(staged(&c), 0);
+}
+
+/// Issue #135: a per-feed blob I/O error (`ELOOP`) during repair in a multi-feed provider check
+/// records that feed's failure without aborting other feeds in the same provider loop, and an
+/// AlphaMountain full `200 OK` identical CSV check supplies converted repair data to repair a
+/// corrupted retained blob and recover a damaged store.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_loop_preserves_other_feeds_on_blob_io_error_and_alphamountain_repairs_full_200() {
+    use picket_core::feeds::testkit;
+    use std::os::unix::fs::symlink;
+
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let am_csv = "hostname,risk_score,more_info\nfirst-threat.example,9.5,\nsecond-threat.example,8.0,\n";
+    let tar_body = picket_core::modules::download::testkit::tar(&[
+        (b"lists/a.txt", b'0', b"feed-a.example\n"),
+        (b"lists/b.txt", b'0', b"feed-b.example\n"),
+    ]);
+    let tar_clone = tar_body.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        if s.path == "/multi.tar" {
+            Reply::ok(tar_clone.clone())
+        } else if s.path == "/am.csv" {
+            Reply::ok(am_csv).header("content-type", "text/csv")
+        } else {
+            Reply::status(404)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    // 1. Multi-feed archive provider with two selected feeds.
+    let prov = ui(&c, Method::POST, "/feed-providers")
+        .json(&json!({
+            "id": "multi-tar",
+            "name": "Multi Tar",
+            "module": "http",
+            "config": {"url": format!("https://{HOST}/multi.tar"), "archive": "tar"},
+            "files": [
+                {"match": "lists/a.txt", "feed": {"format": "plain"}},
+                {"match": "lists/b.txt", "feed": {"format": "plain"}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov.status(), StatusCode::CREATED, "{}", prov.text().await.unwrap());
+    wait_until("multi-tar discovered feeds ingested", || async {
+        let ids = provider_feed_ids(&c, "multi-tar");
+        if ids.len() != 2 {
+            return false;
+        }
+        for id in &ids {
+            if runs(&c, id).await < 1 || c.state.feeds.is_busy(id) {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let mut ids = provider_feed_ids(&c, "multi-tar");
+    ids.sort();
+    let (feed_a, feed_b) = (ids[0].clone(), ids[1].clone());
+    let blob_of = |feed: String| {
+        let db = c.state.db.clone();
+        async move {
+            db.read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT blob FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                    [feed],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let blob_a = blob_of(feed_a.clone()).await;
+    let blob_b = blob_of(feed_b.clone()).await;
+
+    // Put an ELOOP symlink at Feed A's .gz blob path (genuine OS I/O error) and corrupt Feed B's .gz.
+    let gz_a = picket_core::blobs::gz_path(&c.state.data_dir, &blob_a).unwrap();
+    std::fs::remove_file(&gz_a).unwrap();
+    symlink(&gz_a, &gz_a).unwrap();
+
+    let gz_b = picket_core::blobs::gz_path(&c.state.data_dir, &blob_b).unwrap();
+    std::fs::write(&gz_b, gzip(b"tampered-b.example\n")).unwrap();
+    let dir_b = testkit::view(&c.state, &feed_b).unwrap().dir;
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir_b, "test multi-feed partial io failure")
+    );
+    wait_until("feed_b rebuild fails on corrupt gz", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy(&feed_b)
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir_b));
+
+    let checks_a_before = checks(&c, &feed_a).await;
+    let checks_b_before = checks(&c, &feed_b).await;
+    drop(common::feeds::check_provider(&c, "multi-tar").await);
+
+    // Feed A records its I/O check failure while Feed B still repairs and completes rebuild.
+    wait_until("provider loop finishes both feeds", || async {
+        checks(&c, &feed_a).await > checks_a_before
+            && checks(&c, &feed_b).await > checks_b_before
+            && runs(&c, &feed_b).await == 2
+            && newest_run(&c, &feed_b).await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy(&feed_b)
+    })
+    .await;
+    let ch_a = get_json(&c, &format!("/feeds/{feed_a}/checks")).await;
+    assert_eq!(ch_a["items"][0]["ok"], false, "feed A I/O error must be recorded: {ch_a}");
+    assert!(!c.state.entries.registry().is_damaged(dir_b));
+    assert_eq!(open_keys(&c, &feed_b), ["dns:example.feed-b"]);
+    // Clean up symlink before tempdir drop.
+    std::fs::remove_file(&gz_a).unwrap();
+
+    // 2. AlphaMountain full 200 OK identical CSV repairs corrupted retained blob and wakes rebuild.
+    let am_prov = ui(&c, Method::POST, "/feed-providers")
+        .json(&json!({
+            "id": "am-rep",
+            "name": "AM Repair",
+            "module": "alphamountain_threat_1000",
+            "config": {"url": format!("https://{HOST}/am.csv"), "min_risk_score": 7.0}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(am_prov.status(), StatusCode::CREATED, "{}", am_prov.text().await.unwrap());
+    wait_until("initial alphamountain run", || async {
+        runs(&c, "am-rep").await == 1 && !c.state.feeds.is_busy("am-rep")
+    })
+    .await;
+    assert_eq!(
+        open_keys(&c, "am-rep"),
+        ["dns:example.first-threat", "dns:example.second-threat"]
+    );
+    let am_blob = blob_of("am-rep".into()).await;
+    let am_gz = picket_core::blobs::gz_path(&c.state.data_dir, &am_blob).unwrap();
+    let am_dir = testkit::view(&c.state, "am-rep").unwrap().dir;
+    std::fs::write(&am_gz, gzip(b"tampered-am.example\n")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(am_dir, "test alphamountain corrupt retained gz")
+    );
+    wait_until("alphamountain rebuild fails on corrupt gz", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("am-rep")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(am_dir));
+
+    let am_checks_before = checks(&c, "am-rep").await;
+    check_now(&c, "am-rep").await;
+    wait_until("alphamountain identical 200 repairs gz and completes rebuild", || async {
+        checks(&c, "am-rep").await > am_checks_before
+            && runs(&c, "am-rep").await == 2
+            && newest_run(&c, "am-rep").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("am-rep")
+    })
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(am_dir));
+    assert_eq!(
+        open_keys(&c, "am-rep"),
+        ["dns:example.first-threat", "dns:example.second-threat"]
     );
     assert_eq!(staged(&c), 0);
 }

@@ -89,7 +89,17 @@ async fn converts_and_answers_304() {
         o => panic!("{o:?}"),
     };
     let out = check1(&ctx(), &cfg, Some(&last)).await.unwrap();
-    assert!(matches!(out, CheckOutcome::Unchanged { .. }), "{out:?}");
+    assert!(
+        matches!(
+            out,
+            CheckOutcome::Unchanged {
+                file: None,
+                method: "conditional",
+                ..
+            }
+        ),
+        "304 conditional check must stay cheap with no staged file: {out:?}"
+    );
     // A new minimum converts again, without the validators.
     let out = check1(&ctx(), &json!({"min_risk_score": 9.0}), Some(&last))
         .await
@@ -130,4 +140,50 @@ async fn converts_and_answers_304() {
     }];
     let pc = Module.check(&ctx(), &json!({}), None, &feeds, &[]).await.unwrap();
     assert!(pc.files[0].1.is_err(), "another file fails");
+}
+
+#[tokio::test]
+async fn identical_full_200_csv_supplies_converted_repair_file() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| {
+        Reply::ok(CSV).header("content-type", "text/csv")
+    })
+    .await;
+    let d = tempfile::tempdir().unwrap();
+    let ctx = || {
+        Ctx::new(
+            Http::new(srv.http_options()).unwrap(),
+            "am-full",
+            d.path(),
+            1 << 20,
+            Default::default(),
+        )
+    };
+    let cfg = json!({});
+    let (original_b3, last) = match check1(&ctx(), &cfg, None).await.unwrap() {
+        CheckOutcome::Changed {
+            file,
+            version,
+            state,
+            updated_at,
+            ..
+        } => (
+            file.blake3().to_string(),
+            LastRun {
+                updated_at,
+                version,
+                state,
+            },
+        ),
+        o => panic!("expected Changed, got {o:?}"),
+    };
+    match check1(&ctx(), &cfg, Some(&last)).await.unwrap() {
+        CheckOutcome::Unchanged {
+            file: Some(repair),
+            method: "full",
+            ..
+        } => {
+            assert_eq!(repair.blake3(), original_b3);
+        }
+        o => panic!("expected Unchanged full with converted repair file, got {o:?}"),
+    }
 }

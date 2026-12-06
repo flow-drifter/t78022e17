@@ -138,17 +138,10 @@ impl Module {
             min_risk_score: Some(c.min_risk_score),
             csv: st.csv.clone(),
         };
-        if last.is_some() && same_min && st.csv_sha256.as_deref() == Some(csv_sha.as_str()) {
-            return Ok(CheckOutcome::Unchanged {
-                state: Some(serde_json::to_value(&new_state).unwrap_or(Value::Null)),
-                observed: vec![],
-                file: None,
-                bytes,
-                // The whole CSV came back: a full download.
-                method: "full",
-            });
-        }
-        // Convert into a plain file, off the async threads.
+        let csv_same = last.is_some() && same_min && st.csv_sha256.as_deref() == Some(csv_sha.as_str());
+        // Convert into a plain file off the async threads. Even when a full 200 OK CSV has the
+        // same SHA-256 as the last run, supplying the converted staged file lets core repair a
+        // missing or corrupted retained blob without affecting the cheap 304 conditional path.
         let mut out = ctx
             .stage_sync()
             .map_err(|e| CheckError::Failed(anyhow::anyhow!("cannot stage the list: {e}")))?;
@@ -167,6 +160,16 @@ impl Module {
             tracing::info!(provider = %ctx.provider_id, rejected_cells = stats.rejected_cells, bad_rows = stats.bad_rows, "alphaMountain CSV rows rejected");
         }
         new_state.csv = Some(stats);
+        if csv_same {
+            return Ok(CheckOutcome::Unchanged {
+                state: Some(serde_json::to_value(&new_state).unwrap_or(Value::Null)),
+                observed: vec![],
+                file: Some(plain),
+                bytes,
+                // The whole CSV came back: a full download.
+                method: "full",
+            });
+        }
         let exact: Option<Timestamp> = lm.as_ref().map(|(_, t)| *t);
         let change_times = match (exact, ctx.last_ok) {
             (Some(t), _) => vec![ChangeTime::Exact(t)],

@@ -562,6 +562,28 @@ impl StagedFile {
         Ok(())
     }
 
+    /// Publishes both the synced gzip file and the synced uncompressed plain file (for repairing
+    /// when both representations exist and are corrupt), keeping both staging files alive until
+    /// their placements complete.
+    pub fn publish_both(
+        &mut self,
+        place_gz: impl FnOnce(&str, &Path) -> anyhow::Result<()>,
+        place_plain: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !self.is_staged() {
+            return Ok(());
+        }
+        self.compress()?;
+        if let Some(gz) = &self.gz {
+            place_gz(&self.blake3, &gz.path)?;
+        }
+        self.gz.take();
+        let path = self.path().to_path_buf();
+        place_plain(&path)?;
+        drop(self.take_temp_path());
+        Ok(())
+    }
+
     /// Discards staged temporary files when an intact blob already exists in the store.
     pub fn discard(&mut self) {
         self.gz.take();

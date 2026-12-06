@@ -48,6 +48,7 @@ export interface CodeEditorHandle {
 export function CodeEditor({
   ref,
   initial,
+  cleanInitial,
   onDirtyChange,
   readOnly,
   height = "60vh",
@@ -55,7 +56,9 @@ export function CodeEditor({
 }: {
   ref?: React.Ref<CodeEditorHandle>;
   /** The starting document, read once when the editor is created. */
-  initial: string;
+  initial: string | Text;
+  /** The clean baseline document (defaults to `initial`), read once when the editor is created. */
+  cleanInitial?: string | Text;
   /** Called when the document starts or stops differing from the clean one. */
   onDirtyChange?: (dirty: boolean) => void;
   readOnly?: boolean;
@@ -68,6 +71,7 @@ export function CodeEditor({
   const clean = React.useRef<Text>(Text.of([""]));
   const dirty = React.useRef(false);
   const initialRef = React.useRef(initial);
+  const cleanInitialRef = React.useRef(cleanInitial);
   const onDirtyRef = React.useRef(onDirtyChange);
   React.useEffect(() => {
     onDirtyRef.current = onDirtyChange;
@@ -102,7 +106,11 @@ export function CodeEditor({
         theme,
       ],
     });
-    if (!view.current) clean.current = state.doc;
+    if (!view.current) {
+      const base = cleanInitialRef.current;
+      clean.current = base === undefined ? state.doc : typeof base === "string" ? Text.of(base.split(/\r\n?|\n/)) : base;
+      dirty.current = !state.doc.eq(clean.current);
+    }
     const v = new EditorView({ parent: host.current, state });
     view.current = v;
     return () => {

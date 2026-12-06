@@ -55,12 +55,18 @@ export interface Line {
   replacements: Set<(reread: boolean) => void>;
   /** Replacements so far (`replaced`): a read that lands in a later era than it was sent in is of what a recovery replaced. */
   era: number;
+  /**
+   * The unreadable file's version displayed on the recovery screen: retained for `Import… -> Replace`
+   * across concurrent saves until explicitly reloaded, cleared on a 409 retry, or superseded by a
+   * readable file or instance recovery.
+   */
+  recoveryBase: string | null;
 }
 
 export { timeOrder };
 
 export function createLine(): Line {
-  return { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
+  return { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0, recoveryBase: null };
 }
 
 /** True while nothing core reports can be of a write of the page whose answer hasn't arrived. */
@@ -126,6 +132,11 @@ export function recordSave(l: Line, n: SaveNotice): void {
   for (const f of [...l.listeners]) f(n);
 }
 
+/** Records or clears the unreadable file version currently displayed on the recovery screen. */
+export function setRecoveryBase(l: Line, version: string | null): void {
+  l.recoveryBase = version;
+}
+
 /**
  * A recovery replaced core's data (decision record 0240): core keeps a recovered file's own save time, which
  * can be older than saves the page knew, so the newest save it knew of is forgotten, and a new era
@@ -136,5 +147,6 @@ export function recordSave(l: Line, n: SaveNotice): void {
 export function replaced(l: Line, reread = false): void {
   l.era++;
   l.newest = null;
+  l.recoveryBase = null;
   for (const f of [...l.replacements]) f(reread);
 }

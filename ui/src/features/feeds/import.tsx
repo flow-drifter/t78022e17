@@ -19,7 +19,7 @@ import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, impo
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { declaredDomainsAs, importBaseVersion, importIntoQuery, importMismatch } from "./data";
-import { pageWrite, recordSave, type Line } from "./manual-line";
+import { pageWrite, recordSave, setRecoveryBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
 export function DeclaredView({ d }: { d: DeclaredSettings }) {
@@ -192,7 +192,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       return pageWrite(
         line,
         async () => {
-          const base = await importBaseVersion(qc, id);
+          const base = await importBaseVersion(qc, id, line);
           const { body, kind: sent } = await importBody(src);
           return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
         },
@@ -227,8 +227,9 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     },
     onError: (e) => {
       if (manual && e instanceof ApiError && e.status === 409) {
-        // A stale base_version (api.md §7): the cached file is older than core's; the next try
-        // reads the version again.
+        // A stale base_version (api.md §7): the cached file (or recovery base) is older than
+        // core's; the next try reads the current version again.
+        setRecoveryBase(line, null);
         void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
         setFailed("The file changed since this page read it (a save, an import or an append elsewhere). Import again to use the current file.");
         return;

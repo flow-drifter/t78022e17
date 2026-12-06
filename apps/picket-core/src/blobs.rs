@@ -243,39 +243,204 @@ where
     Ok(Text::new(kind, b3))
 }
 
-/// State of an existing text blob on disk for content id `b3`.
+/// Upper bound on raw gzip bytes read when verifying a blob expected to decode to at most
+/// `max_decoded` bytes. Generous enough for incompressible stored blocks and multi-member small
+/// files while bounding raw work on empty-member gzip floods or oversized corrupt streams.
+pub(crate) fn raw_gzip_cap(max_decoded: u64) -> u64 {
+    max_decoded.saturating_mul(2).saturating_add(64 * 1024)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExistingText {
-    /// Neither `<b3>.gz` nor `<b3>` exists.
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime_sec: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
+/// Verified state of one blob representation (`<b3>.gz` or `<b3>`) on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RepState {
     Missing,
-    /// Preferred `<b3>.gz` exists and decodes cleanly with matching BLAKE3 digest.
-    ValidGz,
-    /// `<b3>.gz` is absent; legacy or shared plain `<b3>` exists and hashes to `b3`.
-    ValidPlain,
-    /// Preferred `<b3>.gz` exists but failed gzip decoding, size bound, or BLAKE3 verification.
-    CorruptGz,
-    /// `<b3>.gz` is absent; legacy or shared plain `<b3>` exists but failed size bound or BLAKE3 verification.
-    CorruptPlain,
+    Valid(FileIdentity),
+    Corrupt(FileIdentity),
 }
 
-impl ExistingText {
-    pub(crate) fn is_valid(self) -> bool {
-        matches!(self, Self::ValidGz | Self::ValidPlain)
+/// Independently inspected state of both `<b3>.gz` and `<b3>` on disk, carrying file identities
+/// so the SQLite writer can validate that neither representation changed before adoption without
+/// re-running decode/hash scans on the writer thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextPlan {
+    pub gz: RepState,
+    pub plain: RepState,
+}
+
+impl TextPlan {
+    pub(crate) fn needs_gz(self) -> bool {
+        matches!(
+            (self.gz, self.plain),
+            (RepState::Missing, RepState::Missing) | (RepState::Corrupt(_), _)
+        )
+    }
+
+    pub(crate) fn needs_plain(self) -> bool {
+        matches!(self.plain, RepState::Corrupt(_))
+    }
+
+    pub(crate) fn needs_write(self) -> bool {
+        self.needs_gz() || self.needs_plain()
     }
 }
 
-fn is_text_corruption(e: &std::io::Error, gzip: bool) -> bool {
-    if e.get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
-    {
-        return true;
+/// Maximum number of off-writer inspect/prepare retries when a blob representation changes
+/// concurrently before the SQLite writer turn adopts it.
+pub(crate) const MAX_ADOPT_RETRIES: usize = 4;
+
+#[derive(Debug)]
+pub(crate) enum AdoptError {
+    /// Either `<b3>.gz` or `<b3>` changed on disk after off-writer inspection; re-inspect off the
+    /// SQLite writer thread and retry.
+    Changed,
+    Other(anyhow::Error),
+}
+
+#[derive(Debug)]
+enum VerifyError {
+    Digest(std::io::Error),
+    Corrupt(std::io::Error),
+    Io(std::io::Error),
+}
+
+/// Wraps the raw underlying reader to distinguish genuine OS/filesystem I/O errors from gzip
+/// decoder errors and to bound raw compressed bytes read during verification.
+struct TrackIo<R> {
+    inner: R,
+    raw_read: u64,
+    raw_limit: Option<u64>,
+    io_failed: std::rc::Rc<std::cell::Cell<bool>>,
+    raw_exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: std::io::Read> std::io::Read for TrackIo<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Ok(0) => return Ok(0),
+                Ok(n) => {
+                    self.raw_read = self.raw_read.saturating_add(n as u64);
+                    if self.raw_limit.is_some_and(|limit| self.raw_read > limit) {
+                        self.raw_exceeded.set(true);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "blob exceeds raw size bound",
+                        ));
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.io_failed.set(true);
+                    return Err(e);
+                }
+            }
+        }
     }
-    gzip && matches!(
-        e.kind(),
-        std::io::ErrorKind::InvalidData
-            | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::UnexpectedEof
+}
+
+fn digest_err(b3: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        DigestMismatch {
+            expected: b3.to_string(),
+            actual: String::new(),
+        },
     )
+}
+
+fn verify_text_reader<R: std::io::Read>(
+    inner: R,
+    gzip: bool,
+    b3: &str,
+    max_decoded: Option<u64>,
+) -> std::result::Result<u64, VerifyError> {
+    use std::cell::Cell;
+    use std::io::Read;
+    use std::rc::Rc;
+
+    let io_failed = Rc::new(Cell::new(false));
+    let raw_exceeded = Rc::new(Cell::new(false));
+    let raw_limit = max_decoded.map(|limit| if gzip { raw_gzip_cap(limit) } else { limit });
+    let tracked = TrackIo {
+        inner,
+        raw_read: 0,
+        raw_limit,
+        io_failed: io_failed.clone(),
+        raw_exceeded: raw_exceeded.clone(),
+    };
+    let kind = if gzip {
+        TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
+            std::io::BufReader::with_capacity(64 * 1024, tracked),
+        )))
+    } else {
+        TextKind::Plain(tracked)
+    };
+    let mut reader = Text::new(kind, b3);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if max_decoded.is_some_and(|limit| total > limit) {
+                    return Err(VerifyError::Corrupt(digest_err(b3)));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if io_failed.get() {
+                    return Err(VerifyError::Io(e));
+                }
+                if raw_exceeded.get() {
+                    return Err(VerifyError::Corrupt(digest_err(b3)));
+                }
+                if e.get_ref()
+                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<DigestMismatch>)
+                {
+                    return Err(VerifyError::Digest(e));
+                }
+                if gzip
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    return Err(VerifyError::Corrupt(e));
+                }
+                return Err(VerifyError::Io(e));
+            }
+        }
+    }
 }
 
 fn verify_text_file(
@@ -283,105 +448,162 @@ fn verify_text_file(
     gzip: bool,
     b3: &str,
     max_decoded: Option<u64>,
-) -> std::io::Result<()> {
-    use std::io::Read;
-    if !gzip && let Some(limit) = max_decoded {
-        let meta = file.metadata()?;
-        if meta.is_file() && meta.len() > limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                DigestMismatch {
-                    expected: b3.to_string(),
-                    actual: String::new(),
-                },
-            ));
+) -> std::result::Result<u64, VerifyError> {
+    let meta = file.metadata().map_err(VerifyError::Io)?;
+    if !meta.is_file() {
+        return Err(VerifyError::Io(non_regular_file_error(&meta)));
+    }
+    if let Some(limit) = max_decoded {
+        let raw_cap = if gzip { raw_gzip_cap(limit) } else { limit };
+        if meta.len() > raw_cap {
+            return Err(VerifyError::Corrupt(digest_err(b3)));
         }
     }
-    let kind = if gzip {
-        TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
-            std::io::BufReader::with_capacity(64 * 1024, file),
-        )))
+    verify_text_reader(file, gzip, b3, max_decoded)
+}
+
+fn non_regular_file_error(meta: &std::fs::Metadata) -> std::io::Error {
+    if meta.is_dir() {
+        std::io::Error::from(std::io::ErrorKind::IsADirectory)
     } else {
-        TextKind::Plain(file)
-    };
-    let mut reader = Text::new(kind, b3);
-    let mut buf = [0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => {
-                total = total.saturating_add(n as u64);
-                if max_decoded.is_some_and(|limit| total > limit) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        DigestMismatch {
-                            expected: b3.to_string(),
-                            actual: String::new(),
-                        },
-                    ));
+        std::io::Error::other("blob path is not a regular file")
+    }
+}
+
+fn inspect_one_rep(path: &Path, gzip: bool, b3: &str, max_decoded: Option<u64>) -> Result<RepState> {
+    for _ in 0..3 {
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RepState::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        let meta_before = f.metadata()?;
+        if !meta_before.is_file() {
+            return Err(non_regular_file_error(&meta_before).into());
+        }
+        let id_before = FileIdentity::from_metadata(&meta_before);
+        match verify_text_file(&mut f, gzip, b3, max_decoded) {
+            Ok(_) => {
+                let id_after = FileIdentity::from_metadata(&f.metadata()?);
+                if id_after == id_before {
+                    return Ok(RepState::Valid(id_after));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(VerifyError::Digest(_) | VerifyError::Corrupt(_)) => {
+                let id_after = FileIdentity::from_metadata(&f.metadata()?);
+                return Ok(RepState::Corrupt(id_after));
+            }
+            Err(VerifyError::Io(e)) => return Err(e.into()),
+        }
+    }
+    bail!(
+        "blob file {} changed repeatedly during verification",
+        path.display()
+    )
+}
+
+/// Independently inspects both `<b3>.gz` and `<b3>` on disk, bounding both raw and decoded work
+/// and propagating actual filesystem I/O errors distinctly from invalid gzip or digest mismatch.
+pub(crate) fn inspect_text_plan(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<TextPlan> {
+    let gz = inspect_one_rep(&gz_path(data_dir, b3)?, true, b3, max_decoded)?;
+    let plain = inspect_one_rep(&path(data_dir, b3)?, false, b3, max_decoded)?;
+    Ok(TextPlan { gz, plain })
+}
+
+/// Prepares `file` off the SQLite writer thread: inspects both `<b3>.gz` and `<b3>` and
+/// pre-compresses `file` only when the gzip representation must be written or repaired.
+pub(crate) fn prepare_staged_text(
+    data_dir: &Path,
+    file: &mut picket_download::StagedFile,
+) -> Result<TextPlan> {
+    let plan = inspect_text_plan(data_dir, file.blake3(), Some(file.size()))?;
+    if plan.needs_gz() {
+        file.compress()?;
+    }
+    Ok(plan)
+}
+
+fn stat_identity(p: &Path) -> Result<Option<FileIdentity>> {
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            if !m.is_file() {
+                return Err(non_regular_file_error(&m).into());
+            }
+            Ok(Some(FileIdentity::from_metadata(&m)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn identity_matches(p: &Path, expected: RepState) -> Result<bool> {
+    match (stat_identity(p)?, expected) {
+        (None, RepState::Missing) => Ok(true),
+        (Some(cur), RepState::Valid(id) | RepState::Corrupt(id)) => Ok(cur == id),
+        _ => Ok(false),
+    }
+}
+
+/// A verified feed file reader ready to stream, paired with its verified decoded byte count.
+pub struct VerifiedText {
+    pub reader: Text,
+    pub size: u64,
+}
+
+/// Error returned by [`open_verified_text`], distinguishing missing files, digest mismatches,
+/// corrupt streams/bounds, and genuine filesystem I/O failures.
+#[derive(Debug)]
+pub enum OpenTextError {
+    Missing(std::io::Error),
+    Digest(std::io::Error),
+    Corrupt(std::io::Error),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for OpenTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) => e.fmt(f),
         }
     }
 }
 
-/// Checks whether feed file `b3` already exists and verifies intact on disk, distinguishing
-/// intact files, missing files, corrupt gzip/plain files, and non-corruption I/O errors.
-pub(crate) fn inspect_text(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<ExistingText> {
-    let gz = gz_path(data_dir, b3)?;
-    match std::fs::File::open(&gz) {
-        Ok(mut f) => match verify_text_file(&mut f, true, b3, max_decoded) {
-            Ok(()) => return Ok(ExistingText::ValidGz),
-            Err(e) if is_text_corruption(&e, true) => return Ok(ExistingText::CorruptGz),
-            Err(e) => return Err(e.into()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let plain = path(data_dir, b3)?;
-    match std::fs::File::open(&plain) {
-        Ok(mut f) => match verify_text_file(&mut f, false, b3, max_decoded) {
-            Ok(()) => Ok(ExistingText::ValidPlain),
-            Err(e) if is_text_corruption(&e, false) => Ok(ExistingText::CorruptPlain),
-            Err(e) => Err(e.into()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ExistingText::Missing),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn inspect_plain(data_dir: &Path, b3: &str, max_decoded: Option<u64>) -> Result<bool> {
-    let plain = path(data_dir, b3)?;
-    match std::fs::File::open(&plain) {
-        Ok(mut f) => match verify_text_file(&mut f, false, b3, max_decoded) {
-            Ok(()) => Ok(true),
-            Err(e) if is_text_corruption(&e, false) => Ok(false),
-            Err(e) => Err(e.into()),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
+impl std::error::Error for OpenTextError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Missing(e) | Self::Digest(e) | Self::Corrupt(e) | Self::Io(e) => Some(e),
+        }
     }
 }
 
 /// Opens feed file `b3`, verifies its full decoded contents against its BLAKE3 object id (up to
-/// `max_decoded` bytes) on that single opened file descriptor, rewinds it to offset 0, and
-/// returns a verifying [`Text`] reader ready to stream.
-pub fn open_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> std::io::Result<Text> {
+/// `max_decoded` decoded bytes and bounded raw gzip bytes) on that single opened file descriptor,
+/// rewinds it to offset 0, and returns a verifying [`Text`] reader plus the verified byte length.
+pub fn open_verified_text(
+    data_dir: &Path,
+    b3: &str,
+    max_decoded: u64,
+) -> std::result::Result<VerifiedText, OpenTextError> {
     use std::io::{Seek, SeekFrom};
-    let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
+    let gz = gz_path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
     let (mut file, gzip) = match std::fs::File::open(&gz) {
         Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-            std::fs::File::open(path(data_dir, b3).map_err(std::io::Error::other)?)?,
-            false,
-        ),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let p = path(data_dir, b3).map_err(|e| OpenTextError::Io(std::io::Error::other(e)))?;
+            match std::fs::File::open(&p) {
+                Ok(f) => (f, false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(OpenTextError::Missing(e)),
+                Err(e) => return Err(OpenTextError::Io(e)),
+            }
+        }
+        Err(e) => return Err(OpenTextError::Io(e)),
     };
-    verify_text_file(&mut file, gzip, b3, Some(max_decoded))?;
-    file.seek(SeekFrom::Start(0))?;
+    let size = verify_text_file(&mut file, gzip, b3, Some(max_decoded)).map_err(|e| match e {
+        VerifyError::Digest(e) => OpenTextError::Digest(e),
+        VerifyError::Corrupt(e) => OpenTextError::Corrupt(e),
+        VerifyError::Io(e) => OpenTextError::Io(e),
+    })?;
+    file.seek(SeekFrom::Start(0)).map_err(OpenTextError::Io)?;
     let kind = if gzip {
         TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
             std::io::BufReader::with_capacity(64 * 1024, file),
@@ -389,7 +611,10 @@ pub fn open_verified_text(data_dir: &Path, b3: &str, max_decoded: u64) -> std::i
     } else {
         TextKind::Plain(file)
     };
-    Ok(Text::new(kind, b3))
+    Ok(VerifiedText {
+        reader: Text::new(kind, b3),
+        size,
+    })
 }
 
 /// Removes both forms of blob `b3` (its row is gone).
@@ -412,6 +637,12 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`.
 fn place(tmp: &Path, dst: &Path) -> Result<()> {
     let dir = dst.parent().context("blob dir")?;
+    let dir_existed = dir.try_exists()?;
+    let blobs_dir = dir.parent();
+    let blobs_existed = match blobs_dir {
+        Some(p) => p.try_exists()?,
+        None => true,
+    };
     crate::util::ensure_dir(dir)?;
     if let Err(e) = std::fs::rename(tmp, dst) {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
@@ -419,6 +650,12 @@ fn place(tmp: &Path, dst: &Path) -> Result<()> {
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
     crate::util::fsync_dir(dir)?;
+    if !dir_existed && let Some(p) = blobs_dir {
+        crate::util::fsync_dir(p)?;
+        if !blobs_existed && let Some(root) = p.parent() {
+            crate::util::fsync_dir(root)?;
+        }
+    }
     Ok(())
 }
 
@@ -429,37 +666,47 @@ pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
     place(gz, &gz_path(data_dir, b3)?)
 }
 
-/// Stores `bytes` (if new or repairing a corrupted file), registers it and adds one reference.
-/// Returns its BLAKE3.
+fn write_staged_bytes(data_dir: &Path, b3: &str, gzip: bool, bytes: &[u8], dst: &Path) -> Result<()> {
+    // Written in staging/ (emptied at every start, README §2 Restarts), then renamed into
+    // place, so a crash never leaves a partial file in the blob store.
+    let staging = data_dir.join("staging");
+    crate::util::ensure_dir(&staging)?;
+    let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
+    if gzip {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes)?;
+        crate::util::write_private_new(&tmp, &enc.finish()?)?;
+    } else {
+        crate::util::write_private_new(&tmp, bytes)?;
+    }
+    place(&tmp, dst)
+}
+
+/// Stores `bytes` (if new or repairing any corrupted representation), registers it and adds one
+/// reference. Returns its BLAKE3.
 pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
-    let expected_len = Some(bytes.len() as u64);
-    let write_target = if is_text_kind(kind) {
-        match inspect_text(data_dir, &b3, expected_len)? {
-            ExistingText::ValidGz | ExistingText::ValidPlain => None,
-            ExistingText::Missing | ExistingText::CorruptGz => Some((true, gz_path(data_dir, &b3)?)),
-            ExistingText::CorruptPlain => Some((false, path(data_dir, &b3)?)),
-        }
-    } else if inspect_plain(data_dir, &b3, expected_len)? {
-        None
+    let plan = inspect_text_plan(data_dir, &b3, Some(bytes.len() as u64))?;
+    let (write_gz, write_plain) = if is_text_kind(kind) {
+        (plan.needs_gz(), plan.needs_plain())
     } else {
-        Some((false, path(data_dir, &b3)?))
+        (
+            matches!(plan.gz, RepState::Corrupt(_)),
+            !matches!(plan.plain, RepState::Valid(_)),
+        )
     };
-    if let Some((gzip, dst)) = write_target {
-        // Written in staging/ (emptied at every start, README §2 Restarts), then renamed into
-        // place, so a crash never leaves a partial file in the blob store.
-        let staging = data_dir.join("staging");
-        crate::util::ensure_dir(&staging)?;
-        let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
-        if gzip {
-            use std::io::Write;
-            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-            enc.write_all(bytes)?;
-            crate::util::write_private_new(&tmp, &enc.finish()?)?;
-        } else {
-            crate::util::write_private_new(&tmp, bytes)?;
-        }
-        place(&tmp, &dst)?;
+    if write_gz {
+        write_staged_bytes(data_dir, &b3, true, bytes, &gz_path(data_dir, &b3)?)?;
+    }
+    if write_plain {
+        write_staged_bytes(data_dir, &b3, false, bytes, &path(data_dir, &b3)?)?;
+    }
+    if !write_gz
+        && !write_plain
+        && let Some(dir) = path(data_dir, &b3)?.parent()
+    {
+        crate::util::fsync_dir(dir)?;
     }
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
@@ -573,42 +820,52 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     result
 }
 
-/// [`copy_in`] for a feed file: the store gets its gzip form, unless an intact text blob already
-/// exists (a corrupted gzip or legacy plain blob is atomically replaced in place). Returns the
-/// text's size.
+/// [`copy_in`] for a feed file: the store gets its gzip form, unless intact representation(s)
+/// already exist (corrupted gzip and/or legacy plain blobs are atomically replaced in place).
+/// Returns the text's size.
 pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<u64> {
     use std::io::{Read, Write};
-    enum Out {
-        Skip,
-        Gz(
-            flate2::write::GzEncoder<std::io::BufWriter<std::fs::File>>,
-            PathBuf,
-        ),
-        Plain(std::io::BufWriter<std::fs::File>, PathBuf),
-    }
-    let existing = inspect_text(data_dir, expected, Some(max))?;
+    let plan = inspect_text_plan(data_dir, expected, Some(max))?;
     let staging = data_dir.join("staging");
-    crate::util::ensure_dir(&staging)?;
-    let tmp = staging.join(format!(
-        "blob-{}-{}.tmp",
-        &expected[..16],
-        crate::util::random_hex(8)
-    ));
+    let mut tmp_gz = None;
+    let mut tmp_plain = None;
+    if plan.needs_write() {
+        crate::util::ensure_dir(&staging)?;
+        if plan.needs_gz() {
+            tmp_gz = Some(staging.join(format!(
+                "blob-{}-{}.gz.tmp",
+                &expected[..16],
+                crate::util::random_hex(8)
+            )));
+        }
+        if plan.needs_plain() {
+            tmp_plain = Some(staging.join(format!(
+                "blob-{}-{}.tmp",
+                &expected[..16],
+                crate::util::random_hex(8)
+            )));
+        }
+    }
     let result = (|| -> Result<u64> {
         let mut input = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-        let mut out = match existing {
-            ExistingText::ValidGz | ExistingText::ValidPlain => Out::Skip,
-            ExistingText::Missing | ExistingText::CorruptGz => Out::Gz(
+        let mut gz_out = match &tmp_gz {
+            Some(tmp) => Some((
                 flate2::write::GzEncoder::new(
-                    std::io::BufWriter::with_capacity(64 * 1024, create_private(&tmp)?),
+                    std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
                     flate2::Compression::default(),
                 ),
+                tmp.as_path(),
                 gz_path(data_dir, expected)?,
-            ),
-            ExistingText::CorruptPlain => Out::Plain(
-                std::io::BufWriter::with_capacity(64 * 1024, create_private(&tmp)?),
+            )),
+            None => None,
+        };
+        let mut plain_out = match &tmp_plain {
+            Some(tmp) => Some((
+                std::io::BufWriter::with_capacity(64 * 1024, create_private(tmp)?),
+                tmp.as_path(),
                 path(data_dir, expected)?,
-            ),
+            )),
+            None => None,
         };
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -623,38 +880,44 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
                 bail!("{} is larger than {max} bytes", src.display());
             }
             hasher.update(&buf[..n]);
-            match &mut out {
-                Out::Skip => {}
-                Out::Gz(e, _) => e.write_all(&buf[..n])?,
-                Out::Plain(w, _) => w.write_all(&buf[..n])?,
+            if let Some((e, _, _)) = &mut gz_out {
+                e.write_all(&buf[..n])?;
+            }
+            if let Some((w, _, _)) = &mut plain_out {
+                w.write_all(&buf[..n])?;
             }
         }
         if hasher.finalize().to_hex().as_str() != expected {
             bail!("{} changed while it was copied", src.display());
         }
-        match out {
-            Out::Skip => {}
-            Out::Gz(e, dst) => {
-                let f = e
-                    .finish()?
-                    .into_inner()
-                    .map_err(std::io::IntoInnerError::into_error)?;
-                f.sync_all()?;
-                drop(f);
-                place(&tmp, &dst)?;
+        if !plan.needs_write() {
+            if let Some(dir) = path(data_dir, expected)?.parent() {
+                crate::util::fsync_dir(dir)?;
             }
-            Out::Plain(w, dst) => {
-                let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
-                f.sync_all()?;
-                drop(f);
-                place(&tmp, &dst)?;
-            }
+            return Ok(total);
+        }
+        if let Some((e, tmp, dst)) = gz_out {
+            let f = e
+                .finish()?
+                .into_inner()
+                .map_err(std::io::IntoInnerError::into_error)?;
+            f.sync_all()?;
+            drop(f);
+            place(tmp, &dst)?;
+        }
+        if let Some((w, tmp, dst)) = plain_out {
+            let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+            f.sync_all()?;
+            drop(f);
+            place(tmp, &dst)?;
         }
         Ok(total)
     })();
     if result.is_err() {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
+        for tmp in tmp_gz.into_iter().chain(tmp_plain) {
+            #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+            let _ = std::fs::remove_file(tmp);
+        }
     }
     result
 }
@@ -1055,25 +1318,68 @@ mod tests {
     }
 }
 
-/// Adopt a verified feed file in the same writer turn that registers its blob, replacing any
-/// existing gzip or legacy plain blob whose stored bytes fail validation.
+/// Adopts a previously inspected and pre-compressed staged file inside the SQLite writer turn
+/// without performing any decode or hash scan on the writer thread. Validates the filesystem
+/// identities of both `<b3>.gz` and `<b3>` before placing or reusing; returns
+/// [`AdoptError::Changed`] (preserving `file` intact) if either representation changed
+/// concurrently so the caller can re-prepare off the writer thread and retry.
+pub(crate) fn adopt_prepared_staged(
+    data_dir: &Path,
+    file: &mut picket_download::StagedFile,
+    plan: TextPlan,
+) -> std::result::Result<(), AdoptError> {
+    if !file.is_staged() {
+        return Ok(());
+    }
+    let b3 = file.blake3().to_string();
+    let gz = gz_path(data_dir, &b3).map_err(AdoptError::Other)?;
+    let plain = path(data_dir, &b3).map_err(AdoptError::Other)?;
+    let gz_ok = identity_matches(&gz, plan.gz).map_err(AdoptError::Other)?;
+    let plain_ok = identity_matches(&plain, plan.plain).map_err(AdoptError::Other)?;
+    if !(gz_ok && plain_ok) {
+        return Err(AdoptError::Changed);
+    }
+    match (plan.needs_gz(), plan.needs_plain()) {
+        (true, true) => file
+            .publish_both(|id, p| place_text(data_dir, id, p), |p| place(p, &plain))
+            .map_err(AdoptError::Other),
+        (true, false) => file
+            .publish(|id, p| place_text(data_dir, id, p))
+            .map_err(AdoptError::Other),
+        (false, true) => file
+            .publish_plain(|p| place(p, &plain))
+            .map_err(AdoptError::Other),
+        (false, false) => {
+            if let Some(dir) = gz.parent() {
+                crate::util::fsync_dir(dir).map_err(AdoptError::Other)?;
+            }
+            file.discard();
+            Ok(())
+        }
+    }
+}
+
+/// Adopt a verified feed file synchronously (inspecting, pre-compressing, and retrying if a
+/// concurrent actor changes a representation). Async callers on the SQLite writer must use
+/// [`prepare_staged_text`] off the writer paired with [`adopt_prepared_staged`] inside the
+/// transaction.
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
     if !file.is_staged() {
         return Ok(());
     }
-    match inspect_text(data_dir, file.blake3(), Some(file.size()))? {
-        ExistingText::ValidGz | ExistingText::ValidPlain => {
-            file.discard();
-            Ok(())
-        }
-        ExistingText::Missing | ExistingText::CorruptGz => {
-            file.publish(|id, path| place_text(data_dir, id, path))
-        }
-        ExistingText::CorruptPlain => {
-            let dst = path(data_dir, file.blake3())?;
-            file.publish_plain(|plain| place(plain, &dst))
+    for _ in 0..MAX_ADOPT_RETRIES {
+        let plan = prepare_staged_text(data_dir, file)?;
+        match adopt_prepared_staged(data_dir, file, plan) {
+            Ok(()) => return Ok(()),
+            Err(AdoptError::Changed) => continue,
+            Err(AdoptError::Other(e)) => return Err(e),
         }
     }
+    bail!(
+        "blob {} changed concurrently while adopting after {} attempts",
+        file.blake3(),
+        MAX_ADOPT_RETRIES
+    )
 }
 #[cfg(test)]
 mod staging_tests {
@@ -1440,10 +1746,9 @@ mod staging_tests {
             h.join().unwrap();
         }
         let mut out = String::new();
-        super::open_verified_text(d.path(), &b3, 1 << 20)
-            .unwrap()
-            .read_to_string(&mut out)
-            .unwrap();
+        let mut verified = super::open_verified_text(d.path(), &b3, 1 << 20).unwrap();
+        assert_eq!(verified.size, good.len() as u64);
+        verified.reader.read_to_string(&mut out).unwrap();
         assert_eq!(out, good);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
@@ -1460,60 +1765,254 @@ mod staging_tests {
 
         let content = "||verified.example^\n||second.example^\n";
         let gz_b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, content.as_bytes()).unwrap();
-        let mut reader = super::open_verified_text(d.path(), &gz_b3, 1024).unwrap();
+        let mut verified = super::open_verified_text(d.path(), &gz_b3, 1024).unwrap();
+        assert_eq!(verified.size, content.len() as u64);
         let mut out = String::new();
-        reader.read_to_string(&mut out).unwrap();
+        verified.reader.read_to_string(&mut out).unwrap();
         assert_eq!(out, content);
-        assert!(reader.is_verified());
+        assert!(verified.reader.is_verified());
 
         // Decoded size exceeding max_decoded is rejected before returning a reader.
-        let err = match super::open_verified_text(d.path(), &gz_b3, 4) {
-            Ok(_) => panic!("expected max_decoded rejection"),
-            Err(e) => e,
-        };
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            super::open_verified_text(d.path(), &gz_b3, 4),
+            Err(super::OpenTextError::Corrupt(_))
+        ));
 
         // Digest mismatch on gzip fails before returning any reader.
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(b"||wrong.example^\n").unwrap();
         std::fs::write(super::gz_path(d.path(), &gz_b3).unwrap(), enc.finish().unwrap()).unwrap();
-        let err = match super::open_verified_text(d.path(), &gz_b3, 1024) {
-            Ok(_) => panic!("expected digest mismatch"),
-            Err(e) => e,
-        };
-        assert!(
-            err.get_ref()
-                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::DigestMismatch>)
-        );
+        assert!(matches!(
+            super::open_verified_text(d.path(), &gz_b3, 1024),
+            Err(super::OpenTextError::Digest(_))
+        ));
 
         // Corrupt gzip fails before returning any reader.
         std::fs::write(super::gz_path(d.path(), &gz_b3).unwrap(), b"not-gzip").unwrap();
-        assert!(super::open_verified_text(d.path(), &gz_b3, 1024).is_err());
+        assert!(matches!(
+            super::open_verified_text(d.path(), &gz_b3, 1024),
+            Err(super::OpenTextError::Corrupt(_))
+        ));
 
-        // Missing blob returns NotFound.
-        super::remove(d.path(), &gz_b3);
-        let err = match super::open_verified_text(d.path(), &gz_b3, 1024) {
-            Ok(_) => panic!("expected NotFound"),
-            Err(e) => e,
+        // Raw compressed size exceeding raw_gzip_cap (e.g. empty-member gzip flood) is bounded and
+        // rejected as Corrupt without scanning unbounded bytes.
+        let empty_member = {
+            let enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.finish().unwrap()
         };
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let flood_len = (super::raw_gzip_cap(1024) as usize / empty_member.len()) + 8;
+        let mut flood = Vec::with_capacity(flood_len * empty_member.len());
+        for _ in 0..flood_len {
+            flood.extend_from_slice(&empty_member);
+        }
+        std::fs::write(super::gz_path(d.path(), &gz_b3).unwrap(), &flood).unwrap();
+        assert!(matches!(
+            super::open_verified_text(d.path(), &gz_b3, 1024),
+            Err(super::OpenTextError::Corrupt(_))
+        ));
 
-        // Valid plain blob also verifies and rewinds cleanly; tampered plain fails before return.
+        // Missing blob returns Missing.
+        super::remove(d.path(), &gz_b3);
+        assert!(matches!(
+            super::open_verified_text(d.path(), &gz_b3, 1024),
+            Err(super::OpenTextError::Missing(_))
+        ));
+
+        // Valid plain blob also verifies and rewinds cleanly; tampered plain fails with Digest.
         let plain_b3 = super::put(&tx, d.path(), super::kind::BUNDLE, b"plain.example\n").unwrap();
-        let mut reader = super::open_verified_text(d.path(), &plain_b3, 1024).unwrap();
+        let mut verified = super::open_verified_text(d.path(), &plain_b3, 1024).unwrap();
+        assert_eq!(verified.size, b"plain.example\n".len() as u64);
         let mut out = String::new();
-        reader.read_to_string(&mut out).unwrap();
+        verified.reader.read_to_string(&mut out).unwrap();
         assert_eq!(out, "plain.example\n");
-        assert!(reader.is_verified());
+        assert!(verified.reader.is_verified());
 
         std::fs::write(super::path(d.path(), &plain_b3).unwrap(), b"wrong.example\n").unwrap();
-        let err = match super::open_verified_text(d.path(), &plain_b3, 1024) {
-            Ok(_) => panic!("expected plain digest mismatch"),
-            Err(e) => e,
+        assert!(matches!(
+            super::open_verified_text(d.path(), &plain_b3, 1024),
+            Err(super::OpenTextError::Digest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn good_gzip_never_hides_corrupt_plain_and_both_corrupt_repair_independently() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+
+        let stage = |bytes: &[u8]| {
+            let mut w = stage_sync_in(&staging, "f", 1 << 20).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
         };
-        assert!(
-            err.get_ref()
-                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<super::DigestMismatch>)
+
+        let text = b"||shared-blob.example^\n";
+        let b3 = super::put(&tx, d.path(), super::kind::DOWNLOAD, text).unwrap();
+        let gz = super::gz_path(d.path(), &b3).unwrap();
+        let plain = super::path(d.path(), &b3).unwrap();
+        let src = d.path().join("shared.txt");
+        std::fs::write(&src, text).unwrap();
+
+        // 1. Valid .gz + corrupt plain: every writer repairs plain in place without rewriting good .gz.
+        let gz_ino = std::fs::metadata(&gz).unwrap().ino();
+        std::fs::write(&plain, b"||bad-plain.example!^\n").unwrap();
+        let mut f = stage(text);
+        super::store_staged(d.path(), &mut f).unwrap();
+        assert_eq!(
+            std::fs::metadata(&gz).unwrap().ino(),
+            gz_ino,
+            "good .gz must stay untouched"
         );
+        assert_eq!(super::read(&tx, d.path(), &b3).unwrap().unwrap(), text);
+
+        std::fs::write(&plain, b"||bad-plain.example!^\n").unwrap();
+        assert_eq!(
+            super::put(&tx, d.path(), super::kind::DOWNLOAD, text).unwrap(),
+            b3
+        );
+        assert_eq!(std::fs::metadata(&gz).unwrap().ino(), gz_ino);
+        assert_eq!(super::read(&tx, d.path(), &b3).unwrap().unwrap(), text);
+
+        std::fs::write(&plain, b"||bad-plain.example!^\n").unwrap();
+        assert_eq!(
+            super::copy_in_text(d.path(), &src, &b3, 1 << 20).unwrap(),
+            text.len() as u64
+        );
+        assert_eq!(std::fs::metadata(&gz).unwrap().ino(), gz_ino);
+        assert_eq!(super::read(&tx, d.path(), &b3).unwrap().unwrap(), text);
+
+        // 2. Both .gz and plain corrupt: every writer repairs BOTH representations.
+        for mode in ["store_staged", "put", "copy_in_text"] {
+            std::fs::write(&gz, b"not-gzip").unwrap();
+            std::fs::write(&plain, b"bad-plain").unwrap();
+            match mode {
+                "store_staged" => {
+                    let mut f = stage(text);
+                    super::store_staged(d.path(), &mut f).unwrap();
+                }
+                "put" => {
+                    assert_eq!(
+                        super::put(&tx, d.path(), super::kind::DOWNLOAD, text).unwrap(),
+                        b3
+                    );
+                }
+                "copy_in_text" => {
+                    assert_eq!(
+                        super::copy_in_text(d.path(), &src, &b3, 1 << 20).unwrap(),
+                        text.len() as u64
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let mut decoded = Vec::new();
+            super::open_text(d.path(), &b3)
+                .unwrap()
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, text, "{mode} must repair .gz");
+            assert_eq!(
+                super::read(&tx, d.path(), &b3).unwrap().unwrap(),
+                text,
+                "{mode} must repair plain"
+            );
+        }
+
+        // 3. Non-text put (BUNDLE) with valid plain + corrupt .gz repairs .gz without rewriting plain.
+        let plain_ino = std::fs::metadata(&plain).unwrap().ino();
+        std::fs::write(&gz, b"corrupt-gz").unwrap();
+        assert_eq!(super::put(&tx, d.path(), super::kind::BUNDLE, text).unwrap(), b3);
+        assert_eq!(std::fs::metadata(&plain).unwrap().ino(), plain_ino);
+        let mut decoded = Vec::new();
+        super::open_text(d.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn verify_text_reader_distinguishes_underlying_io_errors_from_invalid_gzip() {
+        struct FailReader {
+            kind: std::io::ErrorKind,
+        }
+        impl std::io::Read for FailReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.kind, "injected os read failure"))
+            }
+        }
+
+        let b3 = picket_api::ids::object_id(b"ok\n");
+        for kind in [
+            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let err = super::verify_text_reader(FailReader { kind }, true, &b3, Some(1024)).unwrap_err();
+            assert!(
+                matches!(err, super::VerifyError::Io(_)),
+                "underlying OS {kind:?} must propagate as VerifyError::Io, got {err:?}"
+            );
+        }
+
+        // Corrupt gzip bytes delivered cleanly by the underlying reader map to VerifyError::Corrupt.
+        let err = super::verify_text_reader(
+            std::io::Cursor::new(b"\x1f\x8b\x08\x00not-gzip".as_slice()),
+            true,
+            &b3,
+            Some(1024),
+        )
+        .unwrap_err();
+        assert!(matches!(err, super::VerifyError::Corrupt(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn adopt_prepared_staged_detects_concurrent_identity_change_and_preserves_staging_for_retry() {
+        use std::io::Read;
+
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let text = b"||concurrent-identity.example^\n";
+        let mut w = stage_sync_in(&staging, "f", 1 << 20).unwrap();
+        w.write(text).unwrap();
+        let mut file = w.finish().unwrap();
+        let b3 = file.blake3().to_string();
+
+        // Prepare while blob is Missing.
+        let plan = super::prepare_staged_text(d.path(), &mut file).unwrap();
+        assert!(plan.needs_gz());
+
+        // Concurrently, another actor writes a corrupt plain blob before adoption runs.
+        let plain = super::path(d.path(), &b3).unwrap();
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        std::fs::write(&plain, b"corrupt-concurrent").unwrap();
+
+        // Adoption detects the identity mismatch and returns Changed without consuming `file`.
+        let err = super::adopt_prepared_staged(d.path(), &mut file, plan).unwrap_err();
+        assert!(matches!(err, super::AdoptError::Changed));
+        assert!(file.is_staged(), "staged file must stay alive for retry");
+
+        // Re-preparing off-writer sees CorruptPlain and retries cleanly.
+        let plan2 = super::prepare_staged_text(d.path(), &mut file).unwrap();
+        assert!(!plan2.needs_gz());
+        assert!(plan2.needs_plain());
+        super::adopt_prepared_staged(d.path(), &mut file, plan2).unwrap();
+        assert!(!super::gz_path(d.path(), &b3).unwrap().exists());
+        let mut out = Vec::new();
+        super::open_text(d.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, text);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
 }

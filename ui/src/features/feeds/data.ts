@@ -92,12 +92,15 @@ export async function feedRuns(id: string): Promise<RunRow[]> {
 
 /**
  * An import's `base_version` (api.md §7): the manual file's version the page shows (the editor
- * keeps it in the cache); without it, or once it may be stale (a `feed_run` while the editor was
- * closed, a 409), the feed's status says the file's version without its content.
+ * keeps it in the cache, or the recovery screen keeps it on `line.recoveryBase` across concurrent
+ * saves until explicitly reloaded or retried after a 409); without it, or once it may be stale (a
+ * `feed_run` while the editor was closed, a 409), the feed's status says the file's version
+ * without its content.
  */
-export async function importBaseVersion(qc: QueryClient, id: string): Promise<string | null> {
+export async function importBaseVersion(qc: QueryClient, id: string, line?: { recoveryBase: string | null }): Promise<string | null> {
   const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
   if (state?.data !== undefined && !state.isInvalidated) return state.data?.version ?? null;
+  if (state?.data === undefined && line?.recoveryBase) return line.recoveryBase;
   const st = await unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } } }));
   return st.version ?? null;
 }

@@ -852,24 +852,17 @@ async fn schedule_view(
     }))
 }
 
-fn file_read_error(info: &manual::FileInfo, e: &std::io::Error) -> ApiError {
-    let is_digest = e
-        .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::blobs::DigestMismatch>);
-    let is_corrupt = is_digest
-        || matches!(
-            e.kind(),
-            std::io::ErrorKind::InvalidData
-                | std::io::ErrorKind::InvalidInput
-                | std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::NotFound
-        );
-    let message = if is_digest {
-        "the stored file failed its integrity check; replace it to recover"
-    } else if is_corrupt {
-        "the stored file is missing or damaged; replace it to recover"
-    } else {
-        "the stored file could not be read; try again or replace it to recover"
+fn file_read_error(info: &manual::FileInfo, e: &crate::blobs::OpenTextError) -> ApiError {
+    let message = match e {
+        crate::blobs::OpenTextError::Digest(_) => {
+            "the stored file failed its integrity check; replace it to recover"
+        }
+        crate::blobs::OpenTextError::Missing(_) | crate::blobs::OpenTextError::Corrupt(_) => {
+            "the stored file is missing or damaged; replace it to recover"
+        }
+        crate::blobs::OpenTextError::Io(_) => {
+            "the stored file could not be read; try again or replace it to recover"
+        }
     };
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "file_unreadable", message).with_details(
         serde_json::json!({
@@ -896,28 +889,30 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         info.blake3.clone(),
         manual::caps(&s).0.max(info.size),
     );
-    let mut verified =
-        match tokio::task::spawn_blocking(move || crate::blobs::open_verified_text(&data_dir, &blob, max))
-            .await
-            .map_err(|e| anyhow::anyhow!("reading manual feed file stopped: {e}"))?
-        {
-            Ok(f) => f,
-            Err(e) => {
-                tracing::error!(
-                    feed = %id,
-                    version = %info.version,
-                    error = %e,
-                    "manual feed file failed verification or could not be read"
-                );
-                return Err(file_read_error(&info, &e));
-            }
-        };
+    let crate::blobs::VerifiedText {
+        reader: mut verified,
+        size: verified_size,
+    } = match tokio::task::spawn_blocking(move || crate::blobs::open_verified_text(&data_dir, &blob, max))
+        .await
+        .map_err(|e| anyhow::anyhow!("reading manual feed file stopped: {e}"))?
+    {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::error!(
+                feed = %id,
+                version = %info.version,
+                error = %e,
+                "manual feed file failed verification or could not be read"
+            );
+            return Err(file_read_error(&info, &e));
+        }
+    };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     let prefix = format!(
         "{{\"version\":{},\"saved_at\":{},\"size\":{},\"content\":\"",
         serde_json::to_string(&info.version).unwrap_or_default(),
         serde_json::to_string(&crate::util::ts(&info.saved_at)).unwrap_or_default(),
-        info.size
+        verified_size
     );
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
