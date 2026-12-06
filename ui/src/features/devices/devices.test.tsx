@@ -1400,6 +1400,197 @@ describe("clients and the default profile", () => {
     v6.unmount();
   });
 
+  it("stops fallthrough at intervening unconditional ranges, preserves addressless MAC-default uncertainty, keeps before-edit default status, and qualifies MAC-restricted default reach", async () => {
+    const user = userEvent.setup();
+
+    // 7) Names-only /24 under intervening unconditional /16 above MAC-restricted /8 stops fallthrough at /16.
+    const unconfMac = "02:aa:bb:cc:dd:77";
+    const unconfVip = { ...DEFAULT, id: "unconf-vip", name: "UnconfVIP", admitted_sources: [{ network: "unconf-only" }] };
+    const mid16 = { name: "mid", position: 0, macs: [], source_ips: ["10.1.0.0/16"], profile: "p1", tags: [] };
+    const broadVip = { name: "broad-vip", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "unconf-vip", tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [mid16, broadVip], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7 = renderApp("/new/client");
+    const f7 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7).getByLabelText(/Name/), "sub24");
+    const rangeInput = within(f7).getByLabelText("Source ranges");
+    await user.type(rangeInput, "10.1.2.0/24{Enter}");
+    await waitFor(
+      () =>
+        expect(f7.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "It assigns no profile; matching queries fall through to another matching source range (such as mid) or, if none applies, are refused because no default profile is set.",
+        ),
+      T,
+    );
+    expect(f7.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-vip");
+    v7.unmount();
+
+    // 8) Addressless range-only /devices/lan with no client profile and a default admitting an unconfigured MAC
+    //    does not falsely promise refusal.
+    const rangeOnlyLan = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [rangeOnlyLan], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: "unconf-vip" } } },
+      {
+        method: "GET",
+        path: "/devices/lan/protection",
+        body: {
+          device: "lan",
+          client: "lan",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const v8 = renderApp("/devices/lan");
+    const prot8 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(prot8).toHaveTextContent(
+          "No profile is confirmed by the current configuration without a seen source address or MAC.",
+        ),
+      T,
+    );
+    expect(prot8).not.toHaveTextContent("Its queries are refused.");
+    v8.unmount();
+
+    // 9) Removing both /0 ranges from a client referenced by the default (alongside an unread network) and assigning
+    //    a profile preserves the before-edit universally admitted default in "Before this change".
+    const wideClient = { name: "wide", position: 0, macs: [], source_ips: ["0.0.0.0/0", "::/0"], profile: null, tags: [] };
+    const defRefClient = { ...DEFAULT, id: "def", name: "Def", admitted_sources: [{ client: "wide" }, { network: "custom" }] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [wideClient], next_cursor: null } },
+      { method: "GET", path: "/clients/wide", body: wideClient },
+      { method: "GET", path: "/profiles", body: { items: [defRefClient, P1], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "networks down" } } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: "def" } } },
+    ]);
+    const v9 = renderApp("/clients/wide");
+    const f9 = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(f9).getByRole("button", { name: "Remove 0.0.0.0/0" }));
+    await user.click(within(f9).getByRole("button", { name: "Remove ::/0" }));
+    await user.type(within(f9).getByLabelText("Source ranges"), "10.0.0.0/24{Enter}");
+    await user.click(within(f9).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    await waitFor(
+      () => expect(f9.querySelector("[data-slot=impact]")).toHaveTextContent("Before this change: the default (def)."),
+      T,
+    );
+    expect(f9.querySelector("[data-slot=impact]")).not.toHaveTextContent("unknown default fallback");
+    v9.unmount();
+
+    // 10) DefaultProfile `none -> MAC-restricted default`: qualifies future default reach by source admission
+    //     both when seen devices are loaded (0 address-only devices change) and when `/devices` is unavailable.
+    const addrOnlySeen = {
+      key: "10.0.0.5",
+      mac: null,
+      macs: [],
+      addresses: ["10.0.0.5"],
+      name: null,
+      client: null,
+      dhcp_name: null,
+      edge: EDGE,
+      queries: 2,
+      blocked: 0,
+      last_seen: "2026-11-23T10:00:00Z",
+      configured: { profile: null, reason: "none", client: null },
+    };
+    core([
+      { method: "GET", path: "/devices", body: { items: [addrOnlySeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v10a = renderApp("/devices?tab=clients");
+    await screen.findByText("No clients yet.", undefined, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "UnconfVIP (unconf-vip)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile of 0 seen devices that no client entry gives one.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      "Future queries that reach the default will use the selected profile only if it admits their source.",
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("of every device");
+    v10a.unmount();
+
+    core([
+      { method: "GET", path: "/devices", status: 500, body: { error: { code: "internal", message: "devices down" } } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, unconfVip], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/networks",
+        body: {
+          items: [
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v10b = renderApp("/devices?tab=clients");
+    await screen.findByText("No clients yet.", undefined, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "UnconfVIP (unconf-vip)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "The number of affected devices is not known yet. Future queries that reach the default will use the selected profile only if it admits their source.",
+        ),
+      T,
+    );
+    v10b.unmount();
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();
@@ -1443,6 +1634,19 @@ describe("a profile's devices", () => {
     expect(within(screen.getByRole("list", { name: "Temporary allows" })).getByText("ads.example")).toBeInTheDocument();
     // A device of the range links to its page, keeping the range.
     expect(screen.getByRole("link", { name: "192.0.2.11" })).toHaveAttribute("href", "/devices/192.0.2.11?range=24h");
+  });
+
+  it("qualifies default-profile reach by source admission on the default profile's devices page", async () => {
+    core();
+    renderApp("/profiles/default/devices");
+    const who = (await screen.findByRole("heading", { name: "Who gets this profile" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(who).toHaveTextContent(
+          "It is the default profile: devices no client entry gives a profile get it when its admitted sources allow them.",
+        ),
+      T,
+    );
   });
 
   it("lists its devices' temporary allows with whose each is and its state", async () => {

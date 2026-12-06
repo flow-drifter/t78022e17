@@ -782,4 +782,81 @@ describe("client draft impact preview (edge selection rules)", () => {
     const draftUnblocked = evaluateClientDraft({ ...broad, profile: "p2" }, broad, [narrow, broad], [devIn24, devIn8Only], "default", unreadCtx);
     expect(draftUnblocked.unknown.map((u) => u.device.key)).toEqual(["10.1.2.5"]);
   });
+
+  it("stops empty-inventory fallthrough at intervening unconditional ranges, preserves addressless range-only MAC-default uncertainty, and computes saved default status from before-edit clients", () => {
+    const unconfMac = "02:aa:bb:cc:dd:88";
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "unconf-only", name: "UnconfOnly", entries: [unconfMac], system: false },
+      { id: "half24", name: "Half24", entries: ["10.1.2.0/25"], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "p1", admitted_sources: [{ network: "everyone" }] },
+      { id: "unconf-vip", admitted_sources: [{ network: "unconf-only" }] },
+      { id: "half-prof", admitted_sources: [{ network: "half24" }] },
+    ];
+    const ctx = { profiles: profs, networks: nets };
+
+    // 1) Names-only /24 under intervening unconditional /16 above MAC-restricted /8 stops at /16,
+    //    whereas a partial-subnet or MAC-only /16 still leaves /8 reachable on fallthrough.
+    const sub24 = client("sub24", { source_ips: ["10.1.2.0/24"], profile: null });
+    const midUncond = client("mid", { source_ips: ["10.1.0.0/16"], profile: "p1", position: 0 });
+    const broadVip = client("broad-vip", { source_ips: ["10.0.0.0/8"], profile: "unconf-vip", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midUncond, broadVip], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid"],
+      hasUnknown: false,
+    });
+    expect(evaluateClientDraft({ ...sub24, profile: "p1" }, sub24, [sub24, midUncond, broadVip], [], null, ctx).savedPossibleRangeFallthrough).toEqual({
+      clients: ["mid"],
+      hasUnknown: false,
+    });
+
+    const midHalf = client("mid-half", { source_ips: ["10.1.0.0/16"], profile: "half-prof", position: 0 });
+    expect(evaluateClientDraft(sub24, undefined, [midHalf, broadVip], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-half", "broad-vip"],
+      hasUnknown: false,
+    });
+    const midMacOnly = client("mid-mac", { source_ips: ["10.1.0.0/16"], profile: "unconf-vip", position: 0 });
+    expect(evaluateClientDraft(sub24, undefined, [midMacOnly, broadVip], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-mac", "broad-vip"],
+      hasUnknown: false,
+    });
+
+    // 2) Addressless range-only device `lan` with no profile and a default admitting an unconfigured MAC
+    //    preserves `unknown(mac)` instead of falsely promising refusal; owning that MAC elsewhere or using
+    //    an address-only key (`10.0.0.5`) resolves to refusal.
+    const lan = client("lan", { source_ips: ["10.0.0.0/24"], profile: null, position: 0 });
+    const addrlessLan = device("lan", { mac: null, addresses: [] });
+    const editLan = evaluateEntryChangeWithSubject(lan, { ...lan, profile: "p1" }, [lan], [], "unconf-vip", ctx, addrlessLan);
+    expect(editLan.subject?.[0]?.before).toMatchObject({ source: "unknown", unknownCause: "mac", unknownProfile: "unconf-vip" });
+    const defToUnconf = evaluateDefaultChange(null, "unconf-vip", [lan], [addrlessLan], ctx);
+    expect(defToUnconf.changed).toHaveLength(0);
+    expect(defToUnconf.unknown).toHaveLength(1);
+    expect(defToUnconf.unknown[0]?.addresses[0]?.after).toMatchObject({ source: "unknown", unknownCause: "mac", unknownProfile: "unconf-vip" });
+
+    const macOwner = client("owner", { macs: [unconfMac], profile: "p1", position: 1 });
+    const editLanOwned = evaluateEntryChangeWithSubject(lan, { ...lan, profile: "p1" }, [lan, macOwner], [], "unconf-vip", ctx, addrlessLan);
+    expect(editLanOwned.subject?.[0]?.before).toMatchObject({ source: "none", profileId: null });
+    const addrOnlyDev = device("10.0.0.5", { addresses: ["10.0.0.5"] });
+    expect(evaluateDefaultChange(null, "unconf-vip", [lan], [addrOnlyDev], ctx)).toEqual({ changed: [], unknown: [] });
+
+    // 3) `savedDefaultProfileStatus` is computed from the before-edit client list: removing both /0 ranges
+    //    from a client referenced by the default (alongside an unread network) keeps the previous default
+    //    status as `admitted_all` even though the post-edit default status becomes `unknown(networks)`.
+    const wide = client("wide", { source_ips: ["0.0.0.0/0", "::/0"], profile: null, position: 0 });
+    const defWithClientAndUnreadNet: ProfileDef = {
+      id: "def",
+      admitted_sources: [{ client: "wide" }, { network: "custom" }],
+    };
+    const editWide = evaluateClientDraft(
+      { ...wide, source_ips: ["10.0.0.0/24"], profile: "p1" },
+      wide,
+      [wide],
+      [],
+      "def",
+      { profiles: [...profs, defWithClientAndUnreadNet] },
+    );
+    expect(editWide.savedDefaultProfileStatus).toEqual({ kind: "admitted_all" });
+    expect(editWide.defaultProfileStatus).toEqual({ kind: "unknown", cause: "networks" });
+  });
 });

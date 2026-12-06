@@ -220,6 +220,72 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(refRename.body).toMatchObject({ error: { code: "invalid" } });
   });
 
+  it("matches core raw IPv4-vs-mapped-IPv6 display matching independently from normalized configured selection", () => {
+    const state = seed({ ...wave5, ...core });
+    state.clients = [
+      { name: "mapped-lan", macs: [], source_ips: ["::ffff:192.168.1.0/120"], profile: "kids", tags: [], position: 0 },
+      { name: "v4-lan", macs: [], source_ips: ["192.168.2.0/24"], profile: "kids", tags: [], position: 1 },
+    ];
+    state.devices = [
+      {
+        key: "192.168.1.5",
+        mac: null,
+        macs: [],
+        addresses: ["192.168.1.5"],
+        edge: "e-home",
+        queries: 1,
+        blocked: 0,
+        last_seen: "2026-11-25T00:00:00Z",
+        configured: { profile: null, reason: "none", client: null },
+      },
+      {
+        key: "::ffff:192.168.2.5",
+        mac: null,
+        macs: [],
+        addresses: ["::ffff:192.168.2.5"],
+        edge: "e-home",
+        queries: 1,
+        blocked: 0,
+        last_seen: "2026-11-25T00:00:00Z",
+        configured: { profile: null, reason: "none", client: null },
+      },
+      {
+        key: "::ffff:192.168.1.9",
+        mac: null,
+        macs: [],
+        addresses: ["::ffff:192.168.1.9"],
+        edge: "e-home",
+        queries: 1,
+        blocked: 0,
+        last_seen: "2026-11-25T00:00:00Z",
+        configured: { profile: null, reason: "none", client: null },
+      },
+    ];
+    const items = (
+      handle(state, "GET", "/devices", new URLSearchParams(), undefined).body as {
+        items: { key: string; name?: string | null; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[];
+      }
+    ).items;
+    // IPv4 device vs mapped IPv6 client range: raw display does not fold (null), while normalized `configured` does.
+    expect(items.find((d) => d.key === "192.168.1.5")).toMatchObject({
+      name: null,
+      client: null,
+      configured: { profile: "kids", reason: "client_range", client: "mapped-lan" },
+    });
+    // Mapped IPv6 device vs IPv4 client range: raw display does not fold (null), while normalized `configured` does.
+    expect(items.find((d) => d.key === "::ffff:192.168.2.5")).toMatchObject({
+      name: null,
+      client: null,
+      configured: { profile: "kids", reason: "client_range", client: "v4-lan" },
+    });
+    // Matching raw IPv6 family matches both display `name`/`client` and normalized `configured`.
+    expect(items.find((d) => d.key === "::ffff:192.168.1.9")).toMatchObject({
+      name: "mapped-lan",
+      client: "mapped-lan",
+      configured: { profile: "kids", reason: "client_range", client: "mapped-lan" },
+    });
+  });
+
   it("renames the seeded trust store with its own certificates", () => {
     const request = demo();
     const store = request("GET", "/trust-stores/home-ca").body as { id: string; pem: string; certificates: unknown[] };

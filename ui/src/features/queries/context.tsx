@@ -122,6 +122,19 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                   <>
                     Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits a MAC address that is not listed on another client entry.
                   </>
+                ) : now.dependsOnMac.reason === "hidden_mac" ? (
+                  <>
+                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{r.device}</SafeText> no longer matches this address, and a hidden MAC could{" "}
+                    {now.dependsOnMac.entry ? (
+                      <>
+                        match another client entry such as <SafeText mono>{now.dependsOnMac.entry}</SafeText> (profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>).
+                      </>
+                    ) : (
+                      <>
+                        be admitted by profile <SafeText mono>{now.dependsOnMac.profile}</SafeText>.
+                      </>
+                    )}
+                  </>
                 ) : (
                   <>
                     Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}

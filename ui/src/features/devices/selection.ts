@@ -109,6 +109,16 @@ export function deviceMac(device: Pick<DeviceIdentity, "key" | "mac">): string |
   return normalizeMacKey(device.key);
 }
 
+/**
+ * Whether a device identity can represent queries carrying an unconfigured MAC (one owned by no
+ * client entry). On the edge (`Clients::log_name`), a MAC-keyed or MAC-owning client has known
+ * MAC(s) and an address-keyed device only occurs when `d.mac` is absent; only a range-named client
+ * key without configured MACs can hide an unconfigured MAC.
+ */
+export function mayCarryUnconfiguredMac(device: Pick<DeviceIdentity, "key" | "mac">): boolean {
+  return deviceMac(device) === null && Boolean(device.key) && parseIpExact(device.key) === null;
+}
+
 /** Core's `identity` IP: the key itself when it is an exact IP address, else the newest-seen address (`addresses[0]`). */
 export function lastIpOf(device: Pick<DeviceIdentity, "key" | "addresses">): ParsedIp | null {
   const keyIp = parseIpExact(device.key);
@@ -144,7 +154,7 @@ export function canonicalDeviceIps(device: Pick<DeviceIdentity, "key" | "address
 }
 
 export type AdmissionStatus = "admitted" | "denied" | "unknown";
-export type UnknownCause = "profiles" | "networks" | "settings" | "address";
+export type UnknownCause = "profiles" | "networks" | "settings" | "address" | "mac";
 
 export interface SelectionContext {
   profiles?: readonly ProfileDef[];
@@ -208,8 +218,20 @@ export class CompiledAdmissions {
     return this.getRule(profileId) === null;
   }
 
-  /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies or missing address. */
-  check(profileId: string | null | undefined, mac: string | null, ip: ParsedIp | null): { status: AdmissionStatus; cause?: "profiles" | "networks" | "address" } {
+  /** Whether `profileId` depends on unread network definitions and is not already known to admit all sources. */
+  hasUnknownNetworks(profileId: string | null | undefined): boolean {
+    if (!profileId || !this.profilesById) return false;
+    const rule = this.getRule(profileId);
+    return rule !== null && rule.kind !== "all" && rule.hasUnknownNetworks;
+  }
+
+  /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies or missing address/MAC. */
+  check(
+    profileId: string | null | undefined,
+    mac: string | null,
+    ip: ParsedIp | null,
+    opts: { allowUnconfiguredMac?: boolean } = {},
+  ): { status: AdmissionStatus; cause?: "profiles" | "networks" | "address" | "mac" } {
     if (!profileId) return { status: "denied" };
     if (!this.profilesById) {
       return this.assumeWithoutProfiles ? { status: "admitted" } : { status: "unknown", cause: "profiles" };
@@ -222,6 +244,9 @@ export class CompiledAdmissions {
       for (const r of rule.ranges) {
         if (rangeContains(r, ip)) return { status: "admitted" };
       }
+      if (!this.treatMissingAddressAsDenied && mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
+        return { status: "unknown", cause: "mac" };
+      }
       if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
       return { status: "denied" };
     }
@@ -229,15 +254,30 @@ export class CompiledAdmissions {
     // - In core's `configured` mode (`treatMissingAddressAsDenied`), `ip_ok` is false even for
     //   wildcard prefixes (`0.0.0.0/0`, `::/0`, `everyone`), so only direct MAC rules admit.
     // - In prediction mode, a real future query carries an IPv4 or IPv6 address, so `kind === "all"`
-    //   admits any future address while subnet-restricted rules depend on that unknown address.
+    //   admits any future address while subnet-restricted rules depend on that unknown address (and
+    //   range-named MAC-less identities can still carry an unconfigured admitted MAC).
     if (this.treatMissingAddressAsDenied) {
       if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
       return { status: "denied" };
     }
     if (rule.kind === "all") return { status: "admitted" };
     if (rule.ranges.length > 0) return { status: "unknown", cause: "address" };
+    if (mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
+      return { status: "unknown", cause: "mac" };
+    }
     if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
     return { status: "denied" };
+  }
+
+  /** Whether `profileId` is known to unconditionally admit every IP address inside `range`. */
+  admitsEntireRange(profileId: string | null | undefined, range: ParsedRange): boolean {
+    if (!profileId || !this.profilesById) return false;
+    const rule = this.getRule(profileId);
+    if (rule === null || rule.kind === "none") return false;
+    if (rule.kind === "all") return true;
+    return rule.ranges.some(
+      (r) => r.family === range.family && r.prefixLen <= range.prefixLen && rangeContains(r, networkIpOf(range)),
+    );
   }
 
   /** Whether `rule.macs` contains at least one MAC not owned by any client entry. */
@@ -424,12 +464,13 @@ export function evaluateAt(
   mac: string | null,
   ip: ParsedIp | null,
   defaultProfile: string | null | undefined,
-  opts?: { skipUnknownExceptIndex?: number },
+  opts?: { skipUnknownExceptIndex?: number; allowUnconfiguredMac?: boolean },
 ): SelectionOutcome {
   const macIdx = mac !== null ? compiled.macOwner.get(mac) : undefined;
   const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
   const rangeMatches = ip !== null ? rangeMatchesForIp(compiled, ip) : [];
   const skipOtherUnknown = opts?.skipUnknownExceptIndex;
+  const allowUnconfiguredMac = opts?.allowUnconfiguredMac === true && mac === null;
 
   let naming: SelectionOutcome["naming"] = null;
   if (macIdx !== undefined && macClient) {
@@ -468,7 +509,7 @@ export function evaluateAt(
   for (const { index } of rangeMatches) {
     const c = compiled.clients[index];
     if (!c || !c.profile) continue;
-    const res = admissions.check(c.profile, mac, ip);
+    const res = admissions.check(c.profile, mac, ip, { allowUnconfiguredMac });
     if (res.status === "admitted") {
       return {
         naming,
@@ -500,7 +541,7 @@ export function evaluateAt(
       unknownCause: "settings",
     };
   } else if (defaultProfile !== null) {
-    const res = admissions.check(defaultProfile, mac, ip);
+    const res = admissions.check(defaultProfile, mac, ip, { allowUnconfiguredMac });
     if (res.status === "admitted") {
       defaultOutcome = {
         naming,
@@ -543,7 +584,7 @@ export function evaluateAt(
       const c = compiled.clients[idx];
       if (!c?.profile) continue;
       if (defaultOutcome.source === "default" && defaultOutcome.profileId === c.profile) continue;
-      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges, { allowUnconfiguredMac: mac === null });
+      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges, { allowUnconfiguredMac });
       if (res.status === "possible") {
         return {
           naming,

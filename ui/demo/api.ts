@@ -13,7 +13,7 @@ import { withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { resolveLayers } from "../src/test/layers";
-import { normalizeMac, normalizeMacKey, parseIp, parseIpExact, rangeContains, type ParsedIp } from "../src/lib/net";
+import { normalizeMac, normalizeMacKey, parseIpExact, parseIpRaw, parseRangeRaw, rangeContains, type ParsedIp, type ParsedRange } from "../src/lib/net";
 import { CompiledAdmissions, compileClients, configuredForCompiled } from "../src/features/devices/selection";
 
 const MAX_DEVICE_MACS = 16;
@@ -25,20 +25,39 @@ const MAX_DEVICE_MACS = 16;
  */
 function buildDemoDeviceSnapshot(s: DemoState) {
   const builtInNets = (s.fixtures["/networks"] as { items?: NetworkDef[] } | undefined)?.items ?? [];
-  const compiled = compileClients(s.clients);
+  // Snapshot each client's `macs` and `source_ips` once per request, preserving raw (unfolded)
+  // IPv4-vs-IPv6 ranges for `logs::query::devices` display matching alongside normalized/folded
+  // ranges for `logs::protection` (`configured`) selection.
+  const clientSnapshots = s.clients.map((c) => {
+    const macs = c.macs ?? [];
+    const source_ips = c.source_ips ?? [];
+    const client: ClientDef = {
+      name: c.name,
+      position: c.position,
+      macs,
+      source_ips,
+      profile: c.profile,
+      tags: c.tags ?? [],
+    };
+    const rawMacs = new Set(macs.map((m) => m.toLowerCase()));
+    const rawRanges = source_ips.map(parseRangeRaw).filter((r): r is ParsedRange => r !== null);
+    return { client, rawMacs, rawRanges };
+  });
+  const compiled = compileClients(clientSnapshots.map((x) => x.client));
   const admissions = new CompiledAdmissions(compiled, {
     profiles: s.profiles,
     networks: [...builtInNets, ...s.networks],
     treatMissingAddressAsDenied: true,
   });
   const clientByName = new Map<string, ClientDef>();
-  for (const c of s.clients) {
-    const n = c.name ?? "";
-    if (n && !clientByName.has(n)) clientByName.set(n, c);
+  for (const { client } of clientSnapshots) {
+    const n = client.name ?? "";
+    if (n && !clientByName.has(n)) clientByName.set(n, client);
   }
   const items: SeenDevice[] = s.devices.map((d) => {
     const keyMac = normalizeMacKey(d.key);
-    const byAddress = parseIpExact(d.key) !== null;
+    const keyLower = d.key.toLowerCase();
+    const byAddress = parseIpRaw(d.key) !== null;
     let macs: string[];
     let mac: string | null;
     if (keyMac) {
@@ -61,18 +80,17 @@ function buildDemoDeviceSnapshot(s: DemoState) {
       }
       mac = macs[0] ?? null;
     }
-    const parsedAddrs = d.addresses.map(parseIp).filter((x): x is ParsedIp => x !== null);
-    // Mirror core `logs::query::devices`: exact client-name match on `key`, else the first entry
-    // in list order mentioning `key` (as MAC) or any observed address — separate from the most-specific
-    // selection reported in `configured.client`.
+    const rawAddrs = d.addresses.map(parseIpRaw).filter((x): x is ParsedIp => x !== null);
+    // Mirror core `logs::query::devices` (apps/picket-core/src/logs/query.rs:1750-1763): exact
+    // client-name match on `key`, else the first entry in list order matching `key` (ASCII-case-
+    // insensitively as a MAC) or any observed address via raw `IpAddr` / `ipnet::IpNet` (without
+    // folding IPv4-mapped IPv6 to IPv4) — separate from normalized `configured` selection.
     const displayEntry =
       clientByName.get(d.key) ??
-      s.clients.find((c) => {
-        const members = compiled.membersByName.get(c.name ?? "");
-        if (!members) return false;
-        if (keyMac !== null && members.macs.has(keyMac)) return true;
-        return parsedAddrs.some((ip) => members.ranges.some((r) => rangeContains(r, ip)));
-      });
+      clientSnapshots.find(({ rawMacs, rawRanges }) => {
+        if (rawMacs.has(keyLower)) return true;
+        return rawAddrs.some((ip) => rawRanges.some((r) => rangeContains(r, ip)));
+      })?.client;
     const identity = { key: d.key, mac, addresses: d.addresses };
     const configured = configuredForCompiled(identity, compiled, admissions, s.defaultProfile);
     return {

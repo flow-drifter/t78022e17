@@ -195,15 +195,23 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       through: { kind: "mac_entry", entry: "laptop" },
     });
 
-    // If an earlier client already owns the MAC, a later client listing the same MAC does not steal MAC precedence.
+    // If an earlier client already owns the MAC, a later client listing the same MAC does not steal MAC ownership:
+    // - at 10.9.9.9 (where laptop owns the winning range), laptop matches by range only, not by MAC;
+    // - at 10.1.2.3 (where laptop matches neither MAC nor winning range), laptop does not get `kids` and instead
+    //   preserves historical hidden-MAC uncertainty against `first-mac`.
     const dupMacClients = [
       client("first-mac", ["aa:bb:cc:dd:ee:01"], [], "tv"),
       client("laptop", ["aa:bb:cc:dd:ee:01"], ["10.0.0.0/8"], "kids"),
       client("desk", [], ["10.1.2.0/24"], "adults"),
     ];
+    expect(chooseProfile({ device: "laptop", address: "10.9.9.9" }, dupMacClients, macOnlyProfiles, "fallback", NETS)).toMatchObject({
+      profileId: "fallback",
+      through: { kind: "default" },
+      passedOver: [{ entry: "laptop", why: "not_admitted", profile: "kids" }],
+    });
     expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, dupMacClients, profiles, "fallback", NETS)).toMatchObject({
-      profileId: "adults",
-      through: { kind: "range_entry", entry: "desk", range: "10.1.2.0/24" },
+      profileId: null,
+      dependsOnMac: { profile: "tv", entry: "first-mac", reason: "hidden_mac" },
     });
 
     // Range-only client naming a query is compatible with an unconfigured MAC admitted through a network:
@@ -256,6 +264,38 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       defaultPassedOver: "not_admitted",
     });
     expect(chooseProfile({ device: null, address: "10.0.0.1" }, [], vipProfiles, "vip", vipNets).dependsOnMac).toBeUndefined();
+
+    // When a historically range-named client was removed or moved away and another client owns a MAC assigning a
+    // profile, a hidden MAC may now match that MAC client instead of refusal (with no default); an address-only
+    // (`device: null`) record under the same config still resolves to definite refusal.
+    const macClientOnly = [client("tablet", ["aa:bb:cc:dd:ee:01"], [], "kids")];
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, macClientOnly, profiles, null, NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "tablet", reason: "hidden_mac" },
+    });
+    const movedWithMacClient = [client("old-lan", [], ["192.168.9.0/24"], null), ...macClientOnly];
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, movedWithMacClient, profiles, null, NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "tablet", reason: "hidden_mac" },
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, macClientOnly, profiles, null, NETS)).toMatchObject({
+      profileId: null,
+      through: { kind: "none" },
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, macClientOnly, profiles, null, NETS).dependsOnMac).toBeUndefined();
+    // Same historical hidden-MAC uncertainty when a default profile admits a configured MAC client.
+    const namesOnlyMac = [client("tablet", ["aa:bb:cc:dd:ee:01"], [], null)];
+    const clientAdmittedDefault: ProfileDef[] = [{ id: "vip", admitted_sources: [{ client: "tablet" }] }];
+    expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, namesOnlyMac, clientAdmittedDefault, "vip", NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "vip", entry: "", reason: "hidden_mac" },
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, namesOnlyMac, clientAdmittedDefault, "vip", NETS)).toMatchObject({
+      profileId: null,
+      through: { kind: "none" },
+      defaultPassedOver: "not_admitted",
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, namesOnlyMac, clientAdmittedDefault, "vip", NETS).dependsOnMac).toBeUndefined();
   });
 });
 
@@ -374,6 +414,29 @@ describe("the record's page", () => {
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(now).toHaveTextContent("Depends on the device's MAC, which the record does not hold: the profile vip admits a MAC address that is not listed on another client entry.");
+  });
+
+  it("preserves hidden-MAC uncertainty on the record page when a removed client name could match another configured MAC client with no default", async () => {
+    mockApi([
+      withProfile,
+      {
+        method: "GET",
+        path: "/settings",
+        body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } },
+      },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: "other-tablet", position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: record.profile }]),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now).toHaveTextContent(
+      `Depends on the device's MAC, which the record does not hold: ${record.device} no longer matches this address, and a hidden MAC could match another client entry such as other-tablet (profile ${record.profile}).`,
+    );
+    expect(now).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

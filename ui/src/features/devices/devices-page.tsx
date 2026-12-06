@@ -94,7 +94,7 @@ export function DevicesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Devices"
-        description="A device is something an edge saw asking DNS questions. A client entry names devices by MAC address or source range, and can give them a profile; devices no entry names get the default profile."
+        description="A device is something an edge saw asking DNS questions. A client entry names devices by MAC address or source range, and can give them a profile; devices no entry gives a profile fall back to the default profile (when its admitted sources allow them)."
         actions={
           <Button asChild>
             <Link to="/new/client">
@@ -112,7 +112,7 @@ export function DevicesPage() {
 }
 
 /** The profile a device gets and how, by the configuration as it is now (features/devices/protection.ts). */
-export function ProfileCell({ p, known }: { p: Protection; known: boolean }) {
+export function ProfileCell({ p, known, defaultProfile }: { p: Protection; known: boolean; defaultProfile?: string | null }) {
   if (!known) return <span className="text-small text-muted-foreground">Not known yet</span>;
   return (
     <span className="flex flex-col items-start gap-0.5">
@@ -130,6 +130,10 @@ export function ProfileCell({ p, known }: { p: Protection; known: boolean }) {
           </>
         ) : p.source === "default" ? (
           "the default profile"
+        ) : p.entry?.profile || defaultProfile ? (
+          "no assigned or default profile admits it"
+        ) : p.entry ? (
+          "its client entry assigns none and no default is set"
         ) : (
           "no entry names it and no default is set"
         )}
@@ -191,7 +195,7 @@ function SeenDevices() {
         </>
       ),
     },
-    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => <ProfileCell p={of(dev)} known={known} /> },
+    { id: "profile", header: "Profile, by the current configuration", priority: "status", cell: (dev) => <ProfileCell p={of(dev)} known={known} defaultProfile={defaultProfile} /> },
     { id: "last", header: "Last seen", priority: "detail", from: "sm", className: "whitespace-nowrap", sort: (a, b) => Date.parse(a.last_seen ?? "") - Date.parse(b.last_seen ?? ""), cell: (dev) => <TimeAgo value={dev.last_seen} /> },
     { id: "queries", header: "Queries", priority: "detail", from: "md", align: "right", className: "tabular-nums", sort: (a, b) => a.queries - b.queries, cell: (dev) => formatCompact(dev.queries) },
     { id: "macs", header: "MAC addresses", priority: "detail", from: "xl", cell: (dev) => <DeviceMacs device={dev} /> },
@@ -356,6 +360,7 @@ function DefaultProfile() {
         else if (c === "profiles") causes.add("profiles are not known yet");
         else if (c === "settings") causes.add("the current default profile is not known yet");
         else if (c === "address") causes.add("source addresses are not known yet");
+        else if (c === "mac") causes.add("MAC addresses are not known yet");
       }
     }
     return causes.size > 0 ? [...causes].join("; ") : "admission is not known yet";
@@ -378,7 +383,7 @@ function DefaultProfile() {
     }
     const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
     if (partialAddressChanges.length === 0) {
-      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}.`;
+      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null && defaultImpact.changed.length > 0 ? ": their queries will be refused" : ""}.`;
     }
     if (fullChanges.length === 0) {
       return `This changes the profile on some observed addresses of ${atLeast}${partialAddressChanges.length} seen ${partialAddressChanges.length === 1 ? "device" : "devices"}.`;
@@ -386,7 +391,7 @@ function DefaultProfile() {
     return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${partialAddressChanges.length} on some observed addresses only).`;
   })();
   return (
-    <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile. With none, their queries are refused.">
+    <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile, when its admitted sources allow them. With none, their queries are refused.">
       <div className="max-w-xl space-y-3">
         {settings.error && settings.data === undefined ? (
           <RefetchError error={settings.error} onRetry={() => void settings.refetch()} />
@@ -513,7 +518,7 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
             <Mono>{c.profile}</Mono>
           </Link>
         ) : (
-          <span className="text-small text-muted-foreground" title="This entry only names its devices; they get the default profile.">
+          <span className="text-small text-muted-foreground" title="This entry only names its devices; queries fall through to any matching source range or the default profile (when its admitted sources allow them).">
             Names only
           </span>
         ),

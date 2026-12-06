@@ -34,6 +34,7 @@ import {
   evaluateAt,
   evaluateEntryChangeWithSubject,
   lastIpOf,
+  mayCarryUnconfiguredMac,
   namingForCompiled,
   outcomeChanged,
   protectionOf,
@@ -141,7 +142,9 @@ function Why({
   if (noAddress && prediction !== null && prediction.source !== "none") {
     return (
       <p className="text-body text-muted-foreground">
-        No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile.
+        {prediction.unknownCause === "mac"
+          ? "No profile is confirmed by the current configuration without a seen source address or MAC. Once this device sends queries, the edge matches its client entry, source ranges, or the default profile."
+          : "No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile."}
       </p>
     );
   }
@@ -252,7 +255,7 @@ function ChangeProfile({
     return (
       <div className="space-y-2">
         <Explain>
-          No client entry names this device, so it follows the default profile. To give it its own profile, add a client entry for it; changing the default profile instead changes every device without an entry (
+          No client entry names this device, so it falls back to the default profile (when its admitted sources allow it). To give it its own profile, add a client entry for it; changing the default profile instead affects other devices without an entry whose source it admits (
           <Link to="/devices" search={{ tab: "clients" }} className="underline underline-offset-2">
             Clients
           </Link>
@@ -284,6 +287,11 @@ function ChangeProfile({
         return o.unknownProfile
           ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its source address, which is not known yet)`
           : "an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply)";
+      }
+      if (o.unknownCause === "mac") {
+        return o.unknownProfile
+          ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its MAC address, which is not known yet)`
+          : "an unknown fallback profile (the device's MAC address is not known yet)";
       }
       return o.unknownProfile
         ? `an unknown outcome (whether ${o.unknownProfile} admits this device is not known yet)`
@@ -447,7 +455,9 @@ export function DevicePage() {
       profiles: profiles.data,
       networks: networks.data,
     });
-    return evaluateAt(compiledClients, admissions, deviceMac(device), lastIpOf(device), defaultProfile);
+    return evaluateAt(compiledClients, admissions, deviceMac(device), lastIpOf(device), defaultProfile, {
+      allowUnconfiguredMac: mayCarryUnconfiguredMac(device),
+    });
   }, [compiledClients, ready, profiles.data, networks.data, device, defaultProfile]);
   const name = deviceLabel(device);
   return (

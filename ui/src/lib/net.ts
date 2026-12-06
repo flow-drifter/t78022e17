@@ -86,14 +86,27 @@ function parseV6(a: string): bigint | null {
   return n;
 }
 
-/** Parses an exact IPv4 or IPv6 address (no surrounding whitespace), folding IPv4-mapped IPv6 to IPv4. */
-export function parseIpExact(address: string): ParsedIp | null {
+/**
+ * Parses an exact IPv4 or IPv6 address (no surrounding whitespace) WITHOUT folding IPv4-mapped
+ * IPv6 (`::ffff:a.b.c.d`) to IPv4, matching Rust `str::parse::<IpAddr>()` (used by core
+ * `logs::query::devices` display matching).
+ */
+export function parseIpRaw(address: string): ParsedIp | null {
   const v4 = parseV4(address);
   if (v4 !== null) return { family: 4, value: v4 };
   const v6 = parseV6(address);
   if (v6 === null) return null;
-  if (v6 >> 32n === 0xffffn) return { family: 4, value: Number(v6 & 0xffffffffn) };
   return { family: 6, value: v6 };
+}
+
+/** Parses an exact IPv4 or IPv6 address (no surrounding whitespace), folding IPv4-mapped IPv6 to IPv4. */
+export function parseIpExact(address: string): ParsedIp | null {
+  const raw = parseIpRaw(address);
+  if (raw === null) return null;
+  if (raw.family === 6 && raw.value >> 32n === 0xffffn) {
+    return { family: 4, value: Number(raw.value & 0xffffffffn) };
+  }
+  return raw;
 }
 
 /** Parses an IPv4 or IPv6 address (trimmed), folding IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to IPv4. */
@@ -102,14 +115,11 @@ export function parseIp(address: string): ParsedIp | null {
 }
 
 /**
- * Parses an address range (CIDR or bare address), truncating host bits and folding IPv4-mapped
- * IPv6 ranges (`>= /96`) to IPv4, matching core `net::parse_net` / `logs::protection::net_of`,
- * edge `dns::profiles::parse_range`, and pinned `ipnet 2.12.3` (`read_ipv4_net`: 1..=2 digits <= 32,
- * `read_ipv6_net`: 1..=3 digits <= 128). Rejects empty prefixes (`192.168.1.0/`), over-wide prefixes
- * (IPv4 `/024`, `/000`; IPv6 `/0064`, `/0000`), extra `/` components, and malformed/octal IPv4 octets.
+ * Parses a CIDR prefix or bare IP address WITHOUT trimming or folding IPv4-mapped IPv6 to IPv4,
+ * matching Rust `str::parse::<ipnet::IpNet>()` / `str::parse::<IpAddr>()` in core `logs::query::devices`.
  */
-export function parseRange(range: string): ParsedRange | null {
-  const parts = range.trim().split("/");
+export function parseRangeRaw(range: string): ParsedRange | null {
+  const parts = range.split("/");
   if (parts.length > 2) return null;
   const [addr = "", len] = parts;
   if (!addr) return null;
@@ -130,14 +140,27 @@ export function parseRange(range: string): ParsedRange | null {
     if (bits > 128) return null;
     const shift = BigInt(128 - bits);
     const network = bits === 0 ? 0n : (v6 >> shift) << shift;
-    if (bits >= 96 && network >> 32n === 0xffffn) {
-      const v4Net = Number(network & 0xffffffffn);
-      const v4Bits = bits - 96;
-      return { family: 4, network: v4Net, prefixLen: v4Bits, key: `4:${v4Net}/${v4Bits}` };
-    }
     return { family: 6, network, prefixLen: bits, key: `6:${network}/${bits}` };
   }
   return null;
+}
+
+/**
+ * Parses an address range (CIDR or bare address), truncating host bits and folding IPv4-mapped
+ * IPv6 ranges (`>= /96`) to IPv4, matching core `net::parse_net` / `logs::protection::net_of`,
+ * edge `dns::profiles::parse_range`, and pinned `ipnet 2.12.3` (`read_ipv4_net`: 1..=2 digits <= 32,
+ * `read_ipv6_net`: 1..=3 digits <= 128). Rejects empty prefixes (`192.168.1.0/`), over-wide prefixes
+ * (IPv4 `/024`, `/000`; IPv6 `/0064`, `/0000`), extra `/` components, and malformed/octal IPv4 octets.
+ */
+export function parseRange(range: string): ParsedRange | null {
+  const raw = parseRangeRaw(range.trim());
+  if (raw === null) return null;
+  if (raw.family === 6 && raw.prefixLen >= 96 && typeof raw.network === "bigint" && raw.network >> 32n === 0xffffn) {
+    const v4Net = Number(raw.network & 0xffffffffn);
+    const v4Bits = raw.prefixLen - 96;
+    return { family: 4, network: v4Net, prefixLen: v4Bits, key: `4:${v4Net}/${v4Bits}` };
+  }
+  return raw;
 }
 
 export function rangeContains(range: ParsedRange, ip: ParsedIp): boolean {

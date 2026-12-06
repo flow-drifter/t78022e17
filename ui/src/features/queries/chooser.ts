@@ -12,8 +12,8 @@
 // whenever the logged identity could have matched by MAC or by source range.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef } from "@/api/types";
-import { parseIp } from "@/lib/net";
-import { CompiledAdmissions, compileClients, rangeMatchesForIp } from "@/features/devices/selection";
+import { parseIp, parseIpExact } from "@/lib/net";
+import { CompiledAdmissions, compileClients, evaluateAt, rangeMatchesForIp } from "@/features/devices/selection";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
 
@@ -33,10 +33,11 @@ export interface ProfileChoice {
   /**
    * Set when the choice stops at a profile that admits by MAC and the record cannot say whether
    * the device's MAC is among those admitted (multi-MAC entry with partial admission, an entry
-   * that owns both MACs and the winning source range, or a range-named query compatible with an
-   * unconfigured source MAC admitted through a network).
+   * that owns both MACs and the winning source range, a range-named query compatible with an
+   * unconfigured source MAC admitted through a network, or a historically logged removed/moved
+   * client name whose hidden MAC may now belong to another configured MAC client).
    */
-  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" | "unconfigured_mac" };
+  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" | "unconfigured_mac" | "hidden_mac" };
 }
 
 export function chooseProfile(
@@ -86,11 +87,16 @@ export function chooseProfile(
         : undefined;
   const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
   // On the edge (`Clients::log_name`), a query carrying any MAC that matched no client logs its MAC
-  // rather than `null`, so a record with `device: null` had no MAC. Any non-MAC client name in
-  // `source.device` hid any unconfigured MAC behind that client name at query time — even if that
-  // range entry has since been moved or removed — so preserve unconfigured-MAC uncertainty unless a
-  // definite configured MAC entry was inferred.
-  const hasClientName = Boolean(source.device) && loggedMac === null;
+  // rather than `null` or a source IP, so a record with `device: null` or an address-only IP key had
+  // no MAC. Any non-MAC, non-IP client name in `source.device` hid any MAC behind that client name at
+  // query time — even if that range entry has since been moved or removed — so preserve MAC
+  // uncertainty unless a definite configured MAC entry was inferred.
+  const isLoggedIp = Boolean(source.device) && loggedMac === null && named === undefined && parseIpExact(source.device ?? "") !== null;
+  const hasClientName = Boolean(source.device) && loggedMac === null && !isLoggedIp;
+  // A historically logged client name that no longer exists (or whose range moved away and owns no
+  // MACs) hid the device's MAC at query time, so that MAC may now match another configured client.
+  const historicalClientName =
+    hasClientName && (named === undefined || (ownedNamedMacs.length === 0 && winningRange?.index !== namedIdx));
   const allowUnconfiguredMac = hasClientName && macIdx === undefined;
   const candidateMacs =
     loggedMac !== null
@@ -122,6 +128,31 @@ export function chooseProfile(
     return null;
   };
 
+  const finish = (choice: ProfileChoice): ProfileChoice => {
+    // When a record was historically logged under a removed or moved range-named client, the client
+    // name hid any MAC at query time. Check whether any MAC currently configured on another client
+    // would produce a different effective profile at this address via shared `evaluateAt`.
+    if (historicalClientName && !choice.dependsOnMac && compiled.macOwner.size > 0) {
+      for (const configuredMac of compiled.macOwner.keys()) {
+        const out = evaluateAt(compiled, admissions, configuredMac, parsedIp, defaultProfile ?? null);
+        if (out.source === "unknown") continue;
+        if (out.profileId !== choice.profileId) {
+          return {
+            profileId: null,
+            through: { kind: "none" },
+            passedOver: choice.passedOver,
+            dependsOnMac: {
+              profile: out.profileId ?? choice.profileId ?? "",
+              entry: out.profileClient?.entry.name ?? "",
+              reason: "hidden_mac",
+            },
+          };
+        }
+      }
+    }
+    return choice;
+  };
+
   if (macEntry) {
     const t = tryEntry(macEntry);
     if (t && "profile" in t) return { profileId: t.profile, through: { kind: "mac_entry", entry: macEntry.name ?? "" }, passedOver };
@@ -134,14 +165,14 @@ export function chooseProfile(
     if (!entry) continue;
     const t = tryEntry(entry);
     if (t && "profile" in t) {
-      return {
+      return finish({
         profileId: t.profile,
         through:
           macOrRangeAmbiguous && index === namedIdx
             ? { kind: "mac_or_range_entry", entry: entry.name ?? "", range }
             : { kind: "range_entry", entry: entry.name ?? "", range },
         passedOver,
-      };
+      });
     }
     if (t) {
       return {
@@ -155,17 +186,17 @@ export function chooseProfile(
 
   if (defaultProfile) {
     if (admissions.isMissing(defaultProfile)) {
-      return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "profile_missing" };
+      return finish({ profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "profile_missing" });
     }
     const a = admissions.checkCandidateMacs(defaultProfile, candidateMacs, parsedIp, {
       macPresenceUncertain: macOrRangeAmbiguous,
       allowUnconfiguredMac,
     });
-    if (a.status === "admitted") return { profileId: defaultProfile, through: { kind: "default" }, passedOver };
+    if (a.status === "admitted") return finish({ profileId: defaultProfile, through: { kind: "default" }, passedOver });
     if (a.status === "depends_on_mac") {
       return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason } };
     }
-    return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" };
+    return finish({ profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" });
   }
-  return { profileId: null, through: { kind: "none" }, passedOver };
+  return finish({ profileId: null, through: { kind: "none" }, passedOver });
 }

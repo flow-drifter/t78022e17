@@ -90,6 +90,7 @@ function unknownCauseText(cause: UnknownCause | undefined): string {
   if (cause === "settings") return "the default profile is not known yet";
   if (cause === "networks") return "networks are not known yet";
   if (cause === "address") return "the device's source address is not known yet";
+  if (cause === "mac") return "the device's MAC address is not known yet";
   return "profiles are not known yet";
 }
 
@@ -391,7 +392,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
       return ` Before this change: ${saved.profile}.`;
     }
-    const prevDefault = describeDefaultFallback(impact.defaultProfileStatus, def);
+    const prevDefault = describeDefaultFallback(impact.savedDefaultProfileStatus, def);
     if (impact.savedPossibleRangeFallthrough.clients.length > 0) {
       const fallthroughNames = formatList(impact.savedPossibleRangeFallthrough.clients, 3);
       const unknownSuffix = impact.savedPossibleRangeFallthrough.hasUnknown ? " (whose admission is not known yet)" : "";
@@ -853,7 +854,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         <Field label="Source ranges" help="Addresses or address ranges (CIDR) the queries come from. Use these when the edge cannot see the device's MAC address." {...form.field("source_ips")}>
           {(control) => <AddressListInput {...control} value={v.source_ips} onChange={(x) => form.set("source_ips", x)} />}
         </Field>
-        <Field label="Profile" help="The protection these devices get. With none, the entry only names its devices and they get the default profile." {...form.field("profile")}>
+        <Field label="Profile" help="The protection these devices get. With none, the entry only names its devices and queries fall through to matching source ranges or the default profile (when its admitted sources allow them)." {...form.field("profile")}>
           {(control) => (
             <IdSelect
               {...control}
@@ -861,7 +862,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
               value={v.profile}
               onChange={(x) => form.set("profile", x)}
               nullable
-              noneLabel={defaultProfile ? `None: only names its devices (they get the default, ${defaultProfile})` : "None: only names its devices"}
+              noneLabel={defaultProfile ? `None: only names its devices (falls through to matching ranges or the default, ${defaultProfile})` : "None: only names its devices"}
               options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))}
             />
           )}

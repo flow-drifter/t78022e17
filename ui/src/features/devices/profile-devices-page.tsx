@@ -38,7 +38,7 @@ export function ProfileDevicesPage() {
               : def === undefined
                 ? "Whether this is the default profile is not known yet."
                 : def === profileId
-                  ? "It is the default profile: every device no client entry gives a profile gets it."
+                  ? "It is the default profile: devices no client entry gives a profile get it when its admitted sources allow them."
                   : "It is not the default profile."}{" "}
             {clients.error
               ? "Which client entries assign it could not be read."
