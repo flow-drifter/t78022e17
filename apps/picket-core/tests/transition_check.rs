@@ -6077,18 +6077,175 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         .await
         .unwrap();
     run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
-    let stale_left: i64 = s
-        .c
-        .state
-        .db
-        .read(move |c| {
-            Ok::<_, anyhow::Error>(c.query_row(
-                "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
-                [aid_stale_bound],
-                |r| r.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
+    let stale_left: i64 =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT count(*) FROM activation_query_bounds WHERE attempt_id = ?1",
+                    [aid_stale_bound],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
     assert_eq!(stale_left, 0, "stale unmatched bounds must expire on retention");
+}
+
+/// #130: With two distinct keys (one clean allow, one false allow) in canonical
+/// `1969-12-31T23.db` and a pre-upgrade duplicate copy of the false-allow key in legacy neighbour
+/// `1970-01-01T00.db`, activation replay must report `checked_count == 2` and `false_allows == 1`
+/// (never 3 checks / 2 false allows), both for `events` rows and for `transition_only` rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_epoch_duplicate_keys_across_partitions_count_once_in_activation_replay() {
+    let s = Setup::new(None).await;
+    save(&s.c, "f-sec", "||both-blocked.example^\n").await;
+    build(&s.c, "b1").await.unwrap();
+    let (obj_o, _) = publish_now(&s).await;
+    save(&s.c, "f-sec", "||both-blocked.example^\n||extra-t.example^\n").await;
+    build(&s.c, "b1").await.unwrap();
+    let (obj_t, _) = publish_next(&s, &obj_o).await;
+
+    let store = s.c.state.logs.writer().store().clone();
+    let h_23: jiff::Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+    let h_00: jiff::Timestamp = "1970-01-01T00:00:00Z".parse().unwrap();
+    let t_start = "1969-12-31T23:59:50.000000Z";
+    let t_ok = "1969-12-31T23:59:55.000000Z";
+    let t_fa = "1969-12-31T23:59:59.500000Z";
+    let t_close = "1970-01-01T00:00:05.000000Z";
+    let boot = "boot-pre-dup";
+    let aid_ev = "aa22000000000001";
+    let aid_tr = "aa22000000000002";
+
+    {
+        let p23 = store.open(&h_23, true).unwrap().unwrap();
+        let p00 = store.open(&h_00, true).unwrap().unwrap();
+        // 1. `events` case: seq 10 (equal) + seq 11 (false allow) in `23.db`, plus duplicate seq 11 in `00.db`.
+        for (p, seq, ts_s, qname) in [
+            (&p23, 10i64, t_ok, "clean.example"),
+            (&p23, 11i64, t_fa, "both-blocked.example"),
+            (&p00, 11i64, t_fa, "both-blocked.example"),
+        ] {
+            p.conn
+                .execute(
+                    "INSERT INTO events(
+                         edge_id, boot, seq, ts, listener, proto, client_ip, device, profile,
+                         qname, qtype, rcode, decision, answers_json, targets_json, cname_json,
+                         lookups_json, selected, attempt_id
+                     ) VALUES (?1, ?2, ?3, ?4, 'lan-dns', 'udp', '192.0.2.10', 'tablet', 'p1',
+                               ?5, 'A', 'NOERROR', 'allow', '[]', '[]', '[]', '[]',
+                               'listener_endpoint', ?6)",
+                    params![s.edge.id, boot, seq, ts_s, qname, aid_ev],
+                )
+                .unwrap();
+        }
+        // 2. `transition_only` case: seq 20 (equal) + seq 21 (false allow) in `23.db`, plus duplicate seq 21 in `00.db`.
+        for (p, seq, ts_s, qname) in [
+            (&p23, 20i64, t_ok, "clean-t.example"),
+            (&p23, 21i64, t_fa, "both-blocked.example"),
+            (&p00, 21i64, t_fa, "both-blocked.example"),
+        ] {
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only(
+                         edge_id, boot, seq, ts, listener, proto, client_ip, device, profile,
+                         qname, qtype, rcode, decision, answers_json, targets_json, cname_json,
+                         lookups_json, selected, attempt_id
+                     ) VALUES (?1, ?2, ?3, ?4, 'lan-dns', 'udp', '192.0.2.10', 'tablet', 'p1',
+                               ?5, 'A', 'NOERROR', 'allow', '[]', '[]', '[]', '[]',
+                               'listener_endpoint', ?6)",
+                    params![s.edge.id, boot, seq, ts_s, qname, aid_tr],
+                )
+                .unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                    params![s.edge.id, boot, seq, aid_tr],
+                )
+                .unwrap();
+        }
+        p23.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 2, 0)",
+                params![s.edge.id, aid_tr],
+            )
+            .unwrap();
+        p00.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 1, 0)",
+                params![s.edge.id, aid_tr],
+            )
+            .unwrap();
+    }
+
+    {
+        let eid = s.edge.id.clone();
+        let o = obj_o.clone();
+        let t = obj_t.clone();
+        s.c.state
+            .db
+            .write(move |c| {
+                for (i, aid) in [aid_ev, aid_tr].into_iter().enumerate() {
+                    let base_seq = (i as i64) * 100 + 1;
+                    c.execute(
+                        "INSERT INTO activation_windows(
+                             edge_id, attempt_id, boot, kind, prev_object_id, target_object_id,
+                             start_seq, end_seq, started_at, start_seen, closed_at, close_reason,
+                             first_query_at, last_query_at, status, dirty
+                         ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?5, ?6, ?7, ?8, 1, ?9, 'completed',
+                                   ?10, ?11, 'pending', 1)",
+                        params![
+                            eid,
+                            aid,
+                            boot,
+                            o,
+                            t,
+                            base_seq,
+                            base_seq + 50,
+                            t_start,
+                            t_close,
+                            t_ok,
+                            t_fa
+                        ],
+                    )?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    s.drain().await;
+
+    for (label, aid) in [("events", aid_ev), ("transition_only", aid_tr)] {
+        let w = window_row(&s, aid).await;
+        assert_eq!(w["status"], "checked", "{label}: {w}");
+        assert_eq!(
+            w["checked_count"], 2,
+            "{label}: two distinct keys with one cross-partition duplicate must check 2 rows, not 3: {w}"
+        );
+        assert_eq!(
+            w["false_allows"], 1,
+            "{label}: duplicate false allow must count once, not twice: {w}"
+        );
+    }
+    let tr_kept: i64 =
+        s.c.state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT transition_only_count FROM activation_windows WHERE attempt_id = ?1",
+                    [aid_tr],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        tr_kept, 2,
+        "transition_only_count after replay must reflect 2 distinct keys, not 3"
+    );
 }

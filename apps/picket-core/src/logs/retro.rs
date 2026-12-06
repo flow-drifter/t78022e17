@@ -965,23 +965,33 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
     // 1. Records not in the hour's tables yet: the close, or late records.
     let store = state.logs.writer().store().clone();
     let after = prog.seen;
-    let recs: Option<Vec<Rec>> = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Vec<Rec>>> {
-        let Some(p) = store.open(&hour, false)? else {
-            return Ok(None);
-        };
-        Ok(Some(super::record::load(
-            &p,
-            "WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
-            &[&after, &step_records],
-        )?))
-    })
-    .await??;
-    let Some(recs) = recs else {
+    let loaded: Option<(Vec<Rec>, bool, i64)> =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Vec<Rec>, bool, i64)>> {
+            let Some(p) = store.open(&hour, false)? else {
+                return Ok(None);
+            };
+            let raw = super::record::load(
+                &p,
+                "WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
+                &[&after, &step_records],
+            )?;
+            let full = raw.len() >= step_records;
+            let seen = raw.last().map(|r| r.rowid).unwrap_or(after);
+            let mut shadow = super::record::LegacyShadowCheck::new(&store, hour);
+            let mut recs = Vec::with_capacity(raw.len());
+            for r in raw {
+                if shadow.is_shadowed_event(&r.edge, &r.boot, r.seq, &r.ts)? {
+                    continue;
+                }
+                recs.push(r);
+            }
+            Ok(Some((recs, full, seen)))
+        })
+        .await??;
+    let Some((recs, full, seen)) = loaded else {
         return Ok(StepOutcome::default());
     };
-    if !recs.is_empty() || !prog.closed {
-        let full = recs.len() >= step_records;
-        let seen = recs.last().map(|r| r.rowid).unwrap_or(prog.seen);
+    if !recs.is_empty() || seen > prog.seen || !prog.closed {
         let (names, ips) = answered_rows(&recs);
         if !names.is_empty() || !ips.is_empty() {
             state
@@ -1442,20 +1452,30 @@ async fn run_step(
                 }
             }
             let (from, limit, at) = (cursor.rowid, cursor.limit, crate::util::ts(&run.at));
-            let recs: Vec<Rec> = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Rec>> {
-                let Some(p) = store.open(&hour, false)? else {
-                    return Ok(Vec::new());
-                };
-                Ok(super::record::load(
-                    &p,
-                    "WHERE e.rowid > ?1 AND e.rowid <= ?2 AND e.decision IN ('allow', 'rewrite') AND e.ts < ?3
-                     ORDER BY e.rowid LIMIT ?4",
-                    &[&from, &limit, &at, &step_records],
-                )?)
-            })
-            .await??;
-            let full = recs.len() >= step_records;
-            let last = recs.last().map(|r| r.rowid);
+            let (recs, full, last): (Vec<Rec>, bool, Option<i64>) =
+                tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<Rec>, bool, Option<i64>)> {
+                    let Some(p) = store.open(&hour, false)? else {
+                        return Ok((Vec::new(), false, None));
+                    };
+                    let raw = super::record::load(
+                        &p,
+                        "WHERE e.rowid > ?1 AND e.rowid <= ?2 AND e.decision IN ('allow', 'rewrite') AND e.ts < ?3
+                         ORDER BY e.rowid LIMIT ?4",
+                        &[&from, &limit, &at, &step_records],
+                    )?;
+                    let full = raw.len() >= step_records;
+                    let last = raw.last().map(|r| r.rowid);
+                    let mut shadow = super::record::LegacyShadowCheck::new(&store, hour);
+                    let mut recs = Vec::with_capacity(raw.len());
+                    for r in raw {
+                        if shadow.is_shadowed_event(&r.edge, &r.boot, r.seq, &r.ts)? {
+                            continue;
+                        }
+                        recs.push(r);
+                    }
+                    Ok((recs, full, last))
+                })
+                .await??;
             let m = matcher.clone();
             let model2 = model.clone();
             let (tally, stopped, skipped) = state

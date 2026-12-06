@@ -3826,8 +3826,8 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
     let t_neg1: Timestamp = "-000001-12-31T22:00:00Z".parse().unwrap();
     let t_close: Timestamp = "-000001-12-31T22:30:00Z".parse().unwrap();
     let t_cutoff_0010: Timestamp = "0000-01-01T00:10:00Z".parse().unwrap();
-    let t_live_0020: Timestamp = "0000-01-01T00:20:00Z".parse().unwrap();
-    let t_cutoff_0021: Timestamp = "0000-01-01T00:21:00Z".parse().unwrap();
+    let t_live_0120: Timestamp = "0000-01-01T01:20:00Z".parse().unwrap();
+    let t_cutoff_0121: Timestamp = "0000-01-01T01:21:00Z".parse().unwrap();
 
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state.clock.pin(true);
@@ -3858,31 +3858,32 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
     let aid_65 = format!("cc0000000000{:04x}", 65);
     let bound_65 = "dd00000000000065".to_string();
 
-    // Seed schema-7 `0000-01-01T00.db` holding live `00:20` evidence for both `aid_65` and `bound_65`.
+    // Seed schema-7 `0000-01-01T01.db` (past `00:00`!) holding durable `01:20` evidence for both
+    // `aid_65` and `bound_65`.
     let store = c.state.logs.writer().store().clone();
     {
-        let h0: Timestamp = "0000-01-01T00:00:00Z".parse().unwrap();
-        let p0 = store.open(&h0, true).unwrap().unwrap();
-        assert_eq!(p0.schema_version, 7);
-        p0.conn
+        let h1: Timestamp = "0000-01-01T01:00:00Z".parse().unwrap();
+        let p1 = store.open(&h1, true).unwrap().unwrap();
+        assert_eq!(p1.schema_version, 7);
+        p1.conn
             .execute(
                 "INSERT INTO transition_only(edge_id, boot, seq, ts, qname, decision, attempt_id)
                  VALUES (?1, ?2, 1, ?3, 'live65.example', 'allow', ?4)",
-                rusqlite::params![edge.id, boot, fmt(&t_live_0020), aid_65],
+                rusqlite::params![edge.id, boot, fmt(&t_live_0120), aid_65],
             )
             .unwrap();
-        p0.conn
+        p1.conn
             .execute(
                 "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
                  VALUES (?1, ?2, 1, 0)",
                 rusqlite::params![edge.id, aid_65],
             )
             .unwrap();
-        p0.conn
+        p1.conn
             .execute(
                 "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
                  VALUES (?1, ?2, 2, ?3, 'bound65.example', 'allow', ?4)",
-                rusqlite::params![edge.id, boot, fmt(&t_live_0020), bound_65],
+                rusqlite::params![edge.id, boot, fmt(&t_live_0120), bound_65],
             )
             .unwrap();
     }
@@ -3956,7 +3957,7 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                          edge_id, attempt_id, boot, kind,
                          start_seq, end_seq, started_at, closed_at,
                          first_query_at, last_query_at, status, dirty
-                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?4, ?5, ?6, ?7, ?8, 'pending', 0)",
+                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?4, ?5, ?6, ?7, ?8, 'open', 0)",
                     rusqlite::params![edge_id, aid, boot, i64::from(i), neg2_s, close_s, neg1_s, neg2_s],
                 )?;
             }
@@ -3965,7 +3966,7 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                      edge_id, attempt_id, boot, kind, target_object_id,
                      start_seq, end_seq, started_at, closed_at,
                      first_query_at, last_query_at, status, dirty
-                 ) VALUES (?1, ?2, ?3, 'attempt', ?4, 65, 65, ?5, ?6, ?7, ?8, 'pending', 0)",
+                 ) VALUES (?1, ?2, ?3, 'attempt', ?4, 65, 65, ?5, ?6, ?7, ?8, 'open', 0)",
                 rusqlite::params![edge_id, aid_65_db, boot, mid65_db, neg2_s, close_s, neg1_s, neg2_s],
             )?;
             tx.execute(
@@ -4076,14 +4077,44 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         "SetRetention before step 2 must keep 65th window's verdict set"
     );
 
-    // 3. Run step 2 of EdgesRetention: repairs row 65 and `bound_65` to live `00:20`, preserving
-    // them and `mid65`.
-    while edges_hook.step(&cx_0010).await.unwrap() == Step::More {}
-    let (win_pair, bound_pair) = {
+    // 3. Reopen Core between pass 1 and pass 2 (durable second retention pass!), then run
+    // EdgesRetention + BundleRetention + SetRetention at cutoff `00:10`: must search past `00:00`
+    // into `0000-01-01T01.db`, repair row 65 and `bound_65` to live `01:20`, and preserve the
+    // window, pending bound, manifest, bundle head, and verdict set.
+    c.stop.cancel();
+    let dir2 = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir2.path());
+    let init2 = c.init.clone();
+    drop(c);
+    let c2 = common::start_core_in(
+        dir2,
+        init2,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    c2.state.clock.pin(true);
+    common::settled(&c2).await;
+    let cx2_0010 = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_0010))).into(),
+        settings: c2.state.settings(),
+    };
+    let edges_hook2 = EdgesRetention::of(&c2.state);
+    let bundle_hook2 = BundleRetention::of(&c2.state);
+    let vs_hook2 = SetRetention::of(&c2.state);
+    while edges_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
+    while bundle_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
+    while vs_hook2.step(&cx2_0010).await.unwrap() == Step::More {}
+    let (win_pair, bound_pair, has_mid65_p2, has_h65_p2, has_v65_p2) = {
         let eid = edge.id.clone();
         let a_q = aid_65.clone();
         let b_q = bound_65.clone();
-        c.state
+        let mid_q = mid65.clone();
+        let h_q = head65.clone();
+        let v_q = vs_head65.clone();
+        c2.state
             .db
             .read(move |conn| {
                 let wp: (String, String) = conn.query_row(
@@ -4098,17 +4129,30 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
                     rusqlite::params![eid, b_q],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                Ok::<_, anyhow::Error>((wp, bp))
+                let m = conn
+                    .prepare("SELECT 1 FROM edge_manifests WHERE manifest_id = ?1")?
+                    .exists([&mid_q])?;
+                let h = conn
+                    .prepare("SELECT 1 FROM bundle_versions WHERE head_id = ?1")?
+                    .exists([&h_q])?;
+                let v = conn
+                    .prepare("SELECT 1 FROM verdict_sets WHERE head_id = ?1")?
+                    .exists([&v_q])?;
+                Ok::<_, anyhow::Error>((wp, bp, m, h, v))
             })
             .await
             .unwrap()
     };
-    assert_eq!(win_pair, (fmt(&t_neg2), fmt(&t_live_0020)));
-    assert_eq!(bound_pair, (fmt(&t_neg2), fmt(&t_live_0020)));
+    assert_eq!(win_pair, (fmt(&t_neg2), fmt(&t_live_0120)));
+    assert_eq!(bound_pair, (fmt(&t_neg2), fmt(&t_live_0120)));
+    assert!(
+        has_mid65_p2 && has_h65_p2 && has_v65_p2,
+        "durable second pass must keep live 01:20 manifest, bundle head, and verdict set"
+    );
 
-    // 4. Advance cutoff past `00:21` (+ retention windows): row 65, `bound_65`, `mid65`, `head65`,
+    // 4. Advance cutoff past `01:21` (+ retention windows): row 65, `bound_65`, `mid65`, `head65`,
     // and `vs_head65` all expire cleanly.
-    let at_exp = t_cutoff_0021
+    let at_exp = t_cutoff_0121
         .checked_add(log_window)
         .unwrap()
         .checked_add(bundle_window)
@@ -4117,17 +4161,17 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         .unwrap();
     let cx_exp = RetentionCx {
         clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_exp))).into(),
-        settings: c.state.settings(),
+        settings: c2.state.settings(),
     };
-    while edges_hook.step(&cx_exp).await.unwrap() == Step::More {}
-    while bundle_hook.step(&cx_exp).await.unwrap() == Step::More {}
-    while vs_hook.step(&cx_exp).await.unwrap() == Step::More {}
+    while edges_hook2.step(&cx_exp).await.unwrap() == Step::More {}
+    while bundle_hook2.step(&cx_exp).await.unwrap() == Step::More {}
+    while vs_hook2.step(&cx_exp).await.unwrap() == Step::More {}
     let (wins_left, bounds_left, has_mid65_after, has_h65_after, has_v65_after) = {
         let eid = edge.id.clone();
         let mid_q = mid65.clone();
         let h_q = head65.clone();
         let v_q = vs_head65.clone();
-        c.state
+        c2.state
             .db
             .read(move |conn| {
                 let w: i64 = conn.query_row(
@@ -4164,6 +4208,138 @@ async fn legacy_reversed_bounds_beyond_64_chunk_protects_final_candidate_and_man
         ),
         (0, 0, false, false, false)
     );
+}
+
+/// #130: Legacy reversed-bounds repair bounds BOTH partitions opened and matching rows read per
+/// retention step, keeping candidates reversed and protected across intermediate steps until every
+/// retained partition has been scanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_reversed_bounds_repair_bounds_partitions_and_matching_rows_per_step() {
+    use picket_core::clock::ManualTime;
+    use picket_core::edges::EdgesRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use serde_json::json;
+
+    let fmt = picket_core::util::ts;
+    let t_neg2: Timestamp = "-000002-12-31T23:00:00Z".parse().unwrap();
+    let t_neg1: Timestamp = "-000001-12-31T22:00:00Z".parse().unwrap();
+    let t_close: Timestamp = "-000001-12-31T22:30:00Z".parse().unwrap();
+    let t_cutoff_0010: Timestamp = "0000-01-01T00:10:00Z".parse().unwrap();
+    let t_live_0120: Timestamp = "0000-01-01T01:20:00Z".parse().unwrap();
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let edge = common::edge::FakeEdge::registered(&c, "edge-repair-bounded").await;
+    let boot = "feedface12345678";
+    let aid = "ee00000000000001";
+    let log_window = c.state.settings().retention.query_logs.as_duration();
+
+    // Seed 20 retained hourly partitions (`-000001-12-31T06` through `0000-01-01T01`), exceeding
+    // the 16-partition per-step repair budget:
+    // - Partition #5 (`-000001-12-31T11.db`) holds 120 matching rows (> 64-row probe cap).
+    // - Partition #19 (`0000-01-01T01.db`) holds the durable `01:20` live row.
+    let store = c.state.logs.writer().store().clone();
+    let first_h: Timestamp = "-000001-12-31T06:00:00Z".parse().unwrap();
+    for i in 0..20i64 {
+        let h = first_h.checked_add(jiff::SignedDuration::from_hours(i)).unwrap();
+        let p = store.open(&h, true).unwrap().unwrap();
+        if i == 5 {
+            let tx = p.conn.unchecked_transaction().unwrap();
+            for seq in 1..=120i64 {
+                let ts = fmt(&h.checked_add(jiff::SignedDuration::from_secs(seq)).unwrap());
+                tx.execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'many.example', 'allow', ?5)",
+                    rusqlite::params![edge.id, boot, seq, ts, aid],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        } else if i == 19 {
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, 999, ?3, 'live19.example', 'allow', ?4)",
+                    rusqlite::params![edge.id, boot, fmt(&t_live_0120), aid],
+                )
+                .unwrap();
+        }
+    }
+
+    {
+        let eid = edge.id.clone();
+        let neg2_s = fmt(&t_neg2);
+        let neg1_s = fmt(&t_neg1);
+        let close_s = fmt(&t_close);
+        c.state
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind,
+                         start_seq, end_seq, started_at, closed_at,
+                         first_query_at, last_query_at, status, dirty
+                     ) VALUES (?1, ?2, ?3, 'attempt', 1, 1, ?4, ?5, ?6, ?7, 'pending', 0)",
+                    rusqlite::params![eid, aid, boot, neg2_s, close_s, neg1_s, neg2_s],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    let at_0010 = t_cutoff_0010.checked_add(log_window).unwrap();
+    let cx = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at_0010))).into(),
+        settings: c.state.settings(),
+    };
+    let edges_hook = EdgesRetention::of(&c.state);
+
+    // Step 1 stops at the 16-partition cap: returns `Step::More`, leaves the candidate reversed
+    // and protected in `core.db` rather than prematurely committing partial bounds.
+    assert_eq!(edges_hook.step(&cx).await.unwrap(), Step::More);
+    let pair_mid: (String, String) = {
+        let eid = edge.id.clone();
+        c.state
+            .db
+            .read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, aid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        pair_mid,
+        (fmt(&t_neg1), fmt(&t_neg2)),
+        "partial repair step must keep candidate reversed and protected until all partitions are scanned"
+    );
+
+    // Step 2 scans the remaining 4 partitions (including #19 at `01:20`), commits repaired bounds,
+    // and preserves the live window.
+    assert_eq!(edges_hook.step(&cx).await.unwrap(), Step::Done);
+    let pair_done: (String, String) = {
+        let eid = edge.id.clone();
+        c.state
+            .db
+            .read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT first_query_at, last_query_at FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, aid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(pair_done, (fmt(&t_neg2), fmt(&t_live_0120)));
 }
 
 /// #130/#144: After a pre-epoch legacy partition commit (`1970-01-01T00.db`) whose `core.db`
@@ -4272,7 +4448,10 @@ async fn legacy_fractional_second_transition_only_recovers_cap_after_core_db_fai
         )
         .await
         .unwrap();
-    assert_eq!((r_retry.stored, r_retry.transition_only, r_retry.duplicates), (0, 0, 1));
+    assert_eq!(
+        (r_retry.stored, r_retry.transition_only, r_retry.duplicates),
+        (0, 0, 1)
+    );
     assert!(
         store0.open(&h_23, false).unwrap().is_none(),
         "deduplicated legacy retry must not create an empty 1969-12-31T23.db"
@@ -4428,4 +4607,181 @@ async fn legacy_fractional_second_transition_only_recovers_cap_after_core_db_fai
         .await
         .unwrap();
     assert_eq!(r_22.transition_only, 0, "cap 2 rejects third row once 1+1=2 kept");
+
+    // 5. Duplicate copies of ONE key across `1969-12-31T23.db` and `1970-01-01T00.db` (even with
+    // stale inflated `core.db` count = 2) must NOT exhaust cap = 2 prematurely: distinct key `31`
+    // is admitted (2 distinct kept keys) and distinct key `32` is rejected.
+    let aid_dup_cap2 = "aa11000000000004";
+    {
+        for h in [h_23, h_00] {
+            let p = store1.open(&h, true).unwrap().unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, 30, '1969-12-31T23:59:59.500000Z', 'dup.example', 'allow', ?3)",
+                    rusqlite::params![edge.id, boot, aid_dup_cap2],
+                )
+                .unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                     VALUES (?1, ?2, 30, ?3, 1)",
+                    rusqlite::params![edge.id, boot, aid_dup_cap2],
+                )
+                .unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                     VALUES (?1, ?2, 1, 0)",
+                    rusqlite::params![edge.id, aid_dup_cap2],
+                )
+                .unwrap();
+        }
+        let eid = edge.id.clone();
+        c1.state
+            .db
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO activation_query_bounds(
+                         edge_id, attempt_id, first_query_at, last_query_at,
+                         transition_counts_json, transition_only_count, transition_only_not_kept
+                     ) VALUES (?1, ?2, '1969-12-31T23:59:59.500000Z', '1969-12-31T23:59:59.500000Z',
+                               '{\"1969-12-31T23\":[1,0],\"1970-01-01T00\":[1,0]}', 2, 0)",
+                    rusqlite::params![eid, aid_dup_cap2],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let r_31 = c1
+        .state
+        .logs
+        .store_batch(
+            &c1.state,
+            &edge.id,
+            &edge.fingerprint,
+            decode_t(31, "1969-12-31T23:59:59.600000Z", aid_dup_cap2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_31.transition_only, 1,
+        "two copies of one key across adjacent pre-epoch partitions must not exhaust cap = 2"
+    );
+    let r_32 = c1
+        .state
+        .logs
+        .store_batch(
+            &c1.state,
+            &edge.id,
+            &edge.fingerprint,
+            decode_t(32, "1969-12-31T23:59:59.700000Z", aid_dup_cap2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_32.transition_only, 0,
+        "third distinct key is rejected once two distinct keys are kept"
+    );
+    let (dup_kept, dup_not_kept): (i64, i64) = {
+        let eid = edge.id.clone();
+        c1.state
+            .db
+            .read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept
+                     FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, aid_dup_cap2],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!((dup_kept, dup_not_kept), (2, 1));
+
+    // 6. Production 100,000 cap across reopen + submitting two hours later: commit 100,000 kept
+    // in `2026-06-01T10.db` without updating `core.db`, reopen Core at the production 100,000 cap,
+    // and submit row 100,001 two hours later (`2026-06-01T12:10:00Z`): must NOT admit row 100,001.
+    let aid_prod = "aa11000000000005";
+    let h_10: Timestamp = "2026-06-01T10:00:00Z".parse().unwrap();
+    let t_1210: Timestamp = "2026-06-01T12:10:00Z".parse().unwrap();
+    {
+        let p10 = store1.open(&h_10, true).unwrap().unwrap();
+        p10.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![
+                    edge.id,
+                    aid_prod,
+                    picket_core::logs::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW
+                ],
+            )
+            .unwrap();
+    }
+    c1.stop.cancel();
+    let dir2 = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c1.dir.path(), dir2.path());
+    let init2 = c1.init.clone();
+    drop(c1);
+    let c2 = common::start_core_in(
+        dir2,
+        init2,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    c2.state.clock.pin(true);
+    common::settled(&c2).await;
+    // Keep production default cap (100,000).
+    let mut q_late = common::edge::query(boot, 100_001, "2026-06-01T12:10:00.000000Z", "late.example", None);
+    q_late["t"] = json!("transition");
+    q_late["attempt_id"] = json!(aid_prod);
+    q_late["publication_id"] = json!(100_001u64);
+    let late_ctx = picket_core::logs::decode::Context {
+        now: t_1210,
+        oldest: picket_core::util::window_start(t_1210, log_window),
+    };
+    let late_batch = picket_core::logs::decode::decode_lines(
+        q_late.to_string().as_bytes(),
+        &late_ctx,
+        &picket_core::logs::decode::LIMITS,
+    )
+    .unwrap();
+    let r_late = c2
+        .state
+        .logs
+        .store_batch(&c2.state, &edge.id, &edge.fingerprint, late_batch)
+        .await
+        .unwrap();
+    assert_eq!(
+        r_late.transition_only, 0,
+        "after reopen, submitting 2 hours later against 100,000 committed rows must not admit #100,001"
+    );
+    let (prod_kept, prod_not_kept): (i64, i64) = {
+        let eid = edge.id.clone();
+        c2.state
+            .db
+            .read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    "SELECT transition_only_count, transition_only_not_kept
+                     FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2",
+                    rusqlite::params![eid, aid_prod],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        (prod_kept, prod_not_kept),
+        (
+            picket_core::logs::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
+            1
+        )
+    );
 }

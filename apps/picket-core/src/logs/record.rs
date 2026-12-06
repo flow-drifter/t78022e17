@@ -492,6 +492,127 @@ pub(crate) fn load_in_hour_or_legacy(
     Ok(None)
 }
 
+/// For a partition `hour <= UNIX_EPOCH` that could hold pre-fix legacy last-second records from
+/// its preceding hour, returns that canonical preceding hour (`hour - 1h`). Always `None` for
+/// ordinary post-epoch partitions (`hour > UNIX_EPOCH`) and at [`Timestamp::MIN`].
+pub(crate) fn prev_pre_epoch_hour(hour: Timestamp) -> Option<Timestamp> {
+    if hour > Timestamp::UNIX_EPOCH {
+        return None;
+    }
+    let prev = hour.checked_sub(jiff::SignedDuration::from_secs(1)).ok()?;
+    let ph = super::partition::hour_start(&prev);
+    (ph < hour).then_some(ph)
+}
+
+/// True when `p` holds `(edge, boot, seq)` in `events` (O(1) primary-key lookup).
+pub(crate) fn has_event_key(p: &Partition, edge: &str, boot: &str, seq: i64) -> rusqlite::Result<bool> {
+    p.conn
+        .prepare_cached("SELECT 1 FROM events WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3")?
+        .exists(rusqlite::params![edge, boot, seq])
+}
+
+/// True when `p` holds `(edge, boot, seq)` as a replayable record in `events`, `transition_only`,
+/// or a kept `transition_only_seen` marker (covering records already replayed and dropped from
+/// `transition_only`). All lookups hit primary keys.
+pub(crate) fn has_transition_key(p: &Partition, edge: &str, boot: &str, seq: i64) -> rusqlite::Result<bool> {
+    if has_event_key(p, edge, boot, seq)? {
+        return Ok(true);
+    }
+    if p.has_table(super::partition::TRANSITION_ONLY)
+        && p.conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {} WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3",
+                super::partition::TRANSITION_ONLY
+            ))?
+            .exists(rusqlite::params![edge, boot, seq])?
+    {
+        return Ok(true);
+    }
+    if p.has_table("transition_only_seen")
+        && p.conn
+            .prepare_cached(
+                "SELECT 1 FROM transition_only_seen
+                 WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3 AND kept = 1",
+            )?
+            .exists(rusqlite::params![edge, boot, seq])?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Canonical-wins deduplication guard for records read out of partition `hour`.
+///
+/// A record in `hour` whose timestamp lies in `[hour - 1s, hour)` (`possible_legacy_hour(ts) ==
+/// Some(hour)`) is shadowed if its canonical partition `hour - 1h` already holds `(edge, boot,
+/// seq)`. Lazily opens at most one preceding partition and performs zero I/O or SQL for ordinary
+/// post-epoch partitions (`hour > UNIX_EPOCH`).
+pub(crate) struct LegacyShadowCheck<'a> {
+    store: &'a super::partition::LogStore,
+    hour: Timestamp,
+    prev_hour: Option<Timestamp>,
+    prev_part: Option<Option<Partition>>,
+}
+
+impl<'a> LegacyShadowCheck<'a> {
+    pub(crate) fn new(store: &'a super::partition::LogStore, hour: Timestamp) -> Self {
+        Self {
+            store,
+            hour,
+            prev_hour: prev_pre_epoch_hour(hour),
+            prev_part: None,
+        }
+    }
+
+    fn prev_partition(&mut self) -> anyhow::Result<Option<&Partition>> {
+        let Some(prev_h) = self.prev_hour else {
+            return Ok(None);
+        };
+        if self.prev_part.is_none() {
+            self.prev_part = Some(self.store.open(&prev_h, false)?);
+        }
+        Ok(self.prev_part.as_ref().and_then(Option::as_ref))
+    }
+
+    fn is_legacy_row(&self, ts: &str) -> bool {
+        self.prev_hour.is_some()
+            && crate::util::parse_stored_ts(ts).and_then(|t| super::partition::possible_legacy_hour(&t))
+                == Some(self.hour)
+    }
+
+    pub(crate) fn is_shadowed_event(
+        &mut self,
+        edge: &str,
+        boot: &str,
+        seq: i64,
+        ts: &str,
+    ) -> anyhow::Result<bool> {
+        if !self.is_legacy_row(ts) {
+            return Ok(false);
+        }
+        let Some(prev) = self.prev_partition()? else {
+            return Ok(false);
+        };
+        Ok(has_event_key(prev, edge, boot, seq)?)
+    }
+
+    pub(crate) fn is_shadowed_transition(
+        &mut self,
+        edge: &str,
+        boot: &str,
+        seq: i64,
+        ts: &str,
+    ) -> anyhow::Result<bool> {
+        if !self.is_legacy_row(ts) {
+            return Ok(false);
+        }
+        let Some(prev) = self.prev_partition()? else {
+            return Ok(false);
+        };
+        Ok(has_transition_key(prev, edge, boot, seq)?)
+    }
+}
+
 /// A record id for the API: base64url of `hour \t edge \t boot \t seq`, so any edge id or boot
 /// text survives a URL path.
 pub fn record_id(ts: &str, edge: &str, boot: &str, seq: i64) -> String {

@@ -1147,18 +1147,30 @@ fn analyse_one(
 }
 
 /// The records of `hour` after rowid `after` (at most [`BATCH`]), with the would-blocks already
-/// stored for them (a batch a stop cut off after its partition commit).
-type Loaded = (Vec<Rec>, HashMap<i64, Vec<trial::WouldBlock>>);
+/// stored for them (a batch a stop cut off after its partition commit), whether the raw page was
+/// full, and the highest raw rowid read (so canonical-shadowed legacy duplicates still advance
+/// progress).
+type Loaded = (Vec<Rec>, HashMap<i64, Vec<trial::WouldBlock>>, bool, Option<i64>);
 
 fn load_batch(store: &super::LogStore, hour: Timestamp, after: i64) -> anyhow::Result<Loaded> {
     let Some(p) = store.open(&hour, false)? else {
-        return Ok((Vec::new(), HashMap::new()));
+        return Ok((Vec::new(), HashMap::new(), false, None));
     };
-    let recs = record::load(
+    let raw = record::load(
         &p,
         "WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2",
         &[&after, &BATCH],
     )?;
+    let full = raw.len() >= BATCH;
+    let last_rowid = raw.last().map(|r| r.rowid);
+    let mut shadow = record::LegacyShadowCheck::new(store, hour);
+    let mut recs = Vec::with_capacity(raw.len());
+    for r in raw {
+        if shadow.is_shadowed_event(&r.edge, &r.boot, r.seq, &r.ts)? {
+            continue;
+        }
+        recs.push(r);
+    }
     let mut stored: HashMap<i64, Vec<trial::WouldBlock>> = HashMap::new();
     for r in recs.iter().filter(|r| trial::eligible(r)) {
         let wbs = trial::stored_would_blocks(&p, &r.edge, &r.boot, r.seq)?;
@@ -1166,7 +1178,7 @@ fn load_batch(store: &super::LogStore, hour: Timestamp, after: i64) -> anyhow::R
             stored.insert(r.rowid, wbs);
         }
     }
-    Ok((recs, stored))
+    Ok((recs, stored, full, last_rowid))
 }
 
 struct ActiveBatch<'a> {
@@ -1198,20 +1210,32 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
             .await?
     };
     let store = state.logs.writer().store().clone();
-    let (mut recs, stored_trials) =
+    let (mut recs, stored_trials, raw_full, raw_last_rowid) =
         tokio::task::spawn_blocking(move || load_batch(&store, hour, after)).await??;
-    let Some(last) = recs.last() else {
+    let Some(last_rowid) = raw_last_rowid else {
         return Ok((0, false));
     };
+    if recs.is_empty() {
+        let hk2 = hk.clone();
+        state
+            .db
+            .write(move |c| {
+                progress_set(c, &hk2, PROGRESS, last_rowid)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+        return Ok((0, raw_full));
+    }
     an.active_batches
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(hour, (after, last.rowid));
+        .insert(hour, (after, last_rowid));
     let _active = ActiveBatch {
         analysis: &an,
         key: hour,
     };
-    let mut more = recs.len() >= BATCH;
+    let mut more = raw_full;
+    let mut truncated = false;
     let model = an.model(state).await?;
     let data_dir = state.data_dir.clone();
     // The pass, on a read connection; each record on its own, so one that fails holds up only
@@ -1267,6 +1291,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                     tracing::warn!(error = %e, hour = %hour, edge = %r.edge, boot = %r.boot, seq = r.seq,
                         "log record analysis failed; retried later");
                     recs.truncate(i);
+                    truncated = true;
                     more = true;
                     break;
                 }
@@ -1277,7 +1302,11 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
         // The first record failed: the partition backs off, the others go on.
         anyhow::bail!("the first record awaiting analysis failed");
     }
-    let upto = recs.last().map(|r| r.rowid).unwrap_or(after);
+    let upto = if truncated {
+        recs.last().map(|r| r.rowid).unwrap_or(after)
+    } else {
+        last_rowid
+    };
     // 1. The partition: results and markers, idempotent.
     let now = crate::util::now_ts();
     let rows: Arc<Vec<(Rec, RecResult)>> = Arc::new(recs.into_iter().zip(results).collect());

@@ -1118,8 +1118,8 @@ async fn replay_chunk(
     let bundle = spec.id.clone();
     let (from_s, to_s) = (crate::util::ts(&from), crate::util::ts(&to));
     let cur = prog.clone();
-    // The partition and its next keys.
-    type Chunk = Option<(String, Option<i64>, Vec<(String, i64)>, bool)>;
+    // The partition, its deduplicated block total, its next keys, the cursor key, and whether more keys remain.
+    type Chunk = Option<(String, Option<i64>, Vec<(String, i64)>, Option<String>, bool)>;
     let chunk: Chunk = tokio::task::spawn_blocking(move || -> Result<Chunk> {
         let lo = crate::logs::partition::hour_start(&from);
         let hi = crate::logs::partition::hour_start(&to);
@@ -1143,14 +1143,75 @@ async fn replay_chunk(
         let mut hour = cur.hour.clone();
         let mut total = None;
         let list = store.list()?;
-        let open_hour = |key: &str| -> Result<Option<crate::logs::Partition>> {
+        let open_hour = |key: &str| -> Result<Option<(jiff::Timestamp, crate::logs::Partition)>> {
             match crate::logs::partition::parse_hour_key(key) {
-                Some(h) => store.open(&h, false),
+                Some(h) => Ok(store.open(&h, false)?.map(|p| (h, p))),
                 None => Ok(None),
             }
         };
+        // Counts pre-epoch legacy rows in `[h_ts - 1s, h_ts - 1us]` that are shadowed by their
+        // canonical preceding partition (`h_ts - 1h`), both in total and per `rule_key`. Zero work
+        // on ordinary post-epoch partitions (`h_ts > UNIX_EPOCH`) or when `h_ts - 1h` is absent.
+        let legacy_shadowed = |p: &crate::logs::Partition,
+                               h_ts: jiff::Timestamp,
+                               has_rule_key: bool,
+                               has_match_kind: bool|
+         -> Result<(i64, HashMap<String, i64>)> {
+            let Some(prev_h) = crate::logs::record::prev_pre_epoch_hour(h_ts) else {
+                return Ok((0, HashMap::new()));
+            };
+            let leg_lo = from.max(picket_api::time::saturating_sub(
+                h_ts,
+                jiff::SignedDuration::from_secs(1),
+            ));
+            let leg_hi = to.min(picket_api::time::saturating_sub(
+                h_ts,
+                jiff::SignedDuration::from_micros(1),
+            ));
+            if leg_lo > leg_hi {
+                return Ok((0, HashMap::new()));
+            }
+            let Some(prev_part) = store.open(&prev_h, false)? else {
+                return Ok((0, HashMap::new()));
+            };
+            let leg_lo_s = crate::util::ts(&leg_lo);
+            let leg_hi_s = crate::util::ts(&leg_hi);
+            let rk_expr = if has_rule_key { "rule_key" } else { "NULL" };
+            let mk_expr = if has_match_kind { "match_kind" } else { "NULL" };
+            let mut st = p.conn.prepare(&format!(
+                "SELECT edge_id, boot, seq, {rk_expr}, {mk_expr} FROM events
+                 WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3"
+            ))?;
+            let mut rows = st.query(params![bundle, leg_lo_s, leg_hi_s])?;
+            let mut shadowed_total = 0i64;
+            let mut shadowed_by_key: HashMap<String, i64> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let edge: String = r.get(0)?;
+                let boot: String = r.get(1)?;
+                let seq: i64 = r.get(2)?;
+                if !crate::logs::record::has_event_key(&prev_part, &edge, &boot, seq)? {
+                    continue;
+                }
+                shadowed_total = shadowed_total.saturating_add(1);
+                if has_rule_key && has_match_kind {
+                    let rk: Option<String> = r.get(3)?;
+                    let mk: Option<String> = r.get(4)?;
+                    if matches!(mk.as_deref(), Some("exact" | "subs"))
+                        && let Some(rk) = rk
+                    {
+                        *shadowed_by_key.entry(rk).or_default() += 1;
+                    }
+                }
+            }
+            Ok((shadowed_total, shadowed_by_key))
+        };
         let from_neg = crate::blobs::parse_negative_year_ts(&from_s);
         let to_neg = crate::blobs::parse_negative_year_ts(&to_s);
+        let same_signed_order = match (from_neg, to_neg) {
+            (None, None) => true,
+            (Some((fy, _)), Some((ty, _))) => fy == ty,
+            _ => false,
+        };
         if hour.is_none() {
             // The next partition in the window after the last one done.
             let next = list
@@ -1163,35 +1224,43 @@ async fn replay_chunk(
                 return Ok(None);
             };
             let n: i64 = match open_hour(&next)? {
-                Some(p) if p.has_column("events", "bundle") => match (from_neg, to_neg) {
-                    (None, None) => p.conn.query_row(
-                        "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3",
-                        params![bundle, from_s, to_s],
-                        |r| r.get(0),
-                    )?,
-                    (Some((fy, fr)), Some((ty, tr))) => {
-                        let sql = format!(
-                            "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND {} AND {}",
-                            crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                            crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
-                        );
-                        p.conn.query_row(&sql, params![bundle, fy, fr, ty, tr], |r| r.get(0))?
-                    }
-                    (Some((fy, fr)), None) => {
-                        let sql = format!(
-                            "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4",
-                            crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                        );
-                        p.conn.query_row(&sql, params![bundle, fy, fr, to_s], |r| r.get(0))?
-                    }
-                    (None, Some((ty, tr))) => {
-                        let sql = format!(
-                            "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {}",
-                            crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
-                        );
-                        p.conn.query_row(&sql, params![bundle, from_s, ty, tr], |r| r.get(0))?
-                    }
-                },
+                Some((h_ts, p)) if p.has_column("events", "bundle") => {
+                    let raw: i64 = if same_signed_order {
+                        p.conn.query_row(
+                            "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3",
+                            params![bundle, from_s, to_s],
+                            |r| r.get(0),
+                        )?
+                    } else {
+                        match (from_neg, to_neg) {
+                            (Some((fy, fr)), Some((ty, tr))) => {
+                                let sql = format!(
+                                    "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND {} AND {}",
+                                    crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                                    crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
+                                );
+                                p.conn.query_row(&sql, params![bundle, fy, fr, ty, tr], |r| r.get(0))?
+                            }
+                            (Some((fy, fr)), None) => {
+                                let sql = format!(
+                                    "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4",
+                                    crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                                );
+                                p.conn.query_row(&sql, params![bundle, fy, fr, to_s], |r| r.get(0))?
+                            }
+                            (None, Some((ty, tr))) => {
+                                let sql = format!(
+                                    "SELECT count(*) FROM events WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {}",
+                                    crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
+                                );
+                                p.conn.query_row(&sql, params![bundle, from_s, ty, tr], |r| r.get(0))?
+                            }
+                            (None, None) => unreachable!(),
+                        }
+                    };
+                    let (shadowed, _) = legacy_shadowed(&p, h_ts, false, false)?;
+                    raw.saturating_sub(shadowed).max(0)
+                }
                 _ => 0,
             };
             total = Some(n);
@@ -1199,75 +1268,107 @@ async fn replay_chunk(
         }
         let Some(h) = hour else { return Ok(None) };
         let mut keys = Vec::new();
+        let mut last_seen_key: Option<String> = None;
         let mut more = false;
-        if let Some(p) = open_hour(&h)?
+        if let Some((h_ts, p)) = open_hour(&h)?
             && p.has_column("events", "rule_key")
             && p.has_column("events", "bundle")
         {
-            let kind_ok = if p.has_column("events", "match_kind") {
+            let has_match_kind = p.has_column("events", "match_kind");
+            let kind_ok = if has_match_kind {
                 "AND match_kind IN ('exact', 'subs')"
             } else {
                 "AND 0"
             };
-            let after = cur.key_after.clone().unwrap_or_default();
-            let limit = per_step + 1;
-            let mut collect_rows = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
-                while let Some(r) = rows.next()? {
-                    if keys.len() >= per_step {
-                        more = true;
-                        break;
-                    }
-                    keys.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
-                }
-                Ok(())
-            };
-            match (from_neg, to_neg) {
-                (None, None) => {
+            let (_, shadowed_by_key) = legacy_shadowed(&p, h_ts, true, has_match_kind)?;
+            let mut after = cur.key_after.clone().unwrap_or_default();
+            loop {
+                let remaining = per_step.saturating_sub(keys.len());
+                let limit = remaining + 1;
+                let mut batch: Vec<(String, i64)> = Vec::new();
+                if same_signed_order {
                     let mut st = p.conn.prepare(&format!(
                         "SELECT rule_key, count(*) FROM events
                          WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND ts <= ?3 {kind_ok}
                            AND rule_key IS NOT NULL AND rule_key > ?4
                          GROUP BY rule_key ORDER BY rule_key LIMIT ?5"
                     ))?;
-                    collect_rows(st.query(params![bundle, from_s, to_s, after, limit])?)?;
+                    let mut rows = st.query(params![bundle, from_s, to_s, after, limit])?;
+                    while let Some(r) = rows.next()? {
+                        batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                    }
+                } else {
+                    match (from_neg, to_neg) {
+                        (Some((fy, fr)), Some((ty, tr))) => {
+                            let mut st = p.conn.prepare(&format!(
+                                "SELECT rule_key, count(*) FROM events
+                                 WHERE bundle = ?1 AND decision = 'block' AND {} AND {} {kind_ok}
+                                   AND rule_key IS NOT NULL AND rule_key > ?6
+                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?7",
+                                crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                                crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
+                            ))?;
+                            let mut rows = st.query(params![bundle, fy, fr, ty, tr, after, limit])?;
+                            while let Some(r) = rows.next()? {
+                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                            }
+                        }
+                        (Some((fy, fr)), None) => {
+                            let mut st = p.conn.prepare(&format!(
+                                "SELECT rule_key, count(*) FROM events
+                                 WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4 {kind_ok}
+                                   AND rule_key IS NOT NULL AND rule_key > ?5
+                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
+                                crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
+                            ))?;
+                            let mut rows = st.query(params![bundle, fy, fr, to_s, after, limit])?;
+                            while let Some(r) = rows.next()? {
+                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                            }
+                        }
+                        (None, Some((ty, tr))) => {
+                            let mut st = p.conn.prepare(&format!(
+                                "SELECT rule_key, count(*) FROM events
+                                 WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {} {kind_ok}
+                                   AND rule_key IS NOT NULL AND rule_key > ?5
+                                 GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
+                                crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
+                            ))?;
+                            let mut rows = st.query(params![bundle, from_s, ty, tr, after, limit])?;
+                            while let Some(r) = rows.next()? {
+                                batch.push((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+                            }
+                        }
+                        (None, None) => unreachable!(),
+                    }
                 }
-                (Some((fy, fr)), Some((ty, tr))) => {
-                    let mut st = p.conn.prepare(&format!(
-                        "SELECT rule_key, count(*) FROM events
-                         WHERE bundle = ?1 AND decision = 'block' AND {} AND {} {kind_ok}
-                           AND rule_key IS NOT NULL AND rule_key > ?6
-                         GROUP BY rule_key ORDER BY rule_key LIMIT ?7",
-                        crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                        crate::blobs::negative_year_at_or_before_sql("ts", "?4", "?5"),
-                    ))?;
-                    collect_rows(st.query(params![bundle, fy, fr, ty, tr, after, limit])?)?;
+                let got_len = batch.len();
+                for (rk, raw_n) in batch {
+                    let net = raw_n
+                        .saturating_sub(shadowed_by_key.get(&rk).copied().unwrap_or(0))
+                        .max(0);
+                    if net == 0 {
+                        after = rk.clone();
+                        last_seen_key = Some(rk);
+                        continue;
+                    }
+                    if keys.len() >= per_step {
+                        more = true;
+                        break;
+                    }
+                    after = rk.clone();
+                    last_seen_key = Some(rk.clone());
+                    keys.push((rk, net));
                 }
-                (Some((fy, fr)), None) => {
-                    let mut st = p.conn.prepare(&format!(
-                        "SELECT rule_key, count(*) FROM events
-                         WHERE bundle = ?1 AND decision = 'block' AND {} AND ts <= ?4 {kind_ok}
-                           AND rule_key IS NOT NULL AND rule_key > ?5
-                         GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
-                        crate::blobs::negative_year_at_or_after_sql("ts", "?2", "?3"),
-                    ))?;
-                    collect_rows(st.query(params![bundle, fy, fr, to_s, after, limit])?)?;
-                }
-                (None, Some((ty, tr))) => {
-                    let mut st = p.conn.prepare(&format!(
-                        "SELECT rule_key, count(*) FROM events
-                         WHERE bundle = ?1 AND decision = 'block' AND ts >= ?2 AND {} {kind_ok}
-                           AND rule_key IS NOT NULL AND rule_key > ?5
-                         GROUP BY rule_key ORDER BY rule_key LIMIT ?6",
-                        crate::blobs::negative_year_at_or_before_sql("ts", "?3", "?4"),
-                    ))?;
-                    collect_rows(st.query(params![bundle, from_s, ty, tr, after, limit])?)?;
+                if more || got_len < limit {
+                    break;
                 }
             }
         }
-        Ok(Some((h, total, keys, more)))
+        Ok(Some((h, total, keys, last_seen_key, more)))
     })
     .await??;
-    let Some((hour, total, keys, more)) = chunk else {
+    let Some((hour, total, keys, last_key, more)) = chunk else {
         return Ok(true);
     };
     if let Some(n) = total {
@@ -1275,7 +1376,6 @@ async fn replay_chunk(
         prog.hour = Some(hour.clone());
         prog.key_after = None;
     }
-    let last_key = keys.last().map(|(k, _)| k.clone());
     // Place the keys.
     let spec2 = spec.clone();
     let cutoff = prog.cutoff.clone().unwrap_or(Cutoff::AllHot);

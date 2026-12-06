@@ -127,6 +127,10 @@ pub struct StoreOutcome {
     /// partition (`hour_end(job.hour)`), keyed by `(legacy_hour_key, attempt_id)`. Empty for
     /// post-epoch jobs.
     pub legacy_totals: std::collections::BTreeMap<(String, String), (i64, i64)>,
+    /// Pre-epoch hours whose effective counts were reduced by canonical-neighbour key overlap and
+    /// must replace any stale inflated hour count in `core.db`, keyed by `(hour_key, attempt_id)`.
+    /// Empty for post-epoch jobs and whenever no cross-partition overlap exists.
+    pub authoritative_totals: std::collections::BTreeMap<(String, String), (i64, i64)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -727,6 +731,106 @@ fn transition_totals(
     Ok(totals)
 }
 
+/// Deducts transition-only keys in `part` that are already accounted for in its canonical
+/// preceding partition `prev_part` (for pre-epoch adjacent pairs `hour <= UNIX_EPOCH`).
+///
+/// - `kept` deducts keys with `kept = 1` in both `part` and `prev_part`.
+/// - `not_kept` deducts keys with `kept = 0` in `part` that already appear in `prev_part`.
+///
+/// Summing the resulting effective `kept` across all hourly partitions equals the exact number of
+/// distinct kept keys across partitions without double-counting duplicates.
+pub(crate) fn deduct_prev_partition_overlap(
+    part: &Partition,
+    prev_part: &Partition,
+    edge: &str,
+    attempt_id: &str,
+    raw: (i64, i64),
+) -> rusqlite::Result<(i64, i64)> {
+    if (raw.0 <= 0 && raw.1 <= 0)
+        || !part.has_table("transition_only_seen")
+        || !prev_part.has_table("transition_only_seen")
+    {
+        return Ok(raw);
+    }
+    let prev_raw: (i64, i64) = if prev_part.has_table("transition_only_totals") {
+        let Some(t) = prev_part
+            .conn
+            .prepare_cached(
+                "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+            )?
+            .query_row(rusqlite::params![edge, attempt_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?
+        else {
+            return Ok(raw);
+        };
+        if t.0 <= 0 && t.1 <= 0 {
+            return Ok(raw);
+        }
+        t
+    } else {
+        (raw.0.saturating_add(raw.1), 0)
+    };
+    let mut kept_overlap = 0i64;
+    let mut not_kept_overlap = 0i64;
+    let part_total = raw.0.saturating_add(raw.1);
+    let prev_total = prev_raw.0.saturating_add(prev_raw.1);
+    if part_total <= prev_total {
+        let mut st = part.conn.prepare_cached(
+            "SELECT boot, seq, kept FROM transition_only_seen INDEXED BY transition_only_seen_attempt
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?;
+        let mut probe = prev_part.conn.prepare_cached(
+            "SELECT kept FROM transition_only_seen WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3",
+        )?;
+        let mut rows = st.query(rusqlite::params![edge, attempt_id])?;
+        while let Some(r) = rows.next()? {
+            let boot: String = r.get(0)?;
+            let seq: i64 = r.get(1)?;
+            let kept: i64 = r.get(2)?;
+            if let Some(prev_kept) = probe
+                .query_row(rusqlite::params![edge, boot, seq], |pr| pr.get::<_, i64>(0))
+                .optional()?
+            {
+                if kept != 0 && prev_kept != 0 {
+                    kept_overlap = kept_overlap.saturating_add(1);
+                } else if kept == 0 {
+                    not_kept_overlap = not_kept_overlap.saturating_add(1);
+                }
+            }
+        }
+    } else {
+        let mut st = prev_part.conn.prepare_cached(
+            "SELECT boot, seq, kept FROM transition_only_seen INDEXED BY transition_only_seen_attempt
+             WHERE edge_id = ?1 AND attempt_id = ?2",
+        )?;
+        let mut probe = part.conn.prepare_cached(
+            "SELECT kept FROM transition_only_seen WHERE edge_id = ?1 AND boot = ?2 AND seq = ?3",
+        )?;
+        let mut rows = st.query(rusqlite::params![edge, attempt_id])?;
+        while let Some(r) = rows.next()? {
+            let boot: String = r.get(0)?;
+            let seq: i64 = r.get(1)?;
+            let prev_kept: i64 = r.get(2)?;
+            if let Some(part_kept) = probe
+                .query_row(rusqlite::params![edge, boot, seq], |pr| pr.get::<_, i64>(0))
+                .optional()?
+            {
+                if part_kept != 0 && prev_kept != 0 {
+                    kept_overlap = kept_overlap.saturating_add(1);
+                } else if part_kept == 0 {
+                    not_kept_overlap = not_kept_overlap.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok((
+        raw.0.saturating_sub(kept_overlap).max(0),
+        raw.1.saturating_sub(not_kept_overlap).max(0),
+    ))
+}
+
 /// Reads durable `transition_only_totals` for `(edge, attempts)` from `part` without creating
 /// rows or attributing current-batch counts on older schemas without the table.
 pub(crate) fn transition_only_totals_for_attempts(
@@ -761,7 +865,7 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     if let Some(o) = open.iter().find(|o| o.hour == hour) {
         out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
     }
-    if hour < Timestamp::UNIX_EPOCH {
+    if hour <= Timestamp::UNIX_EPOCH {
         let attempts: std::collections::BTreeSet<(&str, &str)> = job
             .rows
             .iter()
@@ -769,36 +873,89 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
             .filter_map(|r| Some((r.edge_id.as_str(), r.attempt_id.as_deref()?)))
             .collect();
         if !attempts.is_empty() {
-            let legacy = super::partition::hour_end(&hour);
-            let cached = open.iter().find(|o| o.hour == legacy).map(|o| &o.part);
-            let opened = if cached.is_none() {
-                store
-                    .open(&legacy, false)
-                    .map_err(|e| StoreError::System(e.to_string()))?
-            } else {
-                None
-            };
-            if let Some(part) = cached.or(opened.as_ref())
-                && part.has_table("transition_only_totals")
+            // 1. Deduct any overlap with the canonical preceding partition (`hour - 1h`) from
+            // `out.totals` so `hour` never double-counts keys already stored in `hour - 1h`.
+            if let Some(prev_hour) = super::record::prev_pre_epoch_hour(hour)
+                && let Some(cur_o) = open.iter().find(|o| o.hour == hour)
             {
-                let legacy_key = super::partition::hour_key(&legacy);
-                let mut st = part
-                    .conn
-                    .prepare_cached(
-                        "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
-                    )
-                    .map_err(sys)?;
-                for (edge, aid) in attempts {
-                    if let Some((kept, not_kept)) = st
-                        .query_row(rusqlite::params![edge, aid], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                        })
-                        .optional()
-                        .map_err(sys)?
-                        && (kept > 0 || not_kept > 0)
-                    {
-                        out.legacy_totals
-                            .insert((legacy_key.clone(), aid.to_string()), (kept, not_kept));
+                let prev_cached = open.iter().find(|o| o.hour == prev_hour).map(|o| &o.part);
+                let prev_opened = if prev_cached.is_none() {
+                    store
+                        .open(&prev_hour, false)
+                        .map_err(|e| StoreError::System(e.to_string()))?
+                } else {
+                    None
+                };
+                if let Some(prev_part) = prev_cached.or(prev_opened.as_ref()) {
+                    let hk = super::partition::hour_key(&hour);
+                    for (edge, aid) in &attempts {
+                        if let Some(&raw) = out.totals.get(*aid) {
+                            let eff = deduct_prev_partition_overlap(&cur_o.part, prev_part, edge, aid, raw)
+                                .map_err(sys)?;
+                            if eff != raw {
+                                out.totals.insert((*aid).to_string(), eff);
+                                out.authoritative_totals
+                                    .insert((hk.clone(), (*aid).to_string()), eff);
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. For `hour < UNIX_EPOCH`, also recover durable `transition_only_totals` from its
+            // legacy neighbour `hour_end(hour)`, deducting any overlap with `hour`.
+            if hour < Timestamp::UNIX_EPOCH {
+                let legacy = super::partition::hour_end(&hour);
+                let cached = open.iter().find(|o| o.hour == legacy).map(|o| &o.part);
+                let opened = if cached.is_none() {
+                    store
+                        .open(&legacy, false)
+                        .map_err(|e| StoreError::System(e.to_string()))?
+                } else {
+                    None
+                };
+                let cur_part = open.iter().find(|o| o.hour == hour).map(|o| &o.part);
+                let cur_opened = if cur_part.is_none() {
+                    store
+                        .open(&hour, false)
+                        .map_err(|e| StoreError::System(e.to_string()))?
+                } else {
+                    None
+                };
+                let cur_ref = cur_part.or(cur_opened.as_ref());
+                if let Some(part) = cached.or(opened.as_ref())
+                    && part.has_table("transition_only_totals")
+                {
+                    let legacy_key = super::partition::hour_key(&legacy);
+                    let mut st = part
+                        .conn
+                        .prepare_cached(
+                            "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+                        )
+                        .map_err(sys)?;
+                    for (edge, aid) in attempts {
+                        if let Some(raw) = st
+                            .query_row(rusqlite::params![edge, aid], |r| {
+                                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                            })
+                            .optional()
+                            .map_err(sys)?
+                            && (raw.0 > 0 || raw.1 > 0)
+                        {
+                            let eff = match cur_ref {
+                                Some(cp) => {
+                                    deduct_prev_partition_overlap(part, cp, edge, aid, raw).map_err(sys)?
+                                }
+                                None => raw,
+                            };
+                            if eff != raw {
+                                out.authoritative_totals
+                                    .insert((legacy_key.clone(), aid.to_string()), eff);
+                            }
+                            if eff.0 > 0 || eff.1 > 0 {
+                                out.legacy_totals
+                                    .insert((legacy_key.clone(), aid.to_string()), eff);
+                            }
+                        }
                     }
                 }
             }

@@ -249,6 +249,8 @@ pub struct EdgesRetention {
     logs: crate::logs::LogStore,
     /// How far the pass's walk of the boots has got.
     cursor: std::sync::Mutex<BootWalk>,
+    /// Resumable bounded state for legacy reversed negative-year query bounds repair.
+    legacy_repair: std::sync::Mutex<crate::logs::transition_check::LegacyRepairState>,
 }
 
 impl EdgesRetention {
@@ -259,6 +261,7 @@ impl EdgesRetention {
             edges,
             logs,
             cursor: std::sync::Mutex::default(),
+            legacy_repair: std::sync::Mutex::default(),
         }
     }
 
@@ -307,15 +310,16 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
-            let repaired = if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
-                crate::logs::transition_check::repair_legacy_reversed_bounds(
+            let repair_more = if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
+                crate::logs::transition_check::repair_legacy_reversed_bounds_step(
                     &self.db,
                     &self.logs,
+                    &self.legacy_repair,
                     LEGACY_BOUNDS_REPAIR_CHUNK,
                 )
                 .await?
             } else {
-                0
+                false
             };
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
@@ -526,7 +530,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             // A full chunk may have more after it, whatever was deleted; boots kept for their
             // records are looked at again next pass (they age out with their partitions). While
             // only configs remain, the walk stays finished rather than start over.
-            let more = configs >= 5000 || full || repaired >= LEGACY_BOUNDS_REPAIR_CHUNK;
+            let more = configs >= 5000 || full || repair_more;
             if let Ok(mut g) = self.cursor.lock() {
                 *g = match next {
                     Some(k) => BootWalk::After(k),

@@ -154,8 +154,29 @@ pub struct Ingest {
     /// Transition-only records kept per window
     /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
     transition_only_cap: std::sync::atomic::AtomicI64,
+    /// Bumped on startup (starts at `1`) and whenever `core.db` fails or cancels after a
+    /// transition-only partition commit; when `reconcile_clean < reconcile_dirty`, the next
+    /// transition-only ingest reconciles durable partition `transition_only_totals` into `core.db`.
+    reconcile_dirty: std::sync::atomic::AtomicU64,
+    reconcile_clean: std::sync::atomic::AtomicU64,
+    reconcile_lock: tokio::sync::Mutex<()>,
     pub seams: IngestSeams,
     pauses: std::sync::Mutex<HashMap<IngestPoint, Arc<super::analysis::Pause>>>,
+}
+
+/// Marks transition-only reconciliation dirty if an ingest is cancelled or errors between
+/// committing transition-only partition rows and committing `core.db`.
+struct DirtyReconcileOnDrop<'a> {
+    dirty: &'a std::sync::atomic::AtomicU64,
+    armed: bool,
+}
+
+impl Drop for DirtyReconcileOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dirty.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 /// An edge's one batch in progress ([`Ingest::admit`]), held from before its body is read
@@ -189,6 +210,9 @@ impl Ingest {
             transition_only_cap: std::sync::atomic::AtomicI64::new(
                 super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
             ),
+            reconcile_dirty: std::sync::atomic::AtomicU64::new(1),
+            reconcile_clean: std::sync::atomic::AtomicU64::new(0),
+            reconcile_lock: tokio::sync::Mutex::new(()),
             seams: IngestSeams::default(),
             pauses: Default::default(),
         }
@@ -382,7 +406,12 @@ impl Ingest {
 
         // 4b. Records only the transition replay takes (decision record 0043), up to the bound
         // per window.
+        let mut reconcile_guard = DirtyReconcileOnDrop {
+            dirty: &self.reconcile_dirty,
+            armed: false,
+        };
         if !t_by_hour.is_empty() {
+            reconcile_guard.armed = true;
             self.store_transition_only(
                 state,
                 edge,
@@ -426,6 +455,7 @@ impl Ingest {
             .await
             .map_err(|e| unavailable(&e))?
             .ok_or(IngestError::KeyGone)?;
+        reconcile_guard.armed = false;
         report.events = effects.stored;
         if effects.failed > 0 {
             *batch.dropped.entry(DropReason::StoreFailed).or_insert(0) += effects.failed as u64;
@@ -537,73 +567,158 @@ impl Ingest {
             .flatten()
             .filter_map(|r| r.attempt_id.clone())
             .collect();
-        let edge_s = edge.to_string();
-        let mut db_counts = state
-            .db
-            .read(move |c| {
-                Ok::<_, anyhow::Error>(super::transition_check::transition_only_hour_counts(
-                    c,
-                    &edge_s,
-                    wanted.iter().map(String::as_str),
-                )?)
-            })
-            .await
-            .map_err(|e| unavailable(&e))?;
-        // On pre-epoch hours, also reconcile durable `transition_only_totals` from existing
-        // target/legacy neighbour partitions before calculating remaining cap room, so a prior
-        // partition commit whose core.db update was lost enforces the cap on both retries and
-        // subsequent ingests without creating empty partition files or touching ordinary clocks.
-        let mut check_hours: BTreeSet<Timestamp> = BTreeSet::new();
-        for &hour in t_by_hour.keys() {
-            if hour <= Timestamp::UNIX_EPOCH {
-                check_hours.insert(hour);
-                if hour < Timestamp::UNIX_EPOCH {
-                    check_hours.insert(super::partition::hour_end(&hour));
-                }
+        // After startup/reopen or any failed/cancelled core.db update following a transition-only
+        // partition commit, reconcile durable partition `transition_only_totals` into `core.db`
+        // once so caps hold even when the next batch arrives hours later.
+        let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
+        if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
+            let _lock = self.reconcile_lock.lock().await;
+            let dirty_epoch = self.reconcile_dirty.load(std::sync::atomic::Ordering::Acquire);
+            if self.reconcile_clean.load(std::sync::atomic::Ordering::Acquire) < dirty_epoch {
+                super::transition_check::reconcile_transition_only_totals(&state.db, self.writer.store())
+                    .await
+                    .map_err(|e| unavailable(&e))?;
+                self.reconcile_clean
+                    .fetch_max(dirty_epoch, std::sync::atomic::Ordering::AcqRel);
             }
         }
+        let has_pre_epoch = t_by_hour.keys().any(|h| *h <= Timestamp::UNIX_EPOCH);
         let mut recovered_hours: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
-        if !check_hours.is_empty() && !db_counts.is_empty() {
-            let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
-            for ch in check_hours {
+        let mut authoritative_hours: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
+        let mut room: HashMap<String, i64> = if !has_pre_epoch {
+            // Fast path for ordinary post-epoch hours: read only the integer `transition_only_count`
+            // column from `core.db`, with zero JSON parsing and zero partition opens.
+            let edge_s = edge.to_string();
+            let kept = state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
+                        c,
+                        &edge_s,
+                        wanted.iter().map(String::as_str),
+                    )?)
+                })
+                .await
+                .map_err(|e| unavailable(&e))?;
+            kept.into_iter()
+                .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+                .collect()
+        } else {
+            let edge_s = edge.to_string();
+            let mut db_counts = state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(super::transition_check::transition_only_hour_counts(
+                        c,
+                        &edge_s,
+                        wanted.iter().map(String::as_str),
+                    )?)
+                })
+                .await
+                .map_err(|e| unavailable(&e))?;
+            // On pre-epoch hours, reconcile durable `transition_only_totals` across target and
+            // adjacent pre-epoch partitions with canonical-neighbour overlap deducted, so neither a
+            // missed core.db update nor duplicate copies of one key across adjacent partitions can
+            // over- or under-shoot the distinct-key cap.
+            let mut check_hours: BTreeSet<Timestamp> = BTreeSet::new();
+            for &hour in t_by_hour.keys() {
+                if hour <= Timestamp::UNIX_EPOCH {
+                    check_hours.insert(hour);
+                    if let Some(prev) = super::record::prev_pre_epoch_hour(hour) {
+                        check_hours.insert(prev);
+                    }
+                    if hour < Timestamp::UNIX_EPOCH {
+                        check_hours.insert(super::partition::hour_end(&hour));
+                    }
+                }
+            }
+            if !check_hours.is_empty() && !db_counts.is_empty() {
+                let store = self.writer.store().clone();
                 let edge_q = edge.to_string();
-                let attempts_q = attempts_list.clone();
-                if let Some(found) = self
-                    .writer
-                    .with_partition(ch, move |p| {
-                        Ok(super::writer::transition_only_totals_for_attempts(
-                            p,
+                let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
+                type ScannedHourTotals = Vec<(Timestamp, BTreeMap<String, ((i64, i64), (i64, i64))>)>;
+                let scanned: ScannedHourTotals = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                    let mut out = Vec::new();
+                    let mut prev: Option<(Timestamp, super::Partition)> = None;
+                    for ch in check_hours {
+                        let Some(part) = store.open(&ch, false)? else {
+                            prev = None;
+                            continue;
+                        };
+                        let raw_map = super::writer::transition_only_totals_for_attempts(
+                            &part,
                             &edge_q,
-                            &attempts_q,
-                        )?)
-                    })
-                    .await
-                    .map_err(|e| unavailable(&e))?
-                {
+                            &attempts_list,
+                        )?;
+                        if !raw_map.is_empty() {
+                            let prev_match = super::record::prev_pre_epoch_hour(ch)
+                                .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
+                            let mut per_hour = BTreeMap::new();
+                            for (aid, raw) in raw_map {
+                                let eff = match prev_match {
+                                    Some(pp) => super::writer::deduct_prev_partition_overlap(
+                                        &part, pp, &edge_q, &aid, raw,
+                                    )?,
+                                    None => raw,
+                                };
+                                per_hour.insert(aid, (raw, eff));
+                            }
+                            out.push((ch, per_hour));
+                        }
+                        prev = if ch < Timestamp::UNIX_EPOCH {
+                            Some((ch, part))
+                        } else {
+                            None
+                        };
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| IngestError::Unavailable(e.to_string()))?
+                .map_err(|e| unavailable(&e))?;
+                for (ch, per_hour) in scanned {
                     let hk = super::partition::hour_key(&ch);
-                    for (aid, counts) in found {
-                        let rec = recovered_hours
-                            .entry(aid.clone())
-                            .or_default()
-                            .entry(hk.clone())
-                            .or_insert((0, 0));
-                        *rec = (rec.0.max(counts.0), rec.1.max(counts.1));
-                        if let Some((_, hours)) = db_counts.get_mut(&aid) {
-                            let e = hours.entry(hk.clone()).or_insert((0, 0));
-                            *e = (e.0.max(counts.0), e.1.max(counts.1));
+                    for (aid, (raw, eff)) in per_hour {
+                        if eff != raw {
+                            authoritative_hours
+                                .entry(aid.clone())
+                                .or_default()
+                                .insert(hk.clone(), eff);
+                            if let Some((_, hours)) = db_counts.get_mut(&aid) {
+                                if eff.0 <= 0 && eff.1 <= 0 {
+                                    hours.remove(&hk);
+                                } else {
+                                    hours.insert(hk.clone(), eff);
+                                }
+                            }
+                        } else if eff.0 > 0 || eff.1 > 0 {
+                            let rec = recovered_hours
+                                .entry(aid.clone())
+                                .or_default()
+                                .entry(hk.clone())
+                                .or_insert((0, 0));
+                            *rec = (rec.0.max(eff.0), rec.1.max(eff.1));
+                            if let Some((_, hours)) = db_counts.get_mut(&aid) {
+                                let e = hours.entry(hk.clone()).or_insert((0, 0));
+                                *e = (e.0.max(eff.0), e.1.max(eff.1));
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut room: HashMap<String, i64> = db_counts
-            .into_iter()
-            .map(|(aid, (db_total, hours))| {
-                let from_hours: i64 = hours.values().map(|v| v.0).sum();
-                let effective_kept = db_total.max(from_hours);
-                (aid, cap.saturating_sub(effective_kept).max(0))
-            })
-            .collect();
+            db_counts
+                .into_iter()
+                .map(|(aid, (db_total, hours))| {
+                    let from_hours: i64 = hours.values().map(|v| v.0).sum();
+                    let effective_kept = if authoritative_hours.contains_key(&aid) {
+                        from_hours
+                    } else {
+                        db_total.max(from_hours)
+                    };
+                    (aid, cap.saturating_sub(effective_kept).max(0))
+                })
+                .collect()
+        };
         for (hour, rows) in t_by_hour {
             let of_row: Vec<(Option<String>, String)> = rows
                 .iter()
@@ -631,6 +746,13 @@ impl Ingest {
                 for (hk, counts) in hours {
                     let e = aq.hours.entry(hk).or_insert((0, 0));
                     *e = (e.0.max(counts.0), e.1.max(counts.1));
+                }
+            }
+        }
+        for (aid, hours) in authoritative_hours {
+            if let Some(aq) = stored_attempts.get_mut(&aid) {
+                for (hk, counts) in hours {
+                    aq.authoritative_hours.insert(hk, counts);
                 }
             }
         }
@@ -1158,6 +1280,11 @@ fn note_transition_only(
         if let Some(aq) = stored_attempts.get_mut(&aid) {
             let e = aq.hours.entry(legacy_hour_key).or_insert((0, 0));
             *e = (e.0.max(counts.0), e.1.max(counts.1));
+        }
+    }
+    for ((auth_hour_key, aid), counts) in out.authoritative_totals {
+        if let Some(aq) = stored_attempts.get_mut(&aid) {
+            aq.authoritative_hours.insert(auth_hour_key, counts);
         }
     }
     if !out.not_kept.is_empty() {

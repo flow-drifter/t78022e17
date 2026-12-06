@@ -150,9 +150,17 @@ pub fn unanalysed(
 ) -> anyhow::Result<i64> {
     let done: std::collections::HashMap<&str, i64> = progress.iter().map(|(h, v)| (h.as_str(), *v)).collect();
     let (f, t) = (crate::util::ts(&from), crate::util::ts(&to));
+    let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH {
+        super::partition::hour_end(&super::partition::hour_start(&to))
+    } else {
+        to
+    };
     let mut n = 0;
     for (hour, _) in store.list()? {
-        if hour < super::partition::hour_start(&from) || hour >= to {
+        if hour < super::partition::hour_start(&from) || hour > scan_hi {
+            continue;
+        }
+        if hour >= to && super::record::prev_pre_epoch_hour(hour).is_none_or(|prev| prev >= to) {
             continue;
         }
         let Some(p) = store.open(&hour, false)? else {
@@ -162,11 +170,35 @@ pub fn unanalysed(
             .get(super::partition::hour_key(&hour).as_str())
             .copied()
             .unwrap_or(0);
-        n += p.conn.query_row(
-            "SELECT count(*) FROM events WHERE rowid > ?1 AND profile = ?2 AND ts >= ?3 AND ts < ?4",
-            params![after, profile, f, t],
-            |r| r.get::<_, i64>(0),
-        )?;
+        if super::record::prev_pre_epoch_hour(hour).is_none() {
+            n += p.conn.query_row(
+                "SELECT count(*) FROM events WHERE rowid > ?1 AND profile = ?2 AND ts >= ?3 AND ts < ?4",
+                params![after, profile, f, t],
+                |r| r.get::<_, i64>(0),
+            )?;
+        } else {
+            let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+            let mut st = p
+                .conn
+                .prepare("SELECT edge_id, boot, seq, ts FROM events WHERE rowid > ?1 AND profile = ?2")?;
+            let mut rows = st.query(params![after, profile])?;
+            while let Some(r) = rows.next()? {
+                let edge: String = r.get(0)?;
+                let boot: String = r.get(1)?;
+                let seq: i64 = r.get(2)?;
+                let ts: String = r.get(3)?;
+                let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+                    continue;
+                };
+                if parsed < from || parsed >= to {
+                    continue;
+                }
+                if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+                    continue;
+                }
+                n += 1;
+            }
+        }
     }
     Ok(n)
 }

@@ -976,6 +976,34 @@ async fn legacy_pre_epoch_last_half_second_row_replays_and_deduplicates_without_
     );
     assert_eq!(done_1969.cold_blocks, Some(2));
 
+    // Seed a duplicate copy of key `seq=10` into canonical `1969-12-31T23.db` alongside the
+    // existing copy in legacy `1970-01-01T00.db`: tier replay must still report 2 blocks and 2 cold
+    // blocks (never 3).
+    seed_into(
+        "1969-12-31T23:00:00Z",
+        10,
+        "1969-12-31T23:59:59.500000Z",
+        "a.example",
+    );
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM tier_dry_runs WHERE bundle_id = 'b1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let mut job_dup = DryRunJob::new(cx.clone(), cold_spec.clone());
+    while job_dup.step().await.unwrap() == Step::More {}
+    let done_dup = dry_run_row(&c).await.expect("1969 duplicate-key dry run");
+    assert_eq!(done_dup.status, "done", "{done_dup:?}");
+    assert_eq!(
+        done_dup.blocks,
+        Some(2),
+        "tier replay must deduplicate identical (edge, boot, seq) across canonical and legacy partitions"
+    );
+    assert_eq!(done_dup.cold_blocks, Some(2));
+
     // Also verify `logs::query::search` includes the legacy row exactly once in `[23:00, 23:59:59.75]`.
     let lq = picket_core::logs::query::LogQuery {
         from: Some("1969-12-31T23:00:00Z".into()),

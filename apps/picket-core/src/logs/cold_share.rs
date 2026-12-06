@@ -120,6 +120,91 @@ pub fn tally_partition(
     Ok(())
 }
 
+/// Like [`tally_partition`], skipping pre-epoch legacy rows shadowed by their canonical preceding
+/// partition (`hour - 1h`) and comparing negative-year bounds temporally. Delegates directly to
+/// [`tally_partition`] on ordinary post-epoch partitions (`hour > UNIX_EPOCH`).
+fn tally_partition_checked(
+    store: &super::LogStore,
+    hour: Timestamp,
+    p: &super::Partition,
+    bundles: &[String],
+    from: &str,
+    to: &str,
+    out: &mut BTreeMap<String, Tally>,
+) -> anyhow::Result<()> {
+    if super::record::prev_pre_epoch_hour(hour).is_none()
+        && crate::blobs::parse_negative_year_ts(from).is_none()
+        && crate::blobs::parse_negative_year_ts(to).is_none()
+    {
+        tally_partition(p, bundles, from, to, out)?;
+        return Ok(());
+    }
+    if !p.has_column("events", "reason_json") || !p.has_column("events", "bundle") {
+        return Ok(());
+    }
+    let Some(from_ts) = crate::util::parse_stored_ts(from) else {
+        return Ok(());
+    };
+    let Some(to_ts) = crate::util::parse_stored_ts(to) else {
+        return Ok(());
+    };
+    let attribution = p.has_table("attribution");
+    let mut shadow = super::record::LegacyShadowCheck::new(store, hour);
+    for b in bundles {
+        let mut st = p.conn.prepare(&format!(
+            "SELECT e.edge_id, e.boot, e.seq, e.ts, ({COLD}) AS is_cold FROM events e
+             WHERE e.bundle = ?1 AND e.decision = 'block'"
+        ))?;
+        let mut rows = st.query([b])?;
+        while let Some(r) = rows.next()? {
+            let edge: String = r.get(0)?;
+            let boot: String = r.get(1)?;
+            let seq: i64 = r.get(2)?;
+            let ts: String = r.get(3)?;
+            let Some(parsed) = crate::util::parse_stored_ts(&ts) else {
+                continue;
+            };
+            if parsed < from_ts || parsed > to_ts {
+                continue;
+            }
+            if shadow.is_shadowed_event(&edge, &boot, seq, &ts)? {
+                continue;
+            }
+            let is_cold = r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0;
+            let t = out.entry(b.clone()).or_default();
+            t.blocks += 1;
+            if !is_cold {
+                continue;
+            }
+            t.cold += 1;
+            if !attribution {
+                continue;
+            }
+            let mut feed_st = p.conn.prepare_cached(&format!(
+                "SELECT DISTINCT json_extract(m.value, '$.feed') AS f
+                 FROM attribution a, {DECISIVE}
+                 WHERE a.edge_id = ?1 AND a.boot = ?2 AND a.seq = ?3
+                   AND json_extract(m.value, '$.role') = 'decisive'
+                   AND json_extract(m.value, '$.bundle') = ?4"
+            ))?;
+            let mut feed_rows = feed_st.query(params![edge, boot, seq, b])?;
+            let mut any_attr = false;
+            while let Some(fr) = feed_rows.next()? {
+                any_attr = true;
+                if let Some(f) = fr.get::<_, Option<String>>(0)?
+                    && (t.feeds.contains_key(&f) || crate::util::sat_i64(t.feeds.len()) < MAX_FEEDS)
+                {
+                    *t.feeds.entry(f).or_default() += 1;
+                }
+            }
+            if any_attr {
+                t.attributed += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The details of a bundle's alert: the counts, the share, and each deciding feed's share.
 pub fn details(bundle: &str, t: &Tally) -> serde_json::Value {
     let share = |n: i64| {
@@ -181,9 +266,14 @@ impl ColdShareJob {
             .filter(|(_, d)| d.cold_capable())
             .map(|(id, _)| id.clone())
             .collect();
-        let now = Timestamp::now();
-        let from_at = now - WINDOW;
+        let now = self.state.clock.now();
+        let from_at = picket_api::time::saturating_sub(now, WINDOW);
         let first = super::partition::hour_start(&from_at);
+        let scan_hi = if now < Timestamp::UNIX_EPOCH {
+            super::partition::hour_end(&super::partition::hour_start(&now))
+        } else {
+            now
+        };
         let store = self.state.logs.writer().store().clone();
         let hours: VecDeque<Timestamp> = if bundles.is_empty() {
             VecDeque::new()
@@ -192,7 +282,7 @@ impl ColdShareJob {
                 .await??
                 .into_iter()
                 .map(|(h, _)| h)
-                .filter(|h| *h >= first && *h <= now)
+                .filter(|h| *h >= first && *h <= scan_hi)
                 .collect()
         };
         self.plan = Some(Plan {
@@ -356,7 +446,7 @@ impl HeavyJob for ColdShareJob {
                 let mut out = BTreeMap::new();
                 // A partition retention deleted meanwhile is skipped.
                 if let Some(p) = store.open(&hour, false)? {
-                    tally_partition(&p, &bundles, &from, &to, &mut out)?;
+                    tally_partition_checked(&store, hour, &p, &bundles, &from, &to, &mut out)?;
                 }
                 Ok(out)
             })

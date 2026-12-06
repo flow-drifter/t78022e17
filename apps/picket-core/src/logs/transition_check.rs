@@ -320,23 +320,41 @@ enum LegacyBoundsTable {
     QueryBounds,
 }
 
+/// Maximum retained hourly partitions opened by one step of legacy reversed-bounds repair.
+const LEGACY_REPAIR_PARTITIONS_PER_STEP: usize = 16;
+/// Maximum matching index entries read per `(partition, candidate, table)` probe before falling
+/// back conservatively to that partition's hour bucket.
+const LEGACY_REPAIR_ROWS_PER_PROBE: usize = 64;
+/// Maximum total matching rows scanned across all candidates and partitions in one repair step.
+const LEGACY_REPAIR_ROWS_PER_STEP: usize = 2048;
+
 struct LegacyBoundsCandidate {
     table: LegacyBoundsTable,
     edge_id: String,
     attempt_id: String,
     stored_first: String,
     stored_last: String,
-    min_hour: Timestamp,
-    max_hour: Timestamp,
     transition_counts: BTreeMap<Timestamp, (i64, i64)>,
 }
 
-fn negative_year_start(year: i32) -> Timestamp {
-    i16::try_from(year)
-        .ok()
-        .and_then(|y| jiff::civil::Date::new(y, 1, 1).ok())
-        .and_then(|d| jiff::tz::Offset::UTC.to_timestamp(d.at(0, 0, 0, 0)).ok())
-        .unwrap_or(Timestamp::MIN)
+struct LegacyRepairBatch {
+    candidates: Vec<LegacyBoundsCandidate>,
+    bounds: Vec<(String, String)>,
+    merged_counts: Vec<BTreeMap<Timestamp, (i64, i64)>>,
+    /// `Some(n)` when every `transition_only` row for the candidate in that hour was read;
+    /// `None` when the probe truncated at [`LEGACY_REPAIR_ROWS_PER_PROBE`] (hour bucket already folded).
+    found_t_only_rows: Vec<BTreeMap<Timestamp, Option<i64>>>,
+    hours: Vec<Timestamp>,
+    next_hour: usize,
+    next_cand: usize,
+}
+
+/// Resumable bounded state for [`repair_legacy_reversed_bounds_step`]. Candidates remain reversed
+/// in `core.db` until every retained partition in the batch has been scanned, so pins stay
+/// protected across intermediate retention steps and restarts.
+#[derive(Default)]
+pub(crate) struct LegacyRepairState {
+    active: Option<LegacyRepairBatch>,
 }
 
 fn parse_transition_counts_hours(json: &str) -> BTreeMap<Timestamp, (i64, i64)> {
@@ -373,6 +391,14 @@ fn fold_hour_bucket(pair: &mut (String, String), hour: &Timestamp) {
     fold_ts_bounds(pair, &hour_hi);
 }
 
+fn fold_partition_bucket(pair: &mut (String, String), hour: &Timestamp) {
+    if *hour <= Timestamp::UNIX_EPOCH {
+        let prev_sec = picket_api::time::saturating_sub(*hour, jiff::SignedDuration::from_secs(1));
+        fold_ts_bounds(pair, &crate::util::ts(&prev_sec));
+    }
+    fold_hour_bucket(pair, hour);
+}
+
 fn legacy_candidate(
     table: LegacyBoundsTable,
     edge_id: String,
@@ -386,175 +412,154 @@ fn legacy_candidate(
     if (fy, fr) <= (ly, lr) {
         return None;
     }
-    // Retained events for this reversed pair lie in `[start of ly, end of fy]`, plus `+1 hour`
-    // (`start of fy + 1`) so legacy pre-epoch last-second records filed in the neighbour partition
-    // are recovered too, and any hour named in `transition_counts_json`.
     let transition_counts = parse_transition_counts_hours(transition_counts_json);
-    let mut min_hour = negative_year_start(ly);
-    let mut max_hour = negative_year_start(fy.saturating_add(1));
-    for &hour in transition_counts.keys() {
-        min_hour = min_hour.min(hour);
-        max_hour = max_hour.max(hour);
-    }
     Some(LegacyBoundsCandidate {
         table,
         edge_id,
         attempt_id,
         stored_first,
         stored_last,
-        min_hour,
-        max_hour,
         transition_counts,
     })
 }
 
-async fn repair_legacy_candidates(
-    db: &crate::db::Db,
-    logs: &super::LogStore,
-    candidates: Vec<LegacyBoundsCandidate>,
+#[derive(Clone, Copy)]
+struct PartitionRepairCaps {
+    events: bool,
+    t_only: bool,
+    t_totals: bool,
+    t_seen: bool,
+}
+
+fn probe_candidate_in_partition(
+    part: &super::Partition,
+    hour: Timestamp,
+    caps: PartitionRepairCaps,
+    batch: &mut LegacyRepairBatch,
+    idx: usize,
 ) -> Result<usize> {
-    if candidates.is_empty() {
+    let probe_lim = i64::try_from(LEGACY_REPAIR_ROWS_PER_PROBE + 1).unwrap_or(65);
+    let cand = &batch.candidates[idx];
+    let bounds = &mut batch.bounds[idx];
+    let merged_counts = &mut batch.merged_counts[idx];
+    let found_t_only = &mut batch.found_t_only_rows[idx];
+    let mut rows_read = 0usize;
+    if caps.events {
+        let mut st = part.conn.prepare_cached(
+            "SELECT ts FROM events
+             WHERE edge_id = ?1 AND attempt_id = ?2
+             LIMIT ?3",
+        )?;
+        let mut rows = st.query(params![cand.edge_id, cand.attempt_id, probe_lim])?;
+        let mut seen = 0usize;
+        while let Some(r) = rows.next()? {
+            seen += 1;
+            let ts: String = r.get(0)?;
+            fold_ts_bounds(bounds, &ts);
+        }
+        rows_read += seen;
+        if seen > LEGACY_REPAIR_ROWS_PER_PROBE {
+            fold_partition_bucket(bounds, &hour);
+        }
+    }
+    let mut t_only_rows = 0usize;
+    let mut t_only_truncated = false;
+    if caps.t_only {
+        let mut st = part.conn.prepare_cached(&format!(
+            "SELECT ts FROM {}
+             WHERE edge_id = ?1 AND attempt_id = ?2
+             LIMIT ?3",
+            super::partition::TRANSITION_ONLY
+        ))?;
+        let mut rows = st.query(params![cand.edge_id, cand.attempt_id, probe_lim])?;
+        while let Some(r) = rows.next()? {
+            t_only_rows += 1;
+            let ts: String = r.get(0)?;
+            fold_ts_bounds(bounds, &ts);
+        }
+        rows_read += t_only_rows;
+        if t_only_rows > LEGACY_REPAIR_ROWS_PER_PROBE {
+            t_only_truncated = true;
+            fold_partition_bucket(bounds, &hour);
+            found_t_only.insert(hour, None);
+        } else if t_only_rows > 0 {
+            found_t_only.insert(hour, Some(i64::try_from(t_only_rows).unwrap_or(i64::MAX)));
+        }
+    }
+    let mut totals_found = false;
+    if caps.t_totals
+        && let Some((kept, not_kept)) = part
+            .conn
+            .prepare_cached(
+                "SELECT kept, not_kept FROM transition_only_totals
+                 WHERE edge_id = ?1 AND attempt_id = ?2",
+            )?
+            .query_row(params![cand.edge_id, cand.attempt_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?
+        && (kept > 0 || not_kept > 0)
+    {
+        totals_found = true;
+        let entry = merged_counts.entry(hour).or_insert((0, 0));
+        *entry = (entry.0.max(kept), entry.1.max(not_kept));
+    }
+    // Only probe `transition_only_seen` when `transition_only_totals` did not report counts (e.g.
+    // schema-6 / manually seeded tables) and no `transition_only` rows were found; an unfiltered
+    // `LIMIT 1` lookup via `transition_only_seen_attempt` is O(1) regardless of kept row count.
+    if caps.t_seen && !totals_found && !t_only_truncated && t_only_rows == 0 {
+        let seen_any = part
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM transition_only_seen INDEXED BY transition_only_seen_attempt
+                 WHERE edge_id = ?1 AND attempt_id = ?2
+                 LIMIT 1",
+            )?
+            .exists(params![cand.edge_id, cand.attempt_id])?;
+        if seen_any {
+            fold_partition_bucket(bounds, &hour);
+        }
+    }
+    Ok(rows_read)
+}
+
+fn finalize_repair_batch(
+    mut batch: LegacyRepairBatch,
+) -> Vec<(LegacyBoundsTable, String, String, String, String)> {
+    // Fold durable hourly transition-only count evidence (from `transition_counts_json` on
+    // schema-6 / missing partitions and `transition_only_totals` on schema-7): keep precise row
+    // timestamps when every kept row was read (`not_kept == 0` and all `kept` rows were present
+    // without truncation), and conservatively expand to the hour bucket otherwise.
+    for (idx, counts) in batch.merged_counts.iter().enumerate() {
+        for (&hour, &(kept, not_kept)) in counts {
+            if kept <= 0 && not_kept <= 0 {
+                continue;
+            }
+            let all_kept_read = match batch.found_t_only_rows[idx].get(&hour) {
+                Some(Some(found)) => *found >= kept,
+                _ => false,
+            };
+            if not_kept > 0 || !all_kept_read {
+                fold_hour_bucket(&mut batch.bounds[idx], &hour);
+            }
+        }
+    }
+    batch
+        .candidates
+        .into_iter()
+        .zip(batch.bounds)
+        .map(|(c, (lo, hi))| (c.table, c.edge_id, c.attempt_id, lo, hi))
+        .collect()
+}
+
+async fn commit_repaired_bounds(
+    db: &crate::db::Db,
+    recovered: Vec<(LegacyBoundsTable, String, String, String, String)>,
+) -> Result<usize> {
+    let count = recovered.len();
+    if count == 0 {
         return Ok(0);
     }
-    let store = logs.clone();
-    let recovered: Vec<(LegacyBoundsTable, String, String, String, String)> =
-        tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut bounds: Vec<(String, String)> = candidates
-                .iter()
-                .map(|c| (c.stored_last.clone(), c.stored_first.clone()))
-                .collect();
-            let mut merged_counts: Vec<BTreeMap<Timestamp, (i64, i64)>> =
-                candidates.iter().map(|c| c.transition_counts.clone()).collect();
-            let mut found_t_only_rows: Vec<BTreeMap<Timestamp, i64>> =
-                vec![BTreeMap::new(); candidates.len()];
-            let list = store.list()?;
-            for (hour, _) in list {
-                let matching: Vec<usize> = candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| hour >= c.min_hour && hour <= c.max_hour)
-                    .map(|(i, _)| i)
-                    .collect();
-                if matching.is_empty() {
-                    continue;
-                }
-                let Some(part) = store.open(&hour, false)? else {
-                    continue;
-                };
-                let has_events = part.has_column("events", "attempt_id");
-                let has_t_only = part.has_table(super::partition::TRANSITION_ONLY)
-                    && part.has_column(super::partition::TRANSITION_ONLY, "attempt_id");
-                let has_t_totals = part.has_table("transition_only_totals");
-                let has_t_seen = part.has_table("transition_only_seen");
-                for idx in matching {
-                    let cand = &candidates[idx];
-                    if has_events {
-                        // Grouping by `substr(ts, 1, 7)` keeps every group within one year (and
-                        // sign), where SQLite lexical `min`/`max` is exact while using
-                        // `events_attempt(edge_id, attempt_id)`.
-                        let mut st = part.conn.prepare_cached(
-                            "SELECT min(ts), max(ts) FROM events
-                             WHERE edge_id = ?1 AND attempt_id = ?2
-                             GROUP BY substr(ts, 1, 7)",
-                        )?;
-                        let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
-                        while let Some(r) = rows.next()? {
-                            if let Some(lo) = r.get::<_, Option<String>>(0)? {
-                                fold_ts_bounds(&mut bounds[idx], &lo);
-                            }
-                            if let Some(hi) = r.get::<_, Option<String>>(1)? {
-                                fold_ts_bounds(&mut bounds[idx], &hi);
-                            }
-                        }
-                    }
-                    let mut t_only_rows = 0i64;
-                    if has_t_only {
-                        let mut st = part.conn.prepare_cached(&format!(
-                            "SELECT count(*), min(ts), max(ts) FROM {}
-                             WHERE edge_id = ?1 AND attempt_id = ?2
-                             GROUP BY substr(ts, 1, 7)",
-                            super::partition::TRANSITION_ONLY
-                        ))?;
-                        let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
-                        while let Some(r) = rows.next()? {
-                            t_only_rows = t_only_rows.saturating_add(r.get::<_, i64>(0)?);
-                            if let Some(lo) = r.get::<_, Option<String>>(1)? {
-                                fold_ts_bounds(&mut bounds[idx], &lo);
-                            }
-                            if let Some(hi) = r.get::<_, Option<String>>(2)? {
-                                fold_ts_bounds(&mut bounds[idx], &hi);
-                            }
-                        }
-                        if t_only_rows > 0 {
-                            found_t_only_rows[idx].insert(hour, t_only_rows);
-                        }
-                    }
-                    if has_t_totals
-                        && let Some((kept, not_kept)) = part
-                            .conn
-                            .prepare_cached(
-                                "SELECT kept, not_kept FROM transition_only_totals
-                                 WHERE edge_id = ?1 AND attempt_id = ?2",
-                            )?
-                            .query_row(params![cand.edge_id, cand.attempt_id], |r| {
-                                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                            })
-                            .optional()?
-                        && (kept > 0 || not_kept > 0)
-                    {
-                        let entry = merged_counts[idx].entry(hour).or_insert((0, 0));
-                        *entry = (entry.0.max(kept), entry.1.max(not_kept));
-                    }
-                    if has_t_seen {
-                        let overflowed = part
-                            .conn
-                            .prepare_cached(
-                                "SELECT 1 FROM transition_only_seen INDEXED BY transition_only_seen_attempt
-                                 WHERE edge_id = ?1 AND attempt_id = ?2 AND kept = 0
-                                 LIMIT 1",
-                            )?
-                            .exists(params![cand.edge_id, cand.attempt_id])?;
-                        let unstored_seen = !has_t_totals
-                            && t_only_rows == 0
-                            && part
-                                .conn
-                                .prepare_cached(
-                                    "SELECT 1 FROM transition_only_seen INDEXED BY transition_only_seen_attempt
-                                     WHERE edge_id = ?1 AND attempt_id = ?2
-                                     LIMIT 1",
-                                )?
-                                .exists(params![cand.edge_id, cand.attempt_id])?;
-                        if overflowed || unstored_seen {
-                            fold_hour_bucket(&mut bounds[idx], &hour);
-                        }
-                    }
-                }
-            }
-            // Fold durable hourly transition-only count evidence (from `transition_counts_json`
-            // on schema-6 / missing partitions and `transition_only_totals` on schema-7): keep
-            // precise row timestamps when every kept row was present (`not_kept == 0` and all
-            // `kept` rows were read), and conservatively expand to the full hour bucket whenever
-            // any transition-only query in that hour lacks a retained row timestamp.
-            for (idx, counts) in merged_counts.iter().enumerate() {
-                for (&hour, &(kept, not_kept)) in counts {
-                    if kept <= 0 && not_kept <= 0 {
-                        continue;
-                    }
-                    let found = found_t_only_rows[idx].get(&hour).copied().unwrap_or(0);
-                    if not_kept > 0 || found < kept {
-                        fold_hour_bucket(&mut bounds[idx], &hour);
-                    }
-                }
-            }
-            Ok(candidates
-                .into_iter()
-                .zip(bounds)
-                .map(|(c, (lo, hi))| (c.table, c.edge_id, c.attempt_id, lo, hi))
-                .collect())
-        })
-        .await??;
-
-    let count = recovered.len();
     db.write(move |c| {
         static UPDATE_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
             format!(
@@ -598,78 +603,196 @@ async fn repair_legacy_candidates(
     Ok(count)
 }
 
-/// Repairs up to `limit` legacy reversed negative-year rows across `activation_windows` and
-/// `activation_query_bounds` by recovering exact bounds from retained partitions. Returns the
-/// number of rows repaired (`0` on ordinary deployments with no reversed rows).
-pub(crate) async fn repair_legacy_reversed_bounds(
+fn new_repair_batch(candidates: Vec<LegacyBoundsCandidate>, hours: Vec<Timestamp>) -> LegacyRepairBatch {
+    let bounds = candidates
+        .iter()
+        .map(|c| (c.stored_last.clone(), c.stored_first.clone()))
+        .collect();
+    let merged_counts = candidates.iter().map(|c| c.transition_counts.clone()).collect();
+    let found_t_only_rows = vec![BTreeMap::new(); candidates.len()];
+    LegacyRepairBatch {
+        candidates,
+        bounds,
+        merged_counts,
+        found_t_only_rows,
+        hours,
+        next_hour: 0,
+        next_cand: 0,
+    }
+}
+
+fn advance_repair_batch(
+    store: &super::LogStore,
+    batch: &mut LegacyRepairBatch,
+    max_partitions: usize,
+    max_rows: usize,
+) -> Result<()> {
+    let mut parts_opened = 0usize;
+    let mut rows_read = 0usize;
+    while batch.next_hour < batch.hours.len() {
+        if parts_opened >= max_partitions || rows_read >= max_rows {
+            break;
+        }
+        let hour = batch.hours[batch.next_hour];
+        let Some(part) = store.open(&hour, false)? else {
+            batch.next_hour += 1;
+            batch.next_cand = 0;
+            continue;
+        };
+        parts_opened += 1;
+        let caps = PartitionRepairCaps {
+            events: part.has_column("events", "attempt_id"),
+            t_only: part.has_table(super::partition::TRANSITION_ONLY)
+                && part.has_column(super::partition::TRANSITION_ONLY, "attempt_id"),
+            t_totals: part.has_table("transition_only_totals"),
+            t_seen: part.has_table("transition_only_seen"),
+        };
+        while batch.next_cand < batch.candidates.len() {
+            let idx = batch.next_cand;
+            let n = probe_candidate_in_partition(&part, hour, caps, batch, idx)?;
+            rows_read += n;
+            batch.next_cand += 1;
+            if rows_read >= max_rows {
+                break;
+            }
+        }
+        if batch.next_cand >= batch.candidates.len() {
+            batch.next_hour += 1;
+            batch.next_cand = 0;
+        }
+    }
+    Ok(())
+}
+
+async fn repair_legacy_candidates(
     db: &crate::db::Db,
     logs: &super::LogStore,
-    limit: usize,
+    candidates: Vec<LegacyBoundsCandidate>,
 ) -> Result<usize> {
-    if limit == 0 {
+    if candidates.is_empty() {
         return Ok(0);
     }
-    let lim = i64::try_from(limit).unwrap_or(64);
-    let candidates: Vec<LegacyBoundsCandidate> = db
-        .read(move |c| {
-            static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                format!(
-                    "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
-                     FROM activation_windows
-                     WHERE {}
-                     LIMIT ?1",
-                    crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                )
-            });
-            static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                format!(
-                    "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
-                     FROM activation_query_bounds
-                     WHERE {}
-                     LIMIT ?1",
-                    crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
-                )
-            });
-            let mut out = Vec::new();
-            {
-                let mut st = c.prepare_cached(&FIND_WIN_SQL)?;
-                let mut rows = st.query([lim])?;
-                while let Some(r) = rows.next()? {
-                    let counts_json: String = r.get(4)?;
-                    if let Some(cand) = legacy_candidate(
-                        LegacyBoundsTable::Windows,
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        &counts_json,
-                    ) {
-                        out.push(cand);
+    let store = logs.clone();
+    let recovered = tokio::task::spawn_blocking(move || -> Result<_> {
+        let hours: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
+        let mut batch = new_repair_batch(candidates, hours);
+        advance_repair_batch(&store, &mut batch, usize::MAX, usize::MAX)?;
+        Ok(finalize_repair_batch(batch))
+    })
+    .await??;
+    commit_repaired_bounds(db, recovered).await
+}
+
+/// Runs one bounded, resumable step repairing up to `limit` legacy reversed negative-year rows
+/// across `activation_windows` and `activation_query_bounds` over all retained partitions on disk.
+/// Returns `true` when more repair work (remaining partitions in the current batch or further
+/// reversed rows) still needs another step, and `false` when no reversed rows remain (`0` work on
+/// ordinary deployments).
+pub(crate) async fn repair_legacy_reversed_bounds_step(
+    db: &crate::db::Db,
+    logs: &super::LogStore,
+    state: &std::sync::Mutex<LegacyRepairState>,
+    limit: usize,
+) -> Result<bool> {
+    if limit == 0 {
+        return Ok(false);
+    }
+    let existing = state.lock().ok().and_then(|mut g| g.active.take());
+    let batch = match existing {
+        Some(batch) => batch,
+        None => {
+            let lim = i64::try_from(limit).unwrap_or(64);
+            let candidates: Vec<LegacyBoundsCandidate> = db
+                .read(move |c| {
+                    static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                        format!(
+                            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
+                             FROM activation_windows
+                             WHERE {}
+                             LIMIT ?1",
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                        )
+                    });
+                    static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                        format!(
+                            "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
+                             FROM activation_query_bounds
+                             WHERE {}
+                             LIMIT ?1",
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                        )
+                    });
+                    let mut out = Vec::new();
+                    {
+                        let mut st = c.prepare_cached(&FIND_WIN_SQL)?;
+                        let mut rows = st.query([lim])?;
+                        while let Some(r) = rows.next()? {
+                            let counts_json: String = r.get(4)?;
+                            if let Some(cand) = legacy_candidate(
+                                LegacyBoundsTable::Windows,
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                &counts_json,
+                            ) {
+                                out.push(cand);
+                            }
+                        }
                     }
-                }
-            }
-            let remaining = lim.saturating_sub(i64::try_from(out.len()).unwrap_or(lim));
-            if remaining > 0 {
-                let mut st = c.prepare_cached(&FIND_BOUNDS_SQL)?;
-                let mut rows = st.query([remaining])?;
-                while let Some(r) = rows.next()? {
-                    let counts_json: String = r.get(4)?;
-                    if let Some(cand) = legacy_candidate(
-                        LegacyBoundsTable::QueryBounds,
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        &counts_json,
-                    ) {
-                        out.push(cand);
+                    let remaining = lim.saturating_sub(i64::try_from(out.len()).unwrap_or(lim));
+                    if remaining > 0 {
+                        let mut st = c.prepare_cached(&FIND_BOUNDS_SQL)?;
+                        let mut rows = st.query([remaining])?;
+                        while let Some(r) = rows.next()? {
+                            let counts_json: String = r.get(4)?;
+                            if let Some(cand) = legacy_candidate(
+                                LegacyBoundsTable::QueryBounds,
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                &counts_json,
+                            ) {
+                                out.push(cand);
+                            }
+                        }
                     }
-                }
+                    Ok::<_, anyhow::Error>(out)
+                })
+                .await?;
+            if candidates.is_empty() {
+                return Ok(false);
             }
-            Ok::<_, anyhow::Error>(out)
-        })
-        .await?;
-    repair_legacy_candidates(db, logs, candidates).await
+            let store = logs.clone();
+            let hours: Vec<Timestamp> = tokio::task::spawn_blocking(move || {
+                Ok::<_, anyhow::Error>(store.list()?.into_iter().map(|(h, _)| h).collect())
+            })
+            .await??;
+            new_repair_batch(candidates, hours)
+        }
+    };
+    let store = logs.clone();
+    let batch = tokio::task::spawn_blocking(move || -> Result<LegacyRepairBatch> {
+        let mut batch = batch;
+        advance_repair_batch(
+            &store,
+            &mut batch,
+            LEGACY_REPAIR_PARTITIONS_PER_STEP,
+            LEGACY_REPAIR_ROWS_PER_STEP,
+        )?;
+        Ok(batch)
+    })
+    .await??;
+    if batch.next_hour < batch.hours.len() {
+        if let Ok(mut g) = state.lock() {
+            g.active = Some(batch);
+        }
+        return Ok(true);
+    }
+    let recovered = finalize_repair_batch(batch);
+    let count = commit_repaired_bounds(db, recovered).await?;
+    Ok(count >= limit)
 }
 
 /// Repairs any legacy reversed negative-year rows for `(edge, attempts)` before a batch mutates or
@@ -909,16 +1032,32 @@ pub struct AttemptQueries {
     /// [`MAX_TRANSITION_ONLY_PER_WINDOW`], or in a partition from before log schema 7). Totals,
     /// not what the batch added, so applying them again changes nothing.
     pub hours: BTreeMap<String, (i64, i64)>,
+    /// Pre-epoch hours whose disk-verified counts were reduced by canonical-neighbour overlap and
+    /// must replace any stale inflated hour counts already stored in `core.db`. Always empty on
+    /// ordinary post-epoch batches.
+    pub authoritative_hours: BTreeMap<String, (i64, i64)>,
 }
 
 /// Merges per-hour transition-only counts (`transition_counts_json`, hour key → `[kept,
-/// not_kept]`) with `add`, each hour's the larger: a partition's counts only grow, so a stale or
-/// repeated value never lowers them. Returns the merged JSON and its sums.
-fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (String, i64, i64) {
+/// not_kept]`) with `add` (monotonically keeping the larger count per hour) and optional
+/// `authoritative` overrides (for pre-epoch hours whose stale count included cross-partition
+/// duplicates now deducted against disk). Returns the merged JSON and its sums.
+fn merge_transition_counts_with_overrides(
+    json: &str,
+    add: &BTreeMap<String, (i64, i64)>,
+    authoritative: &BTreeMap<String, (i64, i64)>,
+) -> (String, i64, i64) {
     let mut m: BTreeMap<String, (i64, i64)> = serde_json::from_str(json).unwrap_or_default();
     for (hour, &(kept, not_kept)) in add {
         let e = m.entry(hour.clone()).or_insert((0, 0));
         *e = (e.0.max(kept), e.1.max(not_kept));
+    }
+    for (hour, &(kept, not_kept)) in authoritative {
+        if kept <= 0 && not_kept <= 0 {
+            m.remove(hour);
+        } else {
+            m.insert(hour.clone(), (kept, not_kept));
+        }
     }
     let kept = m.values().map(|v| v.0).sum();
     let not_kept = m.values().map(|v| v.1).sum();
@@ -927,6 +1066,147 @@ fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (S
         kept,
         not_kept,
     )
+}
+
+/// Convenience wrapper for [`merge_transition_counts_with_overrides`] with no overrides.
+fn merge_transition_counts(json: &str, add: &BTreeMap<String, (i64, i64)>) -> (String, i64, i64) {
+    merge_transition_counts_with_overrides(json, add, &BTreeMap::new())
+}
+
+/// Reconciles durable `transition_only_totals` across all retained partitions on disk into
+/// `core.db` (`activation_windows` / `activation_query_bounds`), deducting cross-partition key
+/// overlap on adjacent pre-epoch pairs `(hour - 1h, hour)`. Called once on the first
+/// transition-only ingest after startup/reopen and after any failed `core.db` update following a
+/// partition commit so the per-window cap holds even when later batches arrive hours afterwards.
+pub(crate) async fn reconcile_transition_only_totals(
+    db: &crate::db::Db,
+    logs: &super::LogStore,
+) -> Result<()> {
+    struct RecoveredAttempt {
+        hours: BTreeMap<String, (i64, i64)>,
+        authoritative: BTreeMap<String, (i64, i64)>,
+        first_hour: Timestamp,
+        last_hour: Timestamp,
+    }
+    let store = logs.clone();
+    let recovered: BTreeMap<(String, String), RecoveredAttempt> =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut hours: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
+            hours.sort();
+            let mut out: BTreeMap<(String, String), RecoveredAttempt> = BTreeMap::new();
+            let mut prev: Option<(Timestamp, super::Partition)> = None;
+            for hour in hours {
+                let Some(part) = store.open(&hour, false)? else {
+                    prev = None;
+                    continue;
+                };
+                if part.has_table("transition_only_totals") {
+                    let prev_match = record::prev_pre_epoch_hour(hour)
+                        .and_then(|ph| prev.as_ref().and_then(|(h, p)| (*h == ph).then_some(p)));
+                    let hk = super::partition::hour_key(&hour);
+                    let mut st = part.conn.prepare_cached(
+                        "SELECT edge_id, attempt_id, kept, not_kept FROM transition_only_totals
+                         WHERE kept > 0 OR not_kept > 0",
+                    )?;
+                    let mut rows = st.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let edge: String = r.get(0)?;
+                        let aid: String = r.get(1)?;
+                        let raw = (r.get::<_, i64>(2)?, r.get::<_, i64>(3)?);
+                        let eff = match prev_match {
+                            Some(pp) => {
+                                super::writer::deduct_prev_partition_overlap(&part, pp, &edge, &aid, raw)?
+                            }
+                            None => raw,
+                        };
+                        let entry = out.entry((edge, aid)).or_insert_with(|| RecoveredAttempt {
+                            hours: BTreeMap::new(),
+                            authoritative: BTreeMap::new(),
+                            first_hour: hour,
+                            last_hour: hour,
+                        });
+                        entry.first_hour = entry.first_hour.min(hour);
+                        entry.last_hour = entry.last_hour.max(hour);
+                        if eff != raw {
+                            entry.authoritative.insert(hk.clone(), eff);
+                        }
+                        if eff.0 > 0 || eff.1 > 0 {
+                            entry.hours.insert(hk.clone(), eff);
+                        }
+                    }
+                }
+                prev = if hour < Timestamp::UNIX_EPOCH {
+                    Some((hour, part))
+                } else {
+                    None
+                };
+            }
+            Ok(out)
+        })
+        .await??;
+    if recovered.is_empty() {
+        return Ok(());
+    }
+    db.write(move |c| {
+        let tx = c.transaction()?;
+        for ((edge, aid), rec) in &recovered {
+            if let Some(cur) = tx
+                .prepare_cached(
+                    "SELECT transition_counts_json FROM activation_windows
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .query_row(params![edge, aid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let (json, kept, not_kept) =
+                    merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+                tx.prepare_cached(
+                    "UPDATE activation_windows
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .execute(params![edge, aid, json, kept, not_kept])?;
+            } else if let Some(cur) = tx
+                .prepare_cached(
+                    "SELECT transition_counts_json FROM activation_query_bounds
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .query_row(params![edge, aid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                let (json, kept, not_kept) =
+                    merge_transition_counts_with_overrides(&cur, &rec.hours, &rec.authoritative);
+                tx.prepare_cached(
+                    "UPDATE activation_query_bounds
+                     SET transition_counts_json = ?3, transition_only_count = ?4,
+                         transition_only_not_kept = ?5
+                     WHERE edge_id = ?1 AND attempt_id = ?2",
+                )?
+                .execute(params![edge, aid, json, kept, not_kept])?;
+            } else {
+                let (json, kept, not_kept) =
+                    merge_transition_counts_with_overrides("", &rec.hours, &rec.authoritative);
+                if kept > 0 || not_kept > 0 {
+                    let first_ts = crate::util::ts(&rec.first_hour);
+                    let last_ts = crate::util::ts(&picket_api::time::saturating_sub(
+                        super::partition::hour_end(&rec.last_hour),
+                        jiff::SignedDuration::from_micros(1),
+                    ));
+                    tx.prepare_cached(
+                        "INSERT INTO activation_query_bounds(
+                             edge_id, attempt_id, first_query_at, last_query_at,
+                             transition_counts_json, transition_only_count, transition_only_not_kept
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?
+                    .execute(params![edge, aid, first_ts, last_ts, json, kept, not_kept])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
 }
 
 impl AttemptQueries {
@@ -1088,10 +1368,11 @@ pub fn mark_attempts_dirty_in(
             .map(|t| super::partition::hour_key(&super::partition::hour_start(&t)));
         let n = upd.execute(params![edge, aid, a.first, a.last, min_hour_key])?;
         if n > 0 {
-            if !a.hours.is_empty() {
-                let (json, kept, not_kept) = merge_transition_counts(
+            if !a.hours.is_empty() || !a.authoritative_hours.is_empty() {
+                let (json, kept, not_kept) = merge_transition_counts_with_overrides(
                     &counts_of("activation_windows", aid)?.unwrap_or_default(),
                     &a.hours,
+                    &a.authoritative_hours,
                 );
                 tx.prepare_cached(
                     "UPDATE activation_windows
@@ -1102,9 +1383,10 @@ pub fn mark_attempts_dirty_in(
                 .execute(params![edge, aid, json, kept, not_kept])?;
             }
         } else {
-            let (json, kept, not_kept) = merge_transition_counts(
+            let (json, kept, not_kept) = merge_transition_counts_with_overrides(
                 &counts_of("activation_query_bounds", aid)?.unwrap_or_default(),
                 &a.hours,
+                &a.authoritative_hours,
             );
             tx.prepare_cached(&UPSERT_BOUNDS_SQL)?
                 .execute(params![edge, aid, a.first, a.last, json, kept, not_kept])?;
@@ -2694,15 +2976,17 @@ async fn check_window(
 async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page: WindowPage) -> Result<()> {
     let WindowPage {
         records,
+        cursor_advance,
         has_more,
         next_scan_hour,
         totals,
+        authoritative_totals,
     } = page;
     // 2. Replay on a read connection against O, T (and leftover revisions).
     let an = state.analysis.clone();
     let data_dir = state.data_dir.clone();
     let w_read = w.clone();
-    let outcome = state
+    let mut outcome = state
         .db
         .read(move |c| {
             evaluate_window(
@@ -2717,6 +3001,13 @@ async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page
             )
         })
         .await?;
+    for (k, rid) in cursor_advance {
+        outcome
+            .next_cursor
+            .entry(k)
+            .and_modify(|v| *v = (*v).max(rid))
+            .or_insert(rid);
+    }
 
     // 3. Commit paginated window progress, alerts and one-shot evidence in one core.db transaction.
     let settings = state.settings();
@@ -2745,8 +3036,8 @@ async fn check_window_records(state: &AppState, model: Model, w: WindowRow, page
             // The partitions' transition-only totals for the hours this page visited: counts an
             // earlier batch's core.db write lost come back here (decision record 0043).
             let mut w = w;
-            if !totals.is_empty() {
-                w.not_kept = merge_page_totals(&tx, &w, &totals)?;
+            if !totals.is_empty() || !authoritative_totals.is_empty() {
+                w.not_kept = merge_page_totals(&tx, &w, &totals, &authoritative_totals)?;
             }
             if outcome.unavailable.is_some() {
                 let mut ch = Changes::default();
@@ -2799,13 +3090,14 @@ fn merge_page_totals(
     tx: &Transaction<'_>,
     w: &WindowRow,
     totals: &BTreeMap<String, (i64, i64)>,
+    authoritative: &BTreeMap<String, (i64, i64)>,
 ) -> Result<i64> {
     let cur: String = tx.query_row(
         "SELECT transition_counts_json FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
         params![w.edge_id, w.attempt_id],
         |r| r.get(0),
     )?;
-    let (json, kept, not_kept) = merge_transition_counts(&cur, totals);
+    let (json, kept, not_kept) = merge_transition_counts_with_overrides(&cur, totals, authoritative);
     tx.execute(
         "UPDATE activation_windows
          SET transition_counts_json = ?3, transition_only_count = ?4,
@@ -3690,6 +3982,8 @@ fn cursor_key(hour_key: &str, transition: bool) -> String {
 /// One bounded page of unevaluated query records for a window.
 struct WindowPage {
     records: Vec<(String, Rec)>,
+    /// Cursor advancements for rows skipped as canonical-shadowed pre-epoch legacy duplicates.
+    cursor_advance: BTreeMap<String, i64>,
     has_more: bool,
     /// Latest hourly partition fully drained in this scan pass when `has_more` is true, persisted
     /// into `activation_windows.scan_hour` so sparse multi-day windows make forward progress across
@@ -3699,6 +3993,8 @@ struct WindowPage {
     /// (`transition_only_totals`, decision record 0043): merged into the window's counts with the
     /// page, so an hour whose counts core.db failed to record is reconciled by the next check.
     totals: BTreeMap<String, (i64, i64)>,
+    /// Pre-epoch hours whose totals had canonical-neighbour key overlap deducted.
+    authoritative_totals: BTreeMap<String, (i64, i64)>,
 }
 
 /// Computes the inclusive `[lo_hour, hi_hour]` partition bounds for `w` from its boundary and
@@ -3758,11 +4054,14 @@ fn load_window_page(
     max_partitions: usize,
 ) -> Result<WindowPage> {
     let mut out = Vec::new();
+    let mut cursor_advance: BTreeMap<String, i64> = BTreeMap::new();
     let mut has_more = false;
     let mut visited = 0usize;
     let mut last_completed_hour = w.scan_hour.clone();
     let mut totals = BTreeMap::new();
+    let mut authoritative_totals = BTreeMap::new();
     let (lo_hour, hi_hour) = window_hour_bounds(w);
+    let store = cache.store.clone();
     let hours: Vec<Timestamp> = cache.hours.iter().map(|(h, _)| *h).collect();
     'hours: for hour in hours {
         let hour_key = super::partition::hour_key(&hour);
@@ -3789,16 +4088,31 @@ fn load_window_page(
             continue;
         };
         if part.has_table("transition_only_totals")
-            && let Some(t) = part
+            && let Some(raw) = part
                 .conn
                 .prepare_cached(
                     "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
                 )?
-                .query_row(params![w.edge_id, w.attempt_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_row(params![w.edge_id, w.attempt_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
                 .optional()?
         {
-            totals.insert(hour_key.clone(), t);
+            let eff = if let Some(prev_h) = record::prev_pre_epoch_hour(hour)
+                && let Some(prev_part) = store.open(&prev_h, false)?
+            {
+                super::writer::deduct_prev_partition_overlap(part, &prev_part, &w.edge_id, &w.attempt_id, raw)?
+            } else {
+                raw
+            };
+            if eff != raw {
+                authoritative_totals.insert(hour_key.clone(), eff);
+            }
+            if eff.0 > 0 || eff.1 > 0 {
+                totals.insert(hour_key.clone(), eff);
+            }
         }
+        let mut shadow = record::LegacyShadowCheck::new(&store, hour);
         // The query log's records, then those only the replay takes (decision record 0043),
         // each after its own cursor.
         for &(table, transition) in SOURCES {
@@ -3806,21 +4120,37 @@ fn load_window_page(
                 continue;
             }
             let key = cursor_key(&hour_key, transition);
-            let after_rowid = w.cursor.get(&key).copied().unwrap_or(0);
-            let remaining = limit.saturating_sub(out.len());
-            let fetch = i64::try_from(remaining.saturating_add(1)).unwrap_or(i64::MAX);
-            let rows = record::load_from(
-                part,
-                table,
-                "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
-                params![w.edge_id, w.attempt_id, after_rowid, fetch],
-            )?;
-            for r in rows {
-                if out.len() >= limit {
-                    has_more = true;
-                    break 'hours;
+            let mut after_rowid = w.cursor.get(&key).copied().unwrap_or(0);
+            loop {
+                let remaining = limit.saturating_sub(out.len());
+                let fetch_usize = remaining.saturating_add(1);
+                let fetch = i64::try_from(fetch_usize).unwrap_or(i64::MAX);
+                let rows = record::load_from(
+                    part,
+                    table,
+                    "WHERE e.edge_id = ?1 AND e.attempt_id = ?2 AND e.rowid > ?3 ORDER BY e.rowid LIMIT ?4",
+                    params![w.edge_id, w.attempt_id, after_rowid, fetch],
+                )?;
+                let got_len = rows.len();
+                for r in rows {
+                    if shadow.is_shadowed_transition(&r.edge, &r.boot, r.seq, &r.ts)? {
+                        after_rowid = r.rowid;
+                        cursor_advance
+                            .entry(key.clone())
+                            .and_modify(|v| *v = (*v).max(after_rowid))
+                            .or_insert(after_rowid);
+                        continue;
+                    }
+                    if out.len() >= limit {
+                        has_more = true;
+                        break 'hours;
+                    }
+                    after_rowid = r.rowid;
+                    out.push((key.clone(), r));
                 }
-                out.push((key.clone(), r));
+                if got_len < fetch_usize {
+                    break;
+                }
             }
         }
         last_completed_hour = Some(hour_key);
@@ -3828,9 +4158,11 @@ fn load_window_page(
     let next_scan_hour = if has_more { last_completed_hour } else { None };
     Ok(WindowPage {
         records: out,
+        cursor_advance,
         has_more,
         next_scan_hour,
         totals,
+        authoritative_totals,
     })
 }
 
