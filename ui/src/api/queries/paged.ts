@@ -16,7 +16,8 @@ import {
   assertDistinctPaginationPage,
   DUPLICATE_CURSOR_ERROR,
   hasPreservedHeadMeta,
-  headMeta,
+  forgetHeadMeta,
+  rememberHeadMeta,
   resolveBoundedRefresh,
   type HeadMeta,
   type ListData,
@@ -204,16 +205,22 @@ function registerObserver(qc: QueryClient, hash: string, entry: PagedObserverEnt
   };
 }
 
+// A callback can synchronously change subscriptions. Deliver each notification to the
+// observers registered when that dispatch started.
+function observerSnapshot<T>(observers: Iterable<T>): T[] {
+  return Array.from(observers);
+}
+
 function notifyObserversFailed(qc: QueryClient, hash: string, failed: FailedHeadRead | null): void {
   const entries = pagedObservers.get(qc)?.get(hash);
   if (!entries) return;
-  for (const entry of [...entries]) entry.setFailed(failed);
+  for (const entry of observerSnapshot(entries)) entry.setFailed(failed);
 }
 
 function clearObserversFailedBefore(qc: QueryClient, hash: string, query: object, completed: number): void {
   const entries = pagedObservers.get(qc)?.get(hash);
   if (!entries) return;
-  for (const entry of [...entries]) {
+  for (const entry of observerSnapshot(entries)) {
     entry.setFailed((previous) => (previous?.query === query && previous.updateCount < completed ? null : previous));
   }
 }
@@ -271,7 +278,7 @@ function fenceReplacementCache(qc: QueryClient): void {
   for (const query of qc.getQueryCache().getAll()) {
     const existing = queryStates.get(query);
     const first = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
-    const hadMeta = first != null && typeof first === "object" && headMeta.delete(first);
+    const hadMeta = forgetHeadMeta(first);
     // Only fence genuine `usePagedList` queries (active or inactive); non-paged queries and direct
     // `useInfiniteQuery` callers have no replacement-commit hook and must not be pinned stale.
     if (!existing && !hadMeta) continue;
@@ -300,13 +307,13 @@ function markInactiveBoundedResync(qc: QueryClient, handled: ReadonlySet<string>
 function clearMountedErrors(qc: QueryClient): void {
   const byHash = pagedObservers.get(qc);
   if (!byHash) return;
-  for (const entries of [...byHash.values()]) {
-    for (const entry of [...entries]) entry.setFailed(null);
+  for (const entries of observerSnapshot(byHash.values())) {
+    for (const entry of observerSnapshot(entries)) entry.setFailed(null);
   }
 }
 
 function resyncObserverGroup(entries: ReadonlySet<PagedObserverEntry>): boolean {
-  for (const entry of [...entries]) {
+  for (const entry of observerSnapshot(entries)) {
     if (entry.onResync(false)) return true;
   }
   return false;
@@ -331,7 +338,7 @@ export function resyncPagedLists(qc: QueryClient, replaced = false): Set<string>
   }
   const byHash = pagedObservers.get(qc);
   if (byHash) {
-    for (const [hash, entries] of [...byHash]) {
+    for (const [hash, entries] of observerSnapshot(byHash)) {
       if (resyncObserverGroup(entries)) handled.add(hash);
     }
   }
@@ -351,7 +358,7 @@ export function refreshPagedLists(qc: QueryClient, filters: QueryFilters) {
   const mounted = pagedObservers.get(qc);
   for (const query of qc.getQueryCache().findAll(filters)) {
     const entries = mounted?.get(query.queryHash);
-    if (entries && entries.size > 0) for (const entry of [...entries]) entry.onEvent();
+    if (entries && entries.size > 0) for (const entry of observerSnapshot(entries)) entry.onEvent();
     else void qc.invalidateQueries({ queryKey: query.queryKey, exact: true });
   }
 }
@@ -395,8 +402,8 @@ function commitHeadData<P extends ListPage>(
   // page 0 reference actually stored in the cache.
   const committed = query.state.data?.pages[0];
   if (committed) {
-    if (meta && bounded) headMeta.set(committed, meta);
-    else headMeta.delete(committed);
+    if (meta && bounded) rememberHeadMeta(committed, meta);
+    else forgetHeadMeta(committed);
   }
   if (bounded) {
     const state = getQueryState(query);
@@ -656,7 +663,7 @@ function resyncAfterCancel<P extends ListPage>(args: {
       return;
     }
     const current = find();
-    if (current && current.state.fetchStatus === "idle") void readHead(current, "resync");
+    if (current?.state.fetchStatus === "idle") void readHead(current, "resync");
   });
 }
 

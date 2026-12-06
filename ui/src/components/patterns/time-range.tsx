@@ -182,12 +182,12 @@ function PresetList({
   value,
   retentionS,
   onSelect,
-}: {
+}: Readonly<{
   presets: readonly RelativePreset[];
   value: TimeRange;
   retentionS: number | null;
   onSelect: (p: RelativePreset) => void;
-}) {
+}>) {
   return (
     <ul>
       {presets.map((p) => {
@@ -220,11 +220,11 @@ function RangeModeControl({
   value,
   following,
   onFollowingChange,
-}: {
+}: Readonly<{
   value: TimeRange;
   following: boolean;
   onFollowingChange?: (following: boolean) => void;
-}) {
+}>) {
   if (value.kind !== "relative") {
     return (
       <span className="inline-flex items-center gap-1 px-1 text-small text-muted-foreground" title="An exact interval never moves.">
@@ -250,7 +250,7 @@ function RangeModeControl({
   );
 }
 
-function RetentionGapNotice({ gap, zone }: { gap: Retention & { cov: ReturnType<typeof coverage> }; zone: Zone }) {
+function RetentionGapNotice({ gap, zone }: Readonly<{ gap: Retention & { cov: ReturnType<typeof coverage> }; zone: Zone }>) {
   if (gap.cov.state === "full") return null;
   const kept = spanText(gap.seconds ?? 0);
   const at = formatInstant(gap.cov.retainedFrom, zone);
@@ -259,9 +259,9 @@ function RetentionGapNotice({ gap, zone }: { gap: Retention & { cov: ReturnType<
       ? `Nothing in this interval is retained in ${gap.what}: it keeps ${kept}, back to ${at}.`
       : `${capital(gap.what)} before ${at} is not retained (kept for ${kept}); the start of this interval is missing there.`;
   return (
-    <p role="status" className="basis-full text-small text-attention-foreground" data-slot="range-coverage" data-source={gap.source}>
+    <output className="basis-full text-small text-attention-foreground" data-slot="range-coverage" data-source={gap.source}>
       {message}
-    </p>
+    </output>
   );
 }
 
@@ -434,7 +434,9 @@ function convertField(field: DraftField, toZone: Zone, toZoneKey: string): Draft
   return makeField(field.parsed.date, toZone, toZoneKey);
 }
 
-function pickFlaggedEndpoint(fromFlag: boolean, toFlag: boolean): "From" | "To" | null {
+type FlaggedEndpoint = "From" | "To" | null;
+
+function pickFlaggedEndpoint(fromFlag: boolean, toFlag: boolean): FlaggedEndpoint {
   if (fromFlag) return "From";
   if (toFlag) return "To";
   return null;
@@ -443,7 +445,7 @@ function pickFlaggedEndpoint(fromFlag: boolean, toFlag: boolean): "From" | "To" 
 function validateExactDraft(
   f: ReturnType<typeof fromInputValue>,
   t: ReturnType<typeof fromInputValue>,
-): { problem: string | null; adjusted: "From" | "To" | null; twice: "From" | "To" | null } {
+): { problem: string | null; adjusted: FlaggedEndpoint; twice: FlaggedEndpoint } {
   if (!f) return { problem: "From is not a date and time.", adjusted: null, twice: null };
   if (!t) return { problem: "To is not a date and time.", adjusted: null, twice: null };
   if (f.date.getTime() >= t.date.getTime()) return { problem: "To must be after From.", adjusted: null, twice: null };

@@ -719,7 +719,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     await enterPendingBurst();
     const beforeResync = pager.cursors.length;
     act(() => resync(qc));
-    await waitFor(() => expect(pager.cursors.length).toBe(beforeResync + 9));
+    await waitFor(() => expect(pager.cursors).toHaveLength(beforeResync + 9));
     expect(scoredIds(mounted.result.current.data!)).toEqual(cappedExpected);
     const beforeResume = pager.cursors.length;
     staleRefocus(qc, ["burst-cap"]);
@@ -891,7 +891,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     deepPager.setStore(scored(...withMissed));
     const beforeDeep = deepPager.cursors.length;
     act(() => resync(qc));
-    await waitFor(() => expect(deepPager.cursors.length).toBe(beforeDeep + 9));
+    await waitFor(() => expect(deepPager.cursors).toHaveLength(beforeDeep + 9));
     await waitFor(() => expect(scoredIds(deep.result.current.data!)).toContain("miss-early"));
     expect(scoredIds(deep.result.current.data!)).toContain("d3");
     await act(() => deep.result.current.refetch());

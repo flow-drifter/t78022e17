@@ -28,7 +28,16 @@ export interface HeadMeta {
   pending?: { cursor: string; afterKey: string; authoritative?: boolean };
 }
 
-export const headMeta = new WeakMap<object, HeadMeta>();
+const headMeta = new WeakMap<object, HeadMeta>();
+
+export function rememberHeadMeta(page: ListPage, meta: HeadMeta): void {
+  headMeta.set(page, meta);
+}
+
+export function forgetHeadMeta(page: unknown): boolean {
+  return page !== null && typeof page === "object" && headMeta.delete(page);
+}
+
 export const DUPLICATE_CURSOR_ERROR = "The server repeated a pagination cursor. Retry to refresh the list.";
 
 const MAX_BOUNDARY_PAGES = 8;
