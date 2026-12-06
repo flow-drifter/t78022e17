@@ -235,11 +235,7 @@ impl Registry {
         )
     }
 
-    /// Makes `view` the store's current view. Segments the new view no longer names are
-    /// unlinked once their last reader is gone.
-    pub fn install(&self, view: FeedView) -> Arc<FeedView> {
-        let view = Arc::new(view);
-        let mut inner = lock(&self.inner);
+    fn install_locked(inner: &mut Inner, view: Arc<FeedView>) {
         inner
             .by_origin
             .entry(view.origin_id.clone())
@@ -251,6 +247,27 @@ impl Registry {
                     seg.doom();
                 }
             }
+        }
+    }
+
+    /// Makes `view` the store's current view. Segments the new view no longer names are
+    /// unlinked once their last reader is gone.
+    pub fn install(&self, view: FeedView) -> Arc<FeedView> {
+        let view = Arc::new(view);
+        let mut inner = lock(&self.inner);
+        Self::install_locked(&mut inner, view.clone());
+        view
+    }
+
+    /// Atomically installs a repaired view and clears the store's damaged flag under the same
+    /// registry lock, so no reader can race between view replacement and clearing the mark.
+    pub fn install_repaired(&self, view: FeedView) -> Arc<FeedView> {
+        let view = Arc::new(view);
+        let dir = view.dir;
+        let mut inner = lock(&self.inner);
+        Self::install_locked(&mut inner, view.clone());
+        if inner.damaged.remove(&dir).is_some() {
+            self.damage_gen.fetch_add(1, Ordering::Release);
         }
         view
     }
@@ -386,21 +403,25 @@ impl Registry {
             .and_then(|runs| runs.keys().next().copied())
     }
 
+    fn mark_damaged_locked(&self, inner: &mut Inner, dir: u64, why: &str) -> bool {
+        match inner.damaged.entry(dir) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(why.to_string());
+                let marks = inner.damage_marks.entry(dir).or_insert(0);
+                *marks = marks.saturating_add(1);
+                self.damage_gen.fetch_add(1, Ordering::Release);
+                true
+            }
+        }
+    }
+
     /// Marks store `dir` damaged by `why`: it waits for a rebuild. True when it was whole
     /// until now.
     pub fn mark_damaged(&self, dir: u64, why: &str) -> bool {
         let new = {
             let mut inner = lock(&self.inner);
-            match inner.damaged.entry(dir) {
-                std::collections::btree_map::Entry::Occupied(_) => false,
-                std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert(why.to_string());
-                    let marks = inner.damage_marks.entry(dir).or_insert(0);
-                    *marks = marks.saturating_add(1);
-                    self.damage_gen.fetch_add(1, Ordering::Release);
-                    true
-                }
-            }
+            self.mark_damaged_locked(&mut inner, dir, why)
         };
         if new && let Some(f) = self.damage_hook.get() {
             f();
@@ -420,11 +441,23 @@ impl Registry {
     /// have met the damage in a file that is gone, and a rebuild over whole files would move
     /// the store's floor for nothing. Damage that is still there is met again by whoever reads
     /// the store's files as they are now.
+    ///
+    /// Both the current-view check and the damage mark happen under one registry lock, so a
+    /// concurrent rebuild replacing the view and clearing the mark cannot interleave between them.
     pub fn found_damage_in(&self, dir: u64, segs: &[Arc<Segment>], why: &str) -> bool {
-        let current = self
-            .view(dir)
-            .is_some_and(|cur| segs.iter().all(|s| cur.segs.iter().any(|c| Arc::ptr_eq(c, s))));
-        current && self.mark_damaged(dir, why)
+        let new = {
+            let mut inner = lock(&self.inner);
+            let current = !segs.is_empty()
+                && inner
+                    .views
+                    .get(&dir)
+                    .is_some_and(|cur| segs.iter().all(|s| cur.segs.iter().any(|c| Arc::ptr_eq(c, s))));
+            current && self.mark_damaged_locked(&mut inner, dir, why)
+        };
+        if new && let Some(f) = self.damage_hook.get() {
+            f();
+        }
+        new
     }
 
     /// Why store `dir` waits for a rebuild, when it does.
@@ -574,8 +607,104 @@ mod tests {
         assert!(!reg.is_damaged(1));
         // The files as they are now count, and a store without a view has none.
         assert!(!reg.found_damage_in(2, std::slice::from_ref(&rebuilt), "no such store"));
+        assert!(!reg.found_damage_in(1, &[], "no segments"));
         assert!(reg.found_damage(&now, "a block of the new base"));
         assert!(reg.is_damaged(1));
+    }
+
+    #[test]
+    fn delayed_reader_leaves_repaired_view_healthy() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+        let hook_fires = Arc::new(AtomicUsize::new(0));
+        let fires = hook_fires.clone();
+        reg.on_damage(move || {
+            fires.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let old_seg = seg(&reg, 1, "1-b.seg", vec![name(1, "a.example", 4)]);
+        let mut old_view = FeedView::empty(1, "f");
+        old_view.segs = vec![old_seg];
+        let old = reg.install(old_view);
+        assert!(reg.mark_damaged(1, "original damage"));
+        let marks_before = reg.damage_mark_count(1);
+        let fires_before = hook_fires.load(Ordering::SeqCst);
+
+        // Deterministic check: while the registry lock is held across the view swap and damage
+        // clear, a delayed reader calling `found_damage(&old)` cannot interleave between checking
+        // the view and marking damage.
+        let repaired_seg = seg(&reg, 1, "2-b.seg", vec![name(1, "a.example", 4)]);
+        let mut repaired_view = FeedView::empty(1, "f");
+        repaired_view.segs = vec![repaired_seg];
+        let entered = Arc::new(Barrier::new(2));
+        let guard = lock(&reg.inner);
+        let reg_reader = reg.clone();
+        let old_reader = old.clone();
+        let entered_reader = entered.clone();
+        let reader = std::thread::spawn(move || {
+            entered_reader.wait();
+            reg_reader.found_damage(&old_reader, "delayed stale damage")
+        });
+        entered.wait();
+        // Give the reader thread a moment to block on `reg.inner`, then atomically repair.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut guard = guard;
+        Registry::install_locked(&mut guard, Arc::new(repaired_view));
+        guard.damaged.remove(&1);
+        reg.damage_gen.fetch_add(1, Ordering::Release);
+        drop(guard);
+
+        assert!(
+            !reader.join().unwrap(),
+            "stale reader must not mark repaired view"
+        );
+        assert!(!reg.is_damaged(1));
+        assert_eq!(reg.damage_mark_count(1), marks_before);
+        assert_eq!(hook_fires.load(Ordering::SeqCst), fires_before);
+
+        // Concurrent stress: race delayed readers against `install_repaired` across many rounds.
+        for round in 0..200u64 {
+            let s_old = seg(
+                &reg,
+                1,
+                &format!("{}-b.seg", round * 2 + 10),
+                vec![name(1, "a.example", 4)],
+            );
+            let s_new = seg(
+                &reg,
+                1,
+                &format!("{}-b.seg", round * 2 + 11),
+                vec![name(1, "a.example", 4)],
+            );
+            let mut v_old = FeedView::empty(1, "f");
+            v_old.segs = vec![s_old];
+            let installed_old = reg.install(v_old);
+            assert!(reg.mark_damaged(1, "damaged before rebuild"));
+            let mut v_new = FeedView::empty(1, "f");
+            v_new.segs = vec![s_new];
+
+            let start = Arc::new(Barrier::new(2));
+            let reg_t = reg.clone();
+            let old_t = installed_old.clone();
+            let start_t = start.clone();
+            let t = std::thread::spawn(move || {
+                start_t.wait();
+                reg_t.found_damage(&old_t, "stale delayed reader")
+            });
+            start.wait();
+            reg.install_repaired(v_new);
+            assert!(
+                !t.join().unwrap(),
+                "round {round}: stale reader must never newly mark"
+            );
+            assert!(
+                !reg.is_damaged(1),
+                "round {round}: repaired view must stay healthy after delayed reader"
+            );
+        }
     }
 
     #[test]

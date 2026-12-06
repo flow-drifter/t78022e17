@@ -4305,3 +4305,178 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         "pre-listing expiry must reset first_seen_at to the surviving lifetime's import"
     );
 }
+
+/// #135 item 59: recovery must verify the BLAKE3 digest of decoded retained feed bytes before
+/// accepting rules. Tampered plain, re-gzipped, and MISP warninglist blobs (including invalid
+/// JSON that stops the MISP parser early) must leave a visible recovery failure instead of
+/// publishing tampered or silently truncated rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_fails_visibly_when_retained_feed_blob_digest_mismatches() {
+    use std::io::Write;
+
+    use picket_core::feeds::testkit;
+
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+
+    // 1. Plain feed: test both a tampered plain-text blob and a tampered valid gzip blob.
+    create_feed(
+        &c,
+        json!({"id": "hash-plain", "name": "Hash Plain", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    let genuine_plain = "good1.example\ngood2.example\n";
+    save_and_run(&c, "hash-plain", 1, genuine_plain.to_string()).await;
+    let plain_blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'hash-plain' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let plain_gz = picket_core::blobs::gz_path(&c.state.data_dir, &plain_blob).unwrap();
+    let plain_raw = picket_core::blobs::path(&c.state.data_dir, &plain_blob).unwrap();
+    let original_gz = std::fs::read(&plain_gz).unwrap();
+
+    // Remove the store's segments so recovery relies on the retained blob, then replace the
+    // retained gzip blob with a plain file containing different valid domains.
+    let view = testkit::view(&c.state, "hash-plain").unwrap();
+    let dir = view.dir;
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+    std::fs::remove_file(&plain_gz).unwrap();
+    std::fs::write(&plain_raw, b"tampered.example\n").unwrap();
+
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(c.state.entries.registry().mark_damaged(dir, "test missing base"));
+    wait_until("failed rebuild on tampered plain blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("hash-plain")
+    })
+    .await;
+
+    assert!(
+        c.state.entries.registry().is_damaged(dir),
+        "store must stay damaged after digest mismatch"
+    );
+    let db_damaged: Option<String> = c
+        .state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(picket_core::store::control::store(db, dir)?.unwrap().damaged))
+        .await
+        .unwrap();
+    assert!(db_damaged.is_some(), "feed_store.damaged must remain set");
+    assert_eq!(runs(&c, "hash-plain").await, 1, "no accepted rebuild run may be published");
+    let entries_resp = ui(&c, Method::GET, "/feeds/hash-plain/entries").send().await.unwrap();
+    assert!(
+        !entries_resp.status().is_success(),
+        "damaged store must visibly fail reads: {}",
+        entries_resp.status()
+    );
+
+    // Next: replace with a valid gzip stream of different domains; recovery must still fail.
+    std::fs::remove_file(&plain_raw).unwrap();
+    std::fs::write(&plain_gz, gzip(b"tampered-gz.example\n")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("failed rebuild on tampered gzip blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("hash-plain")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    assert_eq!(runs(&c, "hash-plain").await, 1);
+
+    // Restoring the genuine bytes lets the retry succeed and restores the authentic rules.
+    std::fs::write(&plain_gz, &original_gz).unwrap();
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("recovered plain rebuild", || async {
+        runs(&c, "hash-plain").await == 2
+            && newest_run(&c, "hash-plain").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("hash-plain")
+    })
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    let mut keys = open_keys(&c, "hash-plain");
+    keys.sort_unstable();
+    assert_eq!(keys, ["dns:example.good1", "dns:example.good2"]);
+
+    // 2. MISP warninglist feed: neither valid tampered JSON nor malformed tampered JSON may be
+    //    swallowed by `parse_misp`'s InvalidData handling.
+    create_feed(
+        &c,
+        json!({"id": "hash-misp", "name": "Hash MISP", "provider": "manual", "format": "misp-warninglist"}),
+    )
+    .await;
+    let genuine_misp = r#"{"name":"m","type":"hostname","list":["good.example"]}"#;
+    save_and_run(&c, "hash-misp", 1, genuine_misp.to_string()).await;
+    let misp_blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'hash-misp' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let misp_gz = picket_core::blobs::gz_path(&c.state.data_dir, &misp_blob).unwrap();
+    let original_misp_gz = std::fs::read(&misp_gz).unwrap();
+
+    let view = testkit::view(&c.state, "hash-misp").unwrap();
+    let misp_dir = view.dir;
+    for seg in &view.segs {
+        std::fs::remove_file(seg.path()).unwrap();
+    }
+    drop(view);
+
+    // 2a. Valid MISP JSON with tampered entry: digest mismatch must not be swallowed.
+    std::fs::write(
+        &misp_gz,
+        gzip(br#"{"name":"m","type":"hostname","list":["tampered.example"]}"#),
+    )
+    .unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(c.state.entries.registry().mark_damaged(misp_dir, "test missing misp base"));
+    wait_until("failed rebuild on tampered valid MISP blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("hash-misp")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(misp_dir));
+    assert_eq!(runs(&c, "hash-misp").await, 1);
+
+    // 2b. Invalid/truncated JSON in tampered gzip: parser stops before EOF, drain still catches mismatch.
+    std::fs::write(&misp_gz, gzip(b"{not valid json")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("failed rebuild on tampered malformed MISP blob", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("hash-misp")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(misp_dir));
+    assert_eq!(runs(&c, "hash-misp").await, 1);
+
+    // Restoring genuine MISP bytes lets recovery succeed cleanly.
+    std::fs::write(&misp_gz, &original_misp_gz).unwrap();
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("recovered MISP rebuild", || async {
+        runs(&c, "hash-misp").await == 2
+            && newest_run(&c, "hash-misp").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("hash-misp")
+    })
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(misp_dir));
+    assert_eq!(open_keys(&c, "hash-misp"), ["dns:example.good"]);
+}

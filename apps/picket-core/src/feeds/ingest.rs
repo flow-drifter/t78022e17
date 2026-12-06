@@ -313,6 +313,8 @@ enum ParseFailed {
     /// The file itself: it is gone, its bytes are lost or damaged, or it is not a document of
     /// its format.
     File(String),
+    /// The decoded bytes did not match the blob's expected BLAKE3 digest.
+    DigestMismatch(String),
     /// A failure of the moment: a read that failed for another reason, or the staging of the
     /// file's rules.
     Other(String),
@@ -322,7 +324,12 @@ impl ParseFailed {
     fn read(e: &std::io::Error) -> Self {
         use std::io::ErrorKind::{InvalidData, InvalidInput};
         let msg = format!("cannot read the file: {e}");
-        if crate::store::io_lost(e) || matches!(e.kind(), InvalidData | InvalidInput) {
+        if e.get_ref()
+            .and_then(|r| r.downcast_ref::<crate::blobs::DigestMismatch>())
+            .is_some()
+        {
+            Self::DigestMismatch(msg)
+        } else if crate::store::io_lost(e) || matches!(e.kind(), InvalidData | InvalidInput) {
             Self::File(msg)
         } else {
             Self::Other(msg)
@@ -363,6 +370,23 @@ pub(super) struct Parsed {
     pub(super) misp_type: Option<String>,
 }
 
+/// Digest and underlying blob-read state observed across every parser pass over a blob.
+#[derive(Default)]
+struct ReadAudit {
+    verified: bool,
+    mismatch: Option<String>,
+    io_err: Option<ParseFailed>,
+}
+
+impl ReadAudit {
+    fn take_err(&mut self) -> Option<ParseFailed> {
+        if let Some(msg) = self.mismatch.take() {
+            return Some(ParseFailed::DigestMismatch(msg));
+        }
+        self.io_err.take()
+    }
+}
+
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
 /// which ends a parse step after [`STEP_BYTES`]. The bounded channel makes the parser wait
 /// while the job is between steps.
@@ -370,19 +394,40 @@ struct Progress {
     inner: crate::blobs::Text,
     tx: tokio::sync::mpsc::Sender<Msg>,
     unreported: u64,
+    audit: std::rc::Rc<std::cell::RefCell<ReadAudit>>,
 }
 
 impl std::io::Read for Progress {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = std::io::Read::read(&mut self.inner, buf)?;
-        self.unreported += n as u64;
-        if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
-            let bytes = std::mem::take(&mut self.unreported);
-            self.tx
-                .blocking_send(Msg::Progress(bytes))
-                .map_err(|_| std::io::Error::other("the ingest stopped"))?;
+        match std::io::Read::read(&mut self.inner, buf) {
+            Ok(n) => {
+                self.unreported += n as u64;
+                if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
+                    let bytes = std::mem::take(&mut self.unreported);
+                    self.tx
+                        .blocking_send(Msg::Progress(bytes))
+                        .map_err(|_| std::io::Error::other("the ingest stopped"))?;
+                }
+                if n == 0 && self.inner.is_verified() {
+                    self.audit.borrow_mut().verified = true;
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                let mut audit = self.audit.borrow_mut();
+                if e.get_ref()
+                    .and_then(|r| r.downcast_ref::<crate::blobs::DigestMismatch>())
+                    .is_some()
+                {
+                    audit
+                        .mismatch
+                        .get_or_insert_with(|| format!("cannot read the file: {e}"));
+                } else if audit.io_err.is_none() {
+                    audit.io_err = Some(ParseFailed::read(&e));
+                }
+                Err(e)
+            }
         }
-        Ok(n)
     }
 }
 
@@ -435,21 +480,24 @@ fn parse_thread(
     let mut counts: PolicyCounts = BTreeMap::new();
     let mut drops_seen = 0usize;
     let mut failed: Option<String> = None;
+    let audit = std::rc::Rc::new(std::cell::RefCell::new(ReadAudit::default()));
     // Every pass over the file goes through `Progress`, so each parse step stays bounded by the
     // bytes it reads (core.md §3 preemption by splitting), the MISP metadata passes included.
     let open = || -> std::io::Result<std::io::BufReader<Progress>> {
+        audit.borrow_mut().verified = false;
         Ok(std::io::BufReader::with_capacity(
             64 * 1024,
             Progress {
                 inner: crate::blobs::open_text(data_dir, blob)?,
                 tx: tx.clone(),
                 unreported: 0,
+                audit: std::rc::Rc::clone(&audit),
             },
         ))
     };
     // Notices are about rules kept: counted here, past the mode and the rule policy.
     let mut kept = picket_rules::formats::ParseStats::default();
-    let mut stats = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
+    let parse_res = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
         if failed.is_some() {
             return;
         }
@@ -496,8 +544,21 @@ fn parse_thread(
         if let Err(err) = stage.push(&staged) {
             failed = Some(format!("cannot stage the file's rules: {err}"));
         }
-    })
-    .map_err(|e| ParseFailed::read(&e))?;
+    });
+    if let Some(err) = audit.borrow_mut().take_err() {
+        return Err(err);
+    }
+    let mut stats = parse_res.map_err(|e| ParseFailed::read(&e))?;
+    // A parser that stopped before EOF (such as MISP JSON syntax failure on pass 1) never gave
+    // `blobs::Text` a chance to verify the full decoded stream: drain once through `Progress`
+    // before accepting the parse result.
+    if !audit.borrow().verified {
+        let drain_res = open().and_then(|mut r| std::io::copy(&mut r, &mut std::io::sink()));
+        if let Some(err) = audit.borrow_mut().take_err() {
+            return Err(err);
+        }
+        drain_res.map_err(|e| ParseFailed::read(&e))?;
+    }
     stats.notices = kept.notices;
     stats.notice_samples = kept.notice_samples;
     if let Some(e) = failed {
@@ -524,6 +585,9 @@ fn parse_thread(
                 })
             })
         });
+        if let Some(err) = audit.borrow_mut().take_err() {
+            return Err(err);
+        }
         if let Some(e) = stage_err {
             return Err(format!("cannot stage the file's dates: {e}").into());
         }
@@ -1911,7 +1975,7 @@ pub(super) async fn parse_step(parser: &mut Parser) -> Result<Option<Parsed>> {
             Some(Msg::Done(r)) => {
                 return (*r).map(Some).map_err(|e| match e {
                     ParseFailed::File(msg) => anyhow::Error::new(Unreadable(msg)),
-                    ParseFailed::Other(msg) => anyhow!(msg),
+                    ParseFailed::DigestMismatch(msg) | ParseFailed::Other(msg) => anyhow!(msg),
                 });
             }
             None => return Err(anyhow!("the parser stopped")),

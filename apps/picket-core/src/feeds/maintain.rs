@@ -110,6 +110,7 @@ impl Maintain {
 struct Scrubbing {
     dir: u64,
     feed: String,
+    closed: bool,
     file: String,
     want: [u8; 32],
     /// The segment being read: damage counts while it is still the store's.
@@ -434,15 +435,22 @@ async fn publish(cx: &MaintainCx, work: Box<Work>, meta: SegMeta) -> Result<()> 
 }
 
 /// One of the files `segs` of store `dir` is lost or failed a check: the store is marked
-/// damaged, which starts its rebuild, when those are still its files.
-fn damaged(cx: &MaintainCx, dir: u64, feed: &str, segs: &[Arc<Segment>], e: &crate::store::StoreError) {
-    if cx
-        .stores
-        .entries
-        .registry()
-        .found_damage_in(dir, segs, &e.to_string())
-    {
-        tracing::error!(feed = %feed, error = %e, "a feed store file is damaged; the feed is rebuilt");
+/// damaged, which starts its rebuild (for a live store), when those are still its files.
+fn damaged(
+    cx: &MaintainCx,
+    dir: u64,
+    feed: &str,
+    closed: bool,
+    segs: &[Arc<Segment>],
+    e: &crate::store::StoreError,
+) {
+    let reg = cx.stores.entries.registry();
+    if reg.found_damage_in(dir, segs, &e.to_string()) {
+        if closed || reg.view(dir).is_some_and(|v| v.closed_run.is_some()) {
+            tracing::error!(feed = %feed, error = %e, "a retained closed feed store file is damaged; it is not rebuilt");
+        } else {
+            tracing::error!(feed = %feed, error = %e, "a feed store file is damaged; the feed is rebuilt");
+        }
     }
 }
 
@@ -456,7 +464,15 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
         Some(w) => w,
         None => {
             let before = now.saturating_sub(crate::util::sat_i64(SCRUB_EVERY.as_secs()));
-            let Some((dir, row)) = cx.db.write(move |c| control::scrub_next(c, now, before)).await? else {
+            // Stores already marked damaged in memory wait for a rebuild (or stay damaged while
+            // retained closed for history); do not stop the scrub at them while their row still
+            // has `damaged IS NULL`.
+            let skip = reg.damaged();
+            let Some((dir, row)) = cx
+                .db
+                .write(move |c| control::scrub_next(c, now, before, &skip))
+                .await?
+            else {
                 return Ok(false);
             };
             // The file as the store's view holds it; a store that changed since the row was
@@ -470,6 +486,7 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
             Box::new(Scrubbing {
                 dir,
                 feed: view.feed_id.clone(),
+                closed: view.closed_run.is_some(),
                 file: row.file,
                 want: row.blake3,
                 seg: seg.clone(),
@@ -496,7 +513,32 @@ async fn scrub_step(cx: &MaintainCx) -> Result<bool> {
                 .write(move |c| control::scrubbed(c, dir, &file, now))
                 .await?;
         }
-        Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, std::slice::from_ref(&work.seg), &e),
+        Err(e) if e.is_damage() => {
+            damaged(
+                cx,
+                work.dir,
+                &work.feed,
+                work.closed,
+                std::slice::from_ref(&work.seg),
+                &e,
+            );
+            // A closed store is never rebuilt, so persist its damage mark immediately in SQLite
+            // so future scrubs, backups and restarts skip it.
+            let dir = work.dir;
+            let closed = work.closed || reg.view(dir).is_some_and(|v| v.closed_run.is_some());
+            if closed && reg.is_damaged(dir) {
+                let why = reg.damage(dir).unwrap_or_else(|| e.to_string());
+                let reg2 = reg.clone();
+                cx.db
+                    .write(move |c| {
+                        if reg2.is_damaged(dir) {
+                            control::set_closed_damaged(c, dir, &why)?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+            }
+        }
         Err(e) => {
             // A failure of the moment says nothing about the file: it is read again later,
             // and the segments that wait behind it are not held up.
@@ -633,7 +675,7 @@ pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
         Ok(None) => slot.put(work),
         Ok(Some(meta)) => publish(cx, work, meta).await?,
         // A damaged file: the store waits for its rebuild and is passed over from here on.
-        Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, &work.old, &e),
+        Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, false, &work.old, &e),
         Err(e) => return Err(anyhow::Error::new(e).context(format!("the store of feed {}", work.feed))),
     }
     Ok(true)

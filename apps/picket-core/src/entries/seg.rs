@@ -344,7 +344,11 @@ pub(crate) fn ts_us(us: i64) -> String {
 
 fn fail_view(reg: &Registry, report_damage: bool, v: &FeedView, e: StoreError) -> Error {
     if report_damage && e.is_damage() && reg.found_damage(v, &e.to_string()) {
-        tracing::error!(feed = %v.feed_id, error = %e, "a feed store file is damaged; the feed is rebuilt");
+        if v.closed_run.is_some() {
+            tracing::error!(feed = %v.feed_id, error = %e, "a retained closed feed store file is damaged; it is not rebuilt");
+        } else {
+            tracing::error!(feed = %v.feed_id, error = %e, "a feed store file is damaged; the feed is rebuilt");
+        }
     }
     Error::Store(anyhow::Error::new(e).context(format!("the store of feed {}", v.feed_id)))
 }

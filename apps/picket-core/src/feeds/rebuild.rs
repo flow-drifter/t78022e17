@@ -74,6 +74,49 @@ pub fn request(state: &SharedState) -> bool {
     any
 }
 
+/// Persists the `feed_store.damaged` mark for any closed store currently marked damaged in memory.
+/// Closed stores are retained only for historical reads and are never rebuilt, so no rebuild setup
+/// will write their mark; recording it in SQLite ensures scrubs, restarts and backups skip them.
+async fn persist_closed_damage(state: &SharedState, persisted: &mut HashMap<u64, u64>) {
+    let reg = state.entries.registry();
+    let current = reg.damaged();
+    persisted.retain(|dir, _| current.contains(dir));
+    let pending: Vec<(u64, u64, String)> = current
+        .into_iter()
+        .filter_map(|dir| {
+            let marks = reg.damage_mark_count(dir);
+            if persisted.get(&dir) == Some(&marks) {
+                return None;
+            }
+            let view = reg.view(dir)?;
+            view.closed_run?;
+            Some((dir, marks, reg.damage(dir)?))
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let done: Vec<(u64, u64)> = pending.iter().map(|(dir, marks, _)| (*dir, *marks)).collect();
+    let reg = reg.clone();
+    match state
+        .db
+        .write(move |c| {
+            for (dir, _, why) in pending {
+                if reg.is_damaged(dir) {
+                    control::set_closed_damaged(c, dir, &why)?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    {
+        Ok(()) => persisted.extend(done),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "cannot record a damaged closed feed store");
+        }
+    }
+}
+
 /// Starts the task that rebuilds damaged stores: at start (a store that did not load, or whose
 /// rebuild a stop interrupted), whenever a reader finds damage, and again after [`RETRY`] while
 /// a store is still damaged.
@@ -83,7 +126,9 @@ pub fn spawn_watch(state: &SharedState) {
     state.entries.registry().on_damage(move || hook.notify_one());
     let s = state.clone();
     tokio::spawn(async move {
+        let mut persisted = HashMap::new();
         loop {
+            persist_closed_damage(&s, &mut persisted).await;
             let waiting = request(&s);
             tokio::select! {
                 () = s.shutdown.cancelled() => return,
@@ -967,8 +1012,7 @@ impl RebuildJob {
                         .view(dir)
                         .map(|v| v.segs.iter().map(|s| file_name(s)).collect())
                         .unwrap_or_default();
-                    reg.install(row.view(seg.into_iter().collect()));
-                    reg.clear_damaged(dir);
+                    reg.install_repaired(row.view(seg.into_iter().collect()));
                     for file in old.iter().filter(|f| !had_open.contains(f)) {
                         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
                         let _ = reg.fs().unlink(&reg.feed_dir(dir).join(file));
@@ -1053,8 +1097,9 @@ impl RebuildJob {
                             "a kept download cannot be read; the rebuild goes on without it");
                         self.phase = Phase::Next;
                     }
-                    // A failure of the moment says nothing about the download: a rebuild that
-                    // went on without it would publish a feed without what it lists.
+                    // A digest mismatch or a failure of the moment fails the rebuild without
+                    // publishing: neither tampered rules nor a partial recovery is accepted, and
+                    // the feed stays visibly damaged.
                     Err(e) => return Err(e.context("the replay of a kept download failed")),
                 }
                 Ok(Step::More)

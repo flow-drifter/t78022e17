@@ -130,33 +130,98 @@ pub fn has_text(data_dir: &Path, b3: &str) -> bool {
     try_has_text(data_dir, b3).unwrap_or(false)
 }
 
-/// The text of a feed file being read ([`open_text`]).
-pub enum Text {
+/// Error attached to an `io::Error` (`ErrorKind::InvalidData`) when a blob's decoded bytes do not
+/// match its expected BLAKE3 object id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestMismatch {
+    pub expected: String,
+    pub actual: String,
+}
+
+impl std::fmt::Display for DigestMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "blob {} fails its hash check", self.expected)
+    }
+}
+
+impl std::error::Error for DigestMismatch {}
+
+enum TextKind {
     Gz(Box<flate2::read::GzDecoder<std::io::BufReader<std::fs::File>>>),
     Plain(std::fs::File),
 }
 
+/// The text of a feed file being read ([`open_text`]).
+///
+/// Hashes decoded bytes as they are read and verifies their BLAKE3 digest against the expected
+/// object id at EOF.
+pub struct Text {
+    kind: TextKind,
+    expected: String,
+    hasher: blake3::Hasher,
+    verified: bool,
+}
+
+impl Text {
+    fn new(kind: TextKind, expected: &str) -> Self {
+        Self {
+            kind,
+            expected: expected.to_string(),
+            hasher: blake3::Hasher::new(),
+            verified: false,
+        }
+    }
+
+    /// True once the reader has reached EOF and its decoded bytes matched the expected digest.
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+}
+
 impl std::io::Read for Text {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Text::Gz(r) => r.read(buf),
-            Text::Plain(r) => r.read(buf),
+        if buf.is_empty() {
+            return Ok(0);
         }
+        let n = match &mut self.kind {
+            TextKind::Gz(r) => r.read(buf)?,
+            TextKind::Plain(r) => r.read(buf)?,
+        };
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            return Ok(n);
+        }
+        if !self.verified {
+            let hash = self.hasher.finalize();
+            let actual = hash.to_hex();
+            if actual.as_str() != self.expected {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    DigestMismatch {
+                        expected: self.expected.clone(),
+                        actual: actual.to_string(),
+                    },
+                ));
+            }
+            self.verified = true;
+        }
+        Ok(0)
     }
 }
 
 /// Opens feed file `b3` for reading its text (module docs).
 pub fn open_text(data_dir: &Path, b3: &str) -> std::io::Result<Text> {
     let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
-    match std::fs::File::open(&gz) {
-        Ok(f) => Ok(Text::Gz(Box::new(flate2::read::GzDecoder::new(
+    let kind = match std::fs::File::open(&gz) {
+        Ok(f) => TextKind::Gz(Box::new(flate2::read::GzDecoder::new(
             std::io::BufReader::with_capacity(64 * 1024, f),
-        )))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Text::Plain(std::fs::File::open(
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(std::fs::File::open(
             path(data_dir, b3).map_err(std::io::Error::other)?,
-        )?)),
-        Err(e) => Err(e),
-    }
+        )?),
+        Err(e) => return Err(e),
+    };
+    Ok(Text::new(kind, b3))
 }
 
 /// Removes both forms of blob `b3` (its row is gone).
@@ -519,10 +584,14 @@ pub fn read(tx: &rusqlite::Connection, data_dir: &Path, b3: &str) -> Result<Opti
         }
         Err(e) => return Err(e.into()),
     };
-    if picket_api::ids::object_id(&bytes) != b3 {
+    let actual = picket_api::ids::object_id(&bytes);
+    if actual != b3 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("blob {b3} fails its hash check"),
+            DigestMismatch {
+                expected: b3.to_string(),
+                actual,
+            },
         )
         .into());
     }
@@ -669,6 +738,57 @@ mod tests {
             try_has_text(d.path(), &b3).is_err(),
             "symlink loop must surface as Err rather than pretending the blob is absent"
         );
+    }
+
+    #[test]
+    fn open_text_rejects_mismatched_plain_and_gzip_digests() {
+        use std::io::{Read, Write};
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+
+        // Plain blob: valid read verifies digest, modified plain bytes fail with DigestMismatch.
+        let plain_id = put(&tx, d.path(), kind::BUNDLE, b"good.example\n").unwrap();
+        let mut ok_reader = open_text(d.path(), &plain_id).unwrap();
+        assert_eq!(ok_reader.read(&mut []).unwrap(), 0);
+        assert!(!ok_reader.is_verified());
+        let mut buf = String::new();
+        ok_reader.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "good.example\n");
+        assert!(ok_reader.is_verified());
+
+        std::fs::write(path(d.path(), &plain_id).unwrap(), b"evil.example\n").unwrap();
+        let mut bad_plain = open_text(d.path(), &plain_id).unwrap();
+        let mut out = String::new();
+        let err = bad_plain.read_to_string(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mismatch = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DigestMismatch>())
+            .expect("expected DigestMismatch");
+        assert_eq!(mismatch.expected, plain_id);
+        assert_eq!(mismatch.actual, picket_api::ids::object_id(b"evil.example\n"));
+        assert!(!bad_plain.is_verified());
+
+        // Gzip blob: valid gzip stream of different bytes fails with DigestMismatch.
+        let gz_id = put(&tx, d.path(), kind::DOWNLOAD, b"good.example\n").unwrap();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"evil.example\n").unwrap();
+        std::fs::write(gz_path(d.path(), &gz_id).unwrap(), enc.finish().unwrap()).unwrap();
+        let mut bad_gz = open_text(d.path(), &gz_id).unwrap();
+        let mut out = String::new();
+        let err = bad_gz.read_to_string(&mut out).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mismatch = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<DigestMismatch>())
+            .expect("expected DigestMismatch");
+        assert_eq!(mismatch.expected, gz_id);
+        assert_eq!(mismatch.actual, picket_api::ids::object_id(b"evil.example\n"));
+        assert!(!bad_gz.is_verified());
     }
 }
 

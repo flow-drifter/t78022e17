@@ -70,6 +70,11 @@ pub fn close_views(c: &rusqlite::Connection, reg: &crate::store::feed::Registry)
         if row.closed_run.is_none() {
             continue;
         }
+        if row.damaged.is_none()
+            && let Some(why) = reg.damage(row.dir)
+        {
+            control::set_closed_damaged(c, row.dir, &why)?;
+        }
         match reg.view(row.dir) {
             Some(cur) if cur.closed_run.is_none() => {
                 reg.install(row.view(cur.segs.clone()));

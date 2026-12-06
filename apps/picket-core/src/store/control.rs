@@ -353,26 +353,36 @@ fn insert_segment(c: &Connection, dir: u64, position: i64, s: &SegRow) -> Result
 }
 
 /// The segment a scrub reads next: the one checked longest ago, when that was before `before`
-/// (seconds), of a store that is not waiting for a rebuild. A segment written since the last
-/// call is new to the scrub: it counts as whole at `now` (it was synced and read back when it
-/// was published), so every time in `checked_at` is the caller's clock's.
-pub fn scrub_next(c: &Connection, now: i64, before: i64) -> Result<Option<(u64, SegRow)>> {
+/// (seconds), of a store that is not marked damaged (by its row, or by `skip`, the stores marked
+/// in memory whose row may not say so yet). A segment written since the last call is new to the
+/// scrub: it counts as whole at `now` (it was synced and read back when it was published), so
+/// every time in `checked_at` is the caller's clock's.
+pub fn scrub_next(c: &Connection, now: i64, before: i64, skip: &[u64]) -> Result<Option<(u64, SegRow)>> {
     c.execute(
         "UPDATE feed_segments SET checked_at = ?1 WHERE checked_at = 0",
         [now.max(1)],
     )?;
-    let found: Option<(i64, String)> = c
-        .query_row(
+    let found = {
+        let mut st = c.prepare_cached(
             "SELECT s.dir, s.file FROM feed_segments s JOIN feed_store f ON f.dir = s.dir
-             WHERE s.checked_at < ?1 AND f.damaged IS NULL ORDER BY s.checked_at, s.dir, s.position LIMIT 1",
-            [before],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+             WHERE s.checked_at < ?1 AND f.damaged IS NULL ORDER BY s.checked_at, s.dir, s.position",
+        )?;
+        let mut rows = st.query([before])?;
+        let mut picked = None;
+        while let Some(r) = rows.next()? {
+            let dir = nat(r.get(0)?)?;
+            if skip.contains(&dir) {
+                continue;
+            }
+            let file: String = r.get(1)?;
+            picked = Some((dir, file));
+            break;
+        }
+        picked
+    };
     let Some((dir, file)) = found else {
         return Ok(None);
     };
-    let dir = nat(dir)?;
     Ok(segments(c, dir)?
         .into_iter()
         .find(|s| s.file == file)
@@ -579,6 +589,17 @@ pub fn set_damaged(c: &Connection, dir: u64, why: Option<&str>) -> Result<()> {
         params![int(dir)?, why],
     )?;
     Ok(())
+}
+
+/// Persists `why` on a closed store whose `damaged` column is still unset. Returns `true` when
+/// the row was updated. Closed stores are retained only for history and are never rebuilt, so no
+/// rebuild setup will write their mark.
+pub fn set_closed_damaged(c: &Connection, dir: u64, why: &str) -> Result<bool> {
+    let n = c.execute(
+        "UPDATE feed_store SET damaged = ?2 WHERE dir = ?1 AND closed_run IS NOT NULL AND damaged IS NULL",
+        params![int(dir)?, why],
+    )?;
+    Ok(n > 0)
 }
 
 // --- files -----------------------------------------------------------------------------------
@@ -971,12 +992,69 @@ pub(crate) mod tests {
         publish_run(&c, dir, 0, Some(&seg), &head(4, 1)).unwrap();
         // Whatever the wall clock says, the times are the caller's: seen at 1000, due a week
         // (here: 500) on.
-        assert_eq!(scrub_next(&c, 1000, 500).unwrap(), None);
-        assert_eq!(scrub_next(&c, 1400, 900).unwrap(), None);
-        let due = scrub_next(&c, 1600, 1100).unwrap().unwrap();
+        assert_eq!(scrub_next(&c, 1000, 500, &[]).unwrap(), None);
+        assert_eq!(scrub_next(&c, 1400, 900, &[]).unwrap(), None);
+        let due = scrub_next(&c, 1600, 1100, &[]).unwrap().unwrap();
         assert_eq!((due.0, due.1.file.as_str()), (dir, "10-b.seg"));
         scrubbed(&c, dir, "10-b.seg", 1600).unwrap();
-        assert_eq!(scrub_next(&c, 1700, 1200).unwrap(), None);
+        assert_eq!(scrub_next(&c, 1700, 1200, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn scrub_next_skips_in_memory_damaged_stores_and_persists_closed_damage_only() {
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+        let c = db();
+        let closed_dir = ensure_store(&c, "deleted").unwrap().dir;
+        let closed_seg = placed(
+            &reg,
+            closed_dir,
+            "10-b.seg",
+            SegKind::Base,
+            4,
+            vec![name(1, "a.example", 4)],
+        );
+        publish_run(&c, closed_dir, 0, Some(&closed_seg), &head(4, 1)).unwrap();
+        close_store(&c, "deleted", 5).unwrap();
+
+        let live_dir = ensure_store(&c, "healthy").unwrap().dir;
+        let live_seg = placed(
+            &reg,
+            live_dir,
+            "11-b.seg",
+            SegKind::Base,
+            6,
+            vec![name(2, "b.example", 6)],
+        );
+        publish_run(&c, live_dir, 0, Some(&live_seg), &head(6, 1)).unwrap();
+
+        // Both become due at the same timestamp; `closed_dir` has the smaller dir and sorts first.
+        assert_eq!(scrub_next(&c, 1000, 500, &[]).unwrap(), None);
+        assert_eq!(
+            scrub_next(&c, 1600, 1100, &[]).unwrap().map(|(d, s)| (d, s.file)),
+            Some((closed_dir, "10-b.seg".into()))
+        );
+        // Skipping `closed_dir` (marked damaged in memory before SQLite is updated) advances to `live_dir`.
+        assert_eq!(
+            scrub_next(&c, 1600, 1100, &[closed_dir])
+                .unwrap()
+                .map(|(d, s)| (d, s.file)),
+            Some((live_dir, "11-b.seg".into()))
+        );
+        // `set_closed_damaged` only updates closed stores and preserves the first reason.
+        assert!(!set_closed_damaged(&c, live_dir, "live must stay unset").unwrap());
+        assert_eq!(store(&c, live_dir).unwrap().unwrap().damaged, None);
+        assert!(set_closed_damaged(&c, closed_dir, "first reason").unwrap());
+        assert!(!set_closed_damaged(&c, closed_dir, "second reason").unwrap());
+        assert_eq!(
+            store(&c, closed_dir).unwrap().unwrap().damaged.as_deref(),
+            Some("first reason")
+        );
+        // Once persisted in SQLite, even an empty skip list advances past `closed_dir`.
+        assert_eq!(
+            scrub_next(&c, 1600, 1100, &[]).unwrap().map(|(d, s)| (d, s.file)),
+            Some((live_dir, "11-b.seg".into()))
+        );
     }
 
     #[test]

@@ -1349,3 +1349,153 @@ async fn a_rebuild_that_could_not_read_for_the_moment_loses_nothing() {
         assert_eq!(open(&seen(&s).await), open(&before), "read {n}");
     }
 }
+
+/// #135 item 81: a damaged retained closed store (kept for historical bundle versions) must not
+/// starve feed-segment scrubbing of healthy stores. Both in-memory damage marks and persisted
+/// `feed_store.damaged` let the scrubber advance to healthy stores in the same pass and across
+/// restarts.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scrub_keeps_moving_past_a_damaged_retained_closed_store() {
+    const HEALTHY: &str = "healthy";
+    const KEEP_BUNDLE: &str = "keep";
+
+    let time = ManualTime::new();
+    let s = fresh(Some(time.clone())).await;
+    create_feed(
+        &s.c,
+        json!({"id": HEALTHY, "name": "Healthy", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        KEEP_BUNDLE,
+        json!({"id": KEEP_BUNDLE, "name": "keep", "feeds": [{"feed": FEED}]}),
+    )
+    .await;
+
+    save(&s.c, FEED, &names("a", 0..2000)).await;
+    save(&s.c, HEALTHY, &names("h", 0..500)).await;
+    // Build the bundle so `FEED`'s closed store stays retained for history after deletion.
+    common::bundles::build(&s.c, KEEP_BUNDLE).await.unwrap();
+
+    let closed_dir = s.c.state.entries.registry().live(FEED).unwrap().dir;
+    let healthy_dir = s.c.state.entries.registry().live(HEALTHY).unwrap().dir;
+    assert!(closed_dir < healthy_dir, "closed store sorts before healthy store");
+
+    // Seed initial scrub timestamps via one retention pass.
+    retention_pass(&s.c).await.unwrap();
+    let checked_for = |c: &Core, dir: u64| {
+        let state = c.state.clone();
+        async move {
+            state
+                .db
+                .read(move |db| {
+                    Ok::<_, anyhow::Error>(db.query_row(
+                        "SELECT checked_at FROM feed_segments WHERE dir = ?1",
+                        [i64::try_from(dir).unwrap()],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let initial_healthy = checked_for(&s.c, healthy_dir).await;
+    assert_eq!(initial_healthy, s.c.state.clock.now().as_second());
+
+    // Detach `FEED` from `KEEP_BUNDLE` (its built version still pins `FEED`'s run), then delete
+    // `FEED` so its store closes and remains retained for history.
+    common::bundles::put_entity(
+        &s.c,
+        "bundles",
+        KEEP_BUNDLE,
+        json!({"id": KEEP_BUNDLE, "name": "keep", "feeds": [{"feed": HEALTHY}]}),
+    )
+    .await;
+    let r = ui(&s.c, Method::DELETE, &format!("/feeds/{FEED}")).send().await.unwrap();
+    assert!(r.status().is_success(), "delete feed: {}", r.status());
+    wait("the purge", || async {
+        !s.c.state.feeds.is_busy(FEED) && common::wait::is_idle(&s.c.state)
+    })
+    .await;
+    let closed_view = s.c.state.entries.registry().view(closed_dir).unwrap();
+    assert!(closed_view.closed_run.is_some(), "closed store must be retained");
+    let closed_path = closed_view.segs[0].path().to_path_buf();
+    drop(closed_view);
+
+    // Corrupt a data block of the closed store's segment in place (header/trailer remain intact).
+    let mut bytes = s.mem.read(&closed_path).unwrap();
+    let at = bytes.len() / 3;
+    for b in &mut bytes[at..at + 16] {
+        *b ^= 0xff;
+    }
+    s.mem.overwrite(&closed_path, &bytes);
+
+    // Advance past SCRUB_EVERY: the closed store sorts first (`closed_dir < healthy_dir`), fails
+    // its scrub, is marked damaged in memory and SQLite, and the SAME pass still scrubs `HEALTHY`.
+    time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
+    let expected_scrub = s.c.state.clock.now().as_second();
+    assert!(expected_scrub > initial_healthy);
+    retention_pass(&s.c).await.unwrap();
+
+    assert!(
+        s.c.state.entries.registry().is_damaged(closed_dir),
+        "damaged closed store must be marked damaged in memory"
+    );
+    let closed_row = s
+        .c
+        .state
+        .db
+        .read(move |db| control::store(db, closed_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        closed_row.damaged.is_some(),
+        "damaged closed store must persist feed_store.damaged in SQLite"
+    );
+    assert_eq!(
+        checked_for(&s.c, healthy_dir).await,
+        expected_scrub,
+        "healthy store must still be scrubbed after damaged closed store"
+    );
+
+    // Also verify a pre-marked in-memory damaged closed store whose SQLite row still has
+    // `damaged IS NULL` (e.g. reader found damage before async persistence ran) does not block
+    // scrubbing of `HEALTHY`, and `spawn_watch` persists the closed mark.
+    s.c.state
+        .db
+        .write(move |db| control::set_damaged(db, closed_dir, None))
+        .await
+        .unwrap();
+    time.step_wall(jiff::SignedDuration::from_hours(8 * 24));
+    let next_scrub = s.c.state.clock.now().as_second();
+    retention_pass(&s.c).await.unwrap();
+    assert_eq!(
+        checked_for(&s.c, healthy_dir).await,
+        next_scrub,
+        "healthy store must still be scrubbed when closed store is only marked damaged in memory"
+    );
+
+    // Simulate a reader marking a closed store damaged via `found_damage` (firing `on_damage`):
+    // `rebuild::spawn_watch` must persist `feed_store.damaged` even without a scrub step.
+    s.c.state.entries.registry().clear_damaged(closed_dir);
+    let closed_view = s.c.state.entries.registry().view(closed_dir).unwrap();
+    assert!(
+        s.c.state
+            .entries
+            .registry()
+            .found_damage(&closed_view, "reader found closed store damage")
+    );
+    drop(closed_view);
+    wait("closed store damage persisted by watcher", || async {
+        s.c.state
+            .db
+            .read(move |db| control::store(db, closed_dir))
+            .await
+            .unwrap()
+            .is_some_and(|r| r.damaged.is_some())
+    })
+    .await;
+}
