@@ -142,12 +142,98 @@ check_valid_utf8() { # captured manifest
 	return 2
 }
 
-# Returns 0 if `path` is a readable regular non-symlink file, 1 if structurally invalid
-# (symlink, missing, or non-regular), or 2 if the regular file exists but is unreadable.
+# Classifies `parent/child` into:
+#   0 = proven to be a real non-symlink entry of `want-type` ("dir" or "file")
+#   1 = proven absent or proven to be a different file type (e.g. symlink, fifo, wrong type)
+#   2 = inconclusive (lookup/stat/permission/enumeration/tool error)
+# Never treats an unsearchable/unreadable parent (`EACCES`) or failed `stat` as proven absence.
+inspect_child_entry() { # parent child want-type
+	ice_parent="$1"; ice_child="$2"; ice_want="$3"
+	if [ "$ice_parent" = "/" ]; then
+		ice_path="/$ice_child"
+	else
+		ice_path="$ice_parent/$ice_child"
+	fi
+	ice_rc=0
+	ice_type=$(LC_ALL=C stat -c '%F' -- "$ice_path" 2>/dev/null) || ice_rc=$?
+	if [ "$ice_rc" -eq 0 ]; then
+		case "$ice_want:$ice_type" in
+		"dir:directory") return 0 ;;
+		"file:regular file" | "file:regular empty file") return 0 ;;
+		"dir:regular file" | "dir:regular empty file" | \
+		"file:directory" | \
+		*":symbolic link" | *":fifo" | *":socket" | \
+		*":block special file" | *":character special file")
+			return 1
+			;;
+		*) return 2 ;;
+		esac
+	fi
+	if ! list_safe_dir_entries "$ice_parent" '*'; then
+		return 2
+	fi
+	if has_line "${nl}${listed_entries}" "$ice_child"; then
+		return 2
+	fi
+	[ -r "$ice_parent" ] && [ -x "$ice_parent" ] || return 2
+	[ ! -e "$ice_path" ] && [ ! -L "$ice_path" ] || return 2
+	return 1
+}
+
+# 3-way wrapper around `inspect_child_entry` for an arbitrary path `path`.
+inspect_path_entry() { # path want-type
+	ipe_raw="$1"; ipe_want="$2"
+	strip_path_suffixes_to "$ipe_raw"
+	ipe_p="$stripped_path"
+	case "$ipe_p" in
+	"" | "." | ".." | "/" | */..)
+		ipe_rc=0
+		ipe_type=$(LC_ALL=C stat -c '%F' -- "${ipe_p:-.}" 2>/dev/null) || ipe_rc=$?
+		if [ "$ipe_rc" -eq 0 ]; then
+			case "$ipe_want:$ipe_type" in
+			"dir:directory") return 0 ;;
+			"file:regular file" | "file:regular empty file") return 0 ;;
+			"dir:regular file" | "dir:regular empty file" | \
+			"file:directory" | \
+			*":symbolic link" | *":fifo" | *":socket" | \
+			*":block special file" | *":character special file")
+				return 1
+				;;
+			*) return 2 ;;
+			esac
+		fi
+		return 2
+		;;
+	*/*)
+		ipe_parent="${ipe_p%/*}"
+		[ -n "$ipe_parent" ] || ipe_parent="/"
+		ipe_leaf="${ipe_p##*/}"
+		inspect_child_entry "$ipe_parent" "$ipe_leaf" "$ipe_want"
+		;;
+	*)
+		inspect_child_entry "." "$ipe_p" "$ipe_want"
+		;;
+	esac
+}
+
+# Returns 0 if `path` is a readable regular non-symlink file, 1 if proven structurally invalid
+# (symlink, absent in a readable/searchable parent, or non-regular), or 2 if lookup/stat/read
+# failed or the regular file is unreadable (inconclusive).
 check_regular_file() { # path label [display-path]
 	crf_path="$1"; crf_label="$2"; crf_display="${3:-$1}"
-	[ ! -L "$crf_path" ] || { err "$crf_label must be a regular file, not a symlink: $crf_display"; return 1; }
-	[ -f "$crf_path" ] || { err "$crf_label is missing or not a regular file: $crf_display"; return 1; }
+	crf_rc=0
+	inspect_path_entry "$crf_path" file || crf_rc=$?
+	if [ "$crf_rc" -eq 2 ]; then
+		err "$crf_label could not be inspected: $crf_display"
+		return 2
+	elif [ "$crf_rc" -ne 0 ]; then
+		if [ -L "$crf_path" ]; then
+			err "$crf_label must be a regular file, not a symlink: $crf_display"
+		else
+			err "$crf_label is missing or not a regular file: $crf_display"
+		fi
+		return 1
+	fi
 	[ -r "$crf_path" ] || { err "$crf_label is unreadable: $crf_display"; return 2; }
 }
 
@@ -337,9 +423,14 @@ header_version() { # file
 verify_dir() { # snapshot-dir [expected-id] [display-dir] [expected-dev:ino]
 	vd_arg="$1"; vd_want_id="${2:-}"; vd_display="${3:-$1}"; vd_want_dev_ino="${4:-}"
 	(
-		if [ ! -e "$vd_arg" ] || [ ! -d "$vd_arg" ]; then
+		vd_dir_rc=0
+		inspect_path_entry "$vd_arg" dir || vd_dir_rc=$?
+		if [ "$vd_dir_rc" -eq 1 ]; then
 			err "snapshot directory not found: $vd_display"
 			exit 1
+		elif [ "$vd_dir_rc" -ne 0 ]; then
+			err "cannot inspect snapshot directory: $vd_display"
+			exit 2
 		fi
 		cd -P -- "$vd_arg" 2>/dev/null || { err "cannot enter snapshot directory: $vd_display"; exit 2; }
 		if [ -n "$vd_want_dev_ino" ] && [ "$(stat_id . || true)" != "$vd_want_dev_ino" ]; then
@@ -355,10 +446,17 @@ verify_dir() { # snapshot-dir [expected-id] [display-dir] [expected-dev:ino]
 			[ -n "$vd_line" ] || continue
 			split_manifest_row "$vd_line" || exit 1
 			vd_target="./$row_name"
-			if [ -L "$vd_target" ]; then
-				echo "$row_name: symlink not allowed"; vd_invalid=1
-			elif [ ! -f "$vd_target" ]; then
-				echo "$row_name: missing"; vd_invalid=1
+			vd_f_rc=0
+			inspect_child_entry "." "$row_name" file || vd_f_rc=$?
+			if [ "$vd_f_rc" -eq 2 ]; then
+				echo "$row_name: could not inspect"; vd_inconclusive=1
+			elif [ "$vd_f_rc" -ne 0 ]; then
+				if [ -L "$vd_target" ]; then
+					echo "$row_name: symlink not allowed"
+				else
+					echo "$row_name: missing"
+				fi
+				vd_invalid=1
 			elif [ ! -r "$vd_target" ]; then
 				echo "$row_name: unreadable"; vd_inconclusive=1
 			elif ! stream_sha_and_bytes "$vd_target"; then
@@ -776,14 +874,91 @@ clear_current_tmp_vars() {
 	current_tmp_link_id=""
 }
 
-# Atomically updates `./current` inside the pinned original cache root (CWD = FD 7), checking
-# root-to-snapshots coherence before creating the per-FD-9 temp symlink and immediately before
-# `mv -T`. Sets `current_switch_committed=1` if `./current` received our exact symlink inode
-# (including when `mv -T` reported a non-zero exit status), or `0` otherwise.
+# Acquires exclusive locks on the pinned cache root (FD 7) and pinned `snapshots/` directory
+# (FD 9) in strict outer-to-inner canonical-depth order (`enclosing FDs 3..5 -> FD 7 -> FD 9`)
+# so competing publishers sharing the actual cache root are strictly serialized even across
+# `snapshots/` replacements where FD 9 refers to different inodes, without deadlocking readers
+# or nested caches.
+acquire_publish_locks() { # display-snaps
+	apl_display="$1"
+	if ! flock -x 7; then
+		err "could not lock cache root for $apl_display"
+		return 1
+	fi
+	if ! flock -x 9; then
+		err "could not lock $apl_display"
+		return 1
+	fi
+	return 0
+}
+
+# Restores `./current` to `prev-target` (or unlinks only `expected-id` if none existed) only
+# when `./current` still holds our exact symlink inode `expected-id`. Used when an external
+# uncooperative actor replaces `./snapshots` in the window between pre-`mv` coherence and `mv -T`,
+# so a newer `./current` installed by another actor is never overwritten.
+rollback_detached_current_switch() { # expected-id prev-kind prev-target tmp-link
+	rdcs_new_id="$1"; rdcs_prev_kind="$2"; rdcs_prev_target="$3"; rdcs_tmp="$4"
+	[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] || return 0
+	case "$rdcs_prev_kind" in
+	absent)
+		remove_owned_symlink "./$CURRENT_LINK" "$rdcs_new_id"
+		return 0
+		;;
+	link)
+		# Avoid downgrading a verified repair target back to an absent old `.hold.*` from the
+		# detached `snapshots/` inode.
+		case "$rdcs_prev_target" in
+		"$SNAPSHOTS_DIR"/.hold.*)
+			if [ ! -e "./$rdcs_prev_target" ] && ( verify_dir "./$CURRENT_LINK" ) >/dev/null 2>&1; then
+				return 1
+			fi
+			;;
+		*) ;;
+		esac
+		if [ -L "$rdcs_tmp" ]; then
+			rm -f -- "$rdcs_tmp" || return 1
+		elif [ -e "$rdcs_tmp" ]; then
+			return 1
+		fi
+		ln -s -- "$rdcs_prev_target" "$rdcs_tmp" || return 1
+		rdcs_rb_id=$(stat_id "$rdcs_tmp" || true)
+		if [ -z "$rdcs_rb_id" ] || [ "$(stat_id "./$CURRENT_LINK" || true)" != "$rdcs_new_id" ]; then
+			remove_owned_symlink "$rdcs_tmp" "$rdcs_rb_id"
+			return 0
+		fi
+		rdcs_mv_rc=0
+		rename_exact_checked "$rdcs_tmp" "./$CURRENT_LINK" 1 || rdcs_mv_rc=$?
+		if [ "$rdcs_mv_rc" -eq 0 ] || [ "$rdcs_mv_rc" -eq 1 ]; then
+			return 0
+		fi
+		remove_owned_symlink "$rdcs_tmp" "$rdcs_rb_id"
+		return 1
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# Atomically updates `./current` inside the pinned original cache root (CWD = FD 7, holding
+# exclusive FD 7 + FD 9 locks). Cooperative competing publishers sharing FD 7 are strictly
+# serialized by `flock -x 7`, so a replaced publisher fails closed before touching `./current`.
+# Because POSIX provides no cross-entry atomic rename coupling `./snapshots` and `./current`
+# against external non-locking actors, we verify root-to-snapshots coherence both before and
+# immediately after `mv -T`: if an external rename detached `./snapshots` in that window, we
+# leave any newer `./current` untouched and otherwise roll back our exact symlink inode to the
+# prior selection before failing closed. Sets `current_switch_committed=1` iff `./current`
+# remains at our exact symlink inode.
 switch_current_coherent() { # rel-target display-snaps
 	scc_rel="$1"; scc_display="$2"
 	current_switch_committed=0
 	check_root_snapshots_coherent "$scc_display" || return 1
+	scc_prev_kind="other"; scc_prev_target=""
+	if [ -L "./$CURRENT_LINK" ]; then
+		readlink_to "./$CURRENT_LINK" || return 1
+		scc_prev_kind="link"
+		scc_prev_target="$link_target"
+	elif [ ! -e "./$CURRENT_LINK" ]; then
+		scc_prev_kind="absent"
+	fi
 	scc_tag=$(snaps_id_tag "$stage_snaps_id")
 	scc_tmp_link="./.current.new.$scc_tag"
 	if [ -L "$scc_tmp_link" ]; then
@@ -800,20 +975,28 @@ switch_current_coherent() { # rel-target display-snaps
 		clear_current_tmp_vars
 		return 1
 	fi
+	scc_new_id="$current_tmp_link_id"
 	scc_mv_rc=0
 	rename_exact_checked "$scc_tmp_link" "./$CURRENT_LINK" 1 || scc_mv_rc=$?
-	if [ "$scc_mv_rc" -eq 0 ]; then
+	if [ "$scc_mv_rc" -eq 2 ]; then
+		remove_owned_symlink "$current_tmp_link" "$current_tmp_link_id"
 		clear_current_tmp_vars
-		current_switch_committed=1
-		return 0
-	elif [ "$scc_mv_rc" -eq 1 ]; then
-		clear_current_tmp_vars
-		current_switch_committed=1
-		err "could not confirm atomic update of ./$CURRENT_LINK"
 		return 1
 	fi
-	remove_owned_symlink "$current_tmp_link" "$current_tmp_link_id"
 	clear_current_tmp_vars
+	if ! check_root_snapshots_coherent "$scc_display"; then
+		if rollback_detached_current_switch "$scc_new_id" "$scc_prev_kind" "$scc_prev_target" "$scc_tmp_link"; then
+			current_switch_committed=0
+		elif [ "$(stat_id "./$CURRENT_LINK" || true)" = "$scc_new_id" ]; then
+			current_switch_committed=1
+		fi
+		return 1
+	fi
+	current_switch_committed=1
+	if [ "$scc_mv_rc" -eq 0 ]; then
+		return 0
+	fi
+	err "could not confirm atomic update of ./$CURRENT_LINK"
 	return 1
 }
 
@@ -925,8 +1108,8 @@ discard_recovery_staging() {
 # `expected-id`, optionally copies its exact verified manifest to `out-manifest`, checks root FD 7
 # coherence, and moves the verified directory to `./<expected-id>` anchored to FD 9.
 # Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
-promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display-snaps] [mtime-ref-rel]
-	pvb_src_rel="$1"; pvb_want_id="$2"; pvb_out_manifest="${3:-}"; pvb_display="${4:-$SNAPSHOTS_DIR}"; pvb_mtime_ref_rel="${5:-}"
+promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display-snaps] [mtime-ref-rel] [require-https]
+	pvb_src_rel="$1"; pvb_want_id="$2"; pvb_out_manifest="${3:-}"; pvb_display="${4:-$SNAPSHOTS_DIR}"; pvb_mtime_ref_rel="${5:-}"; pvb_require_https="${6:-0}"
 	check_root_snapshots_coherent "$pvb_display" || return 2
 	pvb_stage_rc=0
 	pvb_staged=$(
@@ -959,6 +1142,15 @@ promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display
 		if ! ( verify_dir "$pvb_mk" "$pvb_want_id" ) >/dev/null 2>&1; then
 			rm -rf -- "$pvb_mk"
 			exit 1
+		fi
+		if [ "$pvb_require_https" -eq 1 ]; then
+			pvb_https_rc=0
+			( validate_manifest_snapshot "$pvb_mk/$MANIFEST_NAME" "$pvb_display/$pvb_src_rel/$MANIFEST_NAME" 1 "$pvb_want_id" ) >/dev/null 2>&1 || pvb_https_rc=$?
+			if [ "$pvb_https_rc" -ne 0 ]; then
+				rm -rf -- "$pvb_mk"
+				[ "$pvb_https_rc" -eq 2 ] && exit 2
+				exit 1
+			fi
 		fi
 		if [ -n "$pvb_out_manifest" ] && ! cat < "$pvb_mk/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
 			rm -rf -- "$pvb_mk"
@@ -1031,8 +1223,8 @@ reclaim_interrupted_recovery_staging_locked() { # [display-snaps]
 # `.hold.<id>.*` or verified `.replacing.*/old` backup remains. When `required-id` is non-empty,
 # enforces that `./current` targets `required-id` before performing any mutation. Caller holds
 # pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
-recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snaps]
-	rdcl_out_manifest="${1:-}"; rdcl_required_id="${2:-}"; rdcl_display="${3:-$SNAPSHOTS_DIR}"
+recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snaps] [require-https]
+	rdcl_out_manifest="${1:-}"; rdcl_required_id="${2:-}"; rdcl_display="${3:-$SNAPSHOTS_DIR}"; rdcl_require_https="${4:-0}"
 	recovered_snapshot_id=""
 	check_root_snapshots_coherent "$rdcl_display" || return 1
 	[ -L "./$CURRENT_LINK" ] && [ ! -e "./$CURRENT_LINK" ] || return 0
@@ -1090,7 +1282,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 			rdcl_src_rel="$rdcl_name/old"
 		fi
 		rdcl_pvb_rc=0
-		promote_verified_backup_locked "$rdcl_src_rel" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_name" || rdcl_pvb_rc=$?
+		promote_verified_backup_locked "$rdcl_src_rel" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_name" "$rdcl_require_https" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			(
@@ -1118,8 +1310,8 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 	check_root_snapshots_coherent "$rdcl_display"
 }
 
-recover_dangling_current() { # cache-dir [out-manifest] [required-id]
-	rdc_root="$1"; rdc_out_manifest="${2:-}"; rdc_required_id="${3:-}"
+recover_dangling_current() { # cache-dir [out-manifest] [required-id] [require-https]
+	rdc_root="$1"; rdc_out_manifest="${2:-}"; rdc_required_id="${3:-}"; rdc_require_https="${4:-0}"
 	recovered_snapshot_id=""
 	is_real_dir "$rdc_root/$SNAPSHOTS_DIR" && [ -L "$rdc_root/$CURRENT_LINK" ] && [ ! -e "$rdc_root/$CURRENT_LINK" ] || return 0
 	rdc_res=$(
@@ -1135,12 +1327,11 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 		rdc_root_abs="$abs_path"
 		rdc_display="$rdc_root_abs/$SNAPSHOTS_DIR"
 		pin_root_and_snapshots_fds "$rdc_root_abs" "$rdc_display" || exit 1
-		if ! flock -x 9; then
-			err "could not lock $rdc_display"
+		if ! acquire_publish_locks "$rdc_display"; then
 			exec 9>&-; exec 7>&-; release_enclosing_locks
 			exit 1
 		fi
-		recover_dangling_current_locked "$rdc_out_manifest" "$rdc_required_id" "$rdc_display"
+		recover_dangling_current_locked "$rdc_out_manifest" "$rdc_required_id" "$rdc_display" "$rdc_require_https"
 		rdc_rc=$?
 		exec 9>&-
 		exec 7>&-
@@ -1576,7 +1767,12 @@ classify_snapshot_entry() { # snapshots-dir basename
 		;;
 	.staging.*) return 0 ;;
 	.hold.*)
-		if ! is_real_dir "$cse_snaps/$cse_name"; then
+		cse_h_rc=0
+		inspect_child_entry "$cse_snaps" "$cse_name" dir || cse_h_rc=$?
+		if [ "$cse_h_rc" -eq 2 ]; then
+			entry_kind="$KIND_UNCERTAIN"
+			return 0
+		elif [ "$cse_h_rc" -ne 0 ]; then
 			entry_kind="$KIND_DEBRIS"
 			return 0
 		fi
@@ -1591,7 +1787,14 @@ classify_snapshot_entry() { # snapshots-dir basename
 	.replacing.*)
 		# Classify every real `.replacing.*/old` by its actual verified manifest identity so
 		# pruning and recovery agree even if the directory name carries a different snapshot ID.
-		if ! is_real_dir "$cse_snaps/$cse_name"; then
+		# Only proven non-directories, proven absent `old`/`MANIFEST.tsv`, or proven invalid
+		# manifests become `KIND_DEBRIS`; lookup/stat/permission/tool failures stay `KIND_UNCERTAIN`.
+		cse_r_rc=0
+		inspect_child_entry "$cse_snaps" "$cse_name" dir || cse_r_rc=$?
+		if [ "$cse_r_rc" -eq 2 ]; then
+			entry_kind="$KIND_UNCERTAIN"
+			return 0
+		elif [ "$cse_r_rc" -ne 0 ]; then
 			entry_kind="$KIND_DEBRIS"
 			return 0
 		fi
@@ -1599,7 +1802,12 @@ classify_snapshot_entry() { # snapshots-dir basename
 			entry_kind="$KIND_UNCERTAIN"
 			return 0
 		fi
-		if ! is_real_dir "$cse_snaps/$cse_name/old"; then
+		cse_old_rc=0
+		inspect_child_entry "$cse_snaps/$cse_name" "old" dir || cse_old_rc=$?
+		if [ "$cse_old_rc" -eq 2 ]; then
+			entry_kind="$KIND_UNCERTAIN"
+			return 0
+		elif [ "$cse_old_rc" -ne 0 ]; then
 			entry_kind="$KIND_DEBRIS"
 			return 0
 		fi
@@ -1690,20 +1898,26 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 		elif has_word "$psl_kept_holds" "$pre_id"; then
 			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
-		elif is_real_dir "$pre_path"; then
-			pre_hold_rc=0
-			( verify_dir "$pre_path" "$pre_id" ) >/dev/null 2>&1 || pre_hold_rc=$?
-			if [ "$pre_hold_rc" -eq 0 ]; then
-				psl_kept_holds="${psl_kept_holds}${pre_id} "
-			elif [ "$pre_hold_rc" -eq 1 ]; then
+		else
+			pre_hd_rc=0
+			inspect_child_entry "$pre_snaps" "$pre_name" dir || pre_hd_rc=$?
+			if [ "$pre_hd_rc" -eq 0 ]; then
+				pre_hold_rc=0
+				( verify_dir "$pre_path" "$pre_id" ) >/dev/null 2>&1 || pre_hold_rc=$?
+				if [ "$pre_hold_rc" -eq 0 ]; then
+					psl_kept_holds="${psl_kept_holds}${pre_id} "
+				elif [ "$pre_hold_rc" -eq 1 ]; then
+					detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
+					psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+				else
+					psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
+				fi
+			elif [ "$pre_hd_rc" -eq 2 ]; then
+				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
+			else
 				detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
-			else
-				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
-		else
-			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
-			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
 	replacing)
@@ -1732,20 +1946,26 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 		elif has_word "$psl_kept_backups" "$pre_id"; then
 			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
-		elif is_real_dir "$pre_path/old"; then
-			pre_vm_rc=0
-			( validate_manifest "$pre_path/old/$MANIFEST_NAME" 1 "$pre_id" ) >/dev/null 2>&1 || pre_vm_rc=$?
-			if [ "$pre_vm_rc" -eq 0 ]; then
-				psl_kept_backups="${psl_kept_backups}${pre_id} "
-			elif [ "$pre_vm_rc" -eq 1 ]; then
+		else
+			pre_old_rc=0
+			inspect_child_entry "$pre_path" "old" dir || pre_old_rc=$?
+			if [ "$pre_old_rc" -eq 0 ]; then
+				pre_vm_rc=0
+				( validate_manifest "$pre_path/old/$MANIFEST_NAME" 1 "$pre_id" ) >/dev/null 2>&1 || pre_vm_rc=$?
+				if [ "$pre_vm_rc" -eq 0 ]; then
+					psl_kept_backups="${psl_kept_backups}${pre_id} "
+				elif [ "$pre_vm_rc" -eq 1 ]; then
+					detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
+					psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+				else
+					psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
+				fi
+			elif [ "$pre_old_rc" -eq 2 ]; then
+				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
+			else
 				detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
-			else
-				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
-		else
-			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
-			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
 	*) ;;
@@ -1789,16 +2009,23 @@ prune_snapshots_fd9_anchored() ( # current-id display-snaps
 		fi
 		if [ "$psl_e_kind" = "hold" ]; then
 			if ! has_word "$psl_seen_ranked_ids" "$psl_e_id" &&
-				is_live_verified_snapshot_cached "$psl_snaps" "$psl_e_id" &&
-				is_real_dir "$psl_snaps/$psl_name"; then
-				psl_vd_rc=0
-				( verify_dir "$psl_snaps/$psl_name" "$psl_e_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
-				if [ "$psl_vd_rc" -eq 0 ] || [ "$psl_vd_rc" -eq 2 ]; then
+				is_live_verified_snapshot_cached "$psl_snaps" "$psl_e_id"; then
+				psl_hd_rc=0
+				inspect_child_entry "$psl_snaps" "$psl_name" dir || psl_hd_rc=$?
+				if [ "$psl_hd_rc" -eq 0 ]; then
+					psl_vd_rc=0
+					( verify_dir "$psl_snaps/$psl_name" "$psl_e_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
+					if [ "$psl_vd_rc" -eq 0 ] || [ "$psl_vd_rc" -eq 2 ]; then
+						psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+						psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
+						if [ "$psl_vd_rc" -eq 2 ]; then
+							psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
+						fi
+					fi
+				elif [ "$psl_hd_rc" -eq 2 ]; then
 					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
 					psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
-					if [ "$psl_vd_rc" -eq 2 ]; then
-						psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
-					fi
+					psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 				fi
 			fi
 			continue
@@ -1815,7 +2042,9 @@ prune_snapshots_fd9_anchored() ( # current-id display-snaps
 		elif has_word "$psl_full_backup_ids" "$psl_e_id"; then
 			continue
 		fi
-		if is_real_dir "$psl_snaps/$psl_name/old"; then
+		psl_old_rc=0
+		inspect_child_entry "$psl_snaps/$psl_name" "old" dir || psl_old_rc=$?
+		if [ "$psl_old_rc" -eq 0 ]; then
 			psl_vd_rc=0
 			( verify_dir "$psl_snaps/$psl_name/old" "$psl_e_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
 			if [ "$psl_vd_rc" -eq 0 ]; then
@@ -1834,6 +2063,12 @@ prune_snapshots_fd9_anchored() ( # current-id display-snaps
 					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
 					psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 				fi
+			fi
+		elif [ "$psl_old_rc" -eq 2 ]; then
+			psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
+			if ! has_word "$psl_seen_ranked_ids" "$psl_e_id"; then
+				psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+				psl_seen_ranked_ids="${psl_seen_ranked_ids}${psl_e_id} "
 			fi
 		fi
 	done <<-EOF
@@ -1919,9 +2154,7 @@ publish() { # staging-dir [expected-id] [required-id]
 	if [ -z "${stage_root_id:-}" ] || [ -z "${stage_snaps_id:-}" ]; then
 		die "publish called without pinned staging parent"
 	fi
-	if ! flock -x 9; then
-		die "could not lock $pub_snaps_display"
-	fi
+	acquire_publish_locks "$pub_snaps_display" || exit 1
 	check_root_snapshots_coherent "$pub_snaps_display" || exit 1
 	# Verify staged snapshot inside locked FD 9 BEFORE any recovery or cache mutation.
 	pub_ver_out=$(
@@ -2793,7 +3026,7 @@ reproduce() { # manifest
 				captured_manifest=$(mktemp_manifest) || exit 1
 				captured_manifest_id=$(stat_id "$captured_manifest" || true)
 				trap cleanup_work EXIT
-				recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" || exit 1
+				recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" 1 || exit 1
 				if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
 					rep_promoted_id="$recovered_snapshot_id"
 				else
@@ -2803,7 +3036,7 @@ reproduce() { # manifest
 				fi
 			elif explicit_missing_snapshot_id "$rep_arg" "$rep_recover_lock"; then
 				rep_required_id="$requested_dangling_id"
-				recover_dangling_current "$rep_recover_root" "" "$rep_required_id" || exit 1
+				recover_dangling_current "$rep_recover_root" "" "$rep_required_id" 1 || exit 1
 			fi
 		fi
 	fi
