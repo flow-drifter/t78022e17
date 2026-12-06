@@ -207,9 +207,14 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       // A file core could not take is refused before it is read (api.md §7).
       const tooLarge = await importSizeProblem(src, await downloadCap(qc));
       if (tooLarge) throw new Error(tooLarge);
-      const post = async (observed?: string | null) => {
-        const { body, kind: sent } = await importBody(src);
+      const ensureOpen = () => {
         if (!open.current) throw new DOMException("Import cancelled", "AbortError");
+      };
+      ensureOpen();
+      const post = async (observed?: string | null) => {
+        ensureOpen();
+        const { body, kind: sent } = await importBody(src);
+        ensureOpen();
         // The first displayed version can arrive while status or the upload body is being read.
         const base = manual && !retryFresh && boundBase.current ? boundBase.current.version : observed;
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });

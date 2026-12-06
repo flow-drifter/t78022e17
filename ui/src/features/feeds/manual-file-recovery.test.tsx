@@ -1382,4 +1382,197 @@ describe("manual file recovery on GET /file failure", () => {
       unmount();
     }
   });
+
+  it("aborts a pending Import… before POST on route unmount and keeps already-dispatched success bookkeeping on cancel or unmount", async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Route unmount while /status is pending aborts before POST and settles cleanly.
+    {
+      const core = manualCore();
+      const v1 = core.st.version;
+      let holdFile = true;
+      let releaseFile!: () => void;
+      const fileGate = new Promise<void>((resolve) => {
+        releaseFile = resolve;
+      });
+      let holdStatus = true;
+      let releaseStatus!: () => void;
+      const statusGate = new Promise<void>((resolve) => {
+        releaseStatus = resolve;
+      });
+      let postCalls = 0;
+      mockApi([
+        ...core.routes.filter(
+          (r) =>
+            !(r.method === "GET" && r.path === "/feeds/manual-block/file") &&
+            !(r.method === "GET" && r.path === "/feeds/manual-block/status"),
+        ),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          body: async () => {
+            core.st.fileReads++;
+            if (holdFile) await fileGate;
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "GET",
+          path: "/feeds/manual-block/status",
+          body: async () => {
+            core.st.statusReads++;
+            if (holdStatus) await statusGate;
+            return { ...captured["/feeds/manual-block/status"], version: core.st.version, saved_at: core.st.savedAt };
+          },
+        },
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          body: () => {
+            postCalls++;
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { queryClient, router, unmount } = renderApp("/feeds/manual-block");
+      await waitFor(() => expect(core.st.fileReads).toBe(1), T);
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||unmounted-before-post.example^\n"], "u.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+
+      const statusBefore = core.st.statusReads;
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(core.st.statusReads).toBeGreaterThan(statusBefore), T);
+
+      // Navigate away to /feeds while /status is still pending.
+      await act(async () => {
+        await router.navigate({ to: "/feeds" });
+      });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+
+      holdFile = false;
+      holdStatus = false;
+      await act(async () => {
+        releaseFile();
+        releaseStatus();
+      });
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0), T);
+      expect(postCalls).toBe(0);
+      expect(core.st.version).toBe(v1);
+      unmount();
+    }
+
+    // Case 2: Cancelling after POST is already dispatched still reconciles recovery/editor state and does not close a re-opened dialog.
+    {
+      const core = manualCore();
+      let damaged = true;
+      let postDispatched = false;
+      let releasePost!: () => void;
+      const postGate = new Promise<void>((resolve) => {
+        releasePost = resolve;
+      });
+      mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          body: async (c: Call) => {
+            postDispatched = true;
+            await postGate;
+            damaged = false;
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||dispatched-before-cancel.example^\n"], "c.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(postDispatched).toBe(true), T);
+
+      // Cancel while POST is already in flight, then re-open the Import dialog before POST returns.
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      expect(await screen.findByRole("dialog")).toBeInTheDocument();
+
+      await act(async () => releasePost());
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0), T);
+      // Already-dispatched success bookkeeping cleared recovery and loaded the imported file,
+      // while the newly re-opened dialog stayed open.
+      await waitFor(() => expect(screen.queryByTestId("file-recovery-alert")).toBeNull(), T);
+      expect(editorView().state.doc.toString()).toBe("||dispatched-before-cancel.example^\n");
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      unmount();
+    }
+
+    // Case 3: Route unmount after POST is already dispatched still invalidates caches so returning shows the imported file.
+    {
+      const core = manualCore();
+      let postDispatched = false;
+      let releasePost!: () => void;
+      const postGate = new Promise<void>((resolve) => {
+        releasePost = resolve;
+      });
+      mockApi([
+        ...core.routes,
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          body: async (c: Call) => {
+            postDispatched = true;
+            await postGate;
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { queryClient, router, unmount } = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||dispatched-before-unmount.example^\n"], "m.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(postDispatched).toBe(true), T);
+
+      // Navigate away while POST is already in flight.
+      await act(async () => {
+        await router.navigate({ to: "/feeds" });
+      });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+
+      await act(async () => releasePost());
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0), T);
+      // Cache invalidation ran despite unmount, so returning to the feed shows the imported content.
+      await act(async () => {
+        await router.navigate({ to: "/feeds/$feedId", params: { feedId: "manual-block" } });
+      });
+      await screen.findByTestId("code-editor", undefined, T);
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||dispatched-before-unmount.example^\n"), T);
+      unmount();
+    }
+  });
 });
