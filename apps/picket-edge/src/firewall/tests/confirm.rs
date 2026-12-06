@@ -799,6 +799,48 @@ async fn before_seeding_confirmed_answers_work_once_the_fast_connection_is_up() 
     assert!(c.shadow().get(&k).unwrap().held(c.now_s() + 301));
 }
 
+/// A key the edge takes out of the map while the seed's dumps are out (an allow revoked, a grant
+/// undone: changes can run before the seed) stays out, though the dumps, taken before, list it
+/// (#134): the seed doesn't put it back, and the reconcile after seeding deletes it from the
+/// kernel.
+#[tokio::test]
+async fn a_key_removed_while_the_dumps_are_out_stays_out() {
+    let f = fake(Duration::ZERO);
+    let hold = Arc::new(Notify::new());
+    f.st().pause_dump = Some(Arc::clone(&hold));
+    let k = pkey("192.168.1.10", "4.4.5.6");
+    // The dumps list the key: the kernel's state before the revoke.
+    f.st().dump.insert(sets::PICKET4.into(), vec![k.entry(600)]);
+    let c = client(&f.path);
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    up(&c).await;
+    let (m, x) = ([0x02, 0, 0, 0, 0, 1], k.src.unwrap());
+    c.neighbours.replace(&[(x, m)]);
+    let m_text = crate::neighbours::format_mac(&m);
+    assert!(until(T, || f.st().dumps_held > 0).await, "the dump is out");
+    let keys = c.grant_allow(&m_text, &[x], k.dst, 600).await.unwrap();
+    assert_eq!(keys, [k]);
+    c.release_allow(&m_text, &keys);
+    assert!(c.live_exp(&k).is_none());
+    assert!(!c.seeded.load(Relaxed), "the dump is still out");
+    f.st().pause_dump = None;
+    hold.notify_waiters();
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    assert!(
+        c.live_exp(&k).is_none(),
+        "the seed put it back: {:?}",
+        c.shadow().get(&k)
+    );
+    assert!(
+        ops_on(&f, &k).last().is_some_and(|(ensure, _)| !ensure),
+        "{:?}",
+        ops_on(&f, &k)
+    );
+    quiet(&c).await;
+}
+
 #[tokio::test]
 async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_without_waiting() {
     let f = fake(Duration::ZERO);

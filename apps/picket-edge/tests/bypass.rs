@@ -2419,6 +2419,167 @@ async fn the_stored_allows_replay_waits_for_a_change_in_progress() {
     e.r.shutdown().await;
 }
 
+/// The stored allows' replay leaves a key with the device whose committed allow the map holds
+/// there (#134): with the address's owner unknown, another device's stored allow for the same IP
+/// lists it too, and its longer or equal end doesn't take the key, whether it was stored before
+/// the device's or after. The key stays the device's: its end, and its device's to revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stored_allows_replay_keeps_a_key_with_its_committed_device() {
+    use picket_edge::firewall::shadow::owner_of;
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let timeout_of = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let replays = || edge.fw.replays_done.load(Ordering::SeqCst);
+    assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
+    // A rival whose owner sorts above the device's: a tie on the end would go to it.
+    let rival = (0x10..=0xff)
+        .map(|n| format!("02:00:00:00:00:{n:02x}"))
+        .find(|r| owner_of(r) > owner_of("127.0.0.1"))
+        .unwrap();
+    for (i, (longer, rival_first)) in [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let target = format!("203.0.113.{}", 60 + i);
+        let end = now() + 1200;
+        let mut theirs = stored_ip_allow(&format!("a-00000000006{i}"), &target, 0);
+        theirs.device = rival.clone();
+        theirs.expires_at = Timestamp::from_second(if longer { end + 1800 } else { end }).unwrap();
+        if rival_first {
+            edge.allows.upsert(theirs.clone()).unwrap();
+        }
+        let (st, v) = e
+            .ext("PATCH", Some(json!([{"ip": target, "expires_at": end}])))
+            .await;
+        assert_eq!(st, 200, "case {i}: {v}");
+        if !rival_first {
+            edge.allows.upsert(theirs).unwrap();
+        }
+        let before = replays();
+        edge.fw.request_replay();
+        assert!(wait_until(T, || replays() > before).await, "the replay never ran");
+        assert!(
+            timeout_of(&target).is_some_and(|t| t <= 1200),
+            "case {i}: {:?}",
+            timeout_of(&target)
+        );
+        let (st, v) = e
+            .ext("PATCH", Some(json!([{"ip": target, "expires_at": now() - 1}])))
+            .await;
+        assert_eq!(st, 200, "case {i}: {v}");
+        assert!(
+            wait_until(T, || timeout_of(&target).is_none()).await,
+            "case {i}: the key was taken from its device: {:?}",
+            timeout_of(&target)
+        );
+    }
+    e.r.shutdown().await;
+}
+
+/// A replay asked for that finds the clock unsynchronised once it has the allow changes' turn
+/// doesn't run (#134: expiries are wall-clock times); it is kept, and runs once the clock syncs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_waits_for_the_clock_when_its_turn_comes() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let replays = || edge.fw.replays_done.load(Ordering::SeqCst);
+    assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
+    let before = replays();
+    // Asked for while a change has the turn: taken up, and queued for the turn.
+    let turn = edge.bypass.hold_turn().await;
+    edge.fw.request_replay();
+    assert!(wait_until(T, || !edge.fw.replay_asked()).await);
+    edge.clock.set(false);
+    drop(turn);
+    assert!(
+        !wait_until(Duration::from_millis(500), || replays() > before).await,
+        "a replay ran on an unsynchronised clock"
+    );
+    // The turn is free again: the replay isn't holding it.
+    drop(edge.bypass.hold_turn().await);
+    edge.clock.set(true);
+    assert!(
+        wait_until(T, || replays() > before).await,
+        "the replay never ran once the clock synced"
+    );
+    e.r.shutdown().await;
+}
+
+/// A revocation whose caller goes away while its store write runs (the CLI's admin handler cut
+/// off at its deadline) still reaches the firewall (#134): the write and the firewall step run
+/// to their end together, holding the allow changes' turn until both are done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_whose_caller_goes_away_mid_write_still_reaches_the_firewall() {
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"ip": "203.0.113.70", "expires_at": now() + 600}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let id = v[0]["allow_id"].as_str().unwrap().to_owned();
+    assert!(wait_until(T, || h.has("picket4", Some("127.0.0.1"), "203.0.113.70")).await);
+    // The store's write is held once it has begun.
+    let (begun_tx, begun) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *edge.allows.end_gate.lock().unwrap() = Some((begun_tx, release_rx));
+    let task = {
+        let (edge, id) = (Arc::clone(&edge), id.clone());
+        tokio::spawn(async move { edge.bypass.revoke(&edge, &[id], "cli").await })
+    };
+    tokio::task::spawn_blocking(move || begun.recv_timeout(T))
+        .await
+        .unwrap()
+        .expect("the write began");
+    // The caller goes away; the write is under way.
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), edge.bypass.hold_turn())
+            .await
+            .is_err(),
+        "the turn was let go before the revocation reached the firewall"
+    );
+    release.send(()).unwrap();
+    assert!(
+        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "203.0.113.70")).await,
+        "the revoked allow's entry stayed: {:?}",
+        h.members("picket4")
+    );
+    assert!(edge.allows.list().iter().all(|a| a.allow_id != id));
+    e.r.shutdown().await;
+}
+
 /// Each grant's lifetime is reckoned when it is made (#134): a later grant of a batch, made
 /// after an earlier one's ack waited while the clock moved on (a fake clock here), gets what is
 /// left of its allow then, not what was left when the request came. One whose end came

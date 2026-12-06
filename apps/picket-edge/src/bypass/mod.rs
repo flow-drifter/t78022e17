@@ -107,7 +107,7 @@ pub struct Bypass {
     pub ring: Ring,
     rates: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// Allow changes run one at a time (they read, check and write `allows.json`).
-    ops: tokio::sync::Mutex<()>,
+    ops: Arc<tokio::sync::Mutex<()>>,
     /// Changes waiting for `ops`, by device.
     waiting: Arc<Mutex<HashMap<String, usize>>>,
     /// A re-check was skipped on an unsynchronised clock: a full one runs once it syncs.
@@ -461,29 +461,32 @@ fn ends_by(now: Timestamp, secs: u64) -> Timestamp {
     picket_api::time::saturating_add(now, d)
 }
 
+/// The wall clock now, `skew_s` seconds on (a test's fake clock; none outside tests).
+fn wall_now(skew_s: i64) -> Timestamp {
+    picket_api::time::saturating_add(Timestamp::now(), SignedDuration::from_secs(skew_s))
+}
+
 /// The whole seconds from `now` to `end` (an allow's firewall timeout, never past its end), or
 /// `None` when less than one is left: an entry for it would outlive the allow.
 fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
     u64::try_from((end - now).as_secs()).ok().filter(|&s| s >= 1)
 }
 
-/// Re-times `device`'s IP allow on `keys` to end at `end`, reckoned on `now` (the caller's clock
-/// read just before, not when the change was decided: grants, acks and a store write can come
-/// between), or ends it if less than a second of it is left.
-fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp, now: Timestamp) {
-    match secs_left(end, now) {
-        Some(secs) => edge.fw.retime_allow(device, keys, secs),
-        None => edge.fw.revoke_allow(device, keys),
-    }
-}
-
 /// Sets `device`'s IP allow on each of `keys` (keys a change touched) to what the allows that
 /// stand give it (`standing`: the store as committed after a change, or as it still is when a
 /// change is undone): the latest end among `device`'s IP allows that cover the key, reckoned on
-/// `now` ([`retime_to`]); none (revoked) where none does, or where the key's address isn't the
-/// device's any more. Two allows of one device for one IP share its keys (a store can hold
-/// both): ending or shortening one, or undoing a grant to it, leaves the other's end.
-fn settle_allow_keys(edge: &Edge, device: &str, keys: &[FwKey], standing: &[StoredAllow], now: Timestamp) {
+/// `now` (the caller's clock read just before, not when the change was decided: grants, acks and
+/// a store write can come between); none (released, [`FwClient::release_allow`]) where none does
+/// or less than a second of it is left, or where the key's address isn't the device's any more.
+/// Two allows of one device for one IP share its keys (a store can hold both): ending or
+/// shortening one, or undoing a grant to it, leaves the other's end.
+pub(crate) fn settle_allow_keys(
+    fw: &FwClient,
+    device: &str,
+    keys: &[FwKey],
+    standing: &[StoredAllow],
+    now: Timestamp,
+) {
     let covers: Vec<(Timestamp, Vec<FwKey>)> = standing
         .iter()
         .filter(|a| a.device == device && a.kind == AllowKind::Ip && a.expires_at > now)
@@ -491,19 +494,28 @@ fn settle_allow_keys(edge: &Edge, device: &str, keys: &[FwKey], standing: &[Stor
         .collect();
     let mut seen: std::collections::HashSet<FwKey> = std::collections::HashSet::new();
     let mut gone: Vec<FwKey> = Vec::new();
+    let mut kept: Vec<FwKey> = Vec::new();
     for k in keys.iter().filter(|k| seen.insert(**k)) {
-        let held = k.src.is_none_or(|ip| edge.fw.device_keeps(device, &ip));
+        let held = k.src.is_none_or(|ip| fw.device_keeps(device, &ip));
         let end = covers
             .iter()
             .filter(|(_, ks)| held && ks.contains(k))
             .map(|(end, _)| *end)
             .max();
-        match end {
-            Some(end) => retime_to(edge, device, std::slice::from_ref(k), end, now),
+        // An entry for less than a second would outlive the allow: it ends ([`secs_left`]).
+        match end.and_then(|end| secs_left(end, now)) {
+            Some(secs) => {
+                fw.retime_allow(device, std::slice::from_ref(k), secs);
+                kept.push(*k);
+            }
             None => gone.push(*k),
         }
     }
-    edge.fw.revoke_allow(device, &gone);
+    // As a failed grant's undo does: where the table confirms another device holds a key's
+    // address, the DNS permission there of a device it left goes too ([`FwClient::release_allow`],
+    // [`FwClient::clear_departed_dns`]).
+    fw.release_allow(device, &gone);
+    fw.clear_departed_dns(device, &kept);
 }
 
 /// The firewall keys of a stored IP allow: a pair per device address it lists (its source
@@ -557,7 +569,7 @@ impl Bypass {
         Arc::new(Self {
             ring: Ring::default(),
             rates: Mutex::new(HashMap::new()),
-            ops: tokio::sync::Mutex::new(()),
+            ops: Arc::new(tokio::sync::Mutex::new(())),
             waiting: Arc::new(Mutex::new(HashMap::new())),
             skipped: AtomicBool::new(false),
             #[cfg(feature = "testkit")]
@@ -572,13 +584,15 @@ impl Bypass {
     /// The wall clock the allow changes are decided by. Under `testkit`, offset by
     /// [`Self::clock_skew_s`] (a test's fake clock).
     fn now(&self) -> Timestamp {
-        let now = Timestamp::now();
+        wall_now(self.skew_s())
+    }
+
+    /// [`Self::clock_skew_s`] under `testkit`; none otherwise.
+    fn skew_s(&self) -> i64 {
         #[cfg(feature = "testkit")]
-        let now = picket_api::time::saturating_add(
-            now,
-            SignedDuration::from_secs(self.clock_skew_s.load(Ordering::SeqCst)),
-        );
-        now
+        return self.clock_skew_s.load(Ordering::SeqCst);
+        #[cfg(not(feature = "testkit"))]
+        0
     }
 
     /// Takes the allow changes' turn, as a change or a re-check does, until the guard drops
@@ -1301,7 +1315,7 @@ impl Bypass {
             .filter(|a| a.kind == AllowKind::Ip)
             .flat_map(allow_keys)
             .collect();
-        settle_allow_keys(edge, &text, &touched, &edge.allows.list(), self.now());
+        settle_allow_keys(&edge.fw, &text, &touched, &edge.allows.list(), self.now());
         self.rate_add(&text, counted);
         let now = self.now();
         Ok(edge
@@ -1316,21 +1330,30 @@ impl Bypass {
     /// Ends allows (core's revoke list, the CLI): each held one ends with an `allow` record
     /// (`action: revoked`), and IP allows' set entries follow at once, keeping any live DNS
     /// grant. Unknown ids are ignored.
+    ///
+    /// The write and its firewall step run to their end together, holding the allow changes'
+    /// turn, whatever happens to the caller (an admin request cut off at its deadline, or a
+    /// caller that goes away): a revocation the store commits always reaches the firewall, and no
+    /// other change takes the turn before it has.
     pub async fn revoke(&self, edge: &Edge, ids: &[String], via: &str) -> anyhow::Result<Vec<StoredAllow>> {
-        let _g = self.ops.lock().await;
-        let allows = Arc::clone(&edge.allows);
+        let turn = Arc::clone(&self.ops).lock_owned().await;
+        let (allows, fw) = (Arc::clone(&edge.allows), Arc::clone(&edge.fw));
         let ids = ids.to_vec();
         let via = via.to_owned();
-        let ended =
-            tokio::task::spawn_blocking(move || allows.end(&ids, AllowAction::Revoked, &via)).await??;
-        // Their entries take the end of what stands after the write.
-        let touched: DeviceKeys = ended
-            .iter()
-            .filter(|a| a.kind == AllowKind::Ip)
-            .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
-            .collect();
-        settle_each(edge, &touched, &edge.allows.list(), self.now());
-        Ok(ended)
+        let skew_s = self.skew_s();
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let ended = allows.end(&ids, AllowAction::Revoked, &via)?;
+            // Their entries take the end of what stands after the write.
+            let touched: DeviceKeys = ended
+                .iter()
+                .filter(|a| a.kind == AllowKind::Ip)
+                .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
+                .collect();
+            settle_each(&fw, &touched, &allows.list(), wall_now(skew_s));
+            Ok(ended)
+        })
+        .await?
     }
 
     /// Makes the allows core grants (module docs) that the edge holds none for yet, in one write
@@ -1714,7 +1737,7 @@ impl Bypass {
             tracing::warn!("re-checking temporary allows: {e}");
             // Nothing recorded: the new addresses' entries go again, but for what the allows that
             // stand give them.
-            settle_each(edge, &granted, &edge.allows.list(), self.now());
+            settle_each(&edge.fw, &granted, &edge.allows.list(), self.now());
             return;
         }
         drop_moved_after_write(edge, changes.iter_mut().map(|(a, _)| a));
@@ -1733,7 +1756,21 @@ impl Bypass {
             .flat_map(|a| allow_keys(a).into_iter().map(|k| (a.device.clone(), k)))
             .chain(granted.iter().cloned())
             .collect();
-        settle_each(edge, &touched, &edge.allows.list(), self.now());
+        settle_each(&edge.fw, &touched, &edge.allows.list(), self.now());
+    }
+
+    /// The stored allows' replay ([`FwClient::replay`]), in turn with the allow changes (#134):
+    /// never between a change's grants, its write and their undo, so it meets only committed
+    /// state, and what a change precedes or follows it with is settled. Expiries are wall-clock
+    /// times (README §2 Clocks): with the clock unsynchronised once the turn comes, it doesn't run
+    /// (false), to be run once the clock syncs.
+    async fn replay_in_turn(&self, edge: &Edge) -> bool {
+        let _g = self.ops.lock().await;
+        if !edge.clock.synced() {
+            return false;
+        }
+        edge.fw.replay();
+        true
     }
 
     /// The re-checks that follow events (edge.md §12): a device's allows when it gains an
@@ -1747,6 +1784,9 @@ impl Bypass {
         let mut clock = edge.clock.subscribe();
         // A re-check skipped before this task subscribed.
         let mut catch_up = edge.clock.synced() && self.skipped.swap(false, Ordering::SeqCst);
+        // A replay asked for that found the clock unsynchronised when its turn came: it runs once
+        // the clock syncs.
+        let mut replay_held = false;
         let mut clock_open = true;
         loop {
             if catch_up {
@@ -1777,16 +1817,14 @@ impl Bypass {
                 }
                 r = clock.changed(), if clock_open => {
                     clock_open = r.is_ok();
-                    clock_open
-                        && *clock.borrow_and_update()
-                        && self.skipped.swap(false, Ordering::SeqCst)
+                    let synced = clock_open && *clock.borrow_and_update();
+                    if synced && replay_held {
+                        replay_held = !self.replay_in_turn(&edge).await;
+                    }
+                    synced && self.skipped.swap(false, Ordering::SeqCst)
                 }
                 () = edge.fw.wait_replay() => {
-                    // The stored allows' replay, in turn with the allow changes (#134): never
-                    // between a change's grants, its write and their undo, so it meets only
-                    // committed state, and what a change precedes or follows it with is settled.
-                    let _g = self.ops.lock().await;
-                    edge.fw.replay();
+                    replay_held = !self.replay_in_turn(&edge).await;
                     false
                 }
             };
@@ -1840,13 +1878,13 @@ fn drop_others_addresses(
 type DeviceKeys = Vec<(String, FwKey)>;
 
 /// [`settle_allow_keys`] for keys of several devices, each with its device.
-fn settle_each(edge: &Edge, keys: &[(String, FwKey)], standing: &[StoredAllow], now: Timestamp) {
+fn settle_each(fw: &FwClient, keys: &[(String, FwKey)], standing: &[StoredAllow], now: Timestamp) {
     let mut by_device: HashMap<&str, Vec<FwKey>> = HashMap::new();
     for (device, k) in keys {
         by_device.entry(device.as_str()).or_default().push(*k);
     }
     for (device, keys) in by_device {
-        settle_allow_keys(edge, device, &keys, standing, now);
+        settle_allow_keys(fw, device, &keys, standing, now);
     }
 }
 
@@ -1923,7 +1961,7 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
 /// goes rather than getting an expiry back.
 fn undo_grants(edge: &Edge, device: &str, granted: &[Vec<FwKey>], now: Timestamp) {
     let keys: Vec<FwKey> = granted.iter().flatten().copied().collect();
-    settle_allow_keys(edge, device, &keys, &edge.allows.list(), now);
+    settle_allow_keys(&edge.fw, device, &keys, &edge.allows.list(), now);
 }
 
 /// True for an IP an allow may name (edge.md §12): unicast, and not the edge itself. The

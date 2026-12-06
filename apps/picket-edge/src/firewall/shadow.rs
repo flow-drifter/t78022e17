@@ -160,6 +160,9 @@ pub struct Shadow {
     by_src: HashMap<IpAddr, std::collections::HashSet<FwKey>>,
     /// The last tag given out ([`Shadow::tag`]).
     last_tag: u16,
+    /// Keys removed while a seed's dumps are out ([`Shadow::watch_removals`]): the dumps can
+    /// still list them, and the seed mustn't put them back.
+    removed_while_seeding: Option<std::collections::HashSet<FwKey>>,
 }
 
 /// Most devices whose grants are tracked (README §2 Bounded).
@@ -177,6 +180,17 @@ fn stamp(now: u64) -> u32 {
 }
 
 impl Shadow {
+    /// Starts noting the keys removed from now on, until [`Self::take_removals`] (a seed's dumps
+    /// are out).
+    pub fn watch_removals(&mut self) {
+        self.removed_while_seeding = Some(std::collections::HashSet::new());
+    }
+
+    /// The keys removed since [`Self::watch_removals`], and stops noting them.
+    pub fn take_removals(&mut self) -> std::collections::HashSet<FwKey> {
+        self.removed_while_seeding.take().unwrap_or_default()
+    }
+
     pub fn get(&self, k: &FwKey) -> Option<&Entry> {
         self.map.get(k)
     }
@@ -439,6 +453,9 @@ impl Shadow {
     /// Removes `k`.
     pub fn remove(&mut self, k: &FwKey) -> Option<Entry> {
         let e = self.map.remove(k)?;
+        if let Some(w) = &mut self.removed_while_seeding {
+            w.insert(*k);
+        }
         if let Some(src) = k.src
             && let Some(keys) = self.by_src.get_mut(&src)
         {

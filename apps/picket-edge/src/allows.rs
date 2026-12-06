@@ -99,7 +99,17 @@ pub struct AllowsStore {
     /// Run once between taking `write` and an end's decision (tests).
     #[cfg(test)]
     end_hook: Mutex<Option<EndHook>>,
+    /// Holds the next end's write once it has begun (tests): says so on the first, then waits
+    /// for the second.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub end_gate: Mutex<Option<EndGate>>,
 }
+
+/// [`AllowsStore::end_gate`]'s two sides: begun, and released.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub type EndGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// What a test runs between taking `write` and an end's decision.
 #[cfg(test)]
@@ -143,6 +153,8 @@ impl AllowsStore {
             flushing: AtomicBool::new(false),
             #[cfg(test)]
             end_hook: Mutex::new(None),
+            #[cfg(feature = "testkit")]
+            end_gate: Mutex::new(None),
         })
     }
 
@@ -406,6 +418,14 @@ impl AllowsStore {
     ) -> Result<Vec<StoredAllow>> {
         let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
         self.before_end();
+        #[cfg(feature = "testkit")]
+        {
+            let gate = self.end_gate.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some((begun, release)) = gate {
+                let _begun = begun.send(());
+                let _released = release.recv();
+            }
+        }
         let cur = self.current.load();
         if !cur.allows.iter().any(&ended) {
             return Ok(vec![]);

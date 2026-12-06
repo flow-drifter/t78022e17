@@ -2540,6 +2540,80 @@ impl FwClient {
         self.write_allow(keys, None, Some(device), false);
     }
 
+    /// Ends `device`'s IP allow on `keys` ([`Self::revoke_allow`]), and on each key whose allow it
+    /// held, where the table confirms another device holds the key's address, the DNS permission
+    /// on it of any device but that one goes too, as a failed grant's undo takes it
+    /// ([`Self::undo_allow`]): the confirmed owner's, an unowned one, and one under a dispute (no
+    /// proof of a move) stay. For a change's keys that nothing the device holds covers any more
+    /// (a batch undone, an allow revoked).
+    pub fn release_allow(&self, device: &str, keys: &[FwKey]) {
+        self.settle_departed(device, keys, true);
+    }
+
+    /// On each of `keys` whose allow `device` holds, where the table confirms another device
+    /// holds the key's address, drops the DNS permission on it of any device but that one, as
+    /// [`Self::release_allow`] does, but keeps the allow: for the keys a change re-times rather
+    /// than ends.
+    pub fn clear_departed_dns(&self, device: &str, keys: &[FwKey]) {
+        self.settle_departed(device, keys, false);
+    }
+
+    /// [`Self::release_allow`] (`end`), or [`Self::clear_departed_dns`].
+    fn settle_departed(&self, device: &str, keys: &[FwKey], end: bool) {
+        if keys.is_empty() {
+            return;
+        }
+        let send = self.needed();
+        let owner = owner_of(device);
+        let mut out = Outbox::new(self);
+        {
+            let mut sh = self.shadow();
+            // As an undo, only keys whose allow the device holds: one that moved to another
+            // device's allow meanwhile is that device's.
+            let held: Vec<FwKey> = keys
+                .iter()
+                .filter(|k| sh.get(k).is_some_and(|e| e.allow_owner == Some(owner)))
+                .copied()
+                .collect();
+            if end {
+                self.write_allow_in(&mut sh, &mut out, &held, None, Some(device), false);
+            }
+            let now = self.now_s();
+            for k in &held {
+                let Some(e) = sh.get(k).copied() else { continue };
+                let confirmed = k
+                    .src
+                    .and_then(|ip| self.owner_mac(&ip))
+                    .filter(|mac| !is_disputed(mac))
+                    .map(|mac| owner_of_mac(&mac));
+                let (Some(o), Some(d)) = (confirmed, e.dns_owner) else {
+                    continue;
+                };
+                if d == o {
+                    continue;
+                }
+                let old = e.exp();
+                sh.set_exps(k, 0, None, e.allow_exp, e.allow_owner, now);
+                let new = e.allow_exp;
+                if new == old {
+                    continue;
+                }
+                if send && new < old {
+                    self.undercut(k);
+                }
+                if new <= now {
+                    sh.remove(k);
+                    if send {
+                        out.delete(*k);
+                    }
+                } else if send {
+                    out.ensure(&mut sh, *k, new - now);
+                }
+            }
+        }
+        out.finish();
+    }
+
     /// Re-times `device`'s IP allow on `keys` to `secs` from now (what is sent as for
     /// [`Self::revoke_allow`]), but only on a key `device` still holds the allow on and whose address no other device owns
     /// ([`Self::owner_mac`]), checked under the shadow lock with the write, so an address
@@ -2649,6 +2723,14 @@ impl FwClient {
         self.replay_ready.notify_one();
     }
 
+    /// Whether a replay asked for ([`Self::request_replay`]) is yet to be taken up by
+    /// [`Self::wait_replay`] (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn replay_asked(&self) -> bool {
+        self.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Waits until a replay of the stored allows is asked for ([`Self::request_replay`]); the
     /// caller then runs [`Self::replay`] in turn with the allow changes.
     pub async fn wait_replay(&self) {
@@ -2667,7 +2749,9 @@ impl FwClient {
     }
 
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
-    /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
+    /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding"). A key the map
+    /// holds a device's allow on stays that device's while a committed allow of it covers the
+    /// key.
     pub fn replay_allows(&self) {
         let mut out = Outbox::new(self);
         self.before_replay_lock();
@@ -2680,9 +2764,8 @@ impl FwClient {
             let now_wall = Timestamp::now();
             let now = self.now_s();
             let file = self.allows.snapshot();
-            // Each key takes the latest end among the allows that cover it, whatever their
-            // order: two allows of a device for one IP share its keys.
-            let mut want: HashMap<FwKey, (u64, u64)> = HashMap::new();
+            // Each key's committed claims: (end, owner) of each allow that covers it.
+            let mut want: HashMap<FwKey, Vec<(u64, u64)>> = HashMap::new();
             for a in &file.allows {
                 if a.kind != picket_api::logs::AllowKind::Ip {
                     continue;
@@ -2701,14 +2784,27 @@ impl FwClient {
                     if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
-                    let w = want.entry(k).or_insert((allow_exp, owner));
-                    if allow_exp > w.0 {
-                        *w = (allow_exp, owner);
-                    }
+                    want.entry(k).or_default().push((allow_exp, owner));
                 }
             }
-            for (k, (allow_exp, owner)) in want {
+            for (k, claims) in want {
                 let live = sh.live(&k, now).copied();
+                // The device whose allow the map holds on the key keeps it while it has a
+                // committed allow there (the address's owner unknown, several devices' allows can
+                // list it): another device's longer or equal claim doesn't take it. Otherwise the
+                // latest end, ties to the greater owner, whatever the store's order. Two allows of
+                // one device for one IP share its keys: the latest end of the device's.
+                let held = live.and_then(|e| e.allow_owner).and_then(|o| {
+                    claims
+                        .iter()
+                        .filter(|&&(_, w)| w == o)
+                        .map(|&(end, _)| end)
+                        .max()
+                        .map(|end| (end, o))
+                });
+                let Some((allow_exp, owner)) = held.or_else(|| claims.iter().copied().max()) else {
+                    continue;
+                };
                 // Never below the device's own allow the map holds: a grant in flight (staged
                 // before its write) or a change's firewall step still to come settles it.
                 let own = live
@@ -3193,16 +3289,34 @@ impl FwClient {
     /// Seeds the shadow map from a dump (edge-firewall.md §3 "Seeding from dump").
     async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<(), ConnError> {
         let cap = self.view.load().cap_s.max(1);
+        // A key the edge takes out of the map while the dumps are out (a revoke, an undone
+        // grant, a move's cleanup: changes can run before the seed) can still be in them: it
+        // stays out, and the reconcile after seeding deletes what the kernel still holds.
+        self.shadow().watch_removals();
         let mut all = Vec::new();
+        let mut failed = None;
         for s in SetId::ALL {
-            all.push((s, self.dump_set(c, s).await?));
+            match self.dump_set(c, s).await {
+                Ok(entries) => all.push((s, entries)),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
         let now = self.now_s();
         let mut sh = self.shadow();
+        let removed = sh.take_removals();
+        if let Some(e) = failed {
+            return Err(e);
+        }
         for (_, entries) in all {
             for (k, t) in entries {
                 if t == 0 {
                     continue; // permanent: not Picket's; the reconcile deletes it
+                }
+                if removed.contains(&k) {
+                    continue;
                 }
                 // An answer's `ensure` was acked while the dump was out: the map has what the
                 // kernel was given since, the dump an older state (never a later expiry).
@@ -7058,6 +7172,151 @@ mod tests {
             "a's permission stayed: {e:?}"
         );
         assert!(c.live_exp(&k).is_none());
+    }
+
+    /// A change's keys that nothing the device holds covers any more (a batch's earlier grants
+    /// undone after a later one is refused, an allow revoked or ended: [`crate::bypass`] settles
+    /// them with what stands) lose, with the device's allow, the DNS permission there of a device
+    /// the key's address has left, as the table confirms, as a failed grant's undo takes it
+    /// (#134, [`FwClient::release_allow`]). The address's current owner's DNS permission stays,
+    /// and so does a departed device's under a dispute (no proof of a move). A key that keeps the
+    /// device's allow (another of its allows covers it) loses another device's DNS permission
+    /// on the device's own address ([`FwClient::clear_departed_dns`]).
+    #[tokio::test]
+    async fn a_settled_changes_keys_drop_a_departed_devices_dns_permission() {
+        use picket_api::logs::AllowKind;
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let a_text = crate::neighbours::format_mac(&a);
+        // A device's DNS permission covers its every address: each key has an IP of its own.
+        let ks: Vec<FwKey> = (1..=4)
+            .map(|i| pkey(&format!("192.168.1.5{i}"), &format!("100.100.100.10{i}")))
+            .collect();
+        let xs: Vec<IpAddr> = ks.iter().map(|k| k.src.unwrap()).collect();
+        let cr: &FwClient = &c;
+        let settled = |k: FwKey| until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k));
+        // x[2] and x[3] are b's first (the watch hears of x[2]), and b answers on x[3]'s key.
+        c.neighbours.replace(&[(xs[2], b), (xs[3], b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: xs[2] });
+        assert_eq!(ensure_mac(&c, xs[3], b, ks[3].dst, 600).await.refusal, None);
+        assert!(settled(ks[3]).await);
+        // Then the table has each address a's: a's DNS permission on the first three keys, and
+        // its allow on all four.
+        c.neighbours
+            .replace(&xs.iter().map(|&x| (x, a)).collect::<Vec<_>>());
+        for (i, k) in ks.iter().enumerate() {
+            if i < 3 {
+                assert_eq!(ensure_mac(&c, xs[i], a, k.dst, 600).await.refusal, None);
+                assert!(settled(*k).await);
+            }
+            let keys = c.grant_allow(&a_text, &[xs[i]], k.dst, 900).await.unwrap();
+            assert_eq!(keys, [*k]);
+        }
+        let dns_of = |k: &FwKey| c.shadow().get(k).and_then(|e| e.dns_owner);
+        assert_eq!(dns_of(&ks[3]), Some(owner_of_mac(&b)));
+        // x[0] moves to b (the table shows it; the watch's event for it hasn't been handled).
+        c.neighbours
+            .replace(&[(xs[0], b), (xs[1], a), (xs[2], a), (xs[3], a)]);
+        // The change is undone: of a's allows, only another one on x[3]'s key stands.
+        let mut other = crate::allows::tests::allow("a-9", AllowKind::Ip, 900);
+        other.device = a_text.clone();
+        other.target = ks[3].dst.to_string();
+        other.addresses = vec![xs[3].to_string()];
+        let keys = [ks[0], ks[1], ks[3]];
+        crate::bypass::settle_allow_keys(&c, &a_text, &keys, &[other], Timestamp::now());
+        // Where the address left: neither the allow nor a's DNS permission stays.
+        assert!(c.live_exp(&ks[0]).is_none(), "{:?}", c.shadow().get(&ks[0]));
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &ks[0])
+                .last()
+                .is_some_and(|(ensure, _)| !ensure))
+            .await
+        );
+        // Where the address is still a's: a's own DNS permission stays.
+        assert!(!c.holds_allow(&a_text, &ks[1]));
+        assert_eq!(dns_of(&ks[1]), Some(owner_of_mac(&a)));
+        assert!(c.live_exp(&ks[1]).is_some());
+        // Kept: a's allow stays, b's DNS permission on a's address goes.
+        assert!(c.holds_allow(&a_text, &ks[3]));
+        assert_eq!(dns_of(&ks[3]), None);
+        // x[2] leaves, and its departure is pushed out: its records disagree (a dispute).
+        c.neighbours.replace(&[]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert!(c.owner_mac(&xs[2]).is_some_and(|o| is_disputed(&o)));
+        crate::bypass::settle_allow_keys(&c, &a_text, &ks[2..3], &[], Timestamp::now());
+        assert!(!c.holds_allow(&a_text, &ks[2]));
+        assert_eq!(
+            dns_of(&ks[2]),
+            Some(owner_of_mac(&a)),
+            "a dispute is no proof of a move"
+        );
+    }
+
+    /// The stored allows' replay leaves a key with the device whose allow the map holds there
+    /// while a committed allow of that device covers it (#134): with the address's owner unknown,
+    /// another device's stored allow can list it too, and its longer or equal end doesn't take
+    /// the key, whichever of the two the store lists first.
+    #[tokio::test]
+    async fn replay_keeps_a_key_with_its_committed_device() {
+        use picket_api::logs::AllowKind;
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let dev = "192.168.1.10";
+        let x: IpAddr = dev.parse().unwrap();
+        // A rival whose owner sorts above the device's: a tie on the end would go to it.
+        let rival = (0x10..=0xff)
+            .map(|n| format!("02:00:00:00:00:{n:02x}"))
+            .find(|r| owner_of(r) > owner_of(dev))
+            .unwrap();
+        let stored = |id: &str, device: &str, target: &str, secs: i64| {
+            let mut a = crate::allows::tests::allow(id, AllowKind::Ip, secs);
+            a.device = device.into();
+            a.source_addr = dev.into();
+            a.target = target.into();
+            a.addresses = vec![dev.into()];
+            a
+        };
+        let left = |k: &FwKey| c.live_exp(k).map(|e| e.saturating_sub(c.now_s()));
+        for (i, (longer, rival_first)) in [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let target = format!("100.100.100.{}", 110 + i);
+            let k = pkey(dev, &target);
+            let own = stored(&format!("o-{i}"), dev, &target, 600);
+            let mut theirs = stored(&format!("r-{i}"), &rival, &target, 1800);
+            if !longer {
+                theirs.expires_at = own.expires_at;
+            }
+            if rival_first {
+                c.allows.upsert(theirs.clone()).unwrap();
+            }
+            // The device's grant, then its write.
+            assert_eq!(c.grant_allow(dev, &[x], k.dst, 600).await.unwrap(), [k]);
+            c.allows.upsert(own).unwrap();
+            if !rival_first {
+                c.allows.upsert(theirs).unwrap();
+            }
+            c.replay_allows();
+            assert!(
+                c.holds_allow(dev, &k) && !c.holds_allow(&rival, &k),
+                "case {i}: {:?}",
+                c.shadow().get(&k)
+            );
+            assert!(left(&k).is_some_and(|s| s <= 600), "case {i}: {:?}", left(&k));
+        }
     }
 
     /// A dual-stack device asking over IPv4 whether an IPv6 address is blocked is answered from
