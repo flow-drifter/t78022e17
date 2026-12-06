@@ -498,7 +498,7 @@ async fn repair_legacy_candidates(
                         let overflowed = part
                             .conn
                             .prepare_cached(
-                                "SELECT 1 FROM transition_only_seen
+                                "SELECT 1 FROM transition_only_seen INDEXED BY transition_only_seen_attempt
                                  WHERE edge_id = ?1 AND attempt_id = ?2 AND kept = 0
                                  LIMIT 1",
                             )?
