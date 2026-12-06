@@ -9,6 +9,7 @@ import { EditorView } from "@codemirror/view";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { manualCore } from "@/test/manual-core";
 import { renderApp } from "@/test/render";
+import { qk } from "@/api/queries";
 
 const T = { timeout: 8000 };
 
@@ -34,6 +35,33 @@ function unreadableReply(version: string, savedAt: string, size: number) {
 }
 
 describe("manual file recovery on GET /file failure", () => {
+  it("restores the verified bytes when a clean CRLF document becomes unreadable", async () => {
+    const content = "one.example\r\ntwo.example\r\n";
+    const core = manualCore("manual-block", { content });
+    const path = "/feeds/manual-block/file";
+    let damaged = false;
+    const { calls } = mockApi([
+      {
+        method: "GET", path, refuses: true,
+        body: () => damaged
+          ? unreadableReply(core.st.version, core.st.savedAt, content.length)
+          : { version: core.st.version, saved_at: core.st.savedAt, content, size: content.length },
+      },
+      ...core.routes,
+    ]);
+    const version = core.st.version;
+    const user = userEvent.setup();
+    const { queryClient } = renderApp("/feeds/manual-block");
+    await screen.findByTestId("code-editor", undefined, T);
+    damaged = true;
+    await act(async () => { await queryClient.refetchQueries({ queryKey: qk.manualFile("manual-block"), exact: true }); });
+    await user.click(await screen.findByRole("button", { name: "Restore file" }));
+    await waitFor(() => expect(mutations(calls).some((c) => c.method === "PUT")).toBe(true), T);
+    const put = mutations(calls).find((c) => c.method === "PUT")!;
+    expect(put.query.get("base_version")).toBe(version);
+    expect(put.body).toBe(content);
+  });
+
   it("opens fresh navigation in recovery mode without loading corrupt text and replaces with new content", async () => {
     const user = userEvent.setup();
     const core = manualCore();

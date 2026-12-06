@@ -42,7 +42,6 @@ interface RecoveryCarry {
   said: { tone: "info" | "ok" | "failed"; text: string };
 }
 
-const metaOf = (f: FeedFile): FileMeta => ({ version: f.version, saved_at: f.saved_at, size: f.size });
 const saveOf = (f: FeedFile | null): Save => (f ? { version: f.version, at: f.saved_at } : { version: null, at: null });
 
 function unreadableMetaOf(error: unknown): RecoveryMeta | null {
@@ -82,7 +81,7 @@ interface EditorHandlers {
   onFile: (f: FeedFile | null) => void;
   onStatus: (st: FeedStatus) => void;
   onPageSave: (n: SaveNotice) => void;
-  onSaved: (m: FileMeta, snapshot: Text) => void;
+  onSaved: (file: FeedFile, snapshot: Text) => void;
   onIdle: (st: FeedStatus, items: RunRow[]) => void;
   onJob: (j: JobEvent, seen: number) => void;
   checkMoved: (fresh?: FeedFile | null, ours?: boolean) => void;
@@ -348,7 +347,7 @@ function ManualFileEditorInner({
   const qc = useQueryClient();
   const editor = React.useRef<CodeEditorHandle>(null);
   const [initial] = React.useState(() => latest?.content ?? "");
-  const [base, setBaseState] = React.useState<FileMeta | null>(latest ? metaOf(latest) : null);
+  const [base, setBaseState] = React.useState(latest);
   const [dirty, setDirtyState] = React.useState(false);
   // Unsaved text: its tab keeps it while another shows (components/patterns/drafts.tsx).
   useDraft(dirty);
@@ -400,9 +399,9 @@ function ManualFileEditorInner({
     return items;
   }, [id, line]);
 
-  const setBase = (m: FileMeta | null) => {
-    baseRef.current = m;
-    setBaseState(m);
+  const setBase = (file: FeedFile | null) => {
+    baseRef.current = file;
+    setBaseState(file);
   };
   const setWaiting = (w: Waiting | null) => {
     waitingRef.current = w;
@@ -429,7 +428,7 @@ function ManualFileEditorInner({
 
   const adopt = (fresh: FeedFile | null) => {
     editor.current?.load(fresh?.content ?? "");
-    setBase(fresh ? metaOf(fresh) : null);
+    setBase(fresh);
     setConflict(false);
     setElsewhere(null);
   };
@@ -568,10 +567,10 @@ function ManualFileEditorInner({
     checkMoved(known, true);
   };
   /** This editor's own save landed: the text it sent is the new base (its run is waited for as any save of the page's). */
-  const onSaved = (m: FileMeta, snapshot: Text) => {
+  const onSaved = (file: FeedFile, snapshot: Text) => {
     setConflict(false);
     setElsewhere(null);
-    setBase(m);
+    setBase(file);
     editor.current?.markClean(snapshot);
   };
   /**
@@ -733,9 +732,11 @@ function ManualFileEditorInner({
   const save = useMutation({
     mutationFn: async () => {
       const snapshot = editor.current?.doc() ?? Text.of([initial]);
-      const content = snapshot.toString();
-      const sent = baseRef.current?.version ?? null;
+      const original = baseRef.current;
+      const sent = original?.version ?? null;
       const wasUnreadable = unreadableVersion !== null && unreadableVersion === sent;
+      // CodeMirror normalizes line endings. A clean restore can reuse the verified response.
+      const content = wasUnreadable && !dirtyRef.current && original ? original.content : snapshot.toString();
       return pageWrite(
         line,
         // The file as it is (api.md §7); base_version left out only for the first save.
@@ -749,9 +750,9 @@ function ManualFileEditorInner({
           // line and the cache take the save (core's save time with it), this editor marks the
           // text it sent clean, and any other open editor of the feed takes the new file or says
           // it changed (manual-line.ts).
-          const m: FileMeta = { version: r.version, saved_at: r.saved_at ?? baseRef.current?.saved_at ?? "", size: utf8Length(content) };
-          qc.setQueryData<FeedFile>(qk.manualFile(id), { ...m, content });
-          handlers.current?.onSaved(m, snapshot);
+          const file = { version: r.version, saved_at: r.saved_at ?? original?.saved_at ?? "", size: utf8Length(content), content };
+          qc.setQueryData<FeedFile>(qk.manualFile(id), file);
+          handlers.current?.onSaved(file, snapshot);
           if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content });
           return { result: r, restored: !r.changed && wasUnreadable };
         },
