@@ -32,6 +32,8 @@
 // (A-17: the listener and the versions the record logged; `head`, `built_at` and `edge_config`
 // null as for versions core no longer keeps, `reason` null as from an older edge, `since`
 // incomplete) and the `temp_allow` events' `grants` (A-26: 0, the capture asked for none).
+// Adapted by hand to #159's ordered job snapshots, not recaptured: each `job` event's
+// `snapshot_epoch` ("w5-jobs-epoch") and monotonic `snapshot_seq` (1..4).
 // The mock core answers these GETs from here when a test gives no route of its own.
 import w5 from "./fixtures/w5.json";
 import type { SettingsView, UiEventFrame } from "@/api/types";

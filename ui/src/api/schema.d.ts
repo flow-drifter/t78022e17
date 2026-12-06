@@ -5761,6 +5761,17 @@ export interface components {
              *     same job another (a newer run can start before an older one ends: core.md §3).
              */
             run: number;
+            /**
+             * @description Identifies this running scheduler instance (changes on core restart or instance recovery),
+             *     scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+             */
+            snapshot_epoch: string;
+            /**
+             * Format: uint64
+             * @description Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+             *     `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+             */
+            snapshot_seq: number;
             target: string;
         };
         JobsView: {
@@ -5777,6 +5788,17 @@ export interface components {
             light_depth: number;
             /** Format: uint64 */
             light_dropped: number;
+            /**
+             * @description Identifies this running scheduler instance (changes on core restart or instance recovery),
+             *     scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+             */
+            snapshot_epoch: string;
+            /**
+             * Format: uint64
+             * @description Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+             *     `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+             */
+            snapshot_seq: number;
         };
         /** @description The weekly `k` choice of a provider with the planning budget's part in it (`provider_k`). */
         KChoice: {
@@ -16775,6 +16797,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description `bad_request`: the request carried more than 32 matching session cookies; nothing ended. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `unavailable`: session policy is updating (`Retry-After`); nothing ended. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
             };
             /** @description Error */
             default: {

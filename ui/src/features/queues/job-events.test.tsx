@@ -1,4 +1,5 @@
 // Job events: progress, and Check now's fallback when they don't come.
+import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -37,8 +38,19 @@ describe("job events", () => {
       spy.push(f?.queryKey);
       return orig(f as never);
     };
-    applyEvent(qc, job("feed_ingest", "manual-block", "start"));
-    expect(qc.getQueryData(qk.jobs)).toEqual({ light_depth: 0, light_dropped: 0, heavy_depth: 0, heavy_dropped: 0, heavy_completed: 30, heavy_failed: 0, heavy_running: "feed_ingest:manual-block" });
+    const first = job("feed_ingest", "manual-block", "start");
+    applyEvent(qc, first);
+    expect(qc.getQueryData(qk.jobs)).toEqual({
+      snapshot_epoch: first.data.snapshot_epoch,
+      snapshot_seq: first.data.snapshot_seq,
+      light_depth: 0,
+      light_dropped: 0,
+      heavy_depth: 0,
+      heavy_dropped: 0,
+      heavy_completed: 30,
+      heavy_failed: 0,
+      heavy_running: "feed_ingest:manual-block",
+    });
     expect(spy).toEqual([]);
     applyEvent(qc, job("bundle_build", "block-common", "end"));
     expect(spy).toEqual(expect.arrayContaining([qk.bundleStatus, qk.bundle("block-common", "status")]));
@@ -235,17 +247,22 @@ describe("Check now's fallback", () => {
   });
 });
 
-describe("delayed job snapshots vs newer GET /jobs (offline cache & transport)", () => {
-  it("reconciles without rolling back when a delayed lower-counter job frame lands after reconnect, then applies live frames with zero extra reads", async () => {
-    let jobsReply: JobsView = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 30,
-      heavy_failed: 0,
-      heavy_running: null,
-    };
+describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job frames", () => {
+  const view = (epoch: string, seq: number, overrides: Partial<JobsView> = {}): JobsView => ({
+    snapshot_epoch: epoch,
+    snapshot_seq: seq,
+    light_depth: 0,
+    light_dropped: 0,
+    heavy_depth: 0,
+    heavy_dropped: 0,
+    heavy_completed: 30,
+    heavy_failed: 0,
+    heavy_running: null,
+    ...overrides,
+  });
+
+  it("rejects multiple delayed equal-counter frames at first open and reconnect with zero extra reads while keeping lifecycle reports, invalidations and newer equal-counter frames live", async () => {
+    let jobsReply = view("epoch-a", 20, { heavy_completed: 30, heavy_running: null });
     const { calls } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     qc.setQueryData(qk.bundleStatus, { seeded: true });
@@ -262,321 +279,76 @@ describe("delayed job snapshots vs newer GET /jobs (offline cache & transport)",
     );
 
     openSocket();
-    await waitFor(() => expect(result.current.jobs.data?.heavy_completed).toBe(30), T);
+    await waitFor(() => expect(result.current.jobs.data?.snapshot_seq).toBe(20), T);
+    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+    const readsAtFirstOpen = calls.filter((c) => c.path === "/jobs").length;
 
-    // On reconnect, core's GET /jobs already reflects later completions/failures before a
-    // delayed older `job` snapshot reaches the browser.
-    jobsReply = {
-      light_depth: 0,
-      light_dropped: 1,
-      heavy_depth: 0,
-      heavy_dropped: 1,
-      heavy_completed: 35,
-      heavy_failed: 2,
-      heavy_running: null,
-    };
+    // 1. Multiple delayed equal-counter buffered frames arrive at first open (seq 17, 18, 19 <= 20):
+    //    NONE roll back `qk.jobs`, 0 extra GET /jobs reads fire, yet lifecycle reports & bundle
+    //    status invalidations still run for every skipped snapshot.
+    act(() => {
+      socket().emit(job("bundle_build", "block-common", "start", { ...view("epoch-a", 17, { light_depth: 3, heavy_depth: 2, heavy_running: "bundle_build:block-common" }) }));
+      socket().emit(job("bundle_build", "allow-common", "start", { ...view("epoch-a", 18, { light_depth: 1, heavy_depth: 1, heavy_running: "bundle_build:allow-common" }) }));
+      socket().emit(job("bundle_build", "warn-common", "end", { ...view("epoch-a", 19, { light_depth: 2, heavy_depth: 1, heavy_running: "bundle_build:warn-common" }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAtFirstOpen);
+    expect(result.current.reports.map((r) => r.job)).toEqual([
+      "bundle_build:block-common",
+      "bundle_build:allow-common",
+      "bundle_build:warn-common",
+    ]);
+    expect(qc.getQueryState(qk.bundleStatus)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(qk.bundle("block-common", "status"))?.isInvalidated).toBe(true);
+
+    // 2. Genuinely newer equal-counter frame (seq 21 > 20) applies immediately with 0 extra reads.
+    act(() =>
+      socket().emit(
+        job("bundle_build", "live-one", "start", {
+          ...view("epoch-a", 21, { heavy_depth: 1, heavy_running: "bundle_build:live-one" }),
+        }),
+      ),
+    );
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(21);
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:live-one");
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAtFirstOpen);
+
+    // 3. Reconnect settles at seq 40 -> multiple delayed frames (lower-counter seq 30 AND
+    //    equal-counter seq 38, 39) are all skipped with 0 extra reads; newer equal-counter seq 41
+    //    and completion seq 42 apply immediately with 0 extra reads.
+    jobsReply = view("epoch-a", 40, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, heavy_running: null });
     await reconnect();
-    await waitFor(() => expect(result.current.jobs.data?.heavy_completed).toBe(35), T);
+    await waitFor(() => expect(result.current.jobs.data?.snapshot_seq).toBe(40), T);
     await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
     const readsAfterReconnect = calls.filter((c) => c.path === "/jobs").length;
 
-    // Delayed older snapshot arrives after GET /jobs landed.
-    act(() =>
-      socket().emit(
-        job("bundle_build", "block-common", "start", {
-          light_depth: 4,
-          light_dropped: 0,
-          heavy_depth: 2,
-          heavy_dropped: 0,
-          heavy_completed: 30,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:block-common",
-        }),
-      ),
-    );
+    act(() => {
+      socket().emit(job("bundle_build", "old-lower", "start", { ...view("epoch-a", 30, { heavy_completed: 30, heavy_running: "bundle_build:old-lower" }) }));
+      socket().emit(job("bundle_build", "old-eq-1", "start", { ...view("epoch-a", 38, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, heavy_depth: 2, heavy_running: "bundle_build:old-eq-1" }) }));
+      socket().emit(job("bundle_build", "old-eq-2", "start", { ...view("epoch-a", 39, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, light_depth: 4, heavy_running: "bundle_build:old-eq-2" }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect);
 
-    // Cache never rolls back to the delayed snapshot, preserves lifecycle reports and bundle
-    // invalidations, and reconciles with one bounded GET /jobs.
-    expect(qc.getQueryData(qk.jobs)).toEqual(jobsReply);
-    expect(result.current.reports).toHaveLength(1);
-    expect(result.current.reports[0]?.job).toBe("bundle_build:block-common");
-    expect(result.current.reports[0]?.phase).toBe("start");
-    expect(qc.getQueryState(qk.bundleStatus)?.isInvalidated).toBe(true);
-    expect(qc.getQueryState(qk.bundle("block-common", "status"))?.isInvalidated).toBe(true);
-    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect + 1), T);
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(qc.getQueryData(qk.jobs)).toEqual(jobsReply);
-
-    // Once reconciliation settled, steady-state live frames apply immediately with 0 extra reads.
-    const readsAfterReconcile = calls.filter((c) => c.path === "/jobs").length;
-    act(() =>
-      socket().emit(
-        job("bundle_build", "block-common", "start", {
-          light_depth: 0,
-          light_dropped: 1,
-          heavy_depth: 0,
-          heavy_dropped: 1,
-          heavy_completed: 35,
-          heavy_failed: 2,
-          heavy_running: "bundle_build:block-common",
-        }),
-      ),
-    );
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:block-common");
-    act(() =>
-      socket().emit(
-        job("bundle_build", "block-common", "end", {
-          light_depth: 0,
-          light_dropped: 1,
-          heavy_depth: 0,
-          heavy_dropped: 1,
-          heavy_completed: 36,
-          heavy_failed: 2,
-          heavy_running: null,
-        }),
-      ),
-    );
+    act(() => {
+      socket().emit(job("bundle_build", "fresh", "start", { ...view("epoch-a", 41, { heavy_completed: 35, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, heavy_depth: 1, heavy_running: "bundle_build:fresh" }) }));
+      socket().emit(job("bundle_build", "fresh", "end", { ...view("epoch-a", 42, { heavy_completed: 36, heavy_failed: 2, heavy_dropped: 1, light_dropped: 1, heavy_depth: 0, heavy_running: null }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(42);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(36);
     expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconcile);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect);
   });
 
-  it("does not roll back a settled GET /jobs on delayed equal-counter running/depth differences, and converges for newer post-reconnect frames", async () => {
-    let jobsReply: JobsView = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 30,
-      heavy_failed: 0,
-      heavy_running: null,
-    };
-    const { calls } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { result } = renderHook(
-      () => {
-        useEventStream();
-        return useJobs();
-      },
-      { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
-    );
-
-    openSocket();
-    await waitFor(() => expect(result.current.data?.heavy_completed).toBe(30), T);
-
-    // 1. Settled reconnect GET /jobs says idle (depth 0, running null); a delayed equal-counter
-    //    frame carrying stale running/depth values arrives afterwards.
-    await reconnect();
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    const readsAfterReconnect1 = calls.filter((c) => c.path === "/jobs").length;
-
-    act(() =>
-      socket().emit(
-        job("bundle_build", "block-common", "start", {
-          light_depth: 3,
-          light_dropped: 0,
-          heavy_depth: 2,
-          heavy_dropped: 0,
-          heavy_completed: 30,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:block-common",
-        }),
-      ),
-    );
-    // Must not roll back to the delayed equal-counter snapshot; reconciles via one bounded read.
-    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect1 + 1), T);
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-
-    // 2. Settled reconnect GET /jobs followed by a genuinely newer equal-counter `start` frame
-    //    (core is actually running the job now): bounded reconciliation converges to the live
-    //    running state, and the following `end` frame applies directly with 0 extra reads.
-    await reconnect();
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    const readsAfterReconnect2 = calls.filter((c) => c.path === "/jobs").length;
-
-    jobsReply = {
-      ...jobsReply,
-      heavy_depth: 1,
-      heavy_running: "bundle_build:allow-common",
-    };
-    act(() =>
-      socket().emit(
-        job("bundle_build", "allow-common", "start", {
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 1,
-          heavy_dropped: 0,
-          heavy_completed: 30,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:allow-common",
-        }),
-      ),
-    );
-    await waitFor(() => expect(result.current.data?.heavy_running).toBe("bundle_build:allow-common"), T);
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReconnect2 + 1);
-
-    const readsBeforeEnd = calls.filter((c) => c.path === "/jobs").length;
-    act(() =>
-      socket().emit(
-        job("bundle_build", "allow-common", "end", {
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 31,
-          heavy_failed: 0,
-          heavy_running: null,
-        }),
-      ),
-    );
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(31);
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeEnd);
-
-    // 3. Unsolicited periodic/manual GET /jobs settles while socket is open; a delayed
-    //    equal-counter frame with stale running/depth still reconciles instead of rolling back.
-    jobsReply = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 31,
-      heavy_failed: 0,
-      heavy_running: null,
-    };
-    await act(async () => {
-      await qc.refetchQueries({ queryKey: qk.jobs, exact: true });
-    });
-    const readsAfterPoll = calls.filter((c) => c.path === "/jobs").length;
-    act(() =>
-      socket().emit(
-        job("bundle_build", "stale-job", "start", {
-          light_depth: 1,
-          light_dropped: 0,
-          heavy_depth: 1,
-          heavy_dropped: 0,
-          heavy_completed: 31,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:stale-job",
-        }),
-      ),
-    );
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
-    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterPoll + 1), T);
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-  });
-
-  it("recovers from counter rollover or reset without resync via bounded reconciliation instead of stalling", async () => {
-    let jobsReply: JobsView = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 100,
-      heavy_failed: 3,
-      heavy_running: null,
-    };
-    const { calls } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { result } = renderHook(
-      () => {
-        useEventStream();
-        return useJobs();
-      },
-      { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
-    );
-
-    openSocket();
-    await waitFor(() => expect(result.current.data?.heavy_completed).toBe(100), T);
-    const readsBeforeRollover = calls.filter((c) => c.path === "/jobs").length;
-
-    // Counters wrap/reset to 0 WITHOUT a resync invalidating `qk.jobs`.
-    jobsReply = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 0,
-      heavy_failed: 0,
-      heavy_running: "bundle_build:after-reset",
-    };
-    act(() =>
-      socket().emit(
-        job("bundle_build", "after-reset", "start", {
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 0,
-          heavy_failed: 0,
-          heavy_running: "bundle_build:after-reset",
-        }),
-      ),
-    );
-    // Bounded reconciliation adopts the reset counter from GET /jobs.
-    await waitFor(() => expect(result.current.data?.heavy_completed).toBe(0), T);
-    expect(result.current.data?.heavy_running).toBe("bundle_build:after-reset");
-    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeRollover + 1);
-
-    // Subsequent live frames after rollover apply immediately with 0 extra reads.
-    const readsAfterRollover = calls.filter((c) => c.path === "/jobs").length;
-    act(() =>
-      socket().emit(
-        job("bundle_build", "after-reset", "end", {
-          light_depth: 0,
-          light_dropped: 0,
-          heavy_depth: 0,
-          heavy_dropped: 0,
-          heavy_completed: 1,
-          heavy_failed: 0,
-          heavy_running: null,
-        }),
-      ),
-    );
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
-    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterRollover);
-
-    // Explicit `resync(qc, true)` (instance recovery) also stays clean.
-    jobsReply = { ...jobsReply, heavy_completed: 0, heavy_running: null };
-    act(() => resync(qc, true));
-    await waitFor(() => expect(result.current.data?.heavy_completed).toBe(0), T);
-    act(() =>
-      socket().emit(
-        job("bundle_build", "block-common", "end", {
-          heavy_completed: 1,
-          heavy_failed: 0,
-          heavy_running: null,
-        }),
-      ),
-    );
-    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
-  });
-
-  it("coalesces successive delayed and newer job frames colliding with an in-flight GET /jobs without rolling back or flickering", async () => {
+  it("prevents a slow in-flight passive poll GET /jobs from rolling back newer WS frames, and rejects delayed frames after a passive poll settles", async () => {
     let release!: () => void;
     let gate: Promise<void> | null = null;
-    let jobsReply: JobsView = {
-      light_depth: 0,
-      light_dropped: 0,
-      heavy_depth: 0,
-      heavy_dropped: 0,
-      heavy_completed: 30,
-      heavy_failed: 0,
-      heavy_running: null,
-    };
+    let jobsReply = view("epoch-a", 10, { heavy_completed: 30, heavy_running: null });
     const { calls, fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
     vi.stubGlobal("fetch", async (req: Request) => {
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs") && gate) {
         const pending = gate;
         gate = null;
-        // Capture core's response before the later `job` frames arrive so the in-flight reconnect
-        // read truly delivers the older snapshot while the coalesced follow-up delivers the newer.
         const resp = await fetchMock(req);
         await pending;
         return resp;
@@ -593,71 +365,217 @@ describe("delayed job snapshots vs newer GET /jobs (offline cache & transport)",
         { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
       );
       openSocket();
-      await waitFor(() => expect(result.current.data?.heavy_completed).toBe(30), T);
+      await waitFor(() => expect(result.current.data?.snapshot_seq).toBe(10), T);
 
-      // Hold the reconnect's GET /jobs while BOTH a delayed equal-counter `start` AND a newer
-      // `end` arrive successively on the socket.
+      // 1. Passive poll starts (captures seq 12 on core), while live WS frames advance cache to
+      //    seq 15 and 16 before the slow poll resolves: slow poll must NOT roll back seq 16.
+      jobsReply = view("epoch-a", 12, { heavy_completed: 30, heavy_running: "bundle_build:mid" });
       gate = new Promise<void>((r) => {
         release = r;
       });
-      jobsReply = { ...jobsReply, heavy_completed: 30, heavy_running: null, heavy_depth: 0 };
-      const readsBeforeReconnect = calls.filter((c) => c.path === "/jobs").length;
-      await reconnect();
+      const refetchPromise = qc.refetchQueries({ queryKey: qk.jobs, exact: true });
       await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("fetching"), T);
-      await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeReconnect + 1), T);
 
       act(() => {
-        socket().emit(
-          job("bundle_build", "stale-job", "start", {
-            heavy_completed: 30,
-            heavy_failed: 0,
-            heavy_running: "bundle_build:stale-job",
-            heavy_depth: 1,
-          }),
-        );
-        socket().emit(
-          job("bundle_build", "new-job", "end", {
-            heavy_completed: 32,
-            heavy_failed: 0,
-            heavy_running: null,
-            heavy_depth: 0,
-          }),
-        );
+        socket().emit(job("bundle_build", "newer", "start", { ...view("epoch-a", 15, { heavy_completed: 31, heavy_running: "bundle_build:newer" }) }));
+        socket().emit(job("bundle_build", "newer", "end", { ...view("epoch-a", 16, { heavy_completed: 32, heavy_running: null }) }));
       });
-      // Stale buffered `heavy_running` does not flicker over the in-flight read.
+      expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(16);
+
+      await act(async () => {
+        release();
+        await refetchPromise;
+      });
+      expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(16);
+      expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(32);
       expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
 
-      // When the in-flight reconnect read settles with 30, the coalesced follow-up read runs and
-      // converges to core's latest state (32) with only 1 follow-up GET /jobs for both frames.
-      jobsReply = {
-        ...jobsReply,
-        heavy_completed: 32,
-        heavy_failed: 0,
-        heavy_running: null,
-        heavy_depth: 0,
-      };
-      await act(async () => release());
-      await waitFor(() => expect(result.current.data?.heavy_completed).toBe(32), T);
-      await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      // 2. Passive poll settles ahead at seq 20 -> multiple delayed equal-counter frames (seq 18,
+      //    19) are skipped with 0 extra reads.
+      jobsReply = view("epoch-a", 20, { heavy_completed: 32, heavy_depth: 0, heavy_running: null });
+      await act(async () => {
+        await qc.refetchQueries({ queryKey: qk.jobs, exact: true });
+      });
+      const readsAfterPoll = calls.filter((c) => c.path === "/jobs").length;
+      act(() => {
+        socket().emit(job("bundle_build", "stale-1", "start", { ...view("epoch-a", 18, { heavy_completed: 32, heavy_depth: 2, heavy_running: "bundle_build:stale-1" }) }));
+        socket().emit(job("bundle_build", "stale-2", "start", { ...view("epoch-a", 19, { heavy_completed: 32, light_depth: 3, heavy_running: "bundle_build:stale-2" }) }));
+      });
       expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
-      expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeReconnect + 2);
-
-      // Subsequent live frames apply immediately with 0 extra reads.
-      const readsAfterConverge = calls.filter((c) => c.path === "/jobs").length;
-      act(() =>
-        socket().emit(
-          job("bundle_build", "next-job", "start", {
-            heavy_completed: 32,
-            heavy_failed: 0,
-            heavy_running: "bundle_build:next-job",
-            heavy_depth: 1,
-          }),
-        ),
-      );
-      expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:next-job");
-      expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterConverge);
+      expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterPoll);
     } finally {
       vi.stubGlobal("fetch", fetchMock);
     }
+  });
+
+  it("handles inactive cache reactivation without letting delayed frames clear staleness or overwrite the reactivated read", async () => {
+    let jobsReply = view("epoch-a", 10, { heavy_completed: 30, heavy_running: null });
+    const { calls } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
+    renderHook(() => useEventStream(), { wrapper });
+    const firstMount = renderHook(() => useJobs(), { wrapper });
+
+    openSocket();
+    await waitFor(() => expect(firstMount.result.current.data?.snapshot_seq).toBe(10), T);
+
+    // Unmount `useJobs` so `qk.jobs` becomes inactive while the event stream stays open.
+    firstMount.unmount();
+    const readsWhileInactive = calls.filter((c) => c.path === "/jobs").length;
+
+    // Reconnect marks the inactive `qk.jobs` invalidated without fetching while unmounted.
+    jobsReply = view("epoch-a", 25, { heavy_completed: 30, heavy_running: null, heavy_depth: 0 });
+    await reconnect();
+    expect(qc.getQueryState(qk.jobs)?.isInvalidated).toBe(true);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsWhileInactive);
+
+    // Delayed frames (seq 8, 12) arrive while inactive: must NOT clear `isInvalidated` or fetch.
+    act(() => {
+      socket().emit(job("bundle_build", "old-inactive-1", "start", { ...view("epoch-a", 8, { heavy_running: "bundle_build:old-inactive-1" }) }));
+      socket().emit(job("bundle_build", "old-inactive-2", "start", { ...view("epoch-a", 12, { heavy_running: "bundle_build:old-inactive-2" }) }));
+    });
+    expect(qc.getQueryState(qk.jobs)?.isInvalidated).toBe(true);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsWhileInactive);
+
+    // Reactivate `useJobs`: fetches fresh seq 25.
+    const secondMount = renderHook(() => useJobs(), { wrapper });
+    await waitFor(() => expect(secondMount.result.current.data?.snapshot_seq).toBe(25), T);
+    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+    const readsAfterReactivate = calls.filter((c) => c.path === "/jobs").length;
+    expect(readsAfterReactivate).toBe(readsWhileInactive + 1);
+
+    // Multiple delayed equal-counter frames after reactivation (seq 21, 22, 24 <= 25) are skipped
+    // with 0 extra reads, and genuinely newer equal-counter seq 26 applies immediately.
+    act(() => {
+      socket().emit(job("bundle_build", "late-1", "start", { ...view("epoch-a", 21, { heavy_depth: 2, heavy_running: "bundle_build:late-1" }) }));
+      socket().emit(job("bundle_build", "late-2", "start", { ...view("epoch-a", 22, { light_depth: 3, heavy_running: "bundle_build:late-2" }) }));
+      socket().emit(job("bundle_build", "late-3", "start", { ...view("epoch-a", 24, { heavy_depth: 1, heavy_running: "bundle_build:late-3" }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReactivate);
+
+    act(() =>
+      socket().emit(
+        job("bundle_build", "live-after-reactivate", "start", {
+          ...view("epoch-a", 26, { heavy_depth: 1, heavy_running: "bundle_build:live-after-reactivate" }),
+        }),
+      ),
+    );
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(26);
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:live-after-reactivate");
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReactivate);
+  });
+
+  it("handles restart, rollover, and instance replacement without letting pre-rollover high counters overwrite post-rollover zero", async () => {
+    let jobsReply = view("epoch-old", 500, { heavy_completed: 100, heavy_failed: 3, heavy_running: null });
+    const { calls } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => {
+        useEventStream();
+        const jobs = useJobs();
+        const reports = useJobReports(0, (j) => j.kind === "bundle_build");
+        return { jobs, reports };
+      },
+      { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
+    );
+
+    openSocket();
+    await waitFor(() => expect(result.current.jobs.data?.heavy_completed).toBe(100), T);
+
+    // 1. Instance replacement (`resync(qc, true)`): core restarts on `epoch-new` at seq 0,
+    //    heavy_completed 0. Late pre-rollover high-counter frames from `epoch-old` (seq 501, 505,
+    //    heavy_completed 105) must NOT overwrite zero and trigger 0 extra reads, while lifecycle
+    //    reports still arrive.
+    jobsReply = view("epoch-new", 0, { heavy_completed: 0, heavy_failed: 0, heavy_running: null });
+    act(() => resync(qc, true));
+    await waitFor(() => expect(result.current.jobs.data?.snapshot_epoch).toBe("epoch-new"), T);
+    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+    const readsAfterReplace = calls.filter((c) => c.path === "/jobs").length;
+
+    act(() => {
+      socket().emit(job("bundle_build", "pre-restart-1", "end", { ...view("epoch-old", 501, { heavy_completed: 101, heavy_failed: 3 }) }));
+      socket().emit(job("bundle_build", "pre-restart-2", "end", { ...view("epoch-old", 505, { heavy_completed: 105, heavy_failed: 3 }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReplace);
+    expect(result.current.reports.map((r) => r.job)).toEqual([
+      "bundle_build:pre-restart-1",
+      "bundle_build:pre-restart-2",
+    ]);
+
+    // Live frame in `epoch-new` applies immediately with 0 extra reads.
+    act(() =>
+      socket().emit(
+        job("bundle_build", "post-restart", "start", {
+          ...view("epoch-new", 1, { heavy_completed: 0, heavy_failed: 0, heavy_running: "bundle_build:post-restart" }),
+        }),
+      ),
+    );
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBe("bundle_build:post-restart");
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterReplace);
+
+    // 2. Restart / sequence rollover WITHOUT `resync`: core switches to `epoch-rollover` at seq 1,
+    //    heavy_completed 0. A WS frame from `epoch-rollover` reconciles with 1 bounded GET /jobs,
+    //    adopts `epoch-rollover`, retires `epoch-new`, rejects late `epoch-new` frames with 0
+    //    reads, and applies subsequent `epoch-rollover` frames with 0 reads.
+    const readsBeforeRollover = calls.filter((c) => c.path === "/jobs").length;
+    jobsReply = view("epoch-rollover", 1, { heavy_completed: 0, heavy_failed: 0, heavy_running: "bundle_build:after-rollover" });
+    act(() =>
+      socket().emit(
+        job("bundle_build", "after-rollover", "start", {
+          ...view("epoch-rollover", 1, { heavy_completed: 0, heavy_failed: 0, heavy_running: "bundle_build:after-rollover" }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(result.current.jobs.data?.snapshot_epoch).toBe("epoch-rollover"), T);
+    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeRollover + 1);
+    expect(qc.getQueryData<JobsView>(qk.jobs)).toEqual(jobsReply);
+
+    const readsAfterRollover = calls.filter((c) => c.path === "/jobs").length;
+    act(() => {
+      // Stale `epoch-new` frame (now retired) is skipped with 0 extra reads.
+      socket().emit(job("bundle_build", "stale-prev-epoch", "end", { ...view("epoch-new", 99, { heavy_completed: 99 }) }));
+      // Subsequent live `epoch-rollover` frame applies immediately with 0 extra reads.
+      socket().emit(job("bundle_build", "after-rollover", "end", { ...view("epoch-rollover", 2, { heavy_completed: 1, heavy_failed: 0, heavy_running: null }) }));
+    });
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterRollover);
+
+    // 3. Unseen foreign old epoch (`epoch-ancient`, high counters 999) arriving when cache is on
+    //    `epoch-rollover`: does NOT overwrite `epoch-rollover`, reconciles once via GET /jobs
+    //    which confirms `epoch-rollover` and retires `epoch-ancient`, so a second `epoch-ancient`
+    //    frame is skipped with 0 extra reads.
+    jobsReply = view("epoch-rollover", 2, { heavy_completed: 1, heavy_failed: 0, heavy_running: null });
+    const readsBeforeAncient = calls.filter((c) => c.path === "/jobs").length;
+    act(() =>
+      socket().emit(
+        job("bundle_build", "ancient-1", "end", {
+          ...view("epoch-ancient", 999, { heavy_completed: 999 }),
+        }),
+      ),
+    );
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
+    await waitFor(() => expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsBeforeAncient + 1), T);
+    await waitFor(() => expect(qc.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
+
+    // Second frame from now-retired `epoch-ancient` causes 0 extra reads.
+    const readsAfterAncient = calls.filter((c) => c.path === "/jobs").length;
+    act(() =>
+      socket().emit(
+        job("bundle_build", "ancient-2", "end", {
+          ...view("epoch-ancient", 1000, { heavy_completed: 1000 }),
+        }),
+      ),
+    );
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-rollover");
+    expect(qc.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
+    expect(calls.filter((c) => c.path === "/jobs").length).toBe(readsAfterAncient);
   });
 });

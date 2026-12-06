@@ -25,7 +25,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -204,6 +204,67 @@ pub struct HeavyQueue {
     pub waiting_total: u64,
 }
 
+/// Largest `snapshot_seq` emitted within one [`JobsSnapshot::epoch`] before rotating the epoch:
+/// `2^53 - 1`, so every sequence number stays an exact JavaScript safe integer.
+const MAX_SNAPSHOT_SEQ: u64 = (1u64 << 53) - 1;
+
+/// Coherent snapshot of both job lanes' externally visible state (`GET /jobs` and `job` WebSocket
+/// frames), paired with a process-unique `epoch` and strictly monotonic `seq` derived atomically
+/// under one mutex whenever any visible field changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobsSnapshot {
+    pub epoch: String,
+    pub seq: u64,
+    pub light_depth: usize,
+    pub light_dropped: u64,
+    pub heavy_depth: usize,
+    pub heavy_dropped: u64,
+    pub heavy_completed: u64,
+    pub heavy_failed: u64,
+    pub heavy_running: Option<String>,
+}
+
+impl JobsSnapshot {
+    fn new() -> Self {
+        Self {
+            epoch: crate::util::random_hex(16),
+            seq: 0,
+            light_depth: 0,
+            light_dropped: 0,
+            heavy_depth: 0,
+            heavy_dropped: 0,
+            heavy_completed: 0,
+            heavy_failed: 0,
+            heavy_running: None,
+        }
+    }
+
+    fn bump_seq(&mut self) {
+        if self.seq < MAX_SNAPSHOT_SEQ {
+            self.seq += 1;
+        } else {
+            self.epoch = crate::util::random_hex(16);
+            self.seq = 0;
+        }
+    }
+
+    fn sync_heavy(&mut self, s: &HeavyStats) {
+        let changed = self.heavy_depth != s.queued
+            || self.heavy_dropped != s.dropped
+            || self.heavy_completed != s.completed
+            || self.heavy_failed != s.failed
+            || self.heavy_running != s.running;
+        if changed {
+            self.heavy_depth = s.queued;
+            self.heavy_dropped = s.dropped;
+            self.heavy_completed = s.completed;
+            self.heavy_failed = s.failed;
+            self.heavy_running.clone_from(&s.running);
+            self.bump_seq();
+        }
+    }
+}
+
 /// Heavy-lane counters.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct HeavyStats {
@@ -237,6 +298,8 @@ struct HeavyInner {
     aging_step: Duration,
     seq: AtomicU64,
     stats: Mutex<HeavyStats>,
+    /// Shared coherent snapshot leaf lock (lock order: `queue` -> `stats` -> `snapshot`).
+    snapshot: Arc<Mutex<JobsSnapshot>>,
     observer: Mutex<Option<JobObserver>>,
     /// Bumped with every change to `stats` ([`HeavyLane::activity`]).
     activity: tokio::sync::watch::Sender<u64>,
@@ -276,6 +339,10 @@ impl HeavyLane {
     pub const AGING_STEP: Duration = Duration::from_secs(600);
 
     pub fn new(cap: usize, aging_step: Duration) -> Self {
+        Self::with_snapshot(cap, aging_step, Arc::new(Mutex::new(JobsSnapshot::new())))
+    }
+
+    fn with_snapshot(cap: usize, aging_step: Duration, snapshot: Arc<Mutex<JobsSnapshot>>) -> Self {
         Self {
             inner: Arc::new(HeavyInner {
                 queue: Mutex::new(Vec::new()),
@@ -287,6 +354,7 @@ impl HeavyLane {
                 timings: Default::default(),
                 full: Default::default(),
                 stats: Mutex::new(HeavyStats::default()),
+                snapshot,
                 observer: Mutex::new(None),
                 activity: tokio::sync::watch::Sender::new(0),
             }),
@@ -373,8 +441,8 @@ impl HeavyLane {
             Submitted::Queued
         };
         let len = q.len();
-        drop(q);
         self.bump(|s| s.queued = len);
+        drop(q);
         self.inner.notify.notify_one();
         Ok(result)
     }
@@ -402,15 +470,18 @@ impl HeavyLane {
         let pending = match self.inner.queue.lock() {
             Ok(mut q) => {
                 self.inner.closed.store(true, Ordering::Release);
-                std::mem::take(&mut *q)
+                let pending = std::mem::take(&mut *q);
+                self.bump(|s| s.queued = 0);
+                pending
             }
             Err(poisoned) => {
                 let mut q = poisoned.into_inner();
                 self.inner.closed.store(true, Ordering::Release);
-                std::mem::take(&mut *q)
+                let pending = std::mem::take(&mut *q);
+                self.bump(|s| s.queued = 0);
+                pending
             }
         };
-        self.bump(|s| s.queued = 0);
         if !pending.is_empty() {
             tracing::debug!(jobs = pending.len(), "heavy lane closed; queued jobs dropped");
         }
@@ -518,6 +589,8 @@ impl HeavyLane {
     fn bump(&self, f: impl FnOnce(&mut HeavyStats)) {
         if let Ok(mut s) = self.inner.stats.lock() {
             f(&mut s);
+            let mut snap = self.inner.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            snap.sync_heavy(&s);
         }
         self.inner.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -544,21 +617,19 @@ impl HeavyLane {
                 (self.effective(e.base, waited), e.enqueued, e.seq)
             })
             .map(|(i, _)| i)?;
-        // Marked running before it leaves the queue (queue lock, then stats lock: nothing takes
-        // them the other way round): at every instant the job is queued or running, so an
-        // observer reading `depth()` and `stats().running` never sees an idle lane while a job
-        // is picked but not yet started.
+        // Marked running and dequeued atomically under queue -> stats -> snapshot: at every
+        // instant the job is queued or running, never neither and never double-counted in depth.
         let label = format!("{}:{}", q[best].job.kind(), q[best].job.target());
         let active = self.queue_job(&q[best], now);
-        self.bump(|s| {
-            s.running = Some(label);
-            s.active = Some(active);
-        });
         let mut e = q.swap_remove(best);
         e.waited += now.saturating_duration_since(e.wait_start);
         let len = q.len();
+        self.bump(|s| {
+            s.running = Some(label);
+            s.active = Some(active);
+            s.queued = len;
+        });
         drop(q);
-        self.bump(|s| s.queued = len);
         Some(e)
     }
 
@@ -583,8 +654,8 @@ impl HeavyLane {
         e.wait_start = Instant::now();
         q.push(e);
         let len = q.len();
-        drop(q);
         self.bump(|s| s.queued = len);
+        drop(q);
         true
     }
 
@@ -647,22 +718,23 @@ impl HeavyLane {
             self.bump(|s| s.steps += 1);
             let ms = || Some(picket_api::duration::as_millis_u64(since.elapsed()));
             let wait_ms = picket_api::duration::as_millis_u64(entry.waited);
-            let ended = match r {
-                Ok(Step::More) => (!self.requeue(entry)).then_some("superseded"),
+            let (ended, completed_inc, failed_inc) = match r {
+                Ok(Step::More) => ((!self.requeue(entry)).then_some("superseded"), 0, 0),
                 Ok(Step::Done) => {
-                    self.bump(|s| s.completed += 1);
                     tracing::debug!(job = %label, ms = picket_api::duration::as_millis_u64(started.elapsed()), "heavy job done");
-                    Some("ok")
+                    (Some("ok"), 1, 0)
                 }
                 Err(e) => {
-                    self.bump(|s| s.failed += 1);
                     tracing::warn!(job = %label, error = %format!("{e:#}"), "heavy job failed");
-                    Some("failed")
+                    (Some("failed"), 0, 1)
                 }
             };
             // Only now: a job between two steps is always counted as queued or running, so the
-            // stats never show an idle lane while a job still has steps left.
+            // stats never show an idle lane while a job still has steps left, and completion/failure
+            // counters advance atomically with clearing `running`.
             self.bump(|s| {
+                s.completed += completed_inc;
+                s.failed += failed_inc;
                 s.running = None;
                 s.active = None;
             });
@@ -691,8 +763,7 @@ pub struct LightLane {
     concurrency: usize,
     global: Arc<Semaphore>,
     keyed: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
-    waiting: Arc<AtomicUsize>,
-    dropped: Arc<AtomicU64>,
+    snapshot: Arc<Mutex<JobsSnapshot>>,
     cap: usize,
     /// Told each job's duration once it ends: its kind ([`job_kind`] of its first key, else
     /// `light`) and milliseconds (`job_ms`, core.md §10).
@@ -722,6 +793,10 @@ impl LightLane {
     pub const DEFAULT_KEY_LIMIT: usize = 4;
 
     pub fn new(concurrency: usize, cap: usize) -> Self {
+        Self::with_snapshot(concurrency, cap, Arc::new(Mutex::new(JobsSnapshot::new())))
+    }
+
+    fn with_snapshot(concurrency: usize, cap: usize, snapshot: Arc<Mutex<JobsSnapshot>>) -> Self {
         Self {
             timing: Default::default(),
             queued_at: Default::default(),
@@ -729,8 +804,7 @@ impl LightLane {
             concurrency,
             global: Arc::new(Semaphore::new(concurrency)),
             keyed: Arc::new(Mutex::new(HashMap::new())),
-            waiting: Arc::new(AtomicUsize::new(0)),
-            dropped: Arc::new(AtomicU64::new(0)),
+            snapshot,
             cap,
             timer: Arc::new(Mutex::new(None)),
         }
@@ -782,9 +856,19 @@ impl LightLane {
         Fut: Future + Send + 'static,
         Fut::Output: Send + 'static,
     {
-        if self.waiting.fetch_add(1, Ordering::AcqRel) >= self.cap {
-            self.waiting.fetch_sub(1, Ordering::AcqRel);
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let admitted_ok = {
+            let mut snap = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            if snap.light_depth >= self.cap {
+                snap.light_dropped += 1;
+                snap.bump_seq();
+                false
+            } else {
+                snap.light_depth += 1;
+                snap.bump_seq();
+                true
+            }
+        };
+        if !admitted_ok {
             return None;
         }
         let lane = self.clone();
@@ -794,7 +878,7 @@ impl LightLane {
             .map(|k| job_kind(k))
             .unwrap_or_else(|| "light".into());
         let keys: Arc<[String]> = keys.iter().map(|k| k.to_string()).collect();
-        let waiting = self.waiting.clone();
+        let snapshot = self.snapshot.clone();
         // Capture the guard before spawn: abort can drop a task before its first poll.
         let queued = Instant::now();
         let timing = self.timing.clone();
@@ -807,7 +891,7 @@ impl LightLane {
             lane: self.clone(),
             key,
         };
-        let admitted = Admitted(waiting);
+        let admitted = Admitted(snapshot);
         Some(tokio::spawn(async move {
             let _admitted = admitted;
             let permit = lane.acquire(&keys).await;
@@ -872,11 +956,17 @@ impl LightLane {
 
     /// Jobs waiting or running.
     pub fn depth(&self) -> usize {
-        self.waiting.load(Ordering::Acquire)
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .light_depth
     }
 
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .light_dropped
     }
 }
 
@@ -915,7 +1005,7 @@ impl LightSlot {
 }
 
 /// One admitted light-lane job; dropping it frees its admission slot.
-struct Admitted(Arc<AtomicUsize>);
+struct Admitted(Arc<Mutex<JobsSnapshot>>);
 
 /// Removed both when a job takes its slot and when a waiting future is cancelled.
 struct WaitingForSlot {
@@ -935,7 +1025,9 @@ impl Drop for WaitingForSlot {
 
 impl Drop for Admitted {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut snap = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        snap.light_depth = snap.light_depth.saturating_sub(1);
+        snap.bump_seq();
     }
 }
 
@@ -1048,6 +1140,7 @@ impl<K: Eq + Hash + Clone + Send + 'static> Debouncer<K> {
 pub struct Scheduler {
     pub light: LightLane,
     pub heavy: HeavyLane,
+    snapshot: Arc<Mutex<JobsSnapshot>>,
 }
 
 impl Default for Scheduler {
@@ -1058,10 +1151,18 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub fn new() -> Self {
+        let snapshot = Arc::new(Mutex::new(JobsSnapshot::new()));
         Self {
-            light: LightLane::new(LightLane::CONCURRENCY, LightLane::CAP),
-            heavy: HeavyLane::new(HeavyLane::CAP, HeavyLane::AGING_STEP),
+            light: LightLane::with_snapshot(LightLane::CONCURRENCY, LightLane::CAP, snapshot.clone()),
+            heavy: HeavyLane::with_snapshot(HeavyLane::CAP, HeavyLane::AGING_STEP, snapshot.clone()),
+            snapshot,
         }
+    }
+
+    /// A single atomic snapshot of both lanes' externally visible depths, counters and running
+    /// heavy job, paired with its coherent `(epoch, seq)` ordering stamp.
+    pub fn snapshot(&self) -> JobsSnapshot {
+        self.snapshot.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Starts the heavy worker.
@@ -1099,6 +1200,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn job_kinds_are_not_per_entity() {
@@ -1964,6 +2066,196 @@ mod tests {
         .await
         .expect("the lane signals the job's end");
         assert_eq!(log.lock().unwrap().len(), 3);
+        stop.cancel();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jobs_snapshot_orders_all_visible_fields_atomically_and_rotates_epoch() {
+        let sched = Scheduler::new();
+        let sched2 = Scheduler::new();
+        let s0 = sched.snapshot();
+        assert_ne!(
+            s0.epoch,
+            sched2.snapshot().epoch,
+            "each Scheduler instance gets a distinct snapshot epoch"
+        );
+        assert_eq!(s0.seq, 0);
+        assert_eq!(s0.light_depth, 0);
+        assert_eq!(s0.light_dropped, 0);
+        assert_eq!(s0.heavy_depth, 0);
+        assert_eq!(s0.heavy_dropped, 0);
+        assert_eq!(s0.heavy_completed, 0);
+        assert_eq!(s0.heavy_failed, 0);
+        assert_eq!(s0.heavy_running, None);
+
+        // 1. Light lane depth & dropped transitions advance `snapshot_seq` monotonically.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let g2 = gate.clone();
+        let e2 = entered.clone();
+        let light_handle = sched
+            .light
+            .spawn(None, async move {
+                e2.notify_one();
+                g2.notified().await;
+            })
+            .unwrap();
+        let s1 = sched.snapshot();
+        assert_eq!(s1.epoch, s0.epoch);
+        assert_eq!(s1.seq, 1);
+        assert_eq!(s1.light_depth, 1);
+        entered.notified().await;
+        gate.notify_one();
+        light_handle.await.unwrap();
+        let s2 = sched.snapshot();
+        assert_eq!(s2.seq, 2);
+        assert_eq!(s2.light_depth, 0);
+
+        // Separate capped light lane proves `light_dropped` also bumps `seq` atomically.
+        let capped_snap = Arc::new(Mutex::new(JobsSnapshot::new()));
+        let capped_light = LightLane::with_snapshot(1, 1, capped_snap.clone());
+        let gate2 = Arc::new(tokio::sync::Notify::new());
+        let g3 = gate2.clone();
+        let h1 = capped_light
+            .spawn(None, async move {
+                g3.notified().await;
+            })
+            .unwrap();
+        assert!(capped_light.spawn(None, async {}).is_none());
+        let cs = capped_snap.lock().unwrap().clone();
+        assert_eq!(cs.light_depth, 1);
+        assert_eq!(cs.light_dropped, 1);
+        assert_eq!(cs.seq, 2);
+        gate2.notify_one();
+        h1.await.unwrap();
+        let cs_done = capped_snap.lock().unwrap().clone();
+        assert_eq!(cs_done.light_depth, 0);
+        assert_eq!(cs_done.light_dropped, 1);
+        assert_eq!(cs_done.seq, 3);
+
+        // 2. Heavy lane transitions: submit (depth), coalesce (no visible JobsView change ->
+        //    no spurious seq bump), pick (running + depth atomically in 1 step), complete (ok),
+        //    and fail each advance `seq` monotonically under the same `epoch`.
+        let step_started = Arc::new(tokio::sync::Notify::new());
+        let step_release = Arc::new(tokio::sync::Notify::new());
+        let ss = step_started.clone();
+        let sr = step_release.clone();
+        assert_eq!(
+            sched
+                .heavy
+                .submit_fn("bundle_build", "b1", Priority::P1, move || async move {
+                    ss.notify_one();
+                    sr.notified().await;
+                    Ok(())
+                }),
+            Submitted::Queued
+        );
+        let s3 = sched.snapshot();
+        assert_eq!(s3.heavy_depth, 1);
+        assert!(s3.seq > s2.seq);
+
+        // Coalescing replaces the queued entry without changing any JobsView field.
+        let ss2 = step_started.clone();
+        let sr2 = step_release.clone();
+        assert_eq!(
+            sched
+                .heavy
+                .submit_fn("bundle_build", "b1", Priority::P0, move || async move {
+                    ss2.notify_one();
+                    sr2.notified().await;
+                    Ok(())
+                }),
+            Submitted::Coalesced
+        );
+        assert_eq!(sched.snapshot().seq, s3.seq);
+
+        let stop = CancellationToken::new();
+        let worker = sched.start(stop.clone());
+        step_started.notified().await;
+        let s_running = sched.snapshot();
+        assert_eq!(s_running.epoch, s0.epoch);
+        assert_eq!(s_running.heavy_depth, 0);
+        assert_eq!(s_running.heavy_running.as_deref(), Some("bundle_build:b1"));
+        assert_eq!(s_running.heavy_completed, 0);
+        assert_eq!(
+            s_running.seq,
+            s3.seq + 1,
+            "pick updates heavy_running and heavy_depth in one atomic transition"
+        );
+
+        let mut act = sched.heavy.activity();
+        act.borrow_and_update();
+        step_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = sched.snapshot();
+                if s.heavy_completed == 1 && s.heavy_running.is_none() {
+                    break;
+                }
+                act.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let s_done = sched.snapshot();
+        assert_eq!(s_done.heavy_completed, 1);
+        assert_eq!(s_done.heavy_running, None);
+        assert_eq!(
+            s_done.seq,
+            s_running.seq + 1,
+            "completion increments heavy_completed and clears heavy_running atomically"
+        );
+
+        // Failing job increments heavy_failed and clears heavy_running atomically.
+        assert_eq!(
+            sched
+                .heavy
+                .submit_fn("feed_ingest", "f1", Priority::P1, || async {
+                    Err(anyhow::anyhow!("boom"))
+                }),
+            Submitted::Queued
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = sched.snapshot();
+                if s.heavy_failed == 1 && s.heavy_running.is_none() {
+                    break;
+                }
+                act.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let s_fail = sched.snapshot();
+        assert_eq!(s_fail.heavy_failed, 1);
+        assert_eq!(s_fail.heavy_running, None);
+        assert!(s_fail.seq > s_done.seq);
+
+        // 3. Heavy drop advances `seq` atomically.
+        let capped_heavy_snap = Arc::new(Mutex::new(JobsSnapshot::new()));
+        let capped_heavy = HeavyLane::with_snapshot(1, Duration::from_secs(600), capped_heavy_snap.clone());
+        assert_eq!(
+            capped_heavy.submit_fn("k", "a", Priority::P1, || async { Ok(()) }),
+            Submitted::Queued
+        );
+        assert_eq!(
+            capped_heavy.submit_fn("k", "b", Priority::P1, || async { Ok(()) }),
+            Submitted::Dropped
+        );
+        let chs = capped_heavy_snap.lock().unwrap().clone();
+        assert_eq!(chs.heavy_depth, 1);
+        assert_eq!(chs.heavy_dropped, 1);
+        assert_eq!(chs.seq, 2);
+
+        // 4. Rollover past MAX_SNAPSHOT_SEQ rotates `epoch` and resets `seq = 0`.
+        let mut wrap = JobsSnapshot::new();
+        let old_epoch = wrap.epoch.clone();
+        wrap.seq = MAX_SNAPSHOT_SEQ;
+        wrap.bump_seq();
+        assert_ne!(wrap.epoch, old_epoch);
+        assert_eq!(wrap.seq, 0);
+
         stop.cancel();
         worker.await.unwrap();
     }

@@ -564,3 +564,76 @@ async fn a_restart_ends_every_session_and_an_offline_reset_applies_at_it() {
     assert_eq!(sign_in(&base, &old_password).await.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(sign_in(&base, &reset).await.status(), StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_out_refuses_cookie_overflow_without_partial_end_or_clear() {
+    use picket_core::web::session::{MAX_PRESENTED, PLAIN_COOKIE, TLS_COOKIE};
+
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let tok_a = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let tok_b = set_session(&sign_in(&base, &c.init.password).await).unwrap();
+    let cookie_a = format!("{PLAIN_COOKIE}={tok_a}");
+    let cookie_b = format!("{PLAIN_COOKIE}={tok_b}");
+
+    // 1. Beyond MAX_PRESENTED (33 matching cookies across multiple Cookie headers, with live
+    //    session A at #1 and live session B at #33, plus unrelated cookies): DELETE /session
+    //    refuses with 400 bad_request, sets NO Set-Cookie header, and leaves BOTH sessions active.
+    let mut req = client()
+        .delete(format!("{base}/api/ui/v1/session"))
+        .header("X-Picket-UI", "1")
+        .header("cookie", format!("theme=dark; {TLS_COOKIE}=ignored; {cookie_a}"));
+    let mid = (0..15)
+        .map(|i| format!("{PLAIN_COOKIE}=bogus{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    req = req.header("cookie", mid);
+    let tail = (15..31)
+        .map(|i| format!("{PLAIN_COOKIE}=bogus{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    req = req.header("cookie", tail);
+    req = req.header("cookie", format!("other=1; {cookie_b}"));
+    let r = req.send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(set_cookie(&r), "", "refused logout must not clear cookies");
+    assert_eq!(code(r).await, "bad_request");
+
+    // Neither session was ended (no partial sign-out), and ordinary auth still works even when
+    // > 32 matching cookies are sent (session A is within the first 32).
+    assert_eq!(get_session(&base, &cookie_a).await.status(), StatusCode::OK);
+    assert_eq!(get_session(&base, &cookie_b).await.status(), StatusCode::OK);
+    let extra = (0..MAX_PRESENTED)
+        .map(|i| format!("{PLAIN_COOKIE}=b{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let over_auth = client()
+        .get(format!("{base}/api/ui/v1/session"))
+        .header("cookie", format!("{cookie_a}; {extra}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_auth.status(), StatusCode::OK);
+
+    // 2. At the bound (exactly 32 matching cookies across multiple Cookie headers + unrelated
+    //    cookies): DELETE /session succeeds with 204, clears cookie, and ends BOTH live sessions.
+    let mut req_ok = client()
+        .delete(format!("{base}/api/ui/v1/session"))
+        .header("X-Picket-UI", "1")
+        .header("cookie", format!("u1=1; u2=2; {TLS_COOKIE}=ignored; {cookie_a}"));
+    let bogus = (0..(MAX_PRESENTED - 2))
+        .map(|i| format!("{PLAIN_COOKIE}=bogus{i}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    req_ok = req_ok.header("cookie", bogus);
+    req_ok = req_ok.header("cookie", format!("u3=3; {cookie_b}"));
+    let r = req_ok.send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert!(set_cookie(&r).contains("Max-Age=0"));
+    assert_eq!(get_session(&base, &cookie_a).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get_session(&base, &cookie_b).await.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Definite idempotent logout with missing or <=32 ended cookies still answers 204.
+    assert_eq!(sign_out(&base, None).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(sign_out(&base, Some(&cookie_a)).await.status(), StatusCode::NO_CONTENT);
+}

@@ -1554,6 +1554,12 @@ async fn delete_alerts(
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct JobsView {
+    /// Identifies this running scheduler instance (changes on core restart or instance recovery),
+    /// scoping `snapshot_seq` so snapshots from different processes are never ordered together.
+    pub snapshot_epoch: String,
+    /// Monotonic snapshot sequence within `snapshot_epoch`, updated atomically with every field of
+    /// `JobsView` so `GET jobs` and `job` WebSocket frames compare cleanly.
+    pub snapshot_seq: u64,
     pub light_depth: usize,
     pub light_dropped: u64,
     pub heavy_depth: usize,
@@ -1565,15 +1571,17 @@ pub struct JobsView {
 
 /// The lanes' state now (`GET jobs`, and each `job` event's fields).
 pub fn jobs_view(s: &crate::state::AppState) -> JobsView {
-    let h = s.scheduler.heavy.stats();
+    let snap = s.scheduler.snapshot();
     JobsView {
-        light_depth: s.scheduler.light.depth(),
-        light_dropped: s.scheduler.light.dropped(),
-        heavy_depth: s.scheduler.heavy.depth(),
-        heavy_dropped: h.dropped,
-        heavy_completed: h.completed,
-        heavy_failed: h.failed,
-        heavy_running: h.running,
+        snapshot_epoch: snap.epoch,
+        snapshot_seq: snap.seq,
+        light_depth: snap.light_depth,
+        light_dropped: snap.light_dropped,
+        heavy_depth: snap.heavy_depth,
+        heavy_dropped: snap.heavy_dropped,
+        heavy_completed: snap.heavy_completed,
+        heavy_failed: snap.heavy_failed,
+        heavy_running: snap.heavy_running,
     }
 }
 
@@ -1754,7 +1762,15 @@ pub fn routes() -> Routes {
                 "session",
             )
             .public()
-            .no_content(),
+            .no_content()
+            .err(
+                "400",
+                "`bad_request`: the request carried more than 32 matching session cookies; nothing ended.",
+            )
+            .err(
+                "503",
+                "`unavailable`: session policy is updating (`Retry-After`); nothing ended.",
+            ),
             session::logout,
         )
         .route_with(

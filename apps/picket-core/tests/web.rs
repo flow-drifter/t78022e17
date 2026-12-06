@@ -1722,7 +1722,22 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
         "{start}"
     );
     assert_eq!(start["heavy_running"], "test:one", "{start}");
+    let start_epoch = start["snapshot_epoch"]
+        .as_str()
+        .expect("job start frame carries snapshot_epoch");
+    let start_seq = start["snapshot_seq"]
+        .as_u64()
+        .expect("job start frame carries snapshot_seq");
+    let mid_resp = get(&c, "/api/ui/v1/jobs", Some(&c.cookie())).await;
+    assert_eq!(mid_resp.status(), StatusCode::OK);
+    let mid_http: Value = mid_resp.json().await.unwrap();
+    assert_eq!(mid_http["snapshot_epoch"].as_str(), Some(start_epoch));
+    assert!(
+        mid_http["snapshot_seq"].as_u64().unwrap() >= start_seq,
+        "GET /jobs shares comparable monotonic snapshot_seq with job WS frames: http={mid_http} ws={start}"
+    );
     for k in [
+        "snapshot_seq",
         "light_depth",
         "light_dropped",
         "heavy_depth",
@@ -1743,6 +1758,17 @@ async fn job_events_report_heavy_jobs_paced_and_coalesced() {
         (Some("end"), Some("test:one"), Some("ok")),
         "{end}"
     );
+    assert_eq!(end["snapshot_epoch"].as_str(), Some(start_epoch));
+    let end_seq = end["snapshot_seq"].as_u64().unwrap();
+    assert!(
+        end_seq > start_seq,
+        "end frame snapshot_seq must advance past start: {start_seq} -> {end_seq}"
+    );
+    let after_resp = get(&c, "/api/ui/v1/jobs", Some(&c.cookie())).await;
+    assert_eq!(after_resp.status(), StatusCode::OK);
+    let after_http: Value = after_resp.json().await.unwrap();
+    assert_eq!(after_http["snapshot_epoch"].as_str(), Some(start_epoch));
+    assert!(after_http["snapshot_seq"].as_u64().unwrap() >= end_seq);
     assert!(end["ms"].is_u64(), "{end}");
     assert!(start["run"].is_u64(), "{start}");
     assert_eq!(end["run"], start["run"], "a run's start and end carry its id");
