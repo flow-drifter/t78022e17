@@ -1842,14 +1842,18 @@ impl FwClient {
     }
 
     /// [`Self::saw_current`] on the query path, which must not allocate: an address already
-    /// recorded is updated in place, and one never recorded is left so (it has no older owner
-    /// to correct, and the next lookup off the query path records it).
+    /// recorded is updated in place, and a new one is added only while the map has room for it
+    /// without growing. A clear at the bound keeps that room, so an address the watch's own
+    /// record still gives an older owner is recorded with the table's after a clear too.
     fn refresh_sighting(&self, ip: IpAddr, mac: Mac) {
         let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
-        if self.neighbours.mac_of(&ip) == Some(mac)
-            && let Some(seen) = g.get_mut(&ip)
-        {
+        if self.neighbours.mac_of(&ip) != Some(mac) {
+            return;
+        }
+        if let Some(seen) = g.get_mut(&ip) {
             *seen = mac;
+        } else if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
+            g.insert(ip, mac);
         }
     }
 
@@ -4751,6 +4755,34 @@ mod tests {
         let (_, ()) = tokio::join!(ensure_mac(&c, ip, b, k.dst, 600), async {
             assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
             // It ages out while the helper holds the answer's ack.
+            c.neighbours.replace(&[]);
+            pause.notify_one();
+        });
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(c.live_exp(&k).is_some(), "b's answer is b's");
+    }
+
+    /// As above with the last-seen record cleared at its bound, while the watch's own record
+    /// still gives the address its older owner: the answer records the table's owner in the
+    /// room the clear left, so the ack isn't checked against the older one.
+    #[tokio::test]
+    async fn a_dns_answer_whose_address_ages_out_before_its_ack_stays_its_devices_after_a_clear() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        c.last_seen.lock().unwrap().clear();
+        assert_eq!(c.addr_owner.lock().unwrap().get(&ip), Some(&a));
+        // ip moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(ip, b)]);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (_, ()) = tokio::join!(ensure_mac(&c, ip, b, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
             c.neighbours.replace(&[]);
             pause.notify_one();
         });
