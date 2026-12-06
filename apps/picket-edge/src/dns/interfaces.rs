@@ -981,14 +981,14 @@ impl Interfaces {
     /// interface classification (including non-enforcing interfaces) without weakening the
     /// unknown-client fallback.
     pub fn interface_for_client(&self, ip: IpAddr) -> Option<Arc<str>> {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let table = Arc::clone(&self.state.read().unwrap_or_else(PoisonError::into_inner).table);
         let ip = ip.to_canonical();
-        st.table
+        table
             .nets
             .iter()
             .filter(|(n, _)| n.contains(&ip) && n.prefix_len() > 0)
             .max_by_key(|(n, _)| n.prefix_len())
-            .and_then(|(_, i)| st.table.names.get(i).cloned())
+            .and_then(|(_, i)| table.names.get(i).cloned())
     }
 
     /// True when `ip` is the directed broadcast address of an IPv4 subnet configured on any
