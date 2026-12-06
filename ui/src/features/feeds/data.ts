@@ -82,9 +82,9 @@ export async function fetchManualFile(id: string, signal?: AbortSignal): Promise
 export function rereadFileOut(qc: QueryClient, id: string) {
   const key = qk.manualFile(id);
   const recoveryKey = qk.manualFileRecovery(id);
-  if (qc.getQueryState(recoveryKey)?.fetchStatus === "fetching") {
-    void qc.cancelQueries({ queryKey: recoveryKey, exact: true }, { silent: true });
-    qc.removeQueries({ queryKey: recoveryKey, exact: true });
+  if (qc.isFetching({ queryKey: recoveryKey }) > 0) {
+    void qc.cancelQueries({ queryKey: recoveryKey }, { silent: true });
+    qc.removeQueries({ queryKey: recoveryKey });
     void qc.resetQueries({ queryKey: key, exact: true });
     return;
   }
@@ -99,18 +99,35 @@ export async function feedRuns(id: string): Promise<RunRow[]> {
 }
 
 /**
- * An import's `base_version` (api.md §7): the manual file's version the page shows (the pinned
- * recovery base on `line.recoveryBase`, or the editor's cached file); without it, or once it may
- * be stale (a `feed_run` while the editor was closed, or an explicit retry after a 409 with
- * `fresh = true`), the feed's status says the file's version without its content.
+ * The manual file version the page currently displays synchronously (without a network read):
+ * a pinned recovery base first, otherwise the non-invalidated manual-file cache, otherwise the
+ * non-invalidated feed status cache. Returns `{ version }` when known (`version: null` means the
+ * feed has no file yet), or `null` when unknown.
+ */
+export function displayedBaseVersion(qc: QueryClient, id: string, line?: Line): { version: string | null } | null {
+  const recovery = line ? getRecoveryBase(line) : null;
+  if (recovery) return { version: recovery.version };
+  const file = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
+  if (file?.data !== undefined && !file.isInvalidated) return { version: file.data?.version ?? null };
+  const status = qc.getQueryState<FeedStatus>(qk.feed(id, "status"));
+  if (status?.data !== undefined && !status.isInvalidated) return { version: status.data.version ?? null };
+  return null;
+}
+
+/**
+ * An import's `base_version` (api.md §7): the manual file's version bound when the Import dialog
+ * opened (or the pinned recovery base / cached file); without it, or on an explicit retry after a
+ * 409 (`fresh = true`), the feed's status says the file's version without its content.
  */
 export async function importBaseVersion(
   qc: QueryClient,
   id: string,
   line?: Line,
   fresh = false,
+  bound?: { version: string | null } | null,
 ): Promise<string | null> {
   if (!fresh) {
+    if (bound) return bound.version;
     const recovery = line ? getRecoveryBase(line) : null;
     if (recovery) return recovery.version;
     const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));

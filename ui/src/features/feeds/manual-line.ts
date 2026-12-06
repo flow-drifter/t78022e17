@@ -73,7 +73,9 @@ export interface Line {
 export { timeOrder };
 
 export function createLine(): Line {
-  return { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
+  const l: Line = { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
+  recoverySlots.set(l, { id: ++nextLineId, base: null, listeners: new Set() });
+  return l;
 }
 
 /** True while nothing core reports can be of a write of the page whose answer hasn't arrived. */
@@ -140,20 +142,28 @@ export function recordSave(l: Line, n: SaveNotice): void {
 }
 
 interface RecoverySlot {
+  id: number;
   base: RecoveryBase | null;
   listeners: Set<() => void>;
 }
 
-/** Per-page recovery base pinned by the recovery screen, scoped to each `Line` instance's lifetime. */
+let nextLineId = 0;
+
+/** Per-page recovery state scoped to each `Line` instance's lifetime without adding enumerable keys to `Line`. */
 const recoverySlots = new WeakMap<Line, RecoverySlot>();
 
 function recoverySlot(l: Line): RecoverySlot {
   let slot = recoverySlots.get(l);
   if (!slot) {
-    slot = { base: null, listeners: new Set() };
+    slot = { id: ++nextLineId, base: null, listeners: new Set() };
     recoverySlots.set(l, slot);
   }
   return slot;
+}
+
+/** Stable per-page identifier for a feed page's `Line` (distinct across full page departures/returns, stable across tab switches). */
+export function lineId(l: Line): number {
+  return recoverySlots.get(l)?.id ?? 0;
 }
 
 function notifyRecovery(slot: RecoverySlot): void {

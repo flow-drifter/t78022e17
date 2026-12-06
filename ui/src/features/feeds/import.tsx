@@ -19,7 +19,7 @@ import { formatBytes, formatCompact } from "@/lib/format";
 import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, importBody, importSizeProblem, inspectFile, inspectImport, type DeclaredSettings, type ImportSourceValue } from "@/lib/import-file";
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { declaredDomainsAs, importBaseVersion, importIntoQuery, importMismatch } from "./data";
+import { declaredDomainsAs, displayedBaseVersion, importBaseVersion, importIntoQuery, importMismatch } from "./data";
 import { getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
@@ -175,6 +175,11 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
+  // Bind the dialog's first submission to the version the user saw when opening the dialog (or
+  // when first picking a source if the page was still loading), so a background change or instance
+  // replacement while the dialog is open produces a 409 instead of posting the old body against
+  // the new backup version; only an explicit 409 retry reads the current version.
+  const [boundBase, setBoundBase] = React.useState<{ version: string | null } | null>(() => (manual ? displayedBaseVersion(qc, id, line) : null));
   const [retryFresh, setRetryFresh] = React.useState(false);
   const kind = src.info?.kind ?? "list";
   useUiEvent((ev) => {
@@ -197,7 +202,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       return pageWrite(
         line,
         async () => {
-          const base = await importBaseVersion(qc, id, line, retryFresh);
+          const base = await importBaseVersion(qc, id, line, retryFresh, boundBase);
           const { body, kind: sent } = await importBody(src);
           return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
         },
@@ -207,7 +212,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
           const hadError = hadRecovery || !!state?.error;
           if (hadRecovery && r.version) {
             replaceRecoveryBase(line, null);
-            qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
+            qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
             void qc.resetQueries({ queryKey: qk.manualFile(id), exact: true });
             if (r.changed) recordSave(line, { version: r.version, at: r.saved_at ?? null, content: null });
           } else if (r.changed && r.version) {
@@ -291,6 +296,9 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
             value={src}
             onChange={(v) => {
               setSrc(v);
+              if (manual && boundBase === null && hasSource(v)) {
+                setBoundBase(displayedBaseVersion(qc, id, line));
+              }
               setRetryFresh(false);
               setFailed(null);
               m.reset();

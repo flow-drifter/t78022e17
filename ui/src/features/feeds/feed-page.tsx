@@ -18,7 +18,7 @@ import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
 import { Button } from "@/components/ui/button";
 import { isReplaced, useUiEvent } from "@/api/events";
-import { invalidateConfig, useDeleteEntity, useDownloadModules, useEntities, useEntity, useFeedStatuses } from "@/api/queries";
+import { invalidateConfig, qk, useDeleteEntity, useDownloadModules, useEntities, useEntity, useFeedStatuses } from "@/api/queries";
 import type { FeedDef, FeedStatus, ModuleInfo, ResolvedView } from "@/api/types";
 import { formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { deepEqual } from "@/lib/merge";
@@ -246,6 +246,18 @@ function FeedBody({ feed, view }: Readonly<{ feed: FeedDef; view: ResolvedView }
     rereadFileOut(qc, id);
     replaced(line);
   });
+  // Full page departure drops page-scoped fallback recovery metadata and any errored-without-data
+  // manual-file cache entry so returning to this feed fetches the current version fresh, while tab
+  // switches on the same feed keep FeedBody mounted and retain the pinned recovery base.
+  React.useEffect(() => {
+    return () => {
+      qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
+      const st = qc.getQueryState(qk.manualFile(id));
+      if (st && st.data === undefined && st.error) {
+        qc.removeQueries({ queryKey: qk.manualFile(id), exact: true });
+      }
+    };
+  }, [qc, id]);
   const [format, followFormat] = useDraftFormat(feed);
   const inherit = useFeedInherit(feed, view, format);
   const api: FeedForm = useListsForm({

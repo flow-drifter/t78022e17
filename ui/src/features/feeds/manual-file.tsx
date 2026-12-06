@@ -21,7 +21,7 @@ import { formatBytes, formatTime } from "@/lib/format";
 import { utf8Length } from "@/lib/text";
 import { feedRuns, fetchManualFile, rereadFileOut } from "./data";
 import { DISABLED_NOTICE } from "./import";
-import { getRecoveryBase, learn, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
+import { getRecoveryBase, learn, lineId, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
 import { UpdateResult } from "./updates";
 
 interface RecoveryCarry {
@@ -98,6 +98,7 @@ const REPLACED_UNCHECKED = "An instance recovery replaced the file before this s
 
 export function ManualFileEditor({ feed, line }: { feed: FeedDef; line: Line }) {
   const id = feed.id ?? "";
+  const page = lineId(line);
   const [afterRecovery, setAfterRecovery] = React.useState<RecoveryCarry | null>(null);
   const pinnedRecovery = React.useSyncExternalStore(
     React.useCallback((cb) => subscribeRecoveryBase(line, cb), [line]),
@@ -115,9 +116,9 @@ export function ManualFileEditor({ feed, line }: { feed: FeedDef; line: Line }) 
     refetchOnReconnect: false,
   });
   const directRecovery = file.error ? unreadableMetaOf(file.error) : null;
-  const needsFallback = pinnedRecovery === null && file.data === undefined && !!file.error && !directRecovery && isRecoverableReadError(file.error);
+  const needsFallback = pinnedRecovery === null && !file.isFetching && file.data === undefined && !!file.error && !directRecovery && isRecoverableReadError(file.error);
   const fallbackStatus = useQuery<FeedStatus>({
-    queryKey: qk.manualFileRecovery(id),
+    queryKey: [...qk.manualFileRecovery(id), page],
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id } }, signal })),
     enabled: needsFallback,
     staleTime: Infinity,
@@ -238,10 +239,17 @@ function ManualFileRecovery({
   const dirtyRef = React.useRef(dirty);
   const reloadingRef = React.useRef(false);
   const replacedPendingRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  const doReload = async (auto?: "replaced") => {
+  const doReload = async (reason: "retry" | "reload" | "replaced") => {
     if (reloadingRef.current) {
-      if (auto === "replaced") replacedPendingRef.current = true;
+      if (reason === "replaced") replacedPendingRef.current = true;
       return;
     }
     reloadingRef.current = true;
@@ -250,15 +258,17 @@ function ManualFileRecovery({
     const before = metaRef.current;
     const docBefore = editor.current?.doc();
     try {
-      const res = await onRetry(auto === "replaced");
-      const wasReplaced = auto === "replaced" || line.era !== era;
+      const res = await onRetry(reason === "replaced");
+      if (!mountedRef.current) return;
+      const wasReplaced = reason === "replaced" || line.era !== era;
       if (res.loaded) {
-        qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
+        qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
         const currentDoc = editor.current?.doc() ?? Text.of([""]);
-        const isDirty = dirtyRef.current || (editor.current != null && docBefore != null && currentDoc !== docBefore);
+        const typedWhileWaiting = editor.current != null && docBefore != null && !currentDoc.eq(docBefore);
+        const hasDraft = dirtyRef.current || typedWhileWaiting;
         if (wasReplaced) {
           learn(line, saveOf(res.file));
-          if (isDirty) {
+          if (hasDraft) {
             onRecovered({
               feedId: id,
               waiting: null,
@@ -277,6 +287,18 @@ function ManualFileRecovery({
               said: { tone: "info", text: "An instance recovery replaced the file: reloaded." },
             });
           }
+        } else if (typedWhileWaiting || (reason === "retry" && hasDraft)) {
+          learn(line, saveOf(res.file));
+          onRecovered({
+            feedId: id,
+            waiting: null,
+            notice: null,
+            said: { tone: "info", text: "The stored file is readable again, and your typed edits were kept. Copy what you want to keep, then reload." },
+            doc: currentDoc,
+            clean: Text.of([""]),
+            baseOverride: { version: before.version, saved_at: before.saved_at ?? "", size: before.size ?? 0, content: "" },
+            elsewhere: res.file?.version ?? "none",
+          });
         } else {
           onRecovered(null);
         }
@@ -299,10 +321,12 @@ function ManualFileRecovery({
       }
     } finally {
       reloadingRef.current = false;
-      setReloading(false);
-      if (replacedPendingRef.current) {
-        replacedPendingRef.current = false;
-        void doReload("replaced");
+      if (mountedRef.current) {
+        setReloading(false);
+        if (replacedPendingRef.current) {
+          replacedPendingRef.current = false;
+          void doReload("replaced");
+        }
       }
     }
   };
@@ -353,7 +377,7 @@ function ManualFileRecovery({
             doc: currentDoc,
             clean: snapshot,
           };
-          qc.removeQueries({ queryKey: qk.manualFileRecovery(id), exact: true });
+          qc.removeQueries({ queryKey: qk.manualFileRecovery(id) });
           onRecovered(carry);
           replaceRecoveryBase(line, null);
           qc.setQueryData<FeedFile>(qk.manualFile(id), savedFile);
@@ -383,7 +407,7 @@ function ManualFileRecovery({
           {meta.saved_at ? `, saved ${formatTime(meta.saved_at)}` : ""}
           {meta.size !== null ? `, ${formatBytes(meta.size)}` : ""}. Unverified contents were not loaded. Type or paste the complete replacement rules below, or use Import… to replace the file.
         </p>
-        <Button size="sm" variant="outline" disabled={reloading} onClick={() => void doReload()}>
+        <Button size="sm" variant="outline" disabled={reloading} onClick={() => void doReload("retry")}>
           <RefreshCwIcon /> Retry reading
         </Button>
       </div>
@@ -391,7 +415,7 @@ function ManualFileRecovery({
         <div role="alert" className="space-y-2 rounded-lg border border-critical/40 bg-critical-surface p-3 text-body">
           <p className="font-medium text-critical-foreground">The file changed since you opened it</p>
           <p>Someone saved, imported or appended to it in the meantime. Reload to load the current file (or update to its current version if it is still unreadable).</p>
-          <Button size="sm" variant="outline" disabled={reloading} onClick={() => void doReload()}>
+          <Button size="sm" variant="outline" disabled={reloading} onClick={() => void doReload("reload")}>
             <RotateCcwIcon /> Reload the file
           </Button>
         </div>
