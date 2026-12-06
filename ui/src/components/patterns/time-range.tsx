@@ -83,7 +83,7 @@ export const LIVE_TICK_MS = 30_000;
  * records agree. A relative range re-resolves on each tick while live; an absolute range, or a
  * paused one, stays where it is. `refresh` moves a paused relative range to now once.
  */
-export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): { resolved: Resolved; at: number; refresh: () => void } {
+export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): { resolved: Resolved; at: number; rolloverAt: number; refresh: () => void } {
   const [at, setAt] = React.useState(() => Date.now());
   const moving = range.kind === "relative" && live;
   const calendar = moving && presetSeconds(range.preset) === null;
@@ -108,9 +108,11 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
   React.useEffect(() => {
     refreshed.current = false;
   });
-  const resolved = React.useMemo(() => resolveRange(range, at, zone), [range, at, zone]);
+  const { resolved, rolloverAt } = React.useMemo(
+    () => ({ resolved: resolveRange(range, at, zone), rolloverAt: calendar ? nextDayStart(at, zone) : 0 }),
+    [range, at, zone, calendar],
+  );
   const resolvedFromKey = toUrlInstant(resolved.from);
-  const rolloverAt = calendar ? nextDayStart(at, zone) : 0;
   // For a live calendar window (Today/Yesterday), roll over right at midnight and on window focus
   // after midnight so the resolved day (and query key) advance before the next live tick.
   React.useEffect(() => {
@@ -131,7 +133,7 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
     refreshed.current = true;
     setAt(Date.now());
   }, []);
-  return { resolved, at, refresh };
+  return { resolved, at, rolloverAt, refresh };
 }
 
 export interface TimeRangeBarProps {

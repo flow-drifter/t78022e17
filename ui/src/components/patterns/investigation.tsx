@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import type { Window } from "@/api/types";
-import { DEFAULT_RANGE, contextSearch, legacyWindow, nextDayStart, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
+import { DEFAULT_RANGE, contextSearch, legacyWindow, parseRange, presetSeconds, rangeSearch, resolveRange, toUrlInstant, type Resolved, type Scope, type TimeRange, type Zone } from "@/lib/time-range";
 import { useRetention, type HistorySource, type Retention } from "./scope";
 import { LIVE_TICK_MS, useResolvedRange, useZone, type TimeRangeBarProps } from "./time-range";
 
@@ -72,7 +72,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   }, [sRange, from, to, legacy, fallback, windowsOnly]);
   const [wantsFollow, setWantsFollow] = React.useState(true);
   const following = range.kind === "relative" && (windowsOnly || wantsFollow);
-  const { resolved, refresh } = useResolvedRange(range, zone, following);
+  const { resolved, rolloverAt, refresh } = useResolvedRange(range, zone, following);
   const retention = useRetention(sources);
   const edge = typeof sEdge === "string" && sEdge ? sEdge : "all";
 
@@ -118,13 +118,13 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
         range.preset === "yesterday"
           ? toUrlInstant(resolved.to)
           : rolled
-            ? toUrlInstant(new Date(nextDayStart(resolved.from.getTime(), zone)))
+            ? toUrlInstant(new Date(rolloverAt))
             : undefined;
       return { from: toUrlInstant(resolved.from), to };
     }
     const r = following ? resolveRange(range, Date.now(), zone) : resolved;
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
-  }, [resolved, range, following, calendar, zone, refresh]);
+  }, [resolved, rolloverAt, range, following, calendar, zone, refresh]);
 
   // A followed calendar window's day boundaries depend on both the effective timezone and the
   // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
