@@ -1700,6 +1700,18 @@ async fn log_records(a: &Core) -> Result<f64> {
         .ok_or_else(|| anyhow!("picket_log_records_total missing from /metrics"))
 }
 
+/// Both counters describe the same completed metrics response.
+async fn drain_counters(core: &Core) -> (Option<f64>, Option<f64>) {
+    let Ok(body) = core.metrics_body().await else {
+        return (None, None);
+    };
+    let counter = |name| api::parse_metric_counter_sum(&body, name).ok().flatten();
+    (
+        counter("picket_log_records_total"),
+        counter("picket_queries_total"),
+    )
+}
+
 /// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
 /// polling and the probes; `stop` ends the sending early.
 fn open_loop_thread(
@@ -2193,16 +2205,7 @@ async fn run_once(
     // final. Scrape failures are missing evidence, never heartbeats or quiet zeros.
     let from = sampler.now_ms();
     let t = Instant::now();
-    let scrape_queries =
-        |a: Core| async move { a.metric_counter_sum("picket_queries_total").await.ok().flatten() };
-    let scrape_logs = |a: Core| async move {
-        a.metric_counter_sum("picket_log_records_total")
-            .await
-            .ok()
-            .flatten()
-    };
-    let initial_queries = scrape_queries(inst.api.clone()).await;
-    let initial_logs = scrape_logs(inst.api.clone()).await;
+    let (initial_logs, initial_queries) = drain_counters(&inst.api).await;
     let initial_logs_at = Instant::now();
     let mut drain_tracker = DrainTracker::new(
         t,
@@ -2218,13 +2221,8 @@ async fn run_once(
             break done;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let logs = scrape_logs(inst.api.clone()).await;
+        let (logs, queries) = drain_counters(&inst.api).await;
         let logs_at = Instant::now();
-        let queries = if drain_tracker.heartbeat_seen {
-            None
-        } else {
-            scrape_queries(inst.api.clone()).await
-        };
         drain_tracker.observe(logs_at, logs, queries);
     };
     let heartbeat = drain_tracker.heartbeat_seen;
@@ -3679,6 +3677,14 @@ mod tests {
             }
         });
         port
+    }
+
+    #[tokio::test]
+    async fn drain_reads_logs_and_queries_from_one_response() {
+        // This server closes after serving exactly one request.
+        let port = spawn_mock_metrics_server("picket_log_records_total 12\npicket_queries_total 37\n");
+        let api = Core::new_http_for_test(port).unwrap();
+        assert_eq!(drain_counters(&api).await, (Some(12.0), Some(37.0)));
     }
 
     #[test]

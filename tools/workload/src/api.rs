@@ -319,15 +319,20 @@ impl Core {
         })
     }
 
-    /// `/metrics`, the series whose family starts with one of `families`, as
-    /// `name{labels}` → value.
-    pub async fn metrics(&self, families: &[&str]) -> Result<BTreeMap<String, f64>> {
+    pub async fn metrics_body(&self) -> Result<String> {
         let r = self.http.get(format!("{}/metrics", self.base)).send().await?;
         let st = r.status();
         let body = r.text().await?;
         if !st.is_success() {
             bail!("GET /metrics: {st}");
         }
+        Ok(body)
+    }
+
+    /// `/metrics`, the series whose family starts with one of `families`, as
+    /// `name{labels}` → value.
+    pub async fn metrics(&self, families: &[&str]) -> Result<BTreeMap<String, f64>> {
+        let body = self.metrics_body().await?;
         let mut out = BTreeMap::new();
         for line in body.lines() {
             if line.starts_with('#') {
@@ -351,12 +356,7 @@ impl Core {
     /// The sum of every series of `family` (all labels), returning `Ok(None)` when the metric
     /// family is absent and `Err` on malformed, non-finite, or negative counter values.
     pub async fn metric_counter_sum(&self, family: &str) -> Result<Option<f64>> {
-        let r = self.http.get(format!("{}/metrics", self.base)).send().await?;
-        let st = r.status();
-        let body = r.text().await?;
-        if !st.is_success() {
-            bail!("GET /metrics: {st}");
-        }
+        let body = self.metrics_body().await?;
         parse_metric_counter_sum(&body, family)
     }
 }
