@@ -2162,6 +2162,9 @@ def validate_commit_summary_files(
         except Exception:
             errors.append(f"{ctx}/summary.json: invalid JSON")
             sj = None
+        else:
+            if not isinstance(sj, dict):
+                errors.append(f"{ctx}/summary.json: root must be a JSON object")
         if isinstance(sj, dict):
             parsed_summary = sj
             runs_n = strict_int(sj, "runs", f"{ctx}/summary.json", errors, non_negative=True)
@@ -2254,8 +2257,6 @@ def validate_commit_summary_files(
                         )
                     ):
                         errors.append(f"{ctx}/summary.json: invalid values array for {req_metric}")
-        elif sj is not None:
-            errors.append(f"{ctx}/summary.json: root must be a JSON object")
 
     if not (out_dir / smd_rel).is_file():
         errors.append(f"{ctx}: missing summary.md")
