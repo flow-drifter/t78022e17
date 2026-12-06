@@ -2670,7 +2670,7 @@ mod manifest_tests {
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name()
-                    .and_then(|n| n.to_str())
+                    .and_then(std::ffi::OsStr::to_str)
                     .is_some_and(|n| n.starts_with(prefix))
             })
             .collect();
@@ -3145,6 +3145,25 @@ mod manifest_tests {
             let out = pub_thread.join().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             assert!(!s1_dir.exists(), "[{label}] s1 not pruned after unlock");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verification_requires_a_successful_manifest_id_hash() {
+        let rig = ShellRig::new("manifest-id-hash");
+        let snap = rig.tmp.path().join("standalone");
+        let rows = write_fixture_files(&snap, "v1");
+        let (_, manifest) = build_manifest(&rows, None, true, true);
+        std::fs::write(snap.join(MANIFEST_NAME), manifest).unwrap();
+        for hash_command in [
+            "#!/bin/sh\n/usr/bin/sha256sum\nexit 1\n",
+            "#!/bin/sh\nprintf '%s\\n' invalid\n",
+        ] {
+            ShellRig::write_exec(&rig.bin.join("sha256sum"), hash_command);
+            let out = rig.run(&snap, Some(&rig.bin), &[], &["verify", snap.to_str().unwrap()]);
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("could not compute snapshot id"));
         }
     }
 

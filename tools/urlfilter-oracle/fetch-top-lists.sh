@@ -137,6 +137,13 @@ is_hex_len() {
 	case "$ihl_val" in *[!0-9a-f]*) return 1 ;; *) return 0 ;; esac
 }
 
+snapshot_id() {
+	sid_output=$(printf '%s' "$1" | sha256sum) || return 1
+	sid_sum="${sid_output%% *}"
+	is_hex_len "$sid_sum" 64 || return 1
+	printf '%.16s\n' "$sid_sum"
+}
+
 split_manifest_row() { # line -> sets row_name, row_bytes, row_sum, row_url, row_rev
 	smr_rest="$1"
 	case "$smr_rest" in *"$tab"*) row_name=${smr_rest%%"$tab"*}; smr_rest=${smr_rest#*"$tab"} ;; *) return 1 ;; esac
@@ -194,7 +201,7 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 		$LISTS
 	EOF
 	[ -z "$vms_missing" ] || { err "incomplete manifest $vms_display: missing $vms_missing"; return 1; }
-	vms_id=$(printf '%s' "$vms_id_input" | sha256sum | cut -c1-16)
+	vms_id=$(snapshot_id "$vms_id_input") || { err "could not compute snapshot id for $vms_display"; return 1; }
 	[ "$vms_header" = "# picket top-lists snapshot $vms_id" ] || { err "the manifest's id isn't $vms_id"; return 1; }
 	[ -z "$vms_want_id" ] || [ "$vms_id" = "$vms_want_id" ] || { err "snapshot id mismatch: expected $vms_want_id, got $vms_id"; return 1; }
 	validated_manifest_id="$vms_id"
@@ -336,11 +343,9 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id snapshots-dir 
 		rm -rf -- "$recovery_staging"; recovery_staging=""
 		return 1
 	fi
-	if [ -n "$pvb_out_manifest" ]; then
-		if ! cat < "$recovery_staging/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
-			rm -rf -- "$recovery_staging"; recovery_staging=""
-			return 1
-		fi
+	if [ -n "$pvb_out_manifest" ] && ! cat < "$recovery_staging/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
+		rm -rf -- "$recovery_staging"; recovery_staging=""
+		return 1
 	fi
 	if mv -- "$recovery_staging" "$pvb_dest"; then
 		recovery_staging=""
@@ -713,7 +718,7 @@ fetch_all() {
 	done <<-EOF
 		$LISTS
 	EOF
-	fa_id=$(printf '%s' "$fa_id_input" | sha256sum | cut -c1-16)
+	fa_id=$(snapshot_id "$fa_id_input") || die "could not compute snapshot id for fetched lists"
 	{
 		printf '# picket top-lists snapshot %s\n' "$fa_id"
 		printf '# fetched %s\n' "$fa_fetched"
