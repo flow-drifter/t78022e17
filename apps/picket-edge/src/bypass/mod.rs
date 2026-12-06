@@ -117,12 +117,12 @@ pub struct Bypass {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub events_handled: std::sync::atomic::AtomicU64,
-    /// Re-checks that have come to wait for their turn (each counted just before it does, and
-    /// before it reads the clock or the config), and re-checks that have ended, run or skipped:
-    /// a test's checkpoints.
+    /// Re-checks queued for their turn behind another holder (counted when the lock first
+    /// answers `Pending`: the wait is registered, before the turn, the clock or the config is
+    /// read), and re-checks that have ended, run or skipped: a test's checkpoints.
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
-    pub rechecks_waiting: std::sync::atomic::AtomicU64,
+    pub rechecks_queued: std::sync::atomic::AtomicU64,
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub rechecks_ended: std::sync::atomic::AtomicU64,
@@ -487,7 +487,7 @@ impl Bypass {
             #[cfg(feature = "testkit")]
             events_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testkit")]
-            rechecks_waiting: std::sync::atomic::AtomicU64::new(0),
+            rechecks_queued: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testkit")]
             rechecks_ended: std::sync::atomic::AtomicU64::new(0),
         })
@@ -1353,6 +1353,30 @@ impl Bypass {
         self.rechecks_ended.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// The allow changes' turn for a re-check. Under `testkit`, a re-check that finds the turn
+    /// held is counted as queued once its wait is registered: when the lock first answers
+    /// `Pending` (the lock is fair: it then has its place in line).
+    #[cfg(feature = "testkit")]
+    async fn recheck_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::future::Future as _;
+        let mut lock = std::pin::pin!(self.ops.lock());
+        let mut counted = false;
+        std::future::poll_fn(|cx| {
+            let p = lock.as_mut().poll(cx);
+            if p.is_pending() && !counted {
+                counted = true;
+                self.rechecks_queued.fetch_add(1, Ordering::SeqCst);
+            }
+            p
+        })
+        .await
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    async fn recheck_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.ops.lock().await
+    }
+
     /// [`Self::recheck`]: waits for its turn, then reads the clock and the config.
     async fn recheck_in_turn(&self, edge: &Edge, scope: Scope<'_>) {
         let only = match scope {
@@ -1362,9 +1386,7 @@ impl Bypass {
         let expand = scope != Scope::All;
         // The clock and the config as they stand once the re-check has its turn (#134): it can
         // wait behind a change that waits for the helper.
-        #[cfg(feature = "testkit")]
-        self.rechecks_waiting.fetch_add(1, Ordering::SeqCst);
-        let _g = self.ops.lock().await;
+        let _g = self.recheck_turn().await;
         // README §2 Clocks: expiries are wall-clock times. Remembered, so the task that follows
         // the clock runs a full re-check once it syncs.
         if !edge.clock.synced() {
