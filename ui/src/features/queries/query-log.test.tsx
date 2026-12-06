@@ -1260,6 +1260,100 @@ describe("live and paused", () => {
       await screen.findByText("rc-4c.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["rc-7", "rc-6", "rc-5", "rc-4", "rc-4b", "rc-4c"], pageParams: [undefined, "rc-6", "rc-4"], next: null }), T);
     }));
+
+  it("preserves collapsed merged depth on ordinary resync and resets cleanly on true core replacement", () =>
+    withFakeClock("2026-11-25T01:20:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const row = (n: number, ts: string, id = `m-${n}`): Rec => makeLogRow(id, ts, { seq: n });
+      let rowsOnCore: Rec[] = [
+        row(4, "2026-11-25T01:18:50Z"),
+        row(3, "2026-11-25T01:15:50Z"),
+        row(2, "2026-11-25T01:07:50Z"),
+        row(1, "2026-11-25T01:06:50Z"),
+      ];
+      mockPagedLogs(() => rowsOnCore, { pageSize: () => 2 });
+      const { queryClient } = renderApp("/queries?range=15m&tz=utc");
+      await screen.findByText("m-4.example", undefined, T);
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("m-1.example", undefined, T);
+
+      // Merge three overlapping head refreshes onto page 0 (m-7..m-3), then expire page 1 (m-2, m-1)
+      // so an empty boundary leaves 1 merged cache page (5 rows > pageSize 2) with a revisit checkpoint.
+      for (const [n, ts] of [[5, "2026-11-25T01:20:10Z"], [6, "2026-11-25T01:20:40Z"], [7, "2026-11-25T01:21:10Z"]] as const) {
+        rowsOnCore = [row(n, ts), ...rowsOnCore];
+        await act(() => vi.advanceTimersByTimeAsync(31_000));
+        await screen.findByText(`m-${n}.example`, undefined, T);
+      }
+      vi.setSystemTime(new Date("2026-11-25T01:23:30Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-7", "m-6", "m-5", "m-4", "m-3"]), T);
+      expect(cachedLogPages(queryClient).pages).toBe(1);
+
+      // 1. Ordinary reconnect (resync with replaced=false): even with a stale pre-reconnect head read
+      // still in flight, resync aborts it, picks up missed head m-8 AND missed late row m-2b below m-3,
+      // and preserves all 5 still-in-window rows (m-7..m-3) without requiring Load older.
+      let releaseStale: (() => void) | undefined;
+      let holdNextHead = true;
+      mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const evalPage = () => {
+              const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+              const inRange = [...rowsOnCore]
+                .filter((r) => Date.parse(String(r.ts)) >= fromMs)
+                .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+              const cursor = c.query.get("cursor");
+              const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
+              const slice = inRange.slice(start, start + 2);
+              return { items: slice, next_cursor: start + 2 < inRange.length ? String(slice.at(-1)!.id) : null };
+            };
+            if (holdNextHead && !c.query.get("cursor")) {
+              holdNextHead = false;
+              const staleSnapshot = { items: [row(7, "2026-11-25T01:21:10Z"), row(6, "2026-11-25T01:20:40Z")], next_cursor: "m-6" };
+              return new Promise((resolve) => {
+                releaseStale = () => resolve(staleSnapshot);
+              });
+            }
+            return evalPage();
+          },
+        },
+      ]);
+      wakeLogs(queryClient, "focus");
+      await waitFor(() => expect(releaseStale).toBeDefined(), T);
+      rowsOnCore = [row(8, "2026-11-25T01:24:05Z"), row(21, "2026-11-25T01:14:00Z", "m-2b"), ...rowsOnCore];
+      act(() => resync(queryClient));
+      await screen.findByText("m-8.example", undefined, T);
+      await screen.findByText("m-2b.example", undefined, T);
+      // Settling the aborted pre-reconnect response must not overwrite post-reconnect state.
+      act(() => releaseStale?.());
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3", "m-2b"]), T);
+      expect(screen.getByText("m-4.example")).toBeInTheDocument();
+      expect(screen.getByText("m-3.example")).toBeInTheDocument();
+
+      // Collapse back to 1 merged page (expire m-2b) before testing true core replacement.
+      vi.setSystemTime(new Date("2026-11-25T01:29:30Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5", "m-4", "m-3"]), T);
+      expect(cachedLogPages(queryClient).pages).toBe(1);
+
+      // 2. True core dataset replacement (resync with replaced=true): even if the restored backup shares top IDs
+      // (m-8, m-7), old dataset rows (m-6..m-3) and revisit/tail metadata must NOT be spliced onto the replacement.
+      rowsOnCore = [
+        row(8, "2026-11-25T01:24:05Z"),
+        row(7, "2026-11-25T01:20:20Z"),
+        row(90, "2026-11-25T01:19:00Z", "backup-old"),
+      ];
+      act(() => resync(queryClient, true));
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7"]), T);
+      expect(cachedLogPages(queryClient).next).toBe("m-7");
+      expect(screen.queryByText("m-6.example")).toBeNull();
+      expect(screen.queryByText("m-3.example")).toBeNull();
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("backup-old.example", undefined, T);
+      expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "backup-old"]);
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

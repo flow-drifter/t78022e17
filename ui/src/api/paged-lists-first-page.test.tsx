@@ -5,6 +5,7 @@ import type * as React from "react";
 import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { focusManager, hashKey, QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
+import { resync } from "@/api/events";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5 } from "@/test/core-w5";
@@ -99,6 +100,50 @@ async function mountPausedBoundaryFixture(
     pauseBoundary,
     resolveBoundary,
     cachedQuery: () => qc.getQueryCache().get(hashKey(queryKey))!,
+  };
+}
+
+type ScoredItem = { id: string; score: number };
+type ScoredPage = { items: ScoredItem[]; next_cursor: string | null };
+const scored = (...pairs: [string, number][]): ScoredItem[] => pairs.map(([id, score]) => ({ id, score }));
+const scoredIds = (d: InfiniteData<ScoredPage>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
+
+function makeScoredPager(initialStore: ScoredItem[], initialMin: number, initialSize: number) {
+  let store = initialStore;
+  let minScore = initialMin;
+  let pageSize = initialSize;
+  let failCursor: string | null = null;
+  const cursors: (string | undefined)[] = [];
+  const fetchPage = (cursor: string | undefined): Promise<ScoredPage> => {
+    cursors.push(cursor);
+    if (failCursor && cursor === failCursor) return Promise.reject(new Error("burst step failed"));
+    const valid = store.filter((r) => r.score >= minScore);
+    const start = cursor ? valid.findIndex((r) => r.id === cursor) + 1 : 0;
+    const slice = valid.slice(start, start + pageSize);
+    const hasMore = start + pageSize < valid.length;
+    return Promise.resolve({ items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null });
+  };
+  return {
+    cursors,
+    setStore: (next: ScoredItem[]) => {
+      store = next;
+    },
+    setMinScore: (n: number) => {
+      minScore = n;
+    },
+    setPageSize: (n: number) => {
+      pageSize = n;
+    },
+    setFailCursor: (c: string | null) => {
+      failCursor = c;
+    },
+    opts: (queryKey: readonly unknown[]) => ({
+      queryKey,
+      fetchPage,
+      rowKey: (r: ScoredItem) => r.id,
+      snapshot: () => minScore,
+      keep: (m: number) => (r: ScoredItem) => r.score >= m,
+    }),
   };
 }
 
@@ -463,43 +508,20 @@ describe("a paged list past its first page still shows new rows, reading only it
 
   it("preserves displaced still-valid rows and cursor alignment across multi-page boundary rereads (usePagedList)", async () => {
     const { qc, wrapper } = makePagedClient();
-    type Item = { id: string; score: number };
-    type Page = { items: Item[]; next_cursor: string | null };
-    const scored = (...pairs: [string, number][]): Item[] => pairs.map(([id, score]) => ({ id, score }));
-    const ids = (d: InfiniteData<Page>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
+    const pager = makeScoredPager(scored(["10", 100], ["9", 90], ["8", 80], ["7", 70], ["6", 60], ["5", 50]), 50, 3);
 
     // Scenario A: 2 loaded pages (size 3). Row "5" expires while two late rows ("7b", "7a") fill
     // the boundary reread from "8", displacing still-valid "6". Revalidation must continue through
     // "6" and align every page's next_cursor with the next pageParam and oldest committed row.
-    let store = scored(["10", 100], ["9", 90], ["8", 80], ["7", 70], ["6", 60], ["5", 50]);
-    let minScore = 50;
-    let pageSize = 3;
-    const cursors: (string | undefined)[] = [];
-    const fetchPage = (cursor: string | undefined): Promise<Page> => {
-      cursors.push(cursor);
-      const valid = store.filter((r) => r.score >= minScore);
-      const start = cursor ? valid.findIndex((r) => r.id === cursor) + 1 : 0;
-      const slice = valid.slice(start, start + pageSize);
-      const hasMore = start + pageSize < valid.length;
-      return Promise.resolve({ items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null });
-    };
-    const opts = (queryKey: readonly unknown[]) => ({
-      queryKey,
-      fetchPage,
-      rowKey: (r: Item) => r.id,
-      snapshot: () => minScore,
-      keep: (m: number) => (r: Item) => r.score >= m,
-    });
-
-    const a = await mountTwoPages(wrapper, opts(["displaced-boundary"]));
-    expect(ids(a.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5"]);
+    const a = await mountTwoPages(wrapper, pager.opts(["displaced-boundary"]));
+    expect(scoredIds(a.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5"]);
 
     // Expire "5" (50 < 60), insert late rows "7b"/"7a" right after "8", and place two older valid
     // rows ("5b", "5a") below "6" so continuation after the committed boundary is exercised too.
-    minScore = 60;
-    store = scored(["10", 100], ["9", 90], ["8", 80], ["7b", 75], ["7a", 74], ["7", 70], ["6", 60], ["5b", 60], ["5a", 60], ["5", 50]);
+    pager.setMinScore(60);
+    pager.setStore(scored(["10", 100], ["9", 90], ["8", 80], ["7b", 75], ["7a", 74], ["7", 70], ["6", 60], ["5b", 60], ["5a", 60], ["5", 50]));
     staleRefocus(qc, ["displaced-boundary"]);
-    await waitFor(() => expect(ids(a.result.current.data!)).toEqual(["10", "9", "8", "7b", "7a", "7", "6", "5b", "5a"]));
+    await waitFor(() => expect(scoredIds(a.result.current.data!)).toEqual(["10", "9", "8", "7b", "7a", "7", "6", "5b", "5a"]));
     expect(a.result.current.data!.pageParams).toEqual([undefined, "8", "7"]);
     expect(a.result.current.data!.pages.map((p) => p.next_cursor)).toEqual(["8", "7", null]);
     a.unmount();
@@ -507,36 +529,118 @@ describe("a paged list past its first page still shows new rows, reading only it
     // Scenario B: 3 loaded pages (size 3) where an out-of-order row "6" on page 1 expires, a late
     // row "7b" arrives after "8", and page 2 ("4", "3", "2") stays valid with continuation "2" -> "1".
     // Revalidation reads "7b"/"7"/"5" from "8", then splices page 2 untouched without rereading cursor "5".
-    pageSize = 3;
-    minScore = 10;
-    store = scored(
-      ["10", 100], ["9", 90], ["8", 80],
-      ["7", 70], ["6", 10], ["5", 50],
-      ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+    pager.setPageSize(3);
+    pager.setMinScore(10);
+    pager.setStore(
+      scored(
+        ["10", 100], ["9", 90], ["8", 80],
+        ["7", 70], ["6", 10], ["5", 50],
+        ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+      ),
     );
-    const b = await mountTwoPages(wrapper, opts(["multi-page-splice"]));
+    const b = await mountTwoPages(wrapper, pager.opts(["multi-page-splice"]));
     await act(() => b.result.current.fetchNextPage());
     await waitFor(() => expect(b.result.current.data?.pages).toHaveLength(3));
-    expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5", "4", "3", "2"]);
+    expect(scoredIds(b.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5", "4", "3", "2"]);
 
-    minScore = 20;
-    store = scored(
-      ["10", 100], ["9", 90], ["8", 80],
-      ["7b", 75], ["7", 70], ["6", 10], ["5", 50],
-      ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+    pager.setMinScore(20);
+    pager.setStore(
+      scored(
+        ["10", 100], ["9", 90], ["8", 80],
+        ["7b", 75], ["7", 70], ["6", 10], ["5", 50],
+        ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+      ),
     );
-    const beforeSplice = cursors.length;
+    const beforeSplice = pager.cursors.length;
     staleRefocus(qc, ["multi-page-splice"]);
-    await waitFor(() => expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2"]));
+    await waitFor(() => expect(scoredIds(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2"]));
     // Fetched head and boundary "8"; spliced page 2 without fetching cursor "5".
-    expect(cursors.slice(beforeSplice)).toEqual([undefined, "8"]);
+    expect(pager.cursors.slice(beforeSplice)).toEqual([undefined, "8"]);
     expect(b.result.current.data!.pageParams).toEqual([undefined, "8", "5"]);
     expect(b.result.current.data!.pages.map((p) => p.next_cursor)).toEqual(["8", "5", "2"]);
 
     // Continuing pagination from the aligned cursor "2" loads "1" with no duplicates.
     await act(() => b.result.current.fetchNextPage());
-    await waitFor(() => expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2", "1"]));
+    await waitFor(() => expect(scoredIds(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2", "1"]));
     b.unmount();
+    qc.clear();
+  });
+
+  it("preserves still-valid rows through a >8-page displaced burst and finishes progressively without Load older (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const initial = scored(["10", 100], ["9", 90], ["8", 80], ["7", 70], ["6", 60], ["5", 50]);
+    const pager = makeScoredPager(initial, 50, 3);
+    const mounted = await mountTwoPages(wrapper, pager.opts(["burst-cap"]));
+    expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5"]);
+
+    // Expire "5" and inject 27 late rows (9 full pages of 3) after "8", plus older valid "5b"/"5a" below "6".
+    const lateIds = Array.from({ length: 27 }, (_, i) => `L${27 - i}`);
+    const lateItems: ScoredItem[] = lateIds.map((id, i) => ({ id, score: 79 - i * 0.1 }));
+    const cappedExpected = ["10", "9", "8", ...lateIds.slice(0, 24), "7", "6"];
+    pager.setMinScore(60);
+    pager.setStore([...initial.slice(0, 3), ...lateItems, ...scored(["7", 70], ["6", 60], ["5b", 60], ["5a", 60], ["5", 50])]);
+
+    // Focus #1: strictly bounded to 1 head + 8 boundary fetches (L27..L4), yet row "6" (and "7") stay visible.
+    const beforeFirst = pager.cursors.length;
+    staleRefocus(qc, ["burst-cap"]);
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toContain("L4"));
+    expect(pager.cursors.slice(beforeFirst)).toHaveLength(9);
+    expect(scoredIds(mounted.result.current.data!)).toEqual(cappedExpected);
+    expect(mounted.result.current.data!.pageParams.at(-1)).toBe("L4");
+    expect(mounted.result.current.data!.pages.at(-2)!.next_cursor).toBe("L4");
+    expect(mounted.result.current.data!.pages.at(-1)!.next_cursor).toBeNull();
+
+    // Error during Focus #2 leaves Focus #1's data and pending continuation intact.
+    pager.setFailCursor("L4");
+    staleRefocus(qc, ["burst-cap"]);
+    await waitFor(() => expect(mounted.result.current.error?.message).toBe("burst step failed"));
+    expect(scoredIds(mounted.result.current.data!)).toEqual(cappedExpected);
+
+    // Focus #2 (no Load older): resumes from "L4" (does not re-fetch "8".."L7"), clears error,
+    // reconciles L3..L1 + 7 + 6 + 5b, and aligns final continuation cursor "5b" -> "5a".
+    pager.setFailCursor(null);
+    const beforeSecond = pager.cursors.length;
+    staleRefocus(qc, ["burst-cap"]);
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toContain("L1"));
+    expect(mounted.result.current.error).toBeNull();
+    expect(pager.cursors.slice(beforeSecond)).toEqual([undefined, "L4", "L1"]);
+    expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", ...lateIds, "7", "6", "5b"]);
+    expect(mounted.result.current.data!.pages.at(-1)!.next_cursor).toBe("5b");
+    expect(mounted.result.current.data!.pageParams.slice(-2)).toEqual(["L4", "L1"]);
+
+    // Subsequent normal pagination from aligned cursor "5b" loads "5a" cleanly with no duplicates.
+    await act(() => mounted.result.current.fetchNextPage());
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", ...lateIds, "7", "6", "5b", "5a"]));
+
+    const enterPendingBurst = async () => {
+      act(() => {
+        qc.setQueryData(["burst-cap"], {
+          pages: [
+            { items: initial.slice(0, 3), next_cursor: "8" },
+            { items: initial.slice(3), next_cursor: "5" },
+          ],
+          pageParams: [undefined, "8"],
+        });
+      });
+      staleRefocus(qc, ["burst-cap"]);
+      await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(cappedExpected));
+    };
+
+    // Ordinary resync while a >8-page burst is pending advances from the paused cursor without dropping "6".
+    await enterPendingBurst();
+    const beforeResync = pager.cursors.length;
+    act(() => resync(qc));
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", ...lateIds, "7", "6", "5b"]));
+    expect(pager.cursors.slice(beforeResync)).toEqual([undefined, "L4", "L1"]);
+
+    // True core replacement while pending is active: even if the restored core shares top IDs ("10".."8"),
+    // old burst rows and preserved tail ("7", "6") must never splice onto the replacement dataset.
+    await enterPendingBurst();
+    pager.setStore(scored(["10", 100], ["9", 90], ["8", 80], ["R1", 75]));
+    act(() => resync(qc, true));
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", "R1"]));
+    expect(mounted.result.current.data!.pages.at(-1)!.next_cursor).toBeNull();
+    mounted.unmount();
     qc.clear();
   });
 
