@@ -1,37 +1,34 @@
-//! Lock-free global allocator wrapper that tracks exact live heap bytes, whole-window
-//! high-water mark, and epoch-isolated per-batch min/peak/trough-to-peak rise on every
+//! Linearizable global allocator wrapper that tracks exact Rust-owned live heap bytes,
+//! whole-window high-water mark, and per-batch min/peak/causal trough-to-peak rise on every
 //! allocation.
 //!
-//! Kept in its own crate under `tools/plan153/` so workspace crates retain
-//! `unsafe_code = "forbid"` while `tools/plan153/edge_heap_measure.rs` catches brief
-//! allocation spikes without 500 us polling and without cross-batch boundary races.
+//! All state transitions (`alloc`, `dealloc`, `realloc`, `start_window`, `take_batch_and_reset`,
+//! `reset_batch`) are serialized through a lightweight pure-atomic TTAS spinlock while the
+//! underlying `std::alloc::System` calls execute outside the lock. This gives a single total order
+//! over every tracking update so:
+//! - `max_rise_bytes` is strictly causal (`max_{t1 <= t2} (H[t2] - H[t1])`) and can never subtract
+//!   a later `min` from an earlier `live` value, and
+//! - `take_batch_and_reset` can never close a batch while an earlier allocation update is still
+//!   in flight.
+//!
+//! Accounting semantics:
+//! - `alloc` / `alloc_zeroed` record `+layout.size()` after a non-null `System` return.
+//! - `dealloc` records `-layout.size()` before `System::dealloc`, so memory recycled by the system
+//!   allocator across threads is never double-counted while simultaneously Rust-owned allocations
+//!   always overlap in `live`.
+//! - `realloc` records the net requested live-byte delta (`new_size - old_size` or
+//!   `old_size - new_size`) after a non-null `System::realloc` return. An out-of-place system
+//!   `realloc` may transiently hold `old_size + new_size` inside libc before returning; OS RSS
+//!   `VmHWM` tracks that allocator-internal copy separately.
+//!
+//! Kept in its own excluded crate under `tools/plan153/` so workspace crates retain
+//! `unsafe_code = "forbid"`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::UnsafeCell;
 use std::cmp::Ordering as CmpOrdering;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-
-const SLOTS: usize = 4;
-const MASK_48: u64 = (1u64 << 48) - 1;
-
-#[derive(Debug)]
-struct BatchSlot {
-    /// Packed `(epoch_tag: u16 << 48) | (bytes: u48)`.
-    min: AtomicU64,
-    /// Packed `(epoch_tag: u16 << 48) | (bytes: u48)`.
-    peak: AtomicU64,
-    /// Packed `(epoch_tag: u16 << 48) | (bytes: u48)`.
-    max_rise: AtomicU64,
-}
-
-impl BatchSlot {
-    const fn new() -> Self {
-        Self {
-            min: AtomicU64::new(0),
-            peak: AtomicU64::new(0),
-            max_rise: AtomicU64::new(0),
-        }
-    }
-}
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Snapshot of live heap extremes observed in a single batch epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,76 +39,191 @@ pub struct BatchHeapStats {
     pub min_bytes: isize,
     /// Maximum live heap bytes observed during the batch.
     pub peak_bytes: isize,
-    /// Maximum trough-to-subsequent-peak rise `max_{t1 <= t2} (H[t2] - H[t1])` in the batch.
+    /// Exact causal maximum trough-to-subsequent-peak rise `max_{t1 <= t2} (H[t2] - H[t1])`
+    /// observed in the batch.
     pub max_rise_bytes: isize,
     /// Whole-window high-water mark of live heap bytes up to the moment the batch closed.
     pub global_peak_bytes: isize,
 }
 
-/// Global allocator wrapper over `std::alloc::System` with exact high-water-mark tracking.
-#[derive(Debug)]
-pub struct PeakAlloc {
-    live: AtomicIsize,
-    global_peak: AtomicIsize,
-    epoch: AtomicU64,
-    slots: [BatchSlot; SLOTS],
+/// Pure single-order state machine for live heap, window high-water mark, and per-batch extremes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeakTracker {
+    live: isize,
+    global_peak: isize,
+    batch_min: isize,
+    batch_peak: isize,
+    batch_max_rise: isize,
 }
 
-#[inline]
-fn clamp_u48(v: isize) -> u64 {
-    if v <= 0 { 0 } else { (v as u64).min(MASK_48) }
-}
+impl PeakTracker {
+    const fn new() -> Self {
+        Self {
+            live: 0,
+            global_peak: 0,
+            batch_min: 0,
+            batch_peak: 0,
+            batch_max_rise: 0,
+        }
+    }
 
-#[inline]
-const fn pack(tag: u16, val: u64) -> u64 {
-    ((tag as u64) << 48) | (val & MASK_48)
-}
-
-#[inline]
-const fn unpack_tag(packed: u64) -> u16 {
-    (packed >> 48) as u16
-}
-
-#[inline]
-const fn unpack_val(packed: u64) -> u64 {
-    packed & MASK_48
-}
-
-#[inline]
-fn update_slot_max(atom: &AtomicU64, tag: u16, val: u64) {
-    let val = val & MASK_48;
-    let mut prev = atom.load(Ordering::Relaxed);
-    loop {
-        if unpack_tag(prev) != tag {
+    #[inline]
+    fn on_alloc(&mut self, delta: usize) {
+        if delta == 0 {
             return;
         }
-        if val <= unpack_val(prev) {
+        let delta = isize::try_from(delta).unwrap_or(isize::MAX);
+        self.live = self.live.saturating_add(delta);
+        if self.live > self.global_peak {
+            self.global_peak = self.live;
+        }
+        if self.live > self.batch_peak {
+            self.batch_peak = self.live;
+        }
+        let rise = self.live.saturating_sub(self.batch_min);
+        if rise > self.batch_max_rise {
+            self.batch_max_rise = rise;
+        }
+    }
+
+    #[inline]
+    fn on_dealloc(&mut self, delta: usize) {
+        if delta == 0 {
             return;
         }
-        let next = pack(tag, val);
-        match atom.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
+        let delta = isize::try_from(delta).unwrap_or(isize::MAX);
+        self.live = self.live.saturating_sub(delta);
+        if self.live < self.batch_min {
+            self.batch_min = self.live;
+        }
+    }
+
+    #[inline]
+    fn on_realloc(&mut self, old_size: usize, new_size: usize) {
+        match new_size.cmp(&old_size) {
+            CmpOrdering::Greater => self.on_alloc(new_size - old_size),
+            CmpOrdering::Less => self.on_dealloc(old_size - new_size),
+            CmpOrdering::Equal => {}
+        }
+    }
+
+    #[inline]
+    fn start_window(&mut self) -> isize {
+        let cur = self.live;
+        self.global_peak = cur;
+        self.batch_min = cur;
+        self.batch_peak = cur;
+        self.batch_max_rise = 0;
+        cur
+    }
+
+    #[inline]
+    fn take_batch_and_reset(&mut self) -> BatchHeapStats {
+        let cur = self.live;
+        let stats = BatchHeapStats {
+            end_bytes: cur,
+            min_bytes: self.batch_min,
+            peak_bytes: self.batch_peak,
+            max_rise_bytes: self.batch_max_rise,
+            global_peak_bytes: self.global_peak,
+        };
+        self.batch_min = cur;
+        self.batch_peak = cur;
+        self.batch_max_rise = 0;
+        stats
+    }
+
+    #[inline]
+    fn reset_batch(&mut self) -> isize {
+        let cur = self.live;
+        self.batch_min = cur;
+        self.batch_peak = cur;
+        self.batch_max_rise = 0;
+        cur
+    }
+}
+
+/// Non-allocating test-and-test-and-set spinlock safe to call from `GlobalAlloc` hooks.
+struct SpinLock<T> {
+    locked: AtomicBool,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: `SpinLock<T>` enforces mutual exclusion before exposing `&mut T`, so sharing
+// `&SpinLock<T>` across threads is sound whenever `T: Send`.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_slow();
+        }
+        struct Unlock<'a>(&'a AtomicBool);
+        impl Drop for Unlock<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = Unlock(&self.locked);
+        // SAFETY: The `Acquire` CAS above guarantees exclusive access to `self.value` until
+        // `_guard` drops and performs the `Release` store.
+        unsafe { f(&mut *self.value.get()) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut spins = 0u32;
+        loop {
+            while self.locked.load(Ordering::Relaxed) {
+                spins = spins.wrapping_add(1);
+                if spins & 63 == 0 {
+                    // `sched_yield` on Linux: does not allocate on the Rust heap.
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 }
 
-#[inline]
-fn update_slot_min(atom: &AtomicU64, tag: u16, val: u64) {
-    let val = val & MASK_48;
-    let mut prev = atom.load(Ordering::Relaxed);
-    loop {
-        if unpack_tag(prev) != tag {
-            return;
-        }
-        if val >= unpack_val(prev) {
-            return;
-        }
-        let next = pack(tag, val);
-        match atom.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
-            Err(actual) => prev = actual,
-        }
+/// Global allocator wrapper over `std::alloc::System` with strictly linearizable exact
+/// high-water-mark and per-batch rise tracking.
+pub struct PeakAlloc {
+    state: SpinLock<PeakTracker>,
+}
+
+impl fmt::Debug for PeakAlloc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snap = self.state.with_lock(|t| *t);
+        f.debug_struct("PeakAlloc")
+            .field("live", &snap.live)
+            .field("global_peak", &snap.global_peak)
+            .field("batch_min", &snap.batch_min)
+            .field("batch_peak", &snap.batch_peak)
+            .field("batch_max_rise", &snap.batch_max_rise)
+            .finish()
     }
 }
 
@@ -119,49 +231,20 @@ impl PeakAlloc {
     /// Creates a new `PeakAlloc` suitable for a `#[global_allocator]` static.
     pub const fn new() -> Self {
         Self {
-            live: AtomicIsize::new(0),
-            global_peak: AtomicIsize::new(0),
-            epoch: AtomicU64::new(0),
-            slots: [
-                BatchSlot::new(),
-                BatchSlot::new(),
-                BatchSlot::new(),
-                BatchSlot::new(),
-            ],
+            state: SpinLock::new(PeakTracker::new()),
         }
     }
 
     /// Current live heap bytes (`allocated - deallocated`).
     #[inline]
     pub fn live_bytes(&self) -> isize {
-        self.live.load(Ordering::Acquire)
+        self.state.with_lock(|t| t.live)
     }
 
     /// Whole-window high-water mark since the last [`Self::start_window`].
     #[inline]
     pub fn global_peak_bytes(&self) -> isize {
-        self.global_peak.load(Ordering::Acquire).max(self.live_bytes())
-    }
-
-    #[inline]
-    fn record_slot_high(&self, ep: u64, val: u64) {
-        let slot = &self.slots[(ep as usize) & (SLOTS - 1)];
-        let tag = ep as u16;
-        update_slot_max(&slot.peak, tag, val);
-        let min_packed = slot.min.load(Ordering::Relaxed);
-        if unpack_tag(min_packed) == tag {
-            let min_val = unpack_val(min_packed);
-            if val > min_val {
-                update_slot_max(&slot.max_rise, tag, val - min_val);
-            }
-        }
-    }
-
-    #[inline]
-    fn record_slot_low(&self, ep: u64, val: u64) {
-        let slot = &self.slots[(ep as usize) & (SLOTS - 1)];
-        let tag = ep as u16;
-        update_slot_min(&slot.min, tag, val);
+        self.state.with_lock(|t| t.global_peak)
     }
 
     #[inline]
@@ -169,18 +252,7 @@ impl PeakAlloc {
         if delta == 0 {
             return;
         }
-        let delta = delta as isize;
-        let ep1 = self.epoch.load(Ordering::Acquire);
-        let cur = self.live.fetch_add(delta, Ordering::AcqRel) + delta;
-        self.global_peak.fetch_max(cur, Ordering::Relaxed);
-        let ep2 = self.epoch.load(Ordering::Acquire);
-        if ep1 == ep2 {
-            self.record_slot_high(ep1, clamp_u48(cur));
-        } else {
-            let live_now = self.live.load(Ordering::Acquire);
-            self.global_peak.fetch_max(live_now, Ordering::Relaxed);
-            self.record_slot_high(ep2, clamp_u48(live_now));
-        }
+        self.state.with_lock(|t| t.on_alloc(delta));
     }
 
     #[inline]
@@ -188,78 +260,34 @@ impl PeakAlloc {
         if delta == 0 {
             return;
         }
-        let delta = delta as isize;
-        let ep1 = self.epoch.load(Ordering::Acquire);
-        let cur = self.live.fetch_sub(delta, Ordering::AcqRel) - delta;
-        let ep2 = self.epoch.load(Ordering::Acquire);
-        if ep1 == ep2 {
-            self.record_slot_low(ep1, clamp_u48(cur));
-        } else {
-            let live_now = self.live.load(Ordering::Acquire);
-            self.record_slot_low(ep2, clamp_u48(live_now));
-        }
+        self.state.with_lock(|t| t.on_dealloc(delta));
     }
 
-    /// Advances to a fresh batch epoch, returning the live heap bytes at the start of the new
-    /// epoch. Must be serialized by the caller (never called concurrently with itself).
-    fn advance_epoch(&self) -> (u64, isize, isize) {
-        let old_ep = self.epoch.load(Ordering::Acquire);
-        let cur_signed = self.live.load(Ordering::Acquire);
-        let cur = clamp_u48(cur_signed);
-        self.record_slot_low(old_ep, cur);
-        self.record_slot_high(old_ep, cur);
-
-        let new_ep = old_ep.wrapping_add(1);
-        let next_tag = new_ep as u16;
-        let next_slot = &self.slots[(new_ep as usize) & (SLOTS - 1)];
-        let packed_cur = pack(next_tag, cur);
-        next_slot.min.store(packed_cur, Ordering::Relaxed);
-        next_slot.peak.store(packed_cur, Ordering::Relaxed);
-        next_slot.max_rise.store(pack(next_tag, 0), Ordering::Relaxed);
-
-        self.epoch.store(new_ep, Ordering::Release);
-
-        let post_signed = self.live.load(Ordering::Acquire);
-        let post = clamp_u48(post_signed);
-        self.record_slot_low(new_ep, post);
-        self.record_slot_high(new_ep, post);
-        (old_ep, cur_signed, post_signed)
+    #[inline]
+    fn record_realloc(&self, old_size: usize, new_size: usize) {
+        if old_size == new_size {
+            return;
+        }
+        self.state.with_lock(|t| t.on_realloc(old_size, new_size));
     }
 
     /// Starts a new measurement window: resets both the whole-window high-water mark and the
-    /// active batch slot to the current live heap, and returns that starting live heap bytes.
+    /// active batch state to the current live heap, and returns that starting live heap bytes.
     pub fn start_window(&self) -> isize {
-        let (_, _, start) = self.advance_epoch();
-        self.global_peak.store(start, Ordering::Release);
-        let cur = self.live.load(Ordering::Acquire);
-        self.global_peak.fetch_max(cur, Ordering::AcqRel);
-        start
+        self.state.with_lock(PeakTracker::start_window)
     }
 
-    /// Closes the active batch epoch, switches atomically to a fresh epoch for the next batch,
-    /// and returns the closed batch's exact heap statistics plus the whole-window peak so far.
+    /// Closes the active batch atomically, starts a fresh batch at the current live heap, and
+    /// returns the closed batch's exact heap statistics plus the whole-window peak so far.
     pub fn take_batch_and_reset(&self) -> BatchHeapStats {
-        let (old_ep, end_bytes, _) = self.advance_epoch();
-        let global_peak_bytes = self.global_peak.load(Ordering::Acquire).max(end_bytes);
-        let old_slot = &self.slots[(old_ep as usize) & (SLOTS - 1)];
-        let min_bytes = unpack_val(old_slot.min.load(Ordering::Acquire)) as isize;
-        let peak_bytes = unpack_val(old_slot.peak.load(Ordering::Acquire)) as isize;
-        let max_rise_bytes = unpack_val(old_slot.max_rise.load(Ordering::Acquire)) as isize;
-        BatchHeapStats {
-            end_bytes,
-            min_bytes,
-            peak_bytes: peak_bytes.max(end_bytes).max(min_bytes),
-            max_rise_bytes,
-            global_peak_bytes,
-        }
+        self.state.with_lock(PeakTracker::take_batch_and_reset)
     }
 
-    /// Discards the current batch slot and starts a fresh one without resetting `global_peak`.
+    /// Discards the current batch state and starts a fresh batch without resetting `global_peak`.
     /// Useful after an observer finishes its own bookkeeping allocations so they do not pollute
     /// the next batch's metrics. Returns the live heap at the start of the fresh batch.
     pub fn reset_batch(&self) -> isize {
-        let (_, _, start) = self.advance_epoch();
-        start
+        self.state.with_lock(PeakTracker::reset_batch)
     }
 }
 
@@ -269,9 +297,9 @@ impl Default for PeakAlloc {
     }
 }
 
-// SAFETY: Every method delegates directly to `std::alloc::System` with the exact `Layout` and
-// pointer contracts preserved, and updates only lock-free atomics (never allocating or taking
-// locks inside allocator hooks).
+// SAFETY: Every method delegates directly to `std::alloc::System` outside the tracking lock with
+// exact `Layout` and pointer contracts preserved; the tracking lock performs only non-allocating
+// atomic operations and arithmetic.
 unsafe impl GlobalAlloc for PeakAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -301,11 +329,7 @@ unsafe impl GlobalAlloc for PeakAlloc {
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let out = unsafe { System.realloc(ptr, layout, new_size) };
         if !out.is_null() {
-            match new_size.cmp(&layout.size()) {
-                CmpOrdering::Greater => self.record_alloc(new_size - layout.size()),
-                CmpOrdering::Less => self.record_dealloc(layout.size() - new_size),
-                CmpOrdering::Equal => {}
-            }
+            self.record_realloc(layout.size(), new_size);
         }
         out
     }
@@ -313,19 +337,106 @@ unsafe impl GlobalAlloc for PeakAlloc {
 
 #[cfg(test)]
 mod tests {
-    use super::PeakAlloc;
+    use super::{PeakAlloc, PeakTracker};
+    use std::alloc::{GlobalAlloc, Layout, System};
     use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Instant;
 
     #[global_allocator]
     static GLOBAL: PeakAlloc = PeakAlloc::new();
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    fn brute_force_max_rise(history: &[isize]) -> isize {
+        let mut best = 0isize;
+        for i in 0..history.len() {
+            for j in i..history.len() {
+                best = best.max(history[j] - history[i]);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn tracker_enforces_causal_rise_across_interleaved_realloc_and_dealloc() {
+        // Exact interleaving scenario: growth to +50, then free -80 (trough at -30), then small
+        // growth +30 (back to 0). A non-linearized tracker that pairs earlier `cur` (+50) with
+        // later `min` (-30) would falsely compute max_rise = 80; causal max_rise must be 50.
+        let mut t = PeakTracker::new();
+        t.on_alloc(100);
+        assert_eq!(t.start_window(), 100);
+
+        t.on_realloc(10, 60); // +50 -> live 150, rise 50
+        t.on_dealloc(80); // -80 -> live 70, min 70
+        t.on_alloc(30); // +30 -> live 100, rise 30 (max_rise stays 50)
+        let b1 = t.take_batch_and_reset();
+        assert_eq!(b1.end_bytes, 100);
+        assert_eq!(b1.min_bytes, 70);
+        assert_eq!(b1.peak_bytes, 150);
+        assert_eq!(b1.max_rise_bytes, 50);
+        assert_eq!(b1.global_peak_bytes, 150);
+
+        // Next batch: shrink via realloc then grow past prior start, checking exact causal rise.
+        t.on_realloc(50, 10); // -40 -> live 60, min 60
+        t.on_realloc(10, 100); // +90 -> live 150, rise 90
+        t.on_dealloc(120); // -120 -> live 30, min 30 (must NOT inflate max_rise to 150 - 30 = 120)
+        t.on_alloc(10); // +10 -> live 40, rise 10 (max_rise stays 90)
+        let b2 = t.take_batch_and_reset();
+        assert_eq!(b2.end_bytes, 40);
+        assert_eq!(b2.min_bytes, 30);
+        assert_eq!(b2.peak_bytes, 150);
+        assert_eq!(b2.max_rise_bytes, 90);
+        assert_eq!(b2.global_peak_bytes, 150);
+    }
+
+    #[test]
+    fn tracker_matches_bruteforce_oracle_over_adversarial_traces() {
+        let mut t = PeakTracker::new();
+        t.on_alloc(500);
+        let mut seed = 0x5eed_cafe_1234_5678u64;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let mut expected_global = t.start_window();
+        for _batch in 0..40 {
+            let mut history = vec![t.live];
+            for _step in 0..64 {
+                let op = next_u64() % 4;
+                let mag = ((next_u64() % 256) + 1) as usize;
+                match op {
+                    0 => t.on_alloc(mag),
+                    1 => t.on_dealloc(mag.min(t.live.max(0) as usize)),
+                    2 => {
+                        let old = (next_u64() % 128) as usize;
+                        t.on_realloc(old, old + mag);
+                    }
+                    _ => {
+                        let new = (next_u64() % 128) as usize;
+                        let shrink = mag.min(t.live.max(0) as usize);
+                        t.on_realloc(new + shrink, new);
+                    }
+                }
+                history.push(t.live);
+                expected_global = expected_global.max(t.live);
+            }
+            let stats = t.take_batch_and_reset();
+            assert_eq!(stats.end_bytes, *history.last().unwrap());
+            assert_eq!(stats.min_bytes, *history.iter().min().unwrap());
+            assert_eq!(stats.peak_bytes, *history.iter().max().unwrap());
+            assert_eq!(stats.max_rise_bytes, brute_force_max_rise(&history));
+            assert_eq!(stats.global_peak_bytes, expected_global);
+        }
+    }
+
     #[test]
     fn catches_brief_transient_spike_and_isolates_batches() {
         let _guard = TEST_LOCK.lock().unwrap();
         let start = GLOBAL.start_window();
-        // Batch 1: allocate a brief 4 MiB spike and drop it immediately (would be missed by 500 us polling).
         {
             let spike = black_box(vec![1u8; 4 * 1024 * 1024]);
             assert_eq!(spike.len(), 4 * 1024 * 1024);
@@ -344,7 +455,6 @@ mod tests {
             "global_peak missed 4 MiB spike: start={start} b1={b1:?}"
         );
 
-        // Batch 2: only a tiny 64 KiB spike — batch 1's 4 MiB spike must NOT bleed into batch 2.
         let b2_start = GLOBAL.reset_batch();
         {
             let small = black_box(vec![2u8; 64 * 1024]);
@@ -370,7 +480,6 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         let held = black_box(vec![0u8; 2 * 1024 * 1024]);
         let start = GLOBAL.start_window();
-        // Drop `held` first (creating a 2 MiB trough), then grow via realloc to 3 MiB.
         drop(held);
         let mut v = Vec::with_capacity(128 * 1024);
         v.resize(3 * 1024 * 1024, 7u8);
@@ -394,29 +503,177 @@ mod tests {
     }
 
     #[test]
-    fn catches_cross_thread_allocations() {
+    fn barrier_synchronized_closure_never_misses_peak_or_bleeds_across_batches() {
         let _guard = TEST_LOCK.lock().unwrap();
-        let start = GLOBAL.start_window();
-        let barrier = Arc::new(Barrier::new(3));
+        const SPIKE: usize = 2 * 1024 * 1024;
+        let round_start = Arc::new(Barrier::new(2));
+        let round_done = Arc::new(Barrier::new(2));
+        let rs = Arc::clone(&round_start);
+        let rd = Arc::clone(&round_done);
+        let worker = std::thread::spawn(move || {
+            for _ in 0..40 {
+                rs.wait();
+                // Grow via realloc and immediately drop right before batch closure.
+                let mut v = Vec::with_capacity(64 * 1024);
+                v.resize(SPIKE, 0xA5);
+                let _ = black_box(&v);
+                drop(v);
+                rd.wait();
+            }
+        });
+
+        let _ = GLOBAL.start_window();
+        for round in 0..40 {
+            let b_start = GLOBAL.reset_batch();
+            round_start.wait();
+            round_done.wait();
+            let closed = GLOBAL.take_batch_and_reset();
+            assert!(
+                closed.peak_bytes - b_start >= SPIKE as isize,
+                "round {round}: closed batch missed 2 MiB realloc spike: start={b_start} closed={closed:?}"
+            );
+            assert!(
+                closed.max_rise_bytes >= SPIKE as isize,
+                "round {round}: closed batch max_rise missed spike: closed={closed:?}"
+            );
+            // Quiet batch immediately after closure must see zero residual bleed from the spike.
+            let quiet_start = GLOBAL.reset_batch();
+            let quiet = GLOBAL.take_batch_and_reset();
+            assert!(
+                quiet.peak_bytes - quiet_start < 256 * 1024,
+                "round {round}: spike bled into quiet batch: quiet_start={quiet_start} quiet={quiet:?}"
+            );
+            assert!(
+                quiet.max_rise_bytes < 256 * 1024,
+                "round {round}: rise bled into quiet batch: quiet={quiet:?}"
+            );
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_alloc_realloc_dealloc_and_epoch_closures_preserve_invariants() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(5));
         let mut threads = Vec::new();
-        for _ in 0..2 {
-            let b = Arc::clone(&barrier);
+        for tid in 0..4usize {
+            let s = Arc::clone(&stop);
+            let b = Arc::clone(&start_barrier);
             threads.push(std::thread::spawn(move || {
-                let buf = black_box(vec![3u8; 1024 * 1024]);
                 b.wait();
-                b.wait();
-                drop(buf);
+                let mut i = 0usize;
+                while !s.load(Ordering::Relaxed) {
+                    let mut v = Vec::with_capacity(128 + (tid * 64));
+                    v.resize(4096 + ((i & 7) * 2048), (tid as u8).wrapping_add(1));
+                    let _ = black_box(&v);
+                    v.truncate(256);
+                    v.shrink_to_fit();
+                    drop(v);
+                    i = i.wrapping_add(1);
+                }
             }));
         }
-        barrier.wait();
-        barrier.wait();
+
+        let _ = GLOBAL.start_window();
+        start_barrier.wait();
+        let mut prev_global = isize::MIN;
+        for epoch in 0..250 {
+            let stats = GLOBAL.take_batch_and_reset();
+            assert!(
+                stats.min_bytes <= stats.end_bytes && stats.end_bytes <= stats.peak_bytes,
+                "epoch {epoch}: ordering violated: {stats:?}"
+            );
+            assert!(
+                stats.max_rise_bytes >= 0 && stats.max_rise_bytes <= stats.peak_bytes - stats.min_bytes,
+                "epoch {epoch}: max_rise out of bounds: {stats:?}"
+            );
+            assert!(
+                stats.global_peak_bytes >= stats.peak_bytes,
+                "epoch {epoch}: global_peak < batch peak: {stats:?}"
+            );
+            assert!(
+                stats.global_peak_bytes >= prev_global,
+                "epoch {epoch}: global_peak regressed: {prev_global} -> {}",
+                stats.global_peak_bytes
+            );
+            prev_global = stats.global_peak_bytes;
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
         for t in threads {
             t.join().unwrap();
         }
-        let stats = GLOBAL.take_batch_and_reset();
-        assert!(
-            stats.peak_bytes - start >= 2 * 1024 * 1024,
-            "cross-thread 2 MiB peak missed: start={start} stats={stats:?}"
+    }
+
+    #[test]
+    fn reports_allocator_overhead_single_and_multi_thread() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let layout = Layout::from_size_align(256, 8).unwrap();
+        const N_SINGLE: usize = 100_000;
+
+        let t0 = Instant::now();
+        for _ in 0..N_SINGLE {
+            // SAFETY: Valid non-zero layout allocated and immediately freed on `System`.
+            unsafe {
+                let p = black_box(System.alloc(layout));
+                assert!(!p.is_null());
+                System.dealloc(p, layout);
+            }
+        }
+        let sys_ns = t0.elapsed().as_nanos() as f64 / N_SINGLE as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..N_SINGLE {
+            // SAFETY: Valid non-zero layout allocated and immediately freed on `PeakAlloc`.
+            unsafe {
+                let p = black_box(GLOBAL.alloc(layout));
+                assert!(!p.is_null());
+                GLOBAL.dealloc(p, layout);
+            }
+        }
+        let peak_ns = t1.elapsed().as_nanos() as f64 / N_SINGLE as f64;
+
+        // 4-thread contended alloc+dealloc pair throughput.
+        const THREADS: usize = 4;
+        const N_MT: usize = 25_000;
+        let run_mt = |use_peak: bool| {
+            let b = Arc::new(Barrier::new(THREADS + 1));
+            let mut hs = Vec::new();
+            for _ in 0..THREADS {
+                let bb = Arc::clone(&b);
+                hs.push(std::thread::spawn(move || {
+                    bb.wait();
+                    for _ in 0..N_MT {
+                        // SAFETY: Valid non-zero layout allocated and immediately freed.
+                        unsafe {
+                            if use_peak {
+                                let p = black_box(GLOBAL.alloc(layout));
+                                assert!(!p.is_null());
+                                GLOBAL.dealloc(p, layout);
+                            } else {
+                                let p = black_box(System.alloc(layout));
+                                assert!(!p.is_null());
+                                System.dealloc(p, layout);
+                            }
+                        }
+                    }
+                }));
+            }
+            b.wait();
+            let start = Instant::now();
+            for h in hs {
+                h.join().unwrap();
+            }
+            start.elapsed().as_nanos() as f64 / (THREADS * N_MT) as f64
+        };
+        let sys_mt_ns = run_mt(false);
+        let peak_mt_ns = run_mt(true);
+
+        eprintln!(
+            "peak-alloc overhead (256B alloc+dealloc pair): single System={sys_ns:.1}ns PeakAlloc={peak_ns:.1}ns (+{:.1}ns); 4-thread System={sys_mt_ns:.1}ns PeakAlloc={peak_mt_ns:.1}ns (+{:.1}ns)",
+            peak_ns - sys_ns,
+            peak_mt_ns - sys_mt_ns
         );
     }
 }

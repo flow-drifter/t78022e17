@@ -57,6 +57,7 @@ use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_r
 use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::psl::PublicSuffixList;
 use picket_rules::{Flags, QueryCtx};
+use plan153_proc_cpu::{cpu_delta_ms, process_cpu_ns, self_cpu_ns};
 use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
@@ -135,136 +136,31 @@ fn proc_rss_kib(pid: u32) -> Option<u64> {
         .ok()
 }
 
-/// Check whether this kernel exposes `/proc/<pid>/task/*/sched` (`CONFIG_SCHED_DEBUG`).
-/// Present on standard Linux kernels; absent (`NotFound`) on some embedded kernels like UniFi 5.4.
-fn kernel_exposes_proc_sched() -> bool {
-    match std::fs::metadata("/proc/self/sched") {
-        Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => panic!("cannot stat /proc/self/sched: {e}"),
-    }
+/// Whole-process nanosecond CPU time for a target PID via POSIX/Linux `clock_getcpuclockid(pid)`
+/// and `clock_gettime`. Includes every live thread AND any worker threads born and retired
+/// strictly inside the measurement window, without depending on `/proc/<pid>/task/*/sched`.
+fn capture_process_cpu_ns(pid: u32) -> std::io::Result<u64> {
+    process_cpu_ns(pid)
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct SchedSweep {
-    threads: BTreeMap<u32, f64>,
+/// Whole-process nanosecond CPU time for the calling test process via `clock_getcpuclockid(0)`.
+fn capture_self_cpu_ns() -> std::io::Result<u64> {
+    self_cpu_ns()
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum SchedSweepError {
-    ReadDir(String),
-    InvalidTid(String),
-    EmptyTaskSet,
-    ReadSched { tid: u32, err: String },
-    MissingMetric { tid: u32 },
-    ThreadSetChangedDuringSweep { before: Vec<u32>, after: Vec<u32> },
-    ThreadSetChangedAcrossWindow { exited: Vec<u32>, spawned: Vec<u32> },
-    RuntimeRegressed { tid: u32, before: f64, after: f64 },
+/// Elapsed whole-process CPU time in milliseconds, failing closed if the clock regressed.
+fn process_cpu_window_ms(start_ns: u64, end_ns: u64) -> std::io::Result<f64> {
+    cpu_delta_ms(start_ns, end_ns)
 }
 
-impl std::fmt::Display for SchedSweepError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ReadDir(e) => write!(f, "failed to read task directory: {e}"),
-            Self::InvalidTid(name) => write!(f, "non-numeric task directory entry: {name:?}"),
-            Self::EmptyTaskSet => write!(f, "task directory had zero threads"),
-            Self::ReadSched { tid, err } => write!(f, "failed to read sched for tid {tid}: {err}"),
-            Self::MissingMetric { tid } => {
-                write!(f, "missing or invalid se.sum_exec_runtime for tid {tid}")
-            }
-            Self::ThreadSetChangedDuringSweep { before, after } => {
-                write!(f, "thread set changed during sched sweep: before={before:?} after={after:?}")
-            }
-            Self::ThreadSetChangedAcrossWindow { exited, spawned } => {
-                write!(f, "thread set changed across window: exited={exited:?} spawned={spawned:?}")
-            }
-            Self::RuntimeRegressed { tid, before, after } => {
-                write!(f, "se.sum_exec_runtime regressed for tid {tid}: {before} -> {after}")
-            }
-        }
+/// Fail closed if the child `picket-edge` exited (including becoming an unreaped zombie) during a
+/// measurement window.
+fn assert_child_alive(child: &mut tokio::process::Child, context: &str) {
+    match child.try_wait() {
+        Ok(None) => {}
+        Ok(Some(status)) => panic!("{context}: child exited during measurement window: {status}"),
+        Err(e) => panic!("{context}: failed to poll child liveness: {e}"),
     }
-}
-
-fn list_tids(task_dir: &Path) -> Result<BTreeSet<u32>, SchedSweepError> {
-    let entries = std::fs::read_dir(task_dir).map_err(|e| SchedSweepError::ReadDir(e.to_string()))?;
-    let mut tids = BTreeSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| SchedSweepError::ReadDir(e.to_string()))?;
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            return Err(SchedSweepError::InvalidTid(name.to_string_lossy().into_owned()));
-        };
-        let tid = s
-            .parse::<u32>()
-            .map_err(|_| SchedSweepError::InvalidTid(s.to_owned()))?;
-        tids.insert(tid);
-    }
-    if tids.is_empty() {
-        return Err(SchedSweepError::EmptyTaskSet);
-    }
-    Ok(tids)
-}
-
-/// Strictly capture `se.sum_exec_runtime` (ms) for every thread under `task_dir` (`/proc/<pid>/task`).
-/// Fails if listing fails, any thread's `sched` file cannot be read or parsed, or the thread set
-/// changes while sweeping.
-fn capture_sched_sweep_from_dir(task_dir: &Path) -> Result<SchedSweep, SchedSweepError> {
-    let before = list_tids(task_dir)?;
-    let mut threads = BTreeMap::new();
-    for &tid in &before {
-        let sched_path = task_dir.join(tid.to_string()).join("sched");
-        let txt = std::fs::read_to_string(&sched_path).map_err(|e| SchedSweepError::ReadSched {
-            tid,
-            err: e.to_string(),
-        })?;
-        let val = txt
-            .lines()
-            .find_map(|l| l.strip_prefix("se.sum_exec_runtime"))
-            .and_then(|rest| rest.split_once(':'))
-            .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .ok_or(SchedSweepError::MissingMetric { tid })?;
-        threads.insert(tid, val);
-    }
-    let after = list_tids(task_dir)?;
-    if after != before {
-        return Err(SchedSweepError::ThreadSetChangedDuringSweep {
-            before: before.into_iter().collect(),
-            after: after.into_iter().collect(),
-        });
-    }
-    Ok(SchedSweep { threads })
-}
-
-fn capture_sched_sweep(pid: u32) -> Result<SchedSweep, SchedSweepError> {
-    capture_sched_sweep_from_dir(&PathBuf::from(format!("/proc/{pid}/task")))
-}
-
-fn sched_window_delta(start: &SchedSweep, end: &SchedSweep) -> Result<f64, SchedSweepError> {
-    let exited: Vec<u32> = start
-        .threads
-        .keys()
-        .filter(|tid| !end.threads.contains_key(tid))
-        .copied()
-        .collect();
-    let spawned: Vec<u32> = end
-        .threads
-        .keys()
-        .filter(|tid| !start.threads.contains_key(tid))
-        .copied()
-        .collect();
-    if !exited.is_empty() || !spawned.is_empty() {
-        return Err(SchedSweepError::ThreadSetChangedAcrossWindow { exited, spawned });
-    }
-    let mut total = 0.0f64;
-    for (&tid, &before) in &start.threads {
-        let after = end.threads[&tid];
-        if after < before {
-            return Err(SchedSweepError::RuntimeRegressed { tid, before, after });
-        }
-        total += after - before;
-    }
-    Ok(total)
 }
 
 /// Host `/proc/stat` first line: (total_busy_ticks, steal_ticks)
@@ -1229,7 +1125,6 @@ async fn live_window() {
     let reps = repeats(5);
     let hz = clk_tck();
     let dir = feeds_dir();
-    let sched_supported = kernel_exposes_proc_sched();
     let skip_companions = std::env::var("PLAN153_SKIP_COMPANIONS").ok().as_deref() == Some("1");
 
     // Find a parent domain whose reversed key routes to Cold (`KeyHash::of(153, rev) % 2 == 1`)
@@ -1648,10 +1543,8 @@ async fn live_window() {
 
             let host0 = host_cpu_ticks();
             let cpu0 = proc_values(pid);
-            let sched0 = sched_supported.then(|| {
-                capture_sched_sweep(pid).unwrap_or_else(|e| {
-                    panic!("{variant} rep {rep}: start sched sweep failed: {e}")
-                })
+            let proc_cpu0_ns = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                panic!("{variant} rep {rep}: start process CPU clock read failed: {e}")
             });
             let at = Instant::now();
             let window_start_us = clock_origin.elapsed().as_micros() as u64;
@@ -1665,10 +1558,9 @@ async fn live_window() {
             };
             let window_end_us = clock_origin.elapsed().as_micros() as u64;
             let elapsed = at.elapsed();
-            let sched1 = sched_supported.then(|| {
-                capture_sched_sweep(pid).unwrap_or_else(|e| {
-                    panic!("{variant} rep {rep}: end sched sweep failed: {e}")
-                })
+            assert_child_alive(&mut child, &format!("{variant} rep {rep}"));
+            let proc_cpu1_ns = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                panic!("{variant} rep {rep}: end process CPU clock read failed: {e}")
             });
             let cpu1 = proc_values(pid);
             let host1 = host_cpu_ticks();
@@ -1720,13 +1612,10 @@ async fn live_window() {
             let elapsed_s = elapsed.as_secs_f64().max(1e-6);
             let foreign_cores = foreign_ticks as f64 / hz / elapsed_s;
             let steal_cores = steal_ticks as f64 / hz / elapsed_s;
-            let window_sched_cpu_ms = match (&sched0, &sched1) {
-                (Some(a), Some(b)) => Some(sched_window_delta(a, b).unwrap_or_else(|e| {
-                    panic!("{variant} rep {rep}: sched sweep failed: {e}")
-                })),
-                (None, None) => None,
-                _ => unreachable!(),
-            };
+            let window_sched_cpu_ms =
+                Some(process_cpu_window_ms(proc_cpu0_ns, proc_cpu1_ns).unwrap_or_else(|e| {
+                    panic!("{variant} rep {rep}: process CPU clock delta failed: {e}")
+                }));
 
             let reserve_bytes = (u64::from(budget_mib) * MIB) * 2 / 100;
             let delta_rss_bytes = peak_rss_kib.saturating_sub(activation_start_rss_kib) * 1024;
@@ -1796,6 +1685,7 @@ async fn live_window() {
                 "update_ms": elapsed.as_secs_f64() * 1000.0,
                 "window_cpu_ms": edge_cpu_ticks as f64 / hz * 1000.0,
                 "window_sched_cpu_ms": window_sched_cpu_ms,
+                "window_cpu_clock": "clock_getcpuclockid",
                 "edge_write_bytes": cpu1.2.saturating_sub(cpu0.2),
                 "window_samples": window_ns.len(),
                 "window_p99_us": window_p99_us,
@@ -1889,12 +1779,11 @@ async fn rich_activation_cpu() {
             let rich_bytes = &blobs2_ref[rich_id];
 
             // Standalone uninstrumented RichSegment::from_bytes timing (15 repeats, batched for
-            // microsecond-accurate CPU and wall timing on both fast and slow fixtures).
-            let has_sched = kernel_exposes_proc_sched();
+            // nanosecond-accurate whole-process CPU and wall timing on both fast and slow fixtures).
             let batch_iters: usize = if rich_bytes.len() > 500_000 {
                 5
             } else if rich_bytes.len() > 10_000 {
-                if has_sched { 30 } else { 60 }
+                30
             } else {
                 2000
             };
@@ -1904,10 +1793,8 @@ async fn rich_activation_cpu() {
             let mut rich_rules = 0usize;
             let mut rich_charged = 0usize;
             for _ in 0..15 {
-                let sc0 = has_sched.then(|| {
-                    capture_sched_sweep(std::process::id()).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind}: start self sched sweep failed: {e}")
-                    })
+                let sc0 = capture_self_cpu_ns().unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: start self process CPU clock failed: {e}")
                 });
                 let pc0 = proc_values(std::process::id()).1;
                 let t0 = Instant::now();
@@ -1919,19 +1806,15 @@ async fn rich_activation_cpu() {
                 }
                 let dt = t0.elapsed().as_secs_f64() * 1000.0 / batch_iters as f64;
                 let pc1 = proc_values(std::process::id()).1;
-                let sc1 = has_sched.then(|| {
-                    capture_sched_sweep(std::process::id()).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind}: end self sched sweep failed: {e}")
-                    })
+                let sc1 = capture_self_cpu_ns().unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: end self process CPU clock failed: {e}")
                 });
                 parse_wall_ms.push(dt);
                 parse_proc_cpu_ms.push((pc1.saturating_sub(pc0)) as f64 / hz * 1000.0 / batch_iters as f64);
-                if let (Some(a), Some(b)) = (&sc0, &sc1) {
-                    let delta = sched_window_delta(a, b).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind}: self sched sweep failed: {e}")
-                    });
-                    parse_sched_cpu_ms.push(delta / batch_iters as f64);
-                }
+                let delta = process_cpu_window_ms(sc0, sc1).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind}: self process CPU delta failed: {e}")
+                });
+                parse_sched_cpu_ms.push(delta / batch_iters as f64);
             }
 
             // End-to-end edge activation CPU (NO DNS traffic, uninstrumented child picket-edge!)
@@ -1979,10 +1862,8 @@ async fn rich_activation_cpu() {
                 wait_applied(&socket, &o1, "b", &id1).await;
 
                 // Measure pure activation of v1 -> v2 (changed rich.json) with zero DNS traffic.
-                let sc0 = has_sched.then(|| {
-                    capture_sched_sweep(pid).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind} rep {rep}: start sched sweep failed: {e}")
-                    })
+                let sc0 = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: start process CPU clock failed: {e}")
                 });
                 let c0 = proc_values(pid).1;
                 let t0 = Instant::now();
@@ -1990,20 +1871,17 @@ async fn rich_activation_cpu() {
                 core.changed(&o2);
                 wait_applied(&socket, &o2, "b", &id2).await;
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_child_alive(&mut child, &format!("{fixture} {upd_kind} rep {rep}"));
                 let c1 = proc_values(pid).1;
-                let sc1 = has_sched.then(|| {
-                    capture_sched_sweep(pid).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind} rep {rep}: end sched sweep failed: {e}")
-                    })
+                let sc1 = capture_process_cpu_ns(pid).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: end process CPU clock failed: {e}")
                 });
                 act_wall_ms.push(wall);
                 act_cpu_ms.push((c1 - c0) as f64 / hz * 1000.0);
-                if let (Some(a), Some(b)) = (&sc0, &sc1) {
-                    let delta = sched_window_delta(a, b).unwrap_or_else(|e| {
-                        panic!("{fixture} {upd_kind} rep {rep}: sched sweep failed: {e}")
-                    });
-                    act_sched_cpu_ms.push(delta);
-                }
+                let delta = process_cpu_window_ms(sc0, sc1).unwrap_or_else(|e| {
+                    panic!("{fixture} {upd_kind} rep {rep}: process CPU delta failed: {e}")
+                });
+                act_sched_cpu_ms.push(delta);
 
                 let _ = child.kill().await;
                 core.with(|s| {
@@ -2052,7 +1930,8 @@ async fn rich_activation_cpu() {
                     (Some(p), Some(a)) if a > 0.0 => Some(p / a * 100.0),
                     _ => None,
                 },
-                "timing_note": "standalone parse_and_drop loop vs child activation; sched_cpu uses us-precision /proc/task/sched when present, proc_cpu uses 10ms jiffies",
+                "cpu_clock": "clock_getcpuclockid",
+                "timing_note": "standalone parse_and_drop loop vs child activation; sched_cpu uses ns-precision whole-process clock_getcpuclockid (includes live and mid-window retired threads), proc_cpu uses 10ms jiffies",
             }));
         }
     }
@@ -2758,97 +2637,127 @@ async fn activations_counts_campaign() {
 }
 
 #[test]
-fn sched_sweep_rejects_thread_set_changes_and_read_errors() {
-    let dir = tempfile::tempdir().unwrap();
-    let t1 = dir.path().join("101");
-    let t2 = dir.path().join("102");
-    std::fs::create_dir_all(&t1).unwrap();
-    std::fs::create_dir_all(&t2).unwrap();
-    std::fs::write(t1.join("sched"), "se.sum_exec_runtime : 10.500\n").unwrap();
-    std::fs::write(t2.join("sched"), "se.sum_exec_runtime : 20.250\n").unwrap();
+#[ignore = "child helper invoked by process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed"]
+fn mid_window_worker_child_helper() {
+    use std::io::{BufRead, Write};
+    let list_self_tids = || -> BTreeSet<u32> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u32>().unwrap())
+            .collect()
+    };
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let mut line = String::new();
 
-    let s0 = capture_sched_sweep_from_dir(dir.path()).unwrap();
-    std::fs::write(t1.join("sched"), "se.sum_exec_runtime : 14.000\n").unwrap();
-    std::fs::write(t2.join("sched"), "se.sum_exec_runtime : 22.750\n").unwrap();
-    let s1 = capture_sched_sweep_from_dir(dir.path()).unwrap();
-    let delta = sched_window_delta(&s0, &s1).unwrap();
-    assert!((delta - 6.0).abs() < 1e-9, "expected 6.0 ms, got {delta}");
+    writeln!(stdout, "READY").unwrap();
+    stdout.flush().unwrap();
 
-    // Exited thread mid-window must fail the sweep.
-    std::fs::remove_dir_all(&t2).unwrap();
-    let s_exited = capture_sched_sweep_from_dir(dir.path()).unwrap();
-    assert_eq!(
-        sched_window_delta(&s1, &s_exited),
-        Err(SchedSweepError::ThreadSetChangedAcrossWindow {
-            exited: vec![102],
-            spawned: vec![],
-        })
-    );
+    line.clear();
+    stdin.read_line(&mut line).unwrap();
 
-    // Spawned thread mid-window must fail the sweep.
-    let t3 = dir.path().join("103");
-    std::fs::create_dir_all(&t3).unwrap();
-    std::fs::write(t3.join("sched"), "se.sum_exec_runtime : 1.000\n").unwrap();
-    let s_spawned = capture_sched_sweep_from_dir(dir.path()).unwrap();
-    assert_eq!(
-        sched_window_delta(&s_exited, &s_spawned),
-        Err(SchedSweepError::ThreadSetChangedAcrossWindow {
-            exited: vec![],
-            spawned: vec![103],
-        })
-    );
-
-    // Missing/unreadable sched file must fail capture rather than silently skipping the thread.
-    std::fs::remove_file(t3.join("sched")).unwrap();
-    assert!(matches!(
-        capture_sched_sweep_from_dir(dir.path()),
-        Err(SchedSweepError::ReadSched { tid: 103, .. })
-    ));
-
-    // Corrupt/missing se.sum_exec_runtime must fail capture.
-    std::fs::write(t3.join("sched"), "se.vruntime : 42.0\n").unwrap();
-    assert_eq!(
-        capture_sched_sweep_from_dir(dir.path()),
-        Err(SchedSweepError::MissingMetric { tid: 103 })
-    );
-
-    // Live process check: a thread exiting between start and end sweeps must fail on kernels
-    // exposing /proc/self/sched.
-    if kernel_exposes_proc_sched() {
-        let ready = Arc::new(std::sync::Barrier::new(2));
-        let exit_now = Arc::new(std::sync::Barrier::new(2));
-        let r = Arc::clone(&ready);
-        let e = Arc::clone(&exit_now);
-        let h = std::thread::spawn(move || {
-            r.wait();
-            e.wait();
-        });
-        ready.wait();
-        let live0 = capture_sched_sweep(std::process::id()).unwrap();
-        exit_now.wait();
-        h.join().unwrap();
-        // Wait for Linux to finish reaping the joined thread from `/proc/self/task` so `live1`
-        // captures the post-exit thread set cleanly (if captured mid-teardown, `capture_sched_sweep`
-        // already fails closed with `ReadSched` / `ThreadSetChangedDuringSweep`).
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let live1 = loop {
-            match capture_sched_sweep(std::process::id()) {
-                Ok(s) if s.threads.len() < live0.threads.len() => break s,
-                Ok(_) | Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                other => panic!("expected post-exit sched sweep, got {other:?}"),
+    let tids_before = list_self_tids();
+    let worker = std::thread::spawn(|| {
+        let end = Instant::now() + Duration::from_millis(80);
+        let mut acc = 1u64;
+        while Instant::now() < end {
+            for _ in 0..10_000 {
+                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
             }
-        };
-        assert!(matches!(
-            sched_window_delta(&live0, &live1),
-            Err(SchedSweepError::ThreadSetChangedAcrossWindow { ref exited, .. }) if !exited.is_empty()
-        ));
+            std::hint::black_box(acc);
+        }
+    });
+    worker.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while list_self_tids() != tids_before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
     }
+
+    writeln!(stdout, "DONE").unwrap();
+    stdout.flush().unwrap();
+
+    line.clear();
+    let _ = stdin.read_line(&mut line);
+}
+
+#[test]
+fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    // Zero PID and non-monotonic clock deltas must fail closed.
+    assert!(capture_process_cpu_ns(0).is_err());
+    assert!(process_cpu_window_ms(500, 499).is_err());
+
+    let list_pid_tids = |pid: u32| -> BTreeSet<u32> {
+        std::fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u32>().unwrap())
+            .collect()
+    };
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut child_in = child.stdin.take().unwrap();
+    let mut child_out = BufReader::new(child.stdout.take().unwrap());
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = child_out.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before READY");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    let tids_before = list_pid_tids(pid);
+    let c0 = capture_process_cpu_ns(pid).unwrap();
+    writeln!(child_in, "GO").unwrap();
+    child_in.flush().unwrap();
+
+    loop {
+        line.clear();
+        let n = child_out.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before DONE");
+        if line.trim() == "DONE" {
+            break;
+        }
+    }
+
+    let tids_after = list_pid_tids(pid);
+    let c1 = capture_process_cpu_ns(pid).unwrap();
+    let delta_ms = process_cpu_window_ms(c0, c1).unwrap();
+
+    // Endpoint TID sets match identically, yet `clock_getcpuclockid(pid)` captures the short-lived
+    // worker thread born and retired strictly inside the window.
+    assert_eq!(tids_before, tids_after);
+    assert!(
+        delta_ms >= 40.0,
+        "whole-process CPU clock missed mid-window retired worker CPU: delta_ms={delta_ms:.3}"
+    );
+
+    writeln!(child_in, "BYE").unwrap();
+    child_in.flush().unwrap();
+    drop(child_in);
+    assert!(child.wait().unwrap().success());
+
+    // After child exits and is reaped, reading its CPU clock must fail closed (`ESRCH`).
+    assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn regression_live_child_sched_sweep_and_ssd_scratch_isolation() {
+async fn regression_live_child_process_cpu_clock_and_ssd_scratch_isolation() {
     let lines_v1: Vec<String> = (0..120u32)
         .map(|i| format!("||live-reg-v1-{i:04}.plan153.example^"))
         .collect();
@@ -2908,18 +2817,15 @@ async fn regression_live_child_sched_sweep_and_ssd_scratch_isolation() {
     let pid = child.id().unwrap();
     wait_applied(&socket, &o1, "b", &id1).await;
 
-    let sched_supported = kernel_exposes_proc_sched();
-    let sc0 = sched_supported.then(|| capture_sched_sweep(pid).expect("start child sched sweep"));
+    let sc0 = capture_process_cpu_ns(pid).expect("start child process CPU clock");
     let o2 = core.set_config(&cfg(&id2));
     core.changed(&o2);
     wait_applied(&socket, &o2, "b", &id2).await;
-    let sc1 = sched_supported.then(|| capture_sched_sweep(pid).expect("end child sched sweep"));
-    if let (Some(a), Some(b)) = (&sc0, &sc1) {
-        let delta = sched_window_delta(a, b);
-        eprintln!("live child sched sweep threads={} delta={delta:?}", a.threads.len());
-        let ms = delta.expect("child thread set changed during live activation");
-        assert!(ms >= 0.0);
-    }
+    assert_child_alive(&mut child, "live_reg");
+    let sc1 = capture_process_cpu_ns(pid).expect("end child process CPU clock");
+    let ms = process_cpu_window_ms(sc0, sc1).expect("process CPU clock delta");
+    eprintln!("live child process CPU clock delta={ms:.3}ms");
+    assert!(ms > 0.0, "expected positive CPU time during live activation, got {ms}");
 
     let _ = child.kill().await;
     drop(ssd);

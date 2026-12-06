@@ -69,8 +69,8 @@ if command -v nm >/dev/null; then
     echo "ERROR: no picket_edge symbol in the staged binary's table" >&2
     exit 1
   }
-  if grep -Eq 'testkit|PublicationObserver' "$scratch/edge.syms"; then
-    echo "ERROR: a testkit symbol is in the staged binary" >&2
+  if grep -Eq 'testkit|PublicationObserver|plan153_peak_alloc|plan153_proc_cpu' "$scratch/edge.syms"; then
+    echo "ERROR: a testkit or harness helper symbol is in the staged binary" >&2
     exit 1
   fi
 fi
@@ -105,6 +105,46 @@ nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/nu
   nvme smart-log "/dev/$block_dev" 2>/dev/null || true
 } | tee "$stage/machine.txt"
 
+# Runs one libtest test by exact name and verifies that libtest actually ran and passed that exact
+# test (libtest exits 0 on `running 0 tests` when a filter matches nothing) and emitted every
+# required tagged JSON line before results can ever be published.
+run_exact_test() {
+  local bin=$1 test_name=$2 log_path=$3
+  shift 3
+  "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
+  if ! grep -Fxq "running 1 test" "$log_path"; then
+    echo "ERROR: $test_name did not run exactly 1 test (filter may have matched 0 tests); see $log_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq "^test ${test_name} \.\.\. " "$log_path"; then
+    echo "ERROR: $test_name did not report 'test ${test_name} ... '; see $log_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log_path"; then
+    echo "ERROR: $test_name did not finish with 1 passed / 0 failed / 0 ignored; see $log_path" >&2
+    exit 1
+  fi
+  local tag
+  for tag in "$@"; do
+    if ! grep -Fq "${tag} {" "$log_path"; then
+      echo "ERROR: $test_name did not emit expected '${tag} {' output; see $log_path" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_json_output() {
+  local json_path=$1 expected_measurement=$2
+  if [[ ! -s "$json_path" ]]; then
+    echo "ERROR: missing or empty JSON output $json_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq "\"measurement\"[[:space:]]*:[[:space:]]*\"${expected_measurement}\"" "$json_path"; then
+    echo "ERROR: $json_path does not contain expected measurement '${expected_measurement}'" >&2
+    exit 1
+  fi
+}
+
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
 "$scratch/plan153_bundle_measure" arm-cold-probe \
   "$work_dir/feeds/keys_scale1.txt" \
@@ -112,6 +152,7 @@ echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
   "$scratch/probe_ssd" \
   --inpage-rounds 15 --cold-rounds 8 \
   > "$stage/arm_cold_probe.json"
+verify_json_output "$stage/arm_cold_probe.json" arm_cold_probe
 rm -rf "$scratch/probe_ssd"
 
 echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
@@ -122,42 +163,39 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
   --block-dev "$block_dev" \
   --write-ssd 1 \
   > "$stage/compaction_ssd_x86.json"
+verify_json_output "$stage/compaction_ssd_x86.json" compaction_and_ssd_writes
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
 "$scratch/plan153_bundle_measure" ip-deltas \
   "$work_dir/feeds/ip" --rounds 15 \
   > "$stage/ip_deltas.json"
+verify_json_output "$stage/ip_deltas.json" ip_range_deltas
 "$scratch/plan153_bundle_measure" rich-rules \
   "$work_dir/feeds/adguard_filter.txt" \
   "$PLAN153_PSL" \
   "$work_dir/feeds/old.txt" \
   --rounds 15 \
   > "$stage/rich_and_overrides.json"
+verify_json_output "$stage/rich_and_overrides.json" rich_rules_and_overrides
 
 echo "=== [ARM] Step 4: Item 5b ARM rich activation CPU ==="
-"$scratch/plan153_edge_live" rich_activation_cpu --exact --nocapture --test-threads=1 \
-  | tee "$stage/rich_activation_cpu.log"
+run_exact_test "$scratch/plan153_edge_live" rich_activation_cpu "$stage/rich_activation_cpu.log" RICH_ACTIVATION_SUMMARY
 
 echo "=== [ARM] Step 5a: Item 1b & 6b In-process exact ObjectPlan, layer & per-batch peaks ==="
-"$scratch/plan153_edge_heap" verify_layers_batches_and_reserve --exact --nocapture --test-threads=1 \
-  | tee "$stage/heap_verify.log"
+run_exact_test "$scratch/plan153_edge_heap" verify_layers_batches_and_reserve "$stage/heap_verify.log" HEAP_VERIFY_SUMMARY
 
 echo "=== [ARM] Step 5b: Item 6c In-process exact revert publications & 0 old-object fetches ==="
-"$scratch/plan153_edge_heap" verify_revert_publications --exact --nocapture --test-threads=1 \
-  | tee "$stage/revert_verify.log"
+run_exact_test "$scratch/plan153_edge_heap" verify_revert_publications "$stage/revert_verify.log" REVERT_VERIFY_SUMMARY
 
 echo "=== [ARM] Step 6: Item 1 ARM/NVMe live update window (including companion variants) ==="
-"$scratch/plan153_edge_live" live_window --exact --nocapture --test-threads=1 \
-  | tee "$stage/live_window.log"
+run_exact_test "$scratch/plan153_edge_live" live_window "$stage/live_window.log" LIVE_ROW LIVE_SUMMARY
 
 echo "=== [ARM] Step 7: Item 6 ARM/NVMe overrides, batches, and revert time ==="
-"$scratch/plan153_edge_live" overrides_batches_and_revert --exact --nocapture --test-threads=1 \
-  | tee "$stage/overrides_revert.log"
+run_exact_test "$scratch/plan153_edge_live" overrides_batches_and_revert "$stage/overrides_revert.log" OVERRIDES_REVERT_SUMMARY
 
 echo "=== [ARM] Step 8: Item 7 ARM/NVMe status.activations counts ==="
-"$scratch/plan153_edge_live" activations_counts_campaign --exact --nocapture --test-threads=1 \
-  | tee "$stage/activations_counts.log"
+run_exact_test "$scratch/plan153_edge_live" activations_counts_campaign "$stage/activations_counts.log" ACTIVATIONS_COUNTS_SUMMARY
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.

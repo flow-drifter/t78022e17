@@ -135,8 +135,9 @@ def item1(d):
     table(["case", RESERVE, "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
            "covers live heap", "batches"], [
         [f"`{c['case']}`", c["batch_reserve_bytes"], c["excess_rss_vs_activation_plan_peak_bytes"],
-         c["reserve_covers_activation_rss_excess"], c["excess_live_heap_vs_activation_plan_peak_bytes"],
-         c["reserve_covers_activation_live_heap_excess"], c["batches_count"]]
+         opt_fmt(c["reserve_covers_activation_rss_excess"], "{}"),
+         c["excess_live_heap_vs_activation_plan_peak_bytes"],
+         opt_fmt(c["reserve_covers_activation_live_heap_excess"], "{}"), c["batches_count"]]
         for c in heap["cases"]
     ])
 

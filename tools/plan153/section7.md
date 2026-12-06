@@ -417,21 +417,34 @@ probe's tick clock and residency checks (#108). Every remaining harness defect f
 campaign and #88's local runs has now been fixed (the archived `2026-12-05` results quoted above
 predate these fixes):
 
-- **Scheduler CPU sweep.** `edge_live_measure.rs` now captures per-TID `se.sum_exec_runtime` sweeps
-  before and after each window and fails closed if task listing fails, any thread's `sched` file
-  cannot be read or lacks `se.sum_exec_runtime`, or the thread set changes during a sweep or across
-  the window (kernels without `/proc/self/sched` still cleanly report `None`).
+- **Whole-process CPU clock.** `edge_live_measure.rs` now reads the kernel's nanosecond process CPU
+  clock via `tools/plan153/proc-cpu` (`clock_getcpuclockid(pid)` + `clock_gettime`) instead of
+  sweeping `/proc/<pid>/task/*/sched` at window endpoints. That captures all live threads **and**
+  any worker threads born and retired strictly inside the window, works on Linux kernels without
+  `CONFIG_SCHED_DEBUG` (`/proc/<pid>/task/*/sched`), verifies child liveness before end readings,
+  and fails closed on syscall errors or non-monotonic deltas. It still measures whole-process CPU
+  rather than per-thread attribution or contention-adjusted CPU (which remains reported alongside
+  `foreign_cpu_cores` and `steal_cpu_cores`).
 - **`heap_verify` publication count.** `WitnessObserver` now arms against the target object ID
   (holding config fetches while arming) and records only publications that advance `executed.ran`
   for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
   version refreshes such as the storage follower's.
-- **`heap_verify` plan inputs and peaks.** `edge_heap_measure.rs` now reads the runtime's own
-  `ObjectPlan` via `BundleManager::last_plan` (`testkit`) instead of calling `plan_object` with
-  default inputs; replaces 500 µs heap polling with `tools/plan153/peak-alloc` (`PeakAlloc`, a
-  lock-free global allocator wrapper tracking whole-window high-water mark and epoch-isolated
-  per-batch min/peak/trough-to-peak rise on every allocation); and serializes RSS reads under
-  `SharedRss`'s mutex (folding in per-batch kernel `VmHWM` resets via `/proc/self/clear_refs` where
-  supported) so per-batch peaks cannot race a batch boundary.
+- **`heap_verify` plan inputs, live-heap tracking, and RSS bounds.** `edge_heap_measure.rs` now
+  reads the runtime's own `ObjectPlan` via `BundleManager::last_plan` (`testkit`) instead of
+  calling `plan_object` with default inputs, and `verify_revert_publications` resolves
+  `fail_batch_index` from that captured runtime plan so it stays consistent with `planned_batches`.
+  Live heap tracking replaces 500 µs polling with `tools/plan153/peak-alloc` (`PeakAlloc`, a
+  linearizable spinlock-serialized global allocator wrapper over `std::alloc::System`, explicitly
+  excluded from root workspace membership alongside `tools/plan153/proc-cpu`), capturing exact
+  Rust-owned live heap bytes, whole-window high-water mark, and causal per-batch
+  `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation (out-of-place system `realloc` copies
+  remain allocator-internal and are observed via OS RSS). For RSS, `SharedRss` serializes reads
+  under its mutex and checks every `/proc/self/clear_refs` (`5`) reset: when resets succeed at
+  window start and every batch boundary, kernel `VmHWM` provides an upper bound on whole-activation
+  and per-batch from-boundary RSS rise; any reset error permanently degrades the rest of the window
+  to sampled-only without importing stale `VmHWM` and surfaces the error; and per-batch
+  trough-to-peak RSS rise (`from_min`) is reported explicitly as a 500 µs sampled lower bound
+  (which can disprove reserve coverage when already exceeded, never prove it).
 - **`heap_verify` last callback.** `verify_layers_batches_and_reserve` waits until `WitnessObserver`
   has finished the final target commit callback (which freezes the activation's final peaks and
   stops capture) before stopping the RSS sampler and reading peaks; `verify_revert_publications`
@@ -441,18 +454,22 @@ predate these fixes):
   (`bundles/<companion>/heads/<id>.json`) alongside old blobs and the old target head, and assert
   every checked key is present in the mock core before triggering the attempt.
 - **Rich-rule wall-time fallback.** `edge_live_measure.rs` no longer substitutes wall time in
-  `parse_pct_of_activation_sched_cpu` when scheduler CPU is absent (`None`), and `summarise.py`
-  renders missing scheduler CPU fields as `-`.
+  `parse_pct_of_activation_sched_cpu` when process CPU is absent (`None`), and `summarise.py`
+  renders missing fields as `-`.
 - **Fixed directory and page-file names.** `bundle_measure.rs` (`compaction-ssd` and
   `arm-cold-probe`) now creates an exclusively owned `0700` per-run scratch subdirectory
   (`RunScratchDir`, removed on drop) inside the directory it is given, never deleting or
   overwriting pre-existing sibling files when run standalone; `edge_live_measure.rs` similarly uses
   exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
-- **`run_unifi_arm.sh`.** Brought to parity with `run_campaign.sh`: verifies and runs all four
-  binaries (adding `plan153_edge_heap` for `heap_verify` and `revert_verify`), runs the companion
-  variants (`PLAN153_SKIP_COMPANIONS=0`), checks for `fincore`, writes the file names
-  `summarise.py` reads into a per-run staging directory, and publishes them atomically with
-  `machine.txt` last.
+- **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`).** `run_unifi_arm.sh` is at parity
+  with `run_campaign.sh`: verifies and runs all four binaries (adding `plan153_edge_heap` for
+  `heap_verify` and `revert_verify`), runs the companion variants (`PLAN153_SKIP_COMPANIONS=0`),
+  checks for `fincore`, writes the file names `summarise.py` reads into a per-run staging
+  directory, and publishes them atomically with `machine.txt` last. Both runners now verify
+  production `picket-edge` has no `testkit`, `PublicationObserver`, `plan153_peak_alloc`, or
+  `plan153_proc_cpu` symbols, check JSON `"measurement"` outputs, and validate every `--exact`
+  `libtest` invocation (`run_exact_test`) so a zero-test match or missing summary line fails before
+  `machine.txt` is published.
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those

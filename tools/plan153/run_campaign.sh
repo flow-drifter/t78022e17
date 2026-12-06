@@ -84,8 +84,8 @@ grep -q "picket_edge" "$scratch/edge.syms" || {
   echo "ERROR: no picket_edge symbol in $EDGE_BIN's table; can't vouch for it" >&2
   exit 1
 }
-if grep -Eq 'testkit|PublicationObserver' "$scratch/edge.syms"; then
-  echo "ERROR: a testkit symbol is in $EDGE_BIN" >&2
+if grep -Eq 'testkit|PublicationObserver|plan153_peak_alloc|plan153_proc_cpu' "$scratch/edge.syms"; then
+  echo "ERROR: a testkit or harness helper symbol is in $EDGE_BIN" >&2
   exit 1
 fi
 
@@ -150,33 +150,76 @@ export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
 # environment names, which the harness would write into and then delete.
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
 
+# Runs one libtest test by exact name and verifies that libtest actually ran and passed that exact
+# test (libtest exits 0 on `running 0 tests` when a filter matches nothing) and emitted every
+# required tagged JSON line before results can ever be published.
+run_exact_test() {
+  local bin=$1 test_name=$2 log_path=$3
+  shift 3
+  "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
+  if ! grep -Fxq "running 1 test" "$log_path"; then
+    echo "ERROR: $test_name did not run exactly 1 test (filter may have matched 0 tests); see $log_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq "^test ${test_name} \.\.\. " "$log_path"; then
+    echo "ERROR: $test_name did not report 'test ${test_name} ... '; see $log_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log_path"; then
+    echo "ERROR: $test_name did not finish with 1 passed / 0 failed / 0 ignored; see $log_path" >&2
+    exit 1
+  fi
+  local tag
+  for tag in "$@"; do
+    if ! grep -Fq "${tag} {" "$log_path"; then
+      echo "ERROR: $test_name did not emit expected '${tag} {' output; see $log_path" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_json_output() {
+  local json_path=$1 expected_measurement=$2
+  if [[ ! -s "$json_path" ]]; then
+    echo "ERROR: missing or empty JSON output $json_path" >&2
+    exit 1
+  fi
+  if ! grep -Eq "\"measurement\"[[:space:]]*:[[:space:]]*\"${expected_measurement}\"" "$json_path"; then
+    echo "ERROR: $json_path does not contain expected measurement '${expected_measurement}'" >&2
+    exit 1
+  fi
+}
+
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
 "$BUNDLE_BIN" ip-deltas "$work_dir/feeds/ip" --rounds 15 > "$stage/ip_deltas.json"
+verify_json_output "$stage/ip_deltas.json" ip_range_deltas
 
 echo "=== Step 4: Item 5 & 6a (Rich rules & overrides.bin, 15 rounds) ==="
 "$BUNDLE_BIN" rich-rules "$work_dir/feeds/adguard_filter.txt" "$PLAN153_PSL" "$work_dir/feeds/old.txt" --rounds 15 > "$stage/rich_and_overrides.json"
+verify_json_output "$stage/rich_and_overrides.json" rich_rules_and_overrides
 
 echo "=== Step 5: Item 2 (69-rev HaGeZi compaction & disk writes, production distinct-key carry-forward) ==="
 "$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$scratch/ssd_x86" --write-ssd 1 > "$stage/compaction_ssd_x86.json"
+verify_json_output "$stage/compaction_ssd_x86.json" compaction_and_ssd_writes
 rm -rf "$scratch/ssd_x86"
 
 echo "=== Step 6: Item 5b (Rich-rule parse CPU % of activation CPU, 5 repeats) ==="
-"$LIVE_BIN" rich_activation_cpu --exact --nocapture --test-threads=1 | tee "$stage/rich_activation_cpu.log"
+run_exact_test "$LIVE_BIN" rich_activation_cpu "$stage/rich_activation_cpu.log" RICH_ACTIVATION_SUMMARY
 
 echo "=== Step 7a: Item 1b & 6b (Exact ObjectPlan, layer verification, per-batch boundary heap/RSS) ==="
-"$HEAP_BIN" verify_layers_batches_and_reserve --exact --nocapture --test-threads=1 | tee "$stage/heap_verify.log"
+run_exact_test "$HEAP_BIN" verify_layers_batches_and_reserve "$stage/heap_verify.log" HEAP_VERIFY_SUMMARY
 
 echo "=== Step 7b: Item 6c (In-process exact revert publications & unconditional 0 old-object fetches) ==="
-"$HEAP_BIN" verify_revert_publications --exact --nocapture --test-threads=1 | tee "$stage/revert_verify.log"
+run_exact_test "$HEAP_BIN" verify_revert_publications "$stage/revert_verify.log" REVERT_VERIFY_SUMMARY
 
 echo "=== Step 8: Item 1 (Live update window: paired variants & matched controls x 5 repeats) ==="
-"$LIVE_BIN" live_window --exact --nocapture --test-threads=1 | tee "$stage/live_window.log"
+run_exact_test "$LIVE_BIN" live_window "$stage/live_window.log" LIVE_ROW LIVE_SUMMARY
 
 echo "=== Step 9: Item 6 (Overrides, per-batch peaks, tight + 384 MiB revert from store x 5 repeats) ==="
-"$LIVE_BIN" overrides_batches_and_revert --exact --nocapture --test-threads=1 | tee "$stage/overrides_revert.log"
+run_exact_test "$LIVE_BIN" overrides_batches_and_revert "$stage/overrides_revert.log" OVERRIDES_REVERT_SUMMARY
 
 echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault boots) ==="
-"$LIVE_BIN" activations_counts_campaign --exact --nocapture --test-threads=1 | tee "$stage/activations_counts.log"
+run_exact_test "$LIVE_BIN" activations_counts_campaign "$stage/activations_counts.log" ACTIVATIONS_COUNTS_SUMMARY
 
 # Item 3 is an ARM measurement: on aarch64 the cold probe runs too, on the same pinned keys.
 if [[ $(uname -m) == aarch64 ]]; then
@@ -184,6 +227,7 @@ if [[ $(uname -m) == aarch64 ]]; then
   "$BUNDLE_BIN" arm-cold-probe \
     "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$scratch/probe" \
     --inpage-rounds 15 --cold-rounds 8 > "$stage/arm_cold_probe.json"
+  verify_json_output "$stage/arm_cold_probe.json" arm_cold_probe
   rm -rf "$scratch/probe"
 fi
 

@@ -2464,11 +2464,9 @@ mod tests {
 
     #[test]
     fn run_scratch_dir_preserves_siblings_and_cleans_only_itself() {
-        let base = std::env::temp_dir().join(format!(
-            "plan153-bundle-scratch-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base_dir = RunScratchDir::new_in(&std::env::temp_dir(), "scratch-test-parent");
+        let base = base_dir.path();
+        assert_eq!(fs::metadata(base).unwrap().permissions().mode() & 0o777, 0o700);
         fs::create_dir_all(base.join("identical_replacement")).unwrap();
         fs::create_dir_all(base.join("compacted_churn")).unwrap();
         fs::create_dir_all(base.join("scale1_1shard")).unwrap();
@@ -2476,8 +2474,8 @@ mod tests {
         fs::write(base.join("compacted_churn/keep.txt"), b"keep-churn").unwrap();
         fs::write(base.join("scale1_1shard/s0_c2.pages"), b"keep-page").unwrap();
 
-        let created_path = {
-            let run = RunScratchDir::new_in(&base, "compaction-ssd");
+        let created_comp = {
+            let run = RunScratchDir::new_in(base, "compaction-ssd");
             let p = run.path().to_path_buf();
             assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
             let sub = p.join("identical_replacement");
@@ -2485,8 +2483,25 @@ mod tests {
             atomic_write_synced(&sub, "c2_r0.pages", b"transient");
             p
         };
+        assert!(
+            !created_comp.exists(),
+            "exclusive compaction scratch dir must be removed on drop"
+        );
 
-        assert!(!created_path.exists(), "exclusive scratch dir must be removed on drop");
+        let created_probe = {
+            let run = RunScratchDir::new_in(base, "arm-cold-probe");
+            let p = run.path().to_path_buf();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+            let sub = p.join("scale1_1shard");
+            fs::create_dir_all(&sub).unwrap();
+            atomic_write_synced(&sub, "s0_c2.pages", b"transient-page");
+            p
+        };
+        assert!(
+            !created_probe.exists(),
+            "exclusive probe scratch dir must be removed on drop"
+        );
+
         assert_eq!(
             fs::read(base.join("identical_replacement/keep.txt")).unwrap(),
             b"keep-ident"
@@ -2499,6 +2514,12 @@ mod tests {
             fs::read(base.join("scale1_1shard/s0_c2.pages")).unwrap(),
             b"keep-page"
         );
-        let _ = fs::remove_dir_all(&base);
+
+        let parent_path = base.to_path_buf();
+        drop(base_dir);
+        assert!(
+            !parent_path.exists(),
+            "exclusive test parent dir must be removed on drop"
+        );
     }
 }
