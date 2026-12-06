@@ -240,8 +240,9 @@ impl ConfigStore {
         }
     }
 
-    /// Installs the hook every later commit runs on the writer, right after it commits and before
-    /// the generation moves on, as the settings and the shared references are. One per store; a
+    /// Installs the hook every later commit runs on the writer, right after it commits: before the
+    /// settings and the shared references are read again, and before the generation moves on. One
+    /// per store; a
     /// second install is ignored (false). The edge runtime refreshes its key registry here, so a
     /// replaced or deleted key stops working with the commit that replaced it (api.md §1 Key
     /// change), not when a task woken by the generation gets round to it (#102).
@@ -654,6 +655,11 @@ impl Publisher {
     /// fails closed with the references, so the runtime never pairs the commit's references with
     /// the settings from before it; both are read again in the background ([`RefsRetry`]).
     fn publish_read(&self, c: &rusqlite::Connection, settings: Option<anyhow::Result<Settings>>) {
+        // First, ahead of the settings and the shared references: the hook (edges' key registry)
+        // needs neither, and the sooner it runs after the commit the less a revoked key can do.
+        if let Some(hook) = self.on_commit.get() {
+            hook(c);
+        }
         // Unread references mean an earlier publication failed to read them or its settings: the
         // settings running may be older than what is committed, so this one reads them too
         // rather than pairing the committed references with them.
@@ -684,9 +690,6 @@ impl Publisher {
                 self.retry
                     .start(self.db.clone(), self.refs.clone(), self.generation.clone());
             }
-        }
-        if let Some(hook) = self.on_commit.get() {
-            hook(c);
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }

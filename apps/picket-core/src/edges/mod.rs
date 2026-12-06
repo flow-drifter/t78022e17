@@ -103,10 +103,12 @@ impl Runtime {
 /// watcher running (core.md §4–§5).
 pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     let rt = &state.edges;
-    // Every commit refreshes the key registry on the writer, before its generation is out: a
-    // replaced or deleted key is refused from the commit on (api.md §1 Key change), so its
-    // hellos can't register on a registry that hasn't caught up, nor spend the edge's tokens
-    // there (README §2, Bounded; #102). A refresh that fails marks the registry stale, so the
+    // Every commit refreshes the key registry on the writer, first thing after the commit and
+    // before its generation is out: a replaced or deleted key is refused from then on (api.md §1
+    // Key change), so its hellos can't register on a registry that hasn't caught up, nor spend
+    // the edge's tokens there (README §2, Bounded; #102). Only a hello registering in the instant
+    // between the commit and the refresh, racing the commit itself, can still take a token; the
+    // database check before its welcome refuses it. A refresh that fails marks the registry stale, so the
     // edge port asks the database, which the commit has reached, until a refresh succeeds; the
     // watch below reads it again, with its retries. Installed before the first load, which runs
     // on the writer too, so no commit falls between the two.
