@@ -97,6 +97,115 @@ export interface Protection {
 type DeviceLike = Pick<SeenDevice, "key" | "mac" | "addresses" | "client">;
 export type Configured = SeenDevice["configured"];
 
+export type DeviceIdentityNaming =
+  | { kind: "none" }
+  | { kind: "single"; entry: ClientDef; matchedBy: "mac" | "source_range" }
+  | {
+      kind: "ambiguous";
+      by: "mac" | "address" | "mac_and_address";
+      entries: { entry: ClientDef | null; labels: string[] }[];
+    };
+
+/**
+ * Resolves the client entry (or entries) that name a seen device in Identity under the edge's
+ * naming rules (first client listing the device's own MAC, else most specific source range on each
+ * observed address), distinct from whichever broader range entry supplies its profile.
+ */
+export function resolveDeviceIdentityNaming(
+  device: Pick<SeenDevice, "key" | "mac" | "macs" | "addresses">,
+  compiled: CompiledClients,
+  configuredClient?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null,
+): DeviceIdentityNaming {
+  const ownMacs: string[] = [];
+  const primaryMac = deviceMac(device);
+  if (primaryMac) ownMacs.push(primaryMac);
+  if (device.mac !== null && device.mac !== undefined) {
+    for (const raw of device.macs) {
+      const m = normalizeMac(raw);
+      if (m && !ownMacs.includes(m)) ownMacs.push(m);
+    }
+  }
+  const ips = canonicalDeviceIps(device);
+  const rangeOwnerAt = (ip: ParsedIp): ClientDef | null => {
+    const first = rangeMatchesForIp(compiled, ip)[0];
+    return first ? (compiled.clients[first.index] ?? null) : null;
+  };
+
+  type SlotOutcome = { entry: ClientDef | null; label: string; byMac: boolean; splitByAddress: boolean };
+  const slots: SlotOutcome[] = [];
+  if (ownMacs.length > 0) {
+    for (const m of ownMacs) {
+      const idx = compiled.macOwner.get(m);
+      if (idx !== undefined) {
+        slots.push({ entry: compiled.clients[idx] ?? null, label: m, byMac: true, splitByAddress: false });
+      } else if (ips.length === 0) {
+        slots.push({ entry: null, label: m, byMac: false, splitByAddress: false });
+      } else {
+        const ipOwners = ips.map((x) => ({ ipLabel: x.label, entry: rangeOwnerAt(x.ip) }));
+        const firstOwner = ipOwners[0]?.entry ?? null;
+        const unanimous = ipOwners.every((x) => (x.entry?.name ?? null) === (firstOwner?.name ?? null));
+        if (unanimous) {
+          slots.push({ entry: firstOwner, label: m, byMac: false, splitByAddress: false });
+        } else {
+          for (const x of ipOwners) {
+            slots.push({
+              entry: x.entry,
+              label: ownMacs.length > 1 ? `${m} at ${x.ipLabel}` : x.ipLabel,
+              byMac: false,
+              splitByAddress: true,
+            });
+          }
+        }
+      }
+    }
+  } else {
+    for (const x of ips) {
+      slots.push({ entry: rangeOwnerAt(x.ip), label: x.label, byMac: false, splitByAddress: true });
+    }
+  }
+
+  if (slots.length === 0) {
+    if (configuredClient?.matchedBy === "mac") {
+      return { kind: "single", entry: configuredClient.entry, matchedBy: "mac" };
+    }
+    return { kind: "none" };
+  }
+
+  const byKey = new Map<string, { entry: ClientDef | null; labels: string[] }>();
+  for (const s of slots) {
+    const k = s.entry ? `c:${s.entry.name ?? ""}` : "none";
+    const group = byKey.get(k);
+    if (group) {
+      if (!group.labels.includes(s.label)) group.labels.push(s.label);
+    } else {
+      byKey.set(k, { entry: s.entry, labels: [s.label] });
+    }
+  }
+
+  if (byKey.size === 1) {
+    const only = [...byKey.values()][0];
+    if (!only?.entry) {
+      if (configuredClient?.matchedBy === "mac") {
+        return { kind: "single", entry: configuredClient.entry, matchedBy: "mac" };
+      }
+      return { kind: "none" };
+    }
+    const anyByMac = slots.some((s) => s.byMac);
+    return { kind: "single", entry: only.entry, matchedBy: anyByMac ? "mac" : "source_range" };
+  }
+
+  const entries = [...byKey.values()].sort((a, b) => (a.entry === null ? 1 : b.entry === null ? -1 : 0));
+  const anyMacOwned = slots.some((s) => s.byMac);
+  const anyAddressSplit = slots.some((s) => s.splitByAddress);
+  const by: "mac" | "address" | "mac_and_address" =
+    ownMacs.length === 0 || (!anyMacOwned && ownMacs.length === 1)
+      ? "address"
+      : anyAddressSplit
+        ? "mac_and_address"
+        : "mac";
+  return { kind: "ambiguous", by, entries };
+}
+
 function protectionOfMaps(
   c: Configured,
   loggedClient: string | null,
@@ -116,7 +225,7 @@ function protectionOfMaps(
     profile: profileId ? (profileById.get(profileId) ?? null) : null,
     source: byEntry ? "client" : c.reason === "default" ? "default" : "none",
     loggedClient,
-    agrees: loggedClient === (entry?.name ?? null),
+    agrees: loggedClient === ((namingEntry?.entry ?? entry)?.name ?? null),
   };
 }
 
@@ -147,7 +256,7 @@ function protectionForCompiled(
   defaultProfile: string | null | undefined,
 ): Protection {
   if (device.configured) {
-    const naming = device.configured.client ? null : namingForCompiled(device, compiled);
+    const naming = namingForCompiled(device, compiled);
     return protectionOfMaps(device.configured, device.client ?? null, clientByName, profileById, naming);
   }
   const out = evaluateAt(compiled, getAdmissions(), deviceMac(device), lastIpOf(device), defaultProfile ?? null);
@@ -161,7 +270,7 @@ function protectionForCompiled(
     profile: out.profileId ? (profileById.get(out.profileId) ?? null) : null,
     source,
     loggedClient,
-    agrees: loggedClient === (effectiveEntry?.entry.name ?? null),
+    agrees: loggedClient === ((out.naming ?? effectiveEntry)?.entry.name ?? null),
   };
 }
 

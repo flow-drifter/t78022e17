@@ -2337,3 +2337,319 @@ describe("a profile's devices", () => {
     expect(within(allows.closest("section") as HTMLElement).getByRole("link", { name: "Temporary allows" })).toHaveAttribute("href", "/temporary-allows");
   });
 });
+
+describe("device identity naming vs protection supplier and default-fallback reasons", () => {
+  const closedProf = { ...DEFAULT, id: "closed", name: "Closed", admitted_sources: [] };
+  const otherNetOnlyProf = { ...DEFAULT, id: "other-only", name: "OtherOnly", admitted_sources: [{ network: "other-net" }] };
+  const familyProf = { ...DEFAULT, id: "family", name: "Family", admitted_sources: [{ network: "everyone" }] };
+  const nets = [
+    { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+    { id: "other-net", name: "OtherNet", entries: ["198.51.100.0/24"], system: false },
+  ];
+  const protRange = {
+    from: "2026-11-24T00:00:00Z",
+    to: "2026-11-25T00:00:00Z",
+    step_s: 86400,
+    retained_from: null,
+    clipped: false,
+    complete: true,
+    incomplete_reason: null,
+  };
+
+  it("links the naming owner in Identity while preserving the range supplier in Protection across MAC, multi-address, and ambiguous-MAC cases", async () => {
+    const mac1 = "02:aa:bb:cc:dd:01";
+    const mac2 = "02:aa:bb:cc:dd:02";
+    const nursery = { name: "nursery", position: 0, macs: [mac1], source_ips: [], profile: null, tags: [] };
+    const house = { name: "house", position: 1, macs: [], source_ips: ["10.0.0.0/24"], profile: "family", tags: [] };
+    const seenNursery = {
+      key: "nursery",
+      mac: mac1,
+      macs: [mac1],
+      addresses: ["10.0.0.5"],
+      name: "nursery",
+      ptr: null,
+      dhcp_name: null,
+      client: "nursery",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 5,
+      blocked: 0,
+      configured: { profile: "family", reason: "client_range" as const, client: "house" },
+    };
+
+    // 1) MAC client `nursery` names the device while range client `house` supplies `family`:
+    //    Identity links `nursery` (NOT `house`), while Protection preserves supplier `house`.
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenNursery], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [nursery, house], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenNursery.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const v1 = renderApp("/devices/nursery");
+    const prot1 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    const id1 = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(prot1).toHaveTextContent(
+          "By the current configuration it gets the profile family because the client entry house, whose source range contains its address, assigns it.",
+        ),
+      T,
+    );
+    expect(within(prot1).getByRole("link", { name: "house" })).toHaveAttribute("href", "/clients/house");
+    expect(within(prot1).getByLabelText("Profile assigned by the client entry house")).toBeInTheDocument();
+    const idClient1 = within(id1).getByText("Client entry", { selector: "dt" }).nextElementSibling as HTMLElement;
+    expect(within(idClient1).getByRole("link", { name: "nursery" })).toHaveAttribute("href", "/clients/nursery");
+    expect(within(idClient1).queryByRole("link", { name: "house" })).toBeNull();
+    v1.unmount();
+
+    // 2) Multi-address split without MAC (`10.0.0.5` -> `nursery-sub`, `10.0.0.200` -> `house`, `192.168.1.5` -> none):
+    //    Identity lists and links every naming owner with its address while Protection preserves supplier `house`.
+    const nurserySub = { name: "nursery-sub", position: 0, macs: [], source_ips: ["10.0.0.0/25"], profile: null, tags: [] };
+    const multiAddrSeen = {
+      key: "multi-box",
+      mac: null,
+      macs: [],
+      addresses: ["10.0.0.5", "10.0.0.200", "192.168.1.5"],
+      name: null,
+      ptr: null,
+      dhcp_name: "multi-box",
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 4,
+      blocked: 0,
+      configured: { profile: "family", reason: "client_range" as const, client: "house" },
+    };
+    core([
+      { method: "GET", path: "/devices", body: { items: [multiAddrSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [nurserySub, house], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/multi-box/protection",
+        body: { device: "multi-box", client: null, configured: multiAddrSeen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const v2 = renderApp("/devices/multi-box");
+    const prot2 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    const id2 = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(prot2).toHaveTextContent("because the client entry house, whose source range contains its address, assigns it."), T);
+    const idClient2 = within(id2).getByText("Client entry", { selector: "dt" }).nextElementSibling as HTMLElement;
+    expect(idClient2).toHaveTextContent("Depends on source address: nursery-sub (10.0.0.5); house (10.0.0.200); none (192.168.1.5)");
+    expect(within(idClient2).getByRole("link", { name: "nursery-sub" })).toHaveAttribute("href", "/clients/nursery-sub");
+    expect(within(idClient2).getByRole("link", { name: "house" })).toHaveAttribute("href", "/clients/house");
+    v2.unmount();
+
+    // 3) Ambiguous multi-MAC device (`mac1` owned by `nursery`, `mac2` owned by `guest`, `house` supplies `family`):
+    //    Identity links both `nursery` and `guest` while Protection preserves supplier `house`.
+    const guest = { name: "guest", position: 0, macs: [mac2], source_ips: [], profile: null, tags: [] };
+    const nurseryMultiMac = { name: "nursery", position: 1, macs: [mac1, mac2], source_ips: [], profile: null, tags: [] };
+    const ambigMacSeen = {
+      ...seenNursery,
+      macs: [mac1, mac2],
+    };
+    core([
+      { method: "GET", path: "/devices", body: { items: [ambigMacSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [guest, nurseryMultiMac, house], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: ambigMacSeen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const v3 = renderApp("/devices/nursery");
+    const prot3 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    const id3 = (await screen.findByRole("heading", { name: "Identity" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(prot3).toHaveTextContent("because the client entry house, whose source range contains its address, assigns it."), T);
+    const idClient3 = within(id3).getByText("Client entry", { selector: "dt" }).nextElementSibling as HTMLElement;
+    expect(idClient3).toHaveTextContent(`Depends on MAC address: nursery (${mac1}); guest (${mac2})`);
+    expect(within(idClient3).getByRole("link", { name: "nursery" })).toHaveAttribute("href", "/clients/nursery");
+    expect(within(idClient3).getByRole("link", { name: "guest" })).toHaveAttribute("href", "/clients/guest");
+    v3.unmount();
+  });
+
+  it("renders the actual assigned profile and reason on default fallback and refusal (profileless, missing, and ineligible)", async () => {
+    const mac = "02:aa:bb:cc:dd:11";
+    const mkSeen = (configured: { profile: string | null; reason: "default" | "none"; client: null }) => ({
+      key: "nursery",
+      mac,
+      macs: [mac],
+      addresses: ["10.0.0.5"],
+      name: "nursery",
+      ptr: null,
+      dhcp_name: null,
+      client: "nursery",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 3,
+      blocked: 0,
+      configured,
+    });
+
+    // 1) Ineligible profile `'closed'` (`admitted_sources: []`) on default fallback:
+    const seenDef = mkSeen({ profile: "default", reason: "default", client: null });
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenDef], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "closed", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, closedProf, otherNetOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenDef.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vClosed = renderApp("/devices/nursery");
+    const protClosed = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protClosed).toHaveTextContent(
+          "By the current configuration it gets the profile default because it is the default profile: the client entry nursery names this device and assigns the profile closed, which does not admit this device.",
+        ),
+      T,
+    );
+    expect(protClosed.textContent).not.toContain("assigns no profile");
+    expect(within(protClosed).getByRole("link", { name: "closed" })).toHaveAttribute("href", "/profiles/closed");
+    vClosed.unmount();
+
+    // 2) Non-matching network profile `'other-only'` on default fallback:
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenDef], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "other-only", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, otherNetOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenDef.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vOtherNet = renderApp("/devices/nursery");
+    const protOtherNet = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protOtherNet).toHaveTextContent(
+          "the client entry nursery names this device and assigns the profile other-only, which does not admit this device.",
+        ),
+      T,
+    );
+    expect(protOtherNet.textContent).not.toContain("assigns no profile");
+    vOtherNet.unmount();
+
+    // 3) Missing profile `'ghost'` on default fallback:
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenDef], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "ghost", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenDef.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vGhost = renderApp("/devices/nursery");
+    const protGhost = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protGhost).toHaveTextContent(
+          "By the current configuration it gets the profile default because it is the default profile: the client entry nursery names this device and assigns the profile ghost, which does not exist.",
+        ),
+      T,
+    );
+    expect(protGhost.textContent).not.toContain("assigns no profile");
+    expect(within(protGhost).queryByRole("link", { name: "ghost" })).toBeNull();
+    vGhost.unmount();
+
+    // 4) Truly profileless client (`profile: null`) on default fallback:
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenDef], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: null, tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenDef.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vProfileless = renderApp("/devices/nursery");
+    const protProfileless = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protProfileless).toHaveTextContent(
+          "By the current configuration it gets the profile default because it is the default profile: the client entry nursery names this device but assigns no profile.",
+        ),
+      T,
+    );
+    vProfileless.unmount();
+
+    // 5) Truly profileless MAC entry + passed-over ineligible matching range (`house` -> `closed`) on default fallback:
+    core([
+      { method: "GET", path: "/devices", body: { items: [seenDef], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "nursery", position: 0, macs: [mac], source_ips: [], profile: null, tags: [] },
+            { name: "house", position: 1, macs: [], source_ips: ["10.0.0.0/24"], profile: "closed", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenDef.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vRangeClosed = renderApp("/devices/nursery");
+    const protRangeClosed = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protRangeClosed).toHaveTextContent(
+          "the client entry nursery names this device but assigns no profile, and matching source range house assigns closed, which does not admit this device.",
+        ),
+      T,
+    );
+    vRangeClosed.unmount();
+
+    // 6) Refusal (`default_profile: null`) with ineligible `'closed'`: renders actual assignment and reason.
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+    const seenNone = mkSeen({ profile: null, reason: "none", client: null });
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [seenNone], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "nursery", position: 0, macs: [mac], source_ips: [], profile: "closed", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: nets, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/nursery/protection",
+        body: { device: "nursery", client: "nursery", configured: seenNone.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vRefuseClosed = renderApp("/devices/nursery");
+    const protRefuseClosed = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protRefuseClosed).toHaveTextContent(
+          "No profile applies by the current configuration: the client entry nursery names this device and assigns the profile closed, which does not admit this device, and no default profile is set. Its queries are refused.",
+        ),
+      T,
+    );
+    vRefuseClosed.unmount();
+  });
+});

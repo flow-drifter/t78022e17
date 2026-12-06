@@ -19,6 +19,7 @@ import {
   protectionFor,
   protectionMapFor,
   protectionOf,
+  resolveDeviceIdentityNaming,
 } from "./protection";
 
 // Which protection a device gets, worked out from the configuration as it is now (DESIGN §4).
@@ -2359,5 +2360,80 @@ describe("client draft impact preview (edge selection rules)", () => {
     const macCovered = evaluateDefaultChange(null, "ab", withMacOwner, [macAddrless], ctxUnread);
     expect(macCovered.changed).toHaveLength(0);
     expect(macCovered.unknown).toHaveLength(0);
+  });
+
+  it("resolves Identity naming owners separately from Protection range suppliers, including multi-address and multi-MAC cases", () => {
+    const mac1 = "02:aa:bb:cc:dd:01";
+    const mac2 = "02:aa:bb:cc:dd:02";
+    const macUnowned = "02:aa:bb:cc:dd:99";
+    const nursery = client("nursery", { macs: [mac1], profile: null, position: 0 });
+    const house = client("house", { source_ips: ["10.0.0.0/24"], profile: "kids", position: 1 });
+    const compiled = compileClients([nursery, house]);
+
+    // 1) MAC owner `nursery` wins Identity across all addresses while `house` supplies `kids` in Protection.
+    const dev = device("nursery", { mac: mac1, macs: [mac1], addresses: ["10.0.0.5", "10.0.1.5"], client: "nursery" });
+    expect(resolveDeviceIdentityNaming(dev, compiled)).toEqual({
+      kind: "single",
+      entry: nursery,
+      matchedBy: "mac",
+    });
+    const prot = protectionOf(
+      { profile: "kids", reason: "client_range", client: "house" },
+      "nursery",
+      [nursery, house],
+      profiles,
+      { entry: nursery, matchedBy: "mac" },
+    );
+    expect(prot.entry?.name).toBe("house");
+    expect(prot.agrees).toBe(true);
+
+    // 2) Multi-address split without MAC (`10.0.0.5` -> `nursery-sub`, `10.0.0.200` -> `house`, `192.168.1.5` -> none).
+    const nurserySub = client("nursery-sub", { source_ips: ["10.0.0.0/25"], profile: null, position: 0 });
+    const compiledRanges = compileClients([nurserySub, house]);
+    expect(
+      resolveDeviceIdentityNaming(
+        device("multi-box", { mac: null, macs: [], addresses: ["10.0.0.5", "10.0.0.200", "192.168.1.5"] }),
+        compiledRanges,
+      ),
+    ).toEqual({
+      kind: "ambiguous",
+      by: "address",
+      entries: [
+        { entry: nurserySub, labels: ["10.0.0.5"] },
+        { entry: house, labels: ["10.0.0.200"] },
+        { entry: null, labels: ["192.168.1.5"] },
+      ],
+    });
+
+    // 3) Multi-MAC split (`mac1` -> `nursery`, `mac2` -> `guest`, plus `macUnowned` -> `house`/`none` by address).
+    const guest = client("guest", { macs: [mac2], profile: null, position: 0 });
+    const compiledMultiMac = compileClients([guest, nursery, house]);
+    expect(
+      resolveDeviceIdentityNaming(
+        device("nursery", { mac: mac1, macs: [mac1, mac2], addresses: ["10.0.0.5"] }),
+        compiledMultiMac,
+      ),
+    ).toEqual({
+      kind: "ambiguous",
+      by: "mac",
+      entries: [
+        { entry: nursery, labels: [mac1] },
+        { entry: guest, labels: [mac2] },
+      ],
+    });
+    expect(
+      resolveDeviceIdentityNaming(
+        device("nursery", { mac: mac1, macs: [mac1, macUnowned], addresses: ["10.0.0.5", "192.168.1.5"] }),
+        compiledMultiMac,
+      ),
+    ).toEqual({
+      kind: "ambiguous",
+      by: "mac_and_address",
+      entries: [
+        { entry: nursery, labels: [mac1] },
+        { entry: house, labels: [`${macUnowned} at 10.0.0.5`] },
+        { entry: null, labels: [`${macUnowned} at 192.168.1.5`] },
+      ],
+    });
   });
 });

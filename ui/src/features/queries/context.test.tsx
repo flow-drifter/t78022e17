@@ -1967,6 +1967,153 @@ describe("the record's page", () => {
     expect(whyExplicit).toHaveTextContent("This differs from the profile applied then.");
     expect(whyExplicit).not.toHaveTextContent(/record does not hold the device.s MAC/);
     vExplicit.unmount();
+
+    // 5) Routed explicit-MAC names-only match that still reaches a range (with an ineligible narrower range
+    //    passed over in between): passes over the MAC client cleanly and reaches `house` without bypass wording.
+    const explicitNamesOnlyMac = "02:aa:bb:cc:dd:99";
+    const rejectOnlyProf = { ...stock, id: "reject-only", name: "RejectOnly", admitted_sources: [] };
+    const houseProf = { ...stock, id: "house-prof", name: "HouseProf", admitted_sources: [{ network: "everyone" }] };
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device: explicitNamesOnlyMac } },
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, rejectOnlyProf, houseProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: "nursery", position: 0, macs: [explicitNamesOnlyMac], source_ips: [], tags: [], profile: null },
+          { name: "narrow-reject", position: 1, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: "reject-only" },
+          { name: "house", position: 2, macs: [], source_ips: [cidr24], tags: [], profile: "house-prof" },
+        ]),
+      },
+    ]);
+    const vExplicitNamesOnly = renderApp(`/queries/${recordId(2)}`);
+    const whyExplicitNamesOnly = await panel("Why this profile");
+    const nowExplicitNamesOnly = (await within(whyExplicitNamesOnly).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowExplicitNamesOnly).toHaveTextContent(`house-prof, through the client entry house (its source range ${cidr24} holds the address)`);
+    expect(nowExplicitNamesOnly.textContent).not.toContain("historically named");
+    const passedExplicitNamesOnly = await within(whyExplicitNamesOnly).findByRole("list", { name: "Client entries passed over" }, T);
+    expect(passedExplicitNamesOnly).toHaveTextContent("nursery sets no profile.");
+    expect(passedExplicitNamesOnly).toHaveTextContent("narrow-reject sets the profile reject-only, which does not admit it.");
+    expect(passedExplicitNamesOnly.textContent).not.toContain("reached unless");
+    vExplicitNamesOnly.unmount();
+
+    // 6) Eight owned MACs (7 return profiles, 1 refuses, historical range path also refuses):
+    //    keeps refusal visible within the bounded 4-item display, counts hidden alternatives accurately (3 more),
+    //    prioritizes the recorded profile even at boundary index 3, and handles both with and without range overlap.
+    const eightMacs = Array.from({ length: 8 }, (_, i) => `02:00:00:00:08:${(i + 1).toString(16).padStart(2, "0")}`);
+    const unconfMac99 = "02:00:00:00:99:99";
+    const eightNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...eightMacs.slice(0, 7).map((m, i) => ({ id: `em-${i}`, name: `EM${i}`, entries: [m], system: false })),
+      { id: "unconf-99", name: "Unconf99", entries: [unconfMac99], system: false },
+    ];
+    const eightProfs = [
+      stock,
+      { ...stock, id: "first-8", name: "First8", admitted_sources: [{ network: "em-0" }] },
+      ...Array.from({ length: 5 }, (_, i) => ({ ...stock, id: `ep-${i}`, name: `EP${i}`, admitted_sources: [{ network: `em-${i + 1}` }] })),
+      { ...stock, id: record.profile, name: "Applied8", admitted_sources: [{ network: "em-6" }] },
+      { ...stock, id: "unconf-def", name: "UnconfDef", admitted_sources: [{ network: "unconf-99" }] },
+    ];
+    const eightClients = [
+      { name: record.device, position: 0, macs: eightMacs, source_ips: [], tags: [], profile: "first-8" },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: `er-${i}`,
+        position: i + 1,
+        macs: [],
+        source_ips: [nestedCidr(32 - i)],
+        tags: [],
+        profile: `ep-${i}`,
+      })),
+      { name: "er-applied", position: 6, macs: [], source_ips: [nestedCidr(27)], tags: [], profile: record.profile },
+    ];
+
+    // 6a) With range overlap (8th MAC refuses AND historical range path refuses):
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page(eightProfs) },
+      { method: "GET", path: "/networks", body: page(eightNets) },
+      { method: "GET", path: "/clients", body: page(eightClients) },
+    ]);
+    const vEightOverlap = renderApp(`/queries/${recordId(2)}`);
+    const whyEightOverlap = await panel("Why this profile");
+    const nowEightOverlap = (await within(whyEightOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowEightOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
+    expect(nowEightOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    expect(nowEightOverlap.textContent).not.toContain("er-2");
+    expect(nowEightOverlap.textContent).not.toContain("historically named by a source range without that MAC");
+    expect(whyEightOverlap).not.toHaveTextContent("This differs from the profile applied then.");
+    vEightOverlap.unmount();
+
+    // 6b) Boundary prioritization when recorded profile is the 4th non-refusal outcome (index 3):
+    //     reserving slot 4 for refusal must still promote the recorded profile into the 3 visible profile slots.
+    const eightBoundaryMacs = [
+      eightMacs[0]!,
+      eightMacs[1]!,
+      eightMacs[2]!,
+      eightMacs[3]!,
+      eightMacs[6]!,
+      eightMacs[4]!,
+      eightMacs[5]!,
+      eightMacs[7]!,
+    ];
+    const eightBoundaryClients = [
+      { name: record.device, position: 0, macs: eightBoundaryMacs, source_ips: [], tags: [], profile: "first-8" },
+      { name: "er-0", position: 1, macs: [], source_ips: [nestedCidr(32)], tags: [], profile: "ep-0" },
+      { name: "er-1", position: 2, macs: [], source_ips: [nestedCidr(31)], tags: [], profile: "ep-1" },
+      { name: "er-2", position: 3, macs: [], source_ips: [nestedCidr(30)], tags: [], profile: "ep-2" },
+      { name: "er-applied-idx3", position: 4, macs: [], source_ips: [nestedCidr(29)], tags: [], profile: record.profile },
+      { name: "er-3", position: 5, macs: [], source_ips: [nestedCidr(28)], tags: [], profile: "ep-3" },
+      { name: "er-4", position: 6, macs: [], source_ips: [nestedCidr(27)], tags: [], profile: "ep-4" },
+    ];
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page(eightProfs) },
+      { method: "GET", path: "/networks", body: page(eightNets) },
+      { method: "GET", path: "/clients", body: page(eightBoundaryClients) },
+    ]);
+    const vEightIdx3 = renderApp(`/queries/${recordId(2)}`);
+    const whyEightIdx3 = await panel("Why this profile");
+    const nowEightIdx3 = (await within(whyEightIdx3).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowEightIdx3).toHaveTextContent(`profile ${record.profile} through client entry er-applied-idx3`);
+    expect(nowEightIdx3).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    expect(whyEightIdx3).not.toHaveTextContent("This differs from the profile applied then.");
+    vEightIdx3.unmount();
+
+    // 6c) Without range overlap (8th MAC still refuses, historical range path reaches unconfigured-MAC default):
+    //     keeps refusal visible with exact overflow AND renders the distinct historical range fallback clause.
+    const unconfDefaultSettings = { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: "unconf-def" } };
+    mockApi([
+      { method: "GET", path: "/settings", body: unconfDefaultSettings },
+      { method: "GET", path: "/profiles", body: page(eightProfs) },
+      { method: "GET", path: "/networks", body: page(eightNets) },
+      { method: "GET", path: "/clients", body: page(eightClients) },
+    ]);
+    const vEightNoOverlap = renderApp(`/queries/${recordId(2)}`);
+    const whyEightNoOverlap = await panel("Why this profile");
+    const nowEightNoOverlap = (await within(whyEightNoOverlap).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowEightNoOverlap).toHaveTextContent(`profile ${record.profile} through client entry er-applied`);
+    expect(nowEightNoOverlap).toHaveTextContent("3 more alternatives, or no profile (refused).");
+    expect(nowEightNoOverlap).toHaveTextContent("If the record was historically named by a source range without that MAC, it depends on the device's MAC");
+    expect(nowEightNoOverlap).toHaveTextContent("the default profile (unconf-def) admits an unconfigured MAC; otherwise no profile (refused)");
+    vEightNoOverlap.unmount();
+
+    // 6d) Explicit-MAC control carrying the 8th (refusing) MAC resolves concretely to refusal.
+    mockApi([
+      { method: "GET", path: `/logs/${recordId(2)}`, body: { ...recordDetail(2), device: eightMacs[7] } },
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page(eightProfs) },
+      { method: "GET", path: "/networks", body: page(eightNets) },
+      { method: "GET", path: "/clients", body: page(eightClients) },
+    ]);
+    const vEightExplicitRefuse = renderApp(`/queries/${recordId(2)}`);
+    const whyEightExplicitRefuse = await panel("Why this profile");
+    const nowEightExplicitRefuse = (await within(whyEightExplicitRefuse).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowEightExplicitRefuse).toHaveTextContent("No profile: the edge refuses queries from this source.");
+    expect(nowEightExplicitRefuse.textContent).not.toContain("historically named");
+    expect(whyEightExplicitRefuse).toHaveTextContent("This differs from the profile applied then.");
+    vEightExplicitRefuse.unmount();
   });
 
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {

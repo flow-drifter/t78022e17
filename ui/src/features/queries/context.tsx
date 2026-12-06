@@ -194,20 +194,37 @@ function DescribePathOutcomeList({
   appliedProfile?: string | null;
   maxShown?: number;
 }) {
-  let ordered = outcomes;
-  if (outcomes.length > maxShown && appliedProfile) {
-    const firstMatchIdx = outcomes.findIndex((o) => o.profile === appliedProfile);
-    if (firstMatchIdx >= maxShown) {
-      ordered = [
-        ...outcomes.filter((o) => o.profile === appliedProfile),
-        ...outcomes.filter((o) => o.profile !== appliedProfile),
+  if (outcomes.length <= maxShown) {
+    return joinOrNodes(outcomes.map((o, idx) => <DescribePathOutcome key={idx} outcome={o} />));
+  }
+  const refusals = outcomes.filter((o) => o.profile === null);
+  const nonRefusals = outcomes.filter((o) => o.profile !== null);
+  const nonRefusalBudget = Math.max(0, maxShown - refusals.length);
+  let orderedNonRefusals = nonRefusals;
+  if (appliedProfile) {
+    const firstMatchIdx = nonRefusals.findIndex((o) => o.profile === appliedProfile);
+    if (firstMatchIdx >= nonRefusalBudget) {
+      orderedNonRefusals = [
+        ...nonRefusals.filter((o) => o.profile === appliedProfile),
+        ...nonRefusals.filter((o) => o.profile !== appliedProfile),
       ];
     }
   }
-  const shown = ordered.slice(0, maxShown);
-  const hidden = ordered.length - shown.length;
+  const shownNonRefusals = orderedNonRefusals.slice(0, nonRefusalBudget);
+  const hidden = nonRefusals.length - shownNonRefusals.length;
+  if (refusals.length > 0) {
+    const nodes: React.ReactNode[] = shownNonRefusals.map((o, idx) => <DescribePathOutcome key={`p-${idx}`} outcome={o} />);
+    if (hidden > 0) {
+      nodes.push(`${hidden} more ${hidden === 1 ? "alternative" : "alternatives"}`);
+    }
+    for (let i = 0; i < refusals.length; i++) {
+      const r = refusals[i];
+      if (r) nodes.push(<DescribePathOutcome key={`r-${i}`} outcome={r} />);
+    }
+    return joinOrNodes(nodes);
+  }
   return joinOrNodes(
-    shown.map((o, idx) => <DescribePathOutcome key={idx} outcome={o} />),
+    shownNonRefusals.map((o, idx) => <DescribePathOutcome key={idx} outcome={o} />),
     hidden > 0 ? `${hidden} more` : undefined,
   );
 }

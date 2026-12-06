@@ -38,6 +38,9 @@ import {
   namingForCompiled,
   outcomeChanged,
   protectionOf,
+  rangeMatchesForIp,
+  resolveDeviceIdentityNaming,
+  type DeviceIdentityNaming,
   type Protection,
   type SelectionOutcome,
 } from "./protection";
@@ -105,18 +108,111 @@ function ClientLink({ name }: { name: string }) {
 
 const MATCHED_BY = { mac: "which lists its MAC address", source_range: "whose source range contains its address" } as const;
 
+function formatIdentityLabels(labels: readonly string[]): string {
+  const shown = labels.slice(0, 3);
+  const hidden = labels.length - shown.length;
+  return hidden > 0 ? `${shown.join(", ")} and ${hidden} more` : shown.join(", ");
+}
+
+function IdentityClientEntry({
+  naming,
+  loading,
+  error,
+}: {
+  naming: DeviceIdentityNaming | null;
+  loading: boolean;
+  error: boolean;
+}) {
+  if (error) return <>Could not be read</>;
+  if (loading || !naming) return <>Reading…</>;
+  if (naming.kind === "none") return <>None</>;
+  if (naming.kind === "single") return <ClientLink name={naming.entry.name ?? ""} />;
+  const prefix =
+    naming.by === "mac"
+      ? "Depends on MAC address: "
+      : naming.by === "address"
+        ? "Depends on source address: "
+        : "Depends on MAC and source address: ";
+  return (
+    <span>
+      {prefix}
+      {naming.entries.map((item, idx) => (
+        <React.Fragment key={item.entry ? `c:${item.entry.name ?? idx}` : "none"}>
+          {idx > 0 && "; "}
+          {item.entry ? <ClientLink name={item.entry.name ?? ""} /> : "none"} (
+          <SafeText mono>{formatIdentityLabels(item.labels)}</SafeText>)
+        </React.Fragment>
+      ))}
+    </span>
+  );
+}
+
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
 function Why({
   p,
+  profiles,
   defaultProfile,
   noAddress,
   prediction,
+  passedOverRangeEntries,
 }: {
   p: Protection;
+  profiles: readonly ProfileDef[];
   defaultProfile: string | null | undefined;
   noAddress: boolean;
   prediction: SelectionOutcome | null;
+  passedOverRangeEntries: readonly ClientDef[];
 }) {
+  const profileIds = React.useMemo(() => new Set(profiles.map((x) => x.id ?? "")), [profiles]);
+  const describeAssignedReason = (entry: ClientDef) => {
+    const assigned = entry.profile ?? null;
+    if (!assigned) return <>names this device but assigns no profile</>;
+    if (!profileIds.has(assigned)) {
+      return (
+        <>
+          names this device and assigns the profile <SafeText mono>{assigned}</SafeText>, which does not exist
+        </>
+      );
+    }
+    return (
+      <>
+        names this device and assigns the profile <ProfileLink id={assigned} />, which does not admit this device
+      </>
+    );
+  };
+  const describePassedRange = (entry: ClientDef) => {
+    const assigned = entry.profile ?? "";
+    if (!profileIds.has(assigned)) {
+      return (
+        <>
+          <ClientLink name={entry.name ?? ""} /> assigns <SafeText mono>{assigned}</SafeText>, which does not exist
+        </>
+      );
+    }
+    return (
+      <>
+        <ClientLink name={entry.name ?? ""} /> assigns <ProfileLink id={assigned} />, which does not admit this device
+      </>
+    );
+  };
+  const renderPassedRangesClause = () => {
+    if (passedOverRangeEntries.length === 0) return null;
+    const shown = passedOverRangeEntries.slice(0, 3);
+    const hidden = passedOverRangeEntries.length - shown.length;
+    return (
+      <>
+        , and matching source {passedOverRangeEntries.length === 1 ? "range" : "ranges"}{" "}
+        {shown.map((entry, idx) => (
+          <React.Fragment key={entry.name ?? idx}>
+            {idx > 0 && "; "}
+            {describePassedRange(entry)}
+          </React.Fragment>
+        ))}
+        {hidden > 0 && ` (and ${hidden} more)`}
+      </>
+    );
+  };
+
   if (p.source === "client" && p.entry && p.profileId)
     return (
       <p className="text-body">
@@ -129,7 +225,8 @@ function Why({
         By the current configuration it gets the profile <ProfileLink id={p.profileId} /> because it is the default profile
         {p.entry ? (
           <>
-            : the client entry <ClientLink name={p.entry.name ?? ""} /> names this device but assigns no profile.
+            : the client entry <ClientLink name={p.entry.name ?? ""} /> {describeAssignedReason(p.entry)}
+            {renderPassedRangesClause()}.
           </>
         ) : (
           ": no client entry names this device."
@@ -155,10 +252,32 @@ function Why({
       </p>
     );
   }
-  if (p.entry?.profile || defaultProfile) {
+  if (p.entry?.profile || defaultProfile || passedOverRangeEntries.length > 0) {
+    const defaultClause = defaultProfile ? (
+      profileIds.has(defaultProfile) ? (
+        <>
+          and the default profile <ProfileLink id={defaultProfile} /> does not admit this device
+        </>
+      ) : (
+        <>
+          and the default profile <SafeText mono>{defaultProfile}</SafeText> does not exist
+        </>
+      )
+    ) : (
+      <>and no default profile is set</>
+    );
     return (
       <p className="text-body text-critical-foreground">
-        No profile applies by the current configuration (no assigned or default profile admits this device). Its queries are refused.
+        No profile applies by the current configuration:{" "}
+        {p.entry ? (
+          <>
+            the client entry <ClientLink name={p.entry.name ?? ""} /> {describeAssignedReason(p.entry)}
+            {renderPassedRangesClause()}
+          </>
+        ) : (
+          <>no client entry names this device</>
+        )}
+        , {defaultClause}. Its queries are refused.
       </p>
     );
   }
@@ -447,12 +566,34 @@ export function DevicePage() {
   const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
   const compiledClients = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
   const namingEntry = React.useMemo((): { entry: ClientDef; matchedBy: "mac" | "source_range" } | null => {
-    if (!compiledClients || prot.data?.configured.client) return null;
+    if (!compiledClients) return null;
     // Resolve the actual current owner by MAC / observed IP rather than trusting a retained
     // Protection.client name whose original source range may have moved away.
     return namingForCompiled(device, compiledClients);
-  }, [compiledClients, prot.data, device]);
+  }, [compiledClients, device]);
   const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data, namingEntry) : null;
+  const identityNaming = React.useMemo((): DeviceIdentityNaming | null => {
+    if (!seen || !compiledClients) return null;
+    const configuredClient = p?.source === "client" && p.entry && p.matchedBy ? { entry: p.entry, matchedBy: p.matchedBy } : null;
+    return resolveDeviceIdentityNaming(seen, compiledClients, configuredClient);
+  }, [seen, compiledClients, p]);
+  const passedOverRangeEntries = React.useMemo((): ClientDef[] => {
+    if (!compiledClients || !p || p.source === "client") return [];
+    const ip = lastIpOf(device);
+    if (!ip) return [];
+    const out: ClientDef[] = [];
+    const seenNames = new Set<string>();
+    if (p.entry?.name) seenNames.add(p.entry.name);
+    for (const match of rangeMatchesForIp(compiledClients, ip)) {
+      const entry = compiledClients.clients[match.index];
+      if (!entry?.profile) continue;
+      const key = entry.name ?? "";
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      out.push(entry);
+    }
+    return out;
+  }, [compiledClients, p, device]);
   const partial = isDeviceListPartial(devices.data);
   const noAddress = device.addresses.length === 0 && parseIpExact(device.key) === null;
   const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
@@ -506,7 +647,14 @@ export function DevicePage() {
         ) : (
           <div className="space-y-4">
             <div className="space-y-2">
-              <Why p={p} defaultProfile={defaultProfile} noAddress={noAddress} prediction={prediction} />
+              <Why
+                p={p}
+                profiles={profiles.data ?? []}
+                defaultProfile={defaultProfile}
+                noAddress={noAddress}
+                prediction={prediction}
+                passedOverRangeEntries={passedOverRangeEntries}
+              />
               {prot.data && <Observed answer={prot.data} p={p} />}
               {p.profile ? <ProfileSummary profile={p.profile} device={device.key} /> : p.profileId ? <p className="text-small text-critical-foreground">The profile {p.profileId} does not exist.</p> : null}
               <Explain>A listener endpoint that names a profile (a DNS-over-HTTPS path or a DNS-over-TLS name) takes precedence for queries sent to it; what its queries got says where that happened.</Explain>
@@ -524,7 +672,7 @@ export function DevicePage() {
             items={[
               ["MAC addresses", <DeviceMacs device={seen} />],
               ["Source addresses", seen.addresses.length ? <SafeText mono>{seen.addresses.join(", ")}</SafeText> : "—"],
-              ["Client entry", p?.entry ? <ClientLink name={p.entry.name ?? ""} /> : "None"],
+              ["Client entry", <IdentityClientEntry naming={identityNaming} loading={clients.isPending} error={Boolean(clients.error)} />],
               ["Seen by", seen.edge ? <SafeText>{seen.edge}</SafeText> : "—"],
             ]}
           />
