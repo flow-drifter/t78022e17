@@ -106,17 +106,16 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     // Every commit refreshes the key registry on the writer, before its generation is out: a
     // replaced or deleted key is refused from the commit on (api.md §1 Key change), so its
     // hellos can't register on a registry that hasn't caught up, nor spend the edge's tokens
-    // there (README §2, Bounded; #102). A refresh that fails leaves the registry as it was and
-    // marks it stale; the watch below reads it again, with its retries. Installed before the
-    // first load, which runs on the writer too, so no commit falls between the two.
-    let stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (hub, flag) = (rt.hub.clone(), stale.clone());
+    // there (README §2, Bounded; #102). A refresh that fails marks the registry stale, so the
+    // edge port asks the database, which the commit has reached, until a refresh succeeds; the
+    // watch below reads it again, with its retries. Installed before the first load, which runs
+    // on the writer too, so no commit falls between the two.
+    let hub = rt.hub.clone();
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
-            let refreshed = hub.refresh_registry(c);
-            flag.store(refreshed.is_err(), std::sync::atomic::Ordering::Release);
-            if let Err(e) = refreshed {
-                tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; retrying");
+            if let Err(e) = hub.refresh_registry(c) {
+                hub.mark_registry_stale();
+                tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; asking the database until a retry succeeds");
             }
         })),
         "the configuration store already has a commit hook"
@@ -159,15 +158,11 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
             }
             let generation = *rx.borrow_and_update();
             let mut wait = REFRESH_RETRY_MIN;
-            while stale.load(std::sync::atomic::Ordering::Acquire) {
-                let (hub, flag) = (st.edges.hub.clone(), stale.clone());
+            while st.edges.hub.registry_stale() {
+                let hub = st.edges.hub.clone();
                 match st
                     .db
-                    .write(move |c| {
-                        hub.refresh_registry(c)?;
-                        flag.store(false, std::sync::atomic::Ordering::Release);
-                        Ok::<_, anyhow::Error>(())
-                    })
+                    .write(move |c| Ok::<_, anyhow::Error>(hub.refresh_registry(c)?))
                     .await
                 {
                     Ok(()) => break,

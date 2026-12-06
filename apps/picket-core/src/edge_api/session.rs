@@ -136,21 +136,27 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
         fingerprint: peer.fingerprint.clone(),
     };
     let hub = &state.edges.hub;
-    if hub.registered(&reg.fingerprint).is_none() {
-        // A key may be missing from the registry (the commit's refresh failed and its retry
-        // hasn't run): ask the database.
+    let stale = hub.registry_stale();
+    if stale || hub.registered(&reg.fingerprint).is_none() {
+        // A key may be missing from the registry (never noted), or the registry stale (a
+        // commit's refresh failed and its retry hasn't run): ask the database.
         let generation = hub.registry_generation();
-        if let Ok(Some((id, name))) = crate::edges::by_key(&state.db, &reg.fingerprint).await
-            && id == reg.id
-        {
-            hub.note_registered(
+        match crate::edges::by_key(&state.db, &reg.fingerprint).await {
+            Ok(Some((id, name))) if id == reg.id => hub.note_registered(
                 &Registered {
                     id,
                     name,
                     fingerprint: reg.fingerprint.clone(),
                 },
-                generation,
-            );
+                &generation,
+            ),
+            // A stale registry can't vouch for a key the database doesn't confirm: refused
+            // before it takes a token (README §2, Bounded).
+            _ if stale => {
+                close(&mut sink, 1008, "this key is no longer registered").await;
+                anyhow::bail!("the database doesn't confirm the edge's key while the registry is stale");
+            }
+            _ => {}
         }
     }
     let boot = hello.boot.clone();

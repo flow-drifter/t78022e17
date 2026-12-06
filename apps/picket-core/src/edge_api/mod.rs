@@ -282,10 +282,14 @@ async fn still_pinned(
     let Some(peer) = req.extensions().get::<EdgePeer>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let ok = match state.edges.hub.registered(&peer.fingerprint) {
+    let hub = &state.edges.hub;
+    let ok = match hub
+        .registered(&peer.fingerprint)
+        .filter(|_| !hub.registry_stale())
+    {
         Some(r) => r.id == peer.edge_id,
-        // The registry follows each commit, but a key may be missing from it (the commit's
-        // refresh failed, or it was never noted): ask the database.
+        // The registry follows each commit, but a key may be missing from it (never noted), or
+        // the registry stale (a commit's refresh failed): ask the database.
         None => {
             matches!(crate::edges::by_key(&state.db, &peer.fingerprint).await, Ok(Some((id, _))) if id == peer.edge_id)
         }
@@ -319,7 +323,7 @@ async fn admit(
                     name: name.clone(),
                     fingerprint: fp.clone(),
                 },
-                generation,
+                &generation,
             );
             Some(EdgePeer {
                 edge_id: id,
