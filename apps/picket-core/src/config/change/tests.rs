@@ -255,6 +255,53 @@ fn only_a_save_that_asks_clears_cached_verdicts() {
     assert_eq!(cleared.set_off, [SetOff::VerdictsCleared("lp".into())]);
 }
 
+fn assert_created_feed_effects(c: &Connection, out: &Outcome, feed: &str) {
+    assert!(out.set_off.contains(&SetOff::FeedSource(feed.into())));
+    assert!(out.set_off.contains(&SetOff::FeedEpoch(feed.into())));
+    let (generation, epoch): (i64, String) = c
+        .query_row(
+            "SELECT source_gen, epoch_at FROM feed_state WHERE feed_id = ?1",
+            [feed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(generation > 0 && !epoch.is_empty());
+}
+
+#[test]
+fn freeing_capacity_reports_the_feed_created_for_a_waiting_provider() {
+    let (_dir, mut c) = db();
+    let tx = c.transaction().unwrap();
+    let count: usize = tx
+        .query_row("SELECT count(*) FROM feeds", [], |row| row.get(0))
+        .unwrap();
+    for i in count..validate::max_entities(EntityKind::Feed) {
+        let id = format!("filler-{i}");
+        crate::config::store::write_feed(
+            &tx,
+            &FeedDef {
+                name: id.clone(),
+                id,
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let provider = json!({"id": "waiting", "name": "Waiting", "module": "http", "enabled": false,
+        "config": {"url": "https://lists.example/a.txt"}, "files": [{"match": "response", "feed": {"format": "plain"}}]});
+    let created = ok(&mut c, EntityKind::FeedProvider, Op::Create(provider));
+    assert!(created.feeds_added.is_empty());
+    let deleted = ok(&mut c, EntityKind::Feed, Op::Delete(format!("filler-{count}")));
+    let feed: String = c
+        .query_row("SELECT id FROM feeds WHERE provider_id = 'waiting'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_created_feed_effects(&c, &deleted, &feed);
+}
+
 #[test]
 fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     let (_dir, mut c) = db();
@@ -268,6 +315,9 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
         "{:?}",
         created.set_off
     );
+    for feed in &created.feeds_added {
+        assert_created_feed_effects(&c, &created, feed);
+    }
     let feeds = created.feeds_added;
     assert!(!feeds.is_empty());
 

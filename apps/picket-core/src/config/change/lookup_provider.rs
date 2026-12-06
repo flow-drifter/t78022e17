@@ -10,8 +10,9 @@
 //! - **Storage.** The `lookup_providers` row. A delete takes its queue items, verdicts and
 //!   blocks (providers.md §4).
 //! - **Sets off.** A save with **Clear cached verdicts** (`clear_cached_verdicts=true`) moves
-//!   the cache generation on: its verdicts and blocks are deleted and its verdict set is built
-//!   again ([`SetOff::VerdictsCleared`]). The configuration objects of the edges that run it
+//!   the cache generation on and deletes the provider's verdicts and blocks ([`SetOff::VerdictsCleared`]).
+//!   The publisher rebuilds the set if a profile attaches this provider `before_answer`.
+//!   The configuration objects of the edges that run it
 //!   follow from the model ([`crate::edges::effects`]).
 
 use anyhow::Result;
