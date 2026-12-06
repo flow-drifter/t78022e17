@@ -33,13 +33,39 @@ if [[ ! $block_dev =~ ^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|sd[a-z]+|hd[a-z]+)$ ]]; t
   echo "ERROR: invalid block device name (expected a physical whole disk such as nvme0n1, mmcblk0, or sda)" >&2
   exit 1
 fi
-# Overridable only for offline runner fixture tests; verify_campaign.py refuses non-system overrides
-# in live host mode and bundle_measure itself always reads real /sys/block.
-sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
-dev_root="${PLAN153_DEV_DIR:-/dev}"
-sys_fs_btrfs="${PLAN153_SYS_FS_BTRFS_DIR:-/sys/fs/btrfs}"
-mountinfo_path="${PLAN153_MOUNTINFO_PATH:-/proc/self/mountinfo}"
-sys_dev_block="${PLAN153_SYS_DEV_BLOCK_DIR:-/sys/dev/block}"
+# Production runs always require all five real system evidence roots together and refuse any
+# fixture environment overrides. Offline runner tests must opt in explicitly via
+# PLAN153_OFFLINE_FIXTURE_MODE=1 and provide all five non-system fixture roots.
+offline_fixture_mode="${PLAN153_OFFLINE_FIXTURE_MODE:-0}"
+if [[ $offline_fixture_mode != 0 && $offline_fixture_mode != 1 ]]; then
+  echo "ERROR: PLAN153_OFFLINE_FIXTURE_MODE must be 0 or 1" >&2
+  exit 1
+fi
+if [[ $offline_fixture_mode == 1 ]]; then
+  for var in PLAN153_SYS_BLOCK_DIR PLAN153_DEV_DIR PLAN153_SYS_FS_BTRFS_DIR PLAN153_MOUNTINFO_PATH PLAN153_SYS_DEV_BLOCK_DIR; do
+    if [[ -z ${!var:-} ]]; then
+      echo "ERROR: PLAN153_OFFLINE_FIXTURE_MODE=1 requires all five fixture evidence roots" >&2
+      exit 1
+    fi
+  done
+  sys_block="$PLAN153_SYS_BLOCK_DIR"
+  dev_root="$PLAN153_DEV_DIR"
+  sys_fs_btrfs="$PLAN153_SYS_FS_BTRFS_DIR"
+  mountinfo_path="$PLAN153_MOUNTINFO_PATH"
+  sys_dev_block="$PLAN153_SYS_DEV_BLOCK_DIR"
+else
+  for var in PLAN153_SYS_BLOCK_DIR PLAN153_DEV_DIR PLAN153_SYS_FS_BTRFS_DIR PLAN153_MOUNTINFO_PATH PLAN153_SYS_DEV_BLOCK_DIR PLAN153_TARGET_ST_DEV PLAN153_TARGET_MOUNT_ID PLAN153_BTRFS_FS_INFO; do
+    if [[ -n ${!var:-} ]]; then
+      echo "ERROR: storage fixture overrides are forbidden in live runs (set PLAN153_OFFLINE_FIXTURE_MODE=1 for offline fixtures only)" >&2
+      exit 1
+    fi
+  done
+  sys_block="/sys/block"
+  dev_root="/dev"
+  sys_fs_btrfs="/sys/fs/btrfs"
+  mountinfo_path="/proc/self/mountinfo"
+  sys_dev_block="/sys/dev/block"
+fi
 if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
   echo "ERROR: physical block device counter unreadable for /dev/$block_dev" >&2
   exit 1
@@ -87,11 +113,17 @@ check_storage_args=(
 if [[ -n $mount_uuid ]]; then
   check_storage_args+=(--fs-uuid "$mount_uuid")
 fi
-if [[ -n ${PLAN153_TARGET_ST_DEV:-} ]]; then
-  check_storage_args+=(--target-st-dev "$PLAN153_TARGET_ST_DEV")
-fi
-if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
-  check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
+if [[ $offline_fixture_mode == 1 ]]; then
+  check_storage_args+=(--allow-fixture-roots)
+  if [[ -n ${PLAN153_TARGET_ST_DEV:-} ]]; then
+    check_storage_args+=(--target-st-dev "$PLAN153_TARGET_ST_DEV")
+  fi
+  if [[ -n ${PLAN153_TARGET_MOUNT_ID:-} ]]; then
+    check_storage_args+=(--target-mount-id "$PLAN153_TARGET_MOUNT_ID")
+  fi
+  if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
+    check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
+  fi
 fi
 [[ -n $mount_opts ]] || { echo "ERROR: cannot determine storage mount options" >&2; exit 1; }
 check_storage_args+=(--mount-options "$mount_opts")
@@ -191,9 +223,14 @@ fi
   echo "storage_size_gib=$storage_size_gib"
   echo "cpu0_governor=$sanitized_gov"
   echo "cpu0_freq_khz=$sanitized_freq"
-  lscpu 2>/dev/null | awk '{ sub(/^[[:space:]]+/, "") } /^(Architecture|Vendor ID|Model name|CPU\(s\)):[[:space:]]*[^[:space:]]/ && index($0, "=") == 0 { print }' || true
+  lscpu 2>/dev/null | awk '{ sub(/^[[:space:]]+/, "") } /^(Architecture|Vendor ID|Model name|CPU\(s\)):[[:space:]]*[^[:space:]]/ { print }' || true
   free -m 2>/dev/null | awk '/^[[:space:]]*total[[:space:]]+used[[:space:]]+free[[:space:]]+shared[[:space:]]+(buff\/cache[[:space:]]+available|buffers[[:space:]]+cached)[[:space:]]*$/ || /^(Mem|Swap):[[:space:]]+[0-9]+([[:space:]]+[0-9]+)*[[:space:]]*$/ { print }' || true
 } > "$stage/machine.txt"
+python3 "$validator" machine "$stage/machine.txt" \
+  --schema current \
+  --runner unifi-arm64 \
+  --block-dev "$block_dev" \
+  --edge-sha256 "$EDGE_PROD_SHA256"
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and
 # passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,

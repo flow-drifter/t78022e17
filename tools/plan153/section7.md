@@ -500,19 +500,19 @@ predate these fixes):
   `edge_live_measure.rs` similarly uses exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
   `arm-cold-probe` resolves kernel BDI `read_ahead_kb` by opening the probe scratch directory
   once (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and resolving its `st_dev` (`fstat`), live kernel
-  path (`/proc/self/fd/<fd>`), and (for Btrfs) live `BTRFS_IOC_FS_INFO` FSID directly on that
-  opened file descriptor, walking `/proc/self/mountinfo`'s `(mount_id, parent_id, mount_point)`
-  tree at the byte level (tolerating unrelated non-UTF-8 mount paths and valid visible mounts
-  whose parent lies outside a chroot or when no `/` record is present, while respecting
-  overmounts, ignoring hidden deeper submounts, and rejecting visible `tmpfs`/`overlay` or
-  non-block mounts), then verifying `st_dev` against that mount across whole disks and stacked
-  block devices (`/sys/class/bdi/<maj>:<min>` or `/sys/dev/block/<maj>:<min>/bdi`), partitioned
-  block devices (verifying `/sys/dev/block/<maj>:<min>/partition` and resolving the parent
-  whole-disk BDI), and Btrfs mounts/subvolumes (using only the opened-fd FSID at
-  `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb` and `dev_t`-bound `/sys/class/bdi/0:<minor>`, never
-  mount-source aliases or lone unbound `/sys/class/bdi/btrfs-*` entries), redacting FSIDs,
-  private paths, and raw invalid values from all errors while failing closed on missing or
-  conflicting BDI evidence.
+  path (`/proc/self/fd/<fd>`), live mount ID (`/proc/self/fdinfo/<fd>` `mnt_id`), and (for Btrfs)
+  live `BTRFS_IOC_FS_INFO` FSID directly on that opened file descriptor, binding that exact
+  `mount_id` directly inside byte-level `/proc/self/mountinfo` (tolerating unrelated non-UTF-8
+  mount paths and valid visible mounts whose parent lies outside a chroot or when no `/` record is
+  present, distinguishing visible vs older hidden nested external-parent mounts in no-root chroots,
+  and rejecting absent, child-shadowed, overmount-hidden, or non-block mounts), then verifying
+  `st_dev` against that mount across whole disks and stacked block devices
+  (`/sys/class/bdi/<maj>:<min>` or `/sys/dev/block/<maj>:<min>/bdi`), partitioned block devices
+  (verifying `/sys/dev/block/<maj>:<min>/partition` and resolving the parent whole-disk BDI), and
+  Btrfs mounts/subvolumes (using only the opened-fd FSID at `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb`
+  and `dev_t`-bound `/sys/class/bdi/0:<minor>`, never mount-source aliases or lone unbound
+  `/sys/class/bdi/btrfs-*` entries), redacting FSIDs, private paths, and raw invalid values from
+  all errors while failing closed on missing or conflicting BDI evidence.
 - **Bounded libtest-independent child handshakes, CPU-clock worker controls, and isolated exact-heap
   controls.** Retired-thread child-process tests in `tools/plan153/proc-cpu` and
   `tools/plan153/edge_live_measure.rs` coordinate over a private Unix domain socket with bounded
@@ -529,38 +529,43 @@ predate these fixes):
   `sd*`, `hd*`, rejecting virtual/memory-backed devices such as `nullb0`) with a readable
   `/sys/block/<block_dev>/stat` counter up front before claiming the work lock, and verifies
   workload-filesystem -> single physical backing-disk lineage (`verify_campaign.py check-storage`,
-  requiring the system `/sys/fs/btrfs`, `/proc/self/mountinfo`, and `/sys/dev/block` roots in
-  live host mode, binding the opened target directory's live kernel object via `--target-path`,
-  `/proc/self/fd/<fd>`, byte-level `/proc/self/mountinfo` visible-mount traversal (tolerating
-  unrelated non-UTF-8 mount paths and chroot/no-`/` external-parent mounts while keeping overmount
-  safeguards), `/sys/dev/block/<maj>:<min>` + superblock `st_rdev` checks for `ext2`/`ext3`/`ext4`,
-  and live `BTRFS_IOC_FS_INFO` ioctl identity + device count for `btrfs` subvolumes so reused
-  source aliases such as `/dev/mapper/...` or `/dev/disk/by-uuid/...` cannot override the mounted
-  kernel object; requiring positive nearest-endpoint hardware-bus and single-physical controller
-  evidence — non-virtual `/sys/block/<block_dev>` with valid
+  requiring all five system evidence roots together — `/sys/block`, `/dev`, `/sys/fs/btrfs`,
+  `/proc/self/mountinfo`, and `/sys/dev/block` — in production live mode while forbidding mixed
+  system/fixture roots even under explicit `--allow-fixture-roots` /
+  `PLAN153_OFFLINE_FIXTURE_MODE=1` offline fixture testing; binding the opened target directory's
+  live kernel object via `--target-path`, `/proc/self/fd/<fd>`, `/proc/self/fdinfo/<fd>` `mnt_id`
+  directly in byte-level `/proc/self/mountinfo` so hidden chroot submounts and overmounts can never
+  shadow the visible mount, `/sys/dev/block/<maj>:<min>` + superblock `st_rdev` checks for
+  `ext2`/`ext3`/`ext4`, and live `BTRFS_IOC_FS_INFO` ioctl identity + device count for `btrfs`
+  subvolumes so reused source aliases such as `/dev/mapper/...` or `/dev/disk/by-uuid/...` cannot
+  override the mounted kernel object; requiring positive nearest-endpoint hardware-bus and
+  single-physical controller evidence — non-virtual `/sys/block/<block_dev>` with valid
   `/sys/block/<block_dev>/device/subsystem` bus recorded as `storage_block_bus` and positively
   allowlisted bound endpoint controller ancestry recorded as host-identifier-free
-  `storage_block_controller` (`nvme:pcie:pci`, `mmc:*`, `scsi:ata:*`, `scsi:usb:*`, `ide:*`,
-  `ata:*`), rejecting unbound endpoints under upstream-only `pcieport` bridges, hardware RAID/SAN
-  or indeterminate SCSI HBAs such as `megaraid_sas` and `mpt3sas`, and
-  virtual/paravirtual/simulated/network transports such as `virtio_scsi`, `scsi_debug`,
-  `hv_storvsc`, `vmw_pvscsi`, `tcm_loop`, `iscsi_tcp`, `vhci_hcd`, `dummy_hcd`, `xen_scsifront`,
-  and NVMe-oF non-`pcie` transports; zero slaves (with unreadable sysfs directories handled as
-  redacted `ValidationError`s with zero private-path tracebacks); non-empty mount options with no
-  `sb=` alternate ext superblock; complete filesystem-specific physical-write evidence —
-  `ext2`/`ext3`/`ext4` superblock verification at offset 1024 proving an internal or absent
-  journal with no `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy
-  same-disk `btrfs` with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched
-  `devinfo/*/missing == 0` evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`,
-  `bcachefs`, degraded/missing-`devinfo` Btrfs, external-journal ext4, `tmpfs`, `nullb0`/virtual
-  devices, multi-disk `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly
-  allowlisted, sanitized `machine.txt` lines — filtering `lscpu` to non-BIOS CPU architecture
-  fields (omitting `BIOS Model name`, `BIOS Vendor ID`, and `Hypervisor vendor`), omitting
-  `device/model` (`storage_nvme_model`) and raw `nvme smart-log`, sanitizing `storage_size_gib`,
-  `product_sha`, `cpu0_governor`, `cpu0_freq_khz`, `free -m`, and `arch` errors, writing staged
-  `machine.txt` directly without teeing untrusted values to stdout, and never echoing untrusted
-  device names, volume UUIDs, disk serials, subvol names, mapper/VG names, private paths, or raw
-  Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
+  `storage_block_controller` (`nvme:pcie:pci`, `mmc:*`, `scsi:ata:*`, `ide:*`, `ata:*`), rejecting
+  USB mass-storage / file-backed USB gadgets, cloud/virtual/emulated PCIe NVMe and SCSI/MMC disks
+  (including AWS Elastic Block Store / Nitro, GCE Persistent Disk, QEMU, VMware, VirtualBox,
+  Hyper-V, Xen, virtual PCI vendors, and PCI RAID classes), unbound endpoints under upstream-only
+  `pcieport` bridges, hardware RAID/SAN or indeterminate SCSI HBAs such as `megaraid_sas` and
+  `mpt3sas`, and virtual/paravirtual/simulated/network transports such as `virtio_scsi`,
+  `scsi_debug`, `hv_storvsc`, `vmw_pvscsi`, `tcm_loop`, `iscsi_tcp`, `vhci_hcd`, `dummy_hcd`,
+  `xen_scsifront`, and NVMe-oF non-`pcie` transports; zero slaves (with unreadable or non-UTF-8
+  sysfs files/directories handled as redacted `ValidationError`s with zero private-path
+  tracebacks); non-empty mount options with no `sb=` alternate ext superblock; complete
+  filesystem-specific physical-write evidence — `ext2`/`ext3`/`ext4` superblock verification at
+  offset 1024 proving an internal or absent journal with no
+  `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy same-disk `btrfs`
+  with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched `devinfo/*/missing == 0`
+  evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`, `bcachefs`, degraded/missing-
+  `devinfo` Btrfs, external-journal ext4, `tmpfs`, `nullb0`/virtual devices, multi-disk
+  `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly allowlisted, value-validated
+  `machine.txt` lines — filtering `lscpu` to non-BIOS CPU architecture fields, omitting
+  `device/model` (`storage_nvme_model`) and raw `nvme smart-log`, validating both keys and values
+  of staged `machine.txt` via `verify_campaign.py machine` before running benchmarks or publishing
+  in both runners and offline verification, redacting malformed build-host binary digests, writing
+  staged `machine.txt` directly without teeing untrusted values to stdout, and never echoing
+  untrusted device names, volume UUIDs, disk serials, subvol names, mapper/VG names, private paths,
+  or raw Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
   before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
