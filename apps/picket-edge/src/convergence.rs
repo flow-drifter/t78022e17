@@ -640,6 +640,7 @@ pub async fn secrets_from_disk(edge: &Edge) {
     match edge.secrets.open(&id, &bytes, None) {
         Ok(held) => {
             edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+            edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
             edge.secrets.install(held);
         }
         Err(e) => {
@@ -978,6 +979,7 @@ impl Convergence {
             // ends and the next start doesn't reopen it.
             if s.held().envelope.is_some() {
                 edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
+                edge.dns.pool.routes.set_secrets(Arc::new(BTreeMap::new()));
             }
             s.clear();
             if !edge.state.get().secrets.is_empty() {
@@ -1048,6 +1050,7 @@ impl Convergence {
                     tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
                 }
                 edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+                edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
                 s.install(held);
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));

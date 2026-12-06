@@ -376,7 +376,8 @@ impl Default for TrafficAlerts {
 // Upstreams and forward zones (edge.md §6)
 
 /// Reserving the proxy field prevents API writes and portable imports from silently
-/// routing directly on consumers which cannot apply an explicit route yet.
+/// routing directly on consumers which cannot apply an explicit route: an upstream's route is
+/// its group's (#66).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DirectConnection;
 
@@ -384,11 +385,68 @@ impl<'de> Deserialize<'de> for DirectConnection {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if Option::<serde::de::IgnoredAny>::deserialize(deserializer)?.is_some() {
             return Err(serde::de::Error::custom(
-                "this consumer does not yet support a proxy; only feed providers support outbound proxies",
+                "an upstream takes no proxy: a route is a setting of the upstream group that uses it",
             ));
         }
         Ok(Self)
     }
+}
+
+/// Where a proxy can be reached from (#66): core, every edge, or listed edges, in any
+/// combination. A consumer that runs somewhere outside it can't be saved with the proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReachableFrom {
+    /// Core reaches it (feed providers, and core's lookups); default true.
+    #[serde(default = "reachable_from_core")]
+    pub core: bool,
+    /// The edges that reach it: `"all"`, or a list of edge ids (empty: none).
+    #[serde(default)]
+    pub edges: EdgeSet,
+}
+
+fn reachable_from_core() -> bool {
+    true
+}
+
+impl Default for ReachableFrom {
+    /// Core alone: feed providers on core were the only users of proxies before #66.
+    fn default() -> Self {
+        Self {
+            core: true,
+            edges: EdgeSet::default(),
+        }
+    }
+}
+
+impl ReachableFrom {
+    pub fn reaches_edge(&self, edge: &str) -> bool {
+        match &self.edges {
+            EdgeSet::All(_) => true,
+            EdgeSet::Listed(ids) => ids.iter().any(|e| e == edge),
+        }
+    }
+}
+
+/// Every edge (`"all"`), or the listed edge ids.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EdgeSet {
+    All(AllEdges),
+    Listed(Vec<String>),
+}
+
+impl Default for EdgeSet {
+    fn default() -> Self {
+        Self::Listed(vec![])
+    }
+}
+
+/// `"all"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AllEdges {
+    All,
 }
 
 /// Protocol spoken to the proxy. Existing objects use SOCKS5.
@@ -423,6 +481,10 @@ pub struct ProxyDef {
     /// destination inside its tunnel. Omit for the public roots (Mozilla's list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_store: Option<String>,
+    /// Where it can be reached from (#66); default core alone. Edges receive only the proxies
+    /// they run, and a save that would run it somewhere outside this is refused.
+    #[serde(default)]
+    pub reachable_from: ReachableFrom,
 }
 
 fn proxy_address<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::net::SocketAddr, D::Error> {
@@ -598,9 +660,13 @@ impl Default for UpstreamDef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct UpstreamGroupDef {
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub proxy: DirectConnection,
+    /// Its route (#66): a proxy id its members' DoT and DoH connections are tunneled through,
+    /// each to the member's own IP with its own TLS name and trust store, wherever the group is
+    /// used; `null` for direct (the default). Saved, `null` is an explicit direct route and
+    /// leaving it out inherits; `GET upstream-groups/{id}/resolved` shows which. A routed group
+    /// takes only DoT and DoH members.
+    #[schemars(extend("x-picket-ref" = "proxy"))]
+    pub proxy: Option<String>,
     pub id: String,
     pub name: String,
     /// Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
@@ -629,7 +695,7 @@ pub struct UpstreamGroupDef {
 impl Default for UpstreamGroupDef {
     fn default() -> Self {
         Self {
-            proxy: DirectConnection,
+            proxy: None,
             id: String::new(),
             name: String::new(),
             upstreams: vec![],
@@ -1248,9 +1314,16 @@ impl BundleDef {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LookupProviderDef {
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub proxy: DirectConnection,
+    /// HTTP modules (`http_json`): the proxy its HTTPS requests tunnel through, on core and on
+    /// edges, the destination name resolved by the proxy (#66); `null` for direct (the
+    /// default). Independent of `dns_group`'s route.
+    #[schemars(extend("x-picket-ref" = "proxy"))]
+    pub proxy: Option<String>,
+    /// HTTP modules: the upstream group its host names resolve through when it connects
+    /// directly (#66), and so that group's route; `null` inherits (core's resolver on core, the
+    /// default profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.
+    #[schemars(extend("x-picket-ref" = "upstream_group"))]
+    pub dns_group: Option<String>,
     /// HTTP modules (`http_json`): the trust store the provider's HTTPS requests are checked
     /// against, on core and on edges (its certificates, beside Mozilla's roots unless the store
     /// turns those off); omit for the public roots (Mozilla's list). Managed: it never inherits
@@ -1287,7 +1360,8 @@ pub struct LookupProviderDef {
 impl Default for LookupProviderDef {
     fn default() -> Self {
         Self {
-            proxy: DirectConnection,
+            proxy: None,
+            dns_group: None,
             trust_store: None,
             id: String::new(),
             name: String::new(),

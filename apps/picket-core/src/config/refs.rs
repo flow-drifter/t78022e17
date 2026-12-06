@@ -253,6 +253,9 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         for u in &g.upstreams {
             push(K::UpstreamGroup, id, "upstreams", "member", K::Upstream, u);
         }
+        if let Some(proxy) = &g.proxy {
+            push(K::UpstreamGroup, id, "proxy", "proxy", K::Proxy, proxy);
+        }
     }
     for (id, z) in &m.forward_zones {
         push(
@@ -335,6 +338,19 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         }
         if let Some(t) = &p.trust_store {
             push(K::LookupProvider, id, "trust_store", "trust", K::TrustStore, t);
+        }
+        if let Some(proxy) = &p.proxy {
+            push(K::LookupProvider, id, "proxy", "proxy", K::Proxy, proxy);
+        }
+        if let Some(g) = &p.dns_group {
+            push(
+                K::LookupProvider,
+                id,
+                "dns_group",
+                "upstream_group",
+                K::UpstreamGroup,
+                g,
+            );
         }
         if let Some(g) = super::shared::lookup_group(p) {
             push(
@@ -427,4 +443,54 @@ pub fn reaching(m: &Model, kind: EntityKind, targets: &BTreeSet<(EntityKind, Str
         .filter(|(k, _)| *k == kind)
         .map(|(_, id)| id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{LookupProviderDef, UpstreamGroupDef};
+
+    /// #66: a group's route and a lookup provider's route and DNS group are references, so the
+    /// proxy's "Used by" lists them and deleting it while they name it is refused.
+    #[test]
+    fn routes_reference_their_proxy_and_dns_group() {
+        let mut m = Model::default();
+        m.upstream_groups.insert(
+            "g".into(),
+            UpstreamGroupDef {
+                id: "g".into(),
+                proxy: Some("relay".into()),
+                ..Default::default()
+            },
+        );
+        m.lookup_providers.insert(
+            "lp".into(),
+            LookupProviderDef {
+                id: "lp".into(),
+                module: "http_json".into(),
+                proxy: Some("relay".into()),
+                dns_group: Some("g".into()),
+                ..Default::default()
+            },
+        );
+        let used_by: BTreeSet<(EntityKind, String, String)> = of(&m, EntityKind::Proxy, "relay")
+            .used_by
+            .into_iter()
+            .map(|r| (r.kind, r.id, r.field))
+            .collect();
+        assert_eq!(
+            used_by,
+            BTreeSet::from([
+                (EntityKind::UpstreamGroup, "g".to_owned(), "proxy".to_owned()),
+                (EntityKind::LookupProvider, "lp".to_owned(), "proxy".to_owned()),
+            ])
+        );
+        let group_users = of(&m, EntityKind::UpstreamGroup, "g").used_by;
+        assert!(
+            group_users
+                .iter()
+                .any(|r| r.kind == EntityKind::LookupProvider && r.field == "dns_group"),
+            "{group_users:?}"
+        );
+    }
 }

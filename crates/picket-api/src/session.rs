@@ -582,6 +582,10 @@ pub mod condition_kind {
     /// kernel's count of such kills grew during an activation attempt the edge didn't finish);
     /// `during`, the config of that attempt, when there was one.
     pub const OOM_KILLED: &str = "oom_killed";
+    /// A proxy the edge's config routes through can't be reached from the edge (TCP or its TLS
+    /// fails, #66): subject the proxy id; detail `{"error": …}`. Raised by the consumer that
+    /// failed to connect and cleared by the next connection through it that succeeds.
+    pub const PROXY_UNREACHABLE: &str = "proxy_unreachable";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses

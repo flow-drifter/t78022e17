@@ -98,6 +98,8 @@ fn spec(id: &str, cfg: Value, settings: LookupSettings) -> ProviderSpec {
         settings,
         trust_store: None,
         mozilla_roots: false,
+        proxy: None,
+        dns_group: None,
     }
 }
 

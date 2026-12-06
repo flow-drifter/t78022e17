@@ -29,6 +29,8 @@ picket-rules.workspace = true
 picket-bundle.workspace = true
 # sync lookups (edge.md §10, providers.md §4)
 picket-lookup.workspace = true
+# named proxy routes for upstream groups and lookup providers (decision record 0210)
+picket-proxy.workspace = true
 # decoding queries and answers is picket-wire's; the edge encodes `$dnsrewrite` HTTPS/SVCB values
 hickory-proto.workspace = true
 # listeners: SO_REUSEPORT per worker (socket2), IP_PKTINFO / IPV6_RECVPKTINFO (quinn-udp)

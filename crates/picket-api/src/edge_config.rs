@@ -40,6 +40,11 @@ pub struct EdgeConfig {
     pub checks: BTreeMap<String, ProfileChecks>,
     pub upstreams: BTreeMap<String, Upstream>,
     pub upstream_groups: BTreeMap<String, UpstreamGroup>,
+    /// Only the proxies the groups and lookup providers this edge runs route through (#66;
+    /// decision record 0210). Credentials are `${secret:name}` references resolved against the
+    /// secrets envelope the manifest names, as lookup providers' are.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub proxies: BTreeMap<String, Proxy>,
     /// Only the zones this edge's profiles list.
     pub forward_zones: BTreeMap<String, ForwardZone>,
     pub cache: CacheSettings,
@@ -633,6 +638,12 @@ pub struct UpstreamGroup {
     pub upstreams: Vec<String>,
     pub strategy: GroupStrategy,
     pub optimistic: bool,
+    /// The group's route (#66): an id in [`EdgeConfig::proxies`] its DoT and DoH members are
+    /// dialed through (each member's own address, TLS name and trust store inside the tunnel),
+    /// or `None` for direct. A routed group has only encrypted members. A proxy that can't be
+    /// used fails the group's queries; nothing falls back to a direct connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl Default for UpstreamGroup {
@@ -641,7 +652,70 @@ impl Default for UpstreamGroup {
             upstreams: vec![],
             strategy: GroupStrategy::Fastest,
             optimistic: true,
+            proxy: None,
         }
+    }
+}
+
+/// The protocol spoken to a proxy (decision record 0210).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    #[default]
+    Socks5,
+    Http,
+    Https,
+}
+
+/// A named outbound proxy as an edge reaches it (#66): a numeric address, so reaching it never
+/// needs a resolver.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Proxy {
+    pub protocol: ProxyProtocol,
+    /// Numeric IPv4 or IPv6 address and TCP port.
+    pub address: std::net::SocketAddr,
+    /// HTTPS proxies: the DNS name on its certificate (SNI, never looked up); `None` verifies
+    /// the address's IP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_server_name: Option<String>,
+    /// HTTPS proxies: PEM certificates its own certificate is checked against (core resolves
+    /// the proxy's trust store to them), alone or beside Mozilla's with `mozilla_roots`; `None` =
+    /// the Mozilla roots. Never a destination's roots.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_store: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mozilla_roots: bool,
+    /// A literal username or a `${secret:name}` reference; `None` with `password` unset for an
+    /// unauthenticated proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Always a `${secret:name}` reference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl Default for Proxy {
+    fn default() -> Self {
+        Self {
+            protocol: ProxyProtocol::Socks5,
+            address: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+            tls_server_name: None,
+            trust_store: None,
+            mozilla_roots: false,
+            username: None,
+            password: None,
+        }
+    }
+}
+
+impl Proxy {
+    /// The `${secret:name}` references among its credentials.
+    pub fn secret_refs(&self) -> impl Iterator<Item = &str> {
+        [self.username.as_deref(), self.password.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.strip_prefix("${secret:")?.strip_suffix('}'))
     }
 }
 
@@ -844,6 +918,16 @@ pub struct LookupProviderConfig {
     /// With `trust_store`: Mozilla's roots are trusted too (the store's `mozilla_roots`, #73).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mozilla_roots: bool,
+    /// HTTP modules: an id in [`EdgeConfig::proxies`] the provider's HTTPS requests tunnel
+    /// through, destination names resolved by the proxy (#66); `None` for direct. Independent
+    /// of `dns_group`'s route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// The upstream group its host names resolve through when it connects directly, and that a
+    /// `dns` module's queries go to: core sets the effective group (the default profile's group
+    /// when the provider inherits). `None` (an older core): the edge's own choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_group: Option<String>,
     #[serde(flatten)]
     pub settings: LookupSettings,
 }

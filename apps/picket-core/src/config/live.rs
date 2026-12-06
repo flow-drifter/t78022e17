@@ -26,9 +26,9 @@ use super::layers::{self, Resolved};
 use super::model::LookupProviderDef;
 
 /// The fields a provider's layers never set.
-/// `proxy` is reserved (#14): it goes to the definition, which refuses any value but null.
 /// `trust_store` is a reference to a shared trust store (`config::trust`), like the provider's
-/// identity: a preset never chooses whom the provider trusts.
+/// identity: a preset never chooses whom the provider trusts. Its routes (`proxy`, `dns_group`,
+/// #66) are overrides with a `null` code default: no preset sets them.
 pub const MANAGED: &[&str] = &[
     "id",
     "name",
@@ -36,7 +36,6 @@ pub const MANAGED: &[&str] = &[
     "cache_generation",
     "preset",
     "last_self_test",
-    "proxy",
     "trust_store",
 ];
 

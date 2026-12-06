@@ -107,15 +107,29 @@ impl UpstreamNames {
         }
     }
 
+    /// The proxy routes of the config in force (#66).
+    pub fn routes(&self) -> Option<Arc<super::upstream::route::Routes>> {
+        self.resolver.upgrade().map(|r| Arc::clone(&r.pool.routes))
+    }
+
     /// The A and AAAA addresses of `host` (A first).
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.lookup_in(host, None).await
+    }
+
+    /// The A and AAAA addresses of `host` (A first), through `group` when set (a provider's
+    /// `dns_group`, #66) and so through that group's route, else the edge's default.
+    pub async fn lookup_in(&self, host: &str, group: Option<&str>) -> Result<Vec<IpAddr>, String> {
         let resolver = self.resolver.upgrade().ok_or("shutting down")?;
-        let group = self
-            .group
-            .load_full()
-            .as_ref()
-            .clone()
-            .ok_or("no upstream group to resolve with")?;
+        let group: Arc<str> = match group {
+            Some(g) => Arc::from(g),
+            None => self
+                .group
+                .load_full()
+                .as_ref()
+                .clone()
+                .ok_or("no upstream group to resolve with")?,
+        };
         let name = picket_wire::WireName::from_text(host).map_err(|_| format!("bad host name {host:?}"))?;
         // The group now: a provider's host is resolved outside any query's snapshot.
         let g = resolver
@@ -182,12 +196,21 @@ impl EdgeConnections {
             // connection, the DNS client a transport per server it queries (#44). Its roots are
             // the provider's trust store when it names one, alone or beside the Mozilla roots as
             // the store says (#73); a new store is a new client.
-            let http = Arc::new(super::http_client::EdgeHttpClient::with_trust_store(
-                Arc::clone(&me.names),
-                spec.trust_store.as_deref().map(Arc::from),
-                spec.mozilla_roots,
-                me.http_roots.clone(),
-            ));
+            // Its own route (#66): its proxy, or its DNS group's when direct. A new route is a
+            // new client (`ProviderSpec::proxy`, `dns_group`).
+            let http = Arc::new(
+                super::http_client::EdgeHttpClient::with_trust_store(
+                    Arc::clone(&me.names),
+                    spec.trust_store.as_deref().map(Arc::from),
+                    spec.mozilla_roots,
+                    me.http_roots.clone(),
+                )
+                .routed(
+                    me.names.routes(),
+                    spec.proxy.as_deref(),
+                    spec.dns_group.as_deref(),
+                ),
+            );
             let mut made = me.http.lock().unwrap_or_else(|p| p.into_inner());
             made.retain(|_, w| w.strong_count() > 0);
             made.insert(provider.to_owned(), Arc::downgrade(&http));

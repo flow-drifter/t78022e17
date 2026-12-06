@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use picket_api::edge_config::UpstreamProtocol;
 
 use super::doh::DohTransport;
+use super::route::RouteSlot;
 use super::stream::{StreamTransport, TlsTarget};
 
 /// Largest answer read (the DNS maximum).
@@ -165,7 +166,22 @@ pub struct Endpoint {
 impl Transport {
     /// Builds the transport for `ep` (no connection is made yet).
     pub fn new(ep: &Endpoint) -> Result<Arc<Transport>> {
+        Self::routed(ep, None)
+    }
+
+    /// Builds the transport for `ep`, dialed through `route` when one is given (#66). Only DoT
+    /// and DoH are routed: a proxy could read and change plain answers.
+    pub fn routed(ep: &Endpoint, route: Option<Arc<RouteSlot>>) -> Result<Arc<Transport>> {
         let addr = SocketAddr::new(ep.ip.to_canonical(), ep.port);
+        if let Some(r) = &route
+            && !ep.protocol.is_encrypted()
+        {
+            anyhow::bail!(
+                "{:?} can't go through proxy {}: a routed group takes only DoT and DoH members",
+                ep.protocol,
+                r.id()
+            );
+        }
         Ok(Arc::new(match ep.protocol {
             UpstreamProtocol::Udp => Transport::Udp(UdpTransport::new(addr)),
             UpstreamProtocol::Tcp => Transport::Tcp(StreamTransport::new(addr, None)),
@@ -173,15 +189,22 @@ impl Transport {
                 let config =
                     super::tls::client_config(ep.trust_store.as_deref(), ep.mozilla_roots, &[], true)?;
                 let name = super::tls::server_name(ep.tls_host.as_deref(), ep.ip)?;
-                Transport::Dot(StreamTransport::new(addr, Some(TlsTarget { config, name })))
+                Transport::Dot(StreamTransport::routed(
+                    addr,
+                    Some(TlsTarget { config, name }),
+                    route,
+                ))
             }
-            UpstreamProtocol::Doh => Transport::Doh(DohTransport::new(
-                addr,
-                ep.tls_host.as_deref(),
-                ep.path.as_deref().unwrap_or("/dns-query"),
-                ep.trust_store.as_deref(),
-                ep.mozilla_roots,
-            )?),
+            UpstreamProtocol::Doh => Transport::Doh(
+                DohTransport::new(
+                    addr,
+                    ep.tls_host.as_deref(),
+                    ep.path.as_deref().unwrap_or("/dns-query"),
+                    ep.trust_store.as_deref(),
+                    ep.mozilla_roots,
+                )?
+                .routed(route),
+            ),
         }))
     }
 

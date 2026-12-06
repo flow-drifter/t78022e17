@@ -2576,6 +2576,7 @@ dependencies = [
  "picket-edge",
  "picket-edge-helper",
  "picket-lookup",
+ "picket-proxy",
  "picket-rules",
  "picket-wire",
  "prefix-trie",

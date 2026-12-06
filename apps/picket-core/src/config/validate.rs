@@ -404,6 +404,7 @@ pub fn change_errors(before: &Model, after: &Model) -> Vec<Issue> {
         || before.trust_stores != after.trust_stores
         || before.upstream_groups != after.upstream_groups
         || before.forward_zones != after.forward_zones
+        || before.proxies != after.proxies
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
         || before.settings.default_profile != after.settings.default_profile
@@ -444,6 +445,7 @@ fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>) -> Ve
     profile_rules(m, &mut o);
     upstream_rules(m, &mut o);
     proxy_rules(m, &mut o);
+    route_rules(m, &mut o);
     trust_store_rules(m, &mut o);
     group_rules(m, &mut o);
     edge_upstream_rules(m, &mut o);
@@ -727,6 +729,19 @@ fn core_group_rules(m: &Model, o: &mut Out, key: &str, group: &str, what: &str) 
             format!(
                 "upstream group {group:?} has {} members; {what} takes a group of 1 to {max} (each is tried in turn before a name fails)",
                 def.upstreams.len()
+            ),
+        );
+    }
+    // #66: core's own DNS clients don't dial through a proxy yet. Refused rather than run
+    // direct: a route never falls back to a direct connection.
+    if let Some(proxy) = &def.proxy {
+        o.err(
+            "settings",
+            key,
+            Some("group"),
+            "core_route_unsupported",
+            format!(
+                "upstream group {group:?} routes through proxy {proxy:?}; {what} can't use a proxied group yet: choose a direct group"
             ),
         );
     }
@@ -2154,6 +2169,184 @@ fn proxy_rules(m: &Model, o: &mut Out) {
     }
 }
 
+/// #66: group and lookup-provider routes. A routed group takes only DoT and DoH members (a proxy
+/// could read and change plain answers) and warns on DoT through an HTTP(S) proxy (many allow
+/// CONNECT only to 443). A proxy must be reachable from wherever its consumers run: every edge
+/// runs every profile's groups and sync lookup providers (`edges::render`), and core runs every
+/// lookup provider.
+fn route_rules(m: &Model, o: &mut Out) {
+    let unknown = |o: &mut Out, entity: &str, id: &str| {
+        o.err(
+            entity,
+            id,
+            Some("proxy"),
+            "unknown_proxy",
+            "The selected proxy does not exist.".into(),
+        );
+    };
+    for (id, g) in &m.upstream_groups {
+        let Some(pid) = &g.proxy else { continue };
+        let Some(proxy) = m.proxies.get(pid) else {
+            unknown(o, "upstream_group", id);
+            continue;
+        };
+        for u in g.upstreams.iter().filter_map(|u| m.upstreams.get(u)) {
+            if !u.protocol.is_encrypted() {
+                o.err(
+                    "upstream_group",
+                    id,
+                    Some("proxy"),
+                    "proxied_plain_member",
+                    format!(
+                        "upstream {:?} is plain DNS; a proxied group takes DoT and DoH members only, since the proxy could read and change plain answers",
+                        u.id
+                    ),
+                );
+            } else if u.protocol == UpstreamProtocol::Dot && proxy.protocol != ProxyProtocol::Socks5 {
+                o.warn(
+                    "upstream_group",
+                    id,
+                    Some("proxy"),
+                    "proxy_dot_port",
+                    format!(
+                        "DoT upstream {:?} connects to port {} through HTTP(S) proxy {pid:?}; many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works",
+                        u.id, u.port
+                    ),
+                );
+            }
+        }
+    }
+    for (id, p) in &m.lookup_providers {
+        if let Some(g) = &p.dns_group
+            && !m.upstream_groups.contains_key(g)
+        {
+            o.err(
+                "lookup_provider",
+                id,
+                Some("dns_group"),
+                "unknown_upstream_group",
+                format!("dns_group names no upstream group {g:?}"),
+            );
+        }
+        if let Some(g) = p.dns_group.as_ref().and_then(|g| m.upstream_groups.get(g))
+            && let Some(proxy) = &g.proxy
+        {
+            // Core resolves a provider's names through its own resolver until its DNS clients
+            // can dial through a proxy (#66); an explicit routed group would go direct there.
+            o.err(
+                "lookup_provider",
+                id,
+                Some("dns_group"),
+                "core_route_unsupported",
+                format!(
+                    "upstream group {:?} routes through proxy {proxy:?}; core can't resolve a provider's names through a proxied group yet",
+                    g.id
+                ),
+            );
+        }
+        if let Some(group) = super::shared::lookup_group(p)
+            && let Some(proxy) = m.upstream_groups.get(group).and_then(|g| g.proxy.as_ref())
+        {
+            o.err(
+                "lookup_provider",
+                id,
+                Some("config.servers"),
+                "core_route_unsupported",
+                format!(
+                    "upstream group {group:?} routes through proxy {proxy:?}; core's `dns` lookups can't dial through a proxy yet, and a lookup provider also runs on core"
+                ),
+            );
+        }
+        let Some(pid) = &p.proxy else { continue };
+        if !m.proxies.contains_key(pid) {
+            unknown(o, "lookup_provider", id);
+        } else if p.module == picket_lookup::modules::dns::ID {
+            o.err(
+                "lookup_provider",
+                id,
+                Some("proxy"),
+                "proxy_not_http",
+                "a `dns` provider's queries follow its upstream group's route; only an HTTP module takes a proxy".into(),
+            );
+        }
+    }
+    // Where each proxy's consumers run.
+    let edge_groups = crate::edges::render::edge_groups(m);
+    let sync = crate::edges::render::sync_providers(m);
+    let mut on_edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for g in &edge_groups {
+        if let Some(pid) = m.upstream_groups.get(g).and_then(|d| d.proxy.as_deref()) {
+            on_edges.entry(pid).or_default().push(("upstream_group", g));
+        }
+    }
+    for pid in &sync {
+        if let Some(proxy) = m.lookup_providers.get(pid).and_then(|p| p.proxy.as_deref()) {
+            on_edges.entry(proxy).or_default().push(("lookup_provider", pid));
+        }
+    }
+    for (pid, consumers) in &on_edges {
+        let Some(proxy) = m.proxies.get(*pid) else {
+            continue;
+        };
+        for edge in m.edges.keys().filter(|e| !proxy.reachable_from.reaches_edge(e)) {
+            for (entity, id) in consumers {
+                o.err(
+                    entity,
+                    id,
+                    Some("proxy"),
+                    "proxy_unreachable_from",
+                    format!(
+                        "edge {edge:?} runs it, and proxy {pid:?} isn't reachable from that edge: add the edge to the proxy's reachable_from, or choose another route"
+                    ),
+                );
+            }
+        }
+    }
+    for (id, p) in &m.lookup_providers {
+        if let Some(pid) = &p.proxy
+            && m.proxies.get(pid).is_some_and(|x| !x.reachable_from.core)
+        {
+            o.err(
+                "lookup_provider",
+                id,
+                Some("proxy"),
+                "proxy_unreachable_from",
+                format!(
+                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
+                ),
+            );
+        }
+    }
+    for (id, p) in &m.feed_providers {
+        if let Some(pid) = &p.proxy
+            && m.proxies.get(pid).is_some_and(|x| !x.reachable_from.core)
+        {
+            o.err(
+                "feed_provider",
+                id,
+                Some("proxy"),
+                "proxy_unreachable_from",
+                format!(
+                    "core runs it, and proxy {pid:?} isn't reachable from core: add core to the proxy's reachable_from, or choose another route"
+                ),
+            );
+        }
+    }
+    for (id, p) in &m.proxies {
+        if let EdgeSet::Listed(edges) = &p.reachable_from.edges {
+            for e in edges.iter().filter(|e| !m.edges.contains_key(*e)) {
+                o.err(
+                    "proxy",
+                    id,
+                    Some("reachable_from.edges"),
+                    "unknown_edge",
+                    format!("reachable_from names no edge {e:?}"),
+                );
+            }
+        }
+    }
+}
+
 fn check_proxy_auth(m: &Model, o: &mut Out, id: &str, protocol: ProxyProtocol, auth: &ProxyAuth) {
     if let ProxyAuth::PlainUsername { username, .. } = auth {
         let error = if !(1..=255).contains(&username.len()) {
@@ -3381,6 +3574,138 @@ mod tests {
         assert!(refused(&m), "counted once it fits; twice it does not");
         m.feed_providers.get_mut("p").unwrap().stored = Some(serde_json::json!({}));
         assert!(!refused(&m));
+    }
+
+    /// #66: a routed group takes DoT and DoH only and warns on DoT through an HTTP(S) proxy; a
+    /// route names a proxy that exists, reachable from wherever its consumer runs; core's own
+    /// groups can't be proxied yet; a `dns` provider takes no proxy.
+    #[test]
+    fn routes_need_encrypted_members_known_proxies_and_reachability() {
+        use picket_api::edge_config::UpstreamProtocol as P;
+        let mut m = Model::default();
+        let up = |id: &str, protocol: P, port: u16| UpstreamDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            ip: "192.0.2.53".parse().unwrap(),
+            port,
+            tls_host: Some("dns.example".into()),
+            operator: Some("example".into()),
+            ..Default::default()
+        };
+        m.upstreams.insert("dot".into(), up("dot", P::Dot, 853));
+        m.upstreams.insert("doh".into(), up("doh", P::Doh, 443));
+        m.upstreams.insert("tcp".into(), up("tcp", P::Tcp, 53));
+        let proxy = |id: &str, protocol: ProxyProtocol| ProxyDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            tls_server_name: None,
+            address: "192.0.2.10:3128".parse().unwrap(),
+            authentication: None,
+            trust_store: None,
+            reachable_from: ReachableFrom::default(),
+        };
+        m.proxies
+            .insert("socks".into(), proxy("socks", ProxyProtocol::Socks5));
+        m.proxies
+            .insert("http".into(), proxy("http", ProxyProtocol::Http));
+        let group = |id: &str, members: &[&str], proxy: Option<&str>| UpstreamGroupDef {
+            id: id.into(),
+            name: id.into(),
+            upstreams: members.iter().map(|u| (*u).to_owned()).collect(),
+            proxy: proxy.map(str::to_owned),
+            ..Default::default()
+        };
+        let codes = |m: &Model, entity: &str, id: &str| -> Vec<(Severity, String)> {
+            let mut o = Out(Vec::new());
+            route_rules(m, &mut o);
+            settings_rules(m, &mut o);
+            o.0.into_iter()
+                .filter(|i| i.entity == entity && i.id == id)
+                .map(|i| (i.severity, i.code))
+                .collect()
+        };
+        m.upstream_groups
+            .insert("ok".into(), group("ok", &["dot", "doh"], Some("socks")));
+        assert_eq!(codes(&m, "upstream_group", "ok"), []);
+        m.upstream_groups.insert(
+            "http-dot".into(),
+            group("http-dot", &["dot", "doh"], Some("http")),
+        );
+        assert_eq!(
+            codes(&m, "upstream_group", "http-dot"),
+            [(Severity::Warning, "proxy_dot_port".to_owned())]
+        );
+        m.upstream_groups
+            .insert("plain".into(), group("plain", &["tcp"], Some("socks")));
+        assert_eq!(
+            codes(&m, "upstream_group", "plain"),
+            [(Severity::Error, "proxied_plain_member".to_owned())]
+        );
+        m.upstream_groups
+            .insert("gone".into(), group("gone", &["doh"], Some("missing")));
+        assert_eq!(
+            codes(&m, "upstream_group", "gone"),
+            [(Severity::Error, "unknown_proxy".to_owned())]
+        );
+        // Core's resolver can't use a proxied group yet: refused, never run direct.
+        m.settings.resolver =
+            crate::settings::Resolver::Group(crate::settings::GroupRef { group: "ok".into() });
+        assert!(
+            codes(&m, "settings", "resolver")
+                .contains(&(Severity::Error, "core_route_unsupported".to_owned()))
+        );
+        m.settings.resolver = crate::settings::Resolver::default();
+        // A profile's group runs on every edge: its proxy must be reachable from each one.
+        m.edges.insert(
+            "e-01".into(),
+            EdgeDef {
+                id: "e-01".into(),
+                name: "e-01".into(),
+                ..Default::default()
+            },
+        );
+        let mut profile = ProfileDef {
+            id: "p".into(),
+            name: "p".into(),
+            ..Default::default()
+        };
+        profile.edge.upstream_group = "ok".into();
+        m.profiles.insert("p".into(), profile);
+        assert_eq!(
+            codes(&m, "upstream_group", "ok"),
+            [(Severity::Error, "proxy_unreachable_from".to_owned())]
+        );
+        m.proxies.get_mut("socks").unwrap().reachable_from.edges = EdgeSet::Listed(vec!["e-01".into()]);
+        assert_eq!(codes(&m, "upstream_group", "ok"), []);
+        m.proxies.get_mut("socks").unwrap().reachable_from.edges = EdgeSet::All(AllEdges::All);
+        assert_eq!(codes(&m, "upstream_group", "ok"), []);
+        m.proxies.get_mut("socks").unwrap().reachable_from.edges = EdgeSet::Listed(vec!["e-02".into()]);
+        assert!(codes(&m, "proxy", "socks").contains(&(Severity::Error, "unknown_edge".to_owned())));
+        // Lookup providers run on core: a proxy core can't reach is refused; `dns` takes none.
+        m.proxies.get_mut("http").unwrap().reachable_from.core = false;
+        m.lookup_providers.insert(
+            "lp".into(),
+            LookupProviderDef {
+                id: "lp".into(),
+                name: "lp".into(),
+                module: "http_json".into(),
+                proxy: Some("http".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            codes(&m, "lookup_provider", "lp"),
+            [(Severity::Error, "proxy_unreachable_from".to_owned())]
+        );
+        let lp = m.lookup_providers.get_mut("lp").unwrap();
+        lp.module = "dns".into();
+        lp.proxy = Some("socks".into());
+        assert_eq!(
+            codes(&m, "lookup_provider", "lp"),
+            [(Severity::Error, "proxy_not_http".to_owned())]
+        );
     }
 
     #[test]

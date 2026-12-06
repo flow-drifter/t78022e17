@@ -304,6 +304,8 @@ fn client(http: Arc<MockHttp>, settings: LookupSettings) -> LookupClient {
             settings,
             trust_store: None,
             mozilla_roots: false,
+            proxy: None,
+            dns_group: None,
         },
         &secrets,
         ClientOptions::new(Role::Edge, Arc::new(Registry::builtin()), factory),

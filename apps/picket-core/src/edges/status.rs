@@ -103,6 +103,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::COLD_UNCHECKED => (delayed::EDGE_COLD_UNCHECKED, Severity::Warning),
         c::SECRETS_UNAVAILABLE => (delayed::EDGE_SECRETS_UNAVAILABLE, Severity::Warning),
         c::OOM_KILLED => (delayed::EDGE_OOM_KILLED, Severity::Warning),
+        c::PROXY_UNREACHABLE => (delayed::EDGE_PROXY_UNREACHABLE, Severity::Warning),
         _ => return None,
     })
 }
@@ -144,6 +145,9 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 Some("busy") => "the SSD has more reads waiting than it serves in time",
                 _ => "the SSD can't be read",
             }
+        ),
+        "proxy_unreachable" => format!(
+            "it can't reach proxy {key}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)"
         ),
         "secrets_unavailable" => format!(
             "it can't use the secrets core sent ({}); lookups that need them fail until it can",
@@ -226,6 +230,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_cold_unchecked",
     "edge_secrets_unavailable",
     "edge_oom_killed",
+    "edge_proxy_unreachable",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -2061,6 +2066,7 @@ mod tests {
             "cold_unchecked",
             "secrets_unavailable",
             "oom_killed",
+            "proxy_unreachable",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -2068,6 +2074,6 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 17);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 18);
     }
 }

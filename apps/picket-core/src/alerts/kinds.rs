@@ -102,6 +102,9 @@ delayed_kinds! {
     EDGE_FIRMWARE_CHECK_FAILED = "edge_firmware_check_failed", 0, EDGE_CONDITION;
     EDGE_SECRETS_UNAVAILABLE = "edge_secrets_unavailable", 0, EDGE_CONDITION;
     EDGE_OOM_KILLED = "edge_oom_killed", 0, EDGE_CONDITION;
+    // A proxy a route names can't be reached from the edge (#66): one failed connect is enough
+    // to show a wrong `reachable_from`, and a working connection ends it.
+    EDGE_PROXY_UNREACHABLE = "edge_proxy_unreachable", 60, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -669,6 +672,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge couldn't read the gateway's firmware version.",
         Waits(delayed::EDGE_FIRMWARE_CHECK_FAILED),
         edge("firmware_check_failed"),
+        NotRaised,
+    ),
+    k(
+        "edge_proxy_unreachable",
+        O,
+        H,
+        "Edge can't reach a proxy",
+        "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there.",
+        Waits(delayed::EDGE_PROXY_UNREACHABLE),
+        edge("proxy_unreachable"),
         NotRaised,
     ),
     k(
@@ -1319,10 +1332,10 @@ mod tests {
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
-        // `edge_oom_killed` (at once).
+        // `edge_oom_killed` (at once), #66's `edge_proxy_unreachable` (1 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (15, 12));
+        assert_eq!((stated.len(), immediate.len()), (16, 12));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

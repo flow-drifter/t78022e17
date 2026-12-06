@@ -129,6 +129,13 @@ impl EdgeState {
                 .lookup_providers
                 .values()
                 .flat_map(|p| p.secret_refs())
+                .chain(
+                    model
+                        .proxies
+                        .values()
+                        .filter_map(|p| p.authentication.as_ref())
+                        .flat_map(|a| a.secret_fields().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
+                )
                 .map(|n| {
                     let v = Read::Value {
                         value: String::new(),
@@ -221,9 +228,10 @@ pub enum RenderError {
     CannotSeal { edge: String, reason: String },
 }
 
-/// The upstream groups every edge's config object carries: each profile's, and those of the
-/// forward zones the profiles list. Every edge renders every profile, so the set is the same for
-/// each edge.
+/// The upstream groups every edge's config object carries: each profile's, those of the
+/// forward zones the profiles list, and those the sync lookup providers resolve their names
+/// through (`dns_group`, #66). Every edge renders every profile, so the set is the same for each
+/// edge.
 pub fn edge_groups(model: &Model) -> BTreeSet<String> {
     let mut groups = BTreeSet::new();
     for p in model.profiles.values() {
@@ -234,7 +242,64 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
             }
         }
     }
+    for pid in sync_providers(model) {
+        if let Some(g) = model
+            .lookup_providers
+            .get(&pid)
+            .and_then(|p| p.dns_group.as_ref())
+            && model.upstream_groups.contains_key(g)
+        {
+            groups.insert(g.clone());
+        }
+    }
     groups
+}
+
+/// The group a provider's host names resolve through on an edge (#66): its own `dns_group`, or
+/// the default profile's group when it inherits. `None` leaves the choice to the edge.
+pub fn edge_dns_group(model: &Model, provider: &crate::config::model::LookupProviderDef) -> Option<String> {
+    provider.dns_group.clone().or_else(|| {
+        model
+            .settings
+            .default_profile
+            .as_ref()
+            .and_then(|d| model.profiles.get(d))
+            .map(|p| p.edge.upstream_group.clone())
+    })
+}
+
+/// A proxy as an edge reaches it (#66): its credentials as `${secret:name}` references (a
+/// plain username as itself), resolved against the edge's sealed envelope; an HTTPS proxy's
+/// trust store as its certificates.
+fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::edge_config::Proxy {
+    use crate::config::model::{ProxyAuth, ProxyProtocol};
+    use picket_api::edge_config::ProxyProtocol as Wire;
+    let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
+    let (username, password) = match &p.authentication {
+        None => (None, None),
+        Some(ProxyAuth::PlainUsername {
+            username,
+            password_secret,
+        }) => (Some(username.clone()), Some(reference(password_secret))),
+        Some(ProxyAuth::SecretUsername {
+            username_secret,
+            password_secret,
+        }) => (Some(reference(username_secret)), Some(reference(password_secret))),
+    };
+    let trust = crate::config::trust::roots_of(model, p.trust_store.as_deref());
+    picket_api::edge_config::Proxy {
+        protocol: match p.protocol {
+            ProxyProtocol::Socks5 => Wire::Socks5,
+            ProxyProtocol::Http => Wire::Http,
+            ProxyProtocol::Https => Wire::Https,
+        },
+        address: p.address,
+        tls_server_name: p.tls_server_name.clone(),
+        trust_store: trust.pem,
+        mozilla_roots: trust.mozilla_roots,
+        username,
+        password,
+    }
 }
 
 /// The bundles every edge's config object names heads for (the profiles' allow and block
@@ -395,8 +460,13 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     upstreams: def.upstreams.clone(),
                     strategy: def.strategy,
                     optimistic: def.optimistic,
+                    proxy: def.proxy.clone(),
                 },
             );
+            // Edges get only the proxies of what they run (#66).
+            if let Some(p) = def.proxy.as_ref().and_then(|p| model.proxies.get(p)) {
+                cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
+            }
             for u in &def.upstreams {
                 if let Some(ud) = model.upstreams.get(u) {
                     // The trust store as its certificates and whether Mozilla's roots go beside
@@ -455,9 +525,14 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     // restarts without core, and a rotation is a new config.
                     trust_store: trust.pem,
                     mozilla_roots: trust.mozilla_roots,
+                    proxy: lp.proxy.clone(),
+                    dns_group: edge_dns_group(model, lp),
                     settings: lp.settings.clone(),
                 },
             );
+            if let Some(p) = lp.proxy.as_ref().and_then(|p| model.proxies.get(p)) {
+                cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
+            }
             match state.verdict_set_heads.get(pid) {
                 Some(h) => {
                     verdict_sets.insert(pid.clone(), h.clone());
@@ -557,10 +632,16 @@ fn finish(
     let mut missing_secrets = Vec::new();
     let mut unavailable_secrets = Vec::new();
     let mut secrets = BTreeMap::new();
+    // The proxies' credentials go in the same envelope as the providers' (#66).
     let names: BTreeSet<String> = cfg
         .lookup_providers
         .values()
         .flat_map(|p| crate::config::model::secret_refs_in(&p.config))
+        .chain(
+            cfg.proxies
+                .values()
+                .flat_map(|p| p.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
+        )
         .collect();
     for n in names {
         match state.secrets.get(&n) {
@@ -1198,6 +1279,91 @@ mod tests {
         assert_eq!(c.config_id, a.config_id);
         assert_eq!(c.secrets["am_rt"], "r-am-2");
         assert_ne!(c.manifest, a.manifest);
+    }
+
+    /// #66: a routed group and a proxied lookup provider take their proxies to the edge with
+    /// credential references only (the values go in the sealed envelope), an HTTPS proxy's trust
+    /// store as its certificates; a proxy nothing on the edge uses stays on core; a provider
+    /// that inherits its DNS group gets the default profile's.
+    #[test]
+    fn edges_get_the_proxies_they_run_with_credential_references() {
+        use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, ReachableFrom};
+        let mut m = model();
+        let proxy = |id: &str, protocol, authentication| ProxyDef {
+            id: id.into(),
+            name: id.into(),
+            protocol,
+            tls_server_name: None,
+            address: "192.0.2.10:3128".parse().unwrap(),
+            authentication,
+            trust_store: None,
+            reachable_from: ReachableFrom::default(),
+        };
+        m.proxies.insert(
+            "grp".into(),
+            proxy(
+                "grp",
+                ProxyProtocol::Socks5,
+                Some(ProxyAuth::PlainUsername {
+                    username: "edge".into(),
+                    password_secret: "proxy_pw".into(),
+                }),
+            ),
+        );
+        m.proxies.insert(
+            "api".into(),
+            proxy(
+                "api",
+                ProxyProtocol::Https,
+                Some(ProxyAuth::SecretUsername {
+                    username_secret: "api_user".into(),
+                    password_secret: "api_pw".into(),
+                }),
+            ),
+        );
+        m.proxies
+            .insert("unused".into(), proxy("unused", ProxyProtocol::Http, None));
+        let group = m.profiles["adults"].edge.upstream_group.clone();
+        m.upstream_groups.get_mut(&group).unwrap().proxy = Some("grp".into());
+        m.lookup_providers.get_mut("am-rt").unwrap().proxy = Some("api".into());
+        let mut s = state();
+        for (n, v) in [("proxy_pw", "pw-1"), ("api_user", "user-1"), ("api_pw", "pw-2")] {
+            s.secrets.insert(n.into(), value(v, &format!("r-{n}")));
+        }
+        let r = render(&m, "e-01", &s).unwrap();
+        let c = &r.config;
+        assert_eq!(c.upstream_groups[&group].proxy.as_deref(), Some("grp"));
+        assert_eq!(c.proxies.keys().collect::<Vec<_>>(), ["api", "grp"]);
+        assert_eq!(c.proxies["grp"].username.as_deref(), Some("edge"));
+        assert_eq!(c.proxies["grp"].password.as_deref(), Some("${secret:proxy_pw}"));
+        assert_eq!(c.proxies["api"].username.as_deref(), Some("${secret:api_user}"));
+        let lp = &c.lookup_providers["am-rt"];
+        assert_eq!(lp.proxy.as_deref(), Some("api"));
+        let default_group = m
+            .settings
+            .default_profile
+            .as_ref()
+            .map(|d| m.profiles[d].edge.upstream_group.clone());
+        assert_eq!(
+            lp.dns_group, default_group,
+            "inherits the default profile's group"
+        );
+        // The values travel in the envelope, never in the config.
+        for n in ["proxy_pw", "api_user", "api_pw"] {
+            assert!(r.secrets.contains_key(n), "{n}");
+        }
+        let bytes = String::from_utf8(r.config_bytes.clone()).unwrap();
+        for v in ["pw-1", "user-1", "pw-2"] {
+            assert!(!bytes.contains(v), "{v}");
+        }
+        // A provider's own DNS group goes to the edge, and so does that group.
+        m.lookup_providers.get_mut("am-rt").unwrap().dns_group = Some("quad9".into());
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].dns_group.as_deref(),
+            Some("quad9")
+        );
+        assert!(r.config.upstream_groups.contains_key("quad9"));
     }
 
     #[test]

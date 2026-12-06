@@ -813,7 +813,7 @@
               "$ref": "#/components/schemas/Duration"
             },
             "default": {},
-            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` 1 min; `edge_ssd_unavailable` and `lanca_listener_other_root`\n10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+            "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`\nand `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and\n`upstream_invalid_spike` 5 min; `feed_down`, `feed_provider_down`,\n`feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
             "type": "object"
           },
           "evidence_per_alert": {
@@ -837,6 +837,13 @@
           }
         },
         "type": "object"
+      },
+      "AllEdges": {
+        "description": "`\"all\"`.",
+        "enum": [
+          "all"
+        ],
+        "type": "string"
       },
       "AllowGrant": {
         "description": "A temporary allow core asked an edge to make.",
@@ -4147,6 +4154,20 @@
           "verdict_sets"
         ],
         "type": "object"
+      },
+      "EdgeSet": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/AllEdges"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ],
+        "description": "Every edge (`\"all\"`), or the listed edge ids."
       },
       "EdgeStatusEvent": {
         "description": "An `edge_status` event's data (api.md §7): an edge's session or live state changed.",
@@ -9048,6 +9069,15 @@
             "default": {},
             "description": "The module's config; `${secret:name}` references resolve against secrets."
           },
+          "dns_group": {
+            "default": null,
+            "description": "HTTP modules: the upstream group its host names resolve through when it connects\ndirectly (#66), and so that group's route; `null` inherits (core's resolver on core, the\ndefault profile's group on an edge). `GET lookup-providers/{id}/resolved` shows which.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "upstream_group"
+          },
           "fail_mode": {
             "$ref": "#/components/schemas/FailMode",
             "default": "open"
@@ -9080,6 +9110,15 @@
           "preset": {
             "default": null,
             "description": "The preset the provider inherits from, `{\"id\", \"params\"}` (#12): its module config and\nsuggested category apply wherever the provider doesn't set its own, as this release builds\nthem; null for none."
+          },
+          "proxy": {
+            "default": null,
+            "description": "HTTP modules (`http_json`): the proxy its HTTPS requests tunnel through, on core and on\nedges, the destination name resolved by the proxy (#66); `null` for direct (the\ndefault). Independent of `dns_group`'s route.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "proxy"
           },
           "recheck": {
             "$ref": "#/components/schemas/Recheck",
@@ -13538,6 +13577,14 @@
             "$ref": "#/components/schemas/ProxyProtocol",
             "default": "socks5"
           },
+          "reachable_from": {
+            "$ref": "#/components/schemas/ReachableFrom",
+            "default": {
+              "core": true,
+              "edges": []
+            },
+            "description": "Where it can be reached from (#66); default core alone. Edges receive only the proxies\nthey run, and a save that would run it somewhere outside this is refused."
+          },
           "tls_server_name": {
             "description": "DNS identity on the HTTPS proxy certificate. Omit to verify the address IP.",
             "type": [
@@ -14202,6 +14249,23 @@
           "is_default",
           "range"
         ],
+        "type": "object"
+      },
+      "ReachableFrom": {
+        "additionalProperties": false,
+        "description": "Where a proxy can be reached from (#66): core, every edge, or listed edges, in any\ncombination. A consumer that runs somewhere outside it can't be saved with the proxy.",
+        "properties": {
+          "core": {
+            "default": true,
+            "description": "Core reaches it (feed providers, and core's lookups); default true.",
+            "type": "boolean"
+          },
+          "edges": {
+            "$ref": "#/components/schemas/EdgeSet",
+            "default": [],
+            "description": "The edges that reach it: `\"all\"`, or a list of edge ids (empty: none)."
+          }
+        },
         "type": "object"
       },
       "Reached": {
@@ -16620,14 +16684,14 @@
                       "$ref": "#/components/schemas/Duration"
                     },
                     "default": {},
-                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` 1 min; `edge_ssd_unavailable` and `lanca_listener_other_root`\n10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
+                    "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`\nand `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and\n`upstream_invalid_spike` 5 min; `feed_down`, `feed_provider_down`,\n`feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once.",
                     "type": "object"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` 1 min; `edge_ssd_unavailable` and `lanca_listener_other_root`\n10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,\n`feed_provider_down`, `feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
+                "description": "Alert kind → how long its condition must hold before it fires (core.md §9), 0 (at once)\nto 7d; 0 never disables an alert. Only kinds that wait on a condition take one\n(`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).\nKinds not listed use core.md §9's defaults: `edge_offline` 5 min; `edge_upstream_down`,\n`edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;\n`edge_helper_unreachable` and `edge_proxy_unreachable` 1 min; `edge_ssd_unavailable`\nand `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and\n`upstream_invalid_spike` 5 min; `feed_down`, `feed_provider_down`,\n`feed_provider_trigger_down` and `dnssec_unavailable` 60 min;\n`lookup_provider_down` 15 min; any other kind at once."
               },
               "evidence_per_alert": {
                 "anyOf": [
@@ -19179,6 +19243,15 @@
             "default": null,
             "description": "The group preset it inherits from, `{\"id\", \"params\"}` (#12, `config::presets`): its\nmembers (owned upstreams `<group>--<slot>`) and strategy; null for none."
           },
+          "proxy": {
+            "default": null,
+            "description": "Its route (#66): a proxy id its members' DoT and DoH connections are tunneled through,\neach to the member's own IP with its own TLS name and trust store, wherever the group is\nused; `null` for direct (the default). Saved, `null` is an explicit direct route and\nleaving it out inherits; `GET upstream-groups/{id}/resolved` shows which. A routed group\ntakes only DoT and DoH members.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-picket-ref": "proxy"
+          },
           "strategy": {
             "$ref": "#/components/schemas/GroupStrategy",
             "default": "fastest"
@@ -20070,6 +20143,7 @@
                 "edge_tls_version_refused",
                 "edge_firmware_unsupported",
                 "edge_firmware_check_failed",
+                "edge_proxy_unreachable",
                 "edge_secrets_unavailable",
                 "edge_oom_killed",
                 "release_invalid",

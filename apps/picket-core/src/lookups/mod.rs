@@ -367,6 +367,8 @@ impl Lookups {
                     // connections.
                     trust_store: trust.pem,
                     mozilla_roots: trust.mozilla_roots,
+                    proxy: p.proxy.clone(),
+                    dns_group: p.dns_group.clone(),
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()

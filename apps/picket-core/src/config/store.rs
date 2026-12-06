@@ -406,7 +406,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
             Ok(UpstreamGroupDef {
-                proxy: DirectConnection,
+                // Resolved from its stored intent (`refreshed_group`).
+                proxy: None,
                 id: r.get(0)?,
                 name: r.get(1)?,
                 strategy: parse_enum(&r.get::<_, String>(2)?),
@@ -584,7 +585,9 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.breaker = json("provider breaker", r.get(12)?);
             settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
             Ok(LookupProviderDef {
-                proxy: DirectConnection,
+                // Its routes live in its stored intent (`live::refreshed` resolves them).
+                proxy: None,
+                dns_group: None,
                 trust_store: r.get(19)?,
                 id: r.get(0)?,
                 name: r.get(1)?,

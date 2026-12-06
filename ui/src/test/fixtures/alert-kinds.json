@@ -966,6 +966,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_proxy_unreachable",
+  "title": "Edge can't reach a proxy",
+  "description": "An edge can't connect to a proxy its upstream groups or lookup providers route through, so they fail there.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "proxy_unreachable",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "release_invalid",
   "title": "Bundled edge release invalid",
   "description": "The edge release bundled with core failed verification, so no edge is offered it.",

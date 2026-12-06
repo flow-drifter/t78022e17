@@ -569,7 +569,22 @@ impl DnsServerClient for CoreDns {
 pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
     Arc::new(move |spec: &picket_lookup::ProviderSpec| {
         let provider = spec.id.as_str();
-        let http = CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots);
+        let http = match &spec.proxy {
+            // #66: core's lookup client doesn't dial through a proxy yet. Its requests fail
+            // rather than go direct: a route never falls back to a direct connection.
+            Some(proxy) => CoreHttp {
+                live: None,
+                trust_store: spec.trust_store.clone(),
+                mozilla_roots: spec.mozilla_roots,
+                built: Mutex::new((
+                    0,
+                    Err(format!(
+                        "the provider routes through proxy {proxy:?}, which core's lookup client can't dial through yet"
+                    )),
+                )),
+            },
+            None => CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots),
+        };
         if let Ok(g) = http.built.lock()
             && let Err(e) = &g.1
         {
