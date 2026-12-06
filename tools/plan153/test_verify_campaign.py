@@ -353,6 +353,19 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
                 else:
                     self.assertNotIn("#### Item 3 - cold probe", rendered)
 
+    def test_current_summary_ignores_stale_sampled_rss_verdicts(self):
+        with tempfile.TemporaryDirectory() as td:
+            stage = _build_current_fixture(Path(td) / "run", runner="hosted-x86")
+            _rewrite_stream_and_summary_log(
+                stage / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                lambda data: next(row for row in data["rows"] if row["variant"] == "delta_layered_tight")
+                .update(reserve_covers_activation_rss_excess=False),
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                summarise.item1(stage)
+            self.assertIn("| `delta_layered_tight` | - |", output.getvalue())
+
     def test_summarise_on_archived_results_is_byte_identical_to_summary_md(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

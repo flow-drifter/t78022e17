@@ -66,7 +66,7 @@ def table(head, body):
     print()
 
 
-def item1(d):
+def item1(d, *, legacy_rss=False):
     live = rows(d / "live_window.log", "LIVE_ROW")
     by = {}
     for r in live:
@@ -123,12 +123,12 @@ def item1(d):
         rep = [r for r in rs if r.get("excess_rss_vs_activation_plan_peak_bytes") is not None]
         if not rep:
             continue
-        verdicts = [r for r in rep if r.get("reserve_covers_activation_rss_excess") is not None]
-        if verdicts:
-            short = [r for r in verdicts if r["reserve_covers_activation_rss_excess"] is False]
-            short_col = f"{len(short)} of {len(verdicts)}"
-        else:
-            short_col = "-"
+        short_col = "-"
+        if legacy_rss and all("rss_verdict_note" not in r for r in rep):
+            verdicts = [r["reserve_covers_activation_rss_excess"] for r in rep
+                        if r.get("reserve_covers_activation_rss_excess") is not None]
+            if verdicts:
+                short_col = f"{verdicts.count(False)} of {len(verdicts)}"
         body.append([
             f"`{v}`", short_col, mr([r["batch_reserve_bytes"] for r in rep]),
             mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
@@ -140,7 +140,8 @@ def item1(d):
     table(["case", RESERVE, "RSS over plan peak B", "covers RSS", "live heap over plan peak B",
            "covers live heap", "batches"], [
         [f"`{c['case']}`", c["batch_reserve_bytes"], c["excess_rss_vs_activation_plan_peak_bytes"],
-         opt_fmt(c["reserve_covers_activation_rss_excess"], "{}"),
+         opt_fmt(c["reserve_covers_activation_rss_excess"], "{}")
+         if legacy_rss and "activation_rss_verdict_note" not in c else "-",
          c["excess_live_heap_vs_activation_plan_peak_bytes"],
          opt_fmt(c["reserve_covers_activation_live_heap_excess"], "{}"), c["batches_count"]]
         for c in heap["cases"]
@@ -415,7 +416,9 @@ def render(wanted):
     for d in runs:
         print(f"## {d.name}\n")
         print("```\n" + (d / MACHINE).read_text().strip() + "\n```\n")
-        for f in (item1, item2, item3, item4, item5, item6, item7):
+        # Only the original published tables retain their historical sampled RSS verdicts.
+        item1(d, legacy_rss=d.name in {"2026-12-05-x86", "2026-12-05-arm64"})
+        for f in (item2, item3, item4, item5, item6, item7):
             f(d)
 
 
