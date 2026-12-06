@@ -969,6 +969,61 @@ describe("a later read of the session the newest 401 concerned", () => {
   });
 });
 
+describe("a 401 while the startup read of the session is still out", () => {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const signInDialog = () => screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ });
+
+  it.each([
+    ["the socket's check (B) lands before the startup read (A)", "B first"],
+    ["the startup read (A) lands before the socket's check (B)", "A first"],
+  ])("a later check that shows the replacement signs the page in again, and the page shows B: %s", async (_, order) => {
+    const held: Record<string, () => void> = {};
+    let identityReads = 0;
+    let startupRead = true;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) => {
+          // The startup read was sent with A; the socket's check, later, finds B (another tab).
+          if (c.query.get("activity") === "false") return new Promise((resolve) => (held.check = () => resolve(SESSION_B)));
+          if (startupRead) {
+            startupRead = false;
+            return new Promise((resolve) => (held.startup = () => resolve(SESSION)));
+          }
+          return SESSION_B;
+        },
+      },
+      // Core's identity is read at startup, then again (sent after the startup session read), answered 401: A ended.
+      { method: "GET", path: "/identity", refuses: true, body: () => (identityReads++ === 1 ? new Promise((resolve) => (held.identity = () => resolve(expired()))) : IDENTITY) },
+    ]);
+    const { queryClient } = renderApp("/system");
+    await waitFor(() => expect(held.startup).toBeDefined(), T);
+    await waitFor(() => expect(identityReads).toBe(1), T);
+    act(() => void queryClient.invalidateQueries({ queryKey: qk.identity }));
+    await waitFor(() => expect(held.identity).toBeDefined(), T);
+    // The socket breaks; its check goes out after the identity read.
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(held.check).toBeDefined(), T);
+    await act(async () => held.identity!());
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    if (order === "B first") {
+      await act(async () => held.check!());
+      await act(async () => held.startup!());
+    } else {
+      await act(async () => held.startup!());
+      await act(async () => held.check!());
+    }
+    await waitFor(() => expect(signInDialog()).toBeNull(), T);
+    expect(await screen.findByRole("button", { name: "Sign out" }, T)).toBeVisible();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(queryClient.getQueryData(qk.session)).toEqual(SESSION_B);
+    expect(signInDialog()).toBeNull();
+    expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(1);
+  });
+});
+
 describe("a startup with core out of reach", () => {
   it("the session read and the first check get no answer; once the socket connects, the check that follows offers the sign-out", async () => {
     let online = false;

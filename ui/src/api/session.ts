@@ -208,7 +208,7 @@ const RETIRED: unique symbol = Symbol("retired");
  * holds a replacement (another tab's sign-in or password change), and the page is signed in again.
  * A deliberate state change (a sign-out, a sign-in) clears it.
  */
-let lock: { seq: number; about: SessionView | null } | null = null;
+let lock: { seq: number; aboutSeq: number; about: SessionView | null } | null = null;
 
 function notify() {
   version++;
@@ -232,10 +232,24 @@ function apply(code: string, sentAt: number) {
   if (state === "ok") return;
   // The newest such 401 is what a later view must come after, and the session it concerned is
   // what that view must differ from. A sign-out made here (no lock) stays one.
-  if (was === "ok" || (lock !== null && sentAt >= lock.seq)) lock = { seq: sentAt, about: current };
+  if (was === "ok" || (lock !== null && sentAt >= lock.seq)) lock = { seq: sentAt, aboutSeq: currentSeq, about: current };
 }
 
 const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
+
+/**
+ * Signed out by a 401 about one session, and a request sent after that 401 shows another: the
+ * browser holds a replacement (another tab's sign-in or password change), and the page is signed
+ * in again. Which session the 401 concerned is the newest view from a request sent before it
+ * (`lock.about`, refined by late replies). The same session, one the page doesn't know, or no lock
+ * (a sign-out made here) keep the page signed out: that 401 may be the session's end.
+ */
+function unlockReplacement() {
+  if (lock && currentSeq > lock.seq && lock.about && current && !sameSession(lock.about, current)) {
+    lock = null;
+    setState("ok");
+  }
+}
 
 /** The cookie held now is another, carried from request `from` on: what was known of the one before is over. */
 function newCookie(from: number) {
@@ -477,7 +491,7 @@ export function noteUnauthenticated(code: string, mark?: SessionMark) {
  * Called with each session view core answers for this browser (`GET session`, a confirmation, a
  * sign-in), with the mark its request was sent with. Returns whether the view is the latest news:
  * one from a request sent with a cookie replaced since, or before the request whose view the page
- * holds, is older news, changes nothing, and is never taken for a replacement.
+ * holds cannot replace the cached view. It may still identify the session that received a 401.
  *
  * The browser's cookie is shared by its tabs, so another tab's sign-in or password change replaces
  * this one's session without a change here: core then tells of a session with another account,
@@ -491,23 +505,23 @@ export function noteUnauthenticated(code: string, mark?: SessionMark) {
  */
 export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   const sentAt = mark?.seq ?? ++seq;
-  // Sent with a cookie replaced since, or before the request whose view the page holds.
-  if (sentAt < cookieFrom || sentAt < currentSeq) return false;
+  if (sentAt < cookieFrom) return false;
   const v = (view && typeof view === "object" ? view : {}) as Partial<SessionView>;
   const readable = typeof v.user === "string" && typeof v.provider === "string" && typeof v.created_at === "string";
+  // A reply can identify the locked session even after a later view has reached the cache.
+  if (lock && sentAt <= lock.seq && sentAt >= lock.aboutSeq) {
+    lock.about = readable ? (v as SessionView) : null;
+    lock.aboutSeq = sentAt;
+  }
+  if (sentAt < currentSeq) {
+    unlockReplacement();
+    return false;
+  }
   const before = current;
   const same = before !== null && readable && sameSession(before, v);
   if (before !== null && !same) newCookie(sentAt);
   current = readable ? (v as SessionView) : null;
   currentSeq = sentAt;
-  // A late view from before the locking request identifies the session that request covered.
-  if (lock && sentAt <= lock.seq) lock.about = current;
-  // Signed out by a 401 about one session, and a request sent after it shows another: the browser
-  // holds a replacement (another tab's sign-in or password change). The same session, or one the
-  // page didn't know, keeps it signed out: that 401 may be the session's end.
-  if (lock && state !== "ok" && sentAt > lock.seq && lock.about && readable && !sameSession(lock.about, v)) {
-    lock = null;
-    setState("ok");
-  }
+  unlockReplacement();
   return true;
 }

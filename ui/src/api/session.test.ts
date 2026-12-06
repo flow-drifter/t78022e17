@@ -538,6 +538,54 @@ describe("the newest 401 that signed the page out", () => {
     expect(session.get()).toBe("ok");
   });
 
+  it.each([true, false])("uses the session view from before the 401 when the startup reply arrives first: %s", (startupFirst) => {
+    const startup = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    const latest = session.mark();
+    if (startupFirst) {
+      noteSessionView(A, startup);
+      noteSessionView(B, latest);
+    } else {
+      noteSessionView(B, latest);
+      expect(session.get()).toBe("expired");
+      expect(noteSessionView(A, startup)).toBe(false);
+    }
+    expect(session.view()).toEqual(B);
+    expect(session.get()).toBe("ok");
+  });
+
+  it("keeps the newest evidence about the session that got the 401", () => {
+    const oldest = session.mark();
+    noteSessionView(B, session.mark());
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, session.mark());
+    expect(noteSessionView(A, oldest)).toBe(false);
+    expect(session.view()).toEqual(B);
+    expect(session.get()).toBe("expired");
+  });
+
+  it("a late view from before a cookie change made here neither replaces the view held nor tells which session the 401 concerned", async () => {
+    noteSessionView(A, session.mark());
+    const beforeChange = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    expect(session.get()).toBe("expired");
+    await session.changeCookie(() => Promise.resolve());
+    expect(noteSessionView(B, beforeChange)).toBe(false);
+    expect(session.view()).toBeNull();
+    expect(session.get()).toBe("expired");
+    // Nor can it unlock once a later view arrives: the 401 still concerned A, and A is shown again.
+    noteSessionView(A, session.mark());
+    expect(session.get()).toBe("expired");
+  });
+
+  it("a late view of the same session as a later one keeps the page out", () => {
+    const startup = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, session.mark());
+    expect(noteSessionView(B, startup)).toBe(false);
+    expect(session.get()).toBe("expired");
+  });
+
   it("an older one doesn't move what a later read must come after", () => {
     noteSessionView(A, session.mark());
     const older = session.mark();
