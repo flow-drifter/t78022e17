@@ -266,12 +266,13 @@ pub(crate) fn hour_end(t: &Timestamp) -> Timestamp {
     picket_api::time::saturating_add(floor, jiff::SignedDuration::from_secs(secs_left))
 }
 
-/// If `t` fell into the next hourly partition under the pre-fix `hour_start` (pre-epoch
-/// fractional timestamps in the final second of an hour, `XX:59:59.000001Z..=XX:59:59.999999Z`),
-/// returns that legacy neighbour hour; otherwise `None`.
-pub(crate) fn legacy_misfiled_hour(t: &Timestamp) -> Option<Timestamp> {
-    if t.subsec_nanosecond() < 0 && t.as_second().rem_euclid(3600) == 0 {
-        Timestamp::from_second(t.as_second()).ok()
+/// The next partition may contain a legacy record from the final second of a pre-epoch
+/// hour. Storage truncates nanoseconds to microseconds, so even a stored whole second can
+/// represent a formerly misfiled fractional instant.
+pub(crate) fn possible_legacy_hour(t: &Timestamp) -> Option<Timestamp> {
+    let second = t.as_second() - i64::from(t.subsec_nanosecond() < 0);
+    if second < 0 && second.rem_euclid(3600) == 3599 {
+        Timestamp::from_second(second + 1).ok()
     } else {
         None
     }
@@ -646,15 +647,16 @@ mod tests {
         let max_hour = hour_start(&Timestamp::MAX);
         assert_eq!(hour_end(&max_hour), Timestamp::MAX);
 
-        // Pre-fix `hour_start` misfiled pre-epoch fractional timestamps in `XX:59:59.000001..`
-        // into `hour_end(hour)` and nowhere else.
+        // Include the ambiguous stored whole second and exclude the following hour boundary.
         let legacy_cases = [
             ("-009999-01-02T01:59:59.500000Z", Some("-009999-01-02T02:00:00Z")),
             ("-000006-12-31T23:59:59.500000Z", Some("-000005-01-01T00:00:00Z")),
             ("-000001-12-31T23:59:59.500000Z", Some("0000-01-01T00:00:00Z")),
             ("0000-01-01T00:59:59.500000Z", Some("0000-01-01T01:00:00Z")),
             ("1969-12-31T23:59:59.500000Z", Some("1970-01-01T00:00:00Z")),
-            ("1969-12-31T23:59:59.000000Z", None),
+            ("1969-12-31T23:59:59.000000100Z", Some("1970-01-01T00:00:00Z")),
+            ("1969-12-31T23:59:59.000000Z", Some("1970-01-01T00:00:00Z")),
+            ("1969-12-31T23:00:00Z", None),
             ("1969-12-31T23:59:58.500000Z", None),
             ("1970-01-01T00:59:59.500000Z", None),
             ("2026-12-06T15:59:59.500000Z", None),
@@ -662,7 +664,7 @@ mod tests {
         for (input, want) in legacy_cases {
             let t: Timestamp = input.parse().unwrap();
             let want = want.map(|s| s.parse::<Timestamp>().unwrap());
-            assert_eq!(legacy_misfiled_hour(&t), want, "legacy_misfiled_hour({input})");
+            assert_eq!(possible_legacy_hour(&t), want, "possible_legacy_hour({input})");
         }
     }
 }

@@ -990,6 +990,24 @@ async fn legacy_pre_epoch_last_half_second_row_replays_and_deduplicates_without_
         "log search returns legacy row (10) and normal row (12) once each"
     );
 
+    // The wire timestamp kept nanoseconds, but the legacy row stores only microseconds.
+    let wire_time = "1969-12-31T23:59:59.000000100Z";
+    seed_into("1970-01-01T00:00:00Z", 13, wire_time, "a.example");
+    let retry = common::edge::query(boot, 13, wire_time, "a.example", None).to_string();
+    let batch = picket_core::logs::decode::decode_lines(
+        retry.as_bytes(),
+        &ctx_1969,
+        &picket_core::logs::decode::LIMITS,
+    )
+    .unwrap();
+    let result = c
+        .state
+        .logs
+        .store_batch(&c.state, &edge.id, &edge.fingerprint, batch)
+        .await
+        .unwrap();
+    assert_eq!((result.stored, result.duplicates), (0, 1));
+
     // Case 2 (-1 -> 0000 year-zero boundary):
     // Pre-fix code filed `-000001-12-31T23:59:59.500000Z` (seq 20) into `0000-01-01T00.db`.
     let neg1_to: Timestamp = "-000001-12-31T23:59:59.750000Z".parse().unwrap();

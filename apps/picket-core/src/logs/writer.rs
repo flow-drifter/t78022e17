@@ -732,8 +732,8 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     Ok(out)
 }
 
-/// Checks whether any pre-epoch row whose fractional timestamp fell into the next hourly partition
-/// under the pre-fix `hour_start` (`XX:59:59.000001Z..=XX:59:59.999999Z`) is already persisted in
+/// Checks whether a pre-epoch final-second row could already have been stored in the next hourly
+/// partition by the old writer. Look up its original primary key in
 /// that legacy neighbour partition, returning `row_index -> traced` so unpinned retries deduplicate
 /// cleanly without inserting a second copy or creating an empty partition file.
 fn legacy_neighbour_duplicates(
@@ -747,7 +747,7 @@ fn legacy_neighbour_duplicates(
     let mut by_legacy: std::collections::BTreeMap<Timestamp, Vec<usize>> = std::collections::BTreeMap::new();
     for (i, row) in job.rows.iter().enumerate() {
         if let Some(legacy_hour) =
-            crate::util::parse_stored_ts(&row.ts).and_then(|t| super::partition::legacy_misfiled_hour(&t))
+            crate::util::parse_stored_ts(&row.ts).and_then(|t| super::partition::possible_legacy_hour(&t))
             && legacy_hour != job.hour
         {
             by_legacy.entry(legacy_hour).or_default().push(i);
