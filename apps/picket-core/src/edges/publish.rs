@@ -361,6 +361,16 @@ enum Dirty {
     All,
 }
 
+/// How the publisher's background render loop ended once stopped on shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopOutcome {
+    /// Stopped with no pending dirty edges or failed-render retry outstanding.
+    Drained,
+    /// Stopped on shutdown while unrendered dirty edges or a failed-render retry remained
+    /// pending (discarded rather than completed).
+    CancelledWithPending,
+}
+
 #[derive(Debug, Default)]
 struct RenderState {
     dirty: Dirty,
@@ -369,7 +379,18 @@ struct RenderState {
     /// atomically and never pairs an empty `dirty` before a retry or trigger with
     /// `rendering == false`.
     rendering: bool,
+    /// Set once [`Publisher::run`] exits on shutdown: no further renders or retries will run,
+    /// pending dirty work is discarded, and late triggers do not re-strand waiters.
+    stop_outcome: Option<StopOutcome>,
 }
+
+const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+#[cfg(any(test, feature = "testkit"))]
+type RenderPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 fn mark_dirty(dirty: &mut Dirty, edge: Option<&str>) {
     *dirty = match (std::mem::take(dirty), edge) {
@@ -396,9 +417,12 @@ pub struct Publisher {
     served_seq: AtomicI64,
     last_pinned: Mutex<HashMap<String, String>>,
     debounce: Duration,
-    /// Bumped when edges are marked, taken for render, and when a render ends
-    /// ([`Publisher::activity`]).
+    retry_backoff_ms: std::sync::atomic::AtomicU64,
+    /// Bumped when edges are marked, taken for render, when a render ends, and when the render
+    /// loop stops on shutdown ([`Publisher::activity`]).
     activity: tokio::sync::watch::Sender<u64>,
+    #[cfg(any(test, feature = "testkit"))]
+    render_pause: Mutex<Option<RenderPause>>,
 }
 
 impl Default for Publisher {
@@ -417,12 +441,17 @@ impl Publisher {
             served_seq: AtomicI64::new(0),
             last_pinned: Default::default(),
             debounce,
+            retry_backoff_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
+                DEFAULT_RETRY_BACKOFF,
+            )),
             activity: tokio::sync::watch::Sender::new(0),
+            #[cfg(any(test, feature = "testkit"))]
+            render_pause: Mutex::new(None),
         }
     }
 
     /// True when no edge waits for a render and none runs (tests: a manifest a build's
-    /// publication asks for has been rendered and announced).
+    /// publication asks for has been rendered and announced, or the loop has stopped on shutdown).
     pub fn idle(&self) -> bool {
         self.state
             .lock()
@@ -430,25 +459,73 @@ impl Publisher {
             .unwrap_or(true)
     }
 
-    /// Changes whenever what [`Publisher::idle`] reports may have changed.
+    /// Terminal outcome once [`Publisher::run`] has exited on shutdown; `None` while the loop is
+    /// live (including while an in-flight render is still finishing after cancellation).
+    pub fn stop_outcome(&self) -> Option<StopOutcome> {
+        self.state.lock().map(|s| s.stop_outcome).unwrap_or(None)
+    }
+
+    /// True once [`Publisher::run`] has exited on shutdown.
+    pub fn is_stopped(&self) -> bool {
+        self.stop_outcome().is_some()
+    }
+
+    /// Sets the failed-render retry backoff duration (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn set_retry_backoff(&self, d: Duration) {
+        self.retry_backoff_ms
+            .store(picket_api::duration::as_millis_u64(d), Ordering::Relaxed);
+    }
+
+    /// Pauses the next [`Publisher::render`] call after it acquires `render_lock`, signaling
+    /// `reached` and waiting on `release` (tests of in-flight render/shutdown boundaries).
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn pause_next_render(
+        &self,
+        reached: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self
+            .render_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, release));
+    }
+
+    /// Changes whenever what [`Publisher::idle`] or [`Publisher::stop_outcome`] report may have
+    /// changed.
     pub fn activity(&self) -> tokio::sync::watch::Receiver<u64> {
         self.activity.subscribe()
     }
 
     /// Asks for `edge`'s manifest (or every edge's, with `None`) to be re-rendered soon.
     pub fn trigger(&self, edge: Option<&str>) {
-        self.mark(edge);
-        self.wake.notify_one();
+        if self.mark(edge) {
+            self.wake.notify_one();
+        }
     }
 
     /// Marks `edge` (every edge with `None`) for the next render without waking the loop: for
     /// the loop itself, which renders next anyway. Waking itself would leave a stored permit, so
-    /// its next wait would return at once for an empty turn (README §2 Bounded).
-    fn mark(&self, edge: Option<&str>) {
-        if let Ok(mut s) = self.state.lock() {
-            mark_dirty(&mut s.dirty, edge);
+    /// its next wait would return at once for an empty turn (README §2 Bounded). Returns false
+    /// once the render loop has stopped on shutdown so late triggers do not re-strand waiters.
+    fn mark(&self, edge: Option<&str>) -> bool {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut s| {
+                if s.stop_outcome.is_some() {
+                    return false;
+                }
+                mark_dirty(&mut s.dirty, edge);
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.activity.send_modify(|n| *n = n.wrapping_add(1));
         }
-        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+        changed
     }
 
     /// Takes the pending dirty set and marks a render active under one lock, so [`Self::idle`]
@@ -458,6 +535,9 @@ impl Publisher {
             .state
             .lock()
             .map(|mut s| {
+                if s.stop_outcome.is_some() {
+                    return Dirty::None;
+                }
                 let taken = std::mem::take(&mut s.dirty);
                 if !matches!(taken, Dirty::None) {
                     s.rendering = true;
@@ -476,7 +556,9 @@ impl Publisher {
     fn finish_render(&self, retry: Option<Option<BTreeSet<String>>>) {
         let mut wake = false;
         if let Ok(mut s) = self.state.lock() {
-            if let Some(only) = retry {
+            if s.stop_outcome.is_none()
+                && let Some(only) = retry
+            {
                 match only {
                     None => {
                         mark_dirty(&mut s.dirty, None);
@@ -496,6 +578,59 @@ impl Publisher {
             self.wake.notify_one();
         }
         self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Ends an active render right as shutdown stops the loop: clears `rendering` and any
+    /// unrendered dirty edges atomically and records a truthful [`StopOutcome`] (`Drained` iff
+    /// this render succeeded and no further dirty work remained; `CancelledWithPending` otherwise).
+    fn finish_and_stop(&self, failed_render: bool) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut s| {
+                if s.stop_outcome.is_some() {
+                    return false;
+                }
+                let had_pending = failed_render || !matches!(s.dirty, Dirty::None);
+                s.dirty = Dirty::None;
+                s.rendering = false;
+                s.stop_outcome = Some(if had_pending {
+                    StopOutcome::CancelledWithPending
+                } else {
+                    StopOutcome::Drained
+                });
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.activity.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Stops the render loop on shutdown (wait, debounce, retry backoff, or task abort): discards
+    /// undrainable pending work, records [`StopOutcome`] truthfully, and wakes waiters.
+    fn stop(&self) {
+        let changed = self
+            .state
+            .lock()
+            .map(|mut s| {
+                if s.stop_outcome.is_some() {
+                    return false;
+                }
+                let had_pending = !matches!(s.dirty, Dirty::None) || s.rendering;
+                s.dirty = Dirty::None;
+                s.rendering = false;
+                s.stop_outcome = Some(if had_pending {
+                    StopOutcome::CancelledWithPending
+                } else {
+                    StopOutcome::Drained
+                });
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.activity.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// What core serves `edge` now.
@@ -573,6 +708,13 @@ impl Publisher {
 
     /// The debounced render loop, until shutdown.
     pub async fn run(self: Arc<Self>, state: SharedState) {
+        struct StopOnExit<'a>(&'a Publisher);
+        impl Drop for StopOnExit<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
+            }
+        }
+        let _stop = StopOnExit(&self);
         let mut every = tokio::time::interval(RENDER_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         every.tick().await;
@@ -581,6 +723,7 @@ impl Publisher {
                 return;
             }
             tokio::select! {
+                biased;
                 _ = state.shutdown.cancelled() => return,
                 _ = tokio::time::sleep(self.debounce) => {}
             }
@@ -598,13 +741,19 @@ impl Publisher {
                     Some(only)
                 }
             };
+            if state.shutdown.is_cancelled() {
+                self.finish_and_stop(rendered.is_err());
+                return;
+            }
             // Re-marked and woken under the same lock that clears `rendering`, so an idle
             // observer never sees an empty dirty set with `rendering == false` across a retry.
             self.finish_render(retry);
             if rendered.is_err() {
+                let wait = Duration::from_millis(self.retry_backoff_ms.load(Ordering::Relaxed));
                 tokio::select! {
+                    biased;
                     _ = state.shutdown.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
         }
@@ -618,6 +767,7 @@ impl Publisher {
         every: &mut tokio::time::Interval,
     ) -> bool {
         tokio::select! {
+            biased;
             _ = shutdown.cancelled() => false,
             _ = self.wake.notified() => true,
             _ = every.tick() => {
@@ -661,6 +811,26 @@ impl Publisher {
     /// failures loading shared inputs or committing the publication still fail the whole pass.
     pub async fn render(&self, state: &SharedState, only: Option<BTreeSet<String>>) -> CoreResult<()> {
         let _serial = self.render_lock.lock().await;
+        #[cfg(any(test, feature = "testkit"))]
+        {
+            let pause = self
+                .render_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((reached, release)) = pause {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
+                let _ = reached.send(());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test synchronization channel where peer may already have exited"
+                )]
+                let _ = release.await;
+            }
+        }
         let model = state.config.model().await?;
         let shared = SharedInputs::load(state, &model).await?;
         let mut failed = None;
@@ -1833,5 +2003,66 @@ mod tests {
         let _ = p.take_dirty();
         p.finish_render(None);
         assert!(p.idle());
+    }
+
+    /// #144: stopping the publisher on shutdown clears undrainable dirty/retry work, wakes
+    /// activity observers, ignores late triggers, and reports truthful terminal outcomes
+    /// (`Drained` vs `CancelledWithPending`) while preserving live in-flight work boundaries.
+    #[tokio::test]
+    async fn stop_delivers_truthful_terminal_outcome_and_ignores_late_triggers() {
+        // Case 1: clean shutdown while idle reports `Drained`.
+        let clean = Publisher::new(DEBOUNCE);
+        let mut clean_act = clean.activity();
+        assert!(clean.idle());
+        assert_eq!(clean.stop_outcome(), None);
+        clean.stop();
+        clean_act.changed().await.unwrap();
+        assert!(clean.idle());
+        assert!(clean.is_stopped());
+        assert_eq!(clean.stop_outcome(), Some(StopOutcome::Drained));
+        // Late trigger after stop does not re-strand `idle()`.
+        clean.trigger(Some("late-edge"));
+        assert!(clean.idle());
+        assert_eq!(clean.stop_outcome(), Some(StopOutcome::Drained));
+
+        // Case 2: shutdown during retry backoff (failed render re-marked dirty) clears dirty,
+        // wakes waiters, and reports `CancelledWithPending`.
+        let retry = Publisher::new(DEBOUNCE);
+        retry.trigger(Some("bad-edge"));
+        let taken = retry.take_dirty();
+        let only = match taken {
+            Dirty::Some(s) => Some(s),
+            _ => unreachable!(),
+        };
+        retry.finish_render(Some(only));
+        assert!(!retry.idle(), "live retry backoff must remain non-idle");
+        assert_eq!(retry.stop_outcome(), None);
+        let mut retry_act = retry.activity();
+        retry.stop();
+        retry_act.changed().await.unwrap();
+        assert!(retry.idle());
+        assert_eq!(retry.stop_outcome(), Some(StopOutcome::CancelledWithPending));
+        retry.trigger(Some("late-edge"));
+        assert!(retry.idle());
+
+        // Case 3: in-flight render completing cleanly vs failing right as shutdown fires.
+        let ok_inflight = Publisher::new(DEBOUNCE);
+        ok_inflight.trigger(Some("e1"));
+        let _ = ok_inflight.take_dirty();
+        assert!(!ok_inflight.idle());
+        ok_inflight.finish_and_stop(false);
+        assert!(ok_inflight.idle());
+        assert_eq!(ok_inflight.stop_outcome(), Some(StopOutcome::Drained));
+
+        let err_inflight = Publisher::new(DEBOUNCE);
+        err_inflight.trigger(Some("e1"));
+        let _ = err_inflight.take_dirty();
+        assert!(!err_inflight.idle());
+        err_inflight.finish_and_stop(true);
+        assert!(err_inflight.idle());
+        assert_eq!(
+            err_inflight.stop_outcome(),
+            Some(StopOutcome::CancelledWithPending)
+        );
     }
 }

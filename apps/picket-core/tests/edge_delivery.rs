@@ -912,3 +912,236 @@ async fn revoking_a_logged_allow_preserves_its_history() {
     }).await.unwrap();
     c.stop.cancel();
 }
+
+/// #144: cancelling shutdown during the publisher's failed-render retry backoff must wake
+/// `settled`/`is_settled` waiters promptly with a truthful terminal outcome
+/// (`StopOutcome::CancelledWithPending`), while preserving live retry recovery and keeping
+/// `idle() == false` / `stop_outcome() == None` until an in-flight render finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publisher_retry_backoff_shutdown_wakes_waiters_and_preserves_live_retry_and_inflight_boundary() {
+    use picket_core::edges::publish::StopOutcome;
+    use std::time::Duration;
+
+    // Part A: Live retry preserved — a failed render stays non-idle across retry backoff and
+    // publishes once the fault clears.
+    let c_live = common::start_core(plain()).await;
+    common::wait::park_analysis(&c_live).await;
+    common::settled(&c_live).await;
+    c_live
+        .state
+        .edges
+        .publisher
+        .set_retry_backoff(Duration::from_millis(120));
+    c_live
+        .state
+        .db
+        .write(|db| {
+            let tx = db.transaction()?;
+            let edge = serde_json::from_value(json!({
+                "id": "live-retry-edge",
+                "name": "live-retry-edge",
+                "platform": "debian",
+                "key": picket_api::ids::fingerprint_spki(b"live-retry-edge"),
+            }))?;
+            picket_core::config::store::write_edge(&tx, &edge)?;
+            tx.execute(
+                "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
+                 VALUES ('live-retry-edge', 'flush_dns', CAST(x'ff' AS TEXT), ?1)",
+                [picket_core::util::now_ts()],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    c_live
+        .state
+        .edges
+        .publisher
+        .pause_next_render(reached_tx, release_rx);
+    let mut act_a = c_live.state.edges.publisher.activity();
+    c_live.state.edges.publisher.trigger(Some("live-retry-edge"));
+    tokio::time::timeout(Duration::from_secs(10), reached_rx)
+        .await
+        .expect("live retry first render started")
+        .unwrap();
+    act_a.borrow_and_update();
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), act_a.changed())
+        .await
+        .expect("live retry entered backoff after first failed render")
+        .unwrap();
+    assert!(
+        !c_live.state.edges.publisher.idle(),
+        "live retry backoff must remain non-idle"
+    );
+    assert_eq!(c_live.state.edges.publisher.stop_outcome(), None);
+    assert!(c_live.state.edges.publisher.current("live-retry-edge").is_none());
+
+    // Repair the fault; the live retry succeeds and settles cleanly.
+    c_live
+        .state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE edge_requests SET request_id = '0123456789abcdef' WHERE edge_id = 'live-retry-edge'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    common::settled(&c_live).await;
+    assert!(
+        c_live.state.edges.publisher.current("live-retry-edge").is_some(),
+        "live retry recovered and published manifest"
+    );
+    assert_eq!(c_live.state.edges.publisher.stop_outcome(), None);
+    c_live.stop.cancel();
+
+    // Part B: Cancel during a long (60s) retry backoff must wake `is_settled`/`settled` waiters
+    // immediately with truthful `StopOutcome::CancelledWithPending` and ignore late triggers.
+    let c_retry = common::start_core(plain()).await;
+    common::wait::park_analysis(&c_retry).await;
+    common::settled(&c_retry).await;
+    c_retry
+        .state
+        .edges
+        .publisher
+        .set_retry_backoff(Duration::from_secs(60));
+    c_retry
+        .state
+        .db
+        .write(|db| {
+            let tx = db.transaction()?;
+            let edge = serde_json::from_value(json!({
+                "id": "bad-retry-edge",
+                "name": "bad-retry-edge",
+                "platform": "debian",
+                "key": picket_api::ids::fingerprint_spki(b"bad-retry-edge"),
+            }))?;
+            picket_core::config::store::write_edge(&tx, &edge)?;
+            tx.execute(
+                "INSERT INTO edge_requests(edge_id, kind, request_id, requested_at)
+                 VALUES ('bad-retry-edge', 'flush_dns', CAST(x'ff' AS TEXT), ?1)",
+                [picket_core::util::now_ts()],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let (reached_b_tx, reached_b_rx) = tokio::sync::oneshot::channel();
+    let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel();
+    c_retry
+        .state
+        .edges
+        .publisher
+        .pause_next_render(reached_b_tx, release_b_rx);
+    let mut act_b = c_retry.state.edges.publisher.activity();
+    c_retry.state.edges.publisher.trigger(Some("bad-retry-edge"));
+    tokio::time::timeout(Duration::from_secs(10), reached_b_rx)
+        .await
+        .expect("failing render entered render()")
+        .unwrap();
+    act_b.borrow_and_update();
+    release_b_tx.send(()).unwrap();
+    // Wait for `finish_render(Some(only))` to bump activity and enter the 60s retry backoff.
+    tokio::time::timeout(Duration::from_secs(10), act_b.changed())
+        .await
+        .expect("failed render transitioned into retry backoff")
+        .unwrap();
+    assert!(
+        !c_retry.state.edges.publisher.idle(),
+        "in retry backoff before cancel"
+    );
+    assert_eq!(c_retry.state.edges.publisher.stop_outcome(), None);
+    assert!(c_retry.state.edges.publisher.current("bad-retry-edge").is_none());
+
+    // Spawn an active waiter on `is_settled` BEFORE cancelling shutdown.
+    let st_retry = c_retry.state.clone();
+    let waiter = tokio::spawn(async move {
+        common::wait::Signals::of(&st_retry)
+            .until("publisher retry backoff drains on shutdown", || {
+                let s = st_retry.clone();
+                async move { common::wait::is_settled(&s) }
+            })
+            .await;
+    });
+    tokio::task::yield_now().await;
+    c_retry.state.shutdown.cancel();
+
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("shutdown cancel in retry backoff must wake waiter promptly (not hang for 60s)")
+        .unwrap();
+    assert!(c_retry.state.edges.publisher.idle());
+    assert!(c_retry.state.edges.publisher.is_stopped());
+    assert_eq!(
+        c_retry.state.edges.publisher.stop_outcome(),
+        Some(StopOutcome::CancelledWithPending),
+        "truthful terminal outcome distinguishes cancelled retry from clean drain"
+    );
+    assert!(
+        c_retry.state.edges.publisher.current("bad-retry-edge").is_none(),
+        "failed edge remains unpublished"
+    );
+    // Late trigger after stop must not re-strand `idle()` or `is_settled()`.
+    c_retry.state.edges.publisher.trigger(Some("bad-retry-edge"));
+    assert!(c_retry.state.edges.publisher.idle());
+    assert!(common::wait::is_settled(&c_retry.state));
+
+    // Part C: Shutdown/work boundary — cancelling while a render is still in flight keeps
+    // `!idle()` and `stop_outcome() == None` until that render finishes, then reports `Drained`.
+    let c_inflight = common::start_core(plain()).await;
+    common::wait::park_analysis(&c_inflight).await;
+    common::settled(&c_inflight).await;
+    unpublished_edge(&c_inflight).await;
+
+    let (reached_c_tx, reached_c_rx) = tokio::sync::oneshot::channel();
+    let (release_c_tx, release_c_rx) = tokio::sync::oneshot::channel();
+    c_inflight
+        .state
+        .edges
+        .publisher
+        .pause_next_render(reached_c_tx, release_c_rx);
+    c_inflight.state.edges.publisher.trigger(Some("new-edge"));
+    tokio::time::timeout(Duration::from_secs(10), reached_c_rx)
+        .await
+        .expect("in-flight render paused")
+        .unwrap();
+
+    c_inflight.state.shutdown.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !c_inflight.state.edges.publisher.idle(),
+        "publisher must stay non-idle while in-flight render is still executing"
+    );
+    assert_eq!(
+        c_inflight.state.edges.publisher.stop_outcome(),
+        None,
+        "terminal stop_outcome must not be reported before in-flight render finishes"
+    );
+
+    release_c_tx.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        common::wait::Signals::of(&c_inflight.state).until("in-flight render finishes and stops", || {
+            let s = c_inflight.state.clone();
+            async move { common::wait::is_settled(&s) }
+        }),
+    )
+    .await
+    .expect("waiter wakes once in-flight render finishes");
+    assert!(c_inflight.state.edges.publisher.idle());
+    assert_eq!(
+        c_inflight.state.edges.publisher.stop_outcome(),
+        Some(StopOutcome::Drained),
+        "completed in-flight render with no remaining dirty edges reports Drained"
+    );
+    assert!(c_inflight.state.edges.publisher.current("new-edge").is_some());
+}

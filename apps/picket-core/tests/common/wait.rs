@@ -128,7 +128,7 @@ fn gone(r: Result<(), watch::error::RecvError>) {
 pub fn pending(s: &SharedState) -> String {
     let h = s.scheduler.heavy.stats();
     format!(
-        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; feeds submissions idle: {}; dirty bundles {:?} (idle: {}); edge publisher idle: {}",
+        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; feeds submissions idle: {}; dirty bundles {:?} (idle: {}); edge publisher idle: {} (stop_outcome: {:?})",
         s.compiler.pending(),
         h.running,
         s.scheduler.heavy.depth(),
@@ -140,6 +140,7 @@ pub fn pending(s: &SharedState) -> String {
         s.feeds.dirty().pending().keys().collect::<Vec<_>>(),
         s.feeds.dirty().idle(),
         s.edges.publisher.idle(),
+        s.edges.publisher.stop_outcome(),
     )
 }
 
