@@ -149,6 +149,29 @@ describe("Settings → Password", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it.each(["a lost response", "an unexpected HTTP 200"] as const)("checks the replacement session after %s to the password POST", async (failure) => {
+    const user = userEvent.setup();
+    const replacement = { ...SESSION, created_at: "2026-11-24T02:00:00.000000Z" };
+    let applied = false;
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", body: () => applied ? replacement : SESSION },
+      { method: "POST", path: "/account/password", refuses: true, body: () => {
+        applied = true;
+        if (failure === "a lost response") throw new TypeError("connection closed");
+        return reply(200, {});
+      } },
+    ]);
+    const app = renderApp("/settings?tab=password");
+    const form = await fill(user, "the old password", "a new long password");
+    const alert = await within(form).findByRole("alert", undefined, T);
+    expect(alert).toHaveTextContent("Password change unconfirmed");
+    expect(alert).toHaveTextContent(/may or may not have changed/);
+    expect(alert).not.toHaveTextContent("The password was not changed");
+    await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+    await waitFor(() => expect(app.queryClient.getQueryData(qk.session)).toEqual(replacement), T);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+  });
+
   it("shows the session policy refusal and its retry delay on a password change", async () => {
     const user = userEvent.setup();
     mockApi([{

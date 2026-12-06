@@ -1157,7 +1157,8 @@ end.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a time,
   in the order asked, and applies each one's outcome to the page before sending the next, so a
   late answer never overrides a later change (`api/session.ts` `changeCookie`). A password change
-  waits at most 30 s for core's whole answer. Past that its outcome is unknown: the page claims
+  waits at most 30 s for core's whole answer. A timeout, a lost response, or a successful HTTP
+  response other than core's 204 leaves the outcome unknown. The page claims
   neither outcome, sets aside what it knew of the cookie, checks the session, and lets the changes
   queued after it go. A late answer is ignored. After a cookie change made here, a sign-out sent
   before the page's first view of the session since can't be tied to a session, so its Try again

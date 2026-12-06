@@ -23,7 +23,19 @@ const MAX_BYTES = 1024;
 export const passwordChange = { timeoutMs: 30_000 };
 
 const PASSWORD_UNKNOWN =
-  "Core did not answer in time, so the password may or may not have changed. This browser's sign-in is being checked; if it ended, sign in with the password that works.";
+  "The password may or may not have changed. This browser's sign-in is being checked. If it ended, sign in with the password that works.";
+
+async function postPasswordChange(current: string, next: string, signal: AbortSignal): Promise<void> {
+  const sent = client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal });
+  try {
+    await unwrap(sent);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 0) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+    throw error;
+  }
+  // A proxy can return a successful HTTP page without confirming the change. Core confirms with 204.
+  if ((await sent).response.status !== 204) throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+}
 
 /** Core's refusal of a password change in words (POST account/password). */
 export function passwordRefusal(e: unknown): string {
@@ -117,7 +129,7 @@ export function PasswordTab() {
         await sessionState.changeCookie(() => {
           const abort = new AbortController();
           return withDeadline(
-            unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal: abort.signal })),
+            postPasswordChange(current, next, abort.signal),
             passwordChange.timeoutMs,
             () => new OutcomeUnknown(PASSWORD_UNKNOWN),
             () => abort.abort(),
