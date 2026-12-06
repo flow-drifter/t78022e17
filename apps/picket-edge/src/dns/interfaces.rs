@@ -7188,16 +7188,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn blocked_rtnl_syscall_expires_admission_independently_and_discards_late_results() {
+    #[test]
+    fn blocked_socket_open_and_send_cannot_publish_late_dumps() {
         use rtnetlink::packet_core::NLM_F_MULTIPART;
         use std::sync::atomic::AtomicUsize;
 
         let lan4: IpAddr = "192.168.1.1".parse().unwrap();
         let lan6: IpAddr = "fd00::1".parse().unwrap();
-        let stale_ip: IpAddr = "10.77.0.1".parse().unwrap();
-        let new4: IpAddr = "192.168.5.1".parse().unwrap();
-        let new6: IpAddr = "fd00:5::1".parse().unwrap();
 
         let clean_links = |seq: u32| {
             vec![FakeRecv::Datagram(concat_aligned(&[
@@ -7229,7 +7226,7 @@ mod tests {
             ]))]
         };
 
-        // 1. A synchronously blocked RTNL syscall inside `open_socket` or `poll_send_to` that
+        // A synchronously blocked RTNL syscall inside `open_socket` or `poll_send_to` that
         // outlasts Tokio's timeout and then finishes cleanly must still be rejected by
         // `dump_with_timeout`'s elapsed-time check and drop its socket synchronously.
         let live = Arc::new(AtomicUsize::new(0));
@@ -7237,13 +7234,17 @@ mod tests {
             vec![Box::new(clean_links), Box::new(clean_v4), Box::new(clean_v6)],
             Some(Arc::clone(&live)),
         );
-        let err = dump_with_timeout(Duration::from_millis(15), move || {
-            std::thread::sleep(Duration::from_millis(35));
-            Ok(sock_open_block)
-        })
-        .await
-        .err()
-        .expect("late dump after blocked socket open must be rejected");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let err = runtime
+            .block_on(dump_with_timeout(Duration::from_millis(15), move || {
+                std::thread::sleep(Duration::from_millis(35));
+                Ok(sock_open_block)
+            }))
+            .err()
+            .expect("late dump after blocked socket open must be rejected");
         assert!(
             err.to_string().contains("deadline") || err.to_string().contains("timed out"),
             "unexpected error: {err}"
@@ -7262,8 +7263,10 @@ mod tests {
             ],
             Some(Arc::clone(&live)),
         );
-        let err = dump_with_timeout(Duration::from_millis(15), move || Ok(sock_send_block))
-            .await
+        let err = runtime
+            .block_on(dump_with_timeout(Duration::from_millis(15), move || {
+                Ok(sock_send_block)
+            }))
             .err()
             .expect("late dump after blocked RTNL send must be rejected");
         assert!(
@@ -7272,8 +7275,16 @@ mod tests {
         );
         assert!(probe_send.dropped.load(Acquire));
         assert_eq!(live.load(Acquire), 0);
+    }
 
-        // 2. Deterministic manual-clock `Interfaces::run_with` test:
+    #[tokio::test]
+    async fn blocked_rtnl_syscall_expires_admission_independently_and_discards_late_results() {
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let lan6: IpAddr = "fd00::1".parse().unwrap();
+        let stale_ip: IpAddr = "10.77.0.1".parse().unwrap();
+        let new4: IpAddr = "192.168.5.1".parse().unwrap();
+        let new6: IpAddr = "fd00:5::1".parse().unwrap();
+
         // - Admission expires independently at `MAX_MAPPING_AGE` even when no refresh runs.
         // - Admission expires independently at `DUMP_TIMEOUT` while a blocked refresh is still in
         //   flight (even well before `MAX_MAPPING_AGE`).
