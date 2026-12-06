@@ -1907,6 +1907,7 @@ describe("clients and the default profile", () => {
 
   it("uses actual range reachability on the client form for split coverage, narrower fallthrough, and reachable gaps", async () => {
     const user = userEvent.setup();
+    const office = { ...P1, id: "office", name: "Office", admitted_sources: [{ network: "office" }] };
 
     // 1) New /8 -> p1 draft completely covered by two /9 clients admitting everyone must not promise p1 or future naming.
     core([
@@ -1923,7 +1924,8 @@ describe("clients and the default profile", () => {
           next_cursor: null,
         },
       },
-      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, office], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "unavailable" } } },
     ]);
     const v1 = renderApp("/new/client");
     const f1 = await screen.findByRole("form", { name: "New client" }, T);
@@ -1944,6 +1946,9 @@ describe("clients and the default profile", () => {
     );
     expect(impact1()).not.toHaveTextContent("It still applies to a device that matches later");
     expect(impact1()).not.toHaveTextContent("Their queries get the profile p1.");
+    await user.click(within(f1).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Office (office)" }));
+    expect(impact1()).toHaveTextContent("profile office cannot take effect through this entry");
     v1.unmount();
 
     // 2) Narrower fallthrough control (left /9 names-only, right /9 default): cannot name directly, CAN supply p1 by fallthrough.

@@ -652,9 +652,6 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     }
     if (draft.profile) {
       if (namedSlots.length === 0) {
-        if (impact.draftProfileStatus.kind === "unknown") {
-          return `Whether profile ${draft.profile} applies is not known yet (${unknownCauseText(impact.draftProfileStatus.cause)}).${beforeLabel}`;
-        }
         if (impact.draftProfileStatus.kind === "denies_all") {
           return `Profile ${draft.profile} admits no sources, so queries fall through instead of using it.${beforeLabel}`;
         }
@@ -674,6 +671,9 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
             return `More specific entries already handle every address it covers, so profile ${draft.profile} cannot take effect through this entry unless those entries change.${beforeLabel}`;
           }
           return `Profile ${draft.profile} does not admit any reachable address or MAC on this entry, so queries fall through instead of using it.${beforeLabel}`;
+        }
+        if (impact.draftProfileStatus.kind === "unknown") {
+          return `Whether profile ${draft.profile} applies is not known yet (${unknownCauseText(impact.draftProfileStatus.cause)}).${beforeLabel}`;
         }
         if (impact.reachability.profile === "unknown") {
           return coveredForNaming
