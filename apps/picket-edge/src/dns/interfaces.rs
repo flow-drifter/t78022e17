@@ -2,11 +2,20 @@
 //! read unprivileged over rtnetlink: interface index → name (UDP's `IP_PKTINFO` gives the index
 //! a datagram arrived on), and local address → interface (TCP, DoT and DoH match the local
 //! address's interface). Refreshed every 30 s and on demand (rate-limited across both failed and
-//! successful attempts) when a name or address lookup misses. A failed refresh marks the active
-//! enforcement mappings and reported inventory unavailable so interface-restricted listeners fail
-//! closed (and client-interface lookups return `None` to err toward enforcement) until a later
-//! refresh succeeds, while preserving the last-known table for defensive source and self
-//! exclusions (`is_local_broadcast` and `is_local`). On point-to-point links with a distinct peer
+//! successful attempts) when a name or address lookup misses. Both link and address dumps use a
+//! bounded netlink socket ([`StrictSocket`], enforcing a 256 KiB per-datagram cap before copying
+//! via a single pre-allocated sentinel buffer) and fail-closed linear codec
+//! ([`StrictNetlinkCodec`]), monitor the unsolicited channel for buffer overruns (`ENOBUFS` /
+//! `NLMSG_OVERRUN`), request IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) addresses separately so
+//! non-IP address families cannot break decoding, check response flags (`NLM_F_DUMP_INTR`), and
+//! require an explicit successful `NLMSG_DONE`; any receive loss, decode error, interruption or
+//! truncation fails the refresh. A failed refresh marks the active
+//! restricted-listener mappings and reported inventory unavailable so interface-restricted
+//! listeners fail closed until a later clean refresh succeeds, while preserving the last-known
+//! table for defensive source/self exclusions (`is_local_broadcast`, `is_local`) and baseline
+//! known client-interface classification (`interface_for_client`). Callers combining source
+//! validation with interface matching ([`Interfaces::snapshot`]) evaluate both against one
+//! consistent generation. On point-to-point links with a distinct peer
 //! (`IFA_LOCAL != IFA_ADDRESS`), `IFA_LOCAL` is modeled as a host endpoint (`/32` or `/128`) and
 //! the client network is derived from peer `IFA_ADDRESS/prefix` without inventing a local subnet
 //! or reporting the peer as a local address. The local subnets' broadcast addresses, for the UDP
@@ -20,18 +29,29 @@
 //! `hello` and again only when it changed.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use futures_util::TryStreamExt;
-use netlink_packet_route::address::{AddressAttribute, AddressMessage};
-use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkInfo, LinkLayerType};
+use bytes::{BufMut, BytesMut};
+use futures_util::{FutureExt, Stream, StreamExt, ready};
+use netlink_packet_route::address::{AddressAttribute, AddressHeader, AddressMessage};
+use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage};
+use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+use rtnetlink::packet_core::{
+    ErrorMessage, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST, NetlinkBuffer,
+    NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
+};
+use rtnetlink::proto::{NetlinkCodec, NetlinkMessageCodec};
+use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
 use tokio::sync::Notify;
 
 use picket_api::session::{
@@ -76,62 +96,127 @@ fn host_prefix_len(ip: IpAddr) -> u8 {
     }
 }
 
-/// Extracts the local endpoint (with its reported prefix length) and on-link client network from
-/// an rtnetlink address message.
+fn ip_matches_family(ip: IpAddr, family: AddressFamily) -> bool {
+    matches!(
+        (family, ip),
+        (AddressFamily::Inet, IpAddr::V4(_)) | (AddressFamily::Inet6, IpAddr::V6(_))
+    )
+}
+
+/// Validates an rtnetlink address message against the requested `expected_family` and extracts
+/// the local endpoint (with its reported prefix length) and on-link client network.
 ///
-/// For broadcast interfaces, IPv4 carries identical `IFA_LOCAL` and `IFA_ADDRESS` while IPv6
-/// carries only `IFA_ADDRESS`: both the local endpoint and client network use that address and
+/// Rejects replies whose header family, prefix length, or address attributes disagree with
+/// `expected_family` before inserting anything into the table or inventory. For broadcast
+/// interfaces, IPv4 carries identical `IFA_LOCAL` and `IFA_ADDRESS` while IPv6 carries only
+/// `IFA_ADDRESS`: both the local endpoint and client network use that address and
 /// `ifa_prefixlen`. For point-to-point links with a distinct peer (`IFA_LOCAL != IFA_ADDRESS`),
 /// `IFA_LOCAL` is this host's endpoint (modeled as a `/32` or `/128` host so no local subnet is
 /// invented), while `IFA_ADDRESS/ifa_prefixlen` gives the peer/client network without reporting
 /// the peer as a local address.
-fn parse_address(msg: &AddressMessage) -> Option<(IpAddr, u8, Option<ipnet::IpNet>)> {
+fn parse_address_for_family(
+    msg: &AddressMessage,
+    expected_family: AddressFamily,
+) -> anyhow::Result<Option<(IpAddr, u8, Option<ipnet::IpNet>)>> {
+    let max_prefix = match expected_family {
+        AddressFamily::Inet => 32,
+        AddressFamily::Inet6 => 128,
+        other => anyhow::bail!("unsupported requested address family: {other:?}"),
+    };
+    if msg.header.family != expected_family {
+        anyhow::bail!(
+            "address dump expected {expected_family:?}, got {:?}",
+            msg.header.family
+        );
+    }
+    if msg.header.prefix_len > max_prefix {
+        anyhow::bail!(
+            "address message has invalid prefix length {} for {expected_family:?}",
+            msg.header.prefix_len
+        );
+    }
     let mut local = None;
     let mut address = None;
     for attr in &msg.attributes {
         match attr {
-            AddressAttribute::Local(ip) => local = Some(ip.to_canonical()),
-            AddressAttribute::Address(ip) => address = Some(ip.to_canonical()),
+            AddressAttribute::Local(ip) => {
+                if !ip_matches_family(*ip, expected_family) {
+                    anyhow::bail!("IFA_LOCAL {ip} does not match requested family {expected_family:?}");
+                }
+                local = Some(*ip);
+            }
+            AddressAttribute::Address(ip) => {
+                if !ip_matches_family(*ip, expected_family) {
+                    anyhow::bail!("IFA_ADDRESS {ip} does not match requested family {expected_family:?}");
+                }
+                address = Some(*ip);
+            }
+            AddressAttribute::Broadcast(_) if expected_family != AddressFamily::Inet => {
+                anyhow::bail!("IPv4 IFA_BROADCAST attribute in {expected_family:?} address message");
+            }
+            AddressAttribute::Anycast(_) | AddressAttribute::Multicast(_)
+                if expected_family != AddressFamily::Inet6 =>
+            {
+                anyhow::bail!("IPv6 multicast/anycast attribute in {expected_family:?} address message");
+            }
             _ => {}
         }
     }
-    match (local, address) {
-        (Some(local), Some(peer)) if local != peer => Some((
-            local,
-            host_prefix_len(local),
-            ipnet::IpNet::new(peer, msg.header.prefix_len)
+    Ok(match (local, address) {
+        (Some(local), Some(peer)) if local != peer => {
+            let local_canon = local.to_canonical();
+            let net = ipnet::IpNet::new(peer, msg.header.prefix_len)
                 .ok()
-                .map(|n| n.trunc()),
-        )),
-        (Some(ip), _) | (None, Some(ip)) => Some((
-            ip,
-            msg.header.prefix_len,
-            ipnet::IpNet::new(ip, msg.header.prefix_len)
+                .map(|n| n.trunc());
+            Some((local_canon, host_prefix_len(local_canon), net))
+        }
+        (Some(ip), _) | (None, Some(ip)) => {
+            let net = ipnet::IpNet::new(ip, msg.header.prefix_len)
                 .ok()
-                .map(|n| n.trunc()),
-        )),
+                .map(|n| n.trunc());
+            let canon = ip.to_canonical();
+            let prefix = if canon == ip {
+                msg.header.prefix_len
+            } else {
+                host_prefix_len(canon)
+            };
+            Some((canon, prefix, net))
+        }
         (None, None) => None,
-    }
+    })
 }
 
-fn record_address(t: &mut Table, held: &mut Vec<(IpAddr, u8, u32)>, msg: &AddressMessage) {
-    let Some((local, local_prefix_len, client_net)) = parse_address(msg) else {
-        return;
-    };
-    let index = msg.header.index;
-    t.addrs.insert(local, index);
-    held.push((local, local_prefix_len, index));
-    if let Some(net) = client_net
-        && t.nets.len() < MAX_ENTRIES
-    {
-        t.nets.push((net, index));
-    }
-}
-
-struct Snapshot {
+struct Dump {
     table: Table,
     links: Vec<Link>,
     addrs: Vec<(IpAddr, u8, u32)>,
+    truncated: bool,
+}
+
+/// A point-in-time snapshot of [`Interfaces`] state so a single admission decision (such as UDP
+/// source validation plus arrival-interface lookup) observes one consistent generation.
+pub struct Snapshot(arc_swap::Guard<Arc<State>>);
+
+impl Snapshot {
+    /// True when this snapshot reflects a current successful refresh.
+    pub fn available(&self) -> bool {
+        self.0.available
+    }
+
+    /// True when `ip` is the directed broadcast address of an IPv4 subnet in this snapshot's
+    /// table (preserving last-known broadcasts across refresh failures).
+    pub fn is_local_broadcast(&self, ip: Ipv4Addr) -> bool {
+        self.0.table.broadcasts.contains(&ip)
+    }
+
+    /// The name of interface `index` when this snapshot has current usable mappings, or `None`
+    /// if unknown or unavailable.
+    pub fn name_of(&self, index: u32) -> Option<Arc<str>> {
+        self.0
+            .available
+            .then(|| self.0.table.names.get(&index).cloned())
+            .flatten()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -277,8 +362,18 @@ impl Interfaces {
     }
 
     #[cfg(test)]
-    fn with_manual_clock() -> Arc<Self> {
+    pub(crate) fn with_manual_clock() -> Arc<Self> {
         Self::with_clock(Monotonic::Manual(AtomicU64::new(0)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&self, delta: Duration) {
+        self.clock.advance(delta);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.refresh_now.notified()
     }
 
     /// The inventory to report (#125), if the tables were read (or a read was tried) yet.
@@ -335,11 +430,11 @@ impl Interfaces {
         }));
     }
 
-    /// Records a failed refresh: marks current enforcement mappings unavailable so
-    /// interface-restricted listeners fail closed, marks the reported inventory unavailable,
-    /// preserves the last-known table for defensive source/self exclusions (`is_local_broadcast`,
-    /// `is_local`), and advances the attempt timestamp without resetting the age of the last
-    /// successful read.
+    /// Records a failed refresh: marks restricted-listener mappings and the reported inventory
+    /// unavailable so interface-restricted listeners fail closed, preserves the last-known table
+    /// for defensive source/self exclusions (`is_local_broadcast`, `is_local`) and baseline known
+    /// client-interface classification (`interface_for_client`), and advances the attempt
+    /// timestamp without resetting the age of the last successful read.
     pub fn mark_unavailable(&self) {
         let now = self.clock.elapsed_ms();
         self.last_attempt_ms.store(now, Release);
@@ -356,15 +451,22 @@ impl Interfaces {
         self.set_inventory(None);
     }
 
-    fn apply_refresh(&self, snapshot: Snapshot) {
+    fn apply_refresh(&self, dump: Dump) {
         let now = self.clock.elapsed_ms();
         self.last_success_ms.store(now, Release);
         self.last_attempt_ms.store(now, Release);
-        self.set_inventory(Some(inventory(&snapshot.links, &snapshot.addrs)));
+        let (items, inv_truncated) = inventory(&dump.links, &dump.addrs);
+        self.set_inventory(Some((items, inv_truncated || dump.truncated)));
         self.state.store(Arc::new(State {
             available: true,
-            table: Arc::new(snapshot.table.with_broadcasts()),
+            table: Arc::new(dump.table.with_broadcasts()),
         }));
+    }
+
+    /// Captures one consistent point-in-time snapshot of the interface state for multi-step
+    /// admission checks (such as UDP source validation plus arrival-interface lookup).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(self.state.load())
     }
 
     pub fn available(&self) -> bool {
@@ -400,17 +502,20 @@ impl Interfaces {
         true
     }
 
-    /// The name of interface `index`, or `None` when unknown or after a failed refresh.
-    pub fn name_of(&self, index: u32) -> Option<Arc<str>> {
-        let st = self.state.load();
-        let r = st
-            .available
-            .then(|| st.table.names.get(&index).cloned())
-            .flatten();
+    /// The name of interface `index` within a pre-captured `snapshot`, requesting a rate-limited
+    /// on-demand refresh on `self` when the index is unknown or `snapshot` is unavailable.
+    pub fn name_of_in(&self, snapshot: &Snapshot, index: u32) -> Option<Arc<str>> {
+        let r = snapshot.name_of(index);
         if r.is_none() {
             self.ask_refresh();
         }
         r
+    }
+
+    /// The name of interface `index`, or `None` when unknown or after a failed refresh.
+    pub fn name_of(&self, index: u32) -> Option<Arc<str>> {
+        let snap = self.snapshot();
+        self.name_of_in(&snap, index)
     }
 
     /// True when `ip` is one of the edge's own addresses. Preserves last-known local addresses
@@ -422,12 +527,12 @@ impl Interfaces {
     }
 
     /// The interface a client address is on: the most specific local network holding it. `None`
-    /// for an address beyond another hop (or when current interface mappings are unavailable).
+    /// for an address beyond another hop (or before the first successful read). Preserves the
+    /// last-known table across a failed refresh so firewall confirmation retains baseline known
+    /// interface classification (including non-enforcing interfaces) without weakening the
+    /// unknown-client fallback.
     pub fn interface_for_client(&self, ip: IpAddr) -> Option<Arc<str>> {
         let st = self.state.load();
-        if !st.available {
-            return None;
-        }
         let ip = ip.to_canonical();
         st.table
             .nets
@@ -444,7 +549,7 @@ impl Interfaces {
     /// until a fresh read replaces them. A subnet added since the last read counts from the next
     /// one, within 30 s (this lookup doesn't ask for a refresh).
     pub fn is_local_broadcast(&self, ip: Ipv4Addr) -> bool {
-        self.state.load().table.broadcasts.contains(&ip)
+        self.snapshot().is_local_broadcast(ip)
     }
 
     /// The interface a local address is configured on, or `None` when unknown or after a failed
@@ -479,7 +584,7 @@ impl Interfaces {
     ) -> anyhow::Result<()>
     where
         F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<Snapshot>>,
+        Fut: std::future::Future<Output = anyhow::Result<Dump>>,
         W: FnMut() -> Wait,
         Wait: std::future::Future<Output = ()>,
     {
@@ -496,13 +601,14 @@ impl Interfaces {
             let clear = ClearRefreshing(&self.refreshing);
             self.last_attempt_ms.store(self.clock.elapsed_ms(), Release);
             match fetch().await {
-                Ok(snapshot) => {
-                    self.apply_refresh(snapshot);
+                Ok(dump) => {
+                    self.apply_refresh(dump);
                     warned = false;
                 }
                 Err(e) => {
-                    // Mark both the enforcement table and the reported inventory unavailable:
-                    // restricted listeners fail closed and core must not show stale data as current.
+                    // Mark both the restricted-listener mappings and the reported inventory
+                    // unavailable: restricted listeners fail closed and core must not show stale
+                    // data as current.
                     self.mark_unavailable();
                     if !warned {
                         tracing::warn!(
@@ -531,8 +637,514 @@ impl Interfaces {
     }
 }
 
-async fn dump_kernel() -> anyhow::Result<Snapshot> {
-    let (conn, handle, _) = rtnetlink::new_connection()?;
+/// Upper bound on one rtnetlink datagram accepted by [`StrictSocket`]. Kernel dump skbs are at
+/// most 32 KiB (or one page on large-page hosts); 256 KiB leaves headroom while keeping receive
+/// memory strictly bounded.
+const MAX_DATAGRAM_BYTES: usize = 256 * 1024;
+
+fn check_recv_len(received: usize, capacity: usize) -> io::Result<()> {
+    if received > capacity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("netlink datagram truncated or oversized ({received} > {capacity} bytes)"),
+        ));
+    }
+    Ok(())
+}
+
+/// An async netlink socket wrapper that receives into a single pre-allocated `max_datagram + 1`
+/// byte scratch buffer, enforcing the datagram size cap before copying into the caller's buffer
+/// and detecting any datagram larger than `max_datagram` via the extra sentinel byte without
+/// `MSG_PEEK` over-allocation or silent fixed-buffer truncation.
+struct BoundedSocket<S> {
+    inner: S,
+    max_datagram: usize,
+    recv_buf: std::sync::Mutex<Vec<u8>>,
+}
+
+impl<S> BoundedSocket<S> {
+    fn with_limit(inner: S, max_datagram: usize) -> Self {
+        Self {
+            inner,
+            max_datagram,
+            recv_buf: std::sync::Mutex::new(Vec::with_capacity(max_datagram.saturating_add(1))),
+        }
+    }
+
+    fn receive_with<B, R>(
+        &self,
+        buf: &mut B,
+        recv: impl FnOnce(&S, &mut bytes::buf::Limit<&mut Vec<u8>>) -> Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>>
+    where
+        B: BufMut,
+    {
+        let max_allowed = self.max_datagram.min(buf.remaining_mut());
+        let probe_cap = max_allowed
+            .saturating_add(1)
+            .min(self.max_datagram.saturating_add(1));
+        let mut scratch = self
+            .recv_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.clear();
+        let mut bounded = (&mut *scratch).limit(probe_cap);
+        let res = ready!(recv(&self.inner, &mut bounded))?;
+        let n = scratch.len();
+        let ok = check_recv_len(n, max_allowed);
+        if ok.is_ok() {
+            buf.put_slice(&scratch);
+        }
+        scratch.clear();
+        ok?;
+        Poll::Ready(Ok(res))
+    }
+}
+
+type StrictSocket = BoundedSocket<TokioSocket>;
+
+impl<S: AsyncSocket> AsyncSocket for BoundedSocket<S> {
+    fn socket_ref(&self) -> &Socket {
+        self.inner.socket_ref()
+    }
+
+    fn socket_mut(&mut self) -> &mut Socket {
+        self.inner.socket_mut()
+    }
+
+    fn new(protocol: isize) -> io::Result<Self> {
+        S::new(protocol).map(|inner| Self::with_limit(inner, MAX_DATAGRAM_BYTES))
+    }
+
+    fn poll_send(&self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        self.inner.poll_send(cx, buf)
+    }
+
+    fn poll_send_to(&self, cx: &mut Context<'_>, buf: &[u8], addr: &SocketAddr) -> Poll<io::Result<usize>> {
+        self.inner.poll_send_to(cx, buf, addr)
+    }
+
+    fn poll_recv<B>(&self, cx: &mut Context<'_>, buf: &mut B) -> Poll<io::Result<()>>
+    where
+        B: BufMut,
+    {
+        self.receive_with(buf, |inner, bounded| inner.poll_recv(cx, bounded))
+    }
+
+    fn poll_recv_from<B>(&self, cx: &mut Context<'_>, buf: &mut B) -> Poll<io::Result<SocketAddr>>
+    where
+        B: BufMut,
+    {
+        self.receive_with(buf, |inner, bounded| inner.poll_recv_from(cx, bounded))
+    }
+
+    fn poll_recv_from_full(&self, cx: &mut Context<'_>) -> Poll<io::Result<(Vec<u8>, SocketAddr)>> {
+        let mut out = Vec::new();
+        let addr = ready!(self.poll_recv_from(cx, &mut out))?;
+        Poll::Ready(Ok((out, addr)))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_MESSAGE_STEP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn align4(len: usize) -> Option<usize> {
+    len.checked_add(3).map(|n| n & !3)
+}
+
+/// Validates framing of one netlink message at the start of `buf`, returning `(nlmsg_len, step)`
+/// where `step` is the 4-byte aligned stride to the next message (or `nlmsg_len` if it ends the
+/// datagram without padding).
+fn next_message_step(buf: &[u8]) -> io::Result<(usize, usize)> {
+    #[cfg(test)]
+    NEXT_MESSAGE_STEP_CALLS.with(|c| c.set(c.get() + 1));
+
+    let nb = NetlinkBuffer::new_checked(buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let len = usize::try_from(nb.length())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "netlink length overflow"))?;
+    let step = if len == buf.len() {
+        len
+    } else {
+        let aligned = align4(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "netlink alignment overflow"))?;
+        if aligned > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("truncated netlink alignment padding ({aligned} > {})", buf.len()),
+            ));
+        }
+        aligned
+    };
+    Ok((len, step))
+}
+
+/// Fail-closed [`NetlinkMessageCodec`] that propagates every framing, truncation, and
+/// deserialization error instead of dropping bad datagrams or skipping corrupt messages like
+/// `netlink_proto::NetlinkCodec`.
+///
+/// Validates one message per call (`O(1)` per message, `O(M)` per datagram). Because both
+/// `NLMSG_DONE` and `NLMSG_ERROR` terminate a request (and an unsupported-family `NLMSG_ERROR`
+/// can be accepted as a clean omission), any bytes trailing after either terminal message in the
+/// same datagram are checked once before emitting it: only trailing `NLMSG_NOOP` messages are
+/// permitted; trailing truncation, corrupt payloads, or unexpected messages fail closed.
+struct StrictNetlinkCodec;
+
+impl NetlinkMessageCodec for StrictNetlinkCodec {
+    fn decode<T>(src: &mut BytesMut) -> io::Result<Option<NetlinkMessage<T>>>
+    where
+        T: NetlinkDeserializable + Debug,
+    {
+        if src.is_empty() {
+            return Ok(None);
+        }
+        let (len, step) = next_message_step(src.as_ref())?;
+        let frame = src.split_to(step);
+        let msg = NetlinkMessage::<T>::deserialize(&frame[..len])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if matches!(msg.payload, NetlinkPayload::Done(_) | NetlinkPayload::Error(_)) && !src.is_empty() {
+            let mut rest = src.as_ref();
+            while !rest.is_empty() {
+                let (rlen, rstep) = next_message_step(rest)?;
+                let trailing = NetlinkMessage::<T>::deserialize(&rest[..rlen])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if !matches!(trailing.payload, NetlinkPayload::Noop) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected trailing netlink message after terminal reply",
+                    ));
+                }
+                rest = &rest[rstep..];
+            }
+        }
+        Ok(Some(msg))
+    }
+
+    fn encode<T>(msg: NetlinkMessage<T>, buf: &mut BytesMut) -> io::Result<()>
+    where
+        T: NetlinkSerializable + Debug,
+    {
+        NetlinkCodec::encode(msg, buf)
+    }
+}
+
+const NETLINK_HEADER_LEN: usize = 16;
+/// `RTM_GETADDR` (linux/rtnetlink.h): echoed in `nlmsgerr.msg.nlmsg_type` when the kernel rejects
+/// an unsupported address-family dump request.
+const RTM_GETADDR: u16 = 22;
+
+fn dump_request(msg: RouteNetlinkMessage) -> NetlinkMessage<RouteNetlinkMessage> {
+    let mut req = NetlinkMessage::from(msg);
+    req.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req
+}
+
+fn address_dump_request(family: AddressFamily) -> NetlinkMessage<RouteNetlinkMessage> {
+    let mut msg = AddressMessage::default();
+    msg.header.family = family;
+    dump_request(RouteNetlinkMessage::GetAddress(msg))
+}
+
+/// Returns `true` only when `err` is an `-EAFNOSUPPORT` or `-EOPNOTSUPP` `nlmsgerr` whose echoed
+/// request header identifies our matching `RTM_GETADDR` dump request (and, when not `NLM_F_CAPPED`,
+/// whose echoed `ifaddrmsg` header matches `expected_family`).
+fn is_matching_unsupported_family_error(
+    outer: &NetlinkHeader,
+    err: &ErrorMessage,
+    expected_family: AddressFamily,
+) -> bool {
+    let unsupported_errno = err.code.and_then(|c| c.get().checked_neg()).is_some_and(|errno| {
+        errno == rustix::io::Errno::AFNOSUPPORT.raw_os_error()
+            || errno == rustix::io::Errno::OPNOTSUPP.raw_os_error()
+    });
+    if !unsupported_errno || outer.sequence_number == 0 || err.header.len() < NETLINK_HEADER_LEN {
+        return false;
+    }
+    let echoed = NetlinkBuffer::new(&err.header[..NETLINK_HEADER_LEN]);
+    let Ok(echoed_len) = usize::try_from(echoed.length()) else {
+        return false;
+    };
+    if echoed_len < NETLINK_HEADER_LEN
+        || echoed.message_type() != RTM_GETADDR
+        || echoed.sequence_number() != outer.sequence_number
+        || echoed.flags() & (NLM_F_REQUEST | NLM_F_DUMP) != (NLM_F_REQUEST | NLM_F_DUMP)
+    {
+        return false;
+    }
+    if outer.flags & NLM_F_CAPPED != 0 {
+        return true;
+    }
+    if echoed_len > err.header.len() {
+        return false;
+    }
+    AddressHeader::parse(&err.header[NETLINK_HEADER_LEN..echoed_len])
+        .is_ok_and(|hdr| hdr.family == expected_family)
+}
+
+struct LinkCollector<'a> {
+    table: &'a mut Table,
+    found: &'a mut Vec<Link>,
+    seen: HashSet<u32>,
+    truncated: bool,
+}
+
+impl LinkCollector<'_> {
+    fn record(&mut self, l: &LinkMessage) {
+        let mut name = None;
+        let mut mac = None;
+        let mut kind = None;
+        for a in &l.attributes {
+            match a {
+                LinkAttribute::IfName(n) => name = Some(n.clone()),
+                LinkAttribute::Address(b) => mac = mac_text(b),
+                LinkAttribute::LinkInfo(infos) => {
+                    kind = infos.iter().find_map(|i| match i {
+                        LinkInfo::Kind(k) => Some(k.to_string()),
+                        _ => None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let Some(name) = name else { return };
+        let index = l.header.index;
+        if self.table.names.contains_key(&index) || self.table.names.len() < MAX_ENTRIES {
+            self.table.names.insert(index, name.as_str().into());
+        }
+        if !self.seen.contains(&index) {
+            if self.found.len() < MAX_ENTRIES {
+                self.seen.insert(index);
+                let flags = l.header.flags;
+                self.found.push(Link {
+                    index,
+                    up: flags.contains(LinkFlags::Up),
+                    carrier: flags.contains(LinkFlags::LowerUp),
+                    kind: kind.unwrap_or_else(|| {
+                        if flags.contains(LinkFlags::Loopback) {
+                            "loopback".into()
+                        } else if l.header.link_layer_type == LinkLayerType::Ether {
+                            "ethernet".into()
+                        } else {
+                            "other".into()
+                        }
+                    }),
+                    mac,
+                    name,
+                });
+            } else {
+                self.truncated = true;
+            }
+        }
+    }
+}
+
+struct AddrCollector<'a> {
+    table: &'a mut Table,
+    held: &'a mut Vec<(IpAddr, u8, u32)>,
+    seen_held: HashSet<(IpAddr, u8, u32)>,
+    seen_nets: HashSet<(ipnet::IpNet, u32)>,
+    truncated: bool,
+}
+
+impl AddrCollector<'_> {
+    fn record(&mut self, msg: &AddressMessage, expected_family: AddressFamily) -> anyhow::Result<()> {
+        let Some((local, local_prefix_len, client_net)) = parse_address_for_family(msg, expected_family)?
+        else {
+            return Ok(());
+        };
+        let index = msg.header.index;
+        if self.table.addrs.contains_key(&local) || self.table.addrs.len() < MAX_ENTRIES {
+            self.table.addrs.insert(local, index);
+        }
+        let inv_entry = (local, local_prefix_len, index);
+        if !self.seen_held.contains(&inv_entry) {
+            if self.held.len() < MAX_ENTRIES {
+                self.seen_held.insert(inv_entry);
+                self.held.push(inv_entry);
+            } else {
+                self.truncated = true;
+            }
+        }
+        if let Some(net) = client_net {
+            let net_entry = (net, index);
+            if !self.seen_nets.contains(&net_entry) && self.table.nets.len() < MAX_ENTRIES {
+                self.seen_nets.insert(net_entry);
+                self.table.nets.push(net_entry);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_unsolicited(
+    item: Option<(NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
+    what: &str,
+) -> anyhow::Result<()> {
+    match item {
+        Some((msg, _)) => match msg.payload {
+            NetlinkPayload::Overrun(_) => {
+                anyhow::bail!("{what} dump lost netlink messages (ENOBUFS / NLMSG_OVERRUN)");
+            }
+            NetlinkPayload::Error(err) => {
+                anyhow::bail!("{what} dump received unsolicited netlink error: {err}");
+            }
+            NetlinkPayload::Noop => Ok(()),
+            other => {
+                anyhow::bail!("{what} dump received unexpected unsolicited message: {other:?}");
+            }
+        },
+        None => anyhow::bail!("{what} netlink connection closed unexpectedly"),
+    }
+}
+
+fn drain_unsolicited<U>(unsolicited: &mut U, what: &str) -> anyhow::Result<()>
+where
+    U: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+{
+    while let Some(item) = unsolicited.next().now_or_never() {
+        check_unsolicited(item, what)?;
+    }
+    Ok(())
+}
+
+enum DumpOutcome {
+    Completed,
+    UnsupportedFamily,
+}
+
+/// Drains one rtnetlink multipart dump response stream, monitoring the unsolicited channel for
+/// receive overruns (`ENOBUFS`) or connection closure, checking header flags on every message,
+/// and requiring an explicit successful `NLMSG_DONE` terminator.
+async fn collect_dump<S, U>(
+    stream: S,
+    unsolicited: &mut U,
+    what: &str,
+    unsupported_family: Option<AddressFamily>,
+    mut on_inner: impl FnMut(RouteNetlinkMessage) -> anyhow::Result<()>,
+) -> anyhow::Result<DumpOutcome>
+where
+    S: Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
+    U: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+{
+    tokio::pin!(stream);
+    let mut done_ok = false;
+    let mut saw_inner = false;
+    loop {
+        let next = tokio::select! {
+            biased;
+            u = unsolicited.next() => {
+                check_unsolicited(u, what)?;
+                continue;
+            }
+            m = stream.next() => m,
+        };
+        let Some(NetlinkMessage { header, payload, .. }) = next else {
+            break;
+        };
+        if header.flags & NLM_F_DUMP_INTR != 0 {
+            anyhow::bail!("{what} dump interrupted by concurrent kernel change (NLM_F_DUMP_INTR)");
+        }
+        match payload {
+            NetlinkPayload::InnerMessage(inner) => {
+                saw_inner = true;
+                on_inner(inner)?;
+            }
+            NetlinkPayload::Done(done) => {
+                drain_unsolicited(unsolicited, what)?;
+                if done.code != 0 {
+                    anyhow::bail!("{what} dump failed on NLMSG_DONE (code {})", done.code);
+                }
+                done_ok = true;
+                break;
+            }
+            NetlinkPayload::Error(err) => {
+                if let Some(expected_family) = unsupported_family
+                    && !saw_inner
+                    && is_matching_unsupported_family_error(&header, &err, expected_family)
+                {
+                    drain_unsolicited(unsolicited, what)?;
+                    return Ok(DumpOutcome::UnsupportedFamily);
+                }
+                anyhow::bail!("{what} dump returned netlink error: {err}");
+            }
+            NetlinkPayload::Overrun(_) => {
+                anyhow::bail!("{what} dump overrun (NLMSG_OVERRUN)");
+            }
+            NetlinkPayload::Noop => {}
+            other => {
+                anyhow::bail!("{what} dump returned unexpected netlink payload: {other:?}");
+            }
+        }
+    }
+    drain_unsolicited(unsolicited, what)?;
+    if !done_ok {
+        anyhow::bail!("{what} dump ended without NLMSG_DONE");
+    }
+    Ok(DumpOutcome::Completed)
+}
+
+async fn collect_links<S, U>(
+    stream: S,
+    unsolicited: &mut U,
+    t: &mut Table,
+    found: &mut Vec<Link>,
+) -> anyhow::Result<bool>
+where
+    S: Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
+    U: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+{
+    let mut collector = LinkCollector {
+        table: t,
+        found,
+        seen: HashSet::new(),
+        truncated: false,
+    };
+    collect_dump(stream, unsolicited, "link", None, |inner| match inner {
+        RouteNetlinkMessage::NewLink(l) => {
+            collector.record(&l);
+            Ok(())
+        }
+        other => anyhow::bail!("link dump returned unexpected message: {other:?}"),
+    })
+    .await?;
+    Ok(collector.truncated)
+}
+
+async fn collect_address_family<S, U>(
+    stream: S,
+    unsolicited: &mut U,
+    what: &str,
+    expected_family: AddressFamily,
+    collector: &mut AddrCollector<'_>,
+) -> anyhow::Result<DumpOutcome>
+where
+    S: Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
+    U: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
+{
+    collect_dump(
+        stream,
+        unsolicited,
+        what,
+        Some(expected_family),
+        |inner| match inner {
+            RouteNetlinkMessage::NewAddress(a) => collector.record(&a, expected_family),
+            other => anyhow::bail!("{what} dump returned unexpected message: {other:?}"),
+        },
+    )
+    .await
+}
+
+async fn dump_on_socket<S>(socket: S) -> anyhow::Result<Dump>
+where
+    S: AsyncSocket + Send + 'static,
+{
+    let (mut conn, handle, mut unsolicited) =
+        rtnetlink::proto::from_socket_with_codec::<RouteNetlinkMessage, S, StrictNetlinkCodec>(socket);
+    // Forward NLMSG_DONE so we can inspect its NLM_F_DUMP_INTR flag, error code, and explicit
+    // dump completion on link and address dumps.
+    conn.set_forward_done(true);
     let task = tokio::spawn(conn);
     struct Abort(tokio::task::JoinHandle<()>);
     impl Drop for Abort {
@@ -541,69 +1153,59 @@ async fn dump_kernel() -> anyhow::Result<Snapshot> {
         }
     }
     let _g = Abort(task);
+    let kernel = SocketAddr::new(0, 0);
     let mut t = Table::default();
     // For the inventory: the links, and each address with its prefix length and interface.
     let mut found: Vec<Link> = Vec::new();
     let mut held: Vec<(IpAddr, u8, u32)> = Vec::new();
-    let fut = async {
-        let mut links = handle.link().get().execute();
-        while let Some(l) = links.try_next().await? {
-            if t.names.len() >= MAX_ENTRIES {
-                break;
+    // Drain each dump completely to NLMSG_DONE before issuing the next on the same netlink
+    // socket (Linux allows one active dump per socket). Request IPv4 and IPv6 addresses
+    // separately rather than AF_UNSPEC so valid non-IP family records (which the pinned route
+    // decoder cannot parse) never break address refreshes; share one collector/cap across both.
+    let links = handle.request(
+        dump_request(RouteNetlinkMessage::GetLink(LinkMessage::default())),
+        kernel,
+    )?;
+    let links_truncated = collect_links(links, &mut unsolicited, &mut t, &mut found).await?;
+    let addrs_truncated = {
+        let mut collector = AddrCollector {
+            table: &mut t,
+            held: &mut held,
+            seen_held: HashSet::new(),
+            seen_nets: HashSet::new(),
+            truncated: false,
+        };
+        let mut supported_families = 0usize;
+        for (family, what) in [
+            (AddressFamily::Inet, "IPv4 address"),
+            (AddressFamily::Inet6, "IPv6 address"),
+        ] {
+            let addrs = handle.request(address_dump_request(family), kernel)?;
+            if matches!(
+                collect_address_family(addrs, &mut unsolicited, what, family, &mut collector).await?,
+                DumpOutcome::Completed
+            ) {
+                supported_families += 1;
             }
-            let mut name = None;
-            let mut mac = None;
-            let mut kind = None;
-            for a in &l.attributes {
-                match a {
-                    LinkAttribute::IfName(n) => name = Some(n.clone()),
-                    LinkAttribute::Address(b) => mac = mac_text(b),
-                    LinkAttribute::LinkInfo(infos) => {
-                        kind = infos.iter().find_map(|i| match i {
-                            LinkInfo::Kind(k) => Some(k.to_string()),
-                            _ => None,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            let Some(name) = name else { continue };
-            t.names.insert(l.header.index, name.as_str().into());
-            let flags = l.header.flags;
-            found.push(Link {
-                index: l.header.index,
-                up: flags.contains(LinkFlags::Up),
-                carrier: flags.contains(LinkFlags::LowerUp),
-                kind: kind.unwrap_or_else(|| {
-                    if flags.contains(LinkFlags::Loopback) {
-                        "loopback".into()
-                    } else if l.header.link_layer_type == LinkLayerType::Ether {
-                        "ethernet".into()
-                    } else {
-                        "other".into()
-                    }
-                }),
-                mac,
-                name,
-            });
         }
-        let mut addrs = handle.address().get().execute();
-        while let Some(a) = addrs.try_next().await? {
-            if t.addrs.len() >= MAX_ENTRIES {
-                break;
-            }
-            record_address(&mut t, &mut held, &a);
+        if supported_families == 0 {
+            anyhow::bail!("kernel rejected both IPv4 and IPv6 address dumps as unsupported");
         }
-        Ok::<_, anyhow::Error>(())
+        collector.truncated
     };
-    tokio::time::timeout(DUMP_TIMEOUT, fut)
-        .await
-        .map_err(|_| anyhow::anyhow!("interface dump timed out"))??;
-    Ok(Snapshot {
+    Ok(Dump {
         table: t,
         links: found,
         addrs: held,
+        truncated: links_truncated || addrs_truncated,
     })
+}
+
+async fn dump_kernel() -> anyhow::Result<Dump> {
+    let socket = StrictSocket::new(NETLINK_ROUTE)?;
+    tokio::time::timeout(DUMP_TIMEOUT, dump_on_socket(socket))
+        .await
+        .map_err(|_| anyhow::anyhow!("interface dump timed out"))?
 }
 
 #[cfg(test)]
@@ -716,11 +1318,24 @@ mod tests {
         let mut msg = AddressMessage::default();
         msg.header.index = index;
         msg.header.prefix_len = prefix_len;
+        for attr in &attributes {
+            match attr {
+                AddressAttribute::Address(IpAddr::V4(_)) | AddressAttribute::Local(IpAddr::V4(_)) => {
+                    msg.header.family = netlink_packet_route::AddressFamily::Inet;
+                    break;
+                }
+                AddressAttribute::Address(IpAddr::V6(_)) | AddressAttribute::Local(IpAddr::V6(_)) => {
+                    msg.header.family = netlink_packet_route::AddressFamily::Inet6;
+                    break;
+                }
+                _ => {}
+            }
+        }
         msg.attributes = attributes;
         msg
     }
 
-    fn snapshot_for(links: Vec<Link>, addrs: Vec<(IpAddr, u8, u32)>) -> Snapshot {
+    fn dump_for(links: Vec<Link>, addrs: Vec<(IpAddr, u8, u32)>) -> Dump {
         let mut table = Table::default();
         for l in &links {
             table.names.insert(l.index, l.name.as_str().into());
@@ -731,7 +1346,12 @@ mod tests {
                 table.nets.push((n.trunc(), index));
             }
         }
-        Snapshot { table, links, addrs }
+        Dump {
+            table,
+            links,
+            addrs,
+            truncated: false,
+        }
     }
 
     #[test]
@@ -792,11 +1412,23 @@ mod tests {
             // Normal IPv6 carries only IFA_ADDRESS.
             addr_msg(2, 64, vec![AddressAttribute::Address(lan6)]),
             // Non-address metadata only: ignored.
-            addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]),
+            {
+                let mut m = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
+                m.header.family = AddressFamily::Inet;
+                m
+            },
         ];
+        let mut collector = AddrCollector {
+            table: &mut t,
+            held: &mut held,
+            seen_held: HashSet::new(),
+            seen_nets: HashSet::new(),
+            truncated: false,
+        };
         for msg in &messages {
-            record_address(&mut t, &mut held, msg);
+            collector.record(msg, msg.header.family).unwrap();
         }
+        assert!(!collector.truncated);
 
         // Each address message contributes one inventory entry and one client network.
         assert_eq!(t.nets.len(), 5);
@@ -887,7 +1519,7 @@ mod tests {
 
         let ifs = Interfaces::with_manual_clock();
         let results = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-            Ok(snapshot_for(
+            Ok(dump_for(
                 vec![link(2, "br0"), link(3, "wg0")],
                 vec![
                     ("192.168.1.1".parse().unwrap(), 24, 2),
@@ -895,7 +1527,7 @@ mod tests {
                 ],
             )),
             Err(anyhow::anyhow!("rtnetlink unavailable")),
-            Ok(snapshot_for(
+            Ok(dump_for(
                 vec![link(2, "wan0"), link(5, "br0")],
                 vec![
                     ("203.0.113.1".parse().unwrap(), 24, 2),
@@ -941,15 +1573,21 @@ mod tests {
         assert!(first_report.available);
         assert_eq!(ifs.generation(), 1);
 
-        // Next periodic refresh fails: current enforcement mappings fail closed and the inventory
-        // is marked unavailable, while last-known own IPs and directed broadcasts remain excluded.
+        // Next periodic refresh fails: restricted-listener mappings fail closed and the inventory
+        // is marked unavailable, while last-known own IPs, directed broadcasts, and baseline
+        // client-interface classification are preserved (and unknown clients stay `None`).
         ifs.clock.advance(REFRESH);
         periodic.notify_one();
         done_rx.recv().await.unwrap();
         assert!(!ifs.available());
         assert_eq!(ifs.name_of(2), None);
         assert_eq!(ifs.interface_of(old_own), None);
-        assert_eq!(ifs.interface_for_client(client_old), None);
+        assert_eq!(ifs.interface_for_client(client_old).as_deref(), Some("br0"));
+        assert_eq!(
+            ifs.interface_for_client("10.10.0.20".parse().unwrap()).as_deref(),
+            Some("wg0")
+        );
+        assert_eq!(ifs.interface_for_client("10.9.9.9".parse().unwrap()), None);
         assert!(ifs.is_local(old_own));
         assert!(ifs.is_local("10.10.0.1".parse().unwrap()));
         assert!(ifs.is_local("127.0.0.1".parse().unwrap()));
@@ -1000,13 +1638,13 @@ mod tests {
         let ifs = Interfaces::with_manual_clock();
         let attempts = Arc::new(AtomicU64::new(0));
         let results = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-            Ok(snapshot_for(
+            Ok(dump_for(
                 vec![link(2, "br0")],
                 vec![("192.168.1.1".parse().unwrap(), 24, 2)],
             )),
             Err(anyhow::anyhow!("dump failed 1")),
             Err(anyhow::anyhow!("dump failed 2")),
-            Ok(snapshot_for(
+            Ok(dump_for(
                 vec![link(2, "br0")],
                 vec![("192.168.1.1".parse().unwrap(), 24, 2)],
             )),
@@ -1178,5 +1816,2011 @@ mod tests {
         assert_eq!(ifs.last_success_age(), None);
 
         task.abort();
+    }
+
+    fn link_nlmsg(index: u32, name: &str, flags: u16) -> NetlinkMessage<RouteNetlinkMessage> {
+        let mut msg = LinkMessage::default();
+        msg.header.index = index;
+        msg.header.flags = LinkFlags::Up | LinkFlags::LowerUp;
+        msg.header.link_layer_type = LinkLayerType::Ether;
+        msg.attributes.push(LinkAttribute::IfName(name.into()));
+        let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewLink(msg));
+        nl.header.flags = flags;
+        nl
+    }
+
+    fn addr_nlmsg(
+        index: u32,
+        prefix_len: u8,
+        attrs: Vec<AddressAttribute>,
+        flags: u16,
+    ) -> NetlinkMessage<RouteNetlinkMessage> {
+        let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(addr_msg(
+            index, prefix_len, attrs,
+        )));
+        nl.header.flags = flags;
+        nl
+    }
+
+    fn done_nlmsg(code: i32, flags: u16) -> NetlinkMessage<RouteNetlinkMessage> {
+        let mut done = rtnetlink::packet_core::DoneMessage::default();
+        done.code = code;
+        let mut nl = NetlinkMessage::new(
+            rtnetlink::packet_core::NetlinkHeader::default(),
+            NetlinkPayload::Done(done),
+        );
+        nl.header.flags = flags;
+        nl
+    }
+
+    fn error_nlmsg(errno: i32) -> NetlinkMessage<RouteNetlinkMessage> {
+        let mut err = rtnetlink::packet_core::ErrorMessage::default();
+        err.code = std::num::NonZeroI32::new(errno);
+        NetlinkMessage::new(
+            rtnetlink::packet_core::NetlinkHeader::default(),
+            NetlinkPayload::Error(err),
+        )
+    }
+
+    fn overrun_nlmsg() -> NetlinkMessage<RouteNetlinkMessage> {
+        NetlinkMessage::new(
+            rtnetlink::packet_core::NetlinkHeader::default(),
+            NetlinkPayload::Overrun(Vec::new()),
+        )
+    }
+
+    async fn collect_dump_streams(
+        links: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+        addrs: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+    ) -> anyhow::Result<Dump> {
+        let mut t = Table::default();
+        let mut found = Vec::new();
+        let mut held = Vec::new();
+        let mut unsolicited = futures_util::stream::pending();
+        let links_truncated = collect_links(
+            futures_util::stream::iter(links),
+            &mut unsolicited,
+            &mut t,
+            &mut found,
+        )
+        .await?;
+        let mut collector = AddrCollector {
+            table: &mut t,
+            held: &mut held,
+            seen_held: HashSet::new(),
+            seen_nets: HashSet::new(),
+            truncated: false,
+        };
+        collect_address_family(
+            futures_util::stream::iter(addrs),
+            &mut unsolicited,
+            "IPv4 address",
+            AddressFamily::Inet,
+            &mut collector,
+        )
+        .await?;
+        let addrs_truncated = collector.truncated;
+        Ok(Dump {
+            table: t,
+            links: found,
+            addrs: held,
+            truncated: links_truncated || addrs_truncated,
+        })
+    }
+
+    async fn collect_dual_dump_streams(
+        links: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+        v4_addrs: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+        v6_addrs: Vec<NetlinkMessage<RouteNetlinkMessage>>,
+    ) -> anyhow::Result<Dump> {
+        let mut t = Table::default();
+        let mut found = Vec::new();
+        let mut held = Vec::new();
+        let mut unsolicited = futures_util::stream::pending();
+        let links_truncated = collect_links(
+            futures_util::stream::iter(links),
+            &mut unsolicited,
+            &mut t,
+            &mut found,
+        )
+        .await?;
+        let mut collector = AddrCollector {
+            table: &mut t,
+            held: &mut held,
+            seen_held: HashSet::new(),
+            seen_nets: HashSet::new(),
+            truncated: false,
+        };
+        collect_address_family(
+            futures_util::stream::iter(v4_addrs),
+            &mut unsolicited,
+            "IPv4 address",
+            AddressFamily::Inet,
+            &mut collector,
+        )
+        .await?;
+        collect_address_family(
+            futures_util::stream::iter(v6_addrs),
+            &mut unsolicited,
+            "IPv6 address",
+            AddressFamily::Inet6,
+            &mut collector,
+        )
+        .await?;
+        let addrs_truncated = collector.truncated;
+        Ok(Dump {
+            table: t,
+            links: found,
+            addrs: held,
+            truncated: links_truncated || addrs_truncated,
+        })
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_interrupted_netlink_dumps_are_refused_and_keep_restricted_listeners_closed() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let mon4: IpAddr = "192.168.2.1".parse().unwrap();
+        let new4: IpAddr = "192.168.5.1".parse().unwrap();
+        let clean_links = || {
+            vec![
+                link_nlmsg(2, "br0", NLM_F_MULTIPART),
+                link_nlmsg(3, "br1", NLM_F_MULTIPART),
+                done_nlmsg(0, NLM_F_MULTIPART),
+            ]
+        };
+        let clean_addrs = || {
+            vec![
+                addr_nlmsg(
+                    2,
+                    24,
+                    vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                    NLM_F_MULTIPART,
+                ),
+                addr_nlmsg(
+                    3,
+                    24,
+                    vec![AddressAttribute::Address(mon4), AddressAttribute::Local(mon4)],
+                    NLM_F_MULTIPART,
+                ),
+                done_nlmsg(0, NLM_F_MULTIPART),
+            ]
+        };
+
+        // Direct refusal checks on all incomplete / interrupted link & address dump failure modes.
+        assert!(collect_dump_streams(clean_links(), clean_addrs()).await.is_ok());
+
+        let bad_cases: Vec<(&str, Vec<_>, Vec<_>)> = vec![
+            (
+                "NLM_F_DUMP_INTR on NewLink",
+                vec![
+                    link_nlmsg(2, "br0", NLM_F_MULTIPART | NLM_F_DUMP_INTR),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+                clean_addrs(),
+            ),
+            (
+                "NLM_F_DUMP_INTR on link NLMSG_DONE",
+                vec![
+                    link_nlmsg(2, "br0", NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR),
+                ],
+                clean_addrs(),
+            ),
+            (
+                "link dump EOF before NLMSG_DONE",
+                vec![link_nlmsg(2, "br0", NLM_F_MULTIPART)],
+                clean_addrs(),
+            ),
+            (
+                "link NLMSG_DONE with non-zero error code",
+                vec![
+                    link_nlmsg(2, "br0", NLM_F_MULTIPART),
+                    done_nlmsg(-12, NLM_F_MULTIPART),
+                ],
+                clean_addrs(),
+            ),
+            (
+                "NLM_F_DUMP_INTR on NewAddress",
+                clean_links(),
+                vec![
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART | NLM_F_DUMP_INTR,
+                    ),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+            ),
+            (
+                "NLM_F_DUMP_INTR on address NLMSG_DONE",
+                clean_links(),
+                vec![
+                    addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR),
+                ],
+            ),
+            (
+                "address dump EOF before NLMSG_DONE",
+                clean_links(),
+                vec![addr_nlmsg(
+                    2,
+                    24,
+                    vec![AddressAttribute::Local(lan4)],
+                    NLM_F_MULTIPART,
+                )],
+            ),
+            (
+                "address NLMSG_DONE with non-zero error code",
+                clean_links(),
+                vec![
+                    addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                    done_nlmsg(-1, NLM_F_MULTIPART),
+                ],
+            ),
+            (
+                "NLMSG_ERROR during link dump",
+                vec![error_nlmsg(-13)],
+                clean_addrs(),
+            ),
+            (
+                "NLMSG_OVERRUN during address dump",
+                clean_links(),
+                vec![overrun_nlmsg()],
+            ),
+        ];
+        for (label, links, addrs) in bad_cases {
+            assert!(
+                collect_dump_streams(links, addrs).await.is_err(),
+                "must refuse: {label}"
+            );
+        }
+
+        // End-to-end refresh loop: clean -> interrupted link DONE -> interrupted addr data -> clean recovery.
+        let ifs = Interfaces::with_manual_clock();
+        let rounds = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            (clean_links(), clean_addrs()),
+            (
+                // Interrupted link DONE carrying only partial renamed link: must be refused whole.
+                vec![
+                    link_nlmsg(9, "partial0", NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR),
+                ],
+                clean_addrs(),
+            ),
+            (
+                // Clean links, but address data carries NLM_F_DUMP_INTR: must be refused whole.
+                vec![
+                    link_nlmsg(9, "partial0", NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+                vec![
+                    addr_nlmsg(
+                        9,
+                        24,
+                        vec![AddressAttribute::Local(new4)],
+                        NLM_F_MULTIPART | NLM_F_DUMP_INTR,
+                    ),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+            ),
+            (
+                vec![
+                    link_nlmsg(2, "wan0", NLM_F_MULTIPART),
+                    link_nlmsg(5, "br0", NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+                vec![
+                    addr_nlmsg(
+                        5,
+                        24,
+                        vec![AddressAttribute::Address(new4), AddressAttribute::Local(new4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+            ),
+        ])));
+        let periodic = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let q = Arc::clone(&rounds);
+        let p = Arc::clone(&periodic);
+        let task = tokio::spawn(Arc::clone(&ifs).run_with(
+            move || {
+                let next = q.lock().unwrap().pop_front();
+                async move {
+                    let (links, addrs) = next.ok_or_else(|| anyhow::anyhow!("exhausted"))?;
+                    collect_dump_streams(links, addrs).await
+                }
+            },
+            move || {
+                done_tx.send(()).ok();
+                let p = Arc::clone(&p);
+                async move { p.notified().await }
+            },
+        ));
+
+        // Round 1: clean complete dump.
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(lan4).as_deref(), Some("br0"));
+
+        // Round 2: interrupted link DONE fails refresh, keeps restricted closed, retains prior
+        // exclusions & baseline client classification, and never installs `partial0`.
+        ifs.clock.advance(REFRESH);
+        periodic.notify_one();
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert_eq!(ifs.name_of(2), None);
+        assert_eq!(ifs.name_of(9), None);
+        assert_eq!(ifs.interface_of(lan4), None);
+        assert!(ifs.is_local(lan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert_eq!(
+            ifs.interface_for_client("192.168.2.10".parse().unwrap())
+                .as_deref(),
+            Some("br1")
+        );
+        assert!(!ifs.report().unwrap().available);
+
+        // Round 3: after cooldown, interrupted address data also keeps restricted closed and
+        // preserves round 1's retained exclusions without installing `new4`.
+        ifs.clock.advance(MIN_ON_DEMAND);
+        assert_eq!(ifs.name_of(2), None);
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert_eq!(ifs.name_of(5), None);
+        assert!(ifs.is_local(lan4));
+        assert!(!ifs.is_local(new4));
+        assert_eq!(ifs.last_success_age(), Some(REFRESH + MIN_ON_DEMAND));
+
+        // Round 4: after cooldown, clean complete dump recovers with new mappings & exclusions.
+        ifs.clock.advance(MIN_ON_DEMAND);
+        assert_eq!(ifs.name_of(5), None);
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("wan0"));
+        assert_eq!(ifs.name_of(5).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(new4).as_deref(), Some("br0"));
+        assert!(!ifs.is_local(lan4));
+        assert!(ifs.is_local(new4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 5, 255)));
+        assert!(!ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert!(ifs.report().unwrap().available);
+
+        task.abort();
+    }
+
+    fn encode_nlmsg(mut msg: NetlinkMessage<RouteNetlinkMessage>, seq: u32) -> Vec<u8> {
+        msg.header.sequence_number = seq;
+        msg.finalize();
+        let mut buf = vec![0u8; msg.buffer_len()];
+        msg.serialize(&mut buf);
+        buf
+    }
+
+    fn concat_aligned(frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (idx, frame) in frames.iter().enumerate() {
+            out.extend_from_slice(frame);
+            if idx + 1 < frames.len() {
+                let aligned = align4(frame.len()).unwrap();
+                out.resize(out.len() + (aligned - frame.len()), 0);
+            }
+        }
+        out
+    }
+
+    /// Synthesizes a framed netlink message whose header is valid (`nlmsg_len` matches the slice)
+    /// but whose route payload is too short to deserialize (`RTM_NEWLINK` = 16, `RTM_NEWADDR` = 20).
+    fn corrupt_route_frame(message_type: u16, seq: u32, payload_len: usize) -> Vec<u8> {
+        let total = 16 + payload_len;
+        let mut raw = vec![0u8; total];
+        let mut nb = NetlinkBuffer::new(&mut raw);
+        nb.set_length(u32::try_from(total).unwrap());
+        nb.set_message_type(message_type);
+        nb.set_flags(rtnetlink::packet_core::NLM_F_MULTIPART);
+        nb.set_sequence_number(seq);
+        nb.set_port_number(0);
+        raw
+    }
+
+    enum FakeRecv {
+        Datagram(Vec<u8>),
+        Enobufs,
+        IoError(io::ErrorKind),
+        Yield,
+    }
+
+    type ExchangeFn = Box<dyn FnOnce(u32) -> Vec<FakeRecv> + Send>;
+
+    struct FakeSocketState {
+        exchanges: std::collections::VecDeque<ExchangeFn>,
+        ready_recvs: std::collections::VecDeque<FakeRecv>,
+        recv_waker: Option<std::task::Waker>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSocketProbe {
+        sent: Arc<std::sync::Mutex<Vec<RouteNetlinkMessage>>>,
+        max_chunk_seen: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// In-memory synthetic [`AsyncSocket`] mimicking `TokioSocket::poll_recv_from` (copying at
+    /// most `buf.chunk_mut().len()` bytes) so `BoundedSocket<FakeNetlinkSocket>` exercises the
+    /// real production receive wrapper, `NetlinkFramed`, `StrictNetlinkCodec`, and unsolicited
+    /// channel below decoded messages.
+    struct FakeNetlinkSocket {
+        state: std::sync::Mutex<FakeSocketState>,
+        probe: FakeSocketProbe,
+    }
+
+    impl FakeNetlinkSocket {
+        fn raw(ready: Vec<FakeRecv>) -> (Self, FakeSocketProbe) {
+            let probe = FakeSocketProbe::default();
+            let sock = Self {
+                state: std::sync::Mutex::new(FakeSocketState {
+                    exchanges: std::collections::VecDeque::new(),
+                    ready_recvs: ready.into(),
+                    recv_waker: None,
+                }),
+                probe: probe.clone(),
+            };
+            (sock, probe)
+        }
+
+        fn scripted_with_probe(
+            links: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+            v4: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+            v6: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+        ) -> (BoundedSocket<Self>, FakeSocketProbe) {
+            let probe = FakeSocketProbe::default();
+            let sock = Self {
+                state: std::sync::Mutex::new(FakeSocketState {
+                    exchanges: std::collections::VecDeque::from([
+                        Box::new(links) as ExchangeFn,
+                        Box::new(v4) as ExchangeFn,
+                        Box::new(v6) as ExchangeFn,
+                    ]),
+                    ready_recvs: std::collections::VecDeque::new(),
+                    recv_waker: None,
+                }),
+                probe: probe.clone(),
+            };
+            (BoundedSocket::with_limit(sock, MAX_DATAGRAM_BYTES), probe)
+        }
+
+        fn scripted(
+            links: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+            v4: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+            v6: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+        ) -> BoundedSocket<Self> {
+            Self::scripted_with_probe(links, v4, v6).0
+        }
+    }
+
+    impl AsyncSocket for FakeNetlinkSocket {
+        fn socket_ref(&self) -> &Socket {
+            unreachable!("FakeNetlinkSocket does not wrap a kernel socket")
+        }
+
+        fn socket_mut(&mut self) -> &mut Socket {
+            unreachable!("FakeNetlinkSocket does not wrap a kernel socket")
+        }
+
+        fn new(_protocol: isize) -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeNetlinkSocket::new is unsupported",
+            ))
+        }
+
+        fn poll_send(&self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_send_to(
+            &self,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+            _addr: &SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            let msg = match NetlinkMessage::<RouteNetlinkMessage>::deserialize(buf) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())));
+                }
+            };
+            let seq = msg.header.sequence_number;
+            if let NetlinkPayload::InnerMessage(inner) = msg.payload {
+                self.probe.sent.lock().unwrap().push(inner);
+            }
+            let mut st = self.state.lock().unwrap();
+            if let Some(make) = st.exchanges.pop_front() {
+                st.ready_recvs.extend(make(seq));
+            }
+            if let Some(w) = st.recv_waker.take() {
+                w.wake();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_recv<B>(&self, cx: &mut Context<'_>, buf: &mut B) -> Poll<io::Result<()>>
+        where
+            B: BufMut,
+        {
+            self.poll_recv_from(cx, buf).map_ok(|_| ())
+        }
+
+        fn poll_recv_from<B>(&self, cx: &mut Context<'_>, buf: &mut B) -> Poll<io::Result<SocketAddr>>
+        where
+            B: BufMut,
+        {
+            let mut st = self.state.lock().unwrap();
+            let Some(item) = st.ready_recvs.pop_front() else {
+                st.recv_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            match item {
+                FakeRecv::Datagram(bytes) => {
+                    let cap = buf.chunk_mut().len();
+                    self.probe.max_chunk_seen.fetch_max(cap, Relaxed);
+                    // Mimic `recvfrom(..., 0)`: write at most `cap` bytes into the caller's slice.
+                    let n = bytes.len().min(cap);
+                    buf.put_slice(&bytes[..n]);
+                    Poll::Ready(Ok(SocketAddr::new(0, 0)))
+                }
+                FakeRecv::Enobufs => Poll::Ready(Err(io::Error::from_raw_os_error(105))),
+                FakeRecv::IoError(kind) => Poll::Ready(Err(io::Error::from(kind))),
+                FakeRecv::Yield => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        fn poll_recv_from_full(&self, _cx: &mut Context<'_>) -> Poll<io::Result<(Vec<u8>, SocketAddr)>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "FakeNetlinkSocket::poll_recv_from_full is unsupported",
+            )))
+        }
+    }
+
+    fn noop_nlmsg(seq: u32) -> Vec<u8> {
+        let mut nl = NetlinkMessage::<RouteNetlinkMessage>::new(
+            rtnetlink::packet_core::NetlinkHeader::default(),
+            NetlinkPayload::Noop,
+        );
+        nl.header.sequence_number = seq;
+        nl.finalize();
+        let mut buf = vec![0u8; nl.buffer_len()];
+        nl.serialize(&mut buf);
+        buf
+    }
+
+    /// Builds a realistic Linux kernel `NLMSG_ERROR` (`struct nlmsgerr`) echoing either the full
+    /// original `RTM_GETADDR` request (uncapped) or its 16-byte `nlmsghdr` (`NLM_F_CAPPED`,
+    /// optionally followed by extack TLVs with `NLM_F_ACK_TLVS`).
+    fn kernel_addr_error_nlmsg(
+        errno: i32,
+        seq: u32,
+        family: AddressFamily,
+        capped: bool,
+        extra_tail: &[u8],
+    ) -> NetlinkMessage<RouteNetlinkMessage> {
+        let req_bytes = encode_nlmsg(address_dump_request(family), seq);
+        let mut header = if capped {
+            req_bytes[..NETLINK_HEADER_LEN].to_vec()
+        } else {
+            req_bytes
+        };
+        header.extend_from_slice(extra_tail);
+        let mut err = ErrorMessage::default();
+        err.code = std::num::NonZeroI32::new(errno);
+        err.header = header;
+        let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+        if capped {
+            nl.header.flags |= NLM_F_CAPPED;
+        }
+        if !extra_tail.is_empty() {
+            nl.header.flags |= rtnetlink::packet_core::NLM_F_ACK_TLVS;
+        }
+        nl
+    }
+
+    #[test]
+    fn strict_netlink_codec_rejects_truncation_and_decode_errors() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        // Verify RTM_GETADDR matches the serialized GetAddress wire header type.
+        let req_wire = encode_nlmsg(address_dump_request(AddressFamily::Inet), 1);
+        assert_eq!(NetlinkBuffer::new(&req_wire).message_type(), RTM_GETADDR);
+
+        assert!(check_recv_len(MAX_DATAGRAM_BYTES, MAX_DATAGRAM_BYTES).is_ok());
+        assert!(check_recv_len(MAX_DATAGRAM_BYTES + 1, MAX_DATAGRAM_BYTES).is_err());
+
+        // Truncated header (< 16 bytes) returns Err instead of clearing and returning Ok(None).
+        let mut short_hdr = BytesMut::from(&[20u8, 0, 0, 0, 16, 0, 2, 0][..]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut short_hdr).is_err());
+
+        // Truncated payload (nlmsg_len > buffer len) returns Err.
+        let full = encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), 1);
+        let mut short_body = BytesMut::from(&full[..full.len() - 4]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut short_body).is_err());
+
+        // Truncated alignment padding between messages returns Err.
+        let mut unaligned = corrupt_route_frame(20, 1, 2); // nlmsg_len = 18 (not 4-byte aligned)
+        unaligned.push(0); // 19 bytes total < aligned 20
+        let mut bad_pad = BytesMut::from(&unaligned[..]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut bad_pad).is_err());
+
+        // Corrupt message body returns Err instead of skipping to a subsequent NLMSG_DONE.
+        let mut corrupt_then_done = BytesMut::from(
+            &concat_aligned(&[
+                corrupt_route_frame(16, 1, 4),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1),
+            ])[..],
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut corrupt_then_done).is_err());
+
+        // Valid message followed by trailing truncated bytes: valid decodes first, then Err.
+        let mut valid_then_trunc = encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), 1);
+        valid_then_trunc.extend_from_slice(&[24, 0, 0, 0, 16, 0]);
+        let mut buf = BytesMut::from(&valid_then_trunc[..]);
+        assert!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut buf)
+                .unwrap()
+                .is_some()
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut buf).is_err());
+
+        // Trailing truncated bytes after a valid NLMSG_DONE fail before DONE is emitted.
+        let mut done_then_trunc = encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1);
+        done_then_trunc.extend_from_slice(&[24, 0, 0, 0, 16, 0]);
+        let mut buf = BytesMut::from(&done_then_trunc[..]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut buf).is_err());
+
+        // Unexpected non-NOOP message trailing after NLMSG_DONE fails before DONE is emitted.
+        let mut done_then_link = BytesMut::from(
+            &concat_aligned(&[
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1),
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), 1),
+            ])[..],
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut done_then_link).is_err());
+
+        // Terminal NLMSG_ERROR also runs datagram tail validation before emitting Error.
+        let afnosupp = -rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+        let valid_err = encode_nlmsg(
+            kernel_addr_error_nlmsg(afnosupp, 1, AddressFamily::Inet6, false, &[]),
+            1,
+        );
+        let mut err_then_trunc = valid_err.clone();
+        err_then_trunc.extend_from_slice(&[24, 0, 0, 0, 20, 0]);
+        let mut buf = BytesMut::from(&err_then_trunc[..]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut buf).is_err());
+
+        let mut err_then_corrupt =
+            BytesMut::from(&concat_aligned(&[valid_err.clone(), corrupt_route_frame(20, 1, 2)])[..]);
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_corrupt).is_err());
+
+        let mut err_then_link = BytesMut::from(
+            &concat_aligned(&[
+                valid_err.clone(),
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), 1),
+            ])[..],
+        );
+        assert!(StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_link).is_err());
+
+        let mut err_then_noop = BytesMut::from(&concat_aligned(&[valid_err, noop_nlmsg(1)])[..]);
+        assert!(matches!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_noop)
+                .unwrap()
+                .map(|m| m.payload),
+            Some(NetlinkPayload::Error(_))
+        ));
+        assert!(matches!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_noop)
+                .unwrap()
+                .map(|m| m.payload),
+            Some(NetlinkPayload::Noop)
+        ));
+        assert!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut err_then_noop)
+                .unwrap()
+                .is_none()
+        );
+
+        // Trailing NLMSG_NOOP after NLMSG_DONE is accepted cleanly.
+        let mut done_then_noop = BytesMut::from(
+            &concat_aligned(&[encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1), noop_nlmsg(1)])[..],
+        );
+        assert!(matches!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut done_then_noop)
+                .unwrap()
+                .map(|m| m.payload),
+            Some(NetlinkPayload::Done(_))
+        ));
+        assert!(matches!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut done_then_noop)
+                .unwrap()
+                .map(|m| m.payload),
+            Some(NetlinkPayload::Noop)
+        ));
+        assert!(
+            StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut done_then_noop)
+                .unwrap()
+                .is_none()
+        );
+
+        // Linear framing complexity: decoding M messages performs exactly M header checks (not O(M^2)).
+        const COUNT: usize = 500;
+        let mut frames = Vec::with_capacity(COUNT + 1);
+        for i in 1..=u32::try_from(COUNT).unwrap() {
+            frames.push(encode_nlmsg(link_nlmsg(i, "veth0", NLM_F_MULTIPART), 1));
+        }
+        frames.push(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), 1));
+        let mut big = BytesMut::from(&concat_aligned(&frames)[..]);
+        NEXT_MESSAGE_STEP_CALLS.with(|c| c.set(0));
+        let mut decoded = 0usize;
+        while StrictNetlinkCodec::decode::<RouteNetlinkMessage>(&mut big)
+            .unwrap()
+            .is_some()
+        {
+            decoded += 1;
+        }
+        assert_eq!(decoded, COUNT + 1);
+        assert_eq!(NEXT_MESSAGE_STEP_CALLS.with(std::cell::Cell::get), COUNT + 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_socket_enforces_cap_before_copy_and_accepts_large_valid_datagrams() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        let poll_recv_from_now = |sock: &BoundedSocket<FakeNetlinkSocket>, buf: &mut BytesMut| {
+            let waker = futures_util::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            match sock.poll_recv_from(&mut cx, buf) {
+                Poll::Ready(res) => res,
+                Poll::Pending => panic!("expected ready fake datagram"),
+            }
+        };
+
+        let small = vec![0x11u8; 128];
+        let above_64k = vec![0x22u8; 80 * 1024];
+        let exact_cap = vec![0x33u8; MAX_DATAGRAM_BYTES];
+        let over_by_one = vec![0x44u8; MAX_DATAGRAM_BYTES + 1];
+        let huge_1mib = vec![0x55u8; 1024 * 1024];
+
+        let (fake, probe) = FakeNetlinkSocket::raw(vec![
+            FakeRecv::Datagram(small.clone()),
+            FakeRecv::Datagram(above_64k.clone()),
+            FakeRecv::Datagram(exact_cap.clone()),
+            FakeRecv::Datagram(over_by_one),
+            FakeRecv::Datagram(huge_1mib),
+        ]);
+        let sock = BoundedSocket::with_limit(fake, MAX_DATAGRAM_BYTES);
+        let initial_scratch_cap = sock.recv_buf.lock().unwrap().capacity();
+
+        // Normal 128 B datagram succeeds.
+        let mut out = BytesMut::new();
+        poll_recv_from_now(&sock, &mut out).unwrap();
+        assert_eq!(out.as_ref(), small.as_slice());
+
+        // 80 KiB datagram (exceeding netlink-proto's 64 KiB reader reserve) arrives whole.
+        out.clear();
+        poll_recv_from_now(&sock, &mut out).unwrap();
+        assert_eq!(out.as_ref(), above_64k.as_slice());
+
+        // Exact 256 KiB datagram arrives whole.
+        out.clear();
+        poll_recv_from_now(&sock, &mut out).unwrap();
+        assert_eq!(out.as_ref(), exact_cap.as_slice());
+
+        // 256 KiB + 1 byte fails before copying into `out`.
+        out.clear();
+        let err = poll_recv_from_now(&sock, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            out.is_empty(),
+            "oversized datagram must not be copied into caller buffer"
+        );
+
+        // 1 MiB datagram never exposes > MAX_DATAGRAM_BYTES + 1 to the socket or grows scratch.
+        out.clear();
+        let err = poll_recv_from_now(&sock, &mut out).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+        assert_eq!(probe.max_chunk_seen.load(Relaxed), MAX_DATAGRAM_BYTES + 1);
+        assert_eq!(sock.recv_buf.lock().unwrap().capacity(), initial_scratch_cap);
+
+        // Fixed-size caller buffer smaller than MAX_DATAGRAM_BYTES also enforces its own bound.
+        let (fake_small, _) = FakeNetlinkSocket::raw(vec![
+            FakeRecv::Datagram(vec![0xaa; 32]),
+            FakeRecv::Datagram(vec![0xbb; 33]),
+        ]);
+        let small_sock = BoundedSocket::with_limit(fake_small, MAX_DATAGRAM_BYTES);
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut fixed = [0u8; 32];
+        let mut slice = &mut fixed[..];
+        assert!(matches!(
+            small_sock.poll_recv_from(&mut cx, &mut slice),
+            Poll::Ready(Ok(_))
+        ));
+        assert_eq!(fixed, [0xaa; 32]);
+        let mut fixed_reject = [0u8; 32];
+        let mut slice_reject = &mut fixed_reject[..];
+        assert!(matches!(
+            small_sock.poll_recv_from(&mut cx, &mut slice_reject),
+            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        assert_eq!(fixed_reject, [0u8; 32]);
+
+        // End-to-end through `dump_on_socket`: a > 64 KiB valid datagram succeeds cleanly.
+        let big_v4 = move |seq: u32| {
+            let mut frames = Vec::with_capacity(2001);
+            for i in 0..2000u32 {
+                let ip = IpAddr::V4(Ipv4Addr::from(0x0a02_0001 + i));
+                frames.push(encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        16,
+                        vec![AddressAttribute::Address(ip), AddressAttribute::Local(ip)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ));
+            }
+            frames.push(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq));
+            let dgram = concat_aligned(&frames);
+            assert!(dgram.len() > 64 * 1024 && dgram.len() <= MAX_DATAGRAM_BYTES);
+            vec![FakeRecv::Datagram(dgram)]
+        };
+        let dump = dump_on_socket(FakeNetlinkSocket::scripted(
+            |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+            big_v4,
+            |seq| {
+                vec![FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq,
+                ))]
+            },
+        ))
+        .await
+        .expect(">64 KiB datagram within 256 KiB bound succeeds");
+        assert_eq!(dump.table.addrs.len(), 2000);
+        assert!(!dump.truncated);
+
+        // End-to-end through `dump_on_socket`: > 256 KiB datagram followed by clean DONE fails.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![
+                        FakeRecv::Datagram(vec![0u8; MAX_DATAGRAM_BYTES + 1]),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                |seq| vec![FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq
+                ))],
+                |seq| vec![FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq
+                ))],
+            ))
+            .await
+            .is_err(),
+            "oversized datagram followed by clean NLMSG_DONE must fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn address_dumps_split_ipv4_and_ipv6_handle_empty_or_unsupported_families_and_share_cap() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let lan6: IpAddr = "fd00::1".parse().unwrap();
+        let clean_links = |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let empty_done = |seq: u32| {
+            vec![FakeRecv::Datagram(encode_nlmsg(
+                done_nlmsg(0, NLM_F_MULTIPART),
+                seq,
+            ))]
+        };
+        let one_v4 = move |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let one_v6 = move |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                    seq,
+                ),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+
+        // 1. Dual-stack: verifies separate AF_INET and AF_INET6 requests (never AF_UNSPEC).
+        let (sock, probe) = FakeNetlinkSocket::scripted_with_probe(clean_links, one_v4, one_v6);
+        let dump = dump_on_socket(sock).await.expect("dual-stack dump succeeds");
+        {
+            let sent = probe.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            assert!(matches!(sent[0], RouteNetlinkMessage::GetLink(_)));
+            assert!(matches!(
+                &sent[1],
+                RouteNetlinkMessage::GetAddress(a) if a.header.family == AddressFamily::Inet
+            ));
+            assert!(matches!(
+                &sent[2],
+                RouteNetlinkMessage::GetAddress(a) if a.header.family == AddressFamily::Inet6
+            ));
+        }
+        assert_eq!(dump.table.addrs.get(&lan4), Some(&2));
+        assert_eq!(dump.table.addrs.get(&lan6), Some(&2));
+        assert!(!dump.truncated);
+
+        // 2. Ordinary IPv4-only host (IPv6 enabled, zero IPv6 addresses): succeeds cleanly.
+        let dump = dump_on_socket(FakeNetlinkSocket::scripted(clean_links, one_v4, empty_done))
+            .await
+            .expect("IPv4-only host with empty IPv6 dump succeeds");
+        assert_eq!(dump.table.addrs.get(&lan4), Some(&2));
+        assert_eq!(dump.table.addrs.len(), 1);
+
+        // 3. Ordinary IPv6-only host (IPv4 enabled, zero IPv4 addresses): succeeds cleanly.
+        let dump = dump_on_socket(FakeNetlinkSocket::scripted(clean_links, empty_done, one_v6))
+            .await
+            .expect("IPv6-only host with empty IPv4 dump succeeds");
+        assert_eq!(dump.table.addrs.get(&lan6), Some(&2));
+        assert_eq!(dump.table.addrs.len(), 1);
+
+        // 4. Kernel with IPv6 disabled: realistic uncapped, NLM_F_CAPPED, NLM_F_CAPPED+extack,
+        // and trailing-NOOP nlmsgerr replies for -EAFNOSUPPORT / -EOPNOTSUPP all succeed.
+        let afnosupp = -rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+        let opnot = -rustix::io::Errno::OPNOTSUPP.raw_os_error();
+        let extack_tlv = [8u8, 0, 1, 0, b'o', b'k', 0, 0];
+        for (label, errno, capped, tail, append_noop) in [
+            ("uncapped -EAFNOSUPPORT", afnosupp, false, &[][..], false),
+            ("uncapped -EOPNOTSUPP", opnot, false, &[][..], false),
+            ("capped -EAFNOSUPPORT", afnosupp, true, &[][..], false),
+            (
+                "capped -EOPNOTSUPP with extack TLVs",
+                opnot,
+                true,
+                &extack_tlv[..],
+                false,
+            ),
+            (
+                "capped -EAFNOSUPPORT + trailing NOOP",
+                afnosupp,
+                true,
+                &[][..],
+                true,
+            ),
+        ] {
+            let tail = tail.to_vec();
+            let dump = dump_on_socket(FakeNetlinkSocket::scripted(clean_links, one_v4, move |seq| {
+                let err_frame = encode_nlmsg(
+                    kernel_addr_error_nlmsg(errno, seq, AddressFamily::Inet6, capped, &tail),
+                    seq,
+                );
+                let dgram = if append_noop {
+                    concat_aligned(&[err_frame, noop_nlmsg(seq)])
+                } else {
+                    err_frame
+                };
+                vec![FakeRecv::Datagram(dgram)]
+            }))
+            .await
+            .unwrap_or_else(|e| panic!("expected {label} to succeed: {e}"));
+            assert_eq!(dump.table.addrs.get(&lan4), Some(&2));
+        }
+
+        // 5. Both families unsupported (even with valid echoed headers): must fail closed.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_links,
+                move |seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet, false, &[]),
+                        seq,
+                    ))]
+                },
+                move |seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[]),
+                        seq,
+                    ))]
+                },
+            ))
+            .await
+            .is_err(),
+            "reject dump if neither IPv4 nor IPv6 is supported"
+        );
+
+        // 6. IPv4 succeeds, IPv6 fails: includes mismatched/malformed nlmsgerr echoed headers,
+        // terminal-error datagram tail corruption, and mid-dump failure modes.
+        let ipv6_failures: Vec<(&str, ExchangeFn)> = vec![
+            (
+                "IPv6 EACCES with valid echoed header",
+                Box::new(|seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        kernel_addr_error_nlmsg(-13, seq, AddressFamily::Inet6, false, &[]),
+                        seq,
+                    ))]
+                }),
+            ),
+            (
+                "IPv6 EAFNOSUPPORT with empty echoed nlmsgerr header",
+                Box::new(move |seq| vec![FakeRecv::Datagram(encode_nlmsg(error_nlmsg(afnosupp), seq))]),
+            ),
+            (
+                "IPv6 EAFNOSUPPORT with short echoed header (< 16 bytes)",
+                Box::new(move |seq| {
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = vec![24, 0, 0, 0, 22, 0, 1, 3];
+                    let nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 EAFNOSUPPORT echoing RTM_GETLINK instead of RTM_GETADDR",
+                Box::new(move |seq| {
+                    let link_req = encode_nlmsg(
+                        dump_request(RouteNetlinkMessage::GetLink(LinkMessage::default())),
+                        seq,
+                    );
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = link_req[..NETLINK_HEADER_LEN].to_vec();
+                    let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    nl.header.flags |= NLM_F_CAPPED;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 EAFNOSUPPORT echoing mismatched sequence number",
+                Box::new(move |seq| {
+                    let nl = kernel_addr_error_nlmsg(
+                        afnosupp,
+                        seq.wrapping_add(1),
+                        AddressFamily::Inet6,
+                        true,
+                        &[],
+                    );
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 EAFNOSUPPORT echoing request missing NLM_F_DUMP",
+                Box::new(move |seq| {
+                    let mut req =
+                        NetlinkMessage::from(RouteNetlinkMessage::GetAddress(AddressMessage::default()));
+                    req.header.flags = NLM_F_REQUEST;
+                    let req_bytes = encode_nlmsg(req, seq);
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = req_bytes[..NETLINK_HEADER_LEN].to_vec();
+                    let mut nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    nl.header.flags |= NLM_F_CAPPED;
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 uncapped EAFNOSUPPORT with truncated echoed payload",
+                Box::new(move |seq| {
+                    let req_bytes = encode_nlmsg(address_dump_request(AddressFamily::Inet6), seq);
+                    let mut err = ErrorMessage::default();
+                    err.code = std::num::NonZeroI32::new(afnosupp);
+                    err.header = req_bytes[..NETLINK_HEADER_LEN].to_vec(); // missing 8-byte ifaddrmsg without NLM_F_CAPPED
+                    let nl = NetlinkMessage::new(NetlinkHeader::default(), NetlinkPayload::Error(err));
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 uncapped EAFNOSUPPORT echoing AF_INET family instead of AF_INET6",
+                Box::new(move |seq| {
+                    let nl = kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet, false, &[]);
+                    vec![FakeRecv::Datagram(encode_nlmsg(nl, seq))]
+                }),
+            ),
+            (
+                "IPv6 valid EAFNOSUPPORT followed by trailing truncated bytes in same datagram",
+                Box::new(move |seq| {
+                    let mut dgram = encode_nlmsg(
+                        kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[]),
+                        seq,
+                    );
+                    dgram.extend_from_slice(&[24, 0, 0, 0, 20, 0]);
+                    vec![FakeRecv::Datagram(dgram)]
+                }),
+            ),
+            (
+                "IPv6 valid EAFNOSUPPORT followed by trailing corrupt frame in same datagram",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, false, &[]),
+                            seq,
+                        ),
+                        corrupt_route_frame(20, seq, 2),
+                    ]))]
+                }),
+            ),
+            (
+                "IPv6 valid EAFNOSUPPORT followed by unexpected NewAddress in same datagram",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet6, true, &[]),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                    ]))]
+                }),
+            ),
+            (
+                "IPv6 NLM_F_DUMP_INTR",
+                Box::new(|seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR),
+                        seq,
+                    ))]
+                }),
+            ),
+            (
+                "IPv6 ENOBUFS before clean DONE",
+                Box::new(|seq| {
+                    vec![
+                        FakeRecv::Enobufs,
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                }),
+            ),
+            (
+                "IPv6 EOF before DONE",
+                Box::new(move |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        )),
+                        FakeRecv::IoError(io::ErrorKind::BrokenPipe),
+                    ]
+                }),
+            ),
+            (
+                "IPv6 valid EOPNOTSUPP after partial data",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            kernel_addr_error_nlmsg(opnot, seq, AddressFamily::Inet6, false, &[]),
+                            seq,
+                        ),
+                    ]))]
+                }),
+            ),
+        ];
+        for (label, v6_fn) in ipv6_failures {
+            let (sock, _) = FakeNetlinkSocket::scripted_with_probe(clean_links, one_v4, v6_fn);
+            assert!(
+                dump_on_socket(sock).await.is_err(),
+                "must fail whole dump on {label}"
+            );
+        }
+
+        // 7. Requested-family validation on NewAddress header and attributes before insertion.
+        let bad_v4_cases: Vec<(&str, AddressMessage)> = vec![
+            (
+                "AF_INET6 header inside AF_INET dump",
+                addr_msg(2, 64, vec![AddressAttribute::Address(lan6)]),
+            ),
+            ("AF_UNSPEC header inside AF_INET dump", {
+                let mut m = addr_msg(2, 24, vec![AddressAttribute::Local(lan4)]);
+                m.header.family = AddressFamily::Unspec;
+                m
+            }),
+            ("IPv6 IFA_ADDRESS inside AF_INET header", {
+                let mut m = addr_msg(2, 24, vec![AddressAttribute::Address(lan6)]);
+                m.header.family = AddressFamily::Inet;
+                m
+            }),
+            (
+                "mixed IPv4 IFA_LOCAL and IPv6 IFA_ADDRESS inside AF_INET header",
+                {
+                    let mut m = addr_msg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Local(lan4), AddressAttribute::Address(lan6)],
+                    );
+                    m.header.family = AddressFamily::Inet;
+                    m
+                },
+            ),
+            (
+                "prefix_len > 32 inside AF_INET dump",
+                addr_msg(2, 33, vec![AddressAttribute::Local(lan4)]),
+            ),
+            (
+                "IPv6-only IFA_MULTICAST attribute inside AF_INET dump",
+                addr_msg(
+                    2,
+                    24,
+                    vec![
+                        AddressAttribute::Local(lan4),
+                        AddressAttribute::Multicast("ff02::1".parse().unwrap()),
+                    ],
+                ),
+            ),
+        ];
+        for (label, bad_msg) in bad_v4_cases {
+            let res = dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_links,
+                move |seq| {
+                    let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad_msg));
+                    nl.header.flags = NLM_F_MULTIPART;
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(nl, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                empty_done,
+            ))
+            .await;
+            assert!(res.is_err(), "must reject {label}");
+        }
+
+        let bad_v6_cases: Vec<(&str, AddressMessage)> = vec![
+            (
+                "AF_INET header inside AF_INET6 dump",
+                addr_msg(2, 24, vec![AddressAttribute::Local(lan4)]),
+            ),
+            ("IPv4 IFA_LOCAL inside AF_INET6 header", {
+                let mut m = addr_msg(2, 64, vec![AddressAttribute::Local(lan4)]);
+                m.header.family = AddressFamily::Inet6;
+                m
+            }),
+            (
+                "prefix_len > 128 inside AF_INET6 dump",
+                addr_msg(2, 129, vec![AddressAttribute::Address(lan6)]),
+            ),
+            (
+                "IPv4-only IFA_BROADCAST attribute inside AF_INET6 dump",
+                addr_msg(
+                    2,
+                    64,
+                    vec![
+                        AddressAttribute::Address(lan6),
+                        AddressAttribute::Broadcast(Ipv4Addr::new(192, 168, 1, 255)),
+                    ],
+                ),
+            ),
+        ];
+        for (label, bad_msg) in bad_v6_cases {
+            let res = dump_on_socket(FakeNetlinkSocket::scripted(clean_links, one_v4, move |seq| {
+                let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad_msg));
+                nl.header.flags = NLM_F_MULTIPART;
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(nl, seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            }))
+            .await;
+            assert!(res.is_err(), "must reject {label}");
+        }
+
+        // Valid family + prefix_len with metadata-only label (no IFA_LOCAL/IFA_ADDRESS) is ignored.
+        let metadata_only = dump_on_socket(FakeNetlinkSocket::scripted(
+            clean_links,
+            move |seq| {
+                let mut m = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
+                m.header.family = AddressFamily::Inet;
+                let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(m));
+                nl.header.flags = NLM_F_MULTIPART;
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(nl, seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+            one_v6,
+        ))
+        .await
+        .expect("family-valid metadata-only address message is ignored cleanly");
+        assert_eq!(metadata_only.table.addrs.len(), 1);
+        assert_eq!(metadata_only.table.addrs.get(&lan6), Some(&2));
+
+        // 8. Single cumulative MAX_ENTRIES cap shared across IPv4 + IPv6 dumps.
+        let make_v4_batch = |count: u32| {
+            move |seq: u32| {
+                let mut recvs = Vec::new();
+                for chunk_start in (0..count).step_by(500) {
+                    let chunk_end = (chunk_start + 500).min(count);
+                    let mut frames = Vec::new();
+                    for i in chunk_start..chunk_end {
+                        let ip = IpAddr::V4(Ipv4Addr::from(0x0a10_0001 + i));
+                        frames.push(encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                16,
+                                vec![AddressAttribute::Address(ip), AddressAttribute::Local(ip)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ));
+                    }
+                    recvs.push(FakeRecv::Datagram(concat_aligned(&frames)));
+                }
+                recvs.push(FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq,
+                )));
+                recvs
+            }
+        };
+        let make_v6_batch = |count: u32| {
+            move |seq: u32| {
+                let mut recvs = Vec::new();
+                for chunk_start in (0..count).step_by(500) {
+                    let chunk_end = (chunk_start + 500).min(count);
+                    let mut frames = Vec::new();
+                    for i in chunk_start..chunk_end {
+                        let ip = IpAddr::V6(
+                            (0xfd00_0000_0000_0000_0000_0000_0000_0001u128 + u128::from(i)).into(),
+                        );
+                        frames.push(encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(ip)], NLM_F_MULTIPART),
+                            seq,
+                        ));
+                    }
+                    recvs.push(FakeRecv::Datagram(concat_aligned(&frames)));
+                }
+                recvs.push(FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq,
+                )));
+                recvs
+            }
+        };
+
+        // Exactly MAX_ENTRIES across IPv4 (3000) + IPv6 (1096): not truncated.
+        let exact = dump_on_socket(FakeNetlinkSocket::scripted(
+            clean_links,
+            make_v4_batch(3000),
+            make_v6_batch(1096),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(exact.addrs.len(), MAX_ENTRIES);
+        assert_eq!(exact.table.addrs.len(), MAX_ENTRIES);
+        assert!(!exact.truncated);
+
+        // Over MAX_ENTRIES across IPv4 (3000) + IPv6 (2000): capped cumulatively at MAX_ENTRIES.
+        let over = dump_on_socket(FakeNetlinkSocket::scripted(
+            clean_links,
+            make_v4_batch(3000),
+            make_v6_batch(2000),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(over.addrs.len(), MAX_ENTRIES);
+        assert_eq!(over.table.addrs.len(), MAX_ENTRIES);
+        assert!(over.truncated);
+    }
+
+    #[tokio::test]
+    async fn netlink_transport_and_codec_loss_invalidates_refresh_even_with_clean_done() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let mon4: IpAddr = "192.168.2.1".parse().unwrap();
+        let new4: IpAddr = "192.168.5.1".parse().unwrap();
+
+        let clean_link_frames = |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(link_nlmsg(3, "br1", NLM_F_MULTIPART), seq),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let clean_v4_frames = move |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(
+                    addr_nlmsg(
+                        3,
+                        24,
+                        vec![AddressAttribute::Address(mon4), AddressAttribute::Local(mon4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let clean_v6_frames = |seq: u32| {
+            vec![FakeRecv::Datagram(encode_nlmsg(
+                done_nlmsg(0, NLM_F_MULTIPART),
+                seq,
+            ))]
+        };
+
+        // Baseline: clean wire-encoded dump over BoundedSocket<FakeNetlinkSocket> succeeds.
+        let ok = dump_on_socket(FakeNetlinkSocket::scripted(
+            clean_link_frames,
+            clean_v4_frames,
+            clean_v6_frames,
+        ))
+        .await
+        .expect("clean wire dump succeeds");
+        assert!(!ok.truncated);
+        assert_eq!(ok.table.names.get(&2).map(Arc::as_ref), Some("br0"));
+        assert_eq!(ok.table.addrs.get(&lan4), Some(&2));
+        assert_eq!(ok.table.addrs.get(&mon4), Some(&3));
+
+        // 1. ENOBUFS during link dump followed by clean NLMSG_DONE (same poll) -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq)),
+                        FakeRecv::Enobufs,
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "ENOBUFS before clean link NLMSG_DONE must fail"
+        );
+
+        // 2. ENOBUFS during address dump across separate polls followed by clean NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_link_frames,
+                move |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        )),
+                        FakeRecv::Yield,
+                        FakeRecv::Enobufs,
+                        FakeRecv::Yield,
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "ENOBUFS across polls before clean address NLMSG_DONE must fail"
+        );
+
+        // 3. Truncated netlink header followed by clean NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![
+                        FakeRecv::Datagram(vec![32, 0, 0, 0, 16, 0, 2, 0]),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "truncated header followed by clean NLMSG_DONE must fail"
+        );
+
+        // 4. Truncated netlink payload followed by clean NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    let mut truncated = encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq);
+                    truncated.truncate(24);
+                    vec![
+                        FakeRecv::Datagram(truncated),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "truncated payload followed by clean NLMSG_DONE must fail"
+        );
+
+        // 5. Valid message + trailing truncated bytes followed in next datagram by clean DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    let mut dgram = encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq);
+                    dgram.extend_from_slice(&[28, 0, 0, 0, 16, 0, 2, 0]);
+                    vec![
+                        FakeRecv::Datagram(dgram),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "trailing truncated bytes before next datagram's clean NLMSG_DONE must fail"
+        );
+
+        // 6. Trailing truncated bytes in the same datagram after clean NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    let mut dgram = encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq);
+                    dgram.extend_from_slice(&[28, 0, 0, 0, 16, 0, 2, 0]);
+                    vec![FakeRecv::Datagram(dgram)]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "trailing truncated bytes after clean NLMSG_DONE must fail"
+        );
+
+        // 7. Corrupt NewLink payload + clean NLMSG_DONE in the same datagram -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        corrupt_route_frame(16, seq, 4),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "corrupt NewLink before clean NLMSG_DONE must fail"
+        );
+
+        // 8. Corrupt NewAddress payload + clean NLMSG_DONE in the next datagram -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_link_frames,
+                |seq| {
+                    vec![
+                        FakeRecv::Datagram(corrupt_route_frame(20, seq, 2)),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "corrupt NewAddress followed by clean NLMSG_DONE must fail"
+        );
+
+        // 9. Corrupt message trailing after clean NLMSG_DONE in the same datagram -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_link_frames,
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                        corrupt_route_frame(20, seq, 2),
+                    ]))]
+                },
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "corrupt message trailing after clean NLMSG_DONE must fail"
+        );
+
+        // 10. Oversized (> 256 KiB) datagram followed by clean NLMSG_DONE -> Err via BoundedSocket.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    let mut oversized = encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq);
+                    oversized.resize(MAX_DATAGRAM_BYTES + 1, 0);
+                    vec![
+                        FakeRecv::Datagram(oversized),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "oversized datagram followed by clean NLMSG_DONE must fail"
+        );
+
+        // 11. Wire-serialized NLM_F_DUMP_INTR on NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR), seq),
+                    ]))]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "wire NLM_F_DUMP_INTR on NLMSG_DONE must fail"
+        );
+
+        // 12. Socket I/O error before NLMSG_DONE -> Err.
+        assert!(
+            dump_on_socket(FakeNetlinkSocket::scripted(
+                clean_link_frames,
+                move |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        )),
+                        FakeRecv::IoError(io::ErrorKind::BrokenPipe),
+                    ]
+                },
+                clean_v6_frames,
+            ))
+            .await
+            .is_err(),
+            "socket error before NLMSG_DONE must fail"
+        );
+
+        // End-to-end Interfaces::run_with lifecycle driven by BoundedSocket<FakeNetlinkSocket>:
+        // clean -> ENOBUFS+DONE -> corrupt addr+DONE -> oversized+DONE -> clean recovery.
+        let ifs = Interfaces::with_manual_clock();
+        let sockets = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            FakeNetlinkSocket::scripted(clean_link_frames, clean_v4_frames, clean_v6_frames),
+            FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(link_nlmsg(9, "partial0", NLM_F_MULTIPART), seq)),
+                        FakeRecv::Enobufs,
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ),
+            FakeNetlinkSocket::scripted(
+                clean_link_frames,
+                move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(5, 24, vec![AddressAttribute::Local(new4)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        corrupt_route_frame(20, seq, 2),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                clean_v6_frames,
+            ),
+            FakeNetlinkSocket::scripted(
+                |seq| {
+                    let mut oversized = encode_nlmsg(link_nlmsg(9, "partial0", NLM_F_MULTIPART), seq);
+                    oversized.resize(MAX_DATAGRAM_BYTES + 1, 0);
+                    vec![
+                        FakeRecv::Datagram(oversized),
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                },
+                clean_v4_frames,
+                clean_v6_frames,
+            ),
+            FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(link_nlmsg(2, "wan0", NLM_F_MULTIPART), seq),
+                        encode_nlmsg(link_nlmsg(5, "br0", NLM_F_MULTIPART), seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                5,
+                                24,
+                                vec![AddressAttribute::Address(new4), AddressAttribute::Local(new4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                clean_v6_frames,
+            ),
+        ])));
+        let periodic = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        let q = Arc::clone(&sockets);
+        let p = Arc::clone(&periodic);
+        let task = tokio::spawn(Arc::clone(&ifs).run_with(
+            move || {
+                let next = q.lock().unwrap().pop_front();
+                async move {
+                    let sock = next.ok_or_else(|| anyhow::anyhow!("exhausted"))?;
+                    dump_on_socket(sock).await
+                }
+            },
+            move || {
+                done_tx.send(()).ok();
+                let p = Arc::clone(&p);
+                async move { p.notified().await }
+            },
+        ));
+
+        // Round 1: clean wire dump.
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(lan4).as_deref(), Some("br0"));
+
+        // Round 2: ENOBUFS + clean NLMSG_DONE invalidates refresh, keeps restricted closed,
+        // preserves prior exclusions & baseline client classification, never installs partial0.
+        ifs.clock.advance(REFRESH);
+        periodic.notify_one();
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert_eq!(ifs.name_of(2), None);
+        assert_eq!(ifs.name_of(9), None);
+        assert_eq!(ifs.interface_of(lan4), None);
+        assert!(ifs.is_local(lan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert_eq!(
+            ifs.interface_for_client("192.168.2.10".parse().unwrap())
+                .as_deref(),
+            Some("br1")
+        );
+        assert!(!ifs.report().unwrap().available);
+
+        // Round 3: corrupt NewAddress + clean NLMSG_DONE stays closed without installing new4.
+        ifs.clock.advance(MIN_ON_DEMAND);
+        assert_eq!(ifs.name_of(2), None);
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert!(ifs.is_local(lan4));
+        assert!(!ifs.is_local(new4));
+        assert_eq!(ifs.last_success_age(), Some(REFRESH + MIN_ON_DEMAND));
+
+        // Round 4: oversized (> 256 KiB) + clean NLMSG_DONE stays closed without installing partial0.
+        ifs.clock.advance(MIN_ON_DEMAND);
+        assert_eq!(ifs.name_of(2), None);
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert_eq!(ifs.name_of(9), None);
+        assert_eq!(ifs.last_success_age(), Some(REFRESH + MIN_ON_DEMAND * 2));
+
+        // Round 5: clean wire dump recovers with updated mappings and exclusions.
+        ifs.clock.advance(MIN_ON_DEMAND);
+        assert_eq!(ifs.name_of(5), None);
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("wan0"));
+        assert_eq!(ifs.name_of(5).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(new4).as_deref(), Some("br0"));
+        assert!(!ifs.is_local(lan4));
+        assert!(ifs.is_local(new4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 5, 255)));
+        assert!(!ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert!(ifs.report().unwrap().available);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_addresses_do_not_starve_distinct_own_ips_or_subnets() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        // Case 1: One shared own IP across MAX_ENTRIES distinct interfaces fills the cumulative
+        // inventory address cap (`held`), but `t.addrs` only has 1 distinct IP so subsequent
+        // distinct own IPs (both same-family IPv4 and cross-family IPv6 on `br0`) are still
+        // recorded for `is_local` and `interface_of`.
+        let shared4: IpAddr = "10.0.0.1".parse().unwrap();
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let lan6: IpAddr = "fd00::1".parse().unwrap();
+        let mut v4_addrs = Vec::with_capacity(MAX_ENTRIES + 2);
+        for idx in 1..=u32::try_from(MAX_ENTRIES).unwrap() {
+            v4_addrs.push(addr_nlmsg(
+                idx,
+                32,
+                vec![
+                    AddressAttribute::Address(shared4),
+                    AddressAttribute::Local(shared4),
+                ],
+                NLM_F_MULTIPART,
+            ));
+        }
+        v4_addrs.push(addr_nlmsg(
+            5000,
+            24,
+            vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+            NLM_F_MULTIPART,
+        ));
+        v4_addrs.push(done_nlmsg(0, NLM_F_MULTIPART));
+
+        let v6_addrs = vec![
+            addr_nlmsg(5000, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+            done_nlmsg(0, NLM_F_MULTIPART),
+        ];
+
+        let dump = collect_dual_dump_streams(
+            vec![
+                link_nlmsg(5000, "br0", NLM_F_MULTIPART),
+                done_nlmsg(0, NLM_F_MULTIPART),
+            ],
+            v4_addrs,
+            v6_addrs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dump.addrs.len(), MAX_ENTRIES);
+        assert!(dump.truncated);
+        assert_eq!(dump.table.addrs.len(), 3);
+        assert_eq!(dump.table.addrs.get(&lan4), Some(&5000));
+        assert_eq!(dump.table.addrs.get(&lan6), Some(&5000));
+
+        let ifs = Interfaces::new();
+        ifs.apply_refresh(dump);
+        for own in [lan4, lan6] {
+            assert!(ifs.is_local(own));
+            assert!(!crate::bypass::allowable_ip(own, &ifs));
+            assert_eq!(ifs.interface_of(own).as_deref(), Some("br0"));
+        }
+        assert!(ifs.report().unwrap().truncated);
+
+        // Case 2: MAX_ENTRIES identical duplicate address entries do not consume inventory,
+        // `t.addrs`, or `t.nets` capacity and do not spuriously mark the dump truncated.
+        let dup_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let mut dup_addrs = Vec::with_capacity(MAX_ENTRIES + 2);
+        for _ in 0..MAX_ENTRIES {
+            dup_addrs.push(addr_nlmsg(
+                2,
+                24,
+                vec![AddressAttribute::Address(dup_ip), AddressAttribute::Local(dup_ip)],
+                NLM_F_MULTIPART,
+            ));
+        }
+        dup_addrs.push(addr_nlmsg(
+            3,
+            24,
+            vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+            NLM_F_MULTIPART,
+        ));
+        dup_addrs.push(done_nlmsg(0, NLM_F_MULTIPART));
+
+        let dup_dump = collect_dump_streams(
+            vec![
+                link_nlmsg(2, "br0", NLM_F_MULTIPART),
+                link_nlmsg(3, "br1", NLM_F_MULTIPART),
+                done_nlmsg(0, NLM_F_MULTIPART),
+            ],
+            dup_addrs,
+        )
+        .await
+        .unwrap();
+        assert!(!dup_dump.truncated);
+        assert_eq!(dup_dump.addrs.len(), 2);
+        assert_eq!(dup_dump.table.addrs.len(), 2);
+        assert_eq!(dup_dump.table.nets.len(), 2);
+
+        let ifs2 = Interfaces::new();
+        ifs2.apply_refresh(dup_dump);
+        assert!(ifs2.is_local(dup_ip));
+        assert!(ifs2.is_local(lan4));
+        assert_eq!(ifs2.interface_of(dup_ip).as_deref(), Some("br0"));
+        assert_eq!(ifs2.interface_of(lan4).as_deref(), Some("br1"));
+        assert_eq!(
+            ifs2.interface_for_client("192.168.1.25".parse().unwrap())
+                .as_deref(),
+            Some("br1")
+        );
+        assert!(ifs2.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert!(!ifs2.report().unwrap().truncated);
+
+        // Case 3: MAX_ENTRIES distinct IPs in one /16 subnet fill `held` and `t.addrs`, but
+        // deduplicated `t.nets` only holds 1 subnet so another interface's client subnet and
+        // directed broadcast are still recorded.
+        let other_lan: IpAddr = "192.168.9.1".parse().unwrap();
+        let mut subnet_addrs = Vec::with_capacity(MAX_ENTRIES + 2);
+        for i in 0..u32::try_from(MAX_ENTRIES).unwrap() {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a01_0001 + i));
+            subnet_addrs.push(addr_nlmsg(
+                2,
+                16,
+                vec![AddressAttribute::Address(ip), AddressAttribute::Local(ip)],
+                NLM_F_MULTIPART,
+            ));
+        }
+        subnet_addrs.push(addr_nlmsg(
+            3,
+            24,
+            vec![
+                AddressAttribute::Address(other_lan),
+                AddressAttribute::Local(other_lan),
+            ],
+            NLM_F_MULTIPART,
+        ));
+        subnet_addrs.push(done_nlmsg(0, NLM_F_MULTIPART));
+
+        let subnet_dump = collect_dump_streams(
+            vec![
+                link_nlmsg(2, "br0", NLM_F_MULTIPART),
+                link_nlmsg(3, "br1", NLM_F_MULTIPART),
+                done_nlmsg(0, NLM_F_MULTIPART),
+            ],
+            subnet_addrs,
+        )
+        .await
+        .unwrap();
+        assert!(subnet_dump.truncated);
+        assert_eq!(subnet_dump.addrs.len(), MAX_ENTRIES);
+        assert_eq!(subnet_dump.table.addrs.len(), MAX_ENTRIES);
+        assert_eq!(subnet_dump.table.nets.len(), 2);
+
+        let ifs3 = Interfaces::new();
+        ifs3.apply_refresh(subnet_dump);
+        assert_eq!(
+            ifs3.interface_for_client("192.168.9.42".parse().unwrap())
+                .as_deref(),
+            Some("br1")
+        );
+        assert!(ifs3.is_local_broadcast(Ipv4Addr::new(192, 168, 9, 255)));
+        assert!(ifs3.report().unwrap().truncated);
     }
 }
