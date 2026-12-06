@@ -195,7 +195,15 @@ function mergeHead<P extends ListPage>(
 type BoundaryPlan<P extends ListPage> =
   | { kind: "none" }
   | { kind: "prune" }
-  | { kind: "revalidate"; prefixPages: P[]; prefixParams: (string | undefined)[]; cursor: string; prefixMeta: HeadMeta };
+  | {
+      kind: "revalidate";
+      prefixPages: P[];
+      prefixParams: (string | undefined)[];
+      tailPages: P[];
+      tailParams: (string | undefined)[];
+      cursor: string;
+      prefixMeta: HeadMeta;
+    };
 
 function findFirstPruned<P extends ListPage>(
   pages: readonly (P | undefined)[],
@@ -211,8 +219,8 @@ function findFirstPruned<P extends ListPage>(
 }
 
 function planPage0Boundary<P extends ListPage>(
+  merged: ListData<P>,
   page: P,
-  firstParam: string | undefined,
   firstDrop: number,
   meta: HeadMeta,
   headLength: number,
@@ -222,10 +230,13 @@ function planPage0Boundary<P extends ListPage>(
     const cursor = meta.checkpoints.get(rowKey(page.items[c]));
     if (cursor === undefined) continue;
     const prefixItems = page.items.slice(0, c + 1);
+    const tailPage0: P = { ...page, items: page.items.slice(c + 1), next_cursor: page.next_cursor };
     return {
       kind: "revalidate",
       prefixPages: [{ ...page, items: prefixItems, next_cursor: cursor }],
-      prefixParams: [firstParam],
+      prefixParams: [merged.pageParams[0]],
+      tailPages: [tailPage0, ...merged.pages.slice(1)],
+      tailParams: [cursor, ...merged.pageParams.slice(1)],
       cursor,
       prefixMeta: {
         merged: prefixItems.length > headLength,
@@ -247,11 +258,27 @@ function planTailRevisit<P extends ListPage>(
   const prefixMeta: HeadMeta = { merged: meta.merged, checkpoints: new Map(meta.checkpoints) };
   const lastItem = lastPage.items.at(-1);
   if (meta.revisit && lastItem !== undefined && rowKey(lastItem) === meta.revisit.afterKey) {
-    return { kind: "revalidate", prefixPages: merged.pages, prefixParams: merged.pageParams, cursor: meta.revisit.cursor, prefixMeta };
+    return {
+      kind: "revalidate",
+      prefixPages: merged.pages,
+      prefixParams: merged.pageParams,
+      tailPages: [],
+      tailParams: [],
+      cursor: meta.revisit.cursor,
+      prefixMeta,
+    };
   }
   const tailCursor = merged.pages.length > 1 ? merged.pageParams.at(-1) : undefined;
   if (watchTail && tailCursor !== undefined) {
-    return { kind: "revalidate", prefixPages: merged.pages.slice(0, -1), prefixParams: merged.pageParams.slice(0, -1), cursor: tailCursor, prefixMeta };
+    return {
+      kind: "revalidate",
+      prefixPages: merged.pages.slice(0, -1),
+      prefixParams: merged.pageParams.slice(0, -1),
+      tailPages: merged.pages.slice(-1),
+      tailParams: merged.pageParams.slice(-1),
+      cursor: tailCursor,
+      prefixMeta,
+    };
   }
   return { kind: "none" };
 }
@@ -268,7 +295,7 @@ function planBoundary<P extends ListPage>(
   if (!pruned) return planTailRevisit(merged, meta, rowKey, watchTail);
   if (pruned.pageIndex === 0) {
     const first = merged.pages[0];
-    return first ? planPage0Boundary(first, merged.pageParams[0], pruned.rowIndex, meta, headLength, rowKey) : { kind: "prune" };
+    return first ? planPage0Boundary(merged, first, pruned.rowIndex, meta, headLength, rowKey) : { kind: "prune" };
   }
   const cursor = merged.pageParams[pruned.pageIndex];
   if (cursor === undefined) return { kind: "prune" };
@@ -276,6 +303,8 @@ function planBoundary<P extends ListPage>(
     kind: "revalidate",
     prefixPages: merged.pages.slice(0, pruned.pageIndex),
     prefixParams: merged.pageParams.slice(0, pruned.pageIndex),
+    tailPages: merged.pages.slice(pruned.pageIndex),
+    tailParams: merged.pageParams.slice(pruned.pageIndex),
     cursor,
     prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
   };
@@ -391,31 +420,130 @@ function buildPrunedCommit<P extends ListPage>(
   };
 }
 
-function buildBoundaryCommit<P extends ListPage>(
+const MAX_BOUNDARY_PAGES = 8;
+
+interface PagePos {
+  pageIndex: number;
+  rowIndex: number;
+}
+
+function findLastValid<P extends ListPage>(
+  pages: readonly P[],
+  retain: (row: P["items"][number]) => boolean,
+): PagePos | null {
+  for (let p = pages.length - 1; p >= 0; p--) {
+    const page = pages[p];
+    if (!page) continue;
+    for (let i = page.items.length - 1; i >= 0; i--) {
+      if (retain(page.items[i])) return { pageIndex: p, rowIndex: i };
+    }
+  }
+  return null;
+}
+
+function isAtOrPast(pos: PagePos, target: PagePos): boolean {
+  return pos.pageIndex > target.pageIndex || (pos.pageIndex === target.pageIndex && pos.rowIndex >= target.rowIndex);
+}
+
+function trySpliceBoundaryTail<P extends ListPage>(
+  boundary: P,
   plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }>,
-  rawBoundary: P,
+  overlap: PagePos | null,
   retain: (row: P["items"][number]) => boolean,
   rowKey: (row: P["items"][number]) => string,
+): { page: P; afterPages: P[]; afterParams: (string | undefined)[] } | null {
+  if (!overlap || plan.tailPages.at(-1)?.next_cursor == null) return null;
+  const matched = plan.tailPages[overlap.pageIndex];
+  const boundaryLast = boundary.items.at(-1);
+  if (!matched || boundaryLast === undefined) return null;
+  if (rowKey(boundaryLast) !== rowKey(matched.items[overlap.rowIndex])) return null;
+  const rest = matched.items.slice(overlap.rowIndex + 1);
+  const afterPages = plan.tailPages.slice(overlap.pageIndex + 1);
+  if (rest.length === 0 && afterPages.length === 0) return null;
+  if (!rest.every(retain) || !afterPages.every((p) => p.items.every(retain))) return null;
+  return {
+    page: { ...boundary, items: [...boundary.items, ...rest], next_cursor: matched.next_cursor },
+    afterPages,
+    afterParams: plan.tailParams.slice(overlap.pageIndex + 1),
+  };
+}
+
+function finishEmptyBoundary<P extends ListPage>(
+  pages: P[],
+  pageParams: (string | undefined)[],
+  cursor: string,
+  nextCursor: string | null,
+  prefixMeta: HeadMeta,
+  rowKey: (row: P["items"][number]) => string,
 ): { data: ListData<P>; meta: HeadMeta } {
-  const boundaryItems = rawBoundary.items.filter(retain);
-  const boundary: P =
-    boundaryItems.length < rawBoundary.items.length ? { ...rawBoundary, items: boundaryItems, next_cursor: null } : rawBoundary;
-  const pages = [...plan.prefixPages];
-  const lastPrefix = pages.at(-1);
-  if (boundary.items.length > 0) {
-    if (lastPrefix && lastPrefix.next_cursor !== plan.cursor) {
-      pages[pages.length - 1] = { ...lastPrefix, next_cursor: plan.cursor };
-    }
-    return {
-      data: { pages: [...pages, boundary], pageParams: [...plan.prefixParams, plan.cursor] },
-      meta: { ...plan.prefixMeta, revisit: undefined },
-    };
-  }
-  const nextCursor = boundary.next_cursor ?? null;
-  if (lastPrefix) pages[pages.length - 1] = { ...lastPrefix, next_cursor: nextCursor };
+  const last = pages.at(-1);
+  if (last) pages[pages.length - 1] = { ...last, next_cursor: nextCursor };
   const tailItem = pages.at(-1)?.items.at(-1);
-  const revisit = nextCursor == null && tailItem !== undefined ? { cursor: plan.cursor, afterKey: rowKey(tailItem) } : undefined;
-  return { data: { pages, pageParams: [...plan.prefixParams] }, meta: { ...plan.prefixMeta, revisit } };
+  const revisit = nextCursor == null && tailItem !== undefined ? { cursor, afterKey: rowKey(tailItem) } : undefined;
+  return { data: { pages, pageParams }, meta: { ...prefixMeta, revisit } };
+}
+
+function applyBoundaryStep<P extends ListPage>(args: {
+  pages: P[];
+  pageParams: (string | undefined)[];
+  cursor: string;
+  rawBoundary: P;
+  plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }>;
+  lastValid: PagePos | null;
+  retain: (row: P["items"][number]) => boolean;
+  rowKey: (row: P["items"][number]) => string;
+}): { done: { data: ListData<P>; meta: HeadMeta } } | { nextCursor: string } {
+  const { pages, pageParams, cursor, rawBoundary, plan, lastValid, retain, rowKey } = args;
+  const boundaryItems = rawBoundary.items.filter(retain);
+  const clipped = boundaryItems.length < rawBoundary.items.length;
+  const boundary: P = clipped ? { ...rawBoundary, items: boundaryItems, next_cursor: null } : rawBoundary;
+  if (boundary.items.length === 0) {
+    return { done: finishEmptyBoundary(pages, pageParams, cursor, boundary.next_cursor ?? null, plan.prefixMeta, rowKey) };
+  }
+  const prev = pages.at(-1);
+  if (prev && prev.next_cursor !== cursor) pages[pages.length - 1] = { ...prev, next_cursor: cursor };
+  pages.push(boundary);
+  pageParams.push(cursor);
+  const nextCursor = boundary.next_cursor;
+  if (clipped || nextCursor == null || !lastValid) {
+    return { done: { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined } } };
+  }
+  const overlap = findOverlap(plan.tailPages, new Set(boundary.items.map(rowKey)), rowKey);
+  if (overlap && isAtOrPast(overlap, lastValid)) {
+    return { done: { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined } } };
+  }
+  const spliced = trySpliceBoundaryTail(boundary, plan, overlap, retain, rowKey);
+  if (spliced) {
+    pages[pages.length - 1] = spliced.page;
+    pages.push(...spliced.afterPages);
+    pageParams.push(...spliced.afterParams);
+    return { done: { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined } } };
+  }
+  return { nextCursor };
+}
+
+async function revalidateBoundary<P extends ListPage>(
+  plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }>,
+  fetchCursor: (cursor: string) => Promise<P>,
+  superseded: () => boolean,
+  retain: (row: P["items"][number]) => boolean,
+  rowKey: (row: P["items"][number]) => string,
+): Promise<{ data: ListData<P>; meta: HeadMeta } | null> {
+  const pages = [...plan.prefixPages];
+  const pageParams = [...plan.prefixParams];
+  const lastValid = findLastValid(plan.tailPages, retain);
+  const seenCursors = new Set<string>([plan.cursor]);
+  let cursor = plan.cursor;
+  for (let step = 0; step < MAX_BOUNDARY_PAGES; step++) {
+    const rawBoundary = await fetchCursor(cursor);
+    if (superseded()) return null;
+    const outcome = applyBoundaryStep({ pages, pageParams, cursor, rawBoundary, plan, lastValid, retain, rowKey });
+    if ("done" in outcome) return outcome.done;
+    if (seenCursors.has(outcome.nextCursor)) break;
+    seenCursors.add(outcome.nextCursor);
+    cursor = outcome.nextCursor;
+  }
+  return { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined } };
 }
 
 function commitHeadData<P extends ListPage>(
@@ -474,11 +602,16 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
       const pruned = buildPrunedCommit(merged, meta, head.items.length, retain, latest.current.rowKey);
       return commit(pruned.data, pruned.meta);
     }
-    // Revalidate from the server cursor immediately before the pruned or exhausted boundary
-    // using the same request snapshot, preserving late-ingested rows and cursors.
-    const rawBoundary = await latest.current.fetchPage(plan.cursor, signal, snap);
-    if (superseded()) return false;
-    const revalidated = buildBoundaryCommit(plan, rawBoundary, retain, latest.current.rowKey);
+    // Revalidate from the server cursor immediately before the pruned or exhausted boundary using
+    // the same request snapshot, continuing through displaced still-valid rows and keeping cursors aligned.
+    const revalidated = await revalidateBoundary(
+      plan,
+      (cursor) => latest.current.fetchPage(cursor, signal, snap),
+      superseded,
+      retain,
+      latest.current.rowKey,
+    );
+    if (!revalidated) return false;
     return commit(revalidated.data, revalidated.meta, true);
   } catch (e) {
     if (!superseded()) {

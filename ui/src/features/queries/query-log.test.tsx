@@ -441,6 +441,144 @@ describe("live and paused", () => {
       "Europe/Berlin",
     ));
 
+  it("preserves exact-interval draft instants, DST warnings, and incomplete edits across browser timezone changes", () =>
+    withFakeClock(
+      "2026-11-25T14:00:00Z",
+      async () => {
+        mockApi();
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        const { router } = renderApp("/queries?range=24h");
+        await screen.findByRole("table", { name: "Queries" }, T);
+
+        // Pause first so no live tick runs while checking focus-driven and direct-submit behavior.
+        await user.click(screen.getByRole("button", { name: "Live" }));
+        await screen.findByRole("button", { name: "Paused" }, T);
+
+        const openInputs = async () => {
+          await user.click(screen.getByRole("button", { name: /Time range:/ }));
+          return [await screen.findByLabelText("From", undefined, T), screen.getByLabelText("To")] as const;
+        };
+
+        // 1. Edit in New York (EST, UTC-5), switch OS TZ to Los Angeles (PST, UTC-8), focus picker ->
+        // displayed values convert from 09:00..11:00 EST to 06:00..08:00 PST and submit 14:00Z..16:00Z.
+        const [fromInput, toInput] = await openInputs();
+        fireEvent.change(fromInput, { target: { value: "2026-11-25T09:00:00" } });
+        fireEvent.change(toInput, { target: { value: "2026-11-25T11:00:00" } });
+        process.env.TZ = "America/Los_Angeles";
+        act(() => void window.dispatchEvent(new Event("focus")));
+        await waitFor(() => expect(fromInput).toHaveValue("2026-11-25T06:00"), T);
+        expect(toInput).toHaveValue("2026-11-25T08:00");
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(
+          () => expect(router.state.location.search).toMatchObject({ from: "2026-11-25T14:00:00Z", to: "2026-11-25T16:00:00Z" }),
+          T,
+        );
+
+        // 2. Direct submit after OS TZ changes (before any focus or tick) still applies the captured NY instant.
+        process.env.TZ = "America/New_York";
+        const [directFrom] = await openInputs();
+        fireEvent.change(directFrom, { target: { value: "2026-11-25T09:30:00" } });
+        process.env.TZ = "America/Los_Angeles";
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(
+          () => expect(router.state.location.search).toMatchObject({ from: "2026-11-25T14:30:00Z", to: "2026-11-25T16:00:00Z" }),
+          T,
+        );
+
+        // 3. Incomplete edit (empty From) survives OS TZ change without resetting while valid To converts.
+        process.env.TZ = "America/New_York";
+        const [partialFrom, validTo] = await openInputs();
+        fireEvent.change(partialFrom, { target: { value: "" } });
+        fireEvent.change(validTo, { target: { value: "2026-11-25T12:00:00" } });
+        expect(screen.getByRole("alert")).toHaveTextContent("From is not a date and time.");
+        expect(screen.getByRole("button", { name: "Apply interval" })).toBeDisabled();
+        process.env.TZ = "America/Los_Angeles";
+        act(() => void window.dispatchEvent(new Event("focus")));
+        await waitFor(() => expect(validTo).toHaveValue("2026-11-25T09:00"), T);
+        expect(partialFrom).toHaveValue("");
+        expect(screen.getByRole("alert")).toHaveTextContent("From is not a date and time.");
+        fireEvent.change(partialFrom, { target: { value: "2026-11-25T08:00:00" } });
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(
+          () => expect(router.state.location.search).toMatchObject({ from: "2026-11-25T16:00:00Z", to: "2026-11-25T17:00:00Z" }),
+          T,
+        );
+
+        // 4. Ambiguous and skipped DST times keep their warnings in-zone and convert accurately on OS TZ change.
+        process.env.TZ = "America/New_York";
+        const [dstFrom, dstTo] = await openInputs();
+        fireEvent.change(dstFrom, { target: { value: "2026-03-08T02:30:00" } });
+        fireEvent.change(dstTo, { target: { value: "2026-03-08T04:00:00" } });
+        expect(screen.getByText(/clocks skipped in this zone/)).toBeInTheDocument();
+        fireEvent.change(dstFrom, { target: { value: "2026-11-01T01:30:00" } });
+        fireEvent.change(dstTo, { target: { value: "2026-11-01T03:00:00" } });
+        expect(screen.getByText(/happened twice in this zone/)).toBeInTheDocument();
+        process.env.TZ = "America/Los_Angeles";
+        act(() => void window.dispatchEvent(new Event("focus")));
+        // 01:30 EDT = 05:30Z -> 22:30 PDT (Oct 31); 03:00 EST = 08:00Z -> 01:00 PDT (before LA falls back at 09:00Z).
+        await waitFor(() => expect(dstFrom).toHaveValue("2026-10-31T22:30"), T);
+        expect(dstTo).toHaveValue("2026-11-01T01:00");
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(
+          () => expect(router.state.location.search).toMatchObject({ from: "2026-11-01T05:30:00Z", to: "2026-11-01T08:00:00Z" }),
+          T,
+        );
+      },
+      "America/New_York",
+    ));
+
+  it("bounds pre-midnight Today reads to the captured day end even when core handles them after midnight", () =>
+    withFakeClock("2026-11-29T23:59:55Z", async () => {
+      let releaseDelayed: (() => void) | undefined;
+      let holdFirst = true;
+      let rowsOnCore: Rec[] = [makeLogRow("nov29-early", "2026-11-29T12:00:00Z")];
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const evalAtCore = () => {
+              const fromMs = Date.parse(c.query.get("from")!);
+              // Core defaults an absent `to` to its own current clock at execution time.
+              const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
+              const items = rowsOnCore.filter((r) => {
+                const t = Date.parse(String(r.ts));
+                return t >= fromMs && t < toMs;
+              });
+              return { items, next_cursor: null };
+            };
+            if (!holdFirst) return evalAtCore();
+            holdFirst = false;
+            return new Promise((resolve) => {
+              releaseDelayed = () => resolve(evalAtCore());
+            });
+          },
+        },
+      ]);
+
+      const app = renderApp("/queries?range=today&tz=utc");
+      await waitFor(() => expect(releaseDelayed).toBeDefined(), T);
+      const preMidnightCall = gets(calls, "/logs")[0]!;
+      expect(preMidnightCall.query.get("from")).toBe("2026-11-29T00:00:00Z");
+      expect(preMidnightCall.query.get("to")).toBe("2026-11-30T00:00:00Z");
+
+      // Core receives/evaluates the request after midnight with both late Nov 29 and new Nov 30 rows present.
+      vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
+      rowsOnCore = [
+        makeLogRow("nov30-after", "2026-11-30T00:00:02Z"),
+        makeLogRow("nov30-midnight", "2026-11-30T00:00:00Z"),
+        makeLogRow("nov29-last-sec", "2026-11-29T23:59:59Z"),
+        ...rowsOnCore,
+      ];
+      act(() => releaseDelayed?.());
+      await screen.findByText("nov29-last-sec.example", undefined, T);
+      expect(cachedLogNames(app.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z")).toEqual([
+        "nov29-last-sec.example",
+        "nov29-early.example",
+      ]);
+      app.unmount();
+    }));
+
   it("refreshes bounds before the first resumed fetch after being paused", () =>
     withFakeClock(CAPTURED, async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
@@ -481,16 +619,16 @@ describe("live and paused", () => {
         renderApp("/queries?range=today");
         await screen.findByRole("table", { name: "Queries" }, T);
         const reads = () => gets(calls, "/logs");
-        // 10:30 UTC is 11:30 in Europe/Berlin (UTC+1), so local Today starts at 23:00Z the previous day.
+        // 10:30 UTC is 11:30 in Europe/Berlin (UTC+1), so local Today is [2026-11-28T23:00:00Z, 2026-11-29T23:00:00Z).
         expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
-        expect(reads().at(-1)!.query.get("to")).toBeNull();
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T23:00:00Z");
 
         const beforeSwitch = reads().length;
         await user.click(screen.getByRole("button", { name: "Time range: Today" }));
         await user.click(await screen.findByRole("button", { name: "UTC" }, T));
         await waitFor(() => expect(reads().length).toBeGreaterThan(beforeSwitch), T);
         expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
-        expect(reads().at(-1)!.query.get("to")).toBeNull();
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
 
         // Yesterday also depends on the effective timezone: switching back to browser time refetches local midnight-to-midnight.
         await user.click(screen.getByRole("button", { name: "Yesterday" }));
@@ -531,7 +669,7 @@ describe("live and paused", () => {
         // Cross Berlin midnight (11 s, before the 30 s live tick): a separate cache key is created and fetched for the new local day.
         await act(() => vi.advanceTimersByTimeAsync(11_000));
         await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
-        expect(reads().at(-1)!.query.get("to")).toBeNull();
+        expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T23:00:00Z");
         expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z/2026-11-30T23:00:00Z");
         first.unmount();
 
@@ -577,7 +715,7 @@ describe("live and paused", () => {
           await screen.findByText("nov29-p1.example", undefined, T);
         } else {
           expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
-          expect(reads().at(-1)!.query.get("to")).toBeNull();
+          expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
         }
         vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
         const afterMidnight = reads().length;
@@ -640,7 +778,7 @@ describe("live and paused", () => {
           const app = renderApp("/queries?range=today");
           await screen.findByText("ny-morning.example", undefined, T);
           expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T05:00:00Z");
-          expect(reads().at(-1)!.query.get("to")).toBeNull();
+          expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T05:00:00Z");
 
           // While sleeping, the system timezone switches to Los Angeles (PST, UTC-8, where Nov 29
           // starts at 2026-11-29T08:00:00Z) and the clock passes NY midnight (2026-11-30T05:00:05Z).
@@ -708,7 +846,7 @@ describe("live and paused", () => {
           const app = renderApp("/queries?range=today");
           await screen.findByText("den-day.example", undefined, T);
           expect(reads().at(-1)!.query.get("from")).toBe("2026-03-08T07:00:00Z");
-          expect(reads().at(-1)!.query.get("to")).toBeNull();
+          expect(reads().at(-1)!.query.get("to")).toBe("2026-03-09T06:00:00Z");
 
           process.env.TZ = "America/Phoenix";
           rowsOnCore = mar8Rows.slice(1);
@@ -723,7 +861,7 @@ describe("live and paused", () => {
           if (trigger === "refetch") {
             expect(wakeReads.some((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === "2026-03-09T06:00:00Z")).toBe(true);
           }
-          expect(wakeReads.filter((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === null)).toHaveLength(1);
+          expect(wakeReads.filter((c) => c.query.get("from") === "2026-03-08T07:00:00Z" && c.query.get("to") === "2026-03-09T07:00:00Z")).toHaveLength(1);
           const denverCached = cachedLogNames(app.queryClient, "today:local:2026-03-08T07:00:00Z/2026-03-09T06:00:00Z");
           expect(denverCached).toContain("den-day.example");
           expect(denverCached).not.toContain("phx-0600.example");

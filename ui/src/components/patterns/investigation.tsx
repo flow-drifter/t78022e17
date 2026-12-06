@@ -31,8 +31,9 @@ export interface Investigation {
   /** True while the interval moves forward with time and new data is read. */
   following: boolean;
   /**
-   * The interval as a read sends it. While following, `to` is left out: what arrives during the
-   * read belongs to the window. Paused or exact, `to` is sent, so nothing newer is read.
+   * The interval as a read sends it. Followed rolling windows leave `to` out so new records arrive
+   * during the read; followed calendar windows send their captured exclusive day end so delayed
+   * reads cannot cross midnight; paused and exact ranges send `to` so nothing newer is read.
    */
   bounds: () => { from: string; to: string | undefined };
   /** The preset window, for a read that takes nothing else; null when the range is not one. */
@@ -105,19 +106,16 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   const calendar = following && presetSeconds(range.preset) === null;
 
   // Reads take the interval at the moment they are sent: a followed rolling window resolves at
-  // now, while a followed calendar window stays aligned with its keyed calendar day, caps a
-  // rolled-over Today key to its own half-open day [from, nextDayStart), and triggers a rollover
+  // now with an open upper bound, while a followed calendar window stays aligned with its keyed
+  // half-open day [from, dayEnd) so delayed reads cannot cross midnight, and triggers a rollover
   // refresh if midnight has already passed before the next live tick.
   const bounds = React.useCallback(() => {
-    const open = following && range.preset !== "yesterday";
     if (calendar) {
-      const rolled = dayChanged(Date.now());
-      if (rolled) refresh();
-      const to = range.preset === "yesterday" || rolled ? toUrlInstant(new Date(dayEnd)) : undefined;
-      return { from: toUrlInstant(resolved.from), to };
+      if (dayChanged(Date.now())) refresh();
+      return { from: toUrlInstant(resolved.from), to: toUrlInstant(new Date(dayEnd)) };
     }
     const r = following ? resolveRange(range, Date.now(), zone) : resolved;
-    return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
+    return { from: toUrlInstant(r.from), to: following ? undefined : toUrlInstant(r.to) };
   }, [resolved, dayEnd, dayChanged, range, following, calendar, zone, refresh]);
 
   // A followed calendar window's day boundaries depend on both the effective timezone and the

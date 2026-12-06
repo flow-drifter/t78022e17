@@ -461,4 +461,151 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("preserves displaced still-valid rows and cursor alignment across multi-page boundary rereads (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    type Item = { id: string; score: number };
+    type Page = { items: Item[]; next_cursor: string | null };
+    const scored = (...pairs: [string, number][]): Item[] => pairs.map(([id, score]) => ({ id, score }));
+    const ids = (d: InfiniteData<Page>) => d.pages.flatMap((p) => p.items.map((r) => r.id));
+
+    // Scenario A: 2 loaded pages (size 3). Row "5" expires while two late rows ("7b", "7a") fill
+    // the boundary reread from "8", displacing still-valid "6". Revalidation must continue through
+    // "6" and align every page's next_cursor with the next pageParam and oldest committed row.
+    let store = scored(["10", 100], ["9", 90], ["8", 80], ["7", 70], ["6", 60], ["5", 50]);
+    let minScore = 50;
+    let pageSize = 3;
+    const cursors: (string | undefined)[] = [];
+    const fetchPage = (cursor: string | undefined): Promise<Page> => {
+      cursors.push(cursor);
+      const valid = store.filter((r) => r.score >= minScore);
+      const start = cursor ? valid.findIndex((r) => r.id === cursor) + 1 : 0;
+      const slice = valid.slice(start, start + pageSize);
+      const hasMore = start + pageSize < valid.length;
+      return Promise.resolve({ items: slice, next_cursor: hasMore ? slice.at(-1)!.id : null });
+    };
+    const opts = (queryKey: readonly unknown[]) => ({
+      queryKey,
+      fetchPage,
+      rowKey: (r: Item) => r.id,
+      snapshot: () => minScore,
+      keep: (m: number) => (r: Item) => r.score >= m,
+    });
+
+    const a = await mountTwoPages(wrapper, opts(["displaced-boundary"]));
+    expect(ids(a.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5"]);
+
+    // Expire "5" (50 < 60), insert late rows "7b"/"7a" right after "8", and place two older valid
+    // rows ("5b", "5a") below "6" so continuation after the committed boundary is exercised too.
+    minScore = 60;
+    store = scored(["10", 100], ["9", 90], ["8", 80], ["7b", 75], ["7a", 74], ["7", 70], ["6", 60], ["5b", 60], ["5a", 60], ["5", 50]);
+    staleRefocus(qc, ["displaced-boundary"]);
+    await waitFor(() => expect(ids(a.result.current.data!)).toEqual(["10", "9", "8", "7b", "7a", "7", "6", "5b", "5a"]));
+    expect(a.result.current.data!.pageParams).toEqual([undefined, "8", "7"]);
+    expect(a.result.current.data!.pages.map((p) => p.next_cursor)).toEqual(["8", "7", null]);
+    a.unmount();
+
+    // Scenario B: 3 loaded pages (size 3) where an out-of-order row "6" on page 1 expires, a late
+    // row "7b" arrives after "8", and page 2 ("4", "3", "2") stays valid with continuation "2" -> "1".
+    // Revalidation reads "7b"/"7"/"5" from "8", then splices page 2 untouched without rereading cursor "5".
+    pageSize = 3;
+    minScore = 10;
+    store = scored(
+      ["10", 100], ["9", 90], ["8", 80],
+      ["7", 70], ["6", 10], ["5", 50],
+      ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+    );
+    const b = await mountTwoPages(wrapper, opts(["multi-page-splice"]));
+    await act(() => b.result.current.fetchNextPage());
+    await waitFor(() => expect(b.result.current.data?.pages).toHaveLength(3));
+    expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7", "6", "5", "4", "3", "2"]);
+
+    minScore = 20;
+    store = scored(
+      ["10", 100], ["9", 90], ["8", 80],
+      ["7b", 75], ["7", 70], ["6", 10], ["5", 50],
+      ["4", 40], ["3", 30], ["2", 20], ["1", 20],
+    );
+    const beforeSplice = cursors.length;
+    staleRefocus(qc, ["multi-page-splice"]);
+    await waitFor(() => expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2"]));
+    // Fetched head and boundary "8"; spliced page 2 without fetching cursor "5".
+    expect(cursors.slice(beforeSplice)).toEqual([undefined, "8"]);
+    expect(b.result.current.data!.pageParams).toEqual([undefined, "8", "5"]);
+    expect(b.result.current.data!.pages.map((p) => p.next_cursor)).toEqual(["8", "5", "2"]);
+
+    // Continuing pagination from the aligned cursor "2" loads "1" with no duplicates.
+    await act(() => b.result.current.fetchNextPage());
+    await waitFor(() => expect(ids(b.result.current.data!)).toEqual(["10", "9", "8", "7b", "7", "5", "4", "3", "2", "1"]));
+    b.unmount();
+    qc.clear();
+  });
+
+  it("drops stale second-page boundary responses on concurrent updates, pagination errors, and failures (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    let minId = 1;
+    let failOlder = true;
+    let releaseStep2: ((p: P) => void) | undefined;
+    let rejectStep2: ((err: Error) => void) | undefined;
+    const fetchPage = (cursor: string | undefined): Promise<P> => {
+      if (!cursor) return Promise.resolve(page(["6", "5"], "c5"));
+      if (cursor === "c5" && minId === 1) return Promise.resolve(page(["4", "1"], "c1"));
+      if (cursor === "c1") return failOlder ? Promise.reject(new Error("older load failed")) : Promise.resolve(page(["0"], null));
+      if (cursor === "c5") return Promise.resolve(page(["4.2", "4.1"], "c4.1"));
+      return new Promise<P>((resolve, reject) => {
+        releaseStep2 = resolve;
+        rejectStep2 = reject;
+      });
+    };
+    const { result, unmount } = await mountTwoPages(wrapper, {
+      queryKey: ["boundary-step2-race"],
+      fetchPage,
+      rowKey: byId,
+      snapshot: () => minId,
+      keep: (m) => (r) => Number(r.id) >= m,
+    });
+
+    // 1. Concurrent Load-older error while boundary continuation page 2 ("c4a") is in flight:
+    // settling step 2 must not commit partial step 1 or clear the pagination error.
+    minId = 2;
+    staleRefocus(qc, ["boundary-step2-race"]);
+    await waitFor(() => expect(releaseStep2).toBeDefined());
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.isFetchNextPageError).toBe(true));
+    await act(async () => releaseStep2?.(page(["4"], null)));
+    expect(rows(result.current.data!)).toEqual(["6", "5", "4", "1"]);
+    expect(result.current.error?.message).toBe("older load failed");
+
+    // 2. Network failure on boundary continuation page 2 leaves the cache atomic and surfaces error.
+    failOlder = false;
+    await act(() => result.current.fetchNextPage());
+    await waitFor(() => expect(result.current.isFetchNextPageError).toBe(false));
+    act(() => {
+      qc.setQueryData(["boundary-step2-race"], {
+        pages: [page(["6", "5"], "c5"), page(["4", "1"], "c1")],
+        pageParams: [undefined, "c5"],
+      });
+    });
+    releaseStep2 = undefined;
+    rejectStep2 = undefined;
+    staleRefocus(qc, ["boundary-step2-race"]);
+    await waitFor(() => expect(rejectStep2).toBeDefined());
+    await act(async () => rejectStep2?.(new Error("step2 unavailable")));
+    await waitFor(() => expect(result.current.error?.message).toBe("step2 unavailable"));
+    expect(rows(result.current.data!)).toEqual(["6", "5", "4", "1"]);
+
+    // 3. Same-millisecond cache update while boundary continuation page 2 is pending drops step 2.
+    releaseStep2 = undefined;
+    staleRefocus(qc, ["boundary-step2-race"]);
+    await waitFor(() => expect(releaseStep2).toBeDefined());
+    const cachedQuery = qc.getQueryCache().get(hashKey(["boundary-step2-race"]))!;
+    const prevAt = cachedQuery.state.dataUpdatedAt;
+    act(() => {
+      qc.setQueryData(["boundary-step2-race"], data(page(["99", "98"], null)), { updatedAt: prevAt });
+    });
+    await act(async () => releaseStep2?.(page(["4"], null)));
+    expect(rows(qc.getQueryData(["boundary-step2-race"])!)).toEqual(["99", "98"]);
+    unmount();
+    qc.clear();
+  });
+
 });

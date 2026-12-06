@@ -382,22 +382,56 @@ const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 interface DraftField {
   text: string;
-  /** Preserved exact instant (from initial bounds or zone conversion) until the user edits this field. */
-  instant: Date | null;
+  /** Captured instant and DST flags from initial bounds, zone conversion, or the edit in `zoneKey`. */
+  parsed: ReturnType<typeof fromInputValue>;
+  /** Effective zone key active when `text` and `parsed` were captured. */
+  zoneKey: string;
 }
 
-function makeField(d: Date, zone: Zone): DraftField {
+function effectiveZoneKey(zone: Zone): string {
+  if (zone === "utc") return "utc";
+  let name = "";
+  try {
+    name = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    // Fall back to fixed-date reference offsets when Intl zone name is unavailable.
+  }
+  const jan = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();
+  const jul = new Date(Date.UTC(2026, 6, 1)).getTimezoneOffset();
+  return `local:${name}:${jan}:${jul}`;
+}
+
+function useEffectiveZoneKey(zone: Zone): string {
+  const current = effectiveZoneKey(zone);
+  const [, setObserved] = React.useState(current);
+  React.useEffect(() => {
+    if (zone !== "local") return;
+    const sync = () => setObserved(effectiveZoneKey("local"));
+    const unsubscribe = focusManager.subscribe((focused) => {
+      if (focused) sync();
+    });
+    window.addEventListener("focus", sync);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("focus", sync);
+    };
+  }, [zone]);
+  return current;
+}
+
+function makeField(d: Date, zone: Zone, zoneKey: string): DraftField {
   const whole = new Date(toUrlInstant(d));
-  return { text: toInputValue(whole, zone), instant: whole };
+  return { text: toInputValue(whole, zone), parsed: { date: whole, adjusted: false, ambiguous: false }, zoneKey };
 }
 
-function convertField(field: DraftField, fromZone: Zone, toZone: Zone): DraftField {
-  const date = field.instant ?? fromInputValue(field.text, fromZone)?.date ?? null;
-  return date ? makeField(date, toZone) : { text: field.text, instant: null };
+function parseDraftEdit(text: string, zone: Zone, zoneKey: string): DraftField {
+  return { text, parsed: fromInputValue(text, zone), zoneKey };
 }
 
-function resolveDraftField(field: DraftField, zone: Zone) {
-  return field.instant ? { date: field.instant, adjusted: false, ambiguous: false } : fromInputValue(field.text, zone);
+function convertField(field: DraftField, toZone: Zone, toZoneKey: string): DraftField {
+  if (field.zoneKey === toZoneKey) return field;
+  if (!field.parsed) return { ...field, zoneKey: toZoneKey };
+  return makeField(field.parsed.date, toZone, toZoneKey);
 }
 
 function pickFlaggedEndpoint(fromFlag: boolean, toFlag: boolean): "From" | "To" | null {
@@ -425,27 +459,28 @@ function syncFieldsForZone(
   to: DraftField,
   dirty: boolean,
   resolved: Resolved,
-  prevZone: Zone,
   nextZone: Zone,
+  nextZoneKey: string,
 ): [DraftField, DraftField] {
-  if (!dirty) return [makeField(resolved.from, nextZone), makeField(resolved.to, nextZone)];
-  return [convertField(from, prevZone, nextZone), convertField(to, prevZone, nextZone)];
+  if (!dirty) return [makeField(resolved.from, nextZone, nextZoneKey), makeField(resolved.to, nextZone, nextZoneKey)];
+  return [convertField(from, nextZone, nextZoneKey), convertField(to, nextZone, nextZoneKey)];
 }
 
 function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone; onApply: (r: TimeRange) => void }) {
-  const [from, setFrom] = React.useState<DraftField>(() => makeField(resolved.from, zone));
-  const [to, setTo] = React.useState<DraftField>(() => makeField(resolved.to, zone));
+  const zoneKey = useEffectiveZoneKey(zone);
+  const [from, setFrom] = React.useState<DraftField>(() => makeField(resolved.from, zone, zoneKey));
+  const [to, setTo] = React.useState<DraftField>(() => makeField(resolved.to, zone, zoneKey));
   const [dirty, setDirty] = React.useState(false);
-  const [shownZone, setShownZone] = React.useState(zone);
-  if (shownZone !== zone) {
-    setShownZone(zone);
-    const [nextFrom, nextTo] = syncFieldsForZone(from, to, dirty, resolved, shownZone, zone);
+  const [shownZoneKey, setShownZoneKey] = React.useState(zoneKey);
+  if (shownZoneKey !== zoneKey) {
+    setShownZoneKey(zoneKey);
+    const [nextFrom, nextTo] = syncFieldsForZone(from, to, dirty, resolved, zone, zoneKey);
     setFrom(nextFrom);
     setTo(nextTo);
   }
   const id = React.useId();
-  const f = resolveDraftField(from, zone);
-  const t = resolveDraftField(to, zone);
+  const f = from.parsed;
+  const t = to.parsed;
   const { problem, adjusted, twice } = validateExactDraft(f, t);
   return (
     <form
@@ -466,7 +501,7 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
             step={1}
             value={from.text}
             onChange={(e) => {
-              setFrom({ text: e.target.value, instant: null });
+              setFrom(parseDraftEdit(e.target.value, zone, effectiveZoneKey(zone)));
               setDirty(true);
             }}
           />
@@ -479,7 +514,7 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
             step={1}
             value={to.text}
             onChange={(e) => {
-              setTo({ text: e.target.value, instant: null });
+              setTo(parseDraftEdit(e.target.value, zone, effectiveZoneKey(zone)));
               setDirty(true);
             }}
           />
