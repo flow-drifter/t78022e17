@@ -723,8 +723,8 @@ discard_recovery_staging() {
 # inside `./snapshots` (pinned root FD 7 + exclusively locked FD 9), verifies that immutable copy
 # against `expected-id`, optionally copies its exact verified manifest to `out-manifest`, and
 # moves the verified directory to `dest`. Caller holds FD 7 + exclusive FD 9 with CWD at FD 7.
-promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest] [display-snaps]
-	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"; pvb_display="${5:-$SNAPSHOTS_DIR}"
+promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest] [display-snaps] [mtime-ref]
+	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"; pvb_display="${5:-$SNAPSHOTS_DIR}"; pvb_mtime_ref="${6:-}"
 	check_root_snapshots_coherent "$pvb_display" || return 2
 	recovery_staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.recover.XXXXXX") || return 1
 	recovery_staging_name=$(basename -- "$recovery_staging")
@@ -757,6 +757,11 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 	fi
 	if ! check_root_snapshots_coherent "$pvb_display"; then
 		discard_recovery_staging
+		return 2
+	fi
+	if [ -n "$pvb_mtime_ref" ] && ! touch -m -r "$pvb_mtime_ref" -- "$recovery_staging" 2>/dev/null; then
+		discard_recovery_staging
+		err "could not preserve backup mtime from $pvb_mtime_ref"
 		return 2
 	fi
 	if mv -- "$recovery_staging" "$pvb_dest"; then
@@ -810,10 +815,10 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
 		rdcl_pvb_rc=0
-		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			remove_tree "$rdcl_cand"
+			remove_tree "$rdcl_cand" || return 1
 			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
@@ -843,10 +848,10 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
 		rdcl_pvb_rc=0
-		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			remove_tree "$rdcl_cand"
+			remove_tree "$rdcl_cand" || return 1
 			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
@@ -1086,50 +1091,89 @@ list_safe_dir_entries() { # dir name-glob
 	[ "$lsde_saw_dir" -eq 1 ]
 }
 
-# Enumerates intact direct prune-candidate entries under `snaps-dir` without splitting basenames
-# on newlines or tabs, ordered newest-to-oldest by mtime (nanosecond UTC ISO timestamp, tie-broken
-# lexicographically by basename). Requires `opendir`/`readdir` to succeed under lock and skips
-# non-managed entries and arbitrary control-byte names before stat/sort so nested caches stay
-# untouched while denied `readdir` fails closed. Sets `enumerated_entries`.
-enumerate_managed_snapshot_entries() { # snaps-dir
-	emse_snaps="$1"
-	enumerated_entries=""
-	emse_rows=""
-	if ! list_safe_dir_entries "$emse_snaps" '*'; then
-		err "could not list $emse_snaps"
+# Reads `path`'s mtime as a UTC nanosecond ISO timestamp (`YYYY-MM-DD HH:MM:SS.NNNNNNNNN`)
+# into `utc_mtime`. Fails closed if `stat` fails or emits a control-byte/empty timestamp.
+stat_utc_mtime() { # path -> sets utc_mtime
+	sum_path="$1"
+	utc_mtime=$(TZ=UTC0 stat -c '%y' -- "$sum_path" 2>/dev/null) || utc_mtime=""
+	case "$utc_mtime" in
+	*" "*" "*) utc_mtime="${utc_mtime% *}" ;;
+	*) ;;
+	esac
+	if ! is_safe_managed_name "$utc_mtime"; then
+		err "could not inspect $sum_path"
 		return 1
 	fi
-	while IFS= read -r emse_name || [ -n "$emse_name" ]; do
-		[ -n "$emse_name" ] || continue
-		is_prune_candidate_name "$emse_name" || continue
-		emse_path="$emse_snaps/$emse_name"
-		emse_mtime=$(TZ=UTC0 stat -c '%y' -- "$emse_path" 2>/dev/null) || emse_mtime=""
-		case "$emse_mtime" in
-		*" "*" "*) emse_mtime="${emse_mtime% *}" ;;
-		*) ;;
-		esac
-		if ! is_safe_managed_name "$emse_mtime"; then
-			err "could not inspect $emse_path"
+	case "$utc_mtime" in
+	*.*) ;;
+	*) utc_mtime="${utc_mtime}.000000000" ;;
+	esac
+	return 0
+}
+
+# Copies `src-path`'s exact nanosecond mtime onto `dst-path` iff `src-path` is strictly newer.
+# Fails closed without modifying or removing `src-path` on any inspection or `touch` error so a
+# cleaned-up duplicate never drops the survivor's persisted logical rank.
+persist_newer_mtime() { # src-path dst-path
+	pnm_src="$1"; pnm_dst="$2"
+	stat_utc_mtime "$pnm_src" || return 1
+	pnm_src_mt="$utc_mtime"
+	stat_utc_mtime "$pnm_dst" || return 1
+	pnm_dst_mt="$utc_mtime"
+	if awk 'BEGIN { exit !(("" ARGV[1]) > ("" ARGV[2])) }' "$pnm_src_mt" "$pnm_dst_mt"; then
+		if ! touch -m -r "$pnm_src" -- "$pnm_dst" 2>/dev/null; then
+			err "could not preserve snapshot mtime on $pnm_dst"
 			return 1
 		fi
-		case "$emse_mtime" in
-		*.*) ;;
-		*) emse_mtime="${emse_mtime}.000000000" ;;
+	fi
+	return 0
+}
+
+# Enumerates and classifies intact direct prune-candidate entries under `snaps-dir` once under
+# lock, then orders them canonically by `(mtime DESC, snapshot_id ASC, kind_rank ASC, name ASC)`.
+# Breaking mtime ties by snapshot ID (with unknown-ID `uncertain` entries sorting first at any
+# tied timestamp) keeps retention rank invariant across survivor layouts and recovery promotions.
+# Sets `psl_classified` (`kind<TAB>id<TAB>name` lines).
+classify_and_order_snapshot_entries() { # snaps-dir
+	cose_snaps="$1"
+	psl_classified=""
+	cose_rows=""
+	if ! list_safe_dir_entries "$cose_snaps" '*'; then
+		err "could not list $cose_snaps"
+		return 1
+	fi
+	while IFS= read -r cose_name || [ -n "$cose_name" ]; do
+		[ -n "$cose_name" ] || continue
+		is_prune_candidate_name "$cose_name" || continue
+		stat_utc_mtime "$cose_snaps/$cose_name" || return 1
+		cose_mtime="$utc_mtime"
+		classify_snapshot_entry "$cose_snaps" "$cose_name"
+		[ -n "$entry_kind" ] || continue
+		case "$entry_kind" in
+		"$KIND_UNCERTAIN") cose_rank=0 ;;
+		live) cose_rank=1 ;;
+		hold) cose_rank=2 ;;
+		"$KIND_REPLACING") cose_rank=3 ;;
+		*) cose_rank=4 ;;
 		esac
-		emse_rows="${emse_rows}${emse_mtime}${tab}${emse_name}${nl}"
+		cose_rows="${cose_rows}${cose_mtime}${tab}${entry_id}${tab}${cose_rank}${tab}${cose_name}${tab}${entry_kind}${nl}"
 	done <<-EOF
 		$listed_entries
 	EOF
-	[ -n "$emse_rows" ] || return 0
-	emse_sorted=$(printf '%s' "$emse_rows" | sort -t "$tab" -k1,1r -k2,2) || {
-		err "could not sort snapshot entries in $emse_snaps"
+	[ -n "$cose_rows" ] || return 0
+	cose_sorted=$(printf '%s' "$cose_rows" | sort -t "$tab" -k1,1r -k2,2 -k3,3 -k4,4) || {
+		err "could not sort snapshot entries in $cose_snaps"
 		return 1
 	}
-	while IFS= read -r emse_line || [ -n "$emse_line" ]; do
-		[ -n "$emse_line" ] || continue
-		enumerated_entries="${enumerated_entries}${emse_line#*"$tab"}${nl}"
+	while IFS= read -r cose_line || [ -n "$cose_line" ]; do
+		[ -n "$cose_line" ] || continue
+		cose_rest="${cose_line#*"$tab"}"
+		cose_id="${cose_rest%%"$tab"*}"; cose_rest="${cose_rest#*"$tab"}"
+		cose_rest="${cose_rest#*"$tab"}"
+		cose_name="${cose_rest%%"$tab"*}"; cose_kind="${cose_rest#*"$tab"}"
+		psl_classified="${psl_classified}${cose_kind}${tab}${cose_id}${tab}${cose_name}${nl}"
 	done <<-EOF
-		$emse_sorted
+		$cose_sorted
 	EOF
 	return 0
 }
@@ -1276,6 +1320,21 @@ is_live_verified_snapshot_cached() { # snaps-dir id
 	return 1
 }
 
+lookup_id_entry() { # table id -> sets found_entry
+	lie_table="$1"; lie_id="$2"
+	found_entry=""
+	while IFS= read -r lie_row || [ -n "$lie_row" ]; do
+		[ -n "$lie_row" ] || continue
+		if [ "${lie_row%%"$tab"*}" = "$lie_id" ]; then
+			found_entry="${lie_row#*"$tab"}"
+			return 0
+		fi
+	done <<-EOF
+		$lie_table
+	EOF
+	return 1
+}
+
 prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 	pre_snaps="$1"; pre_kind="$2"; pre_id="$3"; pre_name="$4"
 	pre_path="$pre_snaps/$pre_name"
@@ -1286,8 +1345,13 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 		;;
 	uncertain) ;;
 	hold)
-		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id" ||
-			has_word "$psl_kept_holds" "$pre_id"; then
+		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id"; then
+			if has_line "$psl_rank_preserved_names" "$pre_name"; then
+				persist_newer_mtime "$pre_path" "$pre_snaps/$pre_id" || return 1
+			fi
+			remove_tree "$pre_path" || return 1
+			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
+		elif has_word "$psl_kept_holds" "$pre_id"; then
 			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path"; then
@@ -1308,10 +1372,20 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 		;;
 	replacing)
 		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id"; then
+			if has_line "$psl_rank_preserved_names" "$pre_name"; then
+				persist_newer_mtime "$pre_path" "$pre_snaps/$pre_id" || return 1
+			fi
 			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif has_word "$psl_full_backup_ids" "$pre_id"; then
 			if ! has_line "$psl_full_backup_names" "$pre_name"; then
+				if has_line "$psl_rank_preserved_names" "$pre_name"; then
+					if ! lookup_id_entry "$psl_full_backup_by_id" "$pre_id"; then
+						err "could not locate surviving backup for $pre_id"
+						return 1
+					fi
+					persist_newer_mtime "$pre_path" "$pre_snaps/$found_entry" || return 1
+				fi
 				remove_tree "$pre_path" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			fi
@@ -1347,8 +1421,9 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 # manifest-only backup; deferring deletion whenever verification/classification is operationally
 # inconclusive; none once that id is live and verified), reclaims interrupted recovery scratch,
 # and applies `keep` retention to distinct snapshot IDs (always retaining `current-id`).
-# Classifies entries once under the exclusive FD 9 lock and carries known identities and
-# uncertainty consistently across all prune passes and final retention.
+# Classifies entries once under the exclusive FD 9 lock, orders canonically by `(mtime, id)`,
+# persists a cleaned duplicate's strictly newer mtime onto its verified survivor before removal,
+# and carries known identities and uncertainty consistently across all prune passes.
 # Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
 prune_snapshots_locked() { # current-id display-snaps
 	psl_current_id="$1"; psl_display="$2"
@@ -1367,19 +1442,17 @@ prune_snapshots_locked() { # current-id display-snaps
 
 	psl_snaps="./$SNAPSHOTS_DIR"
 	psl_kept_holds=" "; psl_kept_backups=" "
-	psl_full_backup_ids=" "; psl_full_backup_names="$nl"
+	psl_full_backup_ids=" "; psl_full_backup_names="$nl"; psl_full_backup_by_id=""
 	psl_uncertain_names="$nl"; psl_removed_names="$nl"
 	psl_rank_preserved_names="$nl"
 	psl_live_verified_ids=" $psl_current_id "
 	psl_live_checked_ids=" $psl_current_id "
 	psl_seen_ranked_ids=" $psl_current_id "
-	psl_classified=""
-	enumerate_managed_snapshot_entries "$psl_snaps" || return 1
-	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
-		[ -n "$psl_name" ] || continue
-		classify_snapshot_entry "$psl_snaps" "$psl_name"
-		[ -n "$entry_kind" ] || continue
-		psl_classified="${psl_classified}${entry_kind}${tab}${entry_id}${tab}${psl_name}${nl}"
+	classify_and_order_snapshot_entries "$psl_snaps" || return 1
+	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do
+		[ -n "$psl_rec" ] || continue
+		entry_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
+		entry_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
 		if [ "$entry_kind" = "$KIND_UNCERTAIN" ]; then
 			psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 			continue
@@ -1420,20 +1493,25 @@ prune_snapshots_locked() { # current-id display-snaps
 			psl_vd_rc=0
 			( verify_dir "$psl_snaps/$psl_name/old" "$entry_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
 			if [ "$psl_vd_rc" -eq 0 ]; then
-				psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
-				psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+				if ! has_word "$psl_seen_ranked_ids" "$entry_id"; then
+					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+				fi
 				if [ "$psl_is_live" -eq 0 ]; then
 					psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
 					psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
+					psl_full_backup_by_id="${psl_full_backup_by_id}${entry_id}${tab}${psl_name}${nl}"
 				fi
 			elif [ "$psl_vd_rc" -eq 2 ]; then
 				psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
-				psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
-				psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+				if ! has_word "$psl_seen_ranked_ids" "$entry_id"; then
+					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+				fi
 			fi
 		fi
 	done <<-EOF
-		$enumerated_entries
+		$psl_classified
 	EOF
 
 	while IFS= read -r psl_rec || [ -n "$psl_rec" ]; do

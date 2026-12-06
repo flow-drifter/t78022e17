@@ -9098,4 +9098,645 @@ mod manifest_tests {
             );
         }
     }
+
+    #[cfg(target_os = "linux")]
+    struct TieCase<'a> {
+        manifests: &'a [PathBuf],
+        ids: &'a [String],
+        a_idx: usize,
+        b_idx: usize,
+        expect_a_retained: bool,
+        tag: &'a str,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_tie_scenario(rig: &ShellRig, shell_bin: &str, unreadable_bin: &Path, case: &TieCase<'_>) {
+        let (id_a, id_b, id_c, id_d) = (
+            &case.ids[case.a_idx],
+            &case.ids[case.b_idx],
+            &case.ids[2],
+            &case.ids[3],
+        );
+        let tag = case.tag;
+        for noop_first in [false, true] {
+            let mode = if noop_first { "noop-then-d" } else { "direct-d" };
+            let cache = rig.tmp.path().join(format!("tie-{tag}-{mode}"));
+            let snaps = cache.join("snapshots");
+            for m_idx in [case.a_idx, case.b_idx, 2usize] {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &cache,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", case.manifests[m_idx].to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+            }
+            let newer = snaps.join(format!(".replacing.{id_a}.newer"));
+            let _ = write_fixture_files(&newer.join("old"), if case.a_idx == 0 { "s1" } else { "s2" });
+            std::fs::copy(&case.manifests[case.a_idx], newer.join("old").join(MANIFEST_NAME)).unwrap();
+
+            // Exact same nanosecond timestamp on B and A's newer backup.
+            set_mtime_spec(&snaps.join(id_a), "@1700000000.000000042");
+            set_mtime_spec(&snaps.join(id_b), "@1700000001.000000000");
+            set_mtime_spec(&newer, "@1700000001.000000000");
+            set_mtime_spec(&snaps.join(id_c), "@1700000001.500000000");
+
+            if noop_first {
+                let noop_c = rig.run_with_shell(
+                    shell_bin,
+                    &cache,
+                    Some(unreadable_bin),
+                    &[],
+                    &["reproduce", case.manifests[2].to_str().unwrap()],
+                );
+                assert!(
+                    noop_c.status.success(),
+                    "[{tag}/{mode}] noop C failed: {}",
+                    String::from_utf8_lossy(&noop_c.stderr)
+                );
+                assert!(
+                    !newer.exists(),
+                    "[{tag}/{mode}] redundant newer backup not cleaned"
+                );
+            }
+            let pub_d = rig.run_with_shell(
+                shell_bin,
+                &cache,
+                Some(unreadable_bin),
+                &[],
+                &["reproduce", case.manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                pub_d.status.success(),
+                "[{tag}/{mode}] publish D failed: {}",
+                String::from_utf8_lossy(&pub_d.stderr)
+            );
+            assert_eq!(
+                snaps.join(id_a).exists(),
+                case.expect_a_retained,
+                "[{tag}/{mode}] A retention mismatch at exact mtime tie"
+            );
+            assert_eq!(
+                snaps.join(id_b).exists(),
+                !case.expect_a_retained,
+                "[{tag}/{mode}] B retention mismatch at exact mtime tie"
+            );
+            for must_keep in [id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps.join(must_keep)),
+                    Ok(Some(must_keep.clone()))
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_backup_noop_rank_persists(
+        rig: &ShellRig,
+        shell_bin: &str,
+        unreadable_bin: &Path,
+        offline_bin: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+        label: &str,
+    ) {
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        for do_recovery in [false, true] {
+            let mode = if do_recovery { "recover" } else { "direct" };
+            let c_bk = rig.tmp.path().join(format!("noop-bk-{mode}-{label}"));
+            let snaps_bk = c_bk.join("snapshots");
+            let (bk_newer, bk_nested, _) =
+                seed_ordered_live_a_rank_cache(rig, shell_bin, &c_bk, ids, manifests, false);
+            let bk_older = snaps_bk.join(format!(".replacing.{id_a}.complete"));
+            std::fs::create_dir_all(&bk_older).unwrap();
+            std::fs::rename(snaps_bk.join(id_a), bk_older.join("old")).unwrap();
+            set_mtime_spec(&bk_older, "@1700000000.000000042");
+
+            for _ in 0..2 {
+                let noop_c = rig.run_with_shell(
+                    shell_bin,
+                    &c_bk,
+                    Some(unreadable_bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()],
+                );
+                assert!(
+                    noop_c.status.success(),
+                    "[{label}/{mode}] backup noop C failed: {}",
+                    String::from_utf8_lossy(&noop_c.stderr)
+                );
+            }
+            assert!(!bk_newer.exists());
+            assert!(bk_older.exists());
+
+            if do_recovery {
+                let cur = c_bk.join("current");
+                std::fs::remove_file(&cur).unwrap();
+                std::os::unix::fs::symlink(format!("snapshots/{id_a}"), &cur).unwrap();
+                let rec_off = rig.run_with_shell(
+                    shell_bin,
+                    &c_bk,
+                    Some(offline_bin),
+                    &[],
+                    &["reproduce", cur.join(MANIFEST_NAME).to_str().unwrap()],
+                );
+                assert!(!rec_off.status.success());
+                assert_eq!(verify_snapshot_checked(&cur), Ok(Some(id_a.clone())));
+                assert!(!bk_older.exists());
+            }
+
+            let pub_d_bk = rig.run_with_shell(
+                shell_bin,
+                &c_bk,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                pub_d_bk.status.success(),
+                "[{label}/{mode}] publish D failed: {}",
+                String::from_utf8_lossy(&pub_d_bk.stderr)
+            );
+            assert!(
+                !snaps_bk.join(id_b).exists(),
+                "[{label}/{mode}] B should expire behind A"
+            );
+            let survivor_dir = if do_recovery {
+                snaps_bk.join(id_a)
+            } else {
+                bk_older.join("old")
+            };
+            assert_eq!(verify_snapshot_checked(&survivor_dir), Ok(Some(id_a.clone())));
+            for keep_id in [id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_bk.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+            assert_eq!(
+                verify_snapshot_checked(&bk_nested.join("current")),
+                Ok(Some(id_a.clone()))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_damaged_noop_does_not_promote(
+        rig: &ShellRig,
+        shell_bin: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        label: &str,
+    ) {
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+        for use_backup in [false, true] {
+            let kind = if use_backup { "bk" } else { "live" };
+            let c_dmg = rig.tmp.path().join(format!("noop-dmg-{kind}-{label}"));
+            let snaps_dmg = c_dmg.join("snapshots");
+            let (dmg_newer, _, _) =
+                seed_ordered_live_a_rank_cache(rig, shell_bin, &c_dmg, ids, manifests, true);
+            let dmg_older = snaps_dmg.join(format!(".replacing.{id_a}.complete"));
+            if use_backup {
+                std::fs::create_dir_all(&dmg_older).unwrap();
+                std::fs::rename(snaps_dmg.join(id_a), dmg_older.join("old")).unwrap();
+                set_mtime_spec(&dmg_older, "@1700000000.000000042");
+            }
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_dmg,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!dmg_newer.exists());
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_dmg,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[3].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!snaps_dmg.join(id_a).exists());
+            assert!(!dmg_older.exists());
+            for keep_id in [id_b, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_dmg.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn persisted_logical_rank_survives_noop_republish_recovery_and_ties() {
+        let rig = ShellRig::new("persist-rank-across-invocations");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+        let unreadable_bin = rig.tmp.path().join("persist-unreadable-bin");
+        std::fs::create_dir_all(&unreadable_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), unreadable_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &unreadable_bin.join("sha256sum"),
+            "#!/bin/sh\ncase \"$(pwd -P)\" in */.replacing.*.newer/old) exit 1 ;; esac\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+
+        let fail_touch_bin = rig.tmp.path().join("fail-touch-r-bin");
+        std::fs::create_dir_all(&fail_touch_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_touch_bin.join("curl")).unwrap();
+        std::fs::copy(unreadable_bin.join("sha256sum"), fail_touch_bin.join("sha256sum")).unwrap();
+        ShellRig::write_exec(
+            &fail_touch_bin.join("touch"),
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"-r\" ] && exit 1; done\nexec /usr/bin/touch \"$@\"\n",
+        );
+
+        let offline_bin = rig.tmp.path().join("persist-offline-bin");
+        std::fs::create_dir_all(&offline_bin).unwrap();
+        ShellRig::write_exec(&offline_bin.join("curl"), "#!/bin/sh\nexit 1\n");
+
+        let (lo_idx, hi_idx) = if ids[0] < ids[1] {
+            (0usize, 1usize)
+        } else {
+            (1usize, 0usize)
+        };
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            // 1) Live A survivor: repeated no-op `reproduce C` persists A's nanosecond rank onto
+            //    `snapshots/<A>` before removing `.replacing.<A>.newer`, so a later `reproduce D`
+            //    retains A, C, D and expires B (1ns older than the cleaned duplicate).
+            let c_live = rig.tmp.path().join(format!("noop-live-{label}"));
+            let snaps_live = c_live.join("snapshots");
+            let (live_newer, live_nested, live_debris) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_live, &ids, &manifests, false);
+            for pass in 0..2 {
+                let noop_c = rig.run_with_shell(
+                    shell_bin,
+                    &c_live,
+                    Some(&unreadable_bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()],
+                );
+                assert!(
+                    noop_c.status.success(),
+                    "[{label}] live noop C pass {pass} failed: {}",
+                    String::from_utf8_lossy(&noop_c.stderr)
+                );
+            }
+            assert!(
+                !live_newer.exists(),
+                "[{label}] redundant newer backup not cleaned"
+            );
+            for junk in &live_debris {
+                assert!(std::fs::symlink_metadata(junk).is_err());
+            }
+            let pub_d_live = rig.run_with_shell(
+                shell_bin,
+                &c_live,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                pub_d_live.status.success(),
+                "[{label}] live publish D after noop C failed: {}",
+                String::from_utf8_lossy(&pub_d_live.stderr)
+            );
+            assert!(
+                !snaps_live.join(id_b).exists(),
+                "[{label}] B should expire behind persisted A"
+            );
+            for keep_id in [id_a, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_live.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+            assert_eq!(
+                verify_snapshot_checked(&live_nested.join("current")),
+                Ok(Some(id_a.clone()))
+            );
+
+            // 2) Complete backup A survivor across repeated no-op C, direct D, and offline recovery.
+            assert_backup_noop_rank_persists(
+                &rig,
+                shell_bin,
+                &unreadable_bin,
+                &offline_bin,
+                &ids,
+                &manifests,
+                label,
+            );
+
+            // 3) Proved-damaged newer duplicate must NOT promote A across invocations.
+            assert_damaged_noop_does_not_promote(&rig, shell_bin, &ids, &manifests, label);
+
+            // 4) Exact nanosecond tie semantics: invariant across direct D vs noop C -> D for
+            //    both `id_A < id_B` and `id_A > id_B`.
+            let lo_tag = format!("lo-{label}");
+            let hi_tag = format!("hi-{label}");
+            assert_tie_scenario(
+                &rig,
+                shell_bin,
+                &unreadable_bin,
+                &TieCase {
+                    manifests: &manifests,
+                    ids: &ids,
+                    a_idx: lo_idx,
+                    b_idx: hi_idx,
+                    expect_a_retained: true,
+                    tag: &lo_tag,
+                },
+            );
+            assert_tie_scenario(
+                &rig,
+                shell_bin,
+                &unreadable_bin,
+                &TieCase {
+                    manifests: &manifests,
+                    ids: &ids,
+                    a_idx: hi_idx,
+                    b_idx: lo_idx,
+                    expect_a_retained: false,
+                    tag: &hi_tag,
+                },
+            );
+
+            // 5) Failure/order guard: if persisting the newer duplicate's mtime (`touch -m -r`)
+            //    fails, pruning must fail closed BEFORE deleting the duplicate, and retry works.
+            let c_err = rig.tmp.path().join(format!("touch-err-{label}"));
+            let snaps_err = c_err.join("snapshots");
+            let (err_newer, _, _) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_err, &ids, &manifests, false);
+            let fail_out = rig.run_with_shell(
+                shell_bin,
+                &c_err,
+                Some(&fail_touch_bin),
+                &[],
+                &["reproduce", manifests[2].to_str().unwrap()],
+            );
+            assert!(
+                !fail_out.status.success(),
+                "[{label}] publish succeeded when persist_newer_mtime failed"
+            );
+            assert!(
+                String::from_utf8_lossy(&fail_out.stderr).contains("could not preserve snapshot mtime"),
+                "[{label}] unexpected stderr on touch -r failure: {}",
+                String::from_utf8_lossy(&fail_out.stderr)
+            );
+            assert!(
+                err_newer.exists(),
+                "[{label}] newer duplicate was removed even though mtime persistence failed"
+            );
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_err,
+                    Some(&unreadable_bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!err_newer.exists());
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_err,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[3].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!snaps_err.join(id_b).exists());
+            assert_eq!(
+                verify_snapshot_checked(&snaps_err.join(id_a)),
+                Ok(Some(id_a.clone()))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_find_reporter_and_removal_errors_propagate_under_both_shells() {
+        let rig = ShellRig::new("reporter-and-removal-errors");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+        let bad_printf_bin = rig.tmp.path().join("bad-printf-bin");
+        std::fs::create_dir_all(&bad_printf_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), bad_printf_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &bad_printf_bin.join("printf"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ \"${1:-}\" = \"${FAIL_PRINTF_FMT:-}\" ]; then\n",
+                "  : > \"$PRINTF_HIT\"\n",
+                "  exit 1\n",
+                "fi\n",
+                "exec /usr/bin/printf \"$@\"\n",
+            ),
+        );
+
+        let bad_rm_bin = rig.tmp.path().join("bad-rm-bin");
+        std::fs::create_dir_all(&bad_rm_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), bad_rm_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &bad_rm_bin.join("rm"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    *\"$FAIL_RM_SUBSTR\"*)\n",
+                "      : > \"$RM_HIT\"\n",
+                "      exit 1 ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/rm \"$@\"\n",
+            ),
+        );
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            // 1) Failed batched `bad%.0s\n` reporter inside `is_owned_recovery_staging_dir`:
+            //    `find` exits non-zero, staging dir with unexpected subdirectory is retained
+            //    untouched (never mistaken for owned empty scratch), while valid empty recovery
+            //    staging IS reclaimed and non-owned staging with notes.txt stays untouched.
+            let c_rep = rig.tmp.path().join(format!("rep-bad-{label}"));
+            let snaps_rep = c_rep.join("snapshots");
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_rep,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[0].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            let caller_sub = snaps_rep.join(".staging.recover.rep002");
+            std::fs::create_dir_all(caller_sub.join("sub")).unwrap();
+            std::fs::write(caller_sub.join("sub").join("keep.txt"), b"keep-sub\n").unwrap();
+            let own_empty = snaps_rep.join(".staging.recover.own002");
+            std::fs::create_dir_all(&own_empty).unwrap();
+            let caller_file = snaps_rep.join(".staging.recover.usr002");
+            std::fs::create_dir_all(&caller_file).unwrap();
+            std::fs::write(caller_file.join("notes.txt"), b"keep-notes\n").unwrap();
+
+            let hit_bad = rig.tmp.path().join(format!("hit-bad-{label}"));
+            let out_bad = rig.run_with_shell(
+                shell_bin,
+                &c_rep,
+                Some(&bad_printf_bin),
+                &[
+                    ("FAIL_PRINTF_FMT", "bad%.0s\\n"),
+                    ("PRINTF_HIT", hit_bad.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[0].to_str().unwrap()],
+            );
+            assert!(
+                out_bad.status.success(),
+                "[{label}] bad-marker staging retain run failed: {}",
+                String::from_utf8_lossy(&out_bad.stderr)
+            );
+            assert!(hit_bad.exists(), "[{label}] bad%.0s\\n printf stub did not fire");
+            assert_eq!(
+                std::fs::read_to_string(caller_sub.join("sub").join("keep.txt")).unwrap(),
+                "keep-sub\n",
+                "[{label}] failed reporter deleted non-owned staging dir"
+            );
+            assert!(
+                !own_empty.exists(),
+                "[{label}] valid empty staging control not reclaimed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(caller_file.join("notes.txt")).unwrap(),
+                "keep-notes\n"
+            );
+
+            // 2) Failed `dir%.0s\n` reporter on outer enumeration fails closed non-zero.
+            let hit_dir = rig.tmp.path().join(format!("hit-dir-{label}"));
+            let out_dir = rig.run_with_shell(
+                shell_bin,
+                &c_rep,
+                Some(&bad_printf_bin),
+                &[
+                    ("FAIL_PRINTF_FMT", "dir%.0s\\n"),
+                    ("PRINTF_HIT", hit_dir.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[0].to_str().unwrap()],
+            );
+            assert!(hit_dir.exists(), "[{label}] dir%.0s\\n printf stub did not fire");
+            assert!(
+                !out_dir.status.success(),
+                "[{label}] failed outer find reporter falsely returned success"
+            );
+
+            // 3) Refused debris removal propagates non-zero exit status cleanly.
+            let c_rm = rig.tmp.path().join(format!("rm-fail-{label}"));
+            let snaps_rm = c_rm.join("snapshots");
+            for (idx, m) in manifests[0..3].iter().enumerate() {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c_rm,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+                set_mtime(&snaps_rm.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+            }
+            let corrupt_rep = snaps_rm.join(format!(".replacing.{id_a}.refused"));
+            std::fs::create_dir_all(corrupt_rep.join("old")).unwrap();
+            std::fs::write(corrupt_rep.join("old").join(MANIFEST_NAME), b"corrupt\n").unwrap();
+
+            let hit_debris = rig.tmp.path().join(format!("hit-debris-{label}"));
+            let out_debris = rig.run_with_shell(
+                shell_bin,
+                &c_rm,
+                Some(&bad_rm_bin),
+                &[
+                    ("FAIL_RM_SUBSTR", ".refused"),
+                    ("RM_HIT", hit_debris.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[2].to_str().unwrap()],
+            );
+            assert!(hit_debris.exists(), "[{label}] debris rm stub did not fire");
+            assert!(
+                !out_debris.status.success(),
+                "[{label}] refused debris removal falsely returned success"
+            );
+            assert!(corrupt_rep.exists());
+            // Once removal works again, debris cleans up cleanly.
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_rm,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[2].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!corrupt_rep.exists());
+
+            // 4) Refused expired-ID removal on 4th distinct ID propagates non-zero status;
+            //    ordinary keep=3 expiry succeeds on retry and agrees with Rust verification.
+            let hit_exp = rig.tmp.path().join(format!("hit-exp-{label}"));
+            let out_exp = rig.run_with_shell(
+                shell_bin,
+                &c_rm,
+                Some(&bad_rm_bin),
+                &[
+                    ("FAIL_RM_SUBSTR", id_a.as_str()),
+                    ("RM_HIT", hit_exp.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(hit_exp.exists(), "[{label}] expired-ID rm stub did not fire");
+            assert!(
+                !out_exp.status.success(),
+                "[{label}] refused expired-ID removal falsely returned success"
+            );
+            assert!(snaps_rm.join(id_a).exists());
+
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_rm,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[3].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            assert!(!snaps_rm.join(id_a).exists());
+            for keep_id in [id_b, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_rm.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+        }
+    }
 }
