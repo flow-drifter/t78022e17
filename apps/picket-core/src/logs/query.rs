@@ -259,48 +259,79 @@ impl Filters {
         // Half-open, as every range is (A-1): a record at `to` belongs to the next range.
         // Stored `e.ts` has microsecond precision (floored via `format_micros`), so a sub-us
         // `from` (`rem_ns > 0`) excludes `floor_us(from)` (`>`), and a sub-us `to` (`rem_ns > 0`)
-        // includes `floor_us(to)` (`<=`), preserving honest `[from, to)` nanosecond semantics
-        // while keeping `events_ts` indexed range scans on non-negative bounds.
-        let from_s = crate::util::ts(&from);
-        let to_s = crate::util::ts(&to);
+        // includes `floor_us(to)` (`<=`), preserving honest `[from, to)` nanosecond semantics.
         let from_strict = from.subsec_nanosecond().rem_euclid(1_000) != 0;
-        let to_inclusive = to.subsec_nanosecond().rem_euclid(1_000) != 0;
+        let mut to_inclusive = to.subsec_nanosecond().rem_euclid(1_000) != 0;
+        let from_s = crate::util::ts(&from);
+        let mut to_s = crate::util::ts(&to);
+        // For microsecond-stored timestamps, strict `< to` equals `<= to - 1us`. On a negative
+        // year boundary (such as a `Dec 31 23:00..Jan 1 00:00` hourly bucket), normalizing `to` to
+        // `to - 1us` puts both endpoints in the same negative year, where SQLite lexical order is
+        // exact temporal order and uses the `events_ts` index directly.
+        if let Some((fy, _)) = crate::blobs::parse_negative_year_ts(&from_s)
+            && !to_inclusive
+            && to > from
+            && let Ok(prev_us) = to.checked_sub(SignedDuration::from_micros(1))
+        {
+            let prev_s = crate::util::ts(&prev_us);
+            if crate::blobs::parse_negative_year_ts(&prev_s).map(|(y, _)| y) == Some(fy) {
+                to_s = prev_s;
+                to_inclusive = true;
+            }
+        }
+        let from_neg = crate::blobs::parse_negative_year_ts(&from_s);
+        let to_neg = crate::blobs::parse_negative_year_ts(&to_s);
+        let direct_indexed = match (from_neg, to_neg) {
+            (None, None) => true,
+            (Some((fy, _)), Some((ty, _))) => fy == ty,
+            _ => false,
+        };
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         let mut clause = String::from("WHERE ");
-        if let Some((y, rest)) = crate::blobs::parse_negative_year_ts(&from_s) {
-            let rest = rest.to_string();
-            args.push(Box::new(y));
-            let p1 = args.len();
-            args.push(Box::new(rest));
-            let p2 = args.len();
-            let pred = if from_strict {
-                crate::blobs::negative_year_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-            } else {
-                crate::blobs::negative_year_at_or_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-            };
-            clause.push_str(&pred);
-        } else {
+        if direct_indexed {
             args.push(Box::new(from_s));
-            let op = if from_strict { ">" } else { ">=" };
-            clause.push_str(&format!("e.ts {op} ?{}", args.len()));
-        }
-        clause.push_str(" AND ");
-        if let Some((y, rest)) = crate::blobs::parse_negative_year_ts(&to_s) {
-            let rest = rest.to_string();
-            args.push(Box::new(y));
-            let p1 = args.len();
-            args.push(Box::new(rest));
-            let p2 = args.len();
-            let pred = if to_inclusive {
-                crate::blobs::negative_year_at_or_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-            } else {
-                crate::blobs::negative_year_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
-            };
-            clause.push_str(&pred);
-        } else {
+            let op_from = if from_strict { ">" } else { ">=" };
+            clause.push_str(&format!("e.ts {op_from} ?{}", args.len()));
+            clause.push_str(" AND ");
             args.push(Box::new(to_s));
-            let op = if to_inclusive { "<=" } else { "<" };
-            clause.push_str(&format!("e.ts {op} ?{}", args.len()));
+            let op_to = if to_inclusive { "<=" } else { "<" };
+            clause.push_str(&format!("e.ts {op_to} ?{}", args.len()));
+        } else {
+            if let Some((y, rest)) = from_neg {
+                let rest = rest.to_string();
+                args.push(Box::new(y));
+                let p1 = args.len();
+                args.push(Box::new(rest));
+                let p2 = args.len();
+                let pred = if from_strict {
+                    crate::blobs::negative_year_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                } else {
+                    crate::blobs::negative_year_at_or_after_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                };
+                clause.push_str(&pred);
+            } else {
+                args.push(Box::new(from_s));
+                let op = if from_strict { ">" } else { ">=" };
+                clause.push_str(&format!("e.ts {op} ?{}", args.len()));
+            }
+            clause.push_str(" AND ");
+            if let Some((y, rest)) = to_neg {
+                let rest = rest.to_string();
+                args.push(Box::new(y));
+                let p1 = args.len();
+                args.push(Box::new(rest));
+                let p2 = args.len();
+                let pred = if to_inclusive {
+                    crate::blobs::negative_year_at_or_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                } else {
+                    crate::blobs::negative_year_before_sql("e.ts", &format!("?{p1}"), &format!("?{p2}"))
+                };
+                clause.push_str(&pred);
+            } else {
+                args.push(Box::new(to_s));
+                let op = if to_inclusive { "<=" } else { "<" };
+                clause.push_str(&format!("e.ts {op} ?{}", args.len()));
+            }
         }
         let mut add = |cond: &str, v: Box<dyn rusqlite::ToSql>, clause: &mut String| {
             args.push(v);
@@ -450,9 +481,17 @@ fn count_partition_decisions(
     Ok(())
 }
 
+fn format_bound(t: &Timestamp) -> String {
+    if t.subsec_nanosecond().rem_euclid(1_000) != 0 {
+        format!("{t:.9}")
+    } else {
+        crate::util::ts(t)
+    }
+}
+
 /// The totals of `GET logs`'s filters (`cursor` and `limit` are ignored), over the newest
-/// [`TOTALS_MAX_PARTITIONS`] logical hours of the range, matching [`search`]'s logical bounds,
-/// ordering, and cross-partition record uniqueness.
+/// [`TOTALS_MAX_PARTITIONS`] distinct physical partitions of the range, matching [`search`]'s
+/// logical bounds, ordering, and canonical-wins cross-partition record uniqueness.
 pub fn totals(
     store: &LogStore,
     q: &LogQuery,
@@ -465,21 +504,37 @@ pub fn totals(
         .map(|d| (d.to_string(), 0))
         .collect();
     let mut total = 0u64;
-    let buckets = search_buckets(store, f.from, f.to, None)?;
-    let complete = buckets.len() <= TOTALS_MAX_PARTITIONS;
-    let mut from = f.from;
-    for bucket in buckets.into_iter().take(TOTALS_MAX_PARTITIONS) {
-        if !complete {
-            // Newest first: the last logical hour counted is where counting began.
-            from = f.from.max(bucket.hour);
-        }
+    let on_disk: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
+    // Cap by distinct physical partition files intersecting `[f.from, f.to)` (counting a
+    // pre-epoch file once even when it can serve both its own hour and its preceding legacy hour).
+    let mut candidate_files: Vec<Timestamp> = on_disk
+        .iter()
+        .copied()
+        .filter(|&p| {
+            f.from < f.to
+                && ((p < f.to && super::partition::hour_end(&p) > f.from)
+                    || (p <= Timestamp::UNIX_EPOCH
+                        && prev_hour(p).is_some_and(|prev| prev < f.to && p > f.from)))
+        })
+        .collect();
+    candidate_files.reverse();
+    let complete = candidate_files.len() <= TOTALS_MAX_PARTITIONS;
+    let from = if complete {
+        f.from
+    } else {
+        // Newest first: the oldest of the newest `TOTALS_MAX_PARTITIONS` files is where counting
+        // begins, ensuring `search([totals.from, totals.to))` touches the exact same logical set.
+        f.from.max(candidate_files[TOTALS_MAX_PARTITIONS - 1])
+    };
+    let buckets = search_buckets_from_list(on_disk, from, f.to, None);
+    for bucket in buckets {
         let (range_from, range_to) = if bucket.clamp_to_hour {
             (
-                f.from.max(bucket.hour),
+                from.max(bucket.hour),
                 f.to.min(super::partition::hour_end(&bucket.hour)),
             )
         } else {
-            (f.from, f.to)
+            (from, f.to)
         };
         if bucket.partitions.len() == 1 {
             let Some(p) = store.open(&bucket.partitions[0], false)? else {
@@ -492,14 +547,14 @@ pub fn totals(
             continue;
         }
         // Overlapping pre-epoch pair (`[canonical, legacy]`): aggregate the canonical partition
-        // directly, then count only rows from the legacy neighbour not already matched in the
-        // canonical partition (keyed by primary key `(edge_id, boot, seq)`).
-        let mut primary: Option<(Partition, String, SqlArgs)> = None;
-        if let Some(p0) = store.open(&bucket.partitions[0], false)?
-            && let Some((clause0, args0)) = f.clause_in_range(&p0, range_from, range_to)
+        // directly, then count only rows from the legacy neighbour whose primary key
+        // `(edge_id, boot, seq)` is absent from the canonical partition (unconditional
+        // canonical-wins parity with `search`, `detail`, and `grants`).
+        let primary = store.open(&bucket.partitions[0], false)?;
+        if let Some(p0) = primary.as_ref()
+            && let Some((clause0, args0)) = f.clause_in_range(p0, range_from, range_to)
         {
-            count_partition_decisions(&p0, &clause0, &args0, &mut total, &mut by)?;
-            primary = Some((p0, clause0, args0));
+            count_partition_decisions(p0, &clause0, &args0, &mut total, &mut by)?;
         }
         for part_hour in &bucket.partitions[1..] {
             let Some(p) = store.open(part_hour, false)? else {
@@ -508,16 +563,10 @@ pub fn totals(
             let Some((clause, args)) = f.clause_in_range(&p, range_from, range_to) else {
                 continue;
             };
-            let Some((p0, clause0, args0)) = primary.as_ref() else {
+            let Some(p0) = primary.as_ref() else {
                 count_partition_decisions(&p, &clause, &args, &mut total, &mut by)?;
                 continue;
             };
-            let k1 = args0.len() + 1;
-            let k2 = args0.len() + 2;
-            let k3 = args0.len() + 3;
-            let mut check = p0.conn.prepare(&format!(
-                "SELECT 1 FROM events e {clause0} AND e.edge_id = ?{k1} AND e.boot = ?{k2} AND e.seq = ?{k3} LIMIT 1"
-            ))?;
             let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
             let mut st = p.conn.prepare(&format!(
                 "SELECT e.edge_id, e.boot, e.seq, e.decision FROM events e {clause}"
@@ -527,12 +576,7 @@ pub fn totals(
                 let edge_id: String = r.get(0)?;
                 let boot: String = r.get(1)?;
                 let seq: i64 = r.get(2)?;
-                let mut check_refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(args0.len() + 3);
-                check_refs.extend(args0.iter().map(|b| b.as_ref()));
-                check_refs.push(&edge_id);
-                check_refs.push(&boot);
-                check_refs.push(&seq);
-                if check.exists(check_refs.as_slice())? {
+                if super::record::has_event_key(p0, &edge_id, &boot, seq)? {
                     continue;
                 }
                 let d: Option<String> = r.get(3)?;
@@ -547,8 +591,8 @@ pub fn totals(
         total,
         by_decision: by,
         complete,
-        from: crate::util::ts(&from),
-        to: crate::util::ts(&f.to),
+        from: format_bound(&from),
+        to: format_bound(&f.to),
     })
 }
 
@@ -641,8 +685,17 @@ fn search_buckets(
         return Ok(Vec::new());
     }
     let on_disk: Vec<Timestamp> = store.list()?.into_iter().map(|(h, _)| h).collect();
-    if on_disk.is_empty() {
-        return Ok(Vec::new());
+    Ok(search_buckets_from_list(on_disk, from, to, cursor_hour))
+}
+
+fn search_buckets_from_list(
+    on_disk: Vec<Timestamp>,
+    from: Timestamp,
+    to: Timestamp,
+    cursor_hour: Option<Timestamp>,
+) -> Vec<SearchBucket> {
+    if from >= to || on_disk.is_empty() {
+        return Vec::new();
     }
     let mut map: BTreeMap<Timestamp, Vec<Timestamp>> = BTreeMap::new();
     for p in on_disk {
@@ -660,15 +713,14 @@ fn search_buckets(
             map.entry(prev).or_default().push(p);
         }
     }
-    Ok(map
-        .into_iter()
+    map.into_iter()
         .rev()
         .map(|(hour, partitions)| SearchBucket {
             hour,
             partitions,
             clamp_to_hour: hour <= Timestamp::UNIX_EPOCH,
         })
-        .collect())
+        .collect()
 }
 
 fn cmp_rec_desc(a: &Rec, b: &Rec) -> std::cmp::Ordering {
@@ -678,27 +730,23 @@ fn cmp_rec_desc(a: &Rec, b: &Rec) -> std::cmp::Ordering {
         .then_with(|| b.seq.cmp(&a.seq))
 }
 
-fn load_partition_page(
-    store: &LogStore,
+fn load_partition_page_from(
+    p: &Partition,
     f: &Filters,
-    part_hour: &Timestamp,
     range_from: Timestamp,
     range_to: Timestamp,
-    cursor: Option<&Cursor>,
+    cursor: Option<(&str, &str, &str, i64)>,
     limit: usize,
 ) -> Result<Vec<Rec>> {
-    let Some(p) = store.open(part_hour, false)? else {
+    let Some((mut clause, mut args)) = f.clause_in_range(p, range_from, range_to) else {
         return Ok(Vec::new());
     };
-    let Some((mut clause, mut args)) = f.clause_in_range(&p, range_from, range_to) else {
-        return Ok(Vec::new());
-    };
-    if let Some(c) = cursor {
-        args.push(Box::new(c.ts.clone()));
+    if let Some((ts, e, b, s)) = cursor {
+        args.push(Box::new(ts.to_string()));
         let a = args.len();
-        args.push(Box::new(c.e.clone()));
-        args.push(Box::new(c.b.clone()));
-        args.push(Box::new(c.s));
+        args.push(Box::new(e.to_string()));
+        args.push(Box::new(b.to_string()));
+        args.push(Box::new(s));
         clause.push_str(&format!(
             " AND (e.ts, e.edge_id, e.boot, e.seq) < (?{}, ?{}, ?{}, ?{})",
             a,
@@ -713,7 +761,66 @@ fn load_partition_page(
         args.len()
     ));
     let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-    Ok(record::load(&p, &clause, &refs)?)
+    Ok(record::load(p, &clause, &refs)?)
+}
+
+fn load_partition_page(
+    store: &LogStore,
+    f: &Filters,
+    part_hour: &Timestamp,
+    range_from: Timestamp,
+    range_to: Timestamp,
+    cursor: Option<&Cursor>,
+    limit: usize,
+) -> Result<Vec<Rec>> {
+    let Some(p) = store.open(part_hour, false)? else {
+        return Ok(Vec::new());
+    };
+    let cur = cursor.map(|c| (c.ts.as_str(), c.e.as_str(), c.b.as_str(), c.s));
+    load_partition_page_from(&p, f, range_from, range_to, cur, limit)
+}
+
+/// Loads up to `need` rows from a pre-epoch legacy neighbour partition `p`, unconditionally
+/// skipping any key `(edge_id, boot, seq)` that exists in its canonical partition `primary`.
+/// Uses keyset refill so shadowed rows never shorten a page.
+fn load_unshadowed_partition_page(
+    p: &Partition,
+    primary: Option<&Partition>,
+    f: &Filters,
+    range_from: Timestamp,
+    range_to: Timestamp,
+    cursor: Option<&Cursor>,
+    need: usize,
+) -> Result<Vec<Rec>> {
+    let Some(p0) = primary else {
+        let cur = cursor.map(|c| (c.ts.as_str(), c.e.as_str(), c.b.as_str(), c.s));
+        return load_partition_page_from(p, f, range_from, range_to, cur, need);
+    };
+    let mut kept: Vec<Rec> = Vec::with_capacity(need);
+    let mut cur: Option<(String, String, String, i64)> =
+        cursor.map(|c| (c.ts.clone(), c.e.clone(), c.b.clone(), c.s));
+    while kept.len() < need {
+        let batch_lim = need.saturating_sub(kept.len()).max(32);
+        let cur_ref = cur
+            .as_ref()
+            .map(|(ts, e, b, s)| (ts.as_str(), e.as_str(), b.as_str(), *s));
+        let rows = load_partition_page_from(p, f, range_from, range_to, cur_ref, batch_lim)?;
+        let got_len = rows.len();
+        for r in rows {
+            cur = Some((r.ts.clone(), r.edge.clone(), r.boot.clone(), r.seq));
+            if super::record::has_event_key(p0, &r.edge, &r.boot, r.seq)? {
+                continue;
+            }
+            kept.push(r);
+            if kept.len() >= need {
+                break;
+            }
+        }
+        if got_len < batch_lim {
+            break;
+        }
+    }
+    Ok(kept)
 }
 
 fn load_bucket(
@@ -744,12 +851,25 @@ fn load_bucket(
             need,
         );
     }
-    let mut merged: Vec<Rec> = Vec::new();
-    for part_hour in &bucket.partitions {
-        merged.extend(load_partition_page(
-            store,
+    // Overlapping pre-epoch pair (`[canonical, legacy]`): canonical partition wins unconditionally
+    // for any `(edge_id, boot, seq)` present there, ensuring wide pages, 1-by-1 pagination,
+    // filtered queries, `totals`, `detail`, and `grants` all observe the exact same logical set.
+    let primary = store.open(&bucket.partitions[0], false)?;
+    let mut merged: Vec<Rec> = match primary.as_ref() {
+        Some(p0) => {
+            let cur = bucket_cursor.map(|c| (c.ts.as_str(), c.e.as_str(), c.b.as_str(), c.s));
+            load_partition_page_from(p0, f, range_from, range_to, cur, need)?
+        }
+        None => Vec::new(),
+    };
+    for part_hour in &bucket.partitions[1..] {
+        let Some(p) = store.open(part_hour, false)? else {
+            continue;
+        };
+        merged.extend(load_unshadowed_partition_page(
+            &p,
+            primary.as_ref(),
             f,
-            part_hour,
             range_from,
             range_to,
             bucket_cursor,
@@ -757,8 +877,6 @@ fn load_bucket(
         )?);
     }
     merged.sort_by(cmp_rec_desc);
-    let mut seen: HashSet<(String, String, i64)> = HashSet::with_capacity(merged.len());
-    merged.retain(|r| seen.insert((r.edge.clone(), r.boot.clone(), r.seq)));
     merged.truncate(need);
     Ok(merged)
 }
@@ -3968,5 +4086,295 @@ mod legacy_overlap_tests {
                 .any(|line| line.contains("PRIMARY KEY") || line.contains("sqlite_autoindex_events_1")),
             "cross-partition dedup check must use events primary key: {pk_plan:?}"
         );
+    }
+
+    /// Regressions for:
+    /// - Conflicting cross-partition duplicate (`7/allow` in canonical vs `7/block` in legacy +
+    ///   `8/refused`, and reverse): wide page, 1-by-1 pagination, filtered/unfiltered `totals`,
+    ///   and `detail` all agree unconditionally on the canonical row.
+    /// - 38 populated pre-epoch hours in 38 spaced files: `search` returns 38 and `totals` returns
+    ///   `38` with `complete == true`.
+    /// - `+100 ns` upper bound in `totals`: searching `[totals.from, totals.to)` finds the same 1 row.
+    /// - Signed-year neighbour query with 4,096 unrelated rows uses `events_ts` index with
+    ///   `FullscanStep == 0` and bounded VM steps (`< 500`, down from ~241k).
+    #[test]
+    fn conflicting_duplicate_parity_spaced_38_files_totals_roundtrip_and_signed_year_vm_steps() {
+        let retention = std::time::Duration::from_secs(400 * 3600);
+        let core = test_core_db();
+
+        // 1. Conflicting cross-partition duplicate: canonical has `7/allow` at `.200`, legacy has
+        // `7/block` at `.800` and `8/refused` at `.500`.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let now: Timestamp = "1970-01-01T00:10:00Z".parse().unwrap();
+            seed_row(
+                &store,
+                "1969-12-31T23:00:00Z",
+                ("e1", "b1", 7),
+                "1969-12-31T23:59:59.200000Z",
+                "seven-canon.example",
+                "allow",
+            );
+            seed_row(
+                &store,
+                "1970-01-01T00:00:00Z",
+                ("e1", "b1", 7),
+                "1969-12-31T23:59:59.800000Z",
+                "seven-legacy.example",
+                "block",
+            );
+            seed_row(
+                &store,
+                "1970-01-01T00:00:00Z",
+                ("e1", "b1", 8),
+                "1969-12-31T23:59:59.500000Z",
+                "eight-legacy.example",
+                "refused",
+            );
+            let q_all = LogQuery {
+                from: Some("1969-12-31T23:00:00Z".into()),
+                to: Some("1970-01-01T00:00:00Z".into()),
+                ..LogQuery::default()
+            };
+            let wide: Vec<(i64, String)> = page_all(&store, &q_all, retention, now, 10)
+                .into_iter()
+                .map(|r| (r.seq, r.decision))
+                .collect();
+            let one_by_one: Vec<(i64, String)> = page_all(&store, &q_all, retention, now, 1)
+                .into_iter()
+                .map(|r| (r.seq, r.decision))
+                .collect();
+            let want = vec![(8, "refused".to_string()), (7, "allow".to_string())];
+            assert_eq!(
+                wide, want,
+                "wide page must drop canonical-shadowed legacy 7/block"
+            );
+            assert_eq!(one_by_one, want, "1-by-1 pagination must match wide page exactly");
+
+            let tot = totals(&store, &q_all, retention, now).unwrap();
+            assert_eq!(tot.total, 2);
+            assert_eq!(tot.by_decision["allow"], 1);
+            assert_eq!(tot.by_decision["refused"], 1);
+            assert_eq!(tot.by_decision["block"], 0);
+
+            let q_block = LogQuery {
+                decision: Some("block".into()),
+                ..q_all.clone()
+            };
+            assert!(
+                page_all(&store, &q_block, retention, now, 10).is_empty(),
+                "decision=block search must not surface shadowed legacy 7/block"
+            );
+            assert_eq!(totals(&store, &q_block, retention, now).unwrap().total, 0);
+
+            let id7 = super::record::record_id("1969-12-31T23:59:59.200000Z", "e1", "b1", 7);
+            let det7 = detail(&store, &core, &id7).unwrap().unwrap();
+            assert_eq!(det7.record.decision, "allow");
+        }
+
+        // Reverse orientation: canonical has `7/block` at `.800`, legacy has `7/allow` at `.200`
+        // and `8/refused` at `.500`.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let now: Timestamp = "1970-01-01T00:10:00Z".parse().unwrap();
+            seed_row(
+                &store,
+                "1969-12-31T23:00:00Z",
+                ("e1", "b1", 7),
+                "1969-12-31T23:59:59.800000Z",
+                "seven-canon.example",
+                "block",
+            );
+            seed_row(
+                &store,
+                "1970-01-01T00:00:00Z",
+                ("e1", "b1", 7),
+                "1969-12-31T23:59:59.200000Z",
+                "seven-legacy.example",
+                "allow",
+            );
+            seed_row(
+                &store,
+                "1970-01-01T00:00:00Z",
+                ("e1", "b1", 8),
+                "1969-12-31T23:59:59.500000Z",
+                "eight-legacy.example",
+                "refused",
+            );
+            let q_all = LogQuery {
+                from: Some("1969-12-31T23:00:00Z".into()),
+                to: Some("1970-01-01T00:00:00Z".into()),
+                ..LogQuery::default()
+            };
+            let wide: Vec<(i64, String)> = page_all(&store, &q_all, retention, now, 10)
+                .into_iter()
+                .map(|r| (r.seq, r.decision))
+                .collect();
+            let one_by_one: Vec<(i64, String)> = page_all(&store, &q_all, retention, now, 1)
+                .into_iter()
+                .map(|r| (r.seq, r.decision))
+                .collect();
+            let want = vec![(7, "block".to_string()), (8, "refused".to_string())];
+            assert_eq!(wide, want);
+            assert_eq!(
+                one_by_one, want,
+                "1-by-1 pagination must not append shadowed legacy 7/allow"
+            );
+            let tot = totals(&store, &q_all, retention, now).unwrap();
+            assert_eq!(tot.total, 2);
+            assert_eq!(tot.by_decision["block"], 1);
+            assert_eq!(tot.by_decision["refused"], 1);
+            assert_eq!(tot.by_decision["allow"], 0);
+        }
+
+        // 2. 38 spaced pre-epoch populated hours in 38 files (`<= 74` physical files): both
+        // `search` and `totals` must return 38 with `complete == true`.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let top: Timestamp = "1969-12-31T23:00:00Z".parse().unwrap();
+            for i in 0..38i64 {
+                let h = top - SignedDuration::from_hours(i * 2);
+                seed_row(
+                    &store,
+                    &crate::util::ts(&h),
+                    ("e38", "b38", i + 1),
+                    &crate::util::ts(&(h + SignedDuration::from_mins(10))),
+                    "spaced.example",
+                    "block",
+                );
+            }
+            let from = top - SignedDuration::from_hours(38 * 2);
+            let to = top + SignedDuration::from_hours(1);
+            let q38 = LogQuery {
+                from: Some(crate::util::ts(&from)),
+                to: Some(crate::util::ts(&to)),
+                ..LogQuery::default()
+            };
+            let s38 = page_all(&store, &q38, retention, to, 20);
+            let t38 = totals(&store, &q38, retention, to).unwrap();
+            assert_eq!(s38.len(), 38);
+            assert!(t38.complete, "38 physical files must not hit 74-partition cap");
+            assert_eq!(t38.total, 38);
+            assert_eq!(t38.by_decision["block"], 38);
+        }
+
+        // 3. `+100 ns` upper bound round-trip via `totals.from` / `totals.to`: searching the
+        // bounds returned by `totals` must return the exact 1 row counted by `totals`.
+        {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let now: Timestamp = "2026-11-13T11:00:00Z".parse().unwrap();
+            seed_row(
+                &store,
+                "2026-11-13T10:00:00Z",
+                ("e1", "b1", 1),
+                "2026-11-13T10:00:00.500000Z",
+                "ns.example",
+                "block",
+            );
+            let q_ns = LogQuery {
+                from: Some("2026-11-13T10:00:00.000000Z".into()),
+                to: Some("2026-11-13T10:00:00.500000100Z".into()),
+                ..LogQuery::default()
+            };
+            let t_ns = totals(&store, &q_ns, retention, now).unwrap();
+            assert_eq!(t_ns.total, 1);
+            assert_eq!(t_ns.to, "2026-11-13T10:00:00.500000100Z");
+            let s_roundtrip = page_all(
+                &store,
+                &LogQuery {
+                    from: Some(t_ns.from.clone()),
+                    to: Some(t_ns.to.clone()),
+                    ..LogQuery::default()
+                },
+                retention,
+                now,
+                10,
+            );
+            assert_eq!(
+                s_roundtrip.len(),
+                1,
+                "searching [totals.from, totals.to) must return the same 1 row"
+            );
+        }
+
+        // 4. Signed-year neighbour query with 4,096 unrelated rows must use `events_ts` index
+        // with `FullscanStep == 0` and low VM steps (`< 500`, not ~241k).
+        {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let h_neg4: Timestamp = "-000004-01-01T00:00:00Z".parse().unwrap();
+            {
+                let p = store.open(&h_neg4, true).unwrap().unwrap();
+                let tx = p.conn.unchecked_transaction().unwrap();
+                for seq in 1..=4096i64 {
+                    let ts_s = crate::util::ts(&(h_neg4 + SignedDuration::from_millis(seq)));
+                    tx.execute(
+                        "INSERT INTO events(edge_id, boot, seq, ts, qname, decision)
+                         VALUES ('e1', 'b-unrel', ?1, ?2, 'unrelated.example', 'allow')",
+                        rusqlite::params![seq, ts_s],
+                    )
+                    .unwrap();
+                }
+                tx.execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision)
+                     VALUES ('e1', 'b-leg', 1, '-000005-12-31T23:59:59.500000Z', 'leg.example', 'block')",
+                    [],
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            let p = store.open(&h_neg4, false).unwrap().unwrap();
+            let q_from: Timestamp = "-000005-12-31T23:00:00Z".parse().unwrap();
+            let q_to: Timestamp = "-000004-01-01T00:00:00Z".parse().unwrap();
+            let f_neg = Filters::of(
+                &LogQuery::default(),
+                retention,
+                "-000004-01-01T00:10:00Z".parse().unwrap(),
+            )
+            .unwrap();
+            let (clause, args) = f_neg.clause_in_range(&p, q_from, q_to).unwrap();
+            let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+            let plan: Vec<String> = p
+                .conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
+                ))
+                .unwrap()
+                .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|line| line.contains("events_ts"))
+                    && !plan.iter().any(|line| line.contains("SCAN events")),
+                "signed-year neighbour query must use events_ts index, not full scan: {plan:?}"
+            );
+            let mut st = p
+                .conn
+                .prepare(&format!(
+                    "SELECT e.decision, count(*) FROM events e {clause} GROUP BY e.decision"
+                ))
+                .unwrap();
+            let counted: Vec<(String, i64)> = st
+                .query_map(refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let fullscan = st.get_status(rusqlite::StatementStatus::FullscanStep);
+            let vm_steps = st.get_status(rusqlite::StatementStatus::VmStep);
+            assert_eq!(counted, vec![("block".into(), 1)]);
+            assert_eq!(
+                fullscan, 0,
+                "signed-year neighbour query must do 0 fullscan steps"
+            );
+            assert!(
+                vm_steps < 500,
+                "signed-year neighbour query with 4,096 unrelated rows must stay indexed (got {vm_steps} VM steps)"
+            );
+        }
     }
 }
