@@ -2822,4 +2822,376 @@ mod tests {
         assert_eq!(inspected(), 0, "a published file is never a candidate");
         assert_published(d.path(), &metrics);
     }
+
+    /// What bundled SQLite reads as committed for the database at `db`: its files copied whole
+    /// into a private directory and opened read-write there, where SQLite recovers them.
+    /// Returns the version and the number of schema objects.
+    fn sqlite_truth(db: &Path) -> (u32, i64) {
+        let t = tempfile::tempdir().unwrap();
+        let copy = t.path().join("t.db");
+        std::fs::copy(db, &copy).unwrap();
+        for (from, to) in side_files(db).iter().zip(side_files(&copy)) {
+            if from.try_exists().unwrap() {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        let c = Connection::open(&copy).unwrap();
+        let v = user_version(&c).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        (v, n)
+    }
+
+    /// `evidence::committed` agrees with bundled SQLite's recovery of `db`, and leaves every
+    /// file of it as it was. Returns the version.
+    fn agrees_with_sqlite(db: &Path) -> u32 {
+        let dir = db.parent().unwrap();
+        let name = db.file_name().unwrap().to_string_lossy().into_owned();
+        let before = files_of(dir, &name);
+        let (truth, _) = sqlite_truth(db);
+        assert_eq!(
+            evidence::committed(db).unwrap(),
+            evidence::Committed::Version(truth),
+            "{}",
+            db.display()
+        );
+        assert_eq!(files_of(dir, &name), before, "{} left as it was", db.display());
+        truth
+    }
+
+    /// Writes `main` and the side files given as this data directory's `metrics.db`.
+    fn lay_files(metrics: &DbOptions, main: &[u8], wal: Option<&[u8]>, journal: Option<&[u8]>) {
+        for p in std::iter::once(metrics.path.clone()).chain(side_files(&metrics.path)) {
+            remove_if_present(&p).unwrap();
+        }
+        std::fs::write(&metrics.path, main).unwrap();
+        let [w, _, j] = side_files(&metrics.path);
+        if let Some(wal) = wal {
+            std::fs::write(w, wal).unwrap();
+        }
+        if let Some(journal) = journal {
+            std::fs::write(j, journal).unwrap();
+        }
+    }
+
+    /// Coordinator review: a lone header of this release's version, without its first page, is
+    /// not a database; refused, left as it was.
+    #[test]
+    fn a_lone_current_version_header_is_refused_without_changing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(dir.path());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&metrics.path)
+            .unwrap()
+            .set_len(evidence::HEADER_LEN)
+            .unwrap();
+        let before = files_of(dir.path(), "metrics.db");
+        assert_eq!(check_databases(dir.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(dir.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a hot journal of a transaction that began on a database of no pages (a first
+    /// creation, spilled): SQLite rolls it back to an empty database, version 0, whatever the
+    /// spilled main file holds. Refused, left as it was.
+    #[test]
+    fn a_hot_journal_from_an_empty_database_rolls_back_to_nothing() {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(&format!(
+            "PRAGMA cache_size = 8; BEGIN; {METRICS_SQL}; PRAGMA user_version = {}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;",
+            METRICS.version
+        ))
+        .unwrap();
+        let main = std::fs::read(&src).unwrap();
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        assert!(main.len() > 4096 && !journal.is_empty());
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(
+            sqlite_truth(&metrics.path),
+            (0, 0),
+            "SQLite rolls back to nothing"
+        );
+        assert_eq!(agrees_with_sqlite(&metrics.path), 0);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(files_of(d.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a multi-database transaction that committed (its super-journal removed) but
+    /// whose journal for this file could not be deleted: SQLite reads the committed file
+    /// (version 99), not the stale rollback image in the journal. Refused, left as it was.
+    /// Skipped when the process can write a directory it made read-only (root).
+    #[test]
+    fn a_journal_whose_super_journal_is_gone_is_not_rolled_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let attached = b.path().join("m.db");
+        let c = Connection::open(a.path().join("main.db")).unwrap();
+        c.execute("ATTACH ?1 AS b", [attached.to_str().unwrap()]).unwrap();
+        c.execute_batch(&format!(
+            "CREATE TABLE main.t(x); CREATE TABLE b.t(x); PRAGMA b.user_version = {};",
+            METRICS.version
+        ))
+        .unwrap();
+        c.execute_batch(
+            "BEGIN; INSERT INTO main.t VALUES (1); INSERT INTO b.t VALUES (1); \
+             PRAGMA b.user_version = 99;",
+        )
+        .unwrap();
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(b.path().join("probe"), b"").is_ok() {
+            std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: a read-only directory is writable here");
+            return;
+        }
+        // The commit point is the super-journal's removal; the journal in b/ can't be deleted.
+        c.execute_batch("COMMIT").unwrap();
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let main = std::fs::read(&attached).unwrap();
+        let journal = std::fs::read(&side_files(&attached)[2]).unwrap();
+        drop(c);
+        assert!(!journal.is_empty(), "a cold journal is left");
+        assert_eq!(evidence::header_version(&main), 99);
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(
+            sqlite_truth(&metrics.path).0,
+            99,
+            "the committed file, not the journal's image"
+        );
+        assert_eq!(agrees_with_sqlite(&metrics.path), 99);
+        let before = files_of(d.path(), "metrics.db");
+        let e = check_databases(d.path()).unwrap_err();
+        assert!(e.message.contains("schema version 99;"), "{}", e.message);
+        assert_eq!(files_of(d.path(), "metrics.db"), before);
+    }
+
+    /// #140 review: a hot journal over a supported database whose main header is torn (a crash
+    /// in the commit's write-back of the first page): SQLite restores the first page from the
+    /// journal and the whole database. Accepted without the check touching a file; core's
+    /// open then recovers all 9,000 points.
+    #[test]
+    fn a_torn_header_with_a_hot_journal_is_recovered() {
+        let (mut main, journal, sum) = hot_journal_fixture(METRICS.version, 7);
+        main[..100].fill(0xa5);
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(agrees_with_sqlite(&metrics.path), METRICS.version);
+        let before = files_of(d.path(), "metrics.db");
+        check_databases(d.path()).unwrap();
+        assert_eq!(
+            files_of(d.path(), "metrics.db"),
+            before,
+            "the check touched nothing"
+        );
+        let c = open_connection(&metrics, 1024).unwrap();
+        let got: (i64, f64) = c
+            .query_row("SELECT count(*), sum(value) FROM points", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(got, (9000, sum));
+    }
+
+    /// #140 review: a hot journal in several segments (synced as the transaction spilled), the
+    /// first page journaled in a later one, whose header leaves the sizes to the first: SQLite
+    /// rolls the first page back from it. Accepted, left as it was.
+    #[test]
+    fn a_first_page_in_a_later_journal_segment_is_rolled_back() {
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        let c = Connection::open(&src).unwrap();
+        c.execute_batch(&format!(
+            "{METRICS_SQL}; PRAGMA user_version = {}; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+             INSERT INTO points(series_id, ts, value) SELECT i % 7, i, i * 0.5 FROM n;",
+            METRICS.version
+        ))
+        .unwrap();
+        c.execute_batch(
+            "PRAGMA cache_size = 8; BEGIN; UPDATE points SET value = value + 1 WHERE rowid <= 10000; \
+             PRAGMA user_version = 7; UPDATE points SET value = value + 1 WHERE rowid > 10000;",
+        )
+        .unwrap();
+        let mut main = std::fs::read(&src).unwrap();
+        let journal = std::fs::read(&side_files(&src)[2]).unwrap();
+        drop(c);
+        let magic = [0xd9u8, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let segments = (0..journal.len())
+            .step_by(512)
+            .filter(|&o| journal[o..].starts_with(&magic))
+            .count();
+        assert!(segments >= 2, "{segments} journal segment(s)");
+        main[60..64].copy_from_slice(&7u32.to_be_bytes());
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, None, Some(&journal));
+        assert_eq!(agrees_with_sqlite(&metrics.path), METRICS.version);
+        check_databases(d.path()).unwrap();
+    }
+
+    /// #140 review: a main file of one page size beside a WAL of another (written after the
+    /// database was rebuilt at 64 KiB pages): the check reads what SQLite reads.
+    #[test]
+    fn a_wal_of_another_page_size_reads_as_sqlite_reads_it() {
+        let other = tempfile::tempdir().unwrap();
+        let small = other.path().join("small.db");
+        {
+            let c = Connection::open(&small).unwrap();
+            let _: String = c
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .unwrap();
+            c.execute_batch(&format!(
+                "CREATE TABLE t(x); PRAGMA user_version = {};",
+                METRICS.version
+            ))
+            .unwrap();
+        }
+        let big = other.path().join("big.db");
+        let w = Connection::open(&big).unwrap();
+        w.execute_batch("PRAGMA page_size = 65536;").unwrap();
+        let _: String = w
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        w.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x); PRAGMA user_version = 99;")
+            .unwrap();
+        let wal = std::fs::read(&side_files(&big)[0]).unwrap();
+        drop(w);
+        let main = std::fs::read(&small).unwrap();
+        assert_eq!(u16::from_be_bytes([main[16], main[17]]), 4096);
+
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        lay_files(&metrics, &main, Some(&wal), None);
+        let truth = agrees_with_sqlite(&metrics.path);
+        let before = files_of(d.path(), "metrics.db");
+        assert_eq!(
+            check_databases(d.path()).is_ok(),
+            truth == METRICS.version,
+            "{truth}"
+        );
+        if truth != METRICS.version {
+            assert_eq!(files_of(d.path(), "metrics.db"), before);
+        }
+    }
+
+    /// The other fixtures agree with SQLite too: hot journals over supported and foreign files,
+    /// WALs with and without a version, a current file with an ordinary WAL.
+    #[test]
+    fn every_recovery_fixture_agrees_with_sqlite() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, metrics) = fresh(d.path());
+        for (version, in_flight) in [(METRICS.version, 7), (99, METRICS.version)] {
+            let (main, journal, _) = hot_journal_fixture(version, in_flight);
+            lay_files(&metrics, &main, None, Some(&journal));
+            assert_eq!(agrees_with_sqlite(&metrics.path), version);
+        }
+        for sql in [
+            "CREATE TABLE t(x); INSERT INTO t VALUES (1);".to_string(),
+            format!("{METRICS_SQL}; PRAGMA user_version = {};", METRICS.version),
+            format!(
+                "{METRICS_SQL}; PRAGMA user_version = {}; PRAGMA wal_checkpoint(TRUNCATE); \
+                 CREATE TABLE rows(x); INSERT INTO rows VALUES (1);",
+                METRICS.version
+            ),
+        ] {
+            let (main, wal) = wal_fixture(&metrics, &sql);
+            lay_files(&metrics, &main, Some(&wal), None);
+            agrees_with_sqlite(&metrics.path);
+        }
+    }
+
+    /// Reads `rchar` and `wchar` of this process (`/proc/self/io`).
+    fn process_io() -> (u64, u64) {
+        let s = std::fs::read_to_string("/proc/self/io").unwrap();
+        let field = |k: &str| -> u64 {
+            s.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        (field("rchar:"), field("wchar:"))
+    }
+
+    /// Measures the check's I/O and latency (run alone: `--ignored --nocapture`): the clean
+    /// path, a fully checkpointed WAL kept at about 58 MB, and a hot journal.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn measure_the_check() {
+        let measure = |what: &str, db: &Path, runs: u32| {
+            let (r0, w0) = process_io();
+            let t0 = std::time::Instant::now();
+            for _ in 0..runs {
+                evidence::committed(db).unwrap();
+            }
+            let el = t0.elapsed() / runs;
+            let (r1, w1) = process_io();
+            eprintln!(
+                "{what}: {el:?} per check, {} bytes read, {} bytes written per check",
+                (r1 - r0) / u64::from(runs),
+                (w1 - w0) / u64::from(runs)
+            );
+        };
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("tmp")).unwrap();
+        let (_, metrics) = fresh(d.path());
+        measure("clean, no WAL", &metrics.path, 1000);
+
+        let src = d.path().join("tmp").join("src.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let w = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..metrics.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        w.execute_batch(&format!(
+            "PRAGMA journal_size_limit = -1; PRAGMA wal_autocheckpoint = 0; {METRICS_SQL}; \
+             PRAGMA user_version = {}; CREATE TABLE fill(b BLOB);",
+            METRICS.version
+        ))
+        .unwrap();
+        for _ in 0..14 {
+            w.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+                 INSERT INTO fill SELECT randomblob(4000) FROM n;",
+            )
+            .unwrap();
+        }
+        let (busy, log, done): (i64, i64, i64) = w
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((busy, log), (0, done), "fully checkpointed");
+        std::fs::copy(&src, &metrics.path).unwrap();
+        std::fs::copy(&side_files(&src)[0], &side_files(&metrics.path)[0]).unwrap();
+        drop(w);
+        let wal_len = std::fs::metadata(&side_files(&metrics.path)[0]).unwrap().len();
+        eprintln!("checkpointed WAL kept: {wal_len} bytes");
+        measure("checkpointed WAL kept", &metrics.path, 5);
+
+        let (main, journal, _) = hot_journal_fixture(METRICS.version, 7);
+        lay_files(&metrics, &main, None, Some(&journal));
+        eprintln!("hot journal: {} bytes, main {} bytes", journal.len(), main.len());
+        measure("hot journal", &metrics.path, 5);
+    }
 }

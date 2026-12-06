@@ -1,15 +1,25 @@
-//! The committed state of a database file, read from its files without SQLite opening them
-//! (the start checks, [`super::schema::check`]).
+//! The committed state of a database file, decided without opening the file itself (the start
+//! checks, [`super::schema::check`]).
 //!
 //! Opening a file with SQLite is not a neutral read. A read-write connection rolls back a hot
 //! journal and checkpoints and removes the WAL when it closes; one opened on a file of zero pages
 //! deletes the WAL beside it, committed rows and all; a read-only connection creates a WAL and a
 //! 32 KiB SHM beside a WAL-mode file, and can't read a file with a hot journal at all
-//! (`SQLITE_READONLY_ROLLBACK`). So a file core may refuse is never opened: its schema version
-//! is read from the bytes SQLite's recovery would read (file format §1.3, §4.1, §4.3), and only
-//! a file of this release's version goes on to be opened, where SQLite's own recovery applies.
+//! (`SQLITE_READONLY_ROLLBACK`). And what a crash left is SQLite's to interpret (a journal whose
+//! super-journal is gone belongs to a committed transaction; a database of no pages before the
+//! transaction rolls back to nothing; later journal segments inherit the first one's sizes; the
+//! WAL's page size governs). So:
+//!
+//! - **Nothing beside the file** (no WAL or journal with content): the committed state is the
+//!   main file. Its header gives the version; it must hold a complete first page. 100 bytes are
+//!   read, nothing else.
+//! - **A missing or empty main file with a WAL or journal holding content**: ambiguous, refused
+//!   before anything opens it (SQLite would delete that WAL).
+//! - **A WAL or journal with content beside it** (what a crash leaves): bundled SQLite itself
+//!   recovers stand-ins in a private directory ([`recovered`]) and reports the version. The
+//!   originals are never opened by SQLite, and nothing is written beside them.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -19,6 +29,9 @@ pub const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 /// The size of a database file's header.
 pub const HEADER_LEN: u64 = 100;
+
+/// SQLite's largest page: the stand-in of a main file holds this much of it ([`recovered`]).
+const MAX_PAGE: u64 = 65536;
 
 /// The files SQLite keeps beside the database `path`: its WAL, SHM and rollback journal.
 pub fn side_files(path: &Path) -> [PathBuf; 3] {
@@ -32,37 +45,37 @@ pub fn side_files(path: &Path) -> [PathBuf; 3] {
 /// What a database file's files say its last committed state is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Committed {
-    /// Its schema version (`user_version`): from a hot journal's first page if it holds one,
-    /// else the WAL's last committed first page, else the main file's header. An empty main
-    /// file with nothing beside it is an empty database, version 0.
+    /// Its schema version (`user_version`) as SQLite reads it once it has recovered what a crash
+    /// left. An empty main file with nothing beside it is an empty database, version 0.
     Version(u32),
     /// The main file is missing or empty while a WAL or journal with content is beside it.
     /// Committed rows may be there, and SQLite would discard them on opening (a database of no
     /// pages deletes its WAL): nothing may open, replace or remove these files.
     Ambiguous(&'static str),
-    /// Not a database: missing with nothing beside it, not a regular file, or no SQLite header.
-    NotDatabase(&'static str),
+    /// Not a database, or one SQLite can't recover: why.
+    NotDatabase(String),
 }
 
-/// Reads [`Committed`] for the database at `path`, writing nothing and creating no file.
+/// Reads [`Committed`] for the database at `path`. Writes nothing beside it and creates no file
+/// there; see the module docs for what each case reads.
 pub fn committed(path: &Path) -> Result<Committed> {
     let [wal, _shm, journal] = side_files(path);
-    let wal_len = side_len(&wal)?;
-    let journal_len = side_len(&journal)?;
-    let evidence = wal_len.is_some_and(|n| n > 0) || journal_len.is_some_and(|n| n > 0);
+    let wal = side_len(&wal)?.is_some_and(|n| n > 0).then_some(wal);
+    let journal = side_len(&journal)?.is_some_and(|n| n > 0).then_some(journal);
+    let evidence = wal.is_some() || journal.is_some();
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(if evidence {
                 Committed::Ambiguous("is missing but a WAL or journal with content is beside it")
             } else {
-                Committed::NotDatabase("is missing")
+                Committed::NotDatabase("is missing".into())
             });
         }
         Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
     };
     if !meta.is_file() {
-        return Ok(Committed::NotDatabase("is not a regular file"));
+        return Ok(Committed::NotDatabase("is not a regular file".into()));
     }
     if meta.len() == 0 {
         return Ok(if evidence {
@@ -71,32 +84,28 @@ pub fn committed(path: &Path) -> Result<Committed> {
             Committed::Version(0)
         });
     }
+    if evidence {
+        return recovered(path, meta.len(), wal.as_deref(), journal.as_deref());
+    }
     if meta.len() < HEADER_LEN {
-        return Ok(Committed::NotDatabase("is too short to be a database"));
+        return Ok(Committed::NotDatabase("is too short to be a database".into()));
     }
     let mut head = [0u8; 100];
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .with_context(|| format!("read {}", path.display()))?;
     if &head[..16] != SQLITE_HEADER {
-        return Ok(Committed::NotDatabase("is not an SQLite database"));
+        return Ok(Committed::NotDatabase("is not an SQLite database".into()));
     }
     let Some(page_size) = page_size(u16::from_be_bytes([head[16], head[17]])) else {
-        return Ok(Committed::NotDatabase("has an invalid page size"));
+        return Ok(Committed::NotDatabase("has an invalid page size".into()));
     };
-    let mut version = header_version(&head);
-    // SQLite rolls a hot journal back first, then reads through the WAL if one is there.
-    if journal_len.is_some_and(|n| n > 0)
-        && let Some(page1) = journal_page1(&journal)?
-    {
-        version = header_version(&page1);
+    if meta.len() < page_size {
+        return Ok(Committed::NotDatabase(
+            "does not contain a complete first database page".into(),
+        ));
     }
-    if wal_len.is_some_and(|n| n > 0)
-        && let Some(page1) = wal_page1(&wal, page_size)?
-    {
-        version = header_version(&page1);
-    }
-    Ok(Committed::Version(version))
+    Ok(Committed::Version(header_version(&head)))
 }
 
 /// The length of a file beside the database: `None` when missing; a side "file" that isn't a
@@ -124,155 +133,94 @@ pub fn header_version(page1: &[u8]) -> u32 {
     u32::from_be_bytes([page1[60], page1[61], page1[62], page1[63]])
 }
 
-fn be32(b: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-/// The first page as the last committed transaction in the WAL at `path` left it, if that
-/// transaction or an earlier one in the WAL wrote it (file format §4.3, as SQLite's WAL recovery
-/// reads it): frames are valid while their salts match the header's and their running checksum
-/// holds, and count once a commit frame closes them. `None` for a WAL SQLite would ignore (a
-/// bad magic number, header checksum or page size other than the database's) or one with no
-/// committed first page.
-fn wal_page1(path: &Path, page_size: u64) -> Result<Option<Vec<u8>>> {
-    let mut f = std::io::BufReader::with_capacity(
-        256 * 1024,
-        std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?,
-    );
-    let mut head = [0u8; 32];
-    if read_full(&mut f, &mut head)? < head.len() {
-        return Ok(None);
+/// The version bundled SQLite reads from the files a crash left, recovered on stand-ins in a
+/// private directory ([`Scratch`]), never on the originals:
+///
+/// - the main file: a sparse file of its length holding its first 64 KiB (the largest page
+///   size), which is all `PRAGMA user_version` reads: it reads the first page and no schema;
+/// - the journal, when it has content: copied whole (its rollback writes into the stand-in);
+/// - the WAL, when it has content: hard-linked when there is no journal (the connection is then
+///   read-only and opens it `O_RDONLY`: it can't write, checkpoint or remove it), else copied;
+///   copied too when a link can't be made (another filesystem).
+///
+/// SQLite then does what it does on opening the originals: rolls the journal back (or not,
+/// when its super-journal is gone), recovers the WAL into a private SHM, and reads the first
+/// page. Costs, all explicit and only after a crash: 64 KiB written; the journal read and
+/// written; the WAL read once by SQLite's recovery (as `Db::open` reads it again afterwards).
+fn recovered(path: &Path, main_len: u64, wal: Option<&Path>, journal: Option<&Path>) -> Result<Committed> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let scratch = Scratch::new(path)?;
+    let stand_in = scratch.dir.join("db");
+    {
+        let mut src = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&stand_in)
+            .with_context(|| format!("create {}", stand_in.display()))?;
+        std::io::copy(&mut (&mut src).take(main_len.min(MAX_PAGE)), &mut dst)?;
+        dst.set_len(main_len)?;
     }
-    let big = match be32(&head, 0) {
-        0x377f_0682 => false,
-        0x377f_0683 => true,
-        _ => return Ok(None),
+    let [s_wal, _, s_journal] = side_files(&stand_in);
+    if let Some(j) = journal {
+        std::fs::copy(j, &s_journal).with_context(|| format!("copy {}", j.display()))?;
+    }
+    if let Some(w) = wal {
+        let linked = journal.is_none() && std::fs::hard_link(w, &s_wal).is_ok();
+        if !linked {
+            std::fs::copy(w, &s_wal).with_context(|| format!("copy {}", w.display()))?;
+        }
+    }
+    use rusqlite::OpenFlags;
+    let mode = if journal.is_some() {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
     };
-    if u64::from(be32(&head, 8)) != page_size {
-        return Ok(None);
-    }
-    let (salt1, salt2) = (be32(&head, 16), be32(&head, 20));
-    let mut sum = wal_checksum(big, &head[..24], (0, 0));
-    if sum != (be32(&head, 24), be32(&head, 28)) {
-        return Ok(None);
-    }
-    let size = usize::try_from(page_size).context("page size")?;
-    let mut frame = [0u8; 24];
-    let mut page = vec![0u8; size];
-    let (mut pending, mut committed): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-    loop {
-        if read_full(&mut f, &mut frame)? < frame.len() || read_full(&mut f, &mut page)? < size {
-            break;
-        }
-        if (be32(&frame, 8), be32(&frame, 12)) != (salt1, salt2) {
-            break;
-        }
-        sum = wal_checksum(big, &frame[..8], sum);
-        sum = wal_checksum(big, &page, sum);
-        if sum != (be32(&frame, 16), be32(&frame, 20)) {
-            break;
-        }
-        if be32(&frame, 0) == 1 {
-            pending = Some(page.clone());
-        }
-        if be32(&frame, 4) != 0 && pending.is_some() {
-            committed = pending.take();
-        }
-    }
-    Ok(committed)
+    let read = (|| -> rusqlite::Result<i64> {
+        let conn = rusqlite::Connection::open_with_flags(&stand_in, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        let v = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        conn.close().map_err(|(_, e)| e)?;
+        Ok(v)
+    })();
+    Ok(match read {
+        Ok(v) => match u32::try_from(v) {
+            Ok(v) => Committed::Version(v),
+            Err(_) => Committed::NotDatabase(format!("has an invalid schema version {v}")),
+        },
+        Err(e) => Committed::NotDatabase(format!("cannot be recovered by SQLite: {e}")),
+    })
 }
 
-/// SQLite's WAL checksum over `data` (a multiple of 8 bytes), continuing from `sum`.
-fn wal_checksum(big: bool, data: &[u8], sum: (u32, u32)) -> (u32, u32) {
-    let (mut s0, mut s1) = sum;
-    let word = |w: [u8; 4]| {
-        if big {
-            u32::from_be_bytes(w)
-        } else {
-            u32::from_le_bytes(w)
-        }
-    };
-    for c in data.as_chunks::<8>().0 {
-        s0 = s0.wrapping_add(word([c[0], c[1], c[2], c[3]])).wrapping_add(s1);
-        s1 = s1.wrapping_add(word([c[4], c[5], c[6], c[7]])).wrapping_add(s0);
-    }
-    (s0, s1)
+/// A private directory (0700) for [`recovered`]'s stand-ins, removed with what it holds when
+/// dropped: `tmp/` beside the database when there is one (the data directory's, emptied at every
+/// start, on the same filesystem so the WAL can be linked), else the system's.
+struct Scratch {
+    dir: PathBuf,
 }
 
-/// The rollback journal's magic number.
-const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-
-/// The first page as it was before the transaction the hot journal at `path` belongs to, when
-/// the journal holds it (file format §4.1, as SQLite's rollback reads it): segment after segment
-/// while each header has the magic number, records counted by the header (or by the file's
-/// length when it says `0xffffffff`), the first record of page 1 whose checksum holds; reading
-/// stops at the first record whose checksum fails, where SQLite's rollback stops. `None` for a
-/// journal that isn't hot (no magic number) or holds no first page.
-fn journal_page1(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let len = f.metadata()?.len();
-    let mut offset = 0u64;
-    loop {
-        let mut head = [0u8; 28];
-        f.seek(SeekFrom::Start(offset))?;
-        if read_full(&mut f, &mut head)? < head.len() || head[..8] != JOURNAL_MAGIC {
-            return Ok(None);
-        }
-        let (n_rec, nonce) = (be32(&head, 8), be32(&head, 12));
-        let sector = u64::from(be32(&head, 20));
-        let sector = if (512..=65536).contains(&sector) && sector.is_power_of_two() {
-            sector
-        } else {
-            512
+impl Scratch {
+    fn new(db: &Path) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let beside = db.parent().map(|p| p.join("tmp"));
+        let base = match beside {
+            Some(p) if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) => p,
+            _ => std::env::temp_dir(),
         };
-        let psz = u64::from(be32(&head, 24));
-        if !(512..=65536).contains(&psz) || !psz.is_power_of_two() {
-            return Ok(None);
-        }
-        let start = offset + sector;
-        let rec_len = psz + 8;
-        let records = if n_rec == u32::MAX {
-            len.saturating_sub(start) / rec_len
-        } else {
-            u64::from(n_rec)
-        };
-        f.seek(SeekFrom::Start(start))?;
-        let mut rec = vec![0u8; usize::try_from(rec_len).context("page size")?];
-        for _ in 0..records {
-            if read_full(&mut f, &mut rec)? < rec.len() {
-                return Ok(None);
-            }
-            let page = &rec[4..rec.len() - 4];
-            let mut sum = nonce;
-            let mut i = page.len().saturating_sub(200);
-            while i > 0 {
-                sum = sum.wrapping_add(u32::from(page[i]));
-                i = i.saturating_sub(200);
-            }
-            if sum != be32(&rec, rec.len() - 4) {
-                return Ok(None);
-            }
-            if be32(&rec, 0) == 1 {
-                return Ok(Some(page.to_vec()));
-            }
-        }
-        if records == 0 {
-            return Ok(None);
-        }
-        offset = (start + records * rec_len).div_ceil(sector) * sector;
+        let dir = base.join(format!(".db-check-{}", crate::util::random_hex(8)));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("create {}", dir.display()))?;
+        Ok(Self { dir })
     }
 }
 
-/// Reads until `buf` is full or the file ends; how many bytes were read.
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match r.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort scratch cleanup")]
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
-    Ok(n)
 }
