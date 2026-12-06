@@ -10345,7 +10345,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `busy`: too many password checks at once (`Retry-After`). */
+            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -16760,7 +16760,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `busy`: too many password checks at once (`Retry-After`). */
+            /** @description Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`. */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -1744,7 +1744,10 @@ pub fn routes() -> Routes {
                 "429",
                 "`too_many_requests`: this address is blocked after failed sign-ins, or has too many sign-ins checking at once (`Retry-After`).",
             )
-            .err("503", "`busy`: too many password checks at once (`Retry-After`).")
+            .err(
+                "503",
+                "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`.",
+            )
             .err("413", "`bad_body`: the body is over 8 KiB."),
             session::login,
             // Read before any session: a small bound, so stalled sign-ins can't hold much memory.
@@ -1804,7 +1807,10 @@ pub fn routes() -> Routes {
                 "429",
                 "`too_many_requests`: this address is blocked after failed sign-ins, or has too many checks at once (`Retry-After`).",
             )
-            .err("503", "`busy`: too many password checks at once (`Retry-After`).")
+            .err(
+                "503",
+                "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`.",
+            )
             .err("413", "`bad_body`: the body is over 16 KiB."),
             change_password,
             |m| m.layer(axum::extract::DefaultBodyLimit::max(PASSWORD_CHANGE_BODY_LIMIT)),

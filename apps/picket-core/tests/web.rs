@@ -760,7 +760,9 @@ async fn websocket_origin_and_events() {
     let (mut ws, resp) = connect(Some(own), true).await.unwrap();
     assert_eq!(resp.status().as_u16(), 101);
     // An alert reaches the socket as {type: "alert", data}: coalesced, listing it (api.md §7).
-    c.state
+    raise_and_flush_alert(&c, "feed_held:unrelated").await;
+    let expected_id = c
+        .state
         .alerts
         .raise(picket_core::alerts::RaiseSpec::new(
             "feed_held",
@@ -770,28 +772,12 @@ async fn websocket_origin_and_events() {
             json!({}),
         ))
         .await
-        .unwrap();
-    // Other events (e.g. `job` reports from background work started with core) may come first.
-    let v: Value = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "alert" {
-                        return v;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                other => panic!("{other:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(v["type"], "alert");
-    assert_eq!(v["data"]["alerts"][0]["kind"], "feed_held", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["state"], "open", "{v}");
-    assert_eq!(v["data"]["alerts"][0]["deleted"], false, "{v}");
+        .unwrap()
+        .id;
+    let alert = wait_for_alert(&mut ws, expected_id, Duration::from_secs(10)).await;
+    assert_eq!(alert["kind"], "feed_held", "{alert}");
+    assert_eq!(alert["state"], "open", "{alert}");
+    assert_eq!(alert["deleted"], false, "{alert}");
     drop(ws);
 
     // A web.tls change takes effect at restart: until then the Origin must match the scheme
@@ -912,6 +898,38 @@ async fn raise_and_flush_alert(c: &Core, dedupe_key: &str) -> i64 {
     a.id
 }
 
+async fn wait_for_alert<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    expected_id: i64,
+    timeout: Duration,
+) -> Value
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "alert"
+                        && let Some(item) = v["data"]["alerts"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|item| item["id"].as_i64() == Some(expected_id))
+                    {
+                        return item.clone();
+                    }
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the raised alert should reach the socket")
+}
+
 async fn revoke_session(c: &Core, cookie: &str) {
     let r = client()
         .delete(format!("{}/api/ui/v1/session", c.base("http")))
@@ -937,28 +955,7 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
     raise_and_flush_alert(&c, "feed_held:unrelated").await;
     let expected_id = raise_and_flush_alert(&c, "feed_held:x").await;
     let mut ws = finish_ws_upgrade(client_end, conn).await;
-    let alert = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "alert"
-                        && let Some(item) = v["data"]["alerts"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|item| item["id"].as_i64() == Some(expected_id))
-                    {
-                        return item.clone();
-                    }
-                }
-                Some(Ok(_)) => continue,
-                other => panic!("{other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("alert emitted during the upgrade should reach the socket");
+    let alert = wait_for_alert(&mut ws, expected_id, Duration::from_secs(5)).await;
     assert_eq!(alert["kind"], "feed_held", "{alert}");
     assert_eq!(alert["state"], "open", "{alert}");
     assert_eq!(alert["deleted"], false, "{alert}");

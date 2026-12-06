@@ -19877,7 +19877,7 @@
                 }
               }
             },
-            "description": "`busy`: too many password checks at once (`Retry-After`)."
+            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`."
           },
           "default": {
             "content": {
@@ -30391,7 +30391,7 @@
                 }
               }
             },
-            "description": "`busy`: too many password checks at once (`Retry-After`)."
+            "description": "Too many concurrent password checks (`busy`) or a session policy update (`unavailable`). Both responses include `Retry-After`."
           },
           "default": {
             "content": {
