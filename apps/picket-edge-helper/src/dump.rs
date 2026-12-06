@@ -303,12 +303,12 @@ fn lock(m: &Mutex<DumpStore>) -> std::sync::MutexGuard<'_, DumpStore> {
 const MAX_FOREIGN: usize = 4096;
 /// Maximum bounded fresh-socket retries for transport-interrupted foreign-member cleanup.
 const MAX_FOREIGN_DEL_RETRIES: usize = 3;
-/// End-to-end monotonic budget before starting another foreign-member deletion retry in one
-/// `dump` request. The edge's `dump` request timeout is 10 s and each netlink I/O timeout is
-/// 5 s, so refusing retries once 4 s have elapsed keeps a worst-case 5 s retry under 9 s
-/// (leaving headroom so the edge does not drop its control connection), while fast transport
-/// errors (`Io`/`Decode`) still recover on a fresh socket within one request.
-const CLEANUP_RETRY_BUDGET: Duration = Duration::from_secs(4);
+/// Absolute per-request monotonic budget covering header read, socket setup, listing, every
+/// foreign-member cleanup datagram/retry, and final header confirmation. The edge's `dump`
+/// request timeout is 10 s; keeping the helper's hard deadline at 8 s preserves headroom for
+/// framing and guarantees a slow or failing single-set cleanup fails closed with `HelperError`
+/// (isolating that set) instead of breaching the edge's RPC deadline and dropping control.
+const DUMP_REQUEST_BUDGET: Duration = Duration::from_secs(8);
 
 struct ForeignCleanup {
     deleted: usize,
@@ -318,10 +318,10 @@ struct ForeignCleanup {
 }
 
 /// Deletes omitted wider-prefix members with exact result-length accounting and bounded
-/// fresh-socket recovery for transport-interrupted chunks within [`CLEANUP_RETRY_BUDGET`].
+/// fresh-socket recovery for transport-interrupted chunks within an optional absolute `deadline`.
 fn delete_foreign_with(
     mut ops: Vec<SetOp>,
-    started: Duration,
+    deadline: Option<Duration>,
     mut now: impl FnMut() -> Duration,
     mut del: impl FnMut(&[SetOp]) -> Vec<Result<(), IpsetError>>,
 ) -> ForeignCleanup {
@@ -360,8 +360,8 @@ fn delete_foreign_with(
         if ops.is_empty() {
             break;
         }
-        let budget_spent = now().saturating_sub(started) >= CLEANUP_RETRY_BUDGET;
-        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES || budget_spent {
+        let deadline_reached = deadline.is_some_and(|limit| now() >= limit);
+        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES || deadline_reached {
             only_missing_set = false;
             failed += ops.len();
             if let Some(reason) = transport_err {
@@ -384,7 +384,7 @@ fn cleanup_foreign<B: Backend + ?Sized>(
     set: &'static str,
     foreign: Vec<Elem>,
     foreign_over: usize,
-    req_start: Duration,
+    deadline: Option<Duration>,
 ) -> Result<(), HelperError> {
     if foreign.is_empty() {
         return Ok(());
@@ -397,7 +397,12 @@ fn cleanup_foreign<B: Backend + ?Sized>(
             timeout: None,
         })
         .collect();
-    let cleanup = delete_foreign_with(ops, req_start, || b.mono(), |batch| b.ipset_del_ctl(batch));
+    let cleanup = delete_foreign_with(
+        ops,
+        deadline,
+        || b.mono(),
+        |batch| b.ipset_del_ctl_before(batch, deadline),
+    );
     if cleanup.failed > 0 {
         let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
         tracing::warn!(
@@ -408,8 +413,9 @@ fn cleanup_foreign<B: Backend + ?Sized>(
             error = reason,
             "dump: failed to delete members with a wider prefix than Picket adds"
         );
-        // A deletion can race with set replacement. Only a fresh header can confirm absence.
-        let code = if cleanup.only_missing_set && matches!(b.ipset_header(set), Ok(None)) {
+        // A deletion can race with set replacement. Only a fresh header within the request
+        // deadline can confirm absence.
+        let code = if cleanup.only_missing_set && matches!(b.ipset_header_before(set, deadline), Ok(None)) {
             error_code::NO_SET
         } else {
             error_code::INTERNAL
@@ -459,12 +465,16 @@ pub fn is_host_member(e: &Elem) -> bool {
 /// Members with a wider prefix (added by hand) are left out and deleted: they would allow whole
 /// ranges, the edge can't express them in a `delete`, and the reconcile never adopts what it
 /// didn't add (edge-firewall.md §3).
-fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIndex), HelperError> {
-    let req_start = b.mono();
+fn take_with_deadline<B: Backend + ?Sized>(
+    b: &B,
+    set: &'static str,
+    deadline: Option<Duration>,
+) -> Result<(Rows, ExpiryIndex), HelperError> {
     let cap = sets::MAXELEM as usize;
     // Sized from the header (expired entries not yet collected included), so the copy isn't
-    // built by doubling; a failed header read just starts small.
-    let expect = match b.ipset_header(set) {
+    // built by doubling; a failed header read just starts small (unless the request deadline
+    // already elapsed, which the bounded list immediately reports).
+    let expect = match b.ipset_header_before(set, deadline) {
         Ok(Some(h)) => (h.elements.unwrap_or(0) as usize).min(cap),
         _ => 0,
     };
@@ -473,7 +483,7 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
     let mut over = 0usize;
     let mut foreign: Vec<Elem> = Vec::new();
     let mut foreign_over = 0usize;
-    let res = b.ipset_list_observed(set, &mut |m, obs| {
+    let res = b.ipset_list_observed_before(set, deadline, &mut |m, obs| {
         if !is_host_member(&m.elem) {
             if foreign.len() < MAX_FOREIGN {
                 foreign.push(m.elem);
@@ -530,7 +540,7 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
             });
         }
     }
-    cleanup_foreign(b, set, foreign, foreign_over, req_start)?;
+    cleanup_foreign(b, set, foreign, foreign_over, deadline)?;
     Ok((rows, expiry))
 }
 
@@ -542,11 +552,21 @@ fn parse_cursor(c: &str) -> Option<(u64, usize)> {
     Some((id.parse().ok()?, off.parse().ok()?))
 }
 
-/// Serves one `dump` page. Blocking (the first page lists the set from the kernel).
+/// Serves one `dump` page. Blocking (the first page lists the set from the kernel within
+/// [`DUMP_REQUEST_BUDGET`]).
 pub fn page<B: Backend + ?Sized>(
     store: &Mutex<DumpStore>,
     b: &B,
     req: &DumpRequest,
+) -> Result<DumpResponse, HelperError> {
+    page_with_budget(store, b, req, Some(DUMP_REQUEST_BUDGET))
+}
+
+fn page_with_budget<B: Backend + ?Sized>(
+    store: &Mutex<DumpStore>,
+    b: &B,
+    req: &DumpRequest,
+    budget: Option<Duration>,
 ) -> Result<DumpResponse, HelperError> {
     let set = sets::TIMED
         .iter()
@@ -563,9 +583,10 @@ pub fn page<B: Backend + ?Sized>(
     // `used` under the lock after capture.
     let (mut st, pos, id, offset, now) = match &req.cursor {
         None => {
+            let deadline = budget.map(|d| b.mono().saturating_add(d));
             // The slot is taken before the listing, so copies being built count too.
             let slot = reserve(store, b)?;
-            let (rows, expiry) = take(b, set)?;
+            let (rows, expiry) = take_with_deadline(b, set, deadline)?;
             let mut st = lock(store);
             let now = b.mono();
             slot.into_kept(&mut st);
@@ -905,7 +926,7 @@ mod tests {
         }
 
         let store = Mutex::new(DumpStore::default());
-        let p1 = page(&store, &b, &req(None, 2)).unwrap();
+        let p1 = page_with_budget(&store, &b, &req(None, 2), None).unwrap();
         assert_eq!(
             p1.entries
                 .iter()
@@ -1036,7 +1057,7 @@ mod tests {
             st.header_delay = CURSOR_TTL + Duration::from_secs(5);
             st.list_after_delay = Duration::from_secs(3);
         }
-        let p1 = page(&store2, &*b, &req_g4).unwrap();
+        let p1 = page_with_budget(&store2, &*b, &req_g4, None).unwrap();
         // g4 entries were added at T0 with 250 s; 15 s elapsed in Part 1, then 125 s header
         // delay => observed with 110 s left, aged 3 s after observation => 107 s.
         assert_eq!(p1.entries.len(), 2);
@@ -1085,7 +1106,7 @@ mod tests {
         assert!(slow.ipset_add(&ops).iter().all(|r| r.is_ok()));
         slow.st().list_per_row_delay = Duration::from_millis(100);
         let store3 = Mutex::new(DumpStore::default());
-        let first = page(&store3, &slow, &req_g4).unwrap();
+        let first = page_with_budget(&store3, &slow, &req_g4, None).unwrap();
         assert_eq!(first.entries.len(), 2);
         // Row 0 observed at T0 with 500 s; page 1 served at T0 + 249.9 s => 250 s remaining.
         assert_eq!(first.entries[0].timeout_s, 250);
@@ -1150,7 +1171,7 @@ mod tests {
         // Single first page covering all 1,026 rows at T0 + 1,025 s.
         let b = make_backend();
         let store = Mutex::new(DumpStore::default());
-        let p1 = page(
+        let p1 = page_with_budget(
             &store,
             &b,
             &DumpRequest {
@@ -1158,6 +1179,7 @@ mod tests {
                 cursor: None,
                 limit: 2000,
             },
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1172,7 +1194,7 @@ mod tests {
         // all remaining rows together (matching `(elapsed_ms + 500) / 1000` half-up rounding).
         let b_live = make_backend();
         let store_live = Mutex::new(DumpStore::default());
-        let first = page(
+        let first = page_with_budget(
             &store_live,
             &b_live,
             &DumpRequest {
@@ -1180,6 +1202,7 @@ mod tests {
                 cursor: None,
                 limit: 500,
             },
+            None,
         )
         .unwrap();
         assert_eq!(first.entries.len(), 500);
@@ -1210,7 +1233,7 @@ mod tests {
 
         let b_exp = make_backend();
         let store_exp = Mutex::new(DumpStore::default());
-        let first = page(
+        let first = page_with_budget(
             &store_exp,
             &b_exp,
             &DumpRequest {
@@ -1218,6 +1241,7 @@ mod tests {
                 cursor: None,
                 limit: 500,
             },
+            None,
         )
         .unwrap();
         b_exp.advance(Duration::from_millis(500));
@@ -1575,7 +1599,7 @@ mod tests {
         b.st().list_per_row_delay = Duration::from_secs(17 * 86_400);
         let store = Mutex::new(DumpStore::default());
         let expect_p1 = 4 * 86_400u32 + 100;
-        let p1 = page(
+        let p1 = page_with_budget(
             &store,
             &b,
             &DumpRequest {
@@ -1583,6 +1607,7 @@ mod tests {
                 cursor: None,
                 limit: 2,
             },
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1713,7 +1738,7 @@ mod tests {
             st.list_per_row_delay = Duration::from_secs(2); // T0+35: dgram 1 snapshotted (15 s)
         }
         let store = Mutex::new(DumpStore::default());
-        let p = page(
+        let p = page_with_budget(
             &store,
             &b,
             &DumpRequest {
@@ -1721,6 +1746,7 @@ mod tests {
                 cursor: None,
                 limit: 16,
             },
+            None,
         )
         .unwrap();
         // Page served at T0+38 s: true remaining lifetime is 50 - 38 = 12 s for every entry.
@@ -1822,7 +1848,7 @@ mod tests {
             .collect();
         let short = delete_foreign_with(
             dummy_ops.clone(),
-            Duration::ZERO,
+            None,
             || Duration::ZERO,
             |batch| {
                 if batch.len() == 4 {
@@ -1839,7 +1865,7 @@ mod tests {
 
         let mixed = delete_foreign_with(
             dummy_ops.clone(),
-            Duration::ZERO,
+            None,
             || Duration::ZERO,
             |_| {
                 vec![
@@ -1855,7 +1881,7 @@ mod tests {
 
         let missing = delete_foreign_with(
             dummy_ops.clone(),
-            Duration::ZERO,
+            None,
             || Duration::ZERO,
             |ops| vec![Err(IpsetError::Kernel(2)); ops.len()],
         );
@@ -1863,7 +1889,7 @@ mod tests {
 
         let over_err = delete_foreign_with(
             dummy_ops,
-            Duration::ZERO,
+            None,
             || Duration::ZERO,
             |_| vec![Err(IpsetError::Kernel(1)); 10],
         );
@@ -1977,13 +2003,31 @@ mod tests {
             assert!(b.ipset_add(&ops).iter().all(|r| r.is_ok()));
         };
 
-        // 1. A 5 s netlink timeout during foreign cleanup exceeds CLEANUP_RETRY_BUDGET (4 s), so
-        //    dump stops after attempt 0 rather than stacking a second 5 s timeout past edge's 10 s
-        //    request deadline; it fails closed without saving a cursor or leaking the listing slot.
+        // 1. Slow successful list (6 s) + 5 s timeout on initial delete: clamped to the remaining
+        //    2 s of DUMP_REQUEST_BUDGET (8 s total, inside edge's 10 s RPC timeout), fails closed
+        //    without saving a cursor or leaking a listing slot, and leaves other sets healthy.
         let b = setup(3);
+        b.ipset_create(&CreateSpec {
+            name: "picket-g4".into(),
+            set_type: SetType::HashIp,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: sets::MAXELEM,
+        })
+        .unwrap();
+        assert!(
+            b.ipset_add(&[SetOp {
+                set: "picket-g4",
+                elem: Elem::ip(Ipv4Addr::new(8, 8, 8, 8).into()),
+                timeout: Some(120),
+            }])[0]
+                .is_ok()
+        );
         add_foreign(&b, 100);
         {
             let mut st = b.st();
+            st.list_before_delay = Duration::from_secs(6);
             st.del_ctl_delay = Duration::from_secs(5);
             st.del_ctl_faults.push_back((64, IpsetError::Timeout));
             st.ctl_log = Some(Vec::new());
@@ -1992,7 +2036,11 @@ mod tests {
         let store = Mutex::new(DumpStore::default());
         let err = page(&store, &b, &req(None, 2)).unwrap_err();
         assert_eq!(err.code, error_code::INTERNAL);
-        assert_eq!(b.mono() - t0, Duration::from_secs(5));
+        assert_eq!(
+            b.mono() - t0,
+            DUMP_REQUEST_BUDGET,
+            "slow list + initial delete timeout must clamp to absolute 8 s deadline"
+        );
         assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
         {
             let st = store.lock().unwrap();
@@ -2001,39 +2049,104 @@ mod tests {
         }
         assert_eq!(b.members("picket4").len(), 3 + 36);
 
-        // Next healthy dump cleans the remaining 36 entries and succeeds.
-        b.st().del_ctl_delay = Duration::ZERO;
+        // Other timed set dumps cleanly with no leaked slot.
+        {
+            let mut st = b.st();
+            st.list_before_delay = Duration::ZERO;
+            st.del_ctl_delay = Duration::ZERO;
+        }
+        let g4 = page(
+            &store,
+            &b,
+            &DumpRequest {
+                set: "picket-g4".into(),
+                cursor: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert_eq!(g4.entries.len(), 1);
+
+        // Next healthy dump of picket4 cleans the remaining 36 entries and succeeds.
         let p = page(&store, &b, &req(None, 10)).unwrap();
         assert_eq!(p.entries.len(), 3);
         assert_eq!(b.members("picket4").len(), 3);
 
-        // 2. Slow list already consuming 4 s + fast Io error on attempt 0 does not launch a retry
-        //    whose 5 s timeout could breach the 10 s edge RPC deadline.
+        // 2. Multi-chunk cleanup datagrams hitting absolute deadline mid-cleanup (5.5 s list +
+        //    1 s per 64-entry cleanup chunk across 200 entries -> 2 chunks succeed by 7.5 s,
+        //    chunk 2 hits 8.0 s deadline, chunk 3 never sent; fails closed with clean slot).
+        let b = setup(3);
+        add_foreign(&b, 200);
+        {
+            let mut st = b.st();
+            st.list_before_delay = Duration::from_millis(5500);
+            st.del_ctl_chunk_delay = Duration::from_secs(1);
+            st.ctl_log = Some(Vec::new());
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
+        assert_eq!(b.members("picket4").len(), 3 + (200 - 128));
+        {
+            let st = store.lock().unwrap();
+            assert_eq!(st.listing, 0);
+            assert!(st.snaps.is_empty());
+        }
+
+        // 3. Late final header confirmation (6 s list + 1.5 s ENOENT delete + 5 s stalled final
+        //    header): clamped to 8.0 s, returns INTERNAL (never NO_SET and never exceeds deadline).
+        let b = setup(3);
+        add_foreign(&b, 2);
+        {
+            let mut st = b.st();
+            st.header_delays.push_back(Duration::ZERO); // initial sizing header
+            st.header_delays.push_back(Duration::from_secs(5)); // late final confirmation header
+            st.list_before_delay = Duration::from_secs(6);
+            st.del_ctl_delay = Duration::from_millis(1500);
+            st.del_ctl_faults.push_back((0, IpsetError::Kernel(2)));
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        {
+            let st = store.lock().unwrap();
+            assert_eq!(st.listing, 0);
+            assert!(st.snaps.is_empty());
+        }
+
+        // 4. Socket setup/reopen delay exceeding deadline stops at 8.0 s with clean slot.
+        let b = setup(3);
+        {
+            let mut st = b.st();
+            st.ctl_socket_open = false;
+            st.ctl_open_delay = Duration::from_secs(9);
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        assert_eq!(store.lock().unwrap().listing, 0);
+
+        // 5. Healthy slow list (6 s) + healthy fast one-shot foreign cleanup (10 ms) succeeds.
         let b = setup(3);
         add_foreign(&b, 10);
         {
             let mut st = b.st();
-            st.list_before_delay = Duration::from_secs(4);
-            st.del_ctl_faults
-                .push_back((5, IpsetError::Io("broken pipe".into())));
-            st.ctl_log = Some(Vec::new());
+            st.list_before_delay = Duration::from_secs(6);
+            st.del_ctl_delay = Duration::from_millis(10);
         }
-        let store = Mutex::new(DumpStore::default());
-        let err = page(&store, &b, &req(None, 10)).unwrap_err();
-        assert_eq!(err.code, error_code::INTERNAL);
-        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
-        assert!(store.lock().unwrap().snaps.is_empty());
-
-        // 3. Healthy slow list (6 s) + healthy one-shot foreign cleanup still succeeds.
-        let b = setup(3);
-        add_foreign(&b, 10);
-        b.st().list_before_delay = Duration::from_secs(6);
         let store = Mutex::new(DumpStore::default());
         let p = page(&store, &b, &req(None, 10)).unwrap();
         assert_eq!(p.entries.len(), 3);
         assert_eq!(b.members("picket4").len(), 3);
 
-        // 4. Fast transport error (100 ms) well within CLEANUP_RETRY_BUDGET recovers on a fresh
+        // 6. Fast transport error (100 ms) well within DUMP_REQUEST_BUDGET recovers on a fresh
         //    socket in one dump request.
         let b = setup(3);
         add_foreign(&b, 100);

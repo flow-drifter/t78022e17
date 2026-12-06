@@ -23,17 +23,24 @@ const MSG_TRUNC: i32 = 0x20;
 const RECV_BUF: usize = 256 * 1024;
 /// Per-`recv` timeout: a stalled kernel reply fails the call instead of hanging the worker.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Smallest non-zero socket timeout passed to `SO_RCVTIMEO`/`SO_SNDTIMEO` (zero disables timeout).
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_millis(1);
 /// Requests per datagram for batched adds and deletes.
 const BATCH: usize = 64;
 
 struct SocketIo {
     sock: Socket,
     buf: Vec<u8>,
+    timeout: Duration,
 }
 
 trait Transport {
     fn send(&mut self, bytes: &[u8]) -> Result<(), IpsetError>;
     fn recv(&mut self) -> Result<Vec<Reply>, IpsetError>;
+    /// Sets the per-call send/receive timeout (clamped by real sockets to non-zero bounds).
+    fn set_timeout(&mut self, _timeout: Duration) -> Result<(), IpsetError> {
+        Ok(())
+    }
     /// Receives one netlink datagram and stamps `now()` immediately upon receipt, before
     /// user-space decoding or callback fan-out.
     fn recv_observed(
@@ -42,6 +49,23 @@ trait Transport {
     ) -> Result<(Duration, Vec<Reply>), IpsetError> {
         let replies = self.recv()?;
         Ok((now(), replies))
+    }
+}
+
+fn apply_deadline<T: Transport>(
+    io: &mut T,
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+) -> Result<(), IpsetError> {
+    match deadline {
+        None => io.set_timeout(IO_TIMEOUT),
+        Some(limit) => {
+            let remaining = limit.saturating_sub(now());
+            if remaining.is_zero() {
+                return Err(IpsetError::Timeout);
+            }
+            io.set_timeout(remaining.clamp(MIN_SOCKET_TIMEOUT, IO_TIMEOUT))
+        }
     }
 }
 
@@ -85,6 +109,17 @@ impl Transport for SocketIo {
         Ok(proto::decode_datagram(buf)?)
     }
 
+    fn set_timeout(&mut self, timeout: Duration) -> Result<(), IpsetError> {
+        let clamped = timeout.clamp(MIN_SOCKET_TIMEOUT, IO_TIMEOUT);
+        if clamped == self.timeout {
+            return Ok(());
+        }
+        set_socket_timeout(&self.sock, Timeout::Recv, Some(clamped)).map_err(|e| io_err(e.into()))?;
+        set_socket_timeout(&self.sock, Timeout::Send, Some(clamped)).map_err(|e| io_err(e.into()))?;
+        self.timeout = clamped;
+        Ok(())
+    }
+
     fn recv_observed(
         &mut self,
         now: &mut dyn FnMut() -> Duration,
@@ -113,11 +148,16 @@ fn next_seq(seq: &mut u32) -> u32 {
 /// On a `send` or `recv` transport error, every unresolved slot carries that error and the fatal
 /// transport error is returned so callers stop immediately without submitting further chunks on
 /// the broken socket.
-fn send_and_recv_chunk<T: Transport>(
+fn send_and_recv_chunk_before<T: Transport>(
     io: &mut T,
     seq: &mut u32,
     chunk: &[Request],
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
 ) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    if let Err(e) = apply_deadline(io, now, deadline) {
+        return (vec![Err(e.clone()); chunk.len()], Some(e));
+    }
     let mut dgram = Vec::with_capacity(chunk.len() * 96);
     let mut seqs = Vec::with_capacity(chunk.len());
     for r in chunk {
@@ -132,28 +172,15 @@ fn send_and_recv_chunk<T: Transport>(
     let mut pending = chunk.len();
     let mut fatal: Option<IpsetError> = None;
     while pending > 0 {
+        if let Err(e) = apply_deadline(io, now, deadline) {
+            fill_unresolved(&mut results, &e);
+            fatal = Some(e);
+            break;
+        }
         match io.recv() {
-            Ok(replies) => {
-                for r in replies {
-                    let Some(idx) = seqs.iter().position(|&s| s == r.seq()) else {
-                        continue;
-                    };
-                    if results[idx].is_some() {
-                        continue;
-                    }
-                    let res = match r {
-                        Reply::Ack { .. } => Ok(()),
-                        Reply::Error { errno, .. } => Err(IpsetError::Kernel(errno)),
-                        _ => continue,
-                    };
-                    results[idx] = Some(res);
-                    pending -= 1;
-                }
-            }
+            Ok(replies) => apply_chunk_replies(&seqs, replies, &mut results, &mut pending),
             Err(e) => {
-                for r in results.iter_mut().filter(|r| r.is_none()) {
-                    *r = Some(Err(e.clone()));
-                }
+                fill_unresolved(&mut results, &e);
                 fatal = Some(e);
                 break;
             }
@@ -166,15 +193,55 @@ fn send_and_recv_chunk<T: Transport>(
     (done, fatal)
 }
 
-/// Requests answered by an ack each, batched into datagrams of up to [`BATCH`].
-///
-/// Stops after any transport failure (`send` or `recv` error) and reports that error for all
-/// unresolved entries in the current and remaining chunks, so callers can drop and reopen the
-/// socket without waiting a timeout per remaining chunk.
-fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec<Result<(), IpsetError>> {
+fn fill_unresolved(results: &mut [Option<Result<(), IpsetError>>], err: &IpsetError) {
+    for r in results.iter_mut().filter(|r| r.is_none()) {
+        *r = Some(Err(err.clone()));
+    }
+}
+
+fn apply_chunk_replies(
+    seqs: &[u32],
+    replies: Vec<Reply>,
+    results: &mut [Option<Result<(), IpsetError>>],
+    pending: &mut usize,
+) {
+    for r in replies {
+        let Some(idx) = seqs.iter().position(|&s| s == r.seq()) else {
+            continue;
+        };
+        if results[idx].is_some() {
+            continue;
+        }
+        let res = match r {
+            Reply::Ack { .. } => Ok(()),
+            Reply::Error { errno, .. } => Err(IpsetError::Kernel(errno)),
+            _ => continue,
+        };
+        results[idx] = Some(res);
+        *pending -= 1;
+    }
+}
+
+fn send_and_recv_chunk<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    chunk: &[Request],
+) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    send_and_recv_chunk_before(io, seq, chunk, &mut || Duration::ZERO, None)
+}
+
+/// Requests answered by an ack each, batched into datagrams of up to [`BATCH`], clamping socket
+/// timeouts and stopping immediately if `deadline` is reached or any transport error occurs.
+fn acked_batch_before<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    reqs: &[Request],
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+) -> Vec<Result<(), IpsetError>> {
     let mut out = Vec::with_capacity(reqs.len());
     for chunk in reqs.chunks(BATCH) {
-        let (res, fatal) = send_and_recv_chunk(io, seq, chunk);
+        let (res, fatal) = send_and_recv_chunk_before(io, seq, chunk, now, deadline);
         out.extend(res);
         if let Some(e) = fatal {
             out.extend(std::iter::repeat_n(Err(e), reqs.len().saturating_sub(out.len())));
@@ -182,6 +249,15 @@ fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec
         }
     }
     out
+}
+
+/// Requests answered by an ack each, batched into datagrams of up to [`BATCH`].
+///
+/// Stops after any transport failure (`send` or `recv` error) and reports that error for all
+/// unresolved entries in the current and remaining chunks, so callers can drop and reopen the
+/// socket without waiting a timeout per remaining chunk.
+fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec<Result<(), IpsetError>> {
+    acked_batch_before(io, seq, reqs, &mut || Duration::ZERO, None)
 }
 
 /// Adds timed entries in outgoing datagram chunks of up to [`BATCH`], sampling `now()` right
@@ -238,18 +314,22 @@ fn add_aged_batch<T: Transport>(
     out
 }
 
-/// A multipart dump; `on_msg` gets each ipset message's attributes together with the monotonic
-/// timestamp captured when the datagram carrying that message was received (before decoding).
-fn dump_observed<T: Transport>(
+/// A multipart dump bounded by an optional absolute monotonic `deadline`; `on_msg` gets each
+/// ipset message's attributes together with the monotonic timestamp captured when the datagram
+/// carrying that message was received (before decoding).
+fn dump_observed_before<T: Transport>(
     io: &mut T,
     seq_gen: &mut u32,
     req: &Request,
     now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
     mut on_msg: impl FnMut(&[u8], Duration) -> Result<(), IpsetError>,
 ) -> Result<(), IpsetError> {
+    apply_deadline(io, now, deadline)?;
     let seq = next_seq(seq_gen);
     io.send(&req.encode(seq))?;
     loop {
+        apply_deadline(io, now, deadline)?;
         let (received_at, replies) = io.recv_observed(now)?;
         for r in replies {
             if r.seq() != seq {
@@ -267,6 +347,27 @@ fn dump_observed<T: Transport>(
     }
 }
 
+fn list_observed_with_before<T: Transport>(
+    io: &mut T,
+    seq_gen: &mut u32,
+    protocol: u8,
+    name: &str,
+    now: &mut dyn FnMut() -> Duration,
+    deadline: Option<Duration>,
+    sink: &mut dyn FnMut(Member, Duration),
+) -> Result<SetHeader, IpsetError> {
+    let mut h = SetHeader::default();
+    let req = proto::req_list(protocol, name, false);
+    let mut bad = 0usize;
+    dump_observed_before(io, seq_gen, &req, now, deadline, |a, observed_at| {
+        bad += proto::decode_list(a, &mut h, &mut |m| sink(m, observed_at))?;
+        Ok(())
+    })?;
+    h.undecoded = u32::try_from(bad).unwrap_or(u32::MAX);
+    Ok(h)
+}
+
+#[cfg(test)]
 fn list_observed_with<T: Transport>(
     io: &mut T,
     seq_gen: &mut u32,
@@ -275,15 +376,7 @@ fn list_observed_with<T: Transport>(
     now: &mut dyn FnMut() -> Duration,
     sink: &mut dyn FnMut(Member, Duration),
 ) -> Result<SetHeader, IpsetError> {
-    let mut h = SetHeader::default();
-    let req = proto::req_list(protocol, name, false);
-    let mut bad = 0usize;
-    dump_observed(io, seq_gen, &req, now, |a, observed_at| {
-        bad += proto::decode_list(a, &mut h, &mut |m| sink(m, observed_at))?;
-        Ok(())
-    })?;
-    h.undecoded = u32::try_from(bad).unwrap_or(u32::MAX);
-    Ok(h)
+    list_observed_with_before(io, seq_gen, protocol, name, now, None, sink)
 }
 
 fn io_err(e: io::Error) -> IpsetError {
@@ -298,11 +391,30 @@ impl NetlinkIpset {
     /// Opens a socket and negotiates the protocol version (`IPSET_CMD_PROTOCOL`), as libipset
     /// does: the lower of ours and the kernel's, refused below `IPSET_PROTOCOL_MIN`.
     pub fn open() -> Result<Self, IpsetError> {
+        Self::open_before(&mut || Duration::ZERO, None)
+    }
+
+    /// Opens a socket and negotiates the protocol version within an optional absolute monotonic
+    /// `deadline`, clamping socket send/receive timeouts to the remaining budget.
+    pub fn open_before(
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+    ) -> Result<Self, IpsetError> {
+        let init_timeout = match deadline {
+            None => IO_TIMEOUT,
+            Some(limit) => {
+                let remaining = limit.saturating_sub(now());
+                if remaining.is_zero() {
+                    return Err(IpsetError::Timeout);
+                }
+                remaining.clamp(MIN_SOCKET_TIMEOUT, IO_TIMEOUT)
+            }
+        };
         let mut sock = Socket::new(NETLINK_NETFILTER).map_err(io_err)?;
         sock.bind_auto().map_err(io_err)?;
         sock.connect(&SocketAddr::new(0, 0)).map_err(io_err)?;
-        set_socket_timeout(&sock, Timeout::Recv, Some(IO_TIMEOUT)).map_err(|e| io_err(e.into()))?;
-        set_socket_timeout(&sock, Timeout::Send, Some(IO_TIMEOUT)).map_err(|e| io_err(e.into()))?;
+        set_socket_timeout(&sock, Timeout::Recv, Some(init_timeout)).map_err(|e| io_err(e.into()))?;
+        set_socket_timeout(&sock, Timeout::Send, Some(init_timeout)).map_err(|e| io_err(e.into()))?;
         // Larger receive buffer for dumps; failure only costs throughput.
         #[expect(clippy::let_underscore_must_use, reason = "best-effort socket tuning")]
         let _ = sock.set_rx_buf_sz(1 << 20);
@@ -313,12 +425,13 @@ impl NetlinkIpset {
             io: SocketIo {
                 sock,
                 buf: Vec::with_capacity(RECV_BUF),
+                timeout: init_timeout,
             },
             seq: 0,
             protocol: proto::IPSET_PROTOCOL,
             revisions: HashMap::new(),
         };
-        let attrs = me.query(&proto::req_protocol())?;
+        let attrs = me.query_before(&proto::req_protocol(), now, deadline)?;
         let (kernel, kernel_min) = proto::decode_protocol(&attrs)?;
         let p = kernel.min(proto::IPSET_PROTOCOL);
         if p < proto::IPSET_PROTOCOL_MIN || kernel_min.is_some_and(|m| m > proto::IPSET_PROTOCOL) {
@@ -328,15 +441,31 @@ impl NetlinkIpset {
         Ok(me)
     }
 
+    /// Restores the socket's default [`IO_TIMEOUT`] after a deadline-bounded operation.
+    pub fn reset_timeout(&mut self) -> Result<(), IpsetError> {
+        self.io.set_timeout(IO_TIMEOUT)
+    }
+
     fn next_seq(&mut self) -> u32 {
         next_seq(&mut self.seq)
     }
 
     /// A request answered by one ipset message (`PROTOCOL`, `TYPE`).
     fn query(&mut self, req: &Request) -> Result<Vec<u8>, IpsetError> {
+        self.query_before(req, &mut || Duration::ZERO, None)
+    }
+
+    fn query_before(
+        &mut self,
+        req: &Request,
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+    ) -> Result<Vec<u8>, IpsetError> {
+        apply_deadline(&mut self.io, now, deadline)?;
         let seq = self.next_seq();
         self.io.send(&req.encode(seq))?;
         loop {
+            apply_deadline(&mut self.io, now, deadline)?;
             for r in self.io.recv()? {
                 if r.seq() != seq {
                     continue; // a late reply to an earlier, timed-out request
@@ -361,11 +490,12 @@ impl NetlinkIpset {
         req: &Request,
         on_msg: &mut dyn FnMut(&[u8]) -> Result<(), IpsetError>,
     ) -> Result<(), IpsetError> {
-        dump_observed(
+        dump_observed_before(
             &mut self.io,
             &mut self.seq,
             req,
             &mut || Duration::ZERO,
+            None,
             |a, _| on_msg(a),
         )
     }
@@ -377,9 +507,19 @@ impl NetlinkIpset {
 
     /// The set's header, or `None` if no set has that name.
     pub fn header(&mut self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
+        self.header_before(name, &mut || Duration::ZERO, None)
+    }
+
+    /// The set's header within an optional absolute monotonic `deadline`, or `None` if absent.
+    pub fn header_before(
+        &mut self,
+        name: &str,
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+    ) -> Result<Option<SetHeader>, IpsetError> {
         let mut h = SetHeader::default();
         let req = proto::req_list(self.protocol, name, true);
-        match self.dump(&req, &mut |a| {
+        match dump_observed_before(&mut self.io, &mut self.seq, &req, now, deadline, |a, _| {
             proto::decode_list(a, &mut h, &mut |_| {})?;
             Ok(())
         }) {
@@ -444,11 +584,22 @@ impl NetlinkIpset {
     }
 
     pub fn del(&mut self, ops: &[(&str, Elem)]) -> Vec<Result<(), IpsetError>> {
+        self.del_before(ops, &mut || Duration::ZERO, None)
+    }
+
+    /// Deletes elements in [`BATCH`]-sized datagrams within an optional absolute monotonic
+    /// `deadline`, clamping socket timeouts per chunk/recv and stopping immediately at deadline.
+    pub fn del_before(
+        &mut self,
+        ops: &[(&str, Elem)],
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+    ) -> Vec<Result<(), IpsetError>> {
         let reqs: Vec<Request> = ops
             .iter()
             .map(|(s, e)| proto::req_del(self.protocol, s, e))
             .collect();
-        self.acked(&reqs)
+        acked_batch_before(&mut self.io, &mut self.seq, &reqs, now, deadline)
     }
 
     /// Lists a set's members with their remaining timeouts, streaming each to `sink`.
@@ -464,7 +615,26 @@ impl NetlinkIpset {
         now: &mut dyn FnMut() -> Duration,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        list_observed_with(&mut self.io, &mut self.seq, self.protocol, name, now, sink)
+        self.list_observed_before(name, now, None, sink)
+    }
+
+    /// Lists a set's members within an optional absolute monotonic `deadline`.
+    pub fn list_observed_before(
+        &mut self,
+        name: &str,
+        now: &mut dyn FnMut() -> Duration,
+        deadline: Option<Duration>,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        list_observed_with_before(
+            &mut self.io,
+            &mut self.seq,
+            self.protocol,
+            name,
+            now,
+            deadline,
+            sink,
+        )
     }
 
     /// Lists a `list:set`'s member set names, streaming each to `sink`.
@@ -986,6 +1156,131 @@ mod tests {
             out[BATCH + 6..]
                 .iter()
                 .all(|r| *r == AgedAddResult::Err(IpsetError::Timeout))
+        );
+    }
+
+    #[test]
+    fn acked_batch_before_clamps_socket_timeout_and_stops_at_deadline() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct DeadlineTransport {
+            clock: Rc<Cell<Duration>>,
+            timeouts: Vec<Duration>,
+            sent_chunks: usize,
+            recv_plan: VecDeque<(Duration, Result<Vec<Reply>, IpsetError>)>,
+        }
+
+        impl Transport for DeadlineTransport {
+            fn set_timeout(&mut self, timeout: Duration) -> Result<(), IpsetError> {
+                self.timeouts.push(timeout);
+                Ok(())
+            }
+            fn send(&mut self, _bytes: &[u8]) -> Result<(), IpsetError> {
+                self.sent_chunks += 1;
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                let (step, res) = self.recv_plan.pop_front().expect("planned recv");
+                self.clock.set(self.clock.get() + step);
+                res
+            }
+        }
+
+        let clock = Rc::new(Cell::new(Duration::from_secs(6)));
+        let deadline = Duration::from_secs(8);
+        let reqs = dummy_reqs(2 * BATCH + 5);
+        let mut io = DeadlineTransport {
+            clock: clock.clone(),
+            timeouts: Vec::new(),
+            sent_chunks: 0,
+            recv_plan: VecDeque::from([
+                // Chunk 0 succeeds in 1.5 s (t = 7.5 s, 500 ms remaining before deadline).
+                (
+                    Duration::from_millis(1500),
+                    Ok((1..=BATCH as u32).map(|seq| Reply::Ack { seq }).collect()),
+                ),
+                // Chunk 1 hits clamped 500 ms timeout at t = 8.0 s.
+                (Duration::from_millis(500), Err(IpsetError::Timeout)),
+            ]),
+        };
+
+        let mut seq = 0;
+        let clock_now = clock.clone();
+        let out = acked_batch_before(&mut io, &mut seq, &reqs, &mut || clock_now.get(), Some(deadline));
+        assert_eq!(io.sent_chunks, 2, "chunk 2 must not be sent after deadline");
+        assert!(
+            io.timeouts.contains(&Duration::from_secs(2)),
+            "chunk 0 must clamp timeout to remaining 2 s: {:?}",
+            io.timeouts
+        );
+        assert!(
+            io.timeouts.contains(&Duration::from_millis(500)),
+            "chunk 1 must clamp timeout to remaining 500 ms: {:?}",
+            io.timeouts
+        );
+        assert!(out[..BATCH].iter().all(Result::is_ok));
+        assert!(out[BATCH..].iter().all(|r| *r == Err(IpsetError::Timeout)));
+    }
+
+    #[test]
+    fn dump_observed_before_clamps_timeout_and_aborts_at_deadline() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct DumpDeadlineTransport {
+            clock: Rc<Cell<Duration>>,
+            timeouts: Vec<Duration>,
+            recvs: usize,
+        }
+
+        impl Transport for DumpDeadlineTransport {
+            fn set_timeout(&mut self, timeout: Duration) -> Result<(), IpsetError> {
+                self.timeouts.push(timeout);
+                Ok(())
+            }
+            fn send(&mut self, _bytes: &[u8]) -> Result<(), IpsetError> {
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                self.recvs += 1;
+                self.clock.set(self.clock.get() + Duration::from_secs(1));
+                Ok(vec![Reply::Ipset {
+                    seq: 1,
+                    cmd: 0,
+                    attrs: Vec::new(),
+                }])
+            }
+        }
+
+        let clock = Rc::new(Cell::new(Duration::from_secs(6)));
+        let deadline = Duration::from_secs(8);
+        let mut io = DumpDeadlineTransport {
+            clock: clock.clone(),
+            timeouts: Vec::new(),
+            recvs: 0,
+        };
+        let mut seq = 0;
+        let req = proto::req_list(proto::IPSET_PROTOCOL, "picket4", false);
+        let clock_now = clock.clone();
+        let err = dump_observed_before(
+            &mut io,
+            &mut seq,
+            &req,
+            &mut || clock_now.get(),
+            Some(deadline),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, IpsetError::Timeout);
+        assert_eq!(io.recvs, 2, "must stop once clock reaches deadline at 8 s");
+        assert_eq!(
+            io.timeouts,
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            ]
         );
     }
 }

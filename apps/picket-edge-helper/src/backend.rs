@@ -36,6 +36,17 @@ pub struct AgedAddOp {
 pub trait Backend: Send + Sync + 'static {
     // ipset, control path (its own netlink socket)
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError>;
+    /// Reads `name`'s header within an optional absolute monotonic `deadline` (`mono()`).
+    fn ipset_header_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+    ) -> Result<Option<SetHeader>, IpsetError> {
+        if deadline.is_some_and(|d| self.mono() >= d) {
+            return Err(IpsetError::Timeout);
+        }
+        self.ipset_header(name)
+    }
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError>;
     fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError>;
     fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
@@ -49,6 +60,18 @@ pub trait Backend: Send + Sync + 'static {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError>;
+    /// Lists `name` within an optional absolute monotonic `deadline` (`mono()`).
+    fn ipset_list_observed_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        if deadline.is_some_and(|d| self.mono() >= d) {
+            return Err(IpsetError::Timeout);
+        }
+        self.ipset_list_observed(name, sink)
+    }
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError>;
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
     /// Adds timed entries on the control socket, computing each entry's TTL via
@@ -60,6 +83,13 @@ pub trait Backend: Send + Sync + 'static {
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult>;
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
+    /// Deletes entries on the control socket within an optional absolute monotonic `deadline`.
+    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
+        if deadline.is_some_and(|d| self.mono() >= d) {
+            return vec![Err(IpsetError::Timeout); ops.len()];
+        }
+        self.ipset_del_ctl(ops)
+    }
 
     // ipset, fast path (`ensure`, `delete`, the watchdog probe; its own netlink socket)
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
@@ -159,6 +189,52 @@ impl RealBackend {
         r
     }
 
+    fn with_deadline<T>(
+        slot: &Mutex<Option<NetlinkIpset>>,
+        origin: Instant,
+        deadline: Option<Duration>,
+        f: impl FnOnce(&mut NetlinkIpset) -> Result<T, IpsetError>,
+    ) -> Result<T, IpsetError> {
+        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = match g.take() {
+            Some(s) => s,
+            None => NetlinkIpset::open_before(&mut || origin.elapsed(), deadline)?,
+        };
+        let sock = g.insert(sock);
+        let r = f(sock);
+        if r.as_ref().is_err_and(IpsetError::is_transport) || sock.reset_timeout().is_err() {
+            *g = None;
+        }
+        r
+    }
+
+    fn batch_del_before(
+        slot: &Mutex<Option<NetlinkIpset>>,
+        origin: Instant,
+        ops: &[SetOp],
+        deadline: Option<Duration>,
+    ) -> Vec<Result<(), IpsetError>> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = match g.take() {
+            Some(s) => s,
+            None => match NetlinkIpset::open_before(&mut || origin.elapsed(), deadline) {
+                Ok(s) => s,
+                Err(e) => return vec![Err(e); ops.len()],
+            },
+        };
+        let sock = g.insert(sock);
+        let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
+        let r = sock.del_before(&v, &mut || origin.elapsed(), deadline);
+        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) || sock.reset_timeout().is_err()
+        {
+            *g = None;
+        }
+        r
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.state_dir.join(name)
     }
@@ -175,6 +251,16 @@ impl Backend for RealBackend {
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
         Self::with(&self.ctl, |s| s.header(name))
     }
+    fn ipset_header_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+    ) -> Result<Option<SetHeader>, IpsetError> {
+        let origin = self.origin;
+        Self::with_deadline(&self.ctl, origin, deadline, |s| {
+            s.header_before(name, &mut || origin.elapsed(), deadline)
+        })
+    }
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
         Self::with(&self.ctl, |s| s.create(spec))
     }
@@ -186,9 +272,17 @@ impl Backend for RealBackend {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
+        self.ipset_list_observed_before(name, None, sink)
+    }
+    fn ipset_list_observed_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
         let origin = self.origin;
-        Self::with(&self.ctl, |s| {
-            s.list_observed(name, &mut || origin.elapsed(), sink)
+        Self::with_deadline(&self.ctl, origin, deadline, |s| {
+            s.list_observed_before(name, &mut || origin.elapsed(), deadline, sink)
         })
     }
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError> {
@@ -226,6 +320,9 @@ impl Backend for RealBackend {
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.ctl, ops, false)
+    }
+    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
+        Self::batch_del_before(&self.ctl, self.origin, ops, deadline)
     }
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.fast, ops, true)

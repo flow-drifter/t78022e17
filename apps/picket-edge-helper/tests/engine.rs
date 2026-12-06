@@ -2557,3 +2557,189 @@ fn static_and_exempt_full_set_refills_immediately_after_each_delete_round() {
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
     assert_eq!(nets(&g.b, sets::STATIC4), ["198.51.100.99/32"]);
 }
+
+#[test]
+fn full_set_prefers_disjoint_deletes_recomputes_refill_deps_and_single_swaps_when_unavoidable() {
+    use picket_edge_helper::fake::CtlLog;
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Build a full set of STATIC_MAX entries:
+    // - slots 0..2: overlapping candidates `10.1.0.1/32`, `10.2.0.1/32`
+    // - slots 2..4: disjoint revocation candidates `192.0.2.1/32`, `192.0.2.2/32`
+    // - remaining slots: `10.10.x.y/32`
+    let mut base: Vec<String> = vec![
+        "10.1.0.1/32".into(),
+        "10.2.0.1/32".into(),
+        "192.0.2.1/32".into(),
+        "192.0.2.2/32".into(),
+    ];
+    for i in 0..(STATIC_MAX as usize - 4) {
+        base.push(format!("10.{}.{}.{}/32", 10 + (i >> 16), (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // 1. Full set with BOTH disjoint revocations and overlapping replacements:
+    //    disjoint revocations MUST run first, refill adds the overlapping replacements into those
+    //    freed slots BEFORE the old overlapping CIDRs are deleted (zero coverage gap!).
+    let mut want1 = base.clone();
+    want1.remove(3); // revoke 192.0.2.2/32 (disjoint)
+    want1.remove(2); // revoke 192.0.2.1/32 (disjoint)
+    want1[0] = "10.1.0.0/24".into(); // overlaps 10.1.0.1/32
+    want1[1] = "10.2.0.0/24".into(); // overlaps 10.2.0.1/32
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = want1.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let s4_calls: Vec<_> = log
+        .iter()
+        .filter(|c| match c {
+            CtlLog::Add { set, .. } | CtlLog::Del { set, .. } => *set == sets::STATIC4,
+        })
+        .collect();
+    assert_eq!(
+        s4_calls.len(),
+        4,
+        "initial add (set_full) -> disjoint del -> refill overlapping adds -> delete old overlapping: {s4_calls:?}"
+    );
+    match s4_calls[1] {
+        CtlLog::Del { elems, .. } => assert_eq!(
+            elems,
+            &vec![net("192.0.2.1/32"), net("192.0.2.2/32")],
+            "disjoint revocations must run before overlapping deletions"
+        ),
+        other => panic!("expected disjoint Del, got {other:?}"),
+    }
+    match s4_calls[3] {
+        CtlLog::Del { elems, before, .. } => {
+            assert_eq!(elems, &vec![net("10.1.0.1/32"), net("10.2.0.1/32")]);
+            assert!(before.contains(&net("10.1.0.0/24")));
+            assert!(before.contains(&net("10.2.0.0/24")));
+        }
+        other => panic!("expected overlapping Del after refill, got {other:?}"),
+    }
+
+    // 2. Delayed/partial refill outcome recomputes dependencies before issuing later deletes:
+    //    refill back to full with 2 disjoint revocations + 2 overlapping replacements (`10.1.0.0/16`,
+    //    `10.2.0.0/16`). Refill installs `10.1.0.0/16` (index 0) and hits persistent Timeout on
+    //    `10.2.0.0/16` (index 1). MUST delete `10.1.0.0/24` (replacement succeeded!) while
+    //    PRESERVING `10.2.0.0/24` (replacement failed!).
+    let mut full2 = want1.clone();
+    full2.push("192.0.2.10/32".into());
+    full2.push("192.0.2.11/32".into());
+    r.always_reachable = full2.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want2 = full2.clone();
+    want2.pop(); // revoke 192.0.2.11/32 (disjoint)
+    want2.pop(); // revoke 192.0.2.10/32 (disjoint)
+    want2[0] = "10.1.0.0/16".into(); // overlaps 10.1.0.0/24
+    want2[1] = "10.2.0.0/16".into(); // overlaps 10.2.0.0/24
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        // Slot 0: initial add (2 items, full set -> real set_full, consumed via at=2).
+        // Slot 1: first refill after disjoint dels -> index 0 (10.1.0.0/16) succeeds, index 1
+        //         (10.2.0.0/16) hits Timeout!
+        // Slot 2: follow-up refill after deleting 10.1.0.0/24 -> 10.2.0.0/16 hits Timeout again.
+        st.add_ctl_faults.push_back((2, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = want2.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let members: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(!members.contains(&net("192.0.2.10/32")));
+    assert!(!members.contains(&net("192.0.2.11/32")));
+    assert!(members.contains(&net("10.1.0.0/16")), "first replacement landed");
+    assert!(
+        !members.contains(&net("10.1.0.0/24")),
+        "old entry whose replacement landed must be cleaned up"
+    );
+    assert!(
+        members.contains(&net("10.2.0.0/24")),
+        "old entry whose replacement failed refill must stay preserved"
+    );
+    assert!(!members.contains(&net("10.2.0.0/16")));
+
+    // Healthy re-assert finishes installing 10.2.0.0/16 before deleting 10.2.0.0/24.
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    let members: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(members.contains(&net("10.2.0.0/16")));
+    assert!(!members.contains(&net("10.2.0.0/24")));
+
+    // 3. Unavoidable single swap when full with ZERO disjoint deletions:
+    //    fill back to STATIC_MAX, replace BOTH `10.1.0.0/16 -> 10.1.0.0/20` and
+    //    `10.2.0.0/16 -> 10.2.0.0/20`. Must swap 1-for-1 (`Del(1) -> Add(1) -> Del(1) -> Add(1)`)
+    //    rather than deleting both overlapping CIDRs simultaneously.
+    let mut full3 = want2;
+    full3.push("192.0.2.20/32".into());
+    full3.push("192.0.2.21/32".into());
+    r.always_reachable = full3.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want3 = full3.clone();
+    want3[0] = "10.1.0.0/20".into();
+    want3[1] = "10.2.0.0/20".into();
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = want3.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let summary: Vec<(&'static str, usize)> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Add {
+                set: sets::STATIC4,
+                elems,
+            } => Some(("add", elems.len())),
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(("del", elems.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("add", 2), ("del", 1), ("add", 1), ("del", 1), ("add", 1)],
+        "full set with only overlapping replacements must single-swap 1-for-1"
+    );
+
+    // 4. Single swap stops immediately if the first refill fails on transport, preserving the
+    //    second overlapping entry intact.
+    let mut want4 = want3;
+    want4[0] = "10.1.0.0/22".into();
+    want4[1] = "10.2.0.0/22".into();
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.add_ctl_faults.push_back((2, IpsetError::Timeout)); // initial add hits real set_full
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout)); // first swap refill hits Timeout
+    }
+    r.always_reachable = want4;
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    let members: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        members.contains(&net("10.2.0.0/20")),
+        "second overlapping entry must stay preserved when first swap refill fails"
+    );
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    let members: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(members.contains(&net("10.1.0.0/22")));
+    assert!(members.contains(&net("10.2.0.0/22")));
+    assert!(!members.contains(&net("10.2.0.0/20")));
+}

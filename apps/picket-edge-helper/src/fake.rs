@@ -298,6 +298,9 @@ pub struct FakeState {
     /// Simulated socket reopen and protocol-negotiation delay charged when the control socket is
     /// closed (initial call or after a transport error), before encoding chunk 0.
     pub add_ctl_open_delay: Duration,
+    /// Simulated socket reopen/setup delay for deadline-bounded control calls (`header_before`,
+    /// `list_observed_before`, `del_ctl_before`) when `ctl_socket_open` is false.
+    pub ctl_open_delay: Duration,
     /// Simulated per-64-entry-chunk ACK wait charged after each outgoing chunk in
     /// `ipset_add_ctl_aged`, before the next chunk re-ages its entries.
     pub add_ctl_chunk_delay: Duration,
@@ -308,8 +311,12 @@ pub struct FakeState {
     pub ctl_socket_opens: usize,
     /// Time each control-path delete batch takes after it is applied.
     pub del_ctl_delay: Duration,
+    /// Optional per-64-entry-chunk delay for `ipset_del_ctl_before` (mirrors multi-datagram deletes).
+    pub del_ctl_chunk_delay: Duration,
     /// Time each `ipset_header` read takes (before returning).
     pub header_delay: Duration,
+    /// Optional per-call `ipset_header` delays (popped front before falling back to `header_delay`).
+    pub header_delays: VecDeque<Duration>,
     /// Time `ipset_list` waits before observing members.
     pub list_before_delay: Duration,
     /// Time `ipset_list` advances between successive datagrams (or rows when `list_dgram_rows <= 1`).
@@ -390,11 +397,14 @@ impl FakeBackend {
                 addr_reads: 0,
                 add_ctl_delay: Duration::ZERO,
                 add_ctl_open_delay: Duration::ZERO,
+                ctl_open_delay: Duration::ZERO,
                 add_ctl_chunk_delay: Duration::ZERO,
                 ctl_socket_open: false,
                 ctl_socket_opens: 0,
                 del_ctl_delay: Duration::ZERO,
+                del_ctl_chunk_delay: Duration::ZERO,
                 header_delay: Duration::ZERO,
+                header_delays: VecDeque::new(),
                 list_before_delay: Duration::ZERO,
                 list_per_row_delay: Duration::ZERO,
                 list_decode_delay: Duration::ZERO,
@@ -640,6 +650,123 @@ impl FakeBackend {
         }
     }
 
+    /// Advances the fake clock by `delay` within an optional absolute monotonic `deadline`,
+    /// simulating a clamped socket timeout: if `deadline` is already reached or `delay` exceeds
+    /// the remaining budget, advances at most to `deadline` and returns `Err(IpsetError::Timeout)`.
+    fn advance_before(&self, delay: Duration, deadline: Option<Duration>) -> Result<(), IpsetError> {
+        let Some(limit) = deadline else {
+            self.advance_if_nonzero(delay);
+            return Ok(());
+        };
+        let now = self.mono();
+        if now >= limit {
+            return Err(IpsetError::Timeout);
+        }
+        let remaining = limit - now;
+        if delay > remaining {
+            self.advance(remaining);
+            return Err(IpsetError::Timeout);
+        }
+        self.advance_if_nonzero(delay);
+        Ok(())
+    }
+
+    fn ensure_ctl_open_before(&self, deadline: Option<Duration>) -> Result<(), IpsetError> {
+        let (need_open, open_delay) = {
+            let st = self.st();
+            (!st.ctl_socket_open, st.ctl_open_delay)
+        };
+        if !need_open {
+            return Ok(());
+        }
+        self.advance_before(open_delay, deadline)?;
+        let mut st = self.st();
+        st.ctl_socket_open = true;
+        st.ctl_socket_opens += 1;
+        Ok(())
+    }
+
+    fn log_ctl_del(&self, ops: &[SetOp]) {
+        if let Some(first) = ops.first()
+            && self.st().ctl_log.is_some()
+        {
+            let before = self.members(first.set).into_iter().map(|(e, _)| e).collect();
+            if let Some(log) = self.st().ctl_log.as_mut() {
+                log.push(CtlLog::Del {
+                    set: first.set,
+                    elems: ops.iter().map(|o| o.elem).collect(),
+                    before,
+                });
+            }
+        }
+    }
+
+    fn del_ctl_chunked(
+        &self,
+        ops: &[SetOp],
+        fault: Option<(usize, IpsetError)>,
+        chunk_delay: Duration,
+        deadline: Option<Duration>,
+    ) -> Vec<Result<(), IpsetError>> {
+        const CHUNK: usize = 64;
+        let mut out = Vec::with_capacity(ops.len());
+        let mut offset = 0usize;
+        for chunk in ops.chunks(CHUNK) {
+            if deadline.is_some_and(|d| self.mono() >= d) {
+                out.extend(std::iter::repeat_n(
+                    Err(IpsetError::Timeout),
+                    ops.len() - out.len(),
+                ));
+                break;
+            }
+            let end = offset + chunk.len();
+            let hit = fault
+                .as_ref()
+                .and_then(|(at, err)| (*at < end).then(|| (at.saturating_sub(offset), err.clone())));
+            let timed_out = self.advance_before(chunk_delay, deadline).is_err();
+            if timed_out {
+                out.extend(std::iter::repeat_n(
+                    Err(IpsetError::Timeout),
+                    ops.len() - out.len(),
+                ));
+                break;
+            }
+            if let Some((split, err)) = hit {
+                out.extend(self.do_del(&chunk[..split]));
+                out.extend(std::iter::repeat_n(Err(err), ops.len() - out.len()));
+                break;
+            }
+            out.extend(self.do_del(chunk));
+            offset = end;
+        }
+        out
+    }
+
+    fn del_ctl_whole(
+        &self,
+        ops: &[SetOp],
+        fault: Option<(usize, IpsetError)>,
+        delay: Duration,
+        deadline: Option<Duration>,
+    ) -> Vec<Result<(), IpsetError>> {
+        match fault {
+            Some((at, err)) => {
+                let split = at.min(ops.len());
+                let mut r = self.do_del(&ops[..split]);
+                r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
+                // Clamp simulated timeout delay to remaining request deadline.
+                self.advance_before(delay, deadline).ok();
+                r
+            }
+            None => {
+                if let Err(e) = self.advance_before(delay, deadline) {
+                    return vec![Err(e); ops.len()];
+                }
+                self.do_del(ops)
+            }
+        }
+    }
+
     fn list_config(&self, name: &str) -> ListConfig {
         let st = self.st();
         ListConfig {
@@ -686,12 +813,15 @@ impl FakeBackend {
         members: &[(Elem, Option<Duration>, bool)],
         timed: bool,
         cfg: &ListConfig,
+        deadline: Option<Duration>,
         sink: &mut dyn FnMut(Member, Duration),
-    ) {
+    ) -> Result<(), IpsetError> {
         let mut decoded = Vec::with_capacity(cfg.dgram_rows);
         for (chunk_idx, chunk) in members.chunks(cfg.dgram_rows).enumerate() {
             if chunk_idx > 0 {
-                self.advance_if_nonzero(cfg.per_row_delay);
+                self.advance_before(cfg.per_row_delay, deadline)?;
+            } else if deadline.is_some_and(|d| self.mono() >= d) {
+                return Err(IpsetError::Timeout);
             }
             // Kernel snapshots remaining timeouts for every member in this datagram at `obs`,
             // strictly before user-space decoding and callback fan-out.
@@ -706,11 +836,12 @@ impl FakeBackend {
                     });
                 }
             }
-            self.advance_if_nonzero(cfg.decode_delay);
+            self.advance_before(cfg.decode_delay, deadline)?;
             for m in decoded.drain(..) {
                 sink(m, obs);
             }
         }
+        Ok(())
     }
 
     fn open_aged_ctl(&self, ops: &[AgedAddOp]) -> Result<AgedCtlConfig, Vec<AgedAddResult>> {
@@ -863,9 +994,22 @@ struct AgedCtlConfig {
 
 impl Backend for FakeBackend {
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
-        let delay = self.st().header_delay;
-        if !delay.is_zero() {
-            self.advance(delay);
+        self.ipset_header_before(name, None)
+    }
+
+    fn ipset_header_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+    ) -> Result<Option<SetHeader>, IpsetError> {
+        self.ensure_ctl_open_before(deadline)?;
+        let delay = {
+            let mut st = self.st();
+            st.header_delays.pop_front().unwrap_or(st.header_delay)
+        };
+        if let Err(e) = self.advance_before(delay, deadline) {
+            self.st().ctl_socket_open = false;
+            return Err(e);
         }
         let mut st = self.st();
         Ok(Self::header_of(&mut st, name))
@@ -912,16 +1056,36 @@ impl Backend for FakeBackend {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
+        self.ipset_list_observed_before(name, None, sink)
+    }
+
+    fn ipset_list_observed_before(
+        &self,
+        name: &str,
+        deadline: Option<Duration>,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        self.ensure_ctl_open_before(deadline)?;
         let cfg = self.list_config(name);
         if cfg.fail {
+            self.st().ctl_socket_open = false;
             return Err(IpsetError::Timeout);
         }
-        self.advance_if_nonzero(cfg.before_delay);
-        let (h, members) = self.load_list_snapshot(name)?;
-        if let Some(members) = members {
-            self.emit_list_members(&members, h.timeout.is_some(), &cfg, sink);
+        if let Err(e) = self.advance_before(cfg.before_delay, deadline) {
+            self.st().ctl_socket_open = false;
+            return Err(e);
         }
-        self.advance_if_nonzero(cfg.after_delay);
+        let (h, members) = self.load_list_snapshot(name)?;
+        if let Some(members) = members
+            && let Err(e) = self.emit_list_members(&members, h.timeout.is_some(), &cfg, deadline, sink)
+        {
+            self.st().ctl_socket_open = false;
+            return Err(e);
+        }
+        if let Err(e) = self.advance_before(cfg.after_delay, deadline) {
+            self.st().ctl_socket_open = false;
+            return Err(e);
+        }
         let hook = self.st().on_list_after.take();
         if let Some(f) = hook {
             f(self);
@@ -1064,38 +1228,40 @@ impl Backend for FakeBackend {
         out
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        if let Some(first) = ops.first()
-            && self.st().ctl_log.is_some()
-        {
-            let before = self.members(first.set).into_iter().map(|(e, _)| e).collect();
-            if let Some(log) = self.st().ctl_log.as_mut() {
-                log.push(CtlLog::Del {
-                    set: first.set,
-                    elems: ops.iter().map(|o| o.elem).collect(),
-                    before,
-                });
-            }
+        self.ipset_del_ctl_before(ops, None)
+    }
+
+    fn ipset_del_ctl_before(&self, ops: &[SetOp], deadline: Option<Duration>) -> Vec<Result<(), IpsetError>> {
+        if ops.is_empty() {
+            return Vec::new();
         }
+        if deadline.is_some_and(|d| self.mono() >= d) {
+            return vec![Err(IpsetError::Timeout); ops.len()];
+        }
+        if let Err(e) = self.ensure_ctl_open_before(deadline) {
+            self.st().ctl_socket_open = false;
+            return vec![Err(e); ops.len()];
+        }
+        self.log_ctl_del(ops);
         if let Some(r) = self.ctl_write_refused(ops) {
+            self.st().ctl_socket_open = false;
             return r;
         }
-        let fault = if ops.is_empty() {
-            None
+        let (fault, chunk_delay, batch_delay) = {
+            let mut st = self.st();
+            (
+                st.del_ctl_faults.pop_front(),
+                st.del_ctl_chunk_delay,
+                st.del_ctl_delay,
+            )
+        };
+        let r = if !chunk_delay.is_zero() {
+            self.del_ctl_chunked(ops, fault, chunk_delay, deadline)
         } else {
-            self.st().del_ctl_faults.pop_front()
+            self.del_ctl_whole(ops, fault, batch_delay, deadline)
         };
-        let r = match fault {
-            Some((at, err)) => {
-                let split = at.min(ops.len());
-                let mut r = self.do_del(&ops[..split]);
-                r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
-                r
-            }
-            None => self.do_del(ops),
-        };
-        let delay = self.st().del_ctl_delay;
-        if !delay.is_zero() && !ops.is_empty() {
-            self.advance(delay);
+        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
+            self.st().ctl_socket_open = false;
         }
         r
     }

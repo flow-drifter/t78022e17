@@ -97,7 +97,7 @@ pub mod shadow;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -604,6 +604,7 @@ impl<'a> Outbox<'a> {
     }
 
     fn delete(&mut self, key: FwKey) {
+        self.c.note_unseeded_revocation(key.set);
         self.send(FwClient::op(OpKind::Delete, key, 1, None));
     }
 
@@ -634,6 +635,15 @@ struct CtlReq {
     reply: CtlReply,
 }
 
+/// Timed set not yet seeded, with no local revocation/move/failed-delete since startup.
+const SEED_UNSEEDED: u8 = 0;
+/// Timed set not yet cleanly compared, and a local revocation/move/failed-delete occurred while
+/// unseeded: surviving kernel rows must never be adopted as DNS grants, and revocation authority
+/// stays held across reconnects until the first clean comparison confirms no unknown/drifted rows.
+const SEED_REVOKED_UNSEEDED: u8 = 1;
+/// Timed set has completed initial seeding or its first clean comparison after revocation.
+const SEED_READY: u8 = 2;
+
 /// The firewall client.
 pub struct FwClient {
     pub tuning: FwTuning,
@@ -653,9 +663,10 @@ pub struct FwClient {
     rejects: AtomicU64,
     mon_rejects: AtomicU64,
     seeded: AtomicBool,
-    /// Per-set seeded state indexed by [`SetId::index`], so one unclean set never blocks seeding
-    /// healthy sets and an unseeded set is seeded before any diff runs on recovery.
-    seeded_sets: [AtomicBool; 4],
+    /// Per-set seed state (`SEED_UNSEEDED` / `SEED_REVOKED_UNSEEDED` / `SEED_READY`) indexed by
+    /// [`SetId::index`], so one unclean set never blocks healthy sets, early seeded sets survive
+    /// reconnects, and a revoked unseeded set never adopts surviving kernel rows as DNS grants.
+    seeded_sets: [AtomicU8; 4],
     /// Whether the one-shot post-seed `replay_allows` task has been started.
     allow_replay_started: AtomicBool,
     /// The fast connection's first `hello` matched: with `seeded`, startup may count the helper
@@ -1265,6 +1276,9 @@ impl FwClient {
                 }));
             }
         } else {
+            if *res != OpResult::Ok && !matches!(res, OpResult::Failed(r) if r == error_code::NO_SET) {
+                self.note_unseeded_revocation(op.key.set);
+            }
             follow.finish();
         }
         if let Some(r) = op.reply {
@@ -2366,6 +2380,9 @@ impl FwClient {
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
         for k in keys {
+            if secs.is_none() {
+                self.note_unseeded_revocation(k.set);
+            }
             let Some(e) = sh.get(k).copied() else { continue };
             if let Some(owner) = guard {
                 // A re-time that would keep the allow on longer skips an address another
@@ -2550,6 +2567,9 @@ impl FwClient {
                 }
                 recorded.is_none() && g.insert(ip, mac).is_none_or(|old| old == mac)
             };
+            if !adopt {
+                self.note_unseeded_revocation(if v4 { SetId::P4 } else { SetId::P6 });
+            }
             let moved_allows: Vec<crate::allows::StoredAllow> =
                 listing.into_iter().filter(|a| a.device != owner_text).collect();
             let mut keys: std::collections::HashSet<FwKey> = sh.keys_from(&ip).collect();
@@ -2881,12 +2901,24 @@ impl FwClient {
         }
     }
 
-    fn set_seeded(&self, set: SetId) -> bool {
+    fn set_seed_state(&self, set: SetId) -> u8 {
         self.seeded_sets[set.index()].load(Relaxed)
     }
 
+    fn set_seeded(&self, set: SetId) -> bool {
+        self.set_seed_state(set) == SEED_READY
+    }
+
+    /// Retains revocation authority on an unseeded timed set so a later delayed dump cannot
+    /// re-import a surviving kernel row as a DNS grant before the first clean comparison.
+    fn note_unseeded_revocation(&self, set: SetId) {
+        self.seeded_sets[set.index()]
+            .compare_exchange(SEED_UNSEEDED, SEED_REVOKED_UNSEEDED, Relaxed, Relaxed)
+            .ok();
+    }
+
     fn mark_set_seeded(&self, set: SetId) {
-        self.seeded_sets[set.index()].store(true, Relaxed);
+        self.seeded_sets[set.index()].store(SEED_READY, Relaxed);
         if SetId::ALL.iter().all(|&s| self.set_seeded(s)) && !self.seeded.swap(true, Relaxed) {
             self.seed_done.notify_waiters();
         }
@@ -2905,11 +2937,16 @@ impl FwClient {
         }
     }
 
-    /// Seeds one timed set into the shadow map from its dumped entries and marks it seeded.
-    fn seed_entries(&self, set: SetId, entries: &[(FwKey, u32)]) {
+    /// Seeds one timed set into the shadow map from its dumped entries and marks it ready.
+    /// Re-checks `SEED_UNSEEDED` under the shadow lock so a revocation arriving while the dump
+    /// was in flight prevents adoption atomically.
+    fn seed_entries(&self, set: SetId, entries: &[(FwKey, u32)]) -> bool {
         let cap = self.view.load().cap_s.max(1);
         let now = self.now_s();
         let mut sh = self.shadow();
+        if self.set_seed_state(set) != SEED_UNSEEDED {
+            return false;
+        }
         for &(k, t) in entries {
             if t == 0 {
                 continue; // permanent: not Picket's; the reconcile deletes it
@@ -2935,8 +2972,8 @@ impl FwClient {
             // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
             sh.mark_seeded(&k);
         }
-        drop(sh);
         self.mark_set_seeded(set);
+        true
     }
 
     fn update_drift_condition(&self, d: &Diff, failed_sets: &[SetId], full_pass: bool) {
@@ -2958,7 +2995,7 @@ impl FwClient {
                 None,
                 Some(serde_json::json!({"missing": d.missing, "unknown": d.unknown, "longer": d.longer})),
             );
-        } else if full_pass {
+        } else if full_pass && SetId::ALL.iter().all(|&s| self.set_seeded(s)) {
             self.conditions.clear(condition_kind::FW_DRIFT, None);
         }
     }
@@ -2967,15 +3004,19 @@ impl FwClient {
     ///
     /// Isolates per-set helper errors (`ConnError::Helper`) so healthy timed sets seed and stay
     /// usable without tearing down the control session, while returning the failed sets so they
-    /// remain visibly unseeded/drifted and are retried with bounded backoff.
+    /// remain visibly unseeded/drifted and are retried with bounded backoff. Sets that already
+    /// experienced a local revocation while unseeded (`SEED_REVOKED_UNSEEDED`) skip adoption and
+    /// are reconciled authoritatively instead.
     async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<Vec<SetId>, ConnError> {
         let mut failed_sets = Vec::new();
         for s in SetId::ALL {
-            if self.set_seeded(s) {
+            if self.set_seed_state(s) != SEED_UNSEEDED {
                 continue;
             }
             match self.dump_set(c, s).await {
-                Ok(entries) => self.seed_entries(s, &entries),
+                Ok(entries) => {
+                    self.seed_entries(s, &entries);
+                }
                 Err(ConnError::Helper { code, message }) => {
                     tracing::warn!(
                         set = s.name(),
@@ -2994,29 +3035,35 @@ impl FwClient {
         Ok(failed_sets)
     }
 
-    /// One reconcile pass over `sets` (edge-firewall.md §3 "Reconcile").
-    ///
-    /// Isolates per-set helper errors (`ConnError::Helper`) so healthy sets still converge
-    /// without dropping the control connection; any failed set stays visibly reported in
-    /// `FW_DRIFT`. Any previously unseeded set that succeeds is seeded BEFORE `reconcile_diff`
-    /// runs so its legitimate kernel grants are adopted rather than treated as unknown.
-    async fn reconcile_sets(
+    fn settle_revoked_sets(&self, awaiting_clean: &[SetId], d: &Diff) -> bool {
+        let mut verify_clean_after = false;
+        for &s in awaiting_clean {
+            let has_drift = d.deletes.iter().any(|k| k.set == s) || d.ensures.iter().any(|(k, _)| k.set == s);
+            if has_drift {
+                verify_clean_after = true;
+            } else {
+                self.mark_set_seeded(s);
+            }
+        }
+        verify_clean_after
+    }
+
+    async fn collect_reconcile_sets(
         self: &Arc<Self>,
         c: &mut Conn,
         sets: &[SetId],
-        full_pass: bool,
-    ) -> Result<Vec<SetId>, ConnError> {
-        let asked = full_pass.then(|| self.reconcile_asked.load(Relaxed));
-        let start = self.now_s();
-        let mut kernel: Vec<(SetId, Vec<(FwKey, u32)>)> = Vec::new();
-        let mut failed_sets: Vec<SetId> = Vec::new();
+    ) -> Result<ReconcileDumps, ConnError> {
+        let mut out = ReconcileDumps::default();
         for &s in sets {
             match self.dump_set(c, s).await {
                 Ok(entries) => {
-                    if !self.set_seeded(s) {
+                    if self.set_seed_state(s) == SEED_UNSEEDED {
                         self.seed_entries(s, &entries);
                     }
-                    kernel.push((s, entries));
+                    if self.set_seed_state(s) == SEED_REVOKED_UNSEEDED {
+                        out.awaiting_clean.push(s);
+                    }
+                    out.kernel.push((s, entries));
                 }
                 Err(ConnError::Helper { code, message }) => {
                     tracing::warn!(
@@ -3025,11 +3072,30 @@ impl FwClient {
                         message = %message,
                         "helper refused dump during reconcile; isolating set"
                     );
-                    failed_sets.push(s);
+                    out.failed_sets.push(s);
                 }
                 Err(e) => return Err(e),
             }
         }
+        Ok(out)
+    }
+
+    /// One reconcile pass over `sets` (edge-firewall.md §3 "Reconcile").
+    ///
+    /// Isolates per-set helper errors (`ConnError::Helper`) so healthy sets still converge
+    /// without dropping the control connection; any failed set stays visibly reported in
+    /// `FW_DRIFT`. Any previously unseeded set without local revocations is seeded BEFORE
+    /// `reconcile_diff` runs; a set that saw a local revocation while unseeded never adopts
+    /// surviving kernel rows and becomes ready only on its first clean comparison.
+    async fn reconcile_sets(
+        self: &Arc<Self>,
+        c: &mut Conn,
+        sets: &[SetId],
+        full_pass: bool,
+    ) -> Result<Vec<SetId>, ConnError> {
+        let asked = full_pass.then(|| self.reconcile_asked.load(Relaxed));
+        let start = self.now_s();
+        let dumps = self.collect_reconcile_sets(c, sets).await?;
         let now = self.now_s();
         // Keys an answer is waiting on right now: the kernel may hold them before the shadow map
         // does (the ack is on its way), so they don't count.
@@ -3042,7 +3108,7 @@ impl FwClient {
             .collect();
         let d = {
             let mut sh = self.shadow();
-            let d = reconcile_diff(&sh, &kernel, now, start, &inflight);
+            let d = reconcile_diff(&sh, &dumps.kernel, now, start, &inflight);
             // The kernel lacks these, or holds them for less, until the re-send below is
             // acked: answers meanwhile send their own `ensure` and wait for it.
             for k in &d.short {
@@ -3051,6 +3117,7 @@ impl FwClient {
             sh.prune(now.saturating_sub(RECONCILE_SLACK));
             d
         };
+        let verify_clean_after = self.settle_revoked_sets(&dumps.awaiting_clean, &d);
         // The ops carry no expiry: each takes the key's when its chunk goes out.
         let mut ops: Vec<(OpKind, FwKey)> = d.deletes.iter().map(|k| (OpKind::Delete, *k)).collect();
         ops.extend(d.ensures.iter().map(|(k, _)| (OpKind::Ensure, *k)));
@@ -3058,14 +3125,17 @@ impl FwClient {
             // With backpressure, off the control connection (it keeps serving events).
             let me = Arc::clone(self);
             tokio::spawn(async move {
-                me.send_bulk(ops).await;
+                let failed = me.send_bulk(ops).await;
+                if verify_clean_after && failed == 0 {
+                    me.reconcile_soon();
+                }
             });
         }
-        self.update_drift_condition(&d, &failed_sets, full_pass);
+        self.update_drift_condition(&d, &dumps.failed_sets, full_pass);
         if let Some(asked) = asked {
             self.reconcile_served.fetch_max(asked, Relaxed);
         }
-        Ok(failed_sets)
+        Ok(dumps.failed_sets)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -3565,6 +3635,13 @@ struct Diff {
 /// timeouts and the add's latency make the kernel's outlive the shadow map's by up to a second,
 /// and an entry can lapse during the dump), and one the shadow map holds for at most that much
 /// longer isn't missing.
+#[derive(Default)]
+struct ReconcileDumps {
+    kernel: Vec<(SetId, Vec<(FwKey, u32)>)>,
+    failed_sets: Vec<SetId>,
+    awaiting_clean: Vec<SetId>,
+}
+
 /// Bounded backoff schedule for retrying timed sets whose `dump` returned a per-set helper error.
 struct UncleanRetry {
     sets: Vec<SetId>,
@@ -3795,6 +3872,10 @@ mod tests {
         dump: HashMap<String, Vec<picket_api::helper::SetEntry>>,
         /// Per-set `dump` helper error `(code, message)`.
         fail_dump: HashMap<String, (String, String)>,
+        /// Close the control connection once when `dump` asks for this set name (simulates `ConnError::Io`).
+        drop_dump_once: Option<String>,
+        /// Per-set `dump` request counts.
+        dump_sets: Vec<String>,
         ensured: Vec<picket_api::helper::SetEntry>,
         deleted: Vec<picket_api::helper::SetEntry>,
         /// Every ensure (true) and delete (false) entry, in the order the helper applied them.
@@ -3937,6 +4018,12 @@ mod tests {
                                 let r: DumpRequest = f.parse_data().unwrap();
                                 let mut g = st.lock().unwrap();
                                 g.dumps += 1;
+                                g.dump_sets.push(r.set.clone());
+                                if g.drop_dump_once.as_deref() == Some(r.set.as_str()) {
+                                    g.drop_dump_once = None;
+                                    g.closed += 1;
+                                    return;
+                                }
                                 if let Some((code, message)) = g.fail_dump.get(&r.set).cloned() {
                                     reply_kind = kind::ERROR.into();
                                     serde_json::json!({"code": code, "message": message})
@@ -7912,6 +7999,183 @@ mod tests {
                 .conditions
                 .is_set(condition_kind::FW_DRIFT, None))
             .await
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_seed_after_revoke_and_failed_fast_delete_never_reimports_surviving_row() {
+        let f = fake(Duration::ZERO);
+        let k_revoked = pkey("192.168.1.10", "4.4.9.9");
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.4.4".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            // picket4 fails initial seed while picket-g4 succeeds.
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "wide-prefix cleanup failed".into()),
+            );
+            st.dump.insert(sets::PICKET4.into(), vec![k_revoked.entry(240)]);
+            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(180)]);
+            st.fail_dst = vec![(k_revoked.dst, "netlink_timeout".into())];
+        }
+
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+            t.drop_reconcile_every = Duration::from_millis(80);
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+
+        assert!(until(Duration::from_secs(5), || c.set_seeded(SetId::G4)).await);
+        assert!(!c.set_seeded(SetId::P4));
+
+        // While picket4 is still unseeded, record an allow for k_revoked and revoke it; its fast
+        // delete fails with netlink_timeout so k_revoked survives in the kernel dump.
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            sh.upsert(k_revoked, 0, Some(now + 240), owner_of("dev-a"), now);
+        }
+        c.revoke_allow("dev-a", &[k_revoked]);
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.dst == k_revoked.dst))
+            .await,
+            "initial fast delete sent"
+        );
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
+
+        // Simulate a control reconnect before picket4's first clean comparison: revocation
+        // authority MUST survive the reconnect and never adopt k_revoked.
+        f.restart();
+        assert!(
+            until(Duration::from_secs(5), || c.state.load().connected).await,
+            "reconnected after restart"
+        );
+        assert_eq!(c.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
+
+        // Now picket4 dump succeeds while k_revoked STILL survives in the kernel and fast delete
+        // is still failing: k_revoked must NOT be imported as DNS or regranted, `seeded` stays
+        // false until the first clean comparison, and reconcile issues DELETE for k_revoked.
+        let dels_before = f.st().deleted.iter().filter(|e| e.dst == k_revoked.dst).count();
+        f.st().fail_dump.remove(sets::PICKET4);
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .deleted
+                .iter()
+                .filter(|e| e.dst == k_revoked.dst)
+                .count()
+                > dels_before)
+            .await,
+            "reconcile must actively delete surviving revoked row instead of adopting it"
+        );
+        assert!(
+            c.live_exp(&k_revoked).is_none(),
+            "surviving revoked row must never be re-imported as DNS"
+        );
+        assert!(
+            !c.seeded.load(Relaxed),
+            "set must not mark ready before first clean comparison confirms revoked row is gone"
+        );
+        assert!(c.conditions.is_set(condition_kind::FW_DRIFT, None));
+
+        // Once fast delete recovers and k_revoked leaves the kernel dump, the follow-up clean
+        // comparison marks picket4 ready, completes full seeding, and clears FW_DRIFT.
+        {
+            let mut st = f.st();
+            st.fail_dst.clear();
+            st.dump.remove(sets::PICKET4);
+        }
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "first clean comparison completes readiness"
+        );
+        assert!(c.live_exp(&k_revoked).is_none());
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await,
+            "FW_DRIFT clears after clean full reconcile"
+        );
+    }
+
+    #[tokio::test]
+    async fn early_seeded_sets_survive_a_later_connection_error() {
+        let f = fake(Duration::ZERO);
+        let k_p4 = pkey("192.168.1.10", "5.5.6.1");
+        let k_p6 = FwKey {
+            set: SetId::P6,
+            src: Some("fd00::10".parse().unwrap()),
+            dst: "2001:db8::1".parse().unwrap(),
+        };
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.8.8".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            st.dump.insert(sets::PICKET4.into(), vec![k_p4.entry(200)]);
+            st.dump.insert(sets::PICKET6.into(), vec![k_p6.entry(200)]);
+            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(200)]);
+            // Drop the control connection once picket-g4 is requested (after picket4 and picket6
+            // already completed and installed during initial seed).
+            st.drop_dump_once = Some(sets::PICKET_G4.into());
+        }
+
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_secs(5);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "reconnect finishes remaining sets and completes seeding"
+        );
+        assert!(
+            f.st().closed >= 1,
+            "connection error occurred mid-seed as configured"
+        );
+        // All early and post-reconnect sets are seeded in the shadow map.
+        assert!(
+            c.live_exp(&k_p4).is_some(),
+            "picket4 survived mid-seed disconnect"
+        );
+        assert!(
+            c.live_exp(&k_p6).is_some(),
+            "picket6 survived mid-seed disconnect"
+        );
+        assert!(c.live_exp(&k_g4).is_some(), "picket-g4 seeded after reconnect");
+        // Verify picket4 and picket6 were NOT re-dumped during the reconnect's seed() call:
+        // initial seed dumped [picket4, picket6, picket-g4 (dropped)], reconnect seed dumped only
+        // [picket-g4, picket-g6] before reconcile ran.
+        let sets_seen = f.st().dump_sets.clone();
+        assert!(
+            sets_seen.len() >= 5,
+            "expected initial partial seed + reconnect completion: {sets_seen:?}"
+        );
+        assert_eq!(
+            &sets_seen[..5],
+            &[
+                sets::PICKET4,
+                sets::PICKET6,
+                sets::PICKET_G4,
+                sets::PICKET_G4,
+                sets::PICKET_G6,
+            ],
+            "early seeded sets must not be re-seeded after a mid-seed connection error"
         );
     }
 }

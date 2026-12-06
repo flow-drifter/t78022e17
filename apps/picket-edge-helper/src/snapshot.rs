@@ -253,6 +253,22 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         }
     }
 
+    /// Enforces restore-wide abort limits immediately after an actual transport-failed call, even
+    /// if all residual entries in `pending` expire before the next loop iteration (which otherwise
+    /// exits without charging a phantom retry). Never aborts after a successful recovery.
+    fn update_transport_abort(&mut self, attempts: usize, socket_resolved: usize, has_pending: bool) {
+        if !has_pending {
+            return;
+        }
+        let fresh_zero_progress = attempts > 0 && socket_resolved == 0;
+        if fresh_zero_progress
+            || self.recovery_spent >= self.recovery_budget
+            || self.total_retries >= MAX_TOTAL_RETRIES
+        {
+            self.transport_aborted = true;
+        }
+    }
+
     /// Flushes buffered entries with per-chunk re-aging (after socket open/negotiation and prior
     /// chunk ACK waits) and bounded fresh-socket recovery for transport-interrupted/unsent entries.
     ///
@@ -302,6 +318,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 last_chunk_start,
                 attempt_end,
             );
+            self.update_transport_abort(attempts, socket_resolved, !pending.is_empty());
             if pending.is_empty() {
                 break;
             }
@@ -1280,5 +1297,133 @@ mod tests {
                 "fail_delay={fail_delay:?}"
             );
         }
+    }
+
+    #[test]
+    fn restore_enforces_recovery_budget_after_expiring_failed_batches_before_later_live_row() {
+        let rows = BATCH as u32;
+
+        // 1. Six failing 5 s batches whose residual entries all expire before any retry can run
+        //    exhaust RECOVERY_BUDGET (30 s) without charging phantom retries, and MUST abort
+        //    before a later live row (and accurately skip a later expired row).
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        let mut entries = Vec::new();
+        for batch in 0..6u32 {
+            // Expiring right as each 5 s failing batch completes.
+            entries.extend(g4_entries_json(batch * rows, rows, (batch + 1) * 5));
+        }
+        // Later live row (600 s) + later already-expired row (10 s).
+        entries.extend(g4_entries_json(6 * rows, 1, 600));
+        entries.extend(g4_entries_json(6 * rows + 1, 1, 10));
+        let body = format!(r#"{{"set":"picket-g4","entries":[{}]}}"#, entries.join(","));
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(5);
+            st.ctl_log = Some(Vec::new());
+            for _ in 0..10 {
+                st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+            }
+        }
+        let t0 = b.mono();
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        assert_eq!(b.mono() - t0, RECOVERY_BUDGET);
+        assert_eq!(
+            b.st().ctl_log.as_ref().unwrap().len(),
+            6,
+            "later live row must not issue another failing call after recovery budget is spent"
+        );
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 0,
+                skipped: 6 * BATCH + 1,
+                failed: 1,
+                clock_earlier: false,
+            }
+        );
+
+        // 2. Zero-progress fresh-socket retry whose residual entries expire before attempts == 2
+        //    still trips transport_aborted so a later live row makes zero extra calls.
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        let mut entries = g4_entries_json(0, rows, 9); // live after attempt 0 (5 s), expired after attempt 1 (10 s)
+        entries.extend(g4_entries_json(rows, 1, 600)); // later live row
+        let body = format!(r#"{{"set":"picket-g4","entries":[{}]}}"#, entries.join(","));
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(5);
+            st.ctl_log = Some(Vec::new());
+            for _ in 0..5 {
+                st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+            }
+        }
+        let t0 = b.mono();
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        assert_eq!(b.mono() - t0, Duration::from_secs(10));
+        assert_eq!(
+            b.st().ctl_log.as_ref().unwrap().len(),
+            2,
+            "zero-progress fresh-socket retry must abort before later live row"
+        );
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 0,
+                skipped: BATCH,
+                failed: 1,
+                clock_earlier: false,
+            }
+        );
+
+        // 3. Successful recovery reaching recovery_budget does NOT trip transport_aborted: the
+        //    subsequent live batch still restores normally.
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        let body = format!(
+            r#"{{"set":"picket-g4","entries":[{}]}}"#,
+            g4_entries_json(0, 2 * rows, 120).join(",")
+        );
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            st.uptime = Some(Duration::ZERO);
+            st.add_ctl_delay = Duration::from_secs(5);
+            st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+            st.ctl_log = Some(Vec::new());
+        }
+        let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 2 * BATCH,
+                skipped: 0,
+                failed: 0,
+                clock_earlier: false,
+            }
+        );
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 3);
     }
 }

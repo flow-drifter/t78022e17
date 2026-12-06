@@ -200,25 +200,132 @@ fn compatible(h: &SetHeader, d: &SetDef) -> bool {
         && h.maxelem.is_none_or(|m| m == d.maxelem)
 }
 
+fn elem_cidr(e: &Elem) -> (IpAddr, u8) {
+    let prefix = e.cidr.unwrap_or_else(|| if e.ip.is_ipv4() { 32 } else { 128 });
+    (e.ip, prefix)
+}
+
+fn v4_range(ip: std::net::Ipv4Addr, len: u8) -> (u32, u32) {
+    let p = len.min(32);
+    if p == 0 {
+        (0, u32::MAX)
+    } else {
+        let mask = u32::MAX << (32 - p);
+        let start = u32::from(ip) & mask;
+        (start, start | !mask)
+    }
+}
+
+fn v6_range(ip: std::net::Ipv6Addr, len: u8) -> (u128, u128) {
+    let p = len.min(128);
+    if p == 0 {
+        (0, u128::MAX)
+    } else {
+        let mask = u128::MAX << (128 - p);
+        let start = u128::from(ip) & mask;
+        (start, start | !mask)
+    }
+}
+
 /// Returns whether two CIDRs overlap (share at least one address).
 fn cidrs_overlap(a: (IpAddr, u8), b: (IpAddr, u8)) -> bool {
     match (a, b) {
         ((IpAddr::V4(ip_a), len_a), (IpAddr::V4(ip_b), len_b)) => {
-            let prefix = len_a.min(len_b).min(32);
-            prefix == 0 || {
-                let mask = u32::MAX << (32 - prefix);
-                (u32::from(ip_a) & mask) == (u32::from(ip_b) & mask)
-            }
+            let (s1, e1) = v4_range(ip_a, len_a);
+            let (s2, e2) = v4_range(ip_b, len_b);
+            s1 <= e2 && s2 <= e1
         }
         ((IpAddr::V6(ip_a), len_a), (IpAddr::V6(ip_b), len_b)) => {
-            let prefix = len_a.min(len_b).min(128);
-            prefix == 0 || {
-                let mask = u128::MAX << (128 - prefix);
-                (u128::from(ip_a) & mask) == (u128::from(ip_b) & mask)
-            }
+            let (s1, e1) = v6_range(ip_a, len_a);
+            let (s2, e2) = v6_range(ip_b, len_b);
+            s1 <= e2 && s2 <= e1
         }
         _ => false,
     }
+}
+
+fn merge_intervals<T: Ord + Copy>(mut raw: Vec<(T, T)>) -> Vec<(T, T)> {
+    raw.sort_unstable();
+    let mut merged: Vec<(T, T)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn intervals_overlap<T: Ord + Copy>(merged: &[(T, T)], q_start: T, q_end: T) -> bool {
+    let i = merged.partition_point(|&(_, end)| end < q_start);
+    merged.get(i).is_some_and(|&(start, _)| start <= q_end)
+}
+
+/// Sorted merged-interval index for O(log N) CIDR overlap queries across IPv4 and IPv6.
+#[derive(Default)]
+struct CidrIndex {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CidrIndex {
+    fn build(cidrs: impl IntoIterator<Item = (IpAddr, u8)>) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for (ip, len) in cidrs {
+            match ip {
+                IpAddr::V4(a) => v4.push(v4_range(a, len)),
+                IpAddr::V6(a) => v6.push(v6_range(a, len)),
+            }
+        }
+        Self {
+            v4: merge_intervals(v4),
+            v6: merge_intervals(v6),
+        }
+    }
+
+    fn overlaps(&self, cidr: (IpAddr, u8)) -> bool {
+        match cidr {
+            (IpAddr::V4(a), len) if !self.v4.is_empty() => {
+                let (s, e) = v4_range(a, len);
+                intervals_overlap(&self.v4, s, e)
+            }
+            (IpAddr::V6(a), len) if !self.v6.is_empty() => {
+                let (s, e) = v6_range(a, len);
+                intervals_overlap(&self.v6, s, e)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Partitions candidate deletions against current `blocked_adds` and `refill_adds` using
+/// [`CidrIndex`]: drops deletions overlapping `blocked_adds` (permanently deferred for this
+/// pass), puts deletions disjoint from all uninstalled adds first, and holds deletions overlapping
+/// still-uninstalled `refill_adds` separately.
+fn partition_static_dels(dels: Vec<SetOp>, st: &StaticSyncState) -> (Vec<SetOp>, Vec<SetOp>) {
+    if st.blocked_adds.is_empty() && st.refill_adds.is_empty() {
+        return (dels, Vec::new());
+    }
+    let blocked_idx = CidrIndex::build(st.blocked_adds.iter().copied());
+    let refill_idx = CidrIndex::build(st.refill_adds.iter().map(|o| elem_cidr(&o.elem)));
+    let mut disjoint = Vec::new();
+    let mut overlapping = Vec::new();
+    for op in dels {
+        let c = elem_cidr(&op.elem);
+        if blocked_idx.overlaps(c) {
+            continue;
+        }
+        if refill_idx.overlaps(c) {
+            overlapping.push(op);
+        } else {
+            disjoint.push(op);
+        }
+    }
+    (disjoint, overlapping)
 }
 
 struct StaticSyncState {
@@ -612,10 +719,11 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Add before deleting to keep coverage continuous. Any addition that fails for a non-`set_full`
-    /// reason defers only preexisting deletions whose CIDR overlaps that unadded replacement, so
-    /// independent revocations still converge even under repeated add transport failures. Verified
-    /// `set_full`-eligible additions refill immediately after each deletion round that frees slots.
+    /// Add before deleting to keep coverage continuous. Uses [`CidrIndex`] to partition obsolete
+    /// members so disjoint revocations run first, verified `set_full`-eligible additions refill
+    /// immediately upon freed capacity, dependencies are recomputed from actual refill outcomes
+    /// before issuing later deletes, and overlapping coverage is preserved except for an
+    /// unavoidable single swap when full.
     fn update_static_members(
         &self,
         set: &'static str,
@@ -625,10 +733,9 @@ impl<B: Backend> Engine<B> {
         let add_cidrs: Vec<(IpAddr, u8)> = want.difference(&have).copied().collect();
         let mut st = self.run_initial_static_adds(set, &add_cidrs);
 
-        let dels: Vec<SetOp> = have
+        let candidate_dels: Vec<SetOp> = have
             .difference(&want)
             .copied()
-            .filter(|&d| !st.blocked_adds.iter().any(|&a| cidrs_overlap(d, a)))
             .map(|(ip, prefix)| SetOp {
                 set,
                 elem: Elem::net(ip, prefix),
@@ -639,8 +746,8 @@ impl<B: Backend> Engine<B> {
         drop(have);
         drop(add_cidrs);
 
-        if !dels.is_empty() {
-            self.run_static_dels_and_refill(dels, &mut st);
+        if !candidate_dels.is_empty() {
+            self.run_static_dels_and_refill(candidate_dels, &mut st);
         }
         if !st.refill_adds.is_empty() {
             return st.failed.or(st.refill_transport_error).or(st.capacity_error);
@@ -691,34 +798,148 @@ impl<B: Backend> Engine<B> {
         st
     }
 
-    /// Runs static/exempt deletions with bounded fresh-socket recovery for transport-interrupted
-    /// chunks, refilling verified `set_full`-eligible additions immediately upon capacity freed in
-    /// each deletion round.
-    fn run_static_dels_and_refill(&self, mut dels: Vec<SetOp>, st: &mut StaticSyncState) {
+    /// Runs static/exempt deletions preferring disjoint revocations first, refilling verified
+    /// `set_full`-eligible additions immediately upon freed capacity, recomputing overlap
+    /// dependencies from actual refill outcomes, and falling back to an unavoidable single swap
+    /// only when full with no disjoint deletions left.
+    fn run_static_dels_and_refill(&self, candidate_dels: Vec<SetOp>, st: &mut StaticSyncState) {
+        let (mut disjoint_dels, mut overlapping_dels) = partition_static_dels(candidate_dels, st);
         let mut available_slots = 0usize;
-        let mut retries = 0usize;
+        let mut del_retries = 0usize;
+        let mut swaps = 0usize;
 
-        while !dels.is_empty() {
-            let (round_freed, resolved, unresolved_transport) =
-                self.run_static_del_round(&mut dels, &mut st.failed);
-            available_slots += round_freed;
-
-            if (round_freed > 0 || dels.is_empty()) && available_slots > 0 && !st.refill_adds.is_empty() {
-                self.refill_static_adds(st, &mut available_slots, dels.is_empty());
+        loop {
+            if !disjoint_dels.is_empty() {
+                if !self.run_disjoint_del_step(
+                    &mut disjoint_dels,
+                    &mut overlapping_dels,
+                    st,
+                    &mut available_slots,
+                    &mut del_retries,
+                ) {
+                    break;
+                }
+                continue;
             }
-            if dels.is_empty() {
+            if overlapping_dels.is_empty() {
                 break;
             }
-            // Stop immediately if a fresh-socket retry made zero progress (persistent outage) or
-            // once the bounded retry budget is exhausted; unresolved failures stay visibly pending.
+            swaps += 1;
+            if !self.run_single_swap_step(
+                &mut disjoint_dels,
+                &mut overlapping_dels,
+                st,
+                &mut available_slots,
+                swaps,
+            ) {
+                break;
+            }
+        }
+    }
+
+    fn run_disjoint_del_step(
+        &self,
+        disjoint_dels: &mut Vec<SetOp>,
+        overlapping_dels: &mut Vec<SetOp>,
+        st: &mut StaticSyncState,
+        available_slots: &mut usize,
+        del_retries: &mut usize,
+    ) -> bool {
+        let (round_freed, resolved, unresolved_transport) =
+            self.run_static_del_round(disjoint_dels, &mut st.failed);
+        *available_slots += round_freed;
+
+        let all_dels_empty = disjoint_dels.is_empty() && overlapping_dels.is_empty();
+        if (round_freed > 0 || all_dels_empty) && *available_slots > 0 && !st.refill_adds.is_empty() {
+            let before = (st.refill_adds.len(), st.blocked_adds.len());
+            self.refill_static_adds(st, available_slots, all_dels_empty);
+            if !overlapping_dels.is_empty() && (st.refill_adds.len(), st.blocked_adds.len()) != before {
+                let (newly_disjoint, still_overlapping) =
+                    partition_static_dels(std::mem::take(overlapping_dels), st);
+                disjoint_dels.extend(newly_disjoint);
+                *overlapping_dels = still_overlapping;
+            }
+        }
+        if disjoint_dels.is_empty() {
+            *del_retries = 0;
+            return true;
+        }
+        if should_stop_static_retry(*del_retries, resolved, st.transport_failed) {
+            if let Some(reason) = unresolved_transport {
+                st.failed.get_or_insert(reason);
+            }
+            return false;
+        }
+        *del_retries += 1;
+        true
+    }
+
+    /// Performs at most one unavoidable overlapping deletion + immediate refill when the set is
+    /// genuinely full (`available_slots == 0`) with no disjoint deletions left, then recomputes
+    /// overlap dependencies from the actual refill outcome.
+    fn run_single_swap_step(
+        &self,
+        disjoint_dels: &mut Vec<SetOp>,
+        overlapping_dels: &mut Vec<SetOp>,
+        st: &mut StaticSyncState,
+        available_slots: &mut usize,
+        swaps: usize,
+    ) -> bool {
+        if *available_slots > 0
+            || st.refill_adds.is_empty()
+            || st.refill_transport_error.is_some()
+            || st.capacity_error.is_none()
+        {
+            return false;
+        }
+        let target = overlapping_dels.remove(0);
+        let target_cidr = elem_cidr(&target.elem);
+        let mut single = vec![target];
+        let freed = self.delete_single_with_retry(&mut single, st);
+        if freed == 0 {
+            return single.is_empty();
+        }
+        *available_slots += freed;
+        if let Some(pos) = st
+            .refill_adds
+            .iter()
+            .position(|op| cidrs_overlap(elem_cidr(&op.elem), target_cidr))
+        {
+            st.refill_adds.swap(0, pos);
+        }
+        let before = (st.refill_adds.len(), st.blocked_adds.len());
+        self.refill_static_adds(st, available_slots, overlapping_dels.is_empty());
+        let after = (st.refill_adds.len(), st.blocked_adds.len());
+        let should_repartition = !overlapping_dels.is_empty()
+            && (st.refill_adds.is_empty()
+                || after.1 > before.1
+                || st.refill_adds.len() <= 256
+                || swaps.is_multiple_of(64));
+        if should_repartition {
+            let (newly_disjoint, still_overlapping) =
+                partition_static_dels(std::mem::take(overlapping_dels), st);
+            *disjoint_dels = newly_disjoint;
+            *overlapping_dels = still_overlapping;
+        }
+        after != before
+    }
+
+    fn delete_single_with_retry(&self, single: &mut Vec<SetOp>, st: &mut StaticSyncState) -> usize {
+        let mut retries = 0usize;
+        while !single.is_empty() {
+            let (freed, resolved, unresolved_transport) = self.run_static_del_round(single, &mut st.failed);
+            if freed > 0 || single.is_empty() {
+                return freed;
+            }
             if should_stop_static_retry(retries, resolved, st.transport_failed) {
                 if let Some(reason) = unresolved_transport {
                     st.failed.get_or_insert(reason);
                 }
-                break;
+                return 0;
             }
             retries += 1;
         }
+        0
     }
 
     fn run_static_del_round(
@@ -764,7 +985,7 @@ impl<B: Backend> Engine<B> {
         let mut resolved = 0usize;
         let mut hit_full = false;
         let mut round_transport: Option<String> = None;
-        st.refill_adds.retain(|_| match results.next() {
+        st.refill_adds.retain(|op| match results.next() {
             Some(Ok(())) => {
                 *available_slots = available_slots.saturating_sub(1);
                 resolved += 1;
@@ -778,6 +999,7 @@ impl<B: Backend> Engine<B> {
             }
             Some(Err(e)) if !e.is_transport() => {
                 st.failed.get_or_insert_with(|| e.reason());
+                st.blocked_adds.push(elem_cidr(&op.elem));
                 resolved += 1;
                 false
             }
@@ -816,6 +1038,7 @@ impl<B: Backend> Engine<B> {
                 refill_retries += 1;
                 continue;
             }
+            st.refill_transport_error = None;
             if dels_empty {
                 return;
             }
@@ -1576,5 +1799,50 @@ mod tests {
         assert!(cidrs_overlap(v6("2001:db8::1", 128), v6("::", 0)));
         assert!(!cidrs_overlap(v6("2001:db8::1", 128), v6("2001:db8::2", 128)));
         assert!(!cidrs_overlap(v4("10.0.0.0", 24), v6("2001:db8::", 48)));
+    }
+
+    #[test]
+    fn cidr_index_handles_65536_disjoint_v4_and_v6_entries_and_exact_overlaps() {
+        const N: u32 = 65_536;
+        // 65,536 disjoint IPv4 /32s in 10.0.0.0/16 queried against 65,536 disjoint IPv4 /32s in 10.1.0.0/16.
+        let v4_idx = CidrIndex::build((0..N).map(|i| {
+            let ip = std::net::Ipv4Addr::new(10, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            (IpAddr::V4(ip), 32)
+        }));
+        for i in 0..N {
+            let disjoint = std::net::Ipv4Addr::new(10, 1, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            assert!(!v4_idx.overlaps((IpAddr::V4(disjoint), 32)));
+        }
+        assert!(v4_idx.overlaps((IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 12, 34)), 32)));
+        assert!(v4_idx.overlaps((IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)), 16)));
+        assert!(v4_idx.overlaps((IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)));
+        assert!(!v4_idx.overlaps((IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 0, 0)), 16)));
+
+        // 65,536 disjoint IPv6 /64s in 2001:db8:0::/48 queried against 65,536 disjoint /64s in 2001:db8:1::/48.
+        let v6_idx = CidrIndex::build((0..N).map(|i| {
+            let hi = (i >> 8) as u16;
+            let lo = (i & 0xff) as u16;
+            let ip = std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, (hi << 8) | lo, 0, 0, 0, 0);
+            (IpAddr::V6(ip), 64)
+        }));
+        for i in 0..N {
+            let hi = (i >> 8) as u16;
+            let lo = (i & 0xff) as u16;
+            let disjoint = std::net::Ipv6Addr::new(0x2001, 0x0db8, 1, (hi << 8) | lo, 0, 0, 0, 0);
+            assert!(!v6_idx.overlaps((IpAddr::V6(disjoint), 64)));
+        }
+        assert!(v6_idx.overlaps((
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0x1234, 0, 0, 0, 1)),
+            128
+        )));
+        assert!(v6_idx.overlaps((
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0)),
+            48
+        )));
+        assert!(v6_idx.overlaps((IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)));
+        assert!(!v6_idx.overlaps((
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 0)),
+            48
+        )));
     }
 }
