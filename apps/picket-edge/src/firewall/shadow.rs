@@ -451,6 +451,14 @@ impl Shadow {
         self.last_mark
     }
 
+    /// `k`'s allow is back to the staged write `mark` was (a later write staged on top of it,
+    /// undone): it holds that mark again. Only for a key the map holds.
+    pub fn remark(&mut self, k: &FwKey, mark: u64) {
+        if self.map.contains_key(k) {
+            self.allow_marks.insert(*k, mark);
+        }
+    }
+
     /// The mark of the staged write `k`'s allow still is, if it is one ([`Self::stage_allow`]).
     pub fn allow_mark(&self, k: &FwKey) -> Option<u64> {
         self.allow_marks.get(k).copied()

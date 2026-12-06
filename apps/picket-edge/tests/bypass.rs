@@ -2633,6 +2633,74 @@ async fn a_landed_change_keeps_the_devices_longer_claim_on_a_granted_key() {
     e.r.shutdown().await;
 }
 
+/// A re-check's expansion to an address its device gained reckons each grant's time left when
+/// the grant is made (#134): 30 s on (the fake clock), an allow's new address gets what is left
+/// of it then; an allow past the config's `max_duration` is shortened to it, from then, and its
+/// new address gets that; an allow whose end has come by then gets none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rechecks_expansion_reckons_each_grant_when_it_is_made() {
+    use picket_edge::neighbours::Change;
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "10m", "ips": true}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    assert!(wait_until(T, || edge.fw.replays_done.load(Ordering::SeqCst) >= 1).await);
+    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let (x, y): (IpAddr, IpAddr) = ("127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap());
+    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    let on_y = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == y && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let mut stored = Vec::new();
+    for (id, target, secs) in [
+        ("a-000000000091", "203.0.113.91", 500),
+        ("a-000000000092", "203.0.113.92", 1200),
+        ("a-000000000093", "203.0.113.93", 20),
+    ] {
+        let mut s = stored_ip_allow(id, target, secs);
+        s.device = "02:00:00:00:00:0a".into();
+        edge.allows.upsert(s.clone()).unwrap();
+        stored.push(s);
+    }
+    edge.bypass.clock_skew_s.store(30, Ordering::SeqCst);
+    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
+    assert!(
+        wait_until(T, || on_y("203.0.113.91").is_some()
+            && on_y("203.0.113.92").is_some())
+        .await,
+        "{:?}",
+        h.members("picket4")
+    );
+    let (plain, long) = (on_y("203.0.113.91").unwrap(), on_y("203.0.113.92").unwrap());
+    assert!((440..=470).contains(&plain), "what is left 30 s on: {plain}");
+    assert!((570..=600).contains(&long), "max_duration from then: {long}");
+    assert_eq!(on_y("203.0.113.93"), None, "ended by then");
+    let listed = |id: &str| {
+        edge.allows
+            .list()
+            .into_iter()
+            .find(|s| s.allow_id == id)
+            .map(|s| s.addresses)
+    };
+    let both = Some(vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()]);
+    assert!(
+        wait_until(T, || listed(&stored[0].allow_id) == both).await,
+        "{:?}",
+        listed(&stored[0].allow_id)
+    );
+    edge.bypass.clock_skew_s.store(0, Ordering::SeqCst);
+    e.r.shutdown().await;
+}
+
 /// An address that moves to another device while a new IP allow's grant awaits the helper's ack
 /// loses, as the change takes the allow off it, the DNS permission there of the device it left
 /// (#134), as a failed grant's undo takes it, though the firewall's own cleanup of the move

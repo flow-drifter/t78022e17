@@ -983,6 +983,68 @@ async fn a_move_before_the_seed_keeps_the_old_devices_allow_out_of_it() {
     quiet(&c).await;
 }
 
+/// The same for a device known by an address or by a client's name, on IPv4 and IPv6 (#134): a
+/// move of an address their stored allow lists to a device the table names ends their keys on
+/// it ([`FwClient::reconcile_key`]: an allow serves its own device only), so the seed leaves
+/// the kernel's entries for them out. The new owner's own allow on the address is taken in.
+#[tokio::test]
+async fn a_move_before_the_seed_keeps_any_identitys_allow_out_of_it() {
+    let f = fake(Duration::ZERO);
+    let hold = Arc::new(Notify::new());
+    f.st().pause_dump = Some(Arc::clone(&hold));
+    let (x4, x6): (IpAddr, IpAddr) = ("192.168.1.10".parse().unwrap(), "fd00::10".parse().unwrap());
+    let (t4, t6, own): (IpAddr, IpAddr, IpAddr) = (
+        "4.4.5.6".parse().unwrap(),
+        "2001:db8::6".parse().unwrap(),
+        "4.4.5.7".parse().unwrap(),
+    );
+    let key = |src: IpAddr, dst: IpAddr| FwKey {
+        set: SetId::pair(dst.is_ipv4()),
+        src: Some(src),
+        dst,
+    };
+    let (by_addr, by_name, owned) = (key(x4, t4), key(x6, t6), key(x4, own));
+    f.st()
+        .dump
+        .insert(sets::PICKET4.into(), vec![by_addr.entry(600), owned.entry(600)]);
+    f.st().dump.insert(sets::PICKET6.into(), vec![by_name.entry(600)]);
+    let c = client(&f.path);
+    let m = [0x02, 0, 0, 0, 0, 0x0b];
+    let stored = |id: &str, device: &str, x: IpAddr, dst: IpAddr| {
+        let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, 600);
+        a.device = device.into();
+        a.source_addr = x.to_string();
+        a.target = dst.to_string();
+        a.addresses = vec![x.to_string()];
+        a
+    };
+    c.allows.upsert(stored("a-1", "192.168.1.10", x4, t4)).unwrap();
+    c.allows.upsert(stored("a-2", "lab", x6, t6)).unwrap();
+    c.allows
+        .upsert(stored("a-3", &crate::neighbours::format_mac(&m), x4, own))
+        .unwrap();
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    assert!(until(T, || f.st().dumps_held > 0).await, "the dump is out");
+    c.neighbours.replace(&[(x4, m), (x6, m)]);
+    for ip in [x4, x6] {
+        c.neighbour_event(NeighbourEvent::Gained { mac: m, ip });
+    }
+    f.st().pause_dump = None;
+    hold.notify_waiters();
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    for k in [by_addr, by_name] {
+        assert!(
+            c.live_exp(&k).is_none(),
+            "the seed took it in: {:?}",
+            c.shadow().get(&k)
+        );
+    }
+    assert!(c.live_exp(&owned).is_some(), "the new owner's own");
+    quiet(&c).await;
+}
+
 #[tokio::test]
 async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_without_waiting() {
     let f = fake(Duration::ZERO);

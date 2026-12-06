@@ -1658,11 +1658,11 @@ impl Bypass {
                                 })
                                 .copied()
                                 .collect();
-                            // The time left from now, not from the start of the re-check (earlier
-                            // grants waited for the helper), and nothing for an allow that has
-                            // ended meanwhile.
-                            let at = self.now();
-                            if let Some(secs) = secs_left(n.expires_at, at).filter(|_| !added.is_empty()) {
+                            // Each grant's time left is reckoned as it is made, not at the start
+                            // of the re-check (earlier grants waited for the helper), and none is
+                            // made for an allow that has ended meanwhile.
+                            let expires_at = n.expires_at;
+                            if !added.is_empty() {
                                 // One grant per address, all at once: an address that changes
                                 // owner before its grant is refused alone, and the device's other
                                 // new addresses are still covered (a grant is all or nothing),
@@ -1670,7 +1670,14 @@ impl Bypass {
                                 let device = n.device.as_str();
                                 let results =
                                     futures_util::future::join_all(added.iter().map(|&x| async move {
-                                        (x, edge.fw.grant_staged(device, &[x], ip, secs).await)
+                                        let grant = match secs_left(expires_at, self.now()) {
+                                            Some(secs) => edge.fw.grant_staged(device, &[x], ip, secs).await,
+                                            None => {
+                                                Err("its end came before the firewall could take it"
+                                                    .to_owned())
+                                            }
+                                        };
+                                        (x, grant)
                                     }))
                                     .await;
                                 for (x, r) in results {
