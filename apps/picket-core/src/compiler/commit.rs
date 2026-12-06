@@ -296,8 +296,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     ])?;
                 }
             }
-            // Capture elapsed execution time after key-set preparation and commit/shard writes so
-            // `stats.duration_ms` and `request_outcomes[].duration_ms` cover the real attempt.
+            // Build statistics and request outcomes share the sample taken after the shard writes.
             let duration_ms = picket_api::duration::as_millis_u64(started.elapsed());
             let mut final_stats = stats.clone();
             final_stats["duration_ms"] = json!(duration_ms);

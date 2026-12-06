@@ -1742,7 +1742,7 @@
             "type": "integer"
           },
           "duration_ms": {
-            "description": "Elapsed execution duration in milliseconds of the attempt that served these requests\n(measured from attempt setup start through key-set preparation and commit write,\nexcluding heavy-lane queue wait).",
+            "description": "Elapsed milliseconds since attempt setup, including waits between build steps.\nA successful rebuild samples after shard writes and before version registration and transaction commit.\nA failed or already-current attempt samples before recording its outcome.",
             "format": "uint64",
             "minimum": 0,
             "type": [

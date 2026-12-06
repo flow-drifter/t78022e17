@@ -54,9 +54,9 @@ pub struct BuildRequestOutcome {
     pub attempt: u64,
     /// `ok` or `failed`: the outcome of the attempt that served these requests.
     pub outcome: String,
-    /// Elapsed execution duration in milliseconds of the attempt that served these requests
-    /// (measured from attempt setup start through key-set preparation and commit write,
-    /// excluding heavy-lane queue wait).
+    /// Elapsed milliseconds since attempt setup, including waits between build steps.
+    /// A successful rebuild samples after shard writes and before version registration and transaction commit.
+    /// A failed or already-current attempt samples before recording its outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
