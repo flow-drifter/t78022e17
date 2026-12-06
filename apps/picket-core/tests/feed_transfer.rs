@@ -1613,6 +1613,71 @@ async fn waiting_imports_are_bounded_in_bytes() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["code"], "busy");
     assert_eq!(pending_imports(&c).await, 4);
+    // A refusal, early or late, holds nothing: the feed is free and its upload's staging files
+    // are gone; once the size is known again, an import is admitted, once.
+    async fn let_go(c: &Core) {
+        wait_until("the refused upload to let go", || async {
+            !c.state.feeds.is_busy("agg5")
+                && std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) == 0
+        })
+        .await;
+    }
+    /// The registry row of agg1's waiting import, as its stored file says.
+    async fn restore(c: &Core) {
+        let data_dir = c.state.data_dir.clone();
+        c.state
+            .db
+            .write(move |db| {
+                let b3: String =
+                    db.query_row("SELECT blob FROM feed_imports WHERE feed_id = 'agg1'", [], |r| r.get(0))?;
+                let size = std::io::copy(&mut picket_core::blobs::open_text(&data_dir, &b3)?, &mut std::io::sink())?;
+                let tx = db.transaction()?;
+                picket_core::blobs::register(&tx, &b3, "download", size)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    let_go(&c).await;
+    // Late: the size is known when the upload is admitted, and lost before it is published.
+    restore(&c).await;
+    let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    let lose_size = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
+            .await
+            .expect("the known size admitted the import")
+            .unwrap();
+        let removed = c
+            .state
+            .db
+            .write(|db| {
+                Ok::<_, anyhow::Error>(db.execute(
+                    "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        resume.send(()).unwrap();
+    };
+    let ((st, body), ()) = tokio::join!(
+        import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()),
+        lose_size
+    );
+    assert_eq!((st, &body["error"]["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("busy")), "{body}");
+    assert_eq!(pending_imports(&c).await, 4);
+    let_go(&c).await;
+    let digest = blake3::hash(b"x.example\n").to_hex().to_string();
+    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 0);
+    // Known again: admitted, once.
+    restore(&c).await;
+    let (st, body) = import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(pending_imports(&c).await, 5);
+    assert_eq!(count(&c, "SELECT count(*) FROM feed_imports WHERE feed_id = ?1", "agg5").await, 1);
+    assert_eq!(count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await, 1);
     gate.notify_one();
 }
 
