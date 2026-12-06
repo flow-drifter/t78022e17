@@ -4,7 +4,7 @@ import { isAddressOrRange } from "@/components/patterns/inputs";
 import { parseIp } from "@/lib/net";
 import { isAddressKey, newClientOf, sourceAddressOf } from "./mac";
 import { devicesNamedBy } from "./client-page";
-import { CompiledAdmissions, compileClients, evaluateAt } from "./selection";
+import { CompiledAdmissions, compileClients, deviceEvalSlots, deviceMac, evaluateAt, lastIpOf, type SelectionOutcome } from "./selection";
 import {
   clientEntryFor,
   configuredSelection,
@@ -15,6 +15,7 @@ import {
   evaluateEntryChange,
   evaluateEntryChangeWithSubject,
   inRange,
+  outcomeChanged,
   parseRange,
   protectionFor,
   protectionMapFor,
@@ -2525,5 +2526,232 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(fleetProtLoaded.size).toBe(1000);
     expect(fleetProtUnread.size).toBe(1000);
     expect(fleetProtElapsed).toBeLessThan(1000);
+  });
+
+  it("expands feasible range-only slots for named MAC+range clients (observed and addressless) while respecting narrower ranges", () => {
+    const mac1 = "02:aa:bb:cc:dd:91";
+    const mac2 = "02:aa:bb:cc:dd:92";
+    const profs: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "macs-only", admitted_sources: [{ network: "net-m12" }] },
+      { id: "p-all", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-m12", name: "NetM12", entries: [mac1, mac2], system: false },
+    ];
+    const radio = client("radio", { macs: [mac1, mac2], source_ips: ["192.0.2.0/24"], profile: "macs-only", position: 0 });
+    const narrow = client("narrow", { source_ips: ["192.0.2.0/25"], profile: null, position: 1 });
+    const hiHalf = client("hi-half", { source_ips: ["192.0.2.128/25"], profile: null, position: 2 });
+
+    // Observed IP inside winning /24 includes `without MAC`.
+    const c1 = compileClients([radio]);
+    const dev1 = device("radio", { mac: mac1, macs: [mac1, mac2], addresses: ["192.0.2.10"] });
+    const slots1 = deviceEvalSlots(dev1, c1).slots;
+    expect(slots1.map((s) => [s.slotLabel, s.allowUnconfiguredMac, Boolean(s.rangeOnly)])).toEqual([
+      [mac1, false, false],
+      [mac2, false, false],
+      ["without MAC", true, true],
+    ]);
+
+    // Observed IP shadowed by narrower /25 excludes `without MAC`; IP in upper half includes it.
+    const c2 = compileClients([radio, narrow]);
+    const devShadowed = device("radio", { mac: mac1, macs: [mac1, mac2], addresses: ["192.0.2.10"] });
+    expect(deviceEvalSlots(devShadowed, c2).slots.map((s) => s.slotLabel)).toEqual([mac1, mac2]);
+    const devMixed = device("radio", { mac: mac1, macs: [mac1, mac2], addresses: ["192.0.2.10", "192.0.2.200"] });
+    expect(deviceEvalSlots(devMixed, c2).slots.map((s) => s.slotLabel)).toEqual([
+      `${mac1} at 192.0.2.10`,
+      `${mac1} at 192.0.2.200`,
+      `${mac2} at 192.0.2.10`,
+      `${mac2} at 192.0.2.200`,
+      "without MAC at 192.0.2.200",
+    ]);
+
+    // Addressless MAC+range: uncovered includes `without MAC`; 100%-covered by two /25s excludes it.
+    const devAddrless = device("radio", { mac: mac1, macs: [mac1, mac2], addresses: [] });
+    expect(deviceEvalSlots(devAddrless, c1).slots.map((s) => s.slotLabel)).toEqual([mac1, mac2, "without MAC"]);
+    const cFullCovered = compileClients([radio, narrow, hiHalf]);
+    expect(deviceEvalSlots(devAddrless, cFullCovered).slots.map((s) => s.slotLabel)).toEqual([mac1, mac2]);
+
+    // Addressless MAC+range with `p-all` has uniform outcome across MACs and range-only (no false variation).
+    const radioAll = client("radio", { macs: [mac1, mac2], source_ips: ["192.0.2.0/24"], profile: "p-all", position: 0 });
+    const mapAll = protectionMapFor(
+      [{ ...devAddrless, configured: { profile: "p-all", reason: "client_mac", client: "radio" } }],
+      [radioAll],
+      profs,
+      null,
+      nets,
+    );
+    expect(mapAll.get("radio")?.varies).toBeUndefined();
+
+    // Addressless MAC+range with `macs-only` surfaces `without MAC` refused even when default is null.
+    const mapMacsOnly = protectionMapFor(
+      [{ ...devAddrless, configured: { profile: "macs-only", reason: "client_mac", client: "radio" } }],
+      [radio],
+      profs,
+      null,
+      nets,
+    );
+    expect(mapMacsOnly.get("radio")?.varies?.by).toBe("mac");
+    expect(mapMacsOnly.get("radio")?.varies?.outcomes.map((o) => [o.label, o.outcome.source, o.outcome.profileId])).toEqual([
+      [mac1, "client", "macs-only"],
+      [mac2, "client", "macs-only"],
+      ["without MAC", "none", null],
+    ]);
+  });
+
+  it("matches brute-force per-slot evaluation across partial-IP splits, MAC+range sparse slots, and unread dependencies, and scales on 160x16x32x100 fleets", () => {
+    const macPool = [
+      "02:aa:bb:cc:dd:01",
+      "02:aa:bb:cc:dd:02",
+      "02:aa:bb:cc:dd:03",
+      "02:aa:bb:cc:dd:04",
+    ];
+    const ipPool = ["10.0.0.1", "10.0.0.130", "192.0.2.10", "192.0.2.200", "2001:db8::1", "2001:db8:0:1::5", "fd00::1"];
+    const rangePool = ["10.0.0.0/24", "10.0.0.0/25", "192.0.2.0/24", "192.0.2.0/25", "2001:db8::/32", "2001:db8:0:1::/64"];
+    const netList: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "n-v4h", name: "V4H", entries: ["10.0.0.0/25", "192.0.2.0/25"], system: false },
+      { id: "n-v6h", name: "V6H", entries: ["2001:db8:0:1::/64"], system: false },
+      { id: "n-m1", name: "M1", entries: [macPool[0]!], system: false },
+      { id: "n-mix", name: "Mix", entries: ["10.0.0.0/25", macPool[1]!, "02:aa:bb:cc:dd:ff"], system: false },
+    ];
+    const profList: ProfileDef[] = [
+      { id: "p-all", admitted_sources: [{ network: "everyone" }] },
+      { id: "p-closed", admitted_sources: [] },
+      { id: "p-v4h", admitted_sources: [{ network: "n-v4h" }] },
+      { id: "p-v6h", admitted_sources: [{ network: "n-v6h" }] },
+      { id: "p-m1", admitted_sources: [{ network: "n-m1" }] },
+      { id: "p-mix", admitted_sources: [{ network: "n-mix" }] },
+    ];
+    const profChoices: (string | null)[] = [null, "p-all", "p-closed", "p-v4h", "p-v6h", "p-m1", "p-mix"];
+    const oKey = (o: SelectionOutcome) =>
+      `${o.source}\0${o.profileId ?? ""}\0${o.profileClient?.entry.name ?? ""}\0${o.unknownCause ?? ""}\0${o.unknownProfile ?? ""}`;
+
+    let seed = 0x5eed145;
+    const rand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+
+    // 1) Seeded randomized equivalence oracle (60 diverse cases including partial-IP splits & unread networks).
+    for (let t = 0; t < 60; t++) {
+      const cl: ClientDef[] = Array.from({ length: 4 }, (_, i) =>
+        client(`c${i}`, {
+          position: i,
+          macs: macPool.filter(() => rand() < 0.35),
+          source_ips: rangePool.filter(() => rand() < 0.35),
+          profile: pick(profChoices),
+        }),
+      );
+      const c0 = cl[0]!;
+      const devs: SeenDevice[] = [
+        device(c0.name!, {
+          mac: c0.macs?.[0] ?? null,
+          macs: c0.macs ?? [],
+          addresses: ipPool.filter(() => rand() < 0.45),
+          configured: pick([
+            { profile: null, reason: "none" as const, client: null },
+            { profile: "p-all", reason: "default" as const, client: null },
+          ]),
+        }),
+        device("multi-seen", {
+          mac: macPool[0],
+          macs: macPool.slice(0, 3),
+          addresses: ipPool.filter(() => rand() < 0.45),
+          configured: { profile: null, reason: "none" as const, client: null },
+        }),
+      ].map((d) => (d.addresses.length > 0 ? d : { ...d, addresses: [pick(ipPool)] }));
+
+      const usedNets = rand() < 0.4 ? undefined : netList;
+      const curDef = pick([undefined, null, "p-all", "p-v4h", "p-m1", "p-mix"] as const);
+      const nextDef = pick([null, "p-all", "p-v4h", "p-v6h", "p-mix"] as const);
+
+      const compiled = compileClients(cl);
+      const admissions = new CompiledAdmissions(compiled, { profiles: profList, networks: usedNets });
+      const optMap = protectionMapFor(devs, cl, profList, curDef, usedNets);
+      for (const d of devs) {
+        const { slots } = deviceEvalSlots(d, compiled);
+        const lastIp = lastIpOf(d);
+        const lastIpKey = lastIp ? `${lastIp.family}:${lastIp.value}` : null;
+        const pMac = deviceMac(d);
+        const brute = slots.map((s) => {
+          let out = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
+          const sIpKey = s.ip ? `${s.ip.family}:${s.ip.value}` : null;
+          if (!s.rangeOnly && s.mac === pMac && sIpKey === lastIpKey && out.source === "unknown") {
+            out =
+              d.configured.reason === "default"
+                ? { naming: out.naming, profileId: d.configured.profile ?? null, source: "default", profileClient: null }
+                : { naming: out.naming, profileId: null, source: "none", profileClient: null };
+          }
+          return { s, out, k: oKey(out) };
+        });
+        const uniqueKeys = new Set(brute.map((b) => b.k));
+        const optVaries = optMap.get(d.key)?.varies;
+        if (uniqueKeys.size <= 1) {
+          expect(optVaries, `case ${t} ${d.key}`).toBeUndefined();
+        } else {
+          expect(optVaries, `case ${t} ${d.key}`).toBeDefined();
+          const optKeySet = new Set(optVaries!.outcomes.map((o) => oKey(o.outcome)));
+          expect(optKeySet, `case ${t} ${d.key}`).toEqual(uniqueKeys);
+        }
+      }
+
+      const optDef = evaluateDefaultChange(curDef, nextDef, cl, devs, { profiles: profList, networks: usedNets });
+      for (const d of devs) {
+        const { slots } = deviceEvalSlots(d, compiled);
+        let refChanged = 0;
+        let refUnknown = 0;
+        for (const s of slots) {
+          const before = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
+          const after = evaluateAt(compiled, admissions, s.mac, s.ip, nextDef, { allowUnconfiguredMac: s.allowUnconfiguredMac });
+          if (before.source === "unknown" || after.source === "unknown") {
+            if (curDef !== undefined && s.ip !== null) {
+              const bf = evaluateAt(compiled, admissions, s.mac, s.ip, curDef, { skipUnknownExceptIndex: -1, allowUnconfiguredMac: s.allowUnconfiguredMac });
+              const af = evaluateAt(compiled, admissions, s.mac, s.ip, nextDef, { skipUnknownExceptIndex: -1, allowUnconfiguredMac: s.allowUnconfiguredMac });
+              if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) continue;
+            }
+            refUnknown++;
+          } else if (outcomeChanged(before, after)) {
+            refChanged++;
+          }
+        }
+        const optCh = optDef.changed.find((x) => x.device.key === d.key);
+        const optUnk = optDef.unknown.find((x) => x.device.key === d.key);
+        expect(optCh?.addresses.length ?? 0, `def changed case ${t} ${d.key}`).toBe(refChanged);
+        expect(refChanged > 0 ? (optCh?.unknownAddresses.length ?? 0) : (optUnk?.addresses.length ?? 0), `def unknown case ${t} ${d.key}`).toBe(refUnknown);
+      }
+    }
+
+    // 2) Heavy fleet regression guard: 160 devices x 16 MACs x 32 IPv6 addresses under 100 nested IPv6 prefixes.
+    const nestedClients = Array.from({ length: 100 }, (_, i) =>
+      client(`nest-${i}`, { source_ips: [`2001:db8::/${128 - i}`], profile: "p-v6h", position: i }),
+    );
+    const heavyDevices = Array.from({ length: 160 }, (_, d) => {
+      const macs = Array.from(
+        { length: 16 },
+        (_, m) =>
+          `02:00:00:${(d >> 8).toString(16).padStart(2, "0")}:${(d & 255).toString(16).padStart(2, "0")}:${m.toString(16).padStart(2, "0")}`,
+      );
+      const addresses = Array.from({ length: 32 }, (_, a) => `2001:db8::${((d * 32 + a) & 0xffff).toString(16)}`);
+      return device(`heavy-${d}`, {
+        mac: macs[0],
+        macs,
+        addresses,
+        configured: { profile: "p-all", reason: "default", client: null },
+      });
+    });
+    const tStart = performance.now();
+    const heavyLoaded = protectionMapFor(heavyDevices, nestedClients, profList, "p-all", netList);
+    const heavyUnread = protectionMapFor(heavyDevices, nestedClients, profList, "p-all", undefined);
+    const heavyDefLoaded = evaluateDefaultChange(null, "p-all", nestedClients, heavyDevices, { profiles: profList, networks: netList });
+    const heavyDefUnread = evaluateDefaultChange(null, "p-all", nestedClients, heavyDevices, { profiles: profList, networks: undefined });
+    const heavyElapsed = performance.now() - tStart;
+    expect(heavyLoaded.size).toBe(160);
+    expect(heavyUnread.size).toBe(160);
+    expect(heavyDefLoaded.changed).toHaveLength(160);
+    expect(heavyDefUnread.unknown).toHaveLength(160);
+    expect(heavyElapsed).toBeLessThan(800);
   });
 });

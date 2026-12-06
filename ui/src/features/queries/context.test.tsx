@@ -2116,6 +2116,54 @@ describe("the record's page", () => {
     vEightExplicitRefuse.unmount();
   });
 
+  it("agrees with client/device editors for a named 2-MAC + source-range client (winning range vs MAC-only control)", async () => {
+    const mac1 = "02:aa:bb:cc:dd:81";
+    const mac2 = "02:aa:bb:cc:dd:82";
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    const macsOnly = { ...stock, id: "macs-only", name: "MacsOnly", admitted_sources: [{ network: "net-m12" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-m12", name: "NetM12", entries: [mac1, mac2], system: false },
+    ];
+    const noDefault = { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } };
+
+    // 1) Named client owning `[mac1, mac2]` AND winning `cidr24`, assigning `macs-only`, no default:
+    //    surfaces both the MAC path (`macs-only`) and the range-only path (refused), matching `/clients/:name` & `/devices`.
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, macsOnly]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: [mac1, mac2], source_ips: [cidr24], tags: [], profile: "macs-only" }]),
+      },
+    ]);
+    const vMacRange = renderApp(`/queries/${recordId(2)}`);
+    const whyMacRange = await panel("Why this profile");
+    const nowMacRange = (await within(whyMacRange).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMacRange).toHaveTextContent(`profile macs-only`);
+    expect(nowMacRange).toHaveTextContent("no profile (refused)");
+    vMacRange.unmount();
+
+    // 2) MAC-only control (`source_ips: []`): resolves concretely to `macs-only` on the MAC path without claiming refusal via range.
+    mockApi([
+      { method: "GET", path: "/settings", body: noDefault },
+      { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, macsOnly]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: [mac1, mac2], source_ips: [], tags: [], profile: "macs-only" }]),
+      },
+    ]);
+    const vMacOnly = renderApp(`/queries/${recordId(2)}`);
+    const whyMacOnly = await panel("Why this profile");
+    const nowMacOnly = (await within(whyMacOnly).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMacOnly).toHaveTextContent(`macs-only, through the client entry ${record.device}`);
+    vMacOnly.unmount();
+  });
+
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {
     const [bundle, version] = Object.entries(record.versions.bundles)[0]!;
     let builtAt = new Date(Date.parse(record.ts) - 60_000).toISOString();

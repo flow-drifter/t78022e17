@@ -364,10 +364,25 @@ function Why({
       const r = e.profile ? checkNonUse(e.profile) : "denied";
       return r !== "missing" && r !== "denied";
     });
-    const conditional = (entryInfo?.conditional ?? false) || anyPassedRangeConditional;
+    const rangeFallback =
+      noAddress && admissions
+        ? admissions.checkMissingAddressRangeFallback(primaryMac, allowUnconfiguredMac, p.profileId, undefined)
+        : null;
+    const conditional = (entryInfo?.conditional ?? false) || anyPassedRangeConditional || rangeFallback !== null;
     const isAddressConditional =
       entryInfo?.reason === "unknown_address" ||
-      (!entryInfo?.conditional && passedOverRangeEntries.some((e) => e.profile && checkNonUse(e.profile) === "unknown_address"));
+      (!entryInfo?.conditional && passedOverRangeEntries.some((e) => e.profile && checkNonUse(e.profile) === "unknown_address")) ||
+      (!entryInfo?.conditional && !anyPassedRangeConditional && rangeFallback !== null);
+    const rangeFallbackClause =
+      rangeFallback === null
+        ? null
+        : rangeFallback.kind === "possible"
+          ? "; once it sends queries from an IP address, a matching source range may supply another profile"
+          : rangeFallback.cause === "networks"
+            ? `; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet (${
+                networksFailed ? "because network definitions could not be read" : "while network definitions are loading"
+              })`
+            : "; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet";
     return (
       <p className="text-body">
         {conditional ? (
@@ -388,10 +403,13 @@ function Why({
         {p.entry && entryInfo ? (
           <>
             : the client entry <ClientLink name={p.entry.name ?? ""} /> {entryInfo.node}
-            {renderPassedRangesClause()}.
+            {renderPassedRangesClause()}
+            {rangeFallbackClause}.
           </>
         ) : (
-          ": no client entry names this device."
+          <>
+            : no client entry names this device{rangeFallbackClause}.
+          </>
         )}
       </p>
     );
@@ -552,6 +570,7 @@ function ChangeProfile({
       device,
     );
   }, [changed, entry, next, clients, devices, defaultProfile, profiles, networks.data, device]);
+  const compiledClientsForSlots = React.useMemo(() => compileClients(clients), [clients]);
 
   if (!entry) {
     return (
@@ -628,7 +647,7 @@ function ChangeProfile({
   })();
 
   const otherLabels = otherChanges.map((c) => {
-    const totalSlots = deviceEvalSlots(c.device).slots.length;
+    const totalSlots = deviceEvalSlots(c.device, compiledClientsForSlots).slots.length;
     if (totalSlots > 1 && c.addresses.length < totalSlots) {
       const addrs = c.addresses.map((a) => a.address).filter((a): a is string => a !== null);
       if (addrs.length > 0) return `${deviceLabel(c.device)} (${addrs.join(", ")})`;
@@ -800,9 +819,9 @@ export function DevicePage() {
   const variation = React.useMemo(
     () =>
       compiledClients && compiledAdmissions
-        ? computeProtectionVariation(device, compiledClients, compiledAdmissions, defaultProfile)
+        ? computeProtectionVariation(device, compiledClients, compiledAdmissions, defaultProfile, prot.data?.configured)
         : undefined,
-    [device, compiledClients, compiledAdmissions, defaultProfile],
+    [device, compiledClients, compiledAdmissions, defaultProfile, prot.data?.configured],
   );
   const name = deviceLabel(device);
   return (

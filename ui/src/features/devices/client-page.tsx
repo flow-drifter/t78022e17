@@ -24,6 +24,7 @@ import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/r
 import { CLIENTS_FOLLOW, isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
 import {
+  compileClients,
   deviceEvalSlots,
   deviceKnownMacs,
   evaluateClientDraft,
@@ -301,6 +302,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     [saved, draftName, draft.macs, draft.source_ips, draft.profile, draft.tags],
   );
   const deviceItems = devices.data?.items;
+  const beforeCompiled = React.useMemo(() => (clients.data ? compileClients(clients.data) : null), [clients.data]);
   const impact = React.useMemo(() => {
     if (!deviceItems || !clients.data) return null;
     return evaluateClientDraft(clientBody, saved, clients.data, deviceItems, def, {
@@ -329,7 +331,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   const totalSlotsByKey = new Map<string, number>();
   const recordDevice = (d: SeenDevice) => {
     bucketCount.set(d.key, (bucketCount.get(d.key) ?? 0) + 1);
-    if (!totalSlotsByKey.has(d.key)) totalSlotsByKey.set(d.key, deviceEvalSlots(d).slots.length);
+    if (!totalSlotsByKey.has(d.key)) totalSlotsByKey.set(d.key, deviceEvalSlots(d, beforeCompiled ?? undefined).slots.length);
   };
   for (const x of impact.named) recordDevice(x.device);
   for (const x of impact.profileOnly) recordDevice(x.device);
@@ -885,6 +887,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
       };
     }
+    const compiledForDelete = compileClients(clients.data);
     const deleteChanges = evaluateEntryChange(saved, null, clients.data, devices.data.items, defaultProfile, {
       profiles: profiles.data,
       networks: networks.data,
@@ -898,7 +901,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
         state: "known",
         incomplete,
         items: deleteChanges.map(({ device: d, addresses }) => {
-          const totalSlots = deviceEvalSlots(d).slots.length;
+          const totalSlots = deviceEvalSlots(d, compiledForDelete).slots.length;
           const effects = addresses.map((a) => ({ address: a.address, text: describeAddrDelete(a.before, a.after, saved.name) }));
           const distinct = new Set(effects.map((e) => e.text));
           const partialSlotSubset = totalSlots > 1 && addresses.length < totalSlots;

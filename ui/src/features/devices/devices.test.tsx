@@ -3114,4 +3114,527 @@ describe("device identity naming vs protection supplier and default-fallback rea
     expect(protDual).not.toHaveTextContent("it changed after these queries");
     vDual.unmount();
   });
+
+  it("includes feasible range-only paths for named MAC+range clients across all editors while keeping MAC-only, IP-only, and more-specific-range controls", async () => {
+    const user = userEvent.setup();
+    const mac1 = "02:aa:bb:cc:dd:31";
+    const mac2 = "02:aa:bb:cc:dd:32";
+    const macsOnlyProf = { ...DEFAULT, id: "macs-only", name: "MacsOnly", admitted_sources: [{ network: "net-m12" }] };
+    const allOpenProf = { ...DEFAULT, id: "all-open", name: "AllOpen", admitted_sources: [{ network: "everyone" }] };
+    const macRangeNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-m12", name: "NetM12", entries: [mac1, mac2], system: false },
+    ];
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+    const radioMacRange = {
+      name: "radio",
+      position: 0,
+      macs: [mac1, mac2],
+      source_ips: ["192.0.2.0/24"],
+      profile: "macs-only",
+      tags: [],
+    };
+    const radioSeen = {
+      key: "radio",
+      mac: mac1,
+      macs: [mac1, mac2],
+      addresses: ["192.0.2.10"],
+      name: "radio",
+      ptr: null,
+      dhcp_name: null,
+      client: "radio",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 8,
+      blocked: 0,
+      configured: { profile: "macs-only", reason: "client_mac" as const, client: "radio" },
+    };
+    const radioProt = {
+      device: "radio",
+      client: "radio",
+      configured: radioSeen.configured,
+      observed: [],
+      complete: true,
+      range: protRange,
+    };
+
+    // 1) Named MAC+range client owning the winning prefix at 192.0.2.10:
+    //    all four routed views surface the feasible `without MAC` path (refused -> admitted).
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioMacRange], next_cursor: null } },
+      { method: "GET", path: "/clients/radio", body: radioMacRange },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macsOnlyProf, allOpenProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: macRangeNets, next_cursor: null } },
+      { method: "GET", path: "/devices/radio/protection", body: radioProt },
+    ]);
+
+    // 1a) `/clients/radio`: does not overpromise `macs-only` for the range-only path; switching to `all-open` shows before-change difference.
+    const vClient = renderApp("/clients/radio");
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          `Effective protection for named devices: radio (${mac1}), radio (${mac2}) get profile macs-only (from radio); radio (without MAC) gets no profile (queries refused).`,
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("Their queries get the profile macs-only.");
+    await user.click(screen.getByRole("combobox", { name: "Profile" }));
+    await user.click(await screen.findByRole("option", { name: "AllOpen (all-open)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          `Their queries get the profile all-open. Before this change: radio (${mac1}), radio (${mac2}) had macs-only (from radio); radio (without MAC) had no profile.`,
+        ),
+      T,
+    );
+    vClient.unmount();
+
+    // 1b) `/devices/radio`: Protection Why and ChangeProfile both show `without MAC` refused -> admitted.
+    const vDev = renderApp("/devices/radio");
+    const protSection = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protSection).toHaveTextContent(
+          `Selection varies by MAC address: ${mac1}, ${mac2} get profile macs-only (from radio); without MAC gets no profile (refused).`,
+        ),
+      T,
+    );
+    await user.click(screen.getByRole("combobox", { name: "Profile assigned by the client entry radio" }));
+    await user.click(await screen.findByRole("option", { name: "AllOpen (all-open)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          `This device goes from ${mac1} → profile macs-only; ${mac2} → profile macs-only; without MAC → no profile (its queries are refused) to profile all-open.`,
+        ),
+      T,
+    );
+    vDev.unmount();
+
+    // 1c) `/devices`: seen row shows `Depends on MAC` with `without MAC: refused` visible.
+    const vSeen = renderApp("/devices");
+    const seenTable = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const seenRow = row(seenTable, "radio");
+    await waitFor(() => expect(seenRow).toHaveTextContent("Depends on MAC"), T);
+    expect(seenRow).toHaveTextContent(`${mac1}: macs-only (radio); ${mac2}: macs-only (radio); without MAC: refused`);
+    vSeen.unmount();
+
+    // 1d) `/devices?tab=clients`: setting default `null -> default` reports 1 seen device (NOT 0!) on `without MAC`.
+    const vDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile on some MAC addresses of 1 seen device.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      `Per-MAC effect: radio: ${mac1} keeps profile macs-only (from radio); ${mac2} keeps profile macs-only (from radio); without MAC goes from no profile (queries refused) to the default profile (default).`,
+    );
+    vDef.unmount();
+
+    // 2) Controls:
+    // 2a) MAC-only control (`source_ips: []`): no `without MAC` path; default change reports 0 seen devices.
+    const radioMacOnly = { ...radioMacRange, source_ips: [] };
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioMacOnly], next_cursor: null } },
+      { method: "GET", path: "/clients/radio", body: radioMacOnly },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macsOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: macRangeNets, next_cursor: null } },
+    ]);
+    const vMacOnlyClient = renderApp("/clients/radio");
+    await waitFor(
+      () => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Their queries get the profile macs-only."),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("without MAC");
+    vMacOnlyClient.unmount();
+
+    const vMacOnlyDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile of 0 seen devices that no client entry gives one.",
+        ),
+      T,
+    );
+    vMacOnlyDef.unmount();
+
+    // 2b) IP-only control (`macs: []`): single range path without MAC-axis labels.
+    const lanOnly = { name: "lan-only", position: 0, macs: [], source_ips: ["192.0.2.0/24"], profile: null, tags: [] };
+    const lanSeen = {
+      ...radioSeen,
+      key: "lan-only",
+      mac: null,
+      macs: [],
+      name: "lan-only",
+      client: "lan-only",
+      configured: { profile: null, reason: "none" as const, client: null },
+    };
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [lanSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [lanOnly], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: macRangeNets, next_cursor: null } },
+    ]);
+    const vIpOnlyDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile of 1 seen device that no client entry gives one.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("without MAC");
+    vIpOnlyDef.unmount();
+
+    // 2c) More-specific-range control: `narrow` owns `192.0.2.0/25` over `radio`'s `/24`, so at `192.0.2.10`
+    //     a range-only query would be named `narrow`, not `radio` -> no `without MAC` path on `radio`.
+    const narrow = { name: "narrow", position: 1, macs: [], source_ips: ["192.0.2.0/25"], profile: null, tags: [] };
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [radioMacRange, narrow], next_cursor: null } },
+      { method: "GET", path: "/clients/radio", body: radioMacRange },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macsOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: macRangeNets, next_cursor: null } },
+    ]);
+    const vShadowClient = renderApp("/clients/radio");
+    await waitFor(
+      () => expect(document.querySelector("[data-slot=impact]")).toHaveTextContent("Their queries get the profile macs-only."),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("without MAC");
+    vShadowClient.unmount();
+
+    const vShadowSeen = renderApp("/devices");
+    const shadowTable = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const shadowRow = row(shadowTable, "radio");
+    await waitFor(() => expect(shadowRow).toHaveTextContent("from the client entry radio"), T);
+    expect(shadowRow.textContent).not.toContain("Depends on MAC");
+    expect(shadowRow.textContent).not.toContain("without MAC");
+    vShadowSeen.unmount();
+
+    const vShadowDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "Default (default)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile of 0 seen devices that no client entry gives one.",
+        ),
+      T,
+    );
+    vShadowDef.unmount();
+  });
+
+  it("keeps core-verified primary refusal distinct from unresolved sibling MACs when /networks is unread, while all-refused controls stay refused", async () => {
+    const mac1 = "02:aa:bb:cc:dd:41";
+    const mac2 = "02:aa:bb:cc:dd:42";
+    const netOnlyProf = { ...DEFAULT, id: "net-only", name: "NetOnly", admitted_sources: [{ network: "net-m2" }] };
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+    const radioSeen = {
+      key: "radio",
+      mac: mac1,
+      macs: [mac1, mac2],
+      addresses: ["192.0.2.10"],
+      name: "radio",
+      ptr: null,
+      dhcp_name: null,
+      client: "radio",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 4,
+      blocked: 0,
+      configured: { profile: null, reason: "none" as const, client: null },
+    };
+
+    // 1) Unread `/networks` (500): primary `mac1` is core-verified refused, sibling `mac2` is unresolved ->
+    //    must NOT collapse to definite "No profile: queries refused" on `/devices` or `/devices/radio`.
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "radio", position: 0, macs: [mac1, mac2], source_ips: [], profile: "net-only", tags: [] }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, netOnlyProf, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/radio/protection",
+        body: { device: "radio", client: "radio", configured: radioSeen.configured, observed: [], complete: true, range: protRange },
+      },
+    ]);
+    const vUnreadList = renderApp("/devices");
+    const table = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const radioRow = row(table, "radio");
+    await waitFor(() => expect(radioRow).toHaveTextContent("Depends on MAC"), T);
+    expect(radioRow).toHaveTextContent(`${mac1}: refused; ${mac2}: not known yet`);
+    expect(radioRow.textContent).not.toContain("No profile: queries refused");
+    vUnreadList.unmount();
+
+    const vUnreadDev = renderApp("/devices/radio");
+    const protSection = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protSection).toHaveTextContent(
+          `Protection depends on the device's MAC address: ${mac1} gets no profile (refused); ${mac2} gets not known yet (networks unread).`,
+        ),
+      T,
+    );
+    vUnreadDev.unmount();
+
+    // 2) Control: all slots truly refused even with unread `/networks` (`closed` has `admitted_sources: []`, default `null`).
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [radioSeen], next_cursor: null, total: 1, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: { items: [{ name: "radio", position: 0, macs: [mac1, mac2], source_ips: [], profile: "closed", tags: [] }], next_cursor: null },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, closedProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const vClosedList = renderApp("/devices");
+    const closedTable = await screen.findByRole("table", { name: "Seen devices" }, T);
+    const closedRow = row(closedTable, "radio");
+    await waitFor(() => expect(closedRow).toHaveTextContent("No profile: queries refused"), T);
+    expect(closedRow.textContent).not.toContain("Depends on MAC");
+    expect(closedRow.textContent).not.toContain("not known yet");
+    vClosedList.unmount();
+  });
+
+  it("classifies default-editor summary and detail headings by actual MAC vs address dependence on a multi-MAC dual-stack device", async () => {
+    const user = userEvent.setup();
+    const mac1 = "02:aa:bb:cc:dd:61";
+    const mac2 = "02:aa:bb:cc:dd:62";
+    const secondOnlyProf = { ...DEFAULT, id: "second-only", name: "SecondOnly", admitted_sources: [{ network: "net-m2" }] };
+    const dualNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-m2", name: "NetM2", entries: [mac2], system: false },
+    ];
+    const dualRadio = {
+      key: "dual-radio",
+      mac: mac1,
+      macs: [mac1, mac2],
+      addresses: ["192.0.2.10", "2001:db8::5"],
+      name: "dual-radio",
+      ptr: null,
+      dhcp_name: null,
+      client: "dual-radio",
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 10,
+      blocked: 0,
+      configured: { profile: "default", reason: "default" as const, client: null },
+    };
+    const dualClient = { name: "dual-radio", position: 0, macs: [mac1, mac2], source_ips: [], profile: null, tags: [] };
+    const lan6Client = { name: "lan6", position: 1, macs: [], source_ips: ["2001:db8::/32"], profile: "family", tags: [] };
+    const noDefaultSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } };
+
+    // 1) Address-only change on a 2-MAC dual-stack device: both MACs change on IPv4 and neither changes on IPv6 ->
+    //    must say "some observed addresses" and "Per-address effect" (collapsing redundant MACs).
+    core([
+      { method: "GET", path: "/devices", body: { items: [dualRadio], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [dualClient, lan6Client], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: dualNets, next_cursor: null } },
+    ]);
+    const vAddrOnly = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile on some observed addresses of 1 seen device.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      "Per-address effect: dual-radio: 192.0.2.10 loses the default profile (default): queries will be refused; 2001:db8::5 keeps profile family (from lan6).",
+    );
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("some MAC addresses");
+    expect(document.querySelector("[data-slot=impact]")?.textContent).not.toContain("Per-MAC");
+    vAddrOnly.unmount();
+
+    // 2) MAC-only change on the same 2-MAC dual-stack device: `mac2` changes on both IPv4 & IPv6, `mac1` keeps refusal on both ->
+    //    says "some MAC addresses" and "Per-MAC effect" (collapsing redundant IPs).
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [{ ...dualRadio, configured: { profile: null, reason: "none" as const, client: null } }], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [dualClient], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: dualNets, next_cursor: null } },
+    ]);
+    const vMacOnly = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile on some MAC addresses of 1 seen device.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      `Per-MAC effect: dual-radio: ${mac1} keeps no profile (queries refused); ${mac2} goes from no profile (queries refused) to the default profile (second-only).`,
+    );
+    vMacOnly.unmount();
+
+    // 3) Joint (MAC + address) change: only `(mac2, 192.0.2.10)` changes while `(mac1, 192.0.2.10)` stays refused and IPv6 keeps `family` ->
+    //    says "some MACs and observed addresses" and "Per-MAC and address effect" with full `(mac at ip)` detail.
+    core([
+      { method: "GET", path: "/settings", body: noDefaultSettings },
+      { method: "GET", path: "/devices", body: { items: [{ ...dualRadio, configured: { profile: null, reason: "none" as const, client: null } }], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [dualClient, lan6Client], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, familyProf, secondOnlyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: dualNets, next_cursor: null } },
+    ]);
+    const vJoint = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "SecondOnly (second-only)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This changes the profile on some MACs and observed addresses of 1 seen device.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+      `Per-MAC and address effect: dual-radio: ${mac1} at 192.0.2.10 keeps no profile (queries refused); ${mac1} at 2001:db8::5 keeps profile family (from lan6); ${mac2} at 192.0.2.10 goes from no profile (queries refused) to the default profile (second-only); ${mac2} at 2001:db8::5 keeps profile family (from lan6).`,
+    );
+    vJoint.unmount();
+  });
+
+  it("qualifies MAC-admitted default fallback on an unseen MAC when a source range can supply another profile (loaded and unread), while impossible-range controls stay unqualified", async () => {
+    const mac = "02:aa:bb:cc:dd:77";
+    const macDefProf = { ...DEFAULT, id: "mac-def", name: "MacDef", admitted_sources: [{ network: "net-mac77" }] };
+    const netRangeProf = { ...DEFAULT, id: "net-range", name: "NetRange", admitted_sources: [{ network: "net-lan4" }] };
+    const disjointProf = { ...DEFAULT, id: "disjoint-sub", name: "DisjointSub", admitted_sources: [{ network: "net-other" }] };
+    const rangeNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-mac77", name: "NetMac77", entries: [mac], system: false },
+      { id: "net-lan4", name: "NetLan4", entries: ["10.50.0.0/24"], system: false },
+      { id: "net-other", name: "NetOther", entries: ["198.51.100.0/24"], system: false },
+    ];
+    const macDefSettings = { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: "mac-def" } };
+    const defaultProt = {
+      device: mac,
+      client: null,
+      configured: { profile: "mac-def", reason: "default" as const, client: null },
+      observed: [],
+      complete: true,
+      range: protRange,
+    };
+
+    // 1) Loaded reachable range supplier (`lan4`: 10.50.0.0/24 -> family) qualifies the default fallback.
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "lan4", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "family", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, familyProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: rangeNets, next_cursor: null } },
+      { method: "GET", path: `/devices/${encodeURIComponent(mac)}/protection`, body: defaultProt },
+    ]);
+    const vLoaded = renderApp(`/devices/${mac}`);
+    const protLoaded = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protLoaded).toHaveTextContent(
+          "Without a seen source address, this device currently falls back to the default profile mac-def: no client entry names this device; once it sends queries from an IP address, a matching source range may supply another profile.",
+        ),
+      T,
+    );
+    vLoaded.unmount();
+
+    // 2) Unread `/networks` (500) with a range supplier referencing an unread network qualifies uncertainty.
+    core([
+      { method: "GET", path: "/settings", body: macDefSettings },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [{ name: "lan4", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "net-range", tags: [] }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, netRangeProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      { method: "GET", path: `/devices/${encodeURIComponent(mac)}/protection`, body: defaultProt },
+    ]);
+    const vUnread = renderApp(`/devices/${mac}`);
+    const protUnread = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(protUnread).toHaveTextContent(
+          "Without a seen source address, this device currently falls back to the default profile mac-def: no client entry names this device; once it sends queries from an IP address, whether a matching source range supplies another profile is not known yet (because network definitions could not be read).",
+        ),
+      T,
+    );
+    vUnread.unmount();
+
+    // 3) Impossible-range controls: all stay unqualified ("By the current configuration it gets the profile mac-def because it is the default profile: no client entry names this device.").
+    const controls: { name: string; clients: Rec[]; networksStatus?: number }[] = [
+      {
+        name: "closed range profile (even with unread networks)",
+        clients: [{ name: "lan4", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "closed", tags: [] }],
+        networksStatus: 500,
+      },
+      {
+        name: "disjoint subnet admission",
+        clients: [{ name: "lan4", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "disjoint-sub", tags: [] }],
+      },
+      {
+        name: "same profile as default",
+        clients: [{ name: "lan4", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "mac-def", tags: [] }],
+      },
+      {
+        name: "range completely shadowed by two narrower halves giving mac-def",
+        clients: [
+          { name: "broad", position: 0, macs: [], source_ips: ["10.50.0.0/24"], profile: "family", tags: [] },
+          { name: "half-lo", position: 1, macs: [], source_ips: ["10.50.0.0/25"], profile: "mac-def", tags: [] },
+          { name: "half-hi", position: 2, macs: [], source_ips: ["10.50.0.128/25"], profile: "mac-def", tags: [] },
+        ],
+      },
+    ];
+    for (const ctrl of controls) {
+      core([
+        { method: "GET", path: "/settings", body: macDefSettings },
+        { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+        { method: "GET", path: "/clients", pure: true, body: { items: ctrl.clients, next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [DEFAULT, macDefProf, familyProf, closedProf, disjointProf], next_cursor: null } },
+        ctrl.networksStatus
+          ? { method: "GET", path: "/networks", status: ctrl.networksStatus, body: { error: { code: "internal", message: "boom" } } }
+          : { method: "GET", path: "/networks", body: { items: rangeNets, next_cursor: null } },
+        { method: "GET", path: `/devices/${encodeURIComponent(mac)}/protection`, body: defaultProt },
+      ]);
+      const vCtrl = renderApp(`/devices/${mac}`);
+      const protCtrl = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+      await waitFor(
+        () =>
+          expect(protCtrl, ctrl.name).toHaveTextContent(
+            "By the current configuration it gets the profile mac-def because it is the default profile: no client entry names this device.",
+          ),
+        T,
+      );
+      expect(protCtrl.textContent, ctrl.name).not.toContain("matching source range");
+      vCtrl.unmount();
+    }
+  });
 });

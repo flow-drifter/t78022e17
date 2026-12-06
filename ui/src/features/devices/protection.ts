@@ -4,16 +4,21 @@ import {
   NATIVE_V6_INTERVALS,
   appendDisjointV4Intervals,
   appendDisjointV6Intervals,
+  compareParsedIp,
   excludeMappedV6,
+  formatIp,
   inRange,
   mergeV4Intervals,
   mergeV6Intervals,
   normalizeMac,
   parseIp,
+  parseIpExact,
   parseRange,
+  v4IntervalOf,
   v4SplitIntervals,
   v4SplitPieces,
   v4UnionSorted,
+  v6NativeIntervalsOf,
   v6SplitIntervals,
   v6SplitPieces,
   v6UnionSorted,
@@ -32,6 +37,7 @@ import {
   deviceEvalSlots,
   deviceKnownMacs,
   deviceMac,
+  evaluateAddresslessRangeOnly,
   evaluateAt,
   getPrefixForest,
   lastIpOf,
@@ -41,10 +47,13 @@ import {
   rangesIntersect,
   retainedLoggedClient,
   ruleHasMac,
+  uncoveredOwnedRangesForClient,
   type CompiledClients,
+  type CompiledPrefixForest,
   type CompiledProfileAdmission,
   type DeviceEvalSlot,
   type OwnedRange,
+  type RangeMatch,
   type SelectionContext,
   type SelectionOutcome,
   type UnknownCause,
@@ -232,78 +241,867 @@ function variationOutcomeKey(o: SelectionOutcome): string {
   return `${o.source}\0${o.profileId ?? ""}\0${o.profileClient?.entry.name ?? ""}\0${o.unknownCause ?? ""}\0${o.unknownProfile ?? ""}`;
 }
 
+const EMPTY_RANGE_MATCHES: readonly RangeMatch[] = [];
+
+interface CachedParsedIp {
+  ip: ParsedIp;
+  label: string | null;
+  key: string;
+  leafId: number;
+  topRangeClientIdx: number;
+}
+
+function ipLabelOf(entry: CachedParsedIp): string {
+  if (entry.label === null) entry.label = formatIp(entry.ip);
+  return entry.label;
+}
+
+interface LeafPathInfo {
+  leafId: number;
+  rangeMatches: RangeMatch[];
+  uniformIp: boolean;
+  macRulesOnChain: CompiledProfileAdmission[];
+  leafNativeV4?: V4Interval[];
+  leafNativeV6?: V6Interval[];
+  macRuleSplitsLeaf?: Map<CompiledProfileAdmission, boolean>;
+  noMacNoUnconf?: SelectionOutcome;
+  noMacWithUnconf?: SelectionOutcome;
+  defaultNoMacNoUnconf?: CachedDefaultVerdict;
+  defaultNoMacWithUnconf?: CachedDefaultVerdict;
+}
+
+interface CachedDefaultVerdict {
+  kind: "changed" | "unknown" | "retained";
+  before: SelectionOutcome;
+  after: SelectionOutcome;
+}
+
 /**
- * Evaluates all feasible `(known MAC, observed IP)` slots when a device has multiple known MACs or
- * multiple observed addresses, returning a collapsed variation summary whenever selection differs
- * across MACs or addresses. Single-slot devices return `undefined` with zero extra evaluations.
+ * Per-batch prefix-leaf and IP-parsing cache shared across `protectionMapFor`, `computeProtectionVariation`,
+ * and `evaluateDefaultChange` so multi-MAC / multi-IP fleets under deep nested prefixes locate each unique
+ * IP once and reuse uniform prefix-leaf summaries without sacrificing partial-IP or unknown exactness.
  */
-export function computeProtectionVariation(
+class SelectionBatchCache {
+  readonly compiled: CompiledClients;
+  readonly admissions: CompiledAdmissions;
+  private readonly defaultRules: readonly (CompiledProfileAdmission | null)[];
+  private forest: CompiledPrefixForest | null = null;
+  private v4NodeByRange: Map<OwnedRange, number> | null = null;
+  private v6NodeByRange: Map<OwnedRange, number> | null = null;
+  private readonly rawIpCache = new Map<string, CachedParsedIp | null>();
+  private readonly exactIpCache = new Map<string, CachedParsedIp | null>();
+  private readonly v4LeafCache = new Map<number, LeafPathInfo>();
+  private readonly v6LeafCache = new Map<number, LeafPathInfo>();
+
+  constructor(
+    compiled: CompiledClients,
+    admissions: CompiledAdmissions,
+    defaultProfiles: readonly (string | null | undefined)[],
+  ) {
+    this.compiled = compiled;
+    this.admissions = admissions;
+    const rules: (CompiledProfileAdmission | null)[] = [];
+    if (admissions.hasProfiles()) {
+      for (const pid of defaultProfiles) {
+        if (pid) rules.push(admissions.getRuleInfo(pid));
+      }
+    }
+    this.defaultRules = rules;
+  }
+
+  private ensureForest(): CompiledPrefixForest {
+    if (this.forest) return this.forest;
+    const forest = getPrefixForest(this.compiled);
+    this.forest = forest;
+    const v4Map = new Map<OwnedRange, number>();
+    for (const n of forest.v4Nodes) v4Map.set(n.range, n.id);
+    this.v4NodeByRange = v4Map;
+    const v6Map = new Map<OwnedRange, number>();
+    for (const n of forest.v6Nodes) v6Map.set(n.range, n.id);
+    this.v6NodeByRange = v6Map;
+    return forest;
+  }
+
+  private locateIp(ip: ParsedIp): { leafId: number; topRangeClientIdx: number } {
+    if (ip.family === 4) {
+      if (this.compiled.v4Buckets.length === 0) return { leafId: -1, topRangeClientIdx: -1 };
+      const v = ip.value;
+      for (const b of this.compiled.v4Buckets) {
+        const hit = b.map.get((v & b.mask) >>> 0);
+        if (hit) {
+          this.ensureForest();
+          return { leafId: this.v4NodeByRange?.get(hit) ?? -1, topRangeClientIdx: hit.index };
+        }
+      }
+      return { leafId: -1, topRangeClientIdx: -1 };
+    }
+    if (this.compiled.v6Buckets.length === 0) return { leafId: -1, topRangeClientIdx: -1 };
+    const v = ip.value;
+    for (const b of this.compiled.v6Buckets) {
+      const key = b.prefixLen === 0 ? 0n : (v >> b.shift) << b.shift;
+      const hit = b.map.get(key);
+      if (hit) {
+        this.ensureForest();
+        return { leafId: this.v6NodeByRange?.get(hit) ?? -1, topRangeClientIdx: hit.index };
+      }
+    }
+    return { leafId: -1, topRangeClientIdx: -1 };
+  }
+
+  resolveRawIp(raw: string): CachedParsedIp | null {
+    const hit = this.rawIpCache.get(raw);
+    if (hit !== undefined) return hit;
+    const ip = parseIp(raw);
+    if (!ip) {
+      this.rawIpCache.set(raw, null);
+      return null;
+    }
+    const loc = this.locateIp(ip);
+    const entry: CachedParsedIp = {
+      ip,
+      label: null,
+      key: `${ip.family}:${ip.value}`,
+      leafId: loc.leafId,
+      topRangeClientIdx: loc.topRangeClientIdx,
+    };
+    this.rawIpCache.set(raw, entry);
+    return entry;
+  }
+
+  resolveExactIp(raw: string): CachedParsedIp | null {
+    const hit = this.exactIpCache.get(raw);
+    if (hit !== undefined) return hit;
+    const ip = parseIpExact(raw);
+    if (!ip) {
+      this.exactIpCache.set(raw, null);
+      return null;
+    }
+    const loc = this.locateIp(ip);
+    const entry: CachedParsedIp = {
+      ip,
+      label: null,
+      key: `${ip.family}:${ip.value}`,
+      leafId: loc.leafId,
+      topRangeClientIdx: loc.topRangeClientIdx,
+    };
+    this.exactIpCache.set(raw, entry);
+    return entry;
+  }
+
+  namingForDevice(device: Pick<SeenDevice, "key" | "mac" | "addresses">): { entry: ClientDef; matchedBy: "mac" | "source_range" } | null {
+    const mac = deviceMac(device);
+    if (mac !== null) {
+      const idx = this.compiled.macOwner.get(mac);
+      const entry = idx !== undefined ? this.compiled.clients[idx] : undefined;
+      if (entry) return { entry, matchedBy: "mac" };
+    }
+    const lastIp = this.resolveLastIp(device);
+    if (lastIp !== null && lastIp.topRangeClientIdx >= 0) {
+      const entry = this.compiled.clients[lastIp.topRangeClientIdx];
+      if (entry) return { entry, matchedBy: "source_range" };
+    }
+    return null;
+  }
+
+  resolveLastIp(device: Pick<SeenDevice, "key" | "addresses">): CachedParsedIp | null {
+    const keyIp = this.resolveExactIp(device.key);
+    if (keyIp !== null) return keyIp;
+    const first = device.addresses[0];
+    return first !== undefined ? this.resolveRawIp(first) : null;
+  }
+
+  resolveCanonicalIps(device: Pick<SeenDevice, "key" | "addresses">): CachedParsedIp[] {
+    const addrs = device.addresses;
+    if (addrs.length === 0) {
+      const keyIp = this.resolveExactIp(device.key);
+      return keyIp ? [keyIp] : [];
+    }
+    if (addrs.length === 1) {
+      const only = addrs[0] !== undefined ? this.resolveRawIp(addrs[0]) : null;
+      if (only) return [only];
+      const keyIp = this.resolveExactIp(device.key);
+      return keyIp ? [keyIp] : [];
+    }
+    const byKey = new Map<string, CachedParsedIp>();
+    for (const raw of addrs) {
+      const entry = this.resolveRawIp(raw);
+      if (entry && !byKey.has(entry.key)) byKey.set(entry.key, entry);
+    }
+    if (byKey.size === 0) {
+      const keyIp = this.resolveExactIp(device.key);
+      if (keyIp) return [keyIp];
+      return [];
+    }
+    const out = [...byKey.values()];
+    if (out.length > 1) out.sort((a, b) => compareParsedIp(a.ip, b.ip));
+    return out;
+  }
+
+  getLeafPathInfo(family: 4 | 6, leafId: number): LeafPathInfo {
+    const cache = family === 4 ? this.v4LeafCache : this.v6LeafCache;
+    const hit = cache.get(leafId);
+    if (hit) return hit;
+    const forest = this.ensureForest();
+    const info =
+      family === 4
+        ? this.buildLeafPathInfo(leafId, forest.v4Nodes, V4_OPS, 4)
+        : this.buildLeafPathInfo(leafId, forest.v6Nodes, V6_OPS, 6);
+    cache.set(leafId, info);
+    return info;
+  }
+
+  private buildLeafPathInfo<T>(
+    leafId: number,
+    nodes: readonly ForestNodeLike<T>[],
+    ops: FamilyIntervalOps<T>,
+    family: 4 | 6,
+  ): LeafPathInfo {
+    const leaf = nodes[leafId];
+    const leafNative = leaf ? ops.nativeOf(leaf.interval) : [];
+    const rangeMatches: RangeMatch[] = [];
+    const seenClient = new Set<number>();
+    let cur = leafId;
+    while (cur >= 0) {
+      const node = nodes[cur];
+      if (!node) break;
+      cur = node.parent;
+      if (!seenClient.has(node.range.index)) {
+        seenClient.add(node.range.index);
+        rangeMatches.push({
+          index: node.range.index,
+          prefixLen: node.range.net.prefixLen,
+          range: node.range.raw,
+        });
+      }
+    }
+
+    let uniformIp = leafNative.length > 0;
+    const macRulesOnChain: CompiledProfileAdmission[] = [];
+    const seenMacRule = new Set<CompiledProfileAdmission>();
+    let stoppedByFullIp = false;
+    if (leafNative.length > 0 && this.admissions.hasProfiles()) {
+      for (const { index } of rangeMatches) {
+        const c = this.compiled.clients[index];
+        if (!c?.profile) continue;
+        const rule = this.admissions.getRuleInfo(c.profile);
+        if (!rule || rule.kind === "none") continue;
+        if (rule.kind === "all") {
+          stoppedByFullIp = true;
+          break;
+        }
+        const sp = ops.splitRule(leafNative, rule);
+        if (sp.intersected && sp.remaining.length === 0) {
+          stoppedByFullIp = true;
+          break;
+        }
+        if (sp.intersected && sp.remaining.length > 0) {
+          uniformIp = false;
+        }
+        if (rule.macPieces.length > 0 && !seenMacRule.has(rule)) {
+          seenMacRule.add(rule);
+          macRulesOnChain.push(rule);
+        }
+      }
+      if (uniformIp && !stoppedByFullIp) {
+        for (const defRule of this.defaultRules) {
+          if (!defRule || defRule.kind !== "rules") continue;
+          const sp = ops.splitRule(leafNative, defRule);
+          if (sp.intersected && sp.remaining.length > 0) {
+            uniformIp = false;
+            break;
+          }
+        }
+      }
+    }
+
+    const info: LeafPathInfo = {
+      leafId,
+      rangeMatches,
+      uniformIp,
+      macRulesOnChain,
+    };
+    if (family === 4) info.leafNativeV4 = leafNative as V4Interval[];
+    else info.leafNativeV6 = leafNative as V6Interval[];
+    return info;
+  }
+
+  macRuleSplitsLeaf(family: 4 | 6, info: LeafPathInfo, rule: CompiledProfileAdmission): boolean {
+    if (rule.kind !== "rules") return false;
+    if (family === 4 ? rule.v4Pieces.length === 0 : rule.v6Pieces.length === 0) return false;
+    let map = info.macRuleSplitsLeaf;
+    if (!map) {
+      map = new Map();
+      info.macRuleSplitsLeaf = map;
+    }
+    const cached = map.get(rule);
+    if (cached !== undefined) return cached;
+    let splits = false;
+    if (family === 4) {
+      const native = info.leafNativeV4 ?? [];
+      if (native.length > 0) {
+        const sp = V4_OPS.splitRule(native, rule);
+        splits = sp.intersected && sp.remaining.length > 0;
+      }
+    } else {
+      const native = info.leafNativeV6 ?? [];
+      if (native.length > 0) {
+        const sp = V6_OPS.splitRule(native, rule);
+        splits = sp.intersected && sp.remaining.length > 0;
+      }
+    }
+    map.set(rule, splits);
+    return splits;
+  }
+
+  isUnownedFamilyUniform(family: 4 | 6, extraMacRules: readonly CompiledProfileAdmission[]): boolean {
+    for (const r of this.defaultRules) {
+      if (r && r.kind === "rules" && (family === 4 ? r.v4Pieces.length > 0 : r.v6Pieces.length > 0)) {
+        return false;
+      }
+    }
+    for (const r of extraMacRules) {
+      if (r.kind === "rules" && (family === 4 ? r.v4Pieces.length > 0 : r.v6Pieces.length > 0)) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+function configuredOutcomeForPrimary(
+  device: Pick<SeenDevice, "key" | "mac" | "addresses">,
+  cache: SelectionBatchCache,
+  configured: Configured | undefined,
+  lastIp: ParsedIp | null,
+): SelectionOutcome | null {
+  if (!configured) return null;
+  // Core evaluates `(primaryMac, lastIp)` with missing IP treated as denied; when `lastIp === null`
+  // and `reason === "none"`, refusal only reflects the missing IP, not a verified denial of future queries.
+  if (lastIp === null && configured.reason === "none") return null;
+  const compiled = cache.compiled;
+  const naming = cache.namingForDevice(device);
+  const namingMatch = naming
+    ? {
+        index: compiled.indexByName.get(naming.entry.name ?? "") ?? -1,
+        entry: naming.entry,
+        matchedBy: naming.matchedBy,
+      }
+    : null;
+  if (configured.reason === "client_mac" || configured.reason === "client_range") {
+    const clientName = configured.client ?? "";
+    const idx = compiled.indexByName.get(clientName) ?? -1;
+    const entry = idx >= 0 ? compiled.clients[idx] : undefined;
+    return {
+      naming: namingMatch,
+      profileId: configured.profile ?? null,
+      source: "client",
+      profileClient: entry
+        ? { index: idx, entry, matchedBy: configured.reason === "client_mac" ? "mac" : "source_range" }
+        : null,
+    };
+  }
+  if (configured.reason === "default") {
+    return {
+      naming: namingMatch,
+      profileId: configured.profile ?? null,
+      source: "default",
+      profileClient: null,
+    };
+  }
+  return {
+    naming: namingMatch,
+    profileId: null,
+    source: "none",
+    profileClient: null,
+  };
+}
+
+function computeProtectionVariationWithCache(
   device: Pick<SeenDevice, "key" | "mac" | "addresses"> & { macs?: readonly string[] },
-  compiled: CompiledClients,
-  admissions: CompiledAdmissions,
+  configured: Configured | undefined,
+  cache: SelectionBatchCache,
   defaultProfile: string | null | undefined,
 ): ProtectionVariation | undefined {
-  const { knownMacs, canonicalIps, slots } = deviceEvalSlots(device);
-  if (slots.length <= 1) return undefined;
-  const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-  const evaluated = slots.map((s) => ({
-    slot: s,
-    outcome: evaluateAt(compiled, admissions, s.mac, s.ip, defaultProfile, { allowUnconfiguredMac }),
-  }));
-  const keys = evaluated.map((e) => variationOutcomeKey(e.outcome));
-  if (new Set(keys).size <= 1) return undefined;
+  const { compiled, admissions } = cache;
+  const knownMacs = deviceKnownMacs(device);
+  const canonicalIps = cache.resolveCanonicalIps(device);
+  const baseAllowUnconf = mayCarryUnconfiguredMac(device);
 
-  const macCount = knownMacs.length > 0 ? knownMacs.length : 1;
-  const ipCount = canonicalIps.length > 0 ? canonicalIps.length : 1;
-  let variesByMac = false;
-  if (macCount > 1) {
-    for (let j = 0; j < ipCount && !variesByMac; j++) {
-      const base = keys[j];
-      for (let i = 1; i < macCount; i++) {
-        if (keys[i * ipCount + j] !== base) {
-          variesByMac = true;
-          break;
+  let rangeOnlyIpIndices: number[] | null = null;
+  let rangeOnlyUncovered: { v4: readonly V4Interval[]; v6: readonly V6Interval[] } | null = null;
+  if (knownMacs.length > 0) {
+    const retainedKey = retainedLoggedClient(device.key);
+    const namedIdx = retainedKey !== null ? compiled.indexByName.get(retainedKey) : undefined;
+    if (namedIdx !== undefined && compiled.ownedRangesByClient.has(namedIdx)) {
+      if (canonicalIps.length > 0) {
+        for (let j = 0; j < canonicalIps.length; j++) {
+          if (canonicalIps[j]?.topRangeClientIdx === namedIdx) {
+            if (!rangeOnlyIpIndices) rangeOnlyIpIndices = [];
+            rangeOnlyIpIndices.push(j);
+          }
+        }
+      } else {
+        const uncov = uncoveredOwnedRangesForClient(compiled, namedIdx);
+        if (uncov.v4.length > 0 || uncov.v6.length > 0) {
+          rangeOnlyUncovered = uncov;
         }
       }
     }
   }
+
+  const baseMacCount = knownMacs.length > 0 ? knownMacs.length : 1;
+  const ipCount = canonicalIps.length > 0 ? canonicalIps.length : 1;
+  const rangeOnlyCount = canonicalIps.length > 0 ? (rangeOnlyIpIndices?.length ?? 0) : rangeOnlyUncovered ? 1 : 0;
+  const totalSlots = baseMacCount * ipCount + rangeOnlyCount;
+  if (totalSlots <= 1) return undefined;
+
+  const lastIp = cache.resolveLastIp(device);
+  const configuredOutcome = configuredOutcomeForPrimary(device, cache, configured, lastIp?.ip ?? null);
+  const primaryMac = deviceMac(device);
+  const primaryMacRow = knownMacs.length > 0 ? (primaryMac !== null ? knownMacs.indexOf(primaryMac) : -1) : 0;
+  const primaryIpCol = canonicalIps.length > 0 ? (lastIp !== null ? canonicalIps.findIndex((x) => x.key === lastIp.key) : -1) : 0;
+
+  // Addressless multi-MAC (or MAC+range) path: at most 1 IP column (`ip === null`).
+  if (canonicalIps.length === 0) {
+    const rowOutcomes: { label: string | null; outcome: SelectionOutcome; key: string }[] = [];
+    for (let i = 0; i < baseMacCount; i++) {
+      const m = knownMacs[i] ?? null;
+      let out = evaluateAt(compiled, admissions, m, null, defaultProfile, {
+        allowUnconfiguredMac: m === null ? baseAllowUnconf : false,
+      });
+      if (i === primaryMacRow && configuredOutcome !== null && out.source === "unknown") {
+        out = configuredOutcome;
+      }
+      rowOutcomes.push({ label: m, outcome: out, key: variationOutcomeKey(out) });
+    }
+    if (rangeOnlyUncovered) {
+      const out = evaluateAddresslessRangeOnly(compiled, admissions, rangeOnlyUncovered, defaultProfile);
+      rowOutcomes.push({ label: "without MAC", outcome: out, key: variationOutcomeKey(out) });
+    }
+    const firstKey = rowOutcomes[0]?.key;
+    if (rowOutcomes.every((r) => r.key === firstKey)) return undefined;
+    return {
+      by: "mac",
+      outcomes: rowOutcomes.map((r) => ({ label: r.label, outcome: r.outcome })),
+    };
+  }
+
+  // Observed-IP fast path: deduplicate uniform leaf IPs and equivalent MAC classes before evaluating.
+  const defRule = defaultProfile && admissions.hasProfiles() ? admissions.getRuleInfo(defaultProfile) : null;
+
+  // 1. Collect unique MAC-client rules present on this device (needed to check partial-IP splits on leaves).
+  const deviceMacRuleSet = new Set<CompiledProfileAdmission>();
+  const deviceMacRules: CompiledProfileAdmission[] = [];
+  if (admissions.hasProfiles()) {
+    for (const m of knownMacs) {
+      const idx = compiled.macOwner.get(m);
+      const c = idx !== undefined ? compiled.clients[idx] : undefined;
+      if (!c?.profile) continue;
+      const r = admissions.getRuleInfo(c.profile);
+      if (r && r.kind === "rules" && !deviceMacRuleSet.has(r)) {
+        deviceMacRuleSet.add(r);
+        deviceMacRules.push(r);
+      }
+    }
+  }
+
+  // 2. Partition observed IPs into IP equivalence classes and collect chain MAC rules across visited leaves.
+  interface IpClass {
+    rep: CachedParsedIp;
+    leafInfo: LeafPathInfo | null;
+    uniformLeaf: boolean;
+  }
+  const ipClasses: IpClass[] = [];
+  const ipClassByKey = new Map<string, number>();
+  const ipClassOf = new Int32Array(ipCount);
+  const chainMacRuleSet = new Set<CompiledProfileAdmission>();
+  const chainMacRules: CompiledProfileAdmission[] = [];
+  const visitedLeaves = new Set<LeafPathInfo>();
+  const v4UnownedUniform = cache.isUnownedFamilyUniform(4, deviceMacRules);
+  const v6UnownedUniform = cache.isUnownedFamilyUniform(6, deviceMacRules);
+
+  for (let j = 0; j < ipCount; j++) {
+    const cIp = canonicalIps[j];
+    if (!cIp) continue;
+    if (cIp.leafId >= 0) {
+      const info = cache.getLeafPathInfo(cIp.ip.family, cIp.leafId);
+      if (!visitedLeaves.has(info)) {
+        visitedLeaves.add(info);
+        for (const r of info.macRulesOnChain) {
+          if (!chainMacRuleSet.has(r)) {
+            chainMacRuleSet.add(r);
+            chainMacRules.push(r);
+          }
+        }
+      }
+      let uniformForDevice = info.uniformIp;
+      if (uniformForDevice && deviceMacRules.length > 0) {
+        for (const r of deviceMacRules) {
+          if (cache.macRuleSplitsLeaf(cIp.ip.family, info, r)) {
+            uniformForDevice = false;
+            break;
+          }
+        }
+      }
+      const clsKey = uniformForDevice ? `${cIp.ip.family}:${cIp.leafId}` : `u:${j}`;
+      let clsId = ipClassByKey.get(clsKey);
+      if (clsId === undefined) {
+        clsId = ipClasses.length;
+        ipClassByKey.set(clsKey, clsId);
+        ipClasses.push({ rep: cIp, leafInfo: info, uniformLeaf: uniformForDevice });
+      }
+      ipClassOf[j] = clsId;
+    } else {
+      const uniformUnowned = cIp.ip.family === 4 ? v4UnownedUniform : v6UnownedUniform;
+      const clsKey = uniformUnowned ? `o:${cIp.ip.family}` : `u:${j}`;
+      let clsId = ipClassByKey.get(clsKey);
+      if (clsId === undefined) {
+        clsId = ipClasses.length;
+        ipClassByKey.set(clsKey, clsId);
+        ipClasses.push({ rep: cIp, leafInfo: null, uniformLeaf: false });
+      }
+      ipClassOf[j] = clsId;
+    }
+  }
+
+  // 3. Partition base MACs into MAC equivalence classes.
+  interface MacClass {
+    repMac: string | null;
+    macIdx: number;
+    allowUnconf: boolean;
+    directAdmitOutcome: SelectionOutcome | null;
+    canReuseLeafNoMac: boolean;
+  }
+  const macClasses: MacClass[] = [];
+  const macClassByKey = new Map<string, number>();
+  const macClassOf = new Int32Array(baseMacCount);
+
+  if (knownMacs.length === 0) {
+    macClasses.push({
+      repMac: null,
+      macIdx: -1,
+      allowUnconf: baseAllowUnconf,
+      directAdmitOutcome: null,
+      canReuseLeafNoMac: true,
+    });
+    macClassOf[0] = 0;
+  } else {
+    for (let i = 0; i < knownMacs.length; i++) {
+      const m = knownMacs[i];
+      if (m === undefined) continue;
+      const macIdx = compiled.macOwner.get(m);
+      const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
+      const macRule = macClient?.profile && admissions.hasProfiles() ? admissions.getRuleInfo(macClient.profile) : null;
+      const ownAdmit = Boolean(
+        macClient?.profile && macIdx !== undefined && macRule && (macRule.kind === "all" || ruleHasMac(macRule, m)),
+      );
+      if (ownAdmit && macClient?.profile && macIdx !== undefined) {
+        const clsKey = `a:${macIdx}`;
+        let clsId = macClassByKey.get(clsKey);
+        if (clsId === undefined) {
+          clsId = macClasses.length;
+          macClassByKey.set(clsKey, clsId);
+          const macNaming = { index: macIdx, entry: macClient, matchedBy: "mac" as const };
+          macClasses.push({
+            repMac: m,
+            macIdx,
+            allowUnconf: false,
+            directAdmitOutcome: {
+              naming: macNaming,
+              profileId: macClient.profile,
+              source: "client",
+              profileClient: macNaming,
+            },
+            canReuseLeafNoMac: false,
+          });
+        }
+        macClassOf[i] = clsId;
+        continue;
+      }
+      const defHit = Boolean(defRule && defRule.macPieces.length > 0 && ruleHasMac(defRule, m));
+      let chainMask = "";
+      let anyChainHit = false;
+      for (const chainRule of chainMacRules) {
+        if (ruleHasMac(chainRule, m)) {
+          chainMask += "1";
+          anyChainHit = true;
+        } else {
+          chainMask += "0";
+        }
+      }
+      const clsKey = `m:${macIdx ?? -1}:${defHit ? 1 : 0}:${chainMask}`;
+      let clsId = macClassByKey.get(clsKey);
+      if (clsId === undefined) {
+        clsId = macClasses.length;
+        macClassByKey.set(clsKey, clsId);
+        macClasses.push({
+          repMac: m,
+          macIdx: macIdx ?? -1,
+          allowUnconf: false,
+          directAdmitOutcome: null,
+          canReuseLeafNoMac: !macClient?.profile && !defHit && !anyChainHit,
+        });
+      }
+      macClassOf[i] = clsId;
+    }
+  }
+
+  // 4. Evaluate only `(macClasses × ipClasses)` (plus range-only IP classes if present),
+  //    reusing fleet-wide leaf summaries whenever applicable.
+  const numMacClasses = macClasses.length;
+  const numIpClasses = ipClasses.length;
+  const gridOutcomes: SelectionOutcome[] = [];
+  const gridKeys: string[] = [];
+  let firstDistinctKey: string | null = null;
+  let allSameKeys = true;
+
+  const evalLeafNoMac = (ipCls: IpClass, allowUnconf: boolean): SelectionOutcome => {
+    const info = ipCls.leafInfo;
+    if (ipCls.uniformLeaf && info) {
+      const cached = allowUnconf ? info.noMacWithUnconf : info.noMacNoUnconf;
+      if (cached) return cached;
+      const out = evaluateAt(compiled, admissions, null, ipCls.rep.ip, defaultProfile, {
+        allowUnconfiguredMac: allowUnconf,
+        rangeMatches: info.rangeMatches,
+      });
+      if (allowUnconf) info.noMacWithUnconf = out;
+      else info.noMacNoUnconf = out;
+      return out;
+    }
+    return evaluateAt(compiled, admissions, null, ipCls.rep.ip, defaultProfile, {
+      allowUnconfiguredMac: allowUnconf,
+      rangeMatches: info ? info.rangeMatches : EMPTY_RANGE_MATCHES,
+    });
+  };
+
+  for (let mc = 0; mc < numMacClasses; mc++) {
+    const mCls = macClasses[mc];
+    if (!mCls) continue;
+    const macClient = mCls.macIdx >= 0 ? compiled.clients[mCls.macIdx] : undefined;
+    const macNaming = macClient ? { index: mCls.macIdx, entry: macClient, matchedBy: "mac" as const } : null;
+    for (let ic = 0; ic < numIpClasses; ic++) {
+      const ipCls = ipClasses[ic];
+      if (!ipCls) continue;
+      let out: SelectionOutcome;
+      if (mCls.directAdmitOutcome) {
+        out = mCls.directAdmitOutcome;
+      } else if (mCls.canReuseLeafNoMac && ipCls.uniformLeaf && ipCls.leafInfo) {
+        const base = evalLeafNoMac(ipCls, mCls.allowUnconf);
+        out = macNaming ? { ...base, naming: macNaming } : base;
+      } else {
+        out = evaluateAt(compiled, admissions, mCls.repMac, ipCls.rep.ip, defaultProfile, {
+          allowUnconfiguredMac: mCls.allowUnconf,
+          rangeMatches: ipCls.leafInfo ? ipCls.leafInfo.rangeMatches : EMPTY_RANGE_MATCHES,
+        });
+      }
+      const k = variationOutcomeKey(out);
+      gridOutcomes.push(out);
+      gridKeys.push(k);
+      if (firstDistinctKey === null) firstDistinctKey = k;
+      else if (k !== firstDistinctKey) allSameKeys = false;
+    }
+  }
+
+  let rangeOnlyClassOutcomes: (SelectionOutcome | undefined)[] | null = null;
+  let rangeOnlyClassKeys: (string | undefined)[] | null = null;
+  if (rangeOnlyIpIndices && rangeOnlyIpIndices.length > 0) {
+    rangeOnlyClassOutcomes = Array.from<SelectionOutcome | undefined>({ length: numIpClasses });
+    rangeOnlyClassKeys = Array.from<string | undefined>({ length: numIpClasses });
+    for (const j of rangeOnlyIpIndices) {
+      const ic = ipClassOf[j] ?? 0;
+      const ipCls = ipClasses[ic];
+      if (!ipCls || rangeOnlyClassOutcomes[ic] !== undefined) continue;
+      const out = evalLeafNoMac(ipCls, true);
+      const k = variationOutcomeKey(out);
+      rangeOnlyClassOutcomes[ic] = out;
+      rangeOnlyClassKeys[ic] = k;
+      if (firstDistinctKey === null) firstDistinctKey = k;
+      else if (k !== firstDistinctKey) allSameKeys = false;
+    }
+  }
+
+  // Keep core's verified answer for the primary `(primaryMacRow, primaryIpCol)` slot when local
+  // evaluation returns `unknown` (e.g. unread `/networks`) so unresolved sibling slots never
+  // collapse into definite refusal.
+  let primaryOverridden = false;
+  let configuredKey = "";
+  if (configuredOutcome !== null && primaryMacRow >= 0 && primaryIpCol >= 0) {
+    const pCell = (macClassOf[primaryMacRow] ?? 0) * numIpClasses + (ipClassOf[primaryIpCol] ?? 0);
+    const primaryLocal = gridOutcomes[pCell];
+    if (primaryLocal && primaryLocal.source === "unknown") {
+      primaryOverridden = true;
+      configuredKey = variationOutcomeKey(configuredOutcome);
+      if (configuredKey !== firstDistinctKey) allSameKeys = false;
+    }
+  }
+
+  // Fast exit: all feasible slots agree — zero slot arrays or label strings allocated.
+  if (allSameKeys) return undefined;
+
+  const keyAtBase = (i: number, j: number): string =>
+    primaryOverridden && i === primaryMacRow && j === primaryIpCol
+      ? configuredKey
+      : (gridKeys[(macClassOf[i] ?? 0) * numIpClasses + (ipClassOf[j] ?? 0)] ?? "");
+
+  if (primaryOverridden) {
+    let allEqualConfigured = true;
+    outer: for (let i = 0; i < baseMacCount; i++) {
+      for (let j = 0; j < ipCount; j++) {
+        if (keyAtBase(i, j) !== configuredKey) {
+          allEqualConfigured = false;
+          break outer;
+        }
+      }
+    }
+    if (allEqualConfigured && rangeOnlyIpIndices && rangeOnlyClassKeys) {
+      for (const j of rangeOnlyIpIndices) {
+        if (rangeOnlyClassKeys[ipClassOf[j] ?? 0] !== configuredKey) {
+          allEqualConfigured = false;
+          break;
+        }
+      }
+    }
+    if (allEqualConfigured) return undefined;
+  }
+
+  const outcomeAtBase = (i: number, j: number): SelectionOutcome | undefined =>
+    primaryOverridden && i === primaryMacRow && j === primaryIpCol && configuredOutcome !== null
+      ? configuredOutcome
+      : gridOutcomes[(macClassOf[i] ?? 0) * numIpClasses + (ipClassOf[j] ?? 0)];
+
+  const rangeOnlySet = rangeOnlyIpIndices ? new Set(rangeOnlyIpIndices) : null;
+  const totalMacRows = baseMacCount + (rangeOnlySet && rangeOnlySet.size > 0 ? 1 : 0);
+
+  let variesByMac = false;
+  if (totalMacRows > 1) {
+    for (let j = 0; j < ipCount && !variesByMac; j++) {
+      const base = keyAtBase(0, j);
+      for (let i = 1; i < baseMacCount; i++) {
+        if (keyAtBase(i, j) !== base) {
+          variesByMac = true;
+          break;
+        }
+      }
+      if (!variesByMac && rangeOnlySet?.has(j) && rangeOnlyClassKeys && rangeOnlyClassKeys[ipClassOf[j] ?? 0] !== base) {
+        variesByMac = true;
+      }
+    }
+  }
+
   let variesByIp = false;
   if (ipCount > 1) {
-    for (let i = 0; i < macCount && !variesByIp; i++) {
-      const base = keys[i * ipCount];
+    for (let i = 0; i < baseMacCount && !variesByIp; i++) {
+      const base = keyAtBase(i, 0);
       for (let j = 1; j < ipCount; j++) {
-        if (keys[i * ipCount + j] !== base) {
+        if (keyAtBase(i, j) !== base) {
+          variesByIp = true;
+          break;
+        }
+      }
+    }
+    if (!variesByIp && rangeOnlyIpIndices && rangeOnlyIpIndices.length > 1 && rangeOnlyClassKeys) {
+      const firstIdx = rangeOnlyIpIndices[0];
+      const base = firstIdx !== undefined ? rangeOnlyClassKeys[ipClassOf[firstIdx] ?? 0] : undefined;
+      for (let r = 1; r < rangeOnlyIpIndices.length; r++) {
+        const idx = rangeOnlyIpIndices[r];
+        if (idx !== undefined && rangeOnlyClassKeys[ipClassOf[idx] ?? 0] !== base) {
+          variesByIp = true;
+          break;
+        }
+      }
+    }
+    // Sparse `rangeOnly` row (feasible at a strict subset of IPs): if its outcome differs from
+    // the base MACs where present, the set of feasible outcomes differs across IPs.
+    if (!variesByIp && rangeOnlySet && rangeOnlySet.size > 0 && rangeOnlySet.size < ipCount && rangeOnlyClassKeys) {
+      for (const j of rangeOnlySet) {
+        const rKey = rangeOnlyClassKeys[ipClassOf[j] ?? 0];
+        let matchedBase = false;
+        for (let i = 0; i < baseMacCount; i++) {
+          if (keyAtBase(i, j) === rKey) {
+            matchedBase = true;
+            break;
+          }
+        }
+        if (!matchedBase) {
           variesByIp = true;
           break;
         }
       }
     }
   }
+
   const by: "mac" | "address" | "mac_and_address" =
     variesByMac && variesByIp ? "mac_and_address" : variesByMac ? "mac" : "address";
 
-  if (by === "mac" && ipCount > 1) {
-    // Outcomes depend only on MAC (identical across IPs): collapse to one entry per MAC.
+  if (by === "mac") {
     const outcomes: ProtectionSlotOutcome[] = [];
-    for (let i = 0; i < macCount; i++) {
-      const e = evaluated[i * ipCount];
-      if (e) outcomes.push({ label: e.slot.mac, outcome: e.outcome });
+    for (let i = 0; i < baseMacCount; i++) {
+      const outcome = outcomeAtBase(i, 0);
+      if (outcome) outcomes.push({ label: knownMacs[i] ?? null, outcome });
+    }
+    if (rangeOnlyIpIndices && rangeOnlyIpIndices.length > 0 && rangeOnlyClassOutcomes) {
+      const firstIdx = rangeOnlyIpIndices[0];
+      const outcome = firstIdx !== undefined ? rangeOnlyClassOutcomes[ipClassOf[firstIdx] ?? 0] : undefined;
+      if (outcome) outcomes.push({ label: "without MAC", outcome });
     }
     return { by, outcomes };
   }
-  if (by === "address" && macCount > 1) {
-    // Outcomes depend only on IP (identical across MACs): collapse to one entry per IP.
+  if (by === "address") {
     const outcomes: ProtectionSlotOutcome[] = [];
     for (let j = 0; j < ipCount; j++) {
-      const e = evaluated[j];
-      if (e) outcomes.push({ label: e.slot.ipLabel, outcome: e.outcome });
+      const cIp = canonicalIps[j];
+      const outcome = outcomeAtBase(0, j);
+      if (cIp && outcome) outcomes.push({ label: ipLabelOf(cIp), outcome });
     }
     return { by, outcomes };
   }
-  return {
-    by,
-    outcomes: evaluated.map((e) => ({ label: e.slot.slotLabel, outcome: e.outcome })),
-  };
+
+  const multiIp = ipCount > 1;
+  const outcomes: ProtectionSlotOutcome[] = [];
+  for (let i = 0; i < baseMacCount; i++) {
+    const m = knownMacs[i] ?? null;
+    for (let j = 0; j < ipCount; j++) {
+      const cIp = canonicalIps[j];
+      const outcome = outcomeAtBase(i, j);
+      if (!cIp || !outcome) continue;
+      const ipLabel = ipLabelOf(cIp);
+      outcomes.push({
+        label: m !== null ? (multiIp ? `${m} at ${ipLabel}` : m) : ipLabel,
+        outcome,
+      });
+    }
+  }
+  if (rangeOnlyIpIndices && rangeOnlyClassOutcomes) {
+    for (const j of rangeOnlyIpIndices) {
+      const cIp = canonicalIps[j];
+      const outcome = rangeOnlyClassOutcomes[ipClassOf[j] ?? 0];
+      if (!cIp || !outcome) continue;
+      const ipLabel = ipLabelOf(cIp);
+      outcomes.push({
+        label: multiIp ? `without MAC at ${ipLabel}` : "without MAC",
+        outcome,
+      });
+    }
+  }
+  return { by, outcomes };
+}
+
+/**
+ * Evaluates all feasible `(known MAC, observed IP)` slots (plus feasible range-only paths for
+ * named MAC+range clients) when a device has multiple slots, returning a collapsed variation
+ * summary whenever selection differs across MACs or addresses. Single-slot devices return
+ * `undefined` with zero extra evaluations. When `configured` is supplied, core's verified answer
+ * for the primary `(primaryMac, lastIp)` slot is preserved if local admission data is unread.
+ */
+export function computeProtectionVariation(
+  device: Pick<SeenDevice, "key" | "mac" | "addresses"> & { macs?: readonly string[] },
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  defaultProfile: string | null | undefined,
+  configured?: Configured,
+): ProtectionVariation | undefined {
+  const cache = new SelectionBatchCache(compiled, admissions, [defaultProfile]);
+  return computeProtectionVariationWithCache(device, configured, cache, defaultProfile);
 }
 
 function protectionOfMaps(
@@ -355,25 +1153,30 @@ function protectionForCompiled(
   compiled: CompiledClients,
   clientByName: ReadonlyMap<string, ClientDef>,
   profileById: ReadonlyMap<string, ProfileDef>,
-  getAdmissions: () => CompiledAdmissions,
+  getBatchCache: () => SelectionBatchCache,
   defaultProfile: string | null | undefined,
 ): Protection {
   const loggedClient = retainedLoggedClient(device.key);
   if (device.configured) {
-    const naming = namingForCompiled(device, compiled);
-    const { slots } = deviceEvalSlots(device);
-    const varies =
-      slots.length > 1 ? computeProtectionVariation(device, compiled, getAdmissions(), defaultProfile) : undefined;
+    const cache = getBatchCache();
+    const naming = cache.namingForDevice(device);
+    const varies = computeProtectionVariationWithCache(device, device.configured, cache, defaultProfile);
     return protectionOfMaps(device.configured, loggedClient, clientByName, profileById, naming, varies);
   }
-  const admissions = getAdmissions();
-  const out = evaluateAt(compiled, admissions, deviceMac(device), lastIpOf(device), defaultProfile ?? null);
+  const cache = getBatchCache();
+  const lastIp = cache.resolveLastIp(device);
+  const out = evaluateAt(compiled, cache.admissions, deviceMac(device), lastIp?.ip ?? null, defaultProfile ?? null, {
+    rangeMatches:
+      lastIp !== null
+        ? lastIp.leafId >= 0
+          ? cache.getLeafPathInfo(lastIp.ip.family, lastIp.leafId).rangeMatches
+          : EMPTY_RANGE_MATCHES
+        : undefined,
+  });
   const effectiveEntry = out.profileClient ?? out.naming;
   const source: ProfileSource = out.source === "client" ? "client" : out.source === "default" ? "default" : "none";
   const naming = out.naming ? { entry: out.naming.entry, matchedBy: out.naming.matchedBy } : null;
-  const { slots } = deviceEvalSlots(device);
-  const varies =
-    slots.length > 1 ? computeProtectionVariation(device, compiled, admissions, defaultProfile ?? null) : undefined;
+  const varies = computeProtectionVariationWithCache(device, undefined, cache, defaultProfile ?? null);
   return {
     entry: effectiveEntry?.entry ?? null,
     namingEntry: naming,
@@ -401,18 +1204,21 @@ export function protectionMapFor(
   const compiled = compileClients(clients);
   const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
   const profileById = new Map((profiles ?? []).map((p) => [p.id ?? "", p]));
-  let admissions: CompiledAdmissions | null = null;
-  const getAdmissions = () => {
-    admissions ??= new CompiledAdmissions(compiled, {
-      profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
-      networks,
-      assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
-    });
-    return admissions;
+  let batchCache: SelectionBatchCache | null = null;
+  const getBatchCache = () => {
+    if (!batchCache) {
+      const admissions = new CompiledAdmissions(compiled, {
+        profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
+        networks,
+        assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
+      });
+      batchCache = new SelectionBatchCache(compiled, admissions, [defaultProfile]);
+    }
+    return batchCache;
   };
   const map = new Map<string, Protection>();
   for (const device of devices) {
-    map.set(device.key, protectionForCompiled(device, compiled, clientByName, profileById, getAdmissions, defaultProfile));
+    map.set(device.key, protectionForCompiled(device, compiled, clientByName, profileById, getBatchCache, defaultProfile));
   }
   return map;
 }
@@ -428,16 +1234,19 @@ export function protectionFor(
   const compiled = compileClients(clients);
   const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
   const profileById = new Map((profiles ?? []).map((p) => [p.id ?? "", p]));
-  let admissions: CompiledAdmissions | null = null;
-  const getAdmissions = () => {
-    admissions ??= new CompiledAdmissions(compiled, {
-      profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
-      networks,
-      assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
-    });
-    return admissions;
+  let batchCache: SelectionBatchCache | null = null;
+  const getBatchCache = () => {
+    if (!batchCache) {
+      const admissions = new CompiledAdmissions(compiled, {
+        profiles: profiles !== undefined && profiles.length > 0 ? profiles : undefined,
+        networks,
+        assumeAdmittedWithoutProfiles: profiles !== undefined && profiles.length === 0,
+      });
+      batchCache = new SelectionBatchCache(compiled, admissions, [defaultProfile]);
+    }
+    return batchCache;
   };
-  return protectionForCompiled(device, compiled, clientByName, profileById, getAdmissions, defaultProfile);
+  return protectionForCompiled(device, compiled, clientByName, profileById, getBatchCache, defaultProfile);
 }
 
 export function devicesOf(entry: Pick<ClientDef, "name" | "macs" | "source_ips">, devices: SeenDevice[], clients: ClientDef[]): SeenDevice[] {
@@ -625,7 +1434,7 @@ export interface ClientDraftImpact {
 
 interface ForestNodeLike<T> {
   id: number;
-  range: { index: number; net: ParsedRange };
+  range: OwnedRange;
   interval: T;
   parent: number;
   children: number[];
@@ -2745,9 +3554,20 @@ export function evaluateClientDraft(
     defaultProfile,
   );
 
+  const draftRangesIntersectUncovered = (uncov: { v4: readonly V4Interval[]; v6: readonly V6Interval[] }): boolean => {
+    for (const r of draftRanges) {
+      if (r.family === 4) {
+        if (uncov.v4.length > 0 && V4_OPS.split(uncov.v4, [v4IntervalOf(r)]).intersected) return true;
+      } else if (uncov.v6.length > 0) {
+        const native = v6NativeIntervalsOf(r);
+        if (native.length > 0 && V6_OPS.split(uncov.v6, native).intersected) return true;
+      }
+    }
+    return false;
+  };
+
   for (const device of devices) {
-    const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const { slots: evalSlots } = deviceEvalSlots(device);
+    const { slots: evalSlots } = deviceEvalSlots(device, beforeCompiled);
 
     const namedSlots: AddressOutcome[] = [];
     const profileOnlySlots: DraftProfileOnlySlot[] = [];
@@ -2760,13 +3580,21 @@ export function evaluateClientDraft(
       const mac = slot.mac;
       const ip = slot.ip;
       const address = slot.slotLabel;
+      const allowUnconfiguredMac = slot.allowUnconfiguredMac;
       const matchesByMac = mac !== null && draftMacs.has(mac);
       const draftBest = ip !== null ? draftRangeIndex.bestPrefixLen(ip) : -1;
-      const matchesByRange = draftBest >= 0;
+      const matchesByRange =
+        draftBest >= 0 || (ip === null && slot.rangeOnly === true && slot.uncoveredRanges !== undefined && draftRangesIntersectUncovered(slot.uncoveredRanges));
       const draftMatchesSlot = matchesByMac || matchesByRange;
 
-      const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
-      const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const before =
+        ip === null && slot.rangeOnly && slot.uncoveredRanges
+          ? evaluateAddresslessRangeOnly(beforeCompiled, beforeAdmissions, slot.uncoveredRanges, defaultProfile)
+          : evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const rawAfter =
+        ip === null && slot.rangeOnly && slot.uncoveredRanges
+          ? evaluateAddresslessRangeOnly(afterCompiled, afterAdmissions, slot.uncoveredRanges, defaultProfile)
+          : evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
       const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
       const after = mergeHiddenMacAfter(rawAfter, newMacAlt, draftIndex);
       const wasNamedBySaved = saved !== undefined && savedIndex !== -1 && before.naming?.index === savedIndex;
@@ -2862,10 +3690,15 @@ export function evaluateClientDraft(
         // report unknown reach if this draft (or `saved` on an edit) can actually be reached when
         // earlier unknown entries deny admission, not when an intermediate unconditional entry
         // (e.g. a /16 above an edited /8) definitely intercepts fallthrough first.
-        const afterFallthrough = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, {
-          skipUnknownExceptIndex: draftIndex,
-          allowUnconfiguredMac,
-        });
+        const afterFallthrough =
+          ip === null && slot.rangeOnly && slot.uncoveredRanges
+            ? evaluateAddresslessRangeOnly(afterCompiled, afterAdmissions, slot.uncoveredRanges, defaultProfile, {
+                skipUnknownExceptIndex: draftIndex,
+              })
+            : evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, {
+                skipUnknownExceptIndex: draftIndex,
+                allowUnconfiguredMac,
+              });
         const draftReachableAfterUnknown =
           afterFallthrough.profileClient?.index === draftIndex ||
           (afterFallthrough.source === "unknown" && afterFallthrough.unknownClientIndex === draftIndex);
@@ -2938,6 +3771,12 @@ export interface EntryAddressChange {
   address: string | null;
   before: SelectionOutcome;
   after: SelectionOutcome;
+  /** Normalized MAC evaluated in this slot, or null for MAC-less / range-only slots. */
+  mac?: string | null;
+  /** Canonical IP label evaluated in this slot, or null when addressless. */
+  ipLabel?: string | null;
+  /** True when this slot represents the range-only (`without MAC`) path of a named MAC+range client. */
+  rangeOnly?: boolean;
 }
 
 export interface EntryDeviceChange {
@@ -2974,17 +3813,30 @@ function evaluateDeviceSlots(
   nextIndex: number,
   probeNewMacs: ((ip: ParsedIp | null, afterNoMac: SelectionOutcome) => NewlyOwnedMacProbeResult) | null,
 ): EntryAddressChange[] {
-  const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-  const { slots: evalSlots } = deviceEvalSlots(device);
+  const { slots: evalSlots } = deviceEvalSlots(device, beforeCompiled);
   return evalSlots.map((slot) => {
     const mac = slot.mac;
     const ip = slot.ip;
     const address = slot.slotLabel;
-    const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
-    const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+    const allowUnconfiguredMac = slot.allowUnconfiguredMac;
+    const before =
+      ip === null && slot.rangeOnly && slot.uncoveredRanges
+        ? evaluateAddresslessRangeOnly(beforeCompiled, beforeAdmissions, slot.uncoveredRanges, defaultProfile)
+        : evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+    const rawAfter =
+      ip === null && slot.rangeOnly && slot.uncoveredRanges
+        ? evaluateAddresslessRangeOnly(afterCompiled, afterAdmissions, slot.uncoveredRanges, defaultProfile)
+        : evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
     const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
     const after = mergeHiddenMacAfter(rawAfter, newMacAlt, nextIndex);
-    return { address, before, after };
+    return {
+      address,
+      mac,
+      ipLabel: slot.ipLabel,
+      ...(slot.rangeOnly ? { rangeOnly: true } : {}),
+      before,
+      after,
+    };
   });
 }
 
@@ -3023,22 +3875,36 @@ export function evaluateEntryChangeWithSubject(
   let otherNamedCount = 0;
 
   for (const device of devices) {
-    const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const { slots: evalSlots } = deviceEvalSlots(device);
+    const { slots: evalSlots } = deviceEvalSlots(device, beforeCompiled);
     const allSlotsWithIp = evalSlots.map((slot) => {
       const mac = slot.mac;
       const ip = slot.ip;
       const address = slot.slotLabel;
-      const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
-      const rawAfter = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const allowUnconfiguredMac = slot.allowUnconfiguredMac;
+      const before =
+        ip === null && slot.rangeOnly && slot.uncoveredRanges
+          ? evaluateAddresslessRangeOnly(beforeCompiled, beforeAdmissions, slot.uncoveredRanges, defaultProfile)
+          : evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
+      const rawAfter =
+        ip === null && slot.rangeOnly && slot.uncoveredRanges
+          ? evaluateAddresslessRangeOnly(afterCompiled, afterAdmissions, slot.uncoveredRanges, defaultProfile)
+          : evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
       const newMacAlt = allowUnconfiguredMac && probeNewMacs ? probeNewMacs(ip, rawAfter) : null;
       const after = mergeHiddenMacAfter(rawAfter, newMacAlt, nextIndex);
       const hiddenMacChanged = newMacAlt?.anyConcreteChange === true;
       return {
         mac,
         ip,
+        allowUnconfiguredMac,
         hiddenMacChanged,
-        entry: { address, before, after },
+        entry: {
+          address,
+          mac,
+          ipLabel: slot.ipLabel,
+          ...(slot.rangeOnly ? { rangeOnly: true } : {}),
+          before,
+          after,
+        },
       };
     });
     const allSlots = allSlotsWithIp.map((s) => s.entry);
@@ -3048,7 +3914,7 @@ export function evaluateEntryChangeWithSubject(
       otherNamedCount += 1;
     }
     const addrChanges = allSlotsWithIp
-      .filter(({ mac, ip, hiddenMacChanged, entry: { before, after } }) => {
+      .filter(({ mac, ip, allowUnconfiguredMac, hiddenMacChanged, entry: { before, after } }) => {
         if (hiddenMacChanged) return true;
         const direct =
           next === null
@@ -3143,110 +4009,11 @@ export function evaluateDefaultChange(
 ): DefaultChangeImpact {
   const compiled = compileClients(clients);
   const admissions = new CompiledAdmissions(compiled, ctx);
+  const batchCache = new SelectionBatchCache(compiled, admissions, [currentDefault, nextDefault]);
   const forest = getPrefixForest(compiled);
-
-  // Map each `OwnedRange` to its forest node index once so each IP finds its deepest enclosing
-  // prefix node in O(<=33 / <=129) stopping at the first matching prefix bucket.
-  const v4NodeByRange = new Map<OwnedRange, number>();
-  for (const n of forest.v4Nodes) v4NodeByRange.set(n.range, n.id);
-  const v6NodeByRange = new Map<OwnedRange, number>();
-  for (const n of forest.v6Nodes) v6NodeByRange.set(n.range, n.id);
-
-  const findLeafNodeId = (ip: ParsedIp): number => {
-    if (ip.family === 4) {
-      const v = ip.value;
-      for (const b of compiled.v4Buckets) {
-        const hit = b.map.get((v & b.mask) >>> 0);
-        if (hit) return v4NodeByRange.get(hit) ?? -1;
-      }
-      return -1;
-    }
-    const v = ip.value;
-    for (const b of compiled.v6Buckets) {
-      const key = b.prefixLen === 0 ? 0n : (v >> b.shift) << b.shift;
-      const hit = b.map.get(key);
-      if (hit) return v6NodeByRange.get(hit) ?? -1;
-    }
-    return -1;
-  };
-
-  type CachedSlotVerdict = {
-    kind: "changed" | "unknown" | "retained";
-    before: SelectionOutcome;
-    after: SelectionOutcome;
-  };
-  interface LeafDefaultSummary {
-    uniformIp: boolean;
-    macRulesOnChain: ReadonlySet<CompiledProfileAdmission>;
-    /** Cached `(allowUnconfiguredMac)` verdict for `mac === null` devices inside this uniform leaf. */
-    noMacNoUnconf?: CachedSlotVerdict;
-    noMacWithUnconf?: CachedSlotVerdict;
-  }
-  const v4LeafSummaries = new Map<number, LeafDefaultSummary>();
-  const v6LeafSummaries = new Map<number, LeafDefaultSummary>();
 
   const curDefRule = currentDefault && admissions.hasProfiles() ? admissions.getRuleInfo(currentDefault) : null;
   const nextDefRule = nextDefault && admissions.hasProfiles() ? admissions.getRuleInfo(nextDefault) : null;
-  const defaultAdmitsMac = (mac: string): boolean =>
-    Boolean(
-      (curDefRule && curDefRule.macPieces.length > 0 && ruleHasMac(curDefRule, mac)) ||
-        (nextDefRule && nextDefRule.macPieces.length > 0 && ruleHasMac(nextDefRule, mac)),
-    );
-
-  const getLeafSummary = <T,>(
-    leafId: number,
-    nodes: readonly ForestNodeLike<T>[],
-    ops: FamilyIntervalOps<T>,
-    cache: Map<number, LeafDefaultSummary>,
-  ): LeafDefaultSummary => {
-    const hit = cache.get(leafId);
-    if (hit) return hit;
-    const leaf = nodes[leafId];
-    const leafNative = leaf ? ops.nativeOf(leaf.interval) : [];
-    let uniformIp = leafNative.length > 0;
-    const macRulesOnChain = new Set<CompiledProfileAdmission>();
-    const seenClient = new Set<number>();
-
-    if (uniformIp) {
-      let cur = leafId;
-      while (cur >= 0) {
-        const node = nodes[cur];
-        if (!node) break;
-        cur = node.parent;
-        if (seenClient.has(node.range.index)) continue;
-        seenClient.add(node.range.index);
-        const c = compiled.clients[node.range.index];
-        if (!c?.profile) continue;
-        if (!admissions.hasProfiles()) {
-          continue;
-        }
-        const rule = admissions.getRuleInfo(c.profile);
-        if (!rule || rule.kind === "none") continue;
-        if (rule.kind === "all") break;
-        const sp = ops.splitRule(leafNative, rule);
-        if (sp.intersected) {
-          if (sp.remaining.length === 0) break;
-          uniformIp = false;
-          break;
-        }
-        if (rule.macPieces.length > 0) macRulesOnChain.add(rule);
-      }
-      if (uniformIp && admissions.hasProfiles()) {
-        for (const defRule of [curDefRule, nextDefRule]) {
-          if (!defRule || defRule.kind !== "rules") continue;
-          const sp = ops.splitRule(leafNative, defRule);
-          if (sp.intersected && sp.remaining.length > 0) {
-            uniformIp = false;
-            break;
-          }
-        }
-      }
-    }
-    const summary: LeafDefaultSummary = { uniformIp, macRulesOnChain };
-    cache.set(leafId, summary);
-    return summary;
-  };
-
   const assumeWithoutProfiles = !ctx?.profiles && ctx?.assumeAdmittedWithoutProfiles === true;
 
   // Shared full-space missing-address default reachability checker (covers both IPv4 `0.0.0.0/0`
@@ -3475,14 +4242,23 @@ export function evaluateDefaultChange(
     mac: string | null,
     ip: ParsedIp | null,
     allowUnconfiguredMac: boolean,
-  ): CachedSlotVerdict => {
-    const before = evaluateAt(compiled, admissions, mac, ip, currentDefault, { allowUnconfiguredMac });
-    const after = evaluateAt(compiled, admissions, mac, ip, nextDefault, { allowUnconfiguredMac });
+    rangeMatches?: readonly RangeMatch[],
+  ): CachedDefaultVerdict => {
+    const before = evaluateAt(compiled, admissions, mac, ip, currentDefault, { allowUnconfiguredMac, rangeMatches });
+    const after = evaluateAt(compiled, admissions, mac, ip, nextDefault, { allowUnconfiguredMac, rangeMatches });
     if (before.source === "unknown" || after.source === "unknown") {
       if (currentDefault !== undefined) {
         if (ip !== null) {
-          const bf = evaluateAt(compiled, admissions, mac, ip, currentDefault, { skipUnknownExceptIndex: -1, allowUnconfiguredMac });
-          const af = evaluateAt(compiled, admissions, mac, ip, nextDefault, { skipUnknownExceptIndex: -1, allowUnconfiguredMac });
+          const bf = evaluateAt(compiled, admissions, mac, ip, currentDefault, {
+            skipUnknownExceptIndex: -1,
+            allowUnconfiguredMac,
+            rangeMatches,
+          });
+          const af = evaluateAt(compiled, admissions, mac, ip, nextDefault, {
+            skipUnknownExceptIndex: -1,
+            allowUnconfiguredMac,
+            rangeMatches,
+          });
           if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) {
             return { kind: "retained", before, after };
           }
@@ -3499,80 +4275,370 @@ export function evaluateDefaultChange(
     return { kind: outcomeChanged(before, after) ? "changed" : "retained", before, after };
   };
 
+  const evaluateAddresslessRangeOnlyVerdict = (
+    uncovered: { v4: readonly V4Interval[]; v6: readonly V6Interval[] },
+  ): CachedDefaultVerdict => {
+    const before = evaluateAddresslessRangeOnly(compiled, admissions, uncovered, currentDefault);
+    const after = evaluateAddresslessRangeOnly(compiled, admissions, uncovered, nextDefault);
+    if (before.source === "unknown" || after.source === "unknown") {
+      if (currentDefault !== undefined) {
+        const bf = evaluateAddresslessRangeOnly(compiled, admissions, uncovered, currentDefault, { skipUnknownExceptIndex: -1 });
+        const af = evaluateAddresslessRangeOnly(compiled, admissions, uncovered, nextDefault, { skipUnknownExceptIndex: -1 });
+        if (bf.source !== "unknown" && af.source !== "unknown" && !outcomeChanged(bf, af)) {
+          return { kind: "retained", before, after };
+        }
+      }
+      return { kind: "unknown", before, after };
+    }
+    return { kind: outcomeChanged(before, after) ? "changed" : "retained", before, after };
+  };
+
   const changed: DefaultDeviceChange[] = [];
   const unknown: DefaultDeviceChange[] = [];
   for (const device of devices) {
-    const allowUnconfiguredMac = mayCarryUnconfiguredMac(device);
-    const { slots: evalSlots } = deviceEvalSlots(device);
-    const addrChanges: EntryAddressChange[] = [];
-    const addrUnknown: EntryAddressChange[] = [];
-    const addrRetained: EntryAddressChange[] = [];
-    for (const slot of evalSlots) {
-      const mac = slot.mac;
-      const ip = slot.ip;
-      const address = slot.slotLabel;
-      let verdict: CachedSlotVerdict | null = null;
-      if (ip !== null) {
-        const leafId = findLeafNodeId(ip);
-        if (leafId >= 0) {
-          const summary =
-            ip.family === 4
-              ? getLeafSummary(leafId, forest.v4Nodes, V4_OPS, v4LeafSummaries)
-              : getLeafSummary(leafId, forest.v6Nodes, V6_OPS, v6LeafSummaries);
-          if (summary.uniformIp) {
-            if (mac === null) {
-              const cached = allowUnconfiguredMac ? summary.noMacWithUnconf : summary.noMacNoUnconf;
-              if (cached) {
-                verdict = cached;
-              } else {
-                verdict = evaluateSlotDirect(null, ip, allowUnconfiguredMac);
-                if (allowUnconfiguredMac) summary.noMacWithUnconf = verdict;
-                else summary.noMacNoUnconf = verdict;
-              }
-            } else {
-              const macIdx = compiled.macOwner.get(mac);
-              const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
-              if (!macClient?.profile && !defaultAdmitsMac(mac)) {
-                let macMatchesChain = false;
-                for (const rule of summary.macRulesOnChain) {
-                  if (ruleHasMac(rule, mac)) {
-                    macMatchesChain = true;
-                    break;
-                  }
-                }
-                if (!macMatchesChain) {
-                  let cached = summary.noMacNoUnconf;
-                  if (!cached) {
-                    cached = evaluateSlotDirect(null, ip, false);
-                    summary.noMacNoUnconf = cached;
-                  }
-                  if (macIdx !== undefined && macClient) {
-                    const macNaming = { index: macIdx, entry: macClient, matchedBy: "mac" as const };
-                    verdict = {
-                      kind: cached.kind,
-                      before: { ...cached.before, naming: macNaming },
-                      after: { ...cached.after, naming: macNaming },
-                    };
-                  } else {
-                    verdict = cached;
-                  }
-                }
-              }
+    const knownMacs = deviceKnownMacs(device);
+    const canonicalIps = batchCache.resolveCanonicalIps(device);
+    const baseAllowUnconf = mayCarryUnconfiguredMac(device);
+
+    let rangeOnlyIpIndices: number[] | null = null;
+    let rangeOnlyUncovered: { v4: readonly V4Interval[]; v6: readonly V6Interval[] } | null = null;
+    if (knownMacs.length > 0) {
+      const retainedKey = retainedLoggedClient(device.key);
+      const namedIdx = retainedKey !== null ? compiled.indexByName.get(retainedKey) : undefined;
+      if (namedIdx !== undefined && compiled.ownedRangesByClient.has(namedIdx)) {
+        if (canonicalIps.length > 0) {
+          for (let j = 0; j < canonicalIps.length; j++) {
+            if (canonicalIps[j]?.topRangeClientIdx === namedIdx) {
+              if (!rangeOnlyIpIndices) rangeOnlyIpIndices = [];
+              rangeOnlyIpIndices.push(j);
+            }
+          }
+        } else {
+          const uncov = uncoveredOwnedRangesForClient(compiled, namedIdx);
+          if (uncov.v4.length > 0 || uncov.v6.length > 0) rangeOnlyUncovered = uncov;
+        }
+      }
+    }
+
+    // Addressless device path: evaluate each known MAC (or null) plus optional uncovered range-only path.
+    if (canonicalIps.length === 0) {
+      const macs: (string | null)[] = knownMacs.length > 0 ? knownMacs : [null];
+      const multiMacAxis = knownMacs.length > 1 || rangeOnlyUncovered !== null;
+      const addrChanges: EntryAddressChange[] = [];
+      const addrUnknown: EntryAddressChange[] = [];
+      const addrRetained: EntryAddressChange[] = [];
+      for (const mac of macs) {
+        const verdict = evaluateSlotDirect(mac, null, mac === null ? baseAllowUnconf : false);
+        const entry: EntryAddressChange = {
+          address: multiMacAxis ? mac : null,
+          mac,
+          ipLabel: null,
+          before: verdict.before,
+          after: verdict.after,
+        };
+        if (verdict.kind === "unknown") addrUnknown.push(entry);
+        else if (verdict.kind === "changed") addrChanges.push(entry);
+        else addrRetained.push(entry);
+      }
+      if (rangeOnlyUncovered) {
+        const verdict = evaluateAddresslessRangeOnlyVerdict(rangeOnlyUncovered);
+        const entry: EntryAddressChange = {
+          address: "without MAC",
+          mac: null,
+          ipLabel: null,
+          rangeOnly: true,
+          before: verdict.before,
+          after: verdict.after,
+        };
+        if (verdict.kind === "unknown") addrUnknown.push(entry);
+        else if (verdict.kind === "changed") addrChanges.push(entry);
+        else addrRetained.push(entry);
+      }
+      if (addrChanges.length > 0) {
+        changed.push({ device, addresses: addrChanges, retained: addrRetained, unknownAddresses: addrUnknown });
+      } else if (addrUnknown.length > 0) {
+        unknown.push({ device, addresses: addrUnknown, retained: addrRetained, unknownAddresses: addrUnknown });
+      }
+      continue;
+    }
+
+    // Observed-IP fast path: deduplicate uniform leaf IPs and equivalent MAC classes before evaluating,
+    // and skip completely retained devices without materializing slot arrays or label strings.
+    const baseMacCount = knownMacs.length > 0 ? knownMacs.length : 1;
+    const ipCount = canonicalIps.length;
+
+    const deviceMacRuleSet = new Set<CompiledProfileAdmission>();
+    const deviceMacRules: CompiledProfileAdmission[] = [];
+    if (admissions.hasProfiles()) {
+      for (const m of knownMacs) {
+        const idx = compiled.macOwner.get(m);
+        const c = idx !== undefined ? compiled.clients[idx] : undefined;
+        if (!c?.profile) continue;
+        const r = admissions.getRuleInfo(c.profile);
+        if (r && r.kind === "rules" && !deviceMacRuleSet.has(r)) {
+          deviceMacRuleSet.add(r);
+          deviceMacRules.push(r);
+        }
+      }
+    }
+
+    interface DefIpClass {
+      rep: CachedParsedIp;
+      leafInfo: LeafPathInfo | null;
+      uniformLeaf: boolean;
+    }
+    const ipClasses: DefIpClass[] = [];
+    const ipClassByKey = new Map<string, number>();
+    const ipClassOf = new Int32Array(ipCount);
+    const chainMacRuleSet = new Set<CompiledProfileAdmission>();
+    const chainMacRules: CompiledProfileAdmission[] = [];
+    const visitedLeaves = new Set<LeafPathInfo>();
+    const v4UnownedUniform = batchCache.isUnownedFamilyUniform(4, deviceMacRules);
+    const v6UnownedUniform = batchCache.isUnownedFamilyUniform(6, deviceMacRules);
+
+    for (let j = 0; j < ipCount; j++) {
+      const cIp = canonicalIps[j];
+      if (!cIp) continue;
+      if (cIp.leafId >= 0) {
+        const info = batchCache.getLeafPathInfo(cIp.ip.family, cIp.leafId);
+        if (!visitedLeaves.has(info)) {
+          visitedLeaves.add(info);
+          for (const r of info.macRulesOnChain) {
+            if (!chainMacRuleSet.has(r)) {
+              chainMacRuleSet.add(r);
+              chainMacRules.push(r);
             }
           }
         }
-      }
-      if (!verdict) {
-        verdict = evaluateSlotDirect(mac, ip, allowUnconfiguredMac);
-      }
-      if (verdict.kind === "unknown") {
-        addrUnknown.push({ address, before: verdict.before, after: verdict.after });
-      } else if (verdict.kind === "changed") {
-        addrChanges.push({ address, before: verdict.before, after: verdict.after });
+        let uniformForDevice = info.uniformIp;
+        if (uniformForDevice && deviceMacRules.length > 0) {
+          for (const r of deviceMacRules) {
+            if (batchCache.macRuleSplitsLeaf(cIp.ip.family, info, r)) {
+              uniformForDevice = false;
+              break;
+            }
+          }
+        }
+        const clsKey = uniformForDevice ? `${cIp.ip.family}:${cIp.leafId}` : `u:${j}`;
+        let clsId = ipClassByKey.get(clsKey);
+        if (clsId === undefined) {
+          clsId = ipClasses.length;
+          ipClassByKey.set(clsKey, clsId);
+          ipClasses.push({ rep: cIp, leafInfo: info, uniformLeaf: uniformForDevice });
+        }
+        ipClassOf[j] = clsId;
       } else {
-        addrRetained.push({ address, before: verdict.before, after: verdict.after });
+        const uniformUnowned = cIp.ip.family === 4 ? v4UnownedUniform : v6UnownedUniform;
+        const clsKey = uniformUnowned ? `o:${cIp.ip.family}` : `u:${j}`;
+        let clsId = ipClassByKey.get(clsKey);
+        if (clsId === undefined) {
+          clsId = ipClasses.length;
+          ipClassByKey.set(clsKey, clsId);
+          ipClasses.push({ rep: cIp, leafInfo: null, uniformLeaf: false });
+        }
+        ipClassOf[j] = clsId;
       }
     }
+
+    interface DefMacClass {
+      repMac: string | null;
+      macIdx: number;
+      allowUnconf: boolean;
+      directRetainedVerdict: CachedDefaultVerdict | null;
+      canReuseLeafNoMac: boolean;
+    }
+    const macClasses: DefMacClass[] = [];
+    const macClassByKey = new Map<string, number>();
+    const macClassOf = new Int32Array(baseMacCount);
+
+    if (knownMacs.length === 0) {
+      macClasses.push({
+        repMac: null,
+        macIdx: -1,
+        allowUnconf: baseAllowUnconf,
+        directRetainedVerdict: null,
+        canReuseLeafNoMac: true,
+      });
+      macClassOf[0] = 0;
+    } else {
+      for (let i = 0; i < knownMacs.length; i++) {
+        const m = knownMacs[i];
+        if (m === undefined) continue;
+        const macIdx = compiled.macOwner.get(m);
+        const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
+        const macRule = macClient?.profile && admissions.hasProfiles() ? admissions.getRuleInfo(macClient.profile) : null;
+        const ownAdmit = Boolean(
+          macClient?.profile && macIdx !== undefined && macRule && (macRule.kind === "all" || ruleHasMac(macRule, m)),
+        );
+        if (ownAdmit && macClient?.profile && macIdx !== undefined) {
+          const clsKey = `a:${macIdx}`;
+          let clsId = macClassByKey.get(clsKey);
+          if (clsId === undefined) {
+            clsId = macClasses.length;
+            macClassByKey.set(clsKey, clsId);
+            const macNaming = { index: macIdx, entry: macClient, matchedBy: "mac" as const };
+            const outcome: SelectionOutcome = {
+              naming: macNaming,
+              profileId: macClient.profile,
+              source: "client",
+              profileClient: macNaming,
+            };
+            macClasses.push({
+              repMac: m,
+              macIdx,
+              allowUnconf: false,
+              directRetainedVerdict: { kind: "retained", before: outcome, after: outcome },
+              canReuseLeafNoMac: false,
+            });
+          }
+          macClassOf[i] = clsId;
+          continue;
+        }
+        const curDefHit = Boolean(curDefRule && curDefRule.macPieces.length > 0 && ruleHasMac(curDefRule, m));
+        const nextDefHit = Boolean(nextDefRule && nextDefRule.macPieces.length > 0 && ruleHasMac(nextDefRule, m));
+        let chainMask = "";
+        let anyChainHit = false;
+        for (const chainRule of chainMacRules) {
+          if (ruleHasMac(chainRule, m)) {
+            chainMask += "1";
+            anyChainHit = true;
+          } else {
+            chainMask += "0";
+          }
+        }
+        const clsKey = `m:${macIdx ?? -1}:${curDefHit ? 1 : 0}${nextDefHit ? 1 : 0}:${chainMask}`;
+        let clsId = macClassByKey.get(clsKey);
+        if (clsId === undefined) {
+          clsId = macClasses.length;
+          macClassByKey.set(clsKey, clsId);
+          macClasses.push({
+            repMac: m,
+            macIdx: macIdx ?? -1,
+            allowUnconf: false,
+            directRetainedVerdict: null,
+            canReuseLeafNoMac: !macClient?.profile && !curDefHit && !nextDefHit && !anyChainHit,
+          });
+        }
+        macClassOf[i] = clsId;
+      }
+    }
+
+    const numMacClasses = macClasses.length;
+    const numIpClasses = ipClasses.length;
+    const gridVerdicts: CachedDefaultVerdict[] = [];
+    let anyChanged = false;
+    let anyUnknown = false;
+
+    const evalLeafDefaultNoMac = (ipCls: DefIpClass, allowUnconf: boolean): CachedDefaultVerdict => {
+      const info = ipCls.leafInfo;
+      if (ipCls.uniformLeaf && info) {
+        const cached = allowUnconf ? info.defaultNoMacWithUnconf : info.defaultNoMacNoUnconf;
+        if (cached) return cached;
+        const v = evaluateSlotDirect(null, ipCls.rep.ip, allowUnconf, info.rangeMatches);
+        if (allowUnconf) info.defaultNoMacWithUnconf = v;
+        else info.defaultNoMacNoUnconf = v;
+        return v;
+      }
+      return evaluateSlotDirect(
+        null,
+        ipCls.rep.ip,
+        allowUnconf,
+        info ? info.rangeMatches : EMPTY_RANGE_MATCHES,
+      );
+    };
+
+    for (let mc = 0; mc < numMacClasses; mc++) {
+      const mCls = macClasses[mc];
+      if (!mCls) continue;
+      const macClient = mCls.macIdx >= 0 ? compiled.clients[mCls.macIdx] : undefined;
+      const macNaming = macClient ? { index: mCls.macIdx, entry: macClient, matchedBy: "mac" as const } : null;
+      for (let ic = 0; ic < numIpClasses; ic++) {
+        const ipCls = ipClasses[ic];
+        if (!ipCls) continue;
+        let verdict: CachedDefaultVerdict;
+        if (mCls.directRetainedVerdict) {
+          verdict = mCls.directRetainedVerdict;
+        } else if (mCls.canReuseLeafNoMac && ipCls.uniformLeaf && ipCls.leafInfo) {
+          const base = evalLeafDefaultNoMac(ipCls, mCls.allowUnconf);
+          verdict = macNaming
+            ? {
+                kind: base.kind,
+                before: { ...base.before, naming: macNaming },
+                after: { ...base.after, naming: macNaming },
+              }
+            : base;
+        } else {
+          verdict = evaluateSlotDirect(
+            mCls.repMac,
+            ipCls.rep.ip,
+            mCls.allowUnconf,
+            ipCls.leafInfo ? ipCls.leafInfo.rangeMatches : EMPTY_RANGE_MATCHES,
+          );
+        }
+        gridVerdicts.push(verdict);
+        if (verdict.kind === "changed") anyChanged = true;
+        else if (verdict.kind === "unknown") anyUnknown = true;
+      }
+    }
+
+    let rangeOnlyVerdicts: (CachedDefaultVerdict | undefined)[] | null = null;
+    if (rangeOnlyIpIndices && rangeOnlyIpIndices.length > 0) {
+      rangeOnlyVerdicts = Array.from<CachedDefaultVerdict | undefined>({ length: numIpClasses });
+      for (const j of rangeOnlyIpIndices) {
+        const ic = ipClassOf[j] ?? 0;
+        const ipCls = ipClasses[ic];
+        if (!ipCls || rangeOnlyVerdicts[ic] !== undefined) continue;
+        const v = evalLeafDefaultNoMac(ipCls, true);
+        rangeOnlyVerdicts[ic] = v;
+        if (v.kind === "changed") anyChanged = true;
+        else if (v.kind === "unknown") anyUnknown = true;
+      }
+    }
+
+    if (!anyChanged && !anyUnknown) continue;
+
+    const multiMacAxis = knownMacs.length > 1 || (rangeOnlyIpIndices !== null && rangeOnlyIpIndices.length > 0);
+    const multiIp = ipCount > 1;
+    const addrChanges: EntryAddressChange[] = [];
+    const addrUnknown: EntryAddressChange[] = [];
+    const addrRetained: EntryAddressChange[] = [];
+
+    for (let i = 0; i < baseMacCount; i++) {
+      const mac = knownMacs[i] ?? null;
+      const mc = macClassOf[i] ?? 0;
+      for (let j = 0; j < ipCount; j++) {
+        const cIp = canonicalIps[j];
+        const verdict = gridVerdicts[mc * numIpClasses + (ipClassOf[j] ?? 0)];
+        if (!cIp || !verdict) continue;
+        const ipLabel = ipLabelOf(cIp);
+        const address = multiMacAxis ? (multiIp ? `${mac} at ${ipLabel}` : mac) : ipLabel;
+        const entry: EntryAddressChange = { address, mac, ipLabel, before: verdict.before, after: verdict.after };
+        if (verdict.kind === "unknown") addrUnknown.push(entry);
+        else if (verdict.kind === "changed") addrChanges.push(entry);
+        else addrRetained.push(entry);
+      }
+    }
+    if (rangeOnlyIpIndices && rangeOnlyVerdicts) {
+      for (const j of rangeOnlyIpIndices) {
+        const cIp = canonicalIps[j];
+        const verdict = rangeOnlyVerdicts[ipClassOf[j] ?? 0];
+        if (!cIp || !verdict) continue;
+        const ipLabel = ipLabelOf(cIp);
+        const address = multiIp ? `without MAC at ${ipLabel}` : "without MAC";
+        const entry: EntryAddressChange = {
+          address,
+          mac: null,
+          ipLabel,
+          rangeOnly: true,
+          before: verdict.before,
+          after: verdict.after,
+        };
+        if (verdict.kind === "unknown") addrUnknown.push(entry);
+        else if (verdict.kind === "changed") addrChanges.push(entry);
+        else addrRetained.push(entry);
+      }
+    }
+
     if (addrChanges.length > 0) {
       changed.push({ device, addresses: addrChanges, retained: addrRetained, unknownAddresses: addrUnknown });
     } else if (addrUnknown.length > 0) {

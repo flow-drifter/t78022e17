@@ -23,13 +23,14 @@ import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import {
-  deviceEvalSlots,
+  canonicalDeviceIps,
   deviceKnownMacs,
   devicesUsingProfile,
   evaluateDefaultChange,
   protectionMapFor,
   retainedLoggedClient,
   type DefaultDeviceChange,
+  type EntryAddressChange,
   type Protection,
   type ProtectionSlotOutcome,
   type SelectionOutcome,
@@ -350,50 +351,178 @@ function needsPerAddressDefaultDetail(c: DefaultDeviceChange, next: string | nul
   return next !== null && c.addresses.some((a) => a.after.source === "none");
 }
 
+function defaultOutcomeSig(o: SelectionOutcome): string {
+  return `${o.source}\0${o.profileId ?? ""}\0${o.profileClient?.entry.name ?? ""}\0${o.unknownCause ?? ""}\0${o.unknownProfile ?? ""}`;
+}
+
+interface TaggedDefaultSlot {
+  kind: "retained" | "changed" | "unknown";
+  slot: EntryAddressChange;
+  sig: string;
+  macKey: string;
+  ipKey: string;
+  order: number;
+}
+
+interface DefaultAxisClassification {
+  dependsOnMac: boolean;
+  dependsOnIp: boolean;
+  all: TaggedDefaultSlot[];
+  distinctIpCount: number;
+}
+
+/**
+ * Classifies whether a device's default-profile change actually varies along its MAC axis, its
+ * observed-address axis, both, or neither, based on concrete `(kind, before, after)` transitions
+ * rather than device MAC count. Handles sparse `without MAC` range-only slots accurately.
+ */
+function classifyDefaultDeviceAxes(c: DefaultDeviceChange): DefaultAxisClassification {
+  const knownMacs = deviceKnownMacs(c.device);
+  const canonicalIps = canonicalDeviceIps(c.device);
+  const macOrder = new Map<string, number>();
+  knownMacs.forEach((m, idx) => macOrder.set(m, idx));
+  const ipOrder = new Map<string, number>();
+  canonicalIps.forEach((x, idx) => ipOrder.set(x.label, idx));
+  const ipStride = Math.max(canonicalIps.length, 1) + 1;
+
+  const all: TaggedDefaultSlot[] = [];
+  const push = (kind: "retained" | "changed" | "unknown", list: readonly EntryAddressChange[]) => {
+    for (const slot of list) {
+      const macKey = slot.rangeOnly ? "without MAC" : (slot.mac ?? "");
+      const ipKey = slot.ipLabel ?? (slot.mac === undefined && !slot.rangeOnly ? (slot.address ?? "") : "");
+      const mIdx = slot.rangeOnly
+        ? knownMacs.length
+        : slot.mac != null
+          ? (macOrder.get(slot.mac) ?? knownMacs.length + 1)
+          : 0;
+      const iIdx = ipKey !== "" ? (ipOrder.get(ipKey) ?? ipStride - 1) : 0;
+      all.push({
+        kind,
+        slot,
+        sig: `${kind}\0${defaultOutcomeSig(slot.before)}\0${defaultOutcomeSig(slot.after)}`,
+        macKey,
+        ipKey,
+        order: mIdx * ipStride + iIdx,
+      });
+    }
+  };
+  push("retained", c.retained);
+  push("changed", c.addresses);
+  push("unknown", c.unknownAddresses);
+  all.sort((a, b) => a.order - b.order);
+
+  const sigsByIp = new Map<string, Set<string>>();
+  const sigsByMac = new Map<string, Set<string>>();
+  for (const item of all) {
+    let ipSet = sigsByIp.get(item.ipKey);
+    if (!ipSet) {
+      ipSet = new Set();
+      sigsByIp.set(item.ipKey, ipSet);
+    }
+    ipSet.add(item.sig);
+    let macSet = sigsByMac.get(item.macKey);
+    if (!macSet) {
+      macSet = new Set();
+      sigsByMac.set(item.macKey, macSet);
+    }
+    macSet.add(item.sig);
+  }
+
+  let dependsOnMac = false;
+  for (const set of sigsByIp.values()) {
+    if (set.size > 1) {
+      dependsOnMac = true;
+      break;
+    }
+  }
+  let dependsOnIp = false;
+  for (const set of sigsByMac.values()) {
+    if (set.size > 1) {
+      dependsOnIp = true;
+      break;
+    }
+  }
+  // Sparse grid (e.g. a range-only `without MAC` path feasible on a strict subset of IPs): if
+  // the set of transitions differs across IPs, the outcome also depends on the observed address.
+  if (!dependsOnIp && sigsByIp.size > 1) {
+    const sets = [...sigsByIp.values()];
+    const base = sets[0];
+    if (base) {
+      for (let i = 1; i < sets.length; i++) {
+        const other = sets[i];
+        if (!other) continue;
+        if (other.size !== base.size) {
+          dependsOnIp = true;
+          break;
+        }
+        for (const s of base) {
+          if (!other.has(s)) {
+            dependsOnIp = true;
+            break;
+          }
+        }
+        if (dependsOnIp) break;
+      }
+    }
+  }
+
+  return { dependsOnMac, dependsOnIp, all, distinctIpCount: sigsByIp.size };
+}
+
+function formatTaggedDefaultSlot(item: TaggedDefaultSlot, label: string | null): string {
+  const prefix = label ? `${label} ` : "";
+  if (item.kind === "retained") {
+    return `${prefix}keeps ${describeShortDefaultOutcome(item.slot.before)}`;
+  }
+  if (item.kind === "unknown") {
+    return `${prefix}is not known yet`;
+  }
+  return item.slot.after.source === "none"
+    ? `${prefix}loses ${describeShortDefaultOutcome(item.slot.before)}: queries will be refused`
+    : `${prefix}goes from ${describeShortDefaultOutcome(item.slot.before)} to ${describeShortDefaultOutcome(item.slot.after)}`;
+}
+
 function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
-  const anyMultiMac = items.slice(0, 4).some((c) => deviceKnownMacs(c.device).length > 1);
-  const anyNonMultiMac = items.slice(0, 4).some((c) => deviceKnownMacs(c.device).length <= 1);
-  const rendered = items.slice(0, 4).map((c) => {
-    const { slots } = deviceEvalSlots(c.device);
-    const order = new Map<string, number>();
-    slots.forEach((slot, idx) => {
-      if (slot.slotLabel !== null) order.set(slot.slotLabel, idx);
-    });
-    const parts: { order: number; text: string }[] = [];
-    for (const a of c.retained) {
-      const addr = a.address ? `${a.address} ` : "";
-      parts.push({
-        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
-        text: `${addr}keeps ${describeShortDefaultOutcome(a.before)}`,
-      });
+  const shown = items.slice(0, 4);
+  const classified = shown.map((c) => ({ device: c.device, axes: classifyDefaultDeviceAxes(c) }));
+  const anyMacDep = classified.some((x) => x.axes.dependsOnMac);
+  const anyIpDep = classified.some((x) => x.axes.dependsOnIp);
+  const rendered = classified.map(({ device, axes }) => {
+    const parts: string[] = [];
+    if (axes.dependsOnMac && !axes.dependsOnIp) {
+      const seenMac = new Set<string>();
+      for (const item of axes.all) {
+        if (seenMac.has(item.macKey)) continue;
+        seenMac.add(item.macKey);
+        parts.push(formatTaggedDefaultSlot(item, item.macKey || item.slot.address));
+      }
+    } else if (!axes.dependsOnMac && axes.dependsOnIp) {
+      const seenIp = new Set<string>();
+      for (const item of axes.all) {
+        if (seenIp.has(item.ipKey)) continue;
+        seenIp.add(item.ipKey);
+        parts.push(formatTaggedDefaultSlot(item, item.ipKey || item.slot.address));
+      }
+    } else if (!axes.dependsOnMac && !axes.dependsOnIp) {
+      const first = axes.all[0];
+      if (first) {
+        const lbl = axes.all.length === 1 ? first.slot.address : axes.distinctIpCount === 1 && first.ipKey ? first.ipKey : null;
+        parts.push(formatTaggedDefaultSlot(first, lbl));
+      }
+    } else {
+      for (const item of axes.all) {
+        parts.push(formatTaggedDefaultSlot(item, item.slot.address));
+      }
     }
-    for (const a of c.addresses) {
-      const addr = a.address ? `${a.address} ` : "";
-      const text =
-        a.after.source === "none"
-          ? `${addr}loses ${describeShortDefaultOutcome(a.before)}: queries will be refused`
-          : `${addr}goes from ${describeShortDefaultOutcome(a.before)} to ${describeShortDefaultOutcome(a.after)}`;
-      parts.push({
-        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
-        text,
-      });
-    }
-    for (const a of c.unknownAddresses) {
-      const addr = a.address ? `${a.address} ` : "";
-      parts.push({
-        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
-        text: `${addr}is not known yet`,
-      });
-    }
-    parts.sort((x, y) => x.order - y.order);
-    return `${deviceLabel(c.device)}: ${parts.map((p) => p.text).join("; ")}`;
+    return `${deviceLabel(device)}: ${parts.join("; ")}`;
   });
   const suffix = items.length > 4 ? `; and ${items.length - 4} more` : "";
-  const heading = anyMultiMac
-    ? anyNonMultiMac
-      ? "Per-MAC / address effect"
-      : "Per-MAC effect"
-    : "Per-address effect";
+  const heading =
+    anyMacDep && anyIpDep
+      ? "Per-MAC and address effect"
+      : anyMacDep
+        ? "Per-MAC effect"
+        : "Per-address effect";
   return `${heading}: ${rendered.join("; ")}${suffix}.`;
 }
 
@@ -451,10 +580,18 @@ function DefaultProfile() {
   const summaryLine = (() => {
     if (!defaultImpact) return false;
     const partialScopeLabel = (items: readonly DefaultDeviceChange[]): string => {
-      const anyMac = items.some((c) => deviceKnownMacs(c.device).length > 1);
-      const anyIp = items.some((c) => deviceKnownMacs(c.device).length <= 1);
-      if (anyMac && anyIp) return "some MACs or observed addresses";
-      if (anyMac) return "some MAC addresses";
+      let anyJoint = false;
+      let anyMacOnly = false;
+      let anyIpOnly = false;
+      for (const c of items) {
+        const axes = classifyDefaultDeviceAxes(c);
+        if (axes.dependsOnMac && axes.dependsOnIp) anyJoint = true;
+        else if (axes.dependsOnMac) anyMacOnly = true;
+        else if (axes.dependsOnIp) anyIpOnly = true;
+      }
+      if (anyJoint) return "some MACs and observed addresses";
+      if (anyMacOnly && anyIpOnly) return "some MACs or observed addresses";
+      if (anyMacOnly) return "some MAC addresses";
       return "some observed addresses";
     };
     if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {

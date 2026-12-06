@@ -92,6 +92,8 @@ export interface CompiledPrefixForest {
 
 export interface CompiledClients {
   clients: readonly ClientDef[];
+  /** First client index by non-empty name (for O(1) retained logged client lookups). */
+  indexByName: Map<string, number>;
   /** Normalized MAC -> index of the first client listing it. */
   macOwner: Map<string, number>;
   /** Owned canonical prefixes: each canonical prefix belongs solely to its first owner, even if names-only. */
@@ -106,6 +108,8 @@ export interface CompiledClients {
   membersByName: Map<string, { macs: Set<string>; ranges: ParsedRange[] }>;
   /** Cached CIDR prefix forest, built lazily on first fallthrough analysis. */
   prefixForest?: CompiledPrefixForest;
+  /** Lazily cached uncovered native IPv4/IPv6 intervals owned by each client index. */
+  uncoveredRangeByClient?: Map<number, { v4: V4Interval[]; v6: V6Interval[] }>;
 }
 
 /** The network address of a parsed CIDR range as a discriminated `ParsedIp`. */
@@ -123,6 +127,7 @@ export function rangesIntersect(a: ParsedRange, b: ParsedRange): boolean {
 
 /** Builds edge-compatible MAC and canonical-prefix ownership tables in list order. */
 export function compileClients(clients: readonly ClientDef[]): CompiledClients {
+  const indexByName = new Map<string, number>();
   const macOwner = new Map<string, number>();
   const seenPrefixes = new Set<string>();
   const ranges: OwnedRange[] = [];
@@ -135,6 +140,7 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
     const c = clients[i];
     if (!c) continue;
     const memberKey = c.name ?? "";
+    if (memberKey && !indexByName.has(memberKey)) indexByName.set(memberKey, i);
     let member = membersByName.get(memberKey);
     if (!member) {
       member = { macs: new Set<string>(), ranges: [] };
@@ -193,7 +199,7 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
       map,
     }));
 
-  return { clients, macOwner, ranges, ownedRangesByClient, v4Buckets, v6Buckets, membersByName };
+  return { clients, indexByName, macOwner, ranges, ownedRangesByClient, v4Buckets, v6Buckets, membersByName };
 }
 
 /** Lightweight prefix-length hash index for matching an IP against an arbitrary range list in O(<=33 / <=129). */
@@ -327,6 +333,73 @@ export function getPrefixForest(compiled: CompiledClients): CompiledPrefixForest
   return compiled.prefixForest;
 }
 
+/**
+ * Uncovered native IPv4 and IPv6 intervals where `clientIndex` is the winning (most specific)
+ * owned range owner, cached lazily per client index on `compiled`.
+ */
+export function uncoveredOwnedRangesForClient(
+  compiled: CompiledClients,
+  clientIndex: number,
+): { v4: V4Interval[]; v6: V6Interval[] } {
+  if (!compiled.ownedRangesByClient.has(clientIndex)) return { v4: [], v6: [] };
+  let cache = compiled.uncoveredRangeByClient;
+  if (!cache) {
+    cache = new Map();
+    compiled.uncoveredRangeByClient = cache;
+  }
+  const hit = cache.get(clientIndex);
+  if (hit) return hit;
+
+  const forest = getPrefixForest(compiled);
+  const rawV4: V4Interval[] = [];
+  for (const nodeId of forest.v4NodesByClient.get(clientIndex) ?? []) {
+    const node = forest.v4Nodes[nodeId];
+    if (!node) continue;
+    if (node.children.length === 0) {
+      rawV4.push(node.interval);
+      continue;
+    }
+    const childIvs: V4Interval[] = [];
+    for (const cid of node.children) {
+      const ch = forest.v4Nodes[cid];
+      if (ch) childIvs.push(ch.interval);
+    }
+    const rem = v4SplitIntervals([node.interval], mergeV4Intervals(childIvs)).remaining;
+    for (const iv of rem) rawV4.push(iv);
+  }
+  const rawV6: V6Interval[] = [];
+  for (const nodeId of forest.v6NodesByClient.get(clientIndex) ?? []) {
+    const node = forest.v6Nodes[nodeId];
+    if (!node) continue;
+    const uNative = excludeMappedV6([node.interval]);
+    if (uNative.length === 0) continue;
+    if (node.children.length === 0) {
+      for (const iv of uNative) rawV6.push(iv);
+      continue;
+    }
+    const childIvs: V6Interval[] = [];
+    for (const cid of node.children) {
+      const ch = forest.v6Nodes[cid];
+      if (!ch) continue;
+      for (const iv of excludeMappedV6([ch.interval])) childIvs.push(iv);
+    }
+    const rem = childIvs.length > 0 ? v6SplitIntervals(uNative, mergeV6Intervals(childIvs)).remaining : uNative;
+    for (const iv of rem) rawV6.push(iv);
+  }
+  const res = {
+    v4: rawV4.length > 1 ? mergeV4Intervals(rawV4) : rawV4,
+    v6: rawV6.length > 1 ? mergeV6Intervals(rawV6) : rawV6,
+  };
+  cache.set(clientIndex, res);
+  return res;
+}
+
+/** Whether `clientIndex` owns at least one native IPv4 or IPv6 address not covered by a more specific range. */
+export function hasUncoveredOwnedRange(compiled: CompiledClients, clientIndex: number): boolean {
+  const res = uncoveredOwnedRangesForClient(compiled, clientIndex);
+  return res.v4.length > 0 || res.v6.length > 0;
+}
+
 export interface RangeMatch {
   index: number;
   prefixLen: number;
@@ -406,18 +479,28 @@ export interface DeviceEvalSlot {
   ipLabel: string | null;
   /**
    * Display label for this `(mac, ip)` evaluation slot:
-   * - Single-MAC or MAC-less devices: `ipLabel` (identical to single-MAC per-address evaluation).
-   * - Multi-MAC devices (`knownMacs.length > 1`): `mac`, or `${mac} at ${ipLabel}` when multi-IP.
+   * - Single-MAC (without a range-only path) or MAC-less devices: `ipLabel`.
+   * - Multi-MAC devices or MAC+range devices with a feasible range-only path:
+   *   `mac` (or `"without MAC"` for the range-only path), with ` at ${ipLabel}` when multi-IP.
    */
   slotLabel: string | null;
+  /** Whether this slot can carry an unconfigured MAC (MAC-less named client or range-only path). */
+  allowUnconfiguredMac: boolean;
+  /** True when this slot is the MAC-less / unconfigured-MAC range path of a named client that also lists MACs. */
+  rangeOnly?: boolean;
+  /** Uncovered native intervals of the named client when `rangeOnly` is true and `ip === null`. */
+  uncoveredRanges?: { v4: readonly V4Interval[]; v6: readonly V6Interval[] };
 }
 
 /**
- * Expands a device into every feasible `(known MAC, canonical IP)` evaluation slot. Single-MAC and
- * MAC-less devices produce the exact same per-IP slots with zero extra evaluations.
+ * Expands a device into every feasible `(known MAC, canonical IP)` evaluation slot, plus feasible
+ * range-only (`without MAC`) slots when `compiled` is provided and `device.key` is a retained
+ * client name owning both MACs and a winning source range at the observed address(es) (or an
+ * uncovered owned range when addressless).
  */
 export function deviceEvalSlots(
   device: Pick<DeviceIdentity, "key" | "mac" | "addresses"> & { macs?: readonly string[] },
+  compiled?: CompiledClients,
 ): {
   knownMacs: string[];
   canonicalIps: CanonicalAddress[];
@@ -425,22 +508,66 @@ export function deviceEvalSlots(
 } {
   const knownMacs = deviceKnownMacs(device);
   const canonicalIps = canonicalDeviceIps(device);
+  const baseAllowUnconf = mayCarryUnconfiguredMac(device);
+
+  const rangeOnlyIps: (CanonicalAddress | null)[] = [];
+  let uncoveredRanges: { v4: readonly V4Interval[]; v6: readonly V6Interval[] } | undefined;
+  if (compiled && knownMacs.length > 0) {
+    const retainedKey = retainedLoggedClient(device.key);
+    const namedIdx = retainedKey !== null ? compiled.indexByName.get(retainedKey) : undefined;
+    if (namedIdx !== undefined && compiled.ownedRangesByClient.has(namedIdx)) {
+      if (canonicalIps.length > 0) {
+        for (const ipSlot of canonicalIps) {
+          if (rangeMatchesForIp(compiled, ipSlot.ip)[0]?.index === namedIdx) {
+            rangeOnlyIps.push(ipSlot);
+          }
+        }
+      } else {
+        const uncov = uncoveredOwnedRangesForClient(compiled, namedIdx);
+        if (uncov.v4.length > 0 || uncov.v6.length > 0) {
+          uncoveredRanges = uncov;
+          rangeOnlyIps.push(null);
+        }
+      }
+    }
+  }
+
   const macs: (string | null)[] = knownMacs.length > 0 ? knownMacs : [null];
   const ips: (CanonicalAddress | null)[] = canonicalIps.length > 0 ? canonicalIps : [null];
-  const multiMac = knownMacs.length > 1;
+  const multiMacAxis = knownMacs.length > 1 || rangeOnlyIps.length > 0;
   const multiIp = canonicalIps.length > 1;
   const slots: DeviceEvalSlot[] = [];
   for (const mac of macs) {
     for (const ipSlot of ips) {
       const ip = ipSlot?.ip ?? null;
       const ipLabel = ipSlot?.label ?? null;
-      const slotLabel = multiMac
+      const slotLabel = multiMacAxis
         ? multiIp && ipLabel !== null
           ? `${mac} at ${ipLabel}`
           : mac
         : ipLabel;
-      slots.push({ mac, ip, ipLabel, slotLabel });
+      slots.push({
+        mac,
+        ip,
+        ipLabel,
+        slotLabel,
+        allowUnconfiguredMac: mac === null ? baseAllowUnconf : false,
+      });
     }
+  }
+  for (const ipSlot of rangeOnlyIps) {
+    const ip = ipSlot?.ip ?? null;
+    const ipLabel = ipSlot?.label ?? null;
+    const slotLabel = multiIp && ipLabel !== null ? `without MAC at ${ipLabel}` : "without MAC";
+    slots.push({
+      mac: null,
+      ip,
+      ipLabel,
+      slotLabel,
+      allowUnconfiguredMac: true,
+      rangeOnly: true,
+      ...(uncoveredRanges ? { uncoveredRanges } : {}),
+    });
   }
   return { knownMacs, canonicalIps, slots };
 }
@@ -1826,11 +1953,11 @@ export function evaluateAt(
   mac: string | null,
   ip: ParsedIp | null,
   defaultProfile: string | null | undefined,
-  opts?: { skipUnknownExceptIndex?: number; allowUnconfiguredMac?: boolean },
+  opts?: { skipUnknownExceptIndex?: number; allowUnconfiguredMac?: boolean; rangeMatches?: readonly RangeMatch[] },
 ): SelectionOutcome {
   const macIdx = mac !== null ? compiled.macOwner.get(mac) : undefined;
   const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
-  const rangeMatches = ip !== null ? rangeMatchesForIp(compiled, ip) : [];
+  const rangeMatches = opts?.rangeMatches ?? (ip !== null ? rangeMatchesForIp(compiled, ip) : []);
   const skipOtherUnknown = opts?.skipUnknownExceptIndex;
   const allowUnconfiguredMac = opts?.allowUnconfiguredMac === true && mac === null;
 
@@ -1983,6 +2110,156 @@ export function evaluateAt(
   }
 
   return defaultOutcome;
+}
+
+/**
+ * Evaluates a MAC-less / unconfigured-MAC range-only slot when no observed IP is present (`ip === null`),
+ * over the exact uncovered native IPv4/IPv6 intervals (`uncovered`) that could have named the device.
+ * Returns a concrete outcome whenever every address in `uncovered` yields the same selection outcome,
+ * or `unknown` (`cause: "address"`) when different sub-ranges yield different outcomes.
+ */
+export function evaluateAddresslessRangeOnly(
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  uncovered: { v4: readonly V4Interval[]; v6: readonly V6Interval[] },
+  defaultProfile: string | null | undefined,
+  opts?: { skipUnknownExceptIndex?: number },
+): SelectionOutcome {
+  const forest = getPrefixForest(compiled);
+  const outcomes: SelectionOutcome[] = [];
+
+  const evalFamily = <T extends { lo: number | bigint; hi: number | bigint }>(
+    nodes: readonly { range: OwnedRange; interval: T; parent: number }[],
+    avail: readonly T[],
+    family: 4 | 6,
+    nativeOf: (iv: T) => T[],
+    split: (rem: readonly T[], sub: readonly T[]) => { intersected: boolean; admitted: T[]; remaining: T[] },
+    splitRule: (rem: readonly T[], rule: CompiledProfileAdmission) => { intersected: boolean; admitted: T[]; remaining: T[] },
+  ) => {
+    if (avail.length === 0) return;
+
+    const evalPiece = (leafId: number, piece: readonly T[]) => {
+      const firstIv = piece[0];
+      if (!firstIv) return;
+      const repIp: ParsedIp =
+        family === 4
+          ? { family: 4, value: firstIv.lo as number }
+          : { family: 6, value: firstIv.lo as bigint };
+      const rangeMatches: RangeMatch[] = [];
+      if (leafId >= 0) {
+        const seenClient = new Set<number>();
+        let cur = leafId;
+        while (cur >= 0) {
+          const node = nodes[cur];
+          if (!node) break;
+          cur = node.parent;
+          if (!seenClient.has(node.range.index)) {
+            seenClient.add(node.range.index);
+            rangeMatches.push({ index: node.range.index, prefixLen: node.range.net.prefixLen, range: node.range.raw });
+          }
+        }
+      }
+      const out = evaluateAt(compiled, admissions, null, repIp, defaultProfile, {
+        ...opts,
+        allowUnconfiguredMac: true,
+        rangeMatches,
+      });
+      let splitByIp = false;
+      if (admissions.hasProfiles()) {
+        for (const { index } of rangeMatches) {
+          const c = compiled.clients[index];
+          if (c?.profile) {
+            const rule = admissions.getRuleInfo(c.profile);
+            if (rule && rule.kind === "rules") {
+              const sp = splitRule(piece, rule);
+              if (sp.intersected && sp.remaining.length > 0) {
+                splitByIp = true;
+                break;
+              }
+            }
+          }
+          if (out.source === "client" && out.profileClient?.index === index) break;
+          if (out.source === "unknown" && out.unknownClientIndex === index) break;
+        }
+        if (
+          !splitByIp &&
+          out.source !== "client" &&
+          !(out.source === "unknown" && out.unknownClientIndex !== undefined) &&
+          defaultProfile
+        ) {
+          const defRule = admissions.getRuleInfo(defaultProfile);
+          if (defRule && defRule.kind === "rules") {
+            const sp = splitRule(piece, defRule);
+            if (sp.intersected && sp.remaining.length > 0) splitByIp = true;
+          }
+        }
+      }
+      if (splitByIp) {
+        outcomes.push({
+          naming: out.naming,
+          profileId: null,
+          source: "unknown",
+          profileClient: null,
+          unknownCause: "address",
+        });
+      } else {
+        outcomes.push(out);
+      }
+    };
+
+    let rem: readonly T[] = avail;
+    for (let i = nodes.length - 1; i >= 0 && rem.length > 0; i--) {
+      const u = nodes[i];
+      if (!u) continue;
+      const uNative = nativeOf(u.interval);
+      const uFirst = uNative[0];
+      const uLast = uNative[uNative.length - 1];
+      const rFirst = rem[0];
+      const rLast = rem[rem.length - 1];
+      if (!uFirst || !uLast || !rFirst || !rLast) continue;
+      if (uFirst.lo > rLast.hi || uLast.hi < rFirst.lo) continue;
+      const sp = split(rem, uNative);
+      if (sp.intersected) {
+        evalPiece(i, sp.admitted);
+        rem = sp.remaining;
+      }
+    }
+    if (rem.length > 0) evalPiece(-1, rem);
+  };
+
+  evalFamily(
+    forest.v4Nodes,
+    uncovered.v4,
+    4,
+    (iv) => [iv],
+    v4SplitIntervals,
+    (rem, rule) => v4SplitPieces(rem, rule.v4Pieces),
+  );
+  evalFamily(
+    forest.v6Nodes,
+    uncovered.v6,
+    6,
+    (iv) => excludeMappedV6([iv]),
+    v6SplitIntervals,
+    (rem, rule) => v6SplitPieces(rem, rule.v6Pieces),
+  );
+
+  const first = outcomes[0];
+  if (!first) {
+    return evaluateAt(compiled, admissions, null, null, defaultProfile, { ...opts, allowUnconfiguredMac: true });
+  }
+  const pieceKey = (o: SelectionOutcome) =>
+    `${o.naming?.index ?? -1}\0${o.source}\0${o.profileId ?? ""}\0${o.profileClient?.index ?? -1}\0${o.unknownCause ?? ""}\0${o.unknownProfile ?? ""}\0${o.unknownClientIndex ?? -1}`;
+  const firstKey = pieceKey(first);
+  if (outcomes.every((o) => pieceKey(o) === firstKey)) return first;
+  const sameNaming = outcomes.every((o) => (o.naming?.index ?? -1) === (first.naming?.index ?? -1));
+  return {
+    naming: sameNaming ? first.naming : null,
+    profileId: null,
+    source: "unknown",
+    profileClient: null,
+    unknownCause: "address",
+  };
 }
 
 /**
