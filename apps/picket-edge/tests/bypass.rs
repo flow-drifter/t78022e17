@@ -289,6 +289,15 @@ fn now() -> i64 {
     Timestamp::now().as_second()
 }
 
+fn loopback() -> IpAddr {
+    IpAddr::from([127, 0, 0, 1])
+}
+
+/// A device known by its address alone, for the firewall's per-device checks.
+fn by_addr(ip: IpAddr) -> picket_edge::dns::profiles::DeviceKey {
+    picket_edge::dns::profiles::DeviceKey::Addr(ip)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_ring_answers_probes_and_dns_allows_follow_every_limit() {
     let e = env(
@@ -1134,9 +1143,11 @@ async fn a_cancelled_ip_allow_request_still_ends_cleanly() {
     // The change still ends as the spec says for no ack: nothing recorded, and the IP counts as
     // blocked again (the extension's PTR probe sees it).
     assert!(
-        wait_until(T, || edge
-            .fw
-            .ip_blocked("127.0.0.1".parse().unwrap(), "1.2.3.4".parse().unwrap()))
+        wait_until(T, || edge.fw.ip_blocked(
+            loopback(),
+            &by_addr(loopback()),
+            "1.2.3.4".parse().unwrap()
+        ))
         .await,
         "the shadow map gave the key back"
     );
@@ -1600,9 +1611,11 @@ async fn an_address_that_moves_during_the_ack_wait_is_not_stored_with_the_allow(
                 // The firewall has handled the move once the old device's allow no longer
                 // covers the address in its own view (the kernel follows after the ack).
                 assert!(
-                    wait_until(Duration::from_secs(1), || edge
-                        .fw
-                        .ip_blocked(x, "1.2.3.4".parse().unwrap()))
+                    wait_until(Duration::from_secs(1), || edge.fw.ip_blocked(
+                        x,
+                        &by_addr(x),
+                        "1.2.3.4".parse().unwrap()
+                    ))
                     .await,
                     "the move went through before the ack"
                 );
@@ -1694,6 +1707,123 @@ fn revoked_by_config(e: &Env) -> bool {
     e.allow_records()
         .iter()
         .any(|r| r["action"] == "revoked" && r["via"] == "config")
+}
+
+/// The extension's `PATCH` with `body`, all of it but the first byte held back until `release`
+/// fires: the edge has taken the request (and charged its declared length to the body budget)
+/// but can't read the body meanwhile. (status, JSON body.)
+async fn held_patch(e: &Env, body: Value, release: tokio::sync::oneshot::Receiver<()>) -> (u16, Value) {
+    use futures_util::StreamExt;
+    use hyper::body::Frame;
+    let payload = Bytes::from(serde_json::to_vec(&body).unwrap());
+    let (first, rest) = (payload.slice(..1), payload.slice(1..));
+    let tcp = TcpStream::connect(e.doh()).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(client_tls(&e.ca, &[b"h2"]))
+        .connect(ServerName::try_from(SNI.to_owned()).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut s, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let frames = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Frame::data(first))]).chain(
+        futures_util::stream::once(Box::pin(async move {
+            release.await.unwrap();
+            Ok(Frame::data(rest))
+        })),
+    );
+    let req = http::Request::builder()
+        .method("PATCH")
+        .uri(format!("https://{SNI}/v1/temporary-allows"))
+        .header("x-picket-client", "extension")
+        .header("origin", "moz-extension://abc")
+        .header("content-type", "application/json")
+        .header("content-length", payload.len().to_string())
+        .body(http_body_util::StreamBody::new(frames))
+        .unwrap();
+    let resp = s.send_request(req).await.unwrap();
+    let st = resp.status().as_u16();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (st, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// Whether the edge is reading a bypass body (its declared length is charged until it ends).
+fn reading_a_body(e: &Env) -> bool {
+    e.r.edge.dns.listeners.shares.body_bytes() > 0
+}
+
+/// A change is decided by the config active when it runs, not the one its request arrived under
+/// (#134 item 85): a `PATCH` whose body arrives after an activation turned bypass off is
+/// refused and records nothing, though the re-check that activation ran had nothing to revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_whose_body_arrives_after_bypass_is_turned_off_is_refused() {
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h"}),
+        json!({"interfaces": []}),
+        None,
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    let bid = block_id(&udp_q(e.dns(), &Q::new("blocked.example", 1)).await);
+    let (release, held) = tokio::sync::oneshot::channel();
+    let req = held_patch(&e, json!([{"block_id": bid, "expires_at": now() + 600}]), held);
+    let turn_off = async {
+        assert!(wait_until(T, || reading_a_body(&e)).await);
+        activate_bypass(&e, json!({"self_service": false})).await;
+        release.send(()).unwrap();
+    };
+    let ((st, v), ()) = tokio::join!(req, turn_off);
+    assert_eq!(st, 403, "{v}");
+    assert_eq!(v["error"]["code"], "forbidden", "{v}");
+    assert!(edge.allows.list().is_empty());
+    e.r.shutdown().await;
+}
+
+/// ... and by the device its address belongs to when it runs: a `PATCH` from an address that
+/// moved to another device while its body was read is that device's, whose ring holds no such
+/// block (#134 item 85). Back with the first device, the block is still its to lift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_from_an_address_that_moved_meanwhile_is_the_new_devices() {
+    use picket_edge::neighbours::{Change, format_mac};
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h"}),
+        json!({"interfaces": []}),
+        None,
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+    edge.neighbours.apply(&[Change::Upsert {
+        ip: loopback(),
+        mac: a,
+    }]);
+    let bid = block_id(&udp_q(e.dns(), &Q::new("blocked.example", 1)).await);
+    let entry = json!([{"block_id": bid, "expires_at": now() + 600}]);
+    let (release, held) = tokio::sync::oneshot::channel();
+    let req = held_patch(&e, entry.clone(), held);
+    let mover = async {
+        assert!(wait_until(T, || reading_a_body(&e)).await);
+        edge.neighbours.apply(&[Change::Upsert {
+            ip: loopback(),
+            mac: b,
+        }]);
+        release.send(()).unwrap();
+    };
+    let ((st, v), ()) = tokio::join!(req, mover);
+    assert_eq!(st, 409, "{v}");
+    assert_eq!(v["error"]["code"], "no_block", "{v}");
+    assert!(edge.allows.list().is_empty());
+    edge.neighbours.apply(&[Change::Upsert {
+        ip: loopback(),
+        mac: a,
+    }]);
+    let (st, v) = e.ext("PATCH", Some(entry)).await;
+    assert_eq!(st, 200, "{v}");
+    let list = edge.allows.list();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].device, format_mac(&a));
+    e.r.shutdown().await;
 }
 
 /// The re-check after a config activation needs a synchronised clock (README §2 Clocks); one it
@@ -2017,8 +2147,9 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     let edge = Arc::clone(&e.r.edge);
     let client: IpAddr = "127.0.0.1".parse().unwrap();
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let blocked = |s: &str| edge.fw.ip_blocked(client, &by_addr(client), ip(s));
     assert!(
-        wait_until(T, || !edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || !blocked("198.51.100.10")).await,
         "the helper's local networks reach the edge: {:?}",
         edge.fw.state.load().conditions.local_dst
     );
@@ -2035,11 +2166,11 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     assert!(edge.allows.list().is_empty());
     assert!(h.members("picket4").is_empty(), "{:?}", h.members("picket4"));
     // IPv6 has its own set; an IPv4 member doesn't make the same bits local in IPv6.
-    assert!(!edge.fw.ip_blocked(client, ip("2001:db8:20::10")));
-    assert!(edge.fw.ip_blocked(client, ip("2001:db8:99::10")));
+    assert!(!blocked("2001:db8:20::10"));
+    assert!(blocked("2001:db8:99::10"));
     // Outside the set (the WAN side, or the rest of a routed /24): blocked, and allowable with the
     // one allow the limits leave (the refusals above spent none of them).
-    assert!(edge.fw.ip_blocked(client, ip("203.0.113.70")));
+    assert!(blocked("203.0.113.70"));
     let p = e.probe(&ptr_name(ip("192.0.2.5")), 12).await;
     assert_eq!(p.rcode, 3);
     assert_eq!(p.ede(), vec![(15, "cause=firewall".to_owned())]);
@@ -2054,24 +2185,24 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
     // A network edit on the gateway shows at the helper's next pass.
     local4(&["203.0.113.0/26"]);
     assert!(
-        wait_until(T, || edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || blocked("198.51.100.10")).await,
         "the NAS VLAN left UniFi's local networks"
     );
-    assert!(!edge.fw.ip_blocked(client, ip("203.0.113.5")));
+    assert!(!blocked("203.0.113.5"));
     // A heartbeat's status poll applies the conditions it brings and keeps them.
     local4(&["198.51.100.0/24"]);
     let _ = edge.fw.snapshot().await;
     assert!(
-        wait_until(T, || !edge.fw.ip_blocked(client, ip("198.51.100.10"))).await,
+        wait_until(T, || !blocked("198.51.100.10")).await,
         "{:?}",
         edge.fw.state.load().conditions.local_dst
     );
     for _ in 0..3 {
         let _ = edge.fw.snapshot().await;
-        assert!(!edge.fw.ip_blocked(client, ip("198.51.100.10")));
+        assert!(!blocked("198.51.100.10"));
     }
     local4(&["203.0.113.0/26"]);
-    assert!(wait_until(T, || edge.fw.ip_blocked(client, ip("198.51.100.10"))).await);
+    assert!(wait_until(T, || blocked("198.51.100.10")).await);
     // A set the helper can't fully read is not used at all.
     h.b.put_set(
         "UBIOS_local_zoned_subnets",
@@ -2079,14 +2210,14 @@ async fn unifi_local_networks_get_no_firewall_block_and_no_ip_allow() {
         SetFamily::Inet,
         &[net("203.0.113.0/24"), (net("203.0.113.64/26").0, true)],
     );
-    assert!(wait_until(T, || edge.fw.ip_blocked(client, ip("203.0.113.5"))).await);
+    assert!(wait_until(T, || blocked("203.0.113.5")).await);
     // The snapshot counts only while the helper is connected.
     local4(&["203.0.113.0/26"]);
-    assert!(wait_until(T, || !edge.fw.ip_blocked(client, ip("203.0.113.5"))).await);
+    assert!(wait_until(T, || !blocked("203.0.113.5")).await);
     let mut st = picket_edge::firewall::HelperState::clone(&edge.fw.state.load());
     st.connected = false;
     edge.fw.state.store(Arc::new(st));
-    assert!(edge.fw.ip_blocked(client, ip("203.0.113.5")));
+    assert!(blocked("203.0.113.5"));
     e.r.shutdown().await;
 }
 

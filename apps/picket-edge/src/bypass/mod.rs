@@ -24,7 +24,9 @@
 //!   body budget as DoH bodies are (else 503), and at most [`MAX_WAITING`] changes
 //!   ([`MAX_WAITING_PER_DEVICE`] per device) wait for their turn (else 503). Once its body is
 //!   read a change runs to its end in its own task, so a request that goes away mid-change (a
-//!   stream reset) leaves the allow either recorded with its firewall entries or neither.
+//!   stream reset) leaves the allow either recorded with its firewall entries or neither. It is
+//!   decided on the config active, for the device its source address belongs to, once it has
+//!   its turn: not as they stood when the request arrived.
 //! - **Durations:** `max_duration` is bounded at activation to 24 days, within the longest
 //!   timeout a firewall entry can hold ([`crate::dns::runtime::bounds::BYPASS_MAX_DURATION_S`];
 //!   ~24.8 days: an IP allow outliving its kernel entry would lapse unseen), as core's
@@ -568,19 +570,17 @@ impl Bypass {
                 ));
             }
         }
-        // The runtime only: the active state (its bundles) isn't held across the body read and
-        // the queue, as a swap waits for the parts it replaces to be freed (bundles.md §6).
+        // The runtime only, and only to find the device on arrival: a change decides on the
+        // policy and the device as they stand when it runs ([`Self::change`]). The active state
+        // (its bundles) isn't held across the body read and the queue, as a swap waits for the
+        // parts it replaces to be freed (bundles.md §6).
         let Some(rt) = edge.active().dns.clone() else {
-            return refusal_response(&Refusal::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "no config is active",
-                None,
-            ));
+            return refusal_response(&no_config());
         };
         let src = peer.ip().to_canonical();
         let device = rt.device(src, edge.neighbours.mac_of(&src));
         let key = rt.clients.key(&device);
+        drop(rt);
         match *req.method() {
             Method::GET => {
                 let now = Timestamp::now();
@@ -640,7 +640,7 @@ impl Bypass {
                 // allow is recorded with its firewall entries, or neither).
                 let (me, edge2) = (Arc::clone(self), Arc::clone(edge));
                 let job = tokio::spawn(async move {
-                    let r = me.change(&edge2, &rt, &key, src, entries, put, "extension").await;
+                    let r = me.change(&edge2, src, entries, put, "extension").await;
                     drop((place, charge, slot));
                     r
                 });
@@ -669,17 +669,18 @@ impl Bypass {
         }
     }
 
-    /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
-    /// it leaves out). All or nothing. Returns the device's allows after the change.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one allow change: the device, its entries and where the change came from"
-    )]
+    /// Creates, re-times and revokes the allows of the device `src` belongs to (`PATCH`; `PUT`
+    /// also revokes every allow it leaves out). All or nothing. Returns the device's allows after
+    /// the change.
+    ///
+    /// The active config and the device `src` belongs to are read once the change has its turn,
+    /// not when the request arrived (#134): a config activated, or an address that moved to
+    /// another device, while the body was read or the change waited decides it. The re-check
+    /// after an activation takes the same turn, so it either follows this change (and revokes
+    /// what the new config no longer permits) or this change already sees the new config.
     pub async fn change(
         &self,
         edge: &Edge,
-        rt: &DnsRuntime,
-        key: &DeviceKey,
         src: IpAddr,
         entries: Vec<AllowEntry>,
         put: bool,
@@ -695,6 +696,14 @@ impl Bypass {
                 None,
             ));
         }
+        let Some(active) = edge.active().dns.clone() else {
+            return Err(no_config());
+        };
+        let rt = &*active;
+        let src = src.to_canonical();
+        let device = rt.device(src, edge.neighbours.mac_of(&src));
+        let key = &rt.clients.key(&device);
+        let device_name = rt.clients.log_name(&device);
         let now = Timestamp::now();
         let text = key.text();
         let addrs = device_addrs(edge, key, src);
@@ -705,7 +714,6 @@ impl Bypass {
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
         let gov = governing(rt, key, &addrs);
-        let device_name = rt.clients.log_name(&rt.device(src, edge.neighbours.mac_of(&src)));
         let mut plans: Vec<Plan> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
         let mut counted = 0usize;
@@ -957,7 +965,7 @@ impl Bypass {
                                     Some(i),
                                 ));
                             }
-                            if !edge.fw.ip_blocked(src, ip) {
+                            if !edge.fw.ip_blocked(src, key, ip) {
                                 return Err(Refusal::new(
                                     StatusCode::CONFLICT,
                                     "not_blocked",
@@ -1304,15 +1312,17 @@ impl Bypass {
                 return;
             }
         }
-        let Some(rt) = edge.active().dns.clone() else {
-            return;
-        };
         let only = match scope {
             Scope::Device(d) => Some(d),
             Scope::All | Scope::CatchUp => None,
         };
         let expand = scope != Scope::All;
         let _g = self.ops.lock().await;
+        // The config active once the re-check has its turn (#134): one activated while it waited
+        // governs, not one it replaced.
+        let Some(rt) = edge.active().dns.clone() else {
+            return;
+        };
         let now = Timestamp::now();
         let mut revoke: Vec<StoredAllow> = Vec::new();
         // Changed allows: shortened (logged `changed`, `via: config`) or expanded to the
@@ -1715,6 +1725,16 @@ fn unicast(ip: IpAddr) -> bool {
     }
 }
 
+/// No config is active: nothing about the device can be decided, and nothing was changed.
+fn no_config() -> Refusal {
+    Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "no config is active",
+        None,
+    )
+}
+
 fn over_budget() -> Refusal {
     Refusal::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1879,7 +1899,7 @@ impl RecentBlocks for RingHook {
         } else if query.qtype == rtype::PTR
             && let Some(ip) = reverse_ip(&qn.labels().collect::<Vec<_>>())
             && allowable_ip(ip, &self.interfaces)
-            && self.fw.ip_blocked(client, ip)
+            && self.fw.ip_blocked(client, device, ip)
         {
             // Only an IP a `PATCH` would accept (edge.md §12): the extension then never shows a
             // firewall block page for a loopback, multicast or edge address it can't lift.

@@ -96,7 +96,14 @@ pub struct AllowsStore {
     dirty: AtomicBool,
     /// A [`Self::spawn_flush`] task runs.
     flushing: AtomicBool,
+    /// Run once between taking `write` and an end's decision (tests).
+    #[cfg(test)]
+    end_hook: Mutex<Option<EndHook>>,
 }
+
+/// What a test runs between taking `write` and an end's decision.
+#[cfg(test)]
+type EndHook = Box<dyn FnOnce(&AllowsStore) + Send>;
 
 impl AllowsStore {
     /// Loads `allows.json`. A missing or unreadable file starts empty (core's revoke list is still
@@ -134,6 +141,8 @@ impl AllowsStore {
             logs,
             dirty: AtomicBool::new(false),
             flushing: AtomicBool::new(false),
+            #[cfg(test)]
+            end_hook: Mutex::new(None),
         })
     }
 
@@ -375,16 +384,34 @@ impl AllowsStore {
     /// and `via`; unknown ids are ignored. Returns the ended allows (their firewall entries are
     /// the caller's to remove).
     pub fn end(&self, ids: &[String], action: AllowAction, via: &str) -> Result<Vec<StoredAllow>> {
+        self.end_where(|a| ids.contains(&a.allow_id), action, via)
+    }
+
+    /// Ends the allows whose expiry has passed (`action: expired`, `via: expiry`). Callers run it
+    /// only once the wall clock is synchronised (README §2 Clocks). Which have expired is decided
+    /// in the write that ends them: an allow a concurrent change extended before it is kept, and
+    /// so are the firewall entries the extension gave it (an expired IP allow's entries lapse
+    /// with their own timeout, so the extended ones would otherwise outlive any record of them).
+    pub fn expire(&self, now: Timestamp) -> Result<Vec<StoredAllow>> {
+        self.end_where(|a| a.expires_at <= now, AllowAction::Expired, "expiry")
+    }
+
+    /// Ends the allows `ended` selects, deciding which under `write`, in one write; logs each as
+    /// an `allow` record with `action` and `via`. Returns the ended allows.
+    fn end_where(
+        &self,
+        ended: impl Fn(&StoredAllow) -> bool,
+        action: AllowAction,
+        via: &str,
+    ) -> Result<Vec<StoredAllow>> {
         let _g = self.write.lock().unwrap_or_else(|p| p.into_inner());
+        self.before_end();
         let cur = self.current.load();
-        let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) = cur
-            .allows
-            .iter()
-            .cloned()
-            .partition(|a| ids.contains(&a.allow_id));
-        if ended.is_empty() {
+        if !cur.allows.iter().any(&ended) {
             return Ok(vec![]);
         }
+        let (ended, kept): (Vec<StoredAllow>, Vec<StoredAllow>) =
+            cur.allows.iter().cloned().partition(|a| ended(a));
         self.save(AllowsFile {
             version: 1,
             allows: kept,
@@ -396,22 +423,17 @@ impl AllowsStore {
         Ok(ended)
     }
 
-    /// Ends the allows whose expiry has passed (`action: expired`, `via: expiry`). Callers run it
-    /// only once the wall clock is synchronised (README §2 Clocks).
-    pub fn expire(&self, now: Timestamp) -> Result<Vec<StoredAllow>> {
-        let ids: Vec<String> = self
-            .current
-            .load()
-            .allows
-            .iter()
-            .filter(|a| a.expires_at <= now)
-            .map(|a| a.allow_id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Ok(vec![]);
+    /// Runs what a test put between taking `write` and an end's decision.
+    #[cfg(test)]
+    fn before_end(&self) {
+        let hook = self.end_hook.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(f) = hook {
+            f(self);
         }
-        self.end(&ids, AllowAction::Expired, "expiry")
     }
+
+    #[cfg(not(test))]
+    fn before_end(&self) {}
 
     fn log(&self, a: &StoredAllow, action: AllowAction, via: &str) {
         self.logs.emit(LogRecord::Allow(AllowRecord {
@@ -572,6 +594,46 @@ pub(crate) mod tests {
         s.end(&["a-1".into()], AllowAction::Revoked, "core").unwrap();
         s.remove_address_held(&selected, "192.168.1.141");
         assert!(s.list().is_empty(), "a move must not revive a revoked allow");
+    }
+
+    /// Expiry is decided in the write that ends allows (#134 item 97): an extension that lands
+    /// after expiry first looked at the store, but before it takes the store's write, keeps the
+    /// extended allow, with no `expired` record.
+    #[test]
+    fn expiry_keeps_an_allow_extended_before_its_write() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("allows.json");
+        let (logs, mut rx) = LogProducer::new("b".into(), Arc::default());
+        let s = AllowsStore::load(&p, logs.clone());
+        s.upsert(allow("a-1", AllowKind::Ip, -1)).unwrap();
+        s.upsert(allow("a-2", AllowKind::Dns, -1)).unwrap();
+        let now = Timestamp::now();
+        let extended = allow("a-1", AllowKind::Ip, 3600);
+        let until = extended.expires_at;
+        // The extension's commit, landed just before expiry's write (`write` is held here, so
+        // it is published as a commit would publish it).
+        *s.end_hook.lock().unwrap() = Some(Box::new(move |s: &AllowsStore| {
+            let mut f = AllowsFile::clone(&s.current.load());
+            f.allows[0] = extended;
+            s.current.store(Arc::new(f));
+        }));
+        let expired = s.expire(now).unwrap();
+        assert_eq!(
+            expired.iter().map(|a| a.allow_id.as_str()).collect::<Vec<_>>(),
+            ["a-2"]
+        );
+        let list = s.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].allow_id.as_str(), list[0].expires_at), ("a-1", until));
+        assert_eq!(AllowsStore::load(&p, logs).list()[0].allow_id, "a-1");
+        let recs: Vec<serde_json::Value> = std::iter::from_fn(|| rx.rx.try_recv().ok())
+            .map(|e| serde_json::from_str(&e.line).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(
+            (&recs[0]["allow_id"], &recs[0]["action"]),
+            (&"a-2".into(), &"expired".into())
+        );
     }
 
     #[test]
