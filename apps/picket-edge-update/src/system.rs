@@ -114,6 +114,9 @@ pub const UNITS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNITS_OUTPUT_CAP: usize = 1024 * 1024;
 const OUTPUT_CAP: usize = 1024 * 1024;
 const STDERR_CAP: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const INITIAL_EXIT_BACKOFF: Duration = Duration::from_millis(1);
+const MAX_EXIT_BACKOFF: Duration = Duration::from_millis(50);
 /// The mount table is the kernel's, but every read is bounded (README §2).
 const MOUNTINFO_CAP: u64 = 16 * 1024 * 1024;
 
@@ -347,7 +350,16 @@ fn read_pipe(mut r: impl Read, cap: usize, stop_at_cap: bool) -> io::Result<(Vec
 /// is killed. std can't signal a process group, so a grandchild the child left behind survives
 /// until the updater's oneshot ends and systemd stops its control group (`KillMode=` default);
 /// a grandchild holding the pipe open only makes this call time out.
-pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bounded, RunError> {
+pub fn run_bounded(cmd: Command, timeout: Duration, cap: usize) -> Result<Bounded, RunError> {
+    run_bounded_with_observer(cmd, timeout, cap, |_| {})
+}
+
+fn run_bounded_with_observer(
+    mut cmd: Command,
+    timeout: Duration,
+    cap: usize,
+    mut on_wait: impl FnMut(Option<Duration>),
+) -> Result<Bounded, RunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -379,6 +391,8 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
     let mut stdout = None;
     let mut stderr = None;
     let mut status = None;
+    let mut readers_disconnected = false;
+    let mut exit_backoff = INITIAL_EXIT_BACKOFF;
     let fail = |child: &mut std::process::Child, e: RunError| {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
         let _ = child.kill();
@@ -387,19 +401,45 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
         Err(e)
     };
     loop {
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(Msg::Out(Ok((buf, over)))) => {
-                if over {
-                    return fail(&mut child, RunError::OutputTooLarge);
+        if stdout.is_none() || stderr.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut wait = Some(POLL_INTERVAL.min(remaining));
+            while stdout.is_none() || stderr.is_none() {
+                let res = match wait.take() {
+                    Some(d) => {
+                        on_wait(None);
+                        rx.recv_timeout(d)
+                    }
+                    None => match rx.try_recv() {
+                        Ok(msg) => Ok(msg),
+                        Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
+                        Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                    },
+                };
+                match res {
+                    Ok(Msg::Out(Ok((buf, over)))) => {
+                        if over {
+                            return fail(&mut child, RunError::OutputTooLarge);
+                        }
+                        stdout = Some(buf);
+                    }
+                    Ok(Msg::Err(Ok((buf, _)))) => stderr = Some(buf),
+                    Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => {
+                        return fail(&mut child, RunError::Io(e));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        readers_disconnected = true;
+                        break;
+                    }
                 }
-                stdout = Some(buf);
             }
-            Ok(Msg::Err(Ok((buf, _)))) => stderr = Some(buf),
-            Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => return fail(&mut child, RunError::Io(e)),
-            Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
         }
         if status.is_none() {
-            status = child.try_wait().map_err(RunError::Io)?;
+            status = match child.try_wait() {
+                Ok(s) => s,
+                Err(e) => return fail(&mut child, RunError::Io(e)),
+            };
         }
         if let (Some(s), Some(_), Some(_)) = (status, &stdout, &stderr) {
             return Ok(Bounded {
@@ -408,8 +448,23 @@ pub fn run_bounded(mut cmd: Command, timeout: Duration, cap: usize) -> Result<Bo
                 stderr: stderr.unwrap_or_default(),
             });
         }
-        if Instant::now() >= deadline {
+        if readers_disconnected && (stdout.is_none() || stderr.is_none()) {
+            return fail(
+                &mut child,
+                RunError::Io(io::Error::other("output reader terminated before EOF")),
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return fail(&mut child, RunError::Timeout);
+        }
+        // Both output streams reached EOF while the child is still running: back off until exit
+        // or the original deadline rather than busy-spinning on a disconnected channel.
+        if stdout.is_some() && stderr.is_some() {
+            let sleep_for = exit_backoff.min(remaining);
+            on_wait(Some(sleep_for));
+            thread::sleep(sleep_for);
+            exit_backoff = exit_backoff.saturating_mul(2).min(MAX_EXIT_BACKOFF);
         }
     }
 }
@@ -452,6 +507,113 @@ mod tests {
         let r = run_bounded(sh("exec sleep 30"), Duration::from_millis(300), 100);
         assert!(matches!(r, Err(RunError::Timeout)));
         assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn bounded_closed_output_waits_with_backoff_until_exit() {
+        let mut recv_polls = 0usize;
+        let mut backoff_sleeps = Vec::new();
+        let out = run_bounded_with_observer(
+            sh("printf 'out-before-close'; printf 'err-before-close' >&2; exec 1>&- 2>&-; exec sleep 0.25"),
+            Duration::from_secs(5),
+            100,
+            |wait| match wait {
+                None => recv_polls += 1,
+                Some(d) => backoff_sleeps.push(d),
+            },
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"out-before-close");
+        assert_eq!(out.stderr, b"err-before-close");
+        assert!(
+            !backoff_sleeps.is_empty(),
+            "expected post-EOF backoff while child stayed alive"
+        );
+        assert!(
+            backoff_sleeps.len() <= 20,
+            "excessive exit-wait iterations (possible busy-spin): {backoff_sleeps:?}"
+        );
+        assert!(
+            recv_polls <= 25,
+            "unexpected channel polls after both streams closed: {recv_polls}"
+        );
+        assert!(backoff_sleeps[0] <= INITIAL_EXIT_BACKOFF);
+        assert!(backoff_sleeps.iter().all(|&d| d <= MAX_EXIT_BACKOFF));
+
+        // Non-zero exit after closing both streams preserves exit code and final output.
+        let mut nonzero_sleeps = Vec::new();
+        let out = run_bounded_with_observer(
+            sh("printf 'final-out'; printf 'final-err' >&2; exec 1>&- 2>&-; sleep 0.15; exit 7"),
+            Duration::from_secs(5),
+            100,
+            |wait| {
+                if let Some(d) = wait {
+                    nonzero_sleeps.push(d);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"final-out");
+        assert_eq!(out.stderr, b"final-err");
+        assert!(!nonzero_sleeps.is_empty());
+        assert!(nonzero_sleeps.len() <= 20, "{nonzero_sleeps:?}");
+    }
+
+    #[test]
+    fn bounded_closed_output_preserves_deadline_and_cleans_up_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_path = tmp.path().join("child.pid");
+        let mut cmd = sh(
+            "printf '%s\\n' \"$$\" > \"$PID_FILE\"; printf 'partial-out'; printf 'partial-err' >&2; exec 1>&- 2>&-; exec sleep 30",
+        );
+        cmd.env("PID_FILE", &pid_path);
+
+        let mut recv_polls = 0usize;
+        let mut backoff_sleeps = Vec::new();
+        let timeout = Duration::from_millis(250);
+        let start = Instant::now();
+        let res = run_bounded_with_observer(cmd, timeout, 100, |wait| match wait {
+            None => recv_polls += 1,
+            Some(d) => backoff_sleeps.push(d),
+        });
+        let elapsed = start.elapsed();
+
+        assert!(matches!(res, Err(RunError::Timeout)), "{:?}", res.err());
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "timed out before original deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "did not enforce deadline on live child after EOF: {elapsed:?}"
+        );
+        assert!(
+            !backoff_sleeps.is_empty(),
+            "expected post-EOF backoff before deadline"
+        );
+        assert!(
+            backoff_sleeps.len() <= 20,
+            "excessive exit-wait iterations before timeout: {backoff_sleeps:?}"
+        );
+        assert!(
+            recv_polls <= 25,
+            "unexpected channel polls after both streams closed: {recv_polls}"
+        );
+        assert!(backoff_sleeps.iter().all(|&d| d <= MAX_EXIT_BACKOFF));
+
+        let pid: u32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            assert!(
+                !cmdline.starts_with(b"sleep\0"),
+                "timed-out child process {pid} still alive after run_bounded returned"
+            );
+        }
     }
 
     /// The real `units` runner: a release whose `units` prints too much, hangs or fails is
