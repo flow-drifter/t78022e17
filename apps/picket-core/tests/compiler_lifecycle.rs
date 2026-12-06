@@ -1547,6 +1547,15 @@ async fn waiters_wait_for_pending_reingest_while_provider_check_holds_feed() {
     // needed and drops the obligation cleanly.
     let release_noop = start_gated_check().await;
     common::feeds::update_feed(&c, "f-prov", feed_def("exact")).await;
+    let gen_edit = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("feed saw the edit before its revert", || async {
+            c.state.feeds.config_seen().get() >= gen_edit && !c.state.feeds.submissions_idle()
+        }),
+    )
+    .await
+    .expect("feed recorded the reingest obligation while the provider check is held");
     common::feeds::update_feed(&c, "f-prov", feed_def("subdomains")).await;
     let gen_noop = *c.state.config.subscribe().borrow();
     tokio::time::timeout(
