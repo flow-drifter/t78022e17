@@ -474,14 +474,20 @@ fn time(field: &str, v: &Option<String>) -> Result<Option<Timestamp>> {
     }
 }
 
-/// The partitions in `[from, to]`, newest first.
+/// The partitions in `[from, to]`, newest first (including the pre-epoch legacy neighbour hour
+/// when `to` is before the Unix epoch, so rows filed there by pre-fix `hour_start` remain visible).
 pub(crate) fn partitions_between(store: &LogStore, from: Timestamp, to: Timestamp) -> Result<Vec<Timestamp>> {
     let lo = hour_start(&from);
+    let hi = if to < Timestamp::UNIX_EPOCH {
+        super::partition::hour_end(&hour_start(&to))
+    } else {
+        to
+    };
     let mut v: Vec<Timestamp> = store
         .list()?
         .into_iter()
         .map(|(h, _)| h)
-        .filter(|h| *h >= lo && *h <= to)
+        .filter(|h| *h >= lo && *h <= hi)
         .collect();
     v.reverse();
     Ok(v)

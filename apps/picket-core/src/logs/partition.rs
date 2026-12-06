@@ -266,6 +266,17 @@ pub(crate) fn hour_end(t: &Timestamp) -> Timestamp {
     picket_api::time::saturating_add(floor, jiff::SignedDuration::from_secs(secs_left))
 }
 
+/// If `t` fell into the next hourly partition under the pre-fix `hour_start` (pre-epoch
+/// fractional timestamps in the final second of an hour, `XX:59:59.000001Z..=XX:59:59.999999Z`),
+/// returns that legacy neighbour hour; otherwise `None`.
+pub(crate) fn legacy_misfiled_hour(t: &Timestamp) -> Option<Timestamp> {
+    if t.subsec_nanosecond() < 0 && t.as_second().rem_euclid(3600) == 0 {
+        Timestamp::from_second(t.as_second()).ok()
+    } else {
+        None
+    }
+}
+
 /// The directory of partitions.
 #[derive(Clone, Debug)]
 pub struct LogStore {
@@ -634,5 +645,24 @@ mod tests {
         // `Timestamp::MAX` saturates cleanly without panicking.
         let max_hour = hour_start(&Timestamp::MAX);
         assert_eq!(hour_end(&max_hour), Timestamp::MAX);
+
+        // Pre-fix `hour_start` misfiled pre-epoch fractional timestamps in `XX:59:59.000001..`
+        // into `hour_end(hour)` and nowhere else.
+        let legacy_cases = [
+            ("-009999-01-02T01:59:59.500000Z", Some("-009999-01-02T02:00:00Z")),
+            ("-000006-12-31T23:59:59.500000Z", Some("-000005-01-01T00:00:00Z")),
+            ("-000001-12-31T23:59:59.500000Z", Some("0000-01-01T00:00:00Z")),
+            ("0000-01-01T00:59:59.500000Z", Some("0000-01-01T01:00:00Z")),
+            ("1969-12-31T23:59:59.500000Z", Some("1970-01-01T00:00:00Z")),
+            ("1969-12-31T23:59:59.000000Z", None),
+            ("1969-12-31T23:59:58.500000Z", None),
+            ("1970-01-01T00:59:59.500000Z", None),
+            ("2026-12-06T15:59:59.500000Z", None),
+        ];
+        for (input, want) in legacy_cases {
+            let t: Timestamp = input.parse().unwrap();
+            let want = want.map(|s| s.parse::<Timestamp>().unwrap());
+            assert_eq!(legacy_misfiled_hour(&t), want, "legacy_misfiled_hour({input})");
+        }
     }
 }

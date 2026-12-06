@@ -732,17 +732,117 @@ fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Resu
     Ok(out)
 }
 
+/// Checks whether any pre-epoch row whose fractional timestamp fell into the next hourly partition
+/// under the pre-fix `hour_start` (`XX:59:59.000001Z..=XX:59:59.999999Z`) is already persisted in
+/// that legacy neighbour partition, returning `row_index -> traced` so unpinned retries deduplicate
+/// cleanly without inserting a second copy or creating an empty partition file.
+fn legacy_neighbour_duplicates(
+    store: &LogStore,
+    open: &mut VecDeque<Open>,
+    job: &StoreJob,
+) -> Result<HashMap<usize, bool>, StoreError> {
+    if job.hour >= Timestamp::UNIX_EPOCH {
+        return Ok(HashMap::new());
+    }
+    let mut by_legacy: std::collections::BTreeMap<Timestamp, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, row) in job.rows.iter().enumerate() {
+        if let Some(legacy_hour) =
+            crate::util::parse_stored_ts(&row.ts).and_then(|t| super::partition::legacy_misfiled_hour(&t))
+            && legacy_hour != job.hour
+        {
+            by_legacy.entry(legacy_hour).or_default().push(i);
+        }
+    }
+    if by_legacy.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut dups = HashMap::new();
+    for (legacy_hour, indices) in by_legacy {
+        let o = if let Some(o) = take_open(open, legacy_hour) {
+            open.push_front_mut(o)
+        } else {
+            let Some(part) = store
+                .open(&legacy_hour, false)
+                .map_err(|e| StoreError::System(e.to_string()))?
+            else {
+                continue;
+            };
+            push_open(open, legacy_hour, part)
+        };
+        let p = &o.part;
+        let has_trace = p.has_column("events", "trace_json");
+        let has_t_seen = p.has_table("transition_only_seen");
+        let has_t_only = p.has_table(super::partition::TRANSITION_ONLY);
+        for i in indices {
+            let row = &job.rows[i];
+            if row.transition_only {
+                let exists = if has_t_seen {
+                    p.conn
+                        .prepare_cached(
+                            "SELECT 1 FROM transition_only_seen WHERE edge_id=?1 AND boot=?2 AND seq=?3",
+                        )
+                        .and_then(|mut st| st.exists(rusqlite::params![row.edge_id, row.boot, row.seq]))
+                        .map_err(sys)?
+                } else if has_t_only {
+                    p.conn
+                        .prepare_cached(
+                            "SELECT 1 FROM transition_only WHERE edge_id=?1 AND boot=?2 AND seq=?3",
+                        )
+                        .and_then(|mut st| st.exists(rusqlite::params![row.edge_id, row.boot, row.seq]))
+                        .map_err(sys)?
+                } else {
+                    false
+                };
+                if exists {
+                    dups.insert(i, false);
+                }
+            } else {
+                let sql = if row.trace_json.is_some() && has_trace {
+                    "SELECT trace_json IS NOT NULL FROM events WHERE edge_id=?1 AND boot=?2 AND seq=?3"
+                } else {
+                    "SELECT 0 FROM events WHERE edge_id=?1 AND boot=?2 AND seq=?3"
+                };
+                if let Some(traced) = p
+                    .conn
+                    .prepare_cached(sql)
+                    .and_then(|mut st| {
+                        st.query_row(rusqlite::params![row.edge_id, row.boot, row.seq], |r| r.get(0))
+                            .optional()
+                    })
+                    .map_err(sys)?
+                {
+                    dups.insert(i, traced);
+                }
+            }
+        }
+    }
+    Ok(dups)
+}
+
 fn store_rows(
     store: &LogStore,
     open: &mut VecDeque<Open>,
     job: &StoreJob,
 ) -> Result<StoreOutcome, StoreError> {
+    let legacy_dups = legacy_neighbour_duplicates(store, open, job)?;
+    if !legacy_dups.is_empty() && legacy_dups.len() == job.rows.len() {
+        let mut out = StoreOutcome::default();
+        for i in 0..job.rows.len() {
+            let traced = legacy_dups.get(&i).copied().unwrap_or(false);
+            out.record(i, RowOutcome::Duplicate { traced });
+        }
+        return Ok(out);
+    }
     let o = open_partition(store, open, job.hour)?;
     // First the whole share in one transaction.
     let whole = in_tx(o, |o| {
         let mut out = StoreOutcome::default();
         let mut room = job.room.clone();
         for (i, row) in job.rows.iter().enumerate() {
+            if let Some(&traced) = legacy_dups.get(&i) {
+                out.record(i, RowOutcome::Duplicate { traced });
+                continue;
+            }
             out.record(i, insert_row(o, row, &job.answers, &mut room)?);
         }
         Ok(out)
@@ -760,6 +860,10 @@ fn store_rows(
             let mut out = StoreOutcome::default();
             let mut room = job.room.clone();
             for (i, row) in job.rows.iter().enumerate() {
+                if let Some(&traced) = legacy_dups.get(&i) {
+                    out.record(i, RowOutcome::Duplicate { traced });
+                    continue;
+                }
                 // A row that fails takes none of the room: it is spent on a copy.
                 let mut left = room.clone();
                 match in_tx(o, |o| insert_row(o, row, &job.answers, &mut left)) {

@@ -796,9 +796,18 @@ pub fn it_cutoff(head: &impl KeySet, hot_max_mib: Option<u32>, from: &str) -> Re
     }))
 }
 
+/// Schema version stamped into [`Progress`] once temporal negative-year replay and pre-epoch
+/// legacy-neighbour handling are active. Any previously persisted `running` dry run lacking this
+/// version whose window touches a negative year or pre-epoch hour resets its cursor and counters
+/// together once so skipped partitions or misfiled pre-epoch rows are replayed cleanly, while
+/// ordinary post-epoch work resumes untouched.
+const PROGRESS_VERSION: u32 = 2;
+
 /// A running dry run's position and counts (`tier_dry_runs.progress_json`), so a restart resumes.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Progress {
+    #[serde(default)]
+    version: u32,
     /// The last partition (hour key) fully replayed.
     #[serde(default)]
     done_through: Option<String>,
@@ -947,6 +956,18 @@ async fn dry_run_step(
         .as_deref()
         .and_then(crate::util::parse_stored_ts)
         .unwrap_or(now);
+    if prog.version < PROGRESS_VERSION {
+        if from < jiff::Timestamp::UNIX_EPOCH || to < jiff::Timestamp::UNIX_EPOCH {
+            prog.done_through = None;
+            prog.hour = None;
+            prog.key_after = None;
+            prog.blocks = 0;
+            prog.cold = 0;
+            prog.by_tier.clear();
+            prog.top_cold.clear();
+        }
+        prog.version = PROGRESS_VERSION;
+    }
     let finished = match replay_chunk(cx, spec, &mut prog, from, to).await {
         Ok(f) => f,
         Err(e) => {
@@ -1018,6 +1039,7 @@ async fn start_run(
         ..Default::default()
     };
     let prog = Progress {
+        version: PROGRESS_VERSION,
         cutoff: Some(cutoff),
         ..Default::default()
     };
@@ -1101,6 +1123,14 @@ async fn replay_chunk(
     let chunk: Chunk = tokio::task::spawn_blocking(move || -> Result<Chunk> {
         let lo = crate::logs::partition::hour_start(&from);
         let hi = crate::logs::partition::hour_start(&to);
+        // Pre-fix `hour_start` filed pre-epoch fractional last-second rows into `hour_end(hour)`;
+        // include that legacy neighbour partition for pre-epoch windows (SQL `ts` bounds still
+        // restrict counted rows strictly to `[from, to]`).
+        let scan_hi = if to < jiff::Timestamp::UNIX_EPOCH {
+            crate::logs::partition::hour_end(&hi)
+        } else {
+            hi
+        };
         let done_through = cur
             .done_through
             .as_deref()
@@ -1126,7 +1156,7 @@ async fn replay_chunk(
             let next = list
                 .iter()
                 .map(|(h, _)| *h)
-                .filter(|h| *h >= lo && *h <= hi && after_done(*h))
+                .filter(|h| *h >= lo && *h <= scan_hi && after_done(*h))
                 .min()
                 .map(|h| crate::logs::partition::hour_key(&h));
             let Some(next) = next else {
