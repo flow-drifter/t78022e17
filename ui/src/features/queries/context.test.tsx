@@ -1373,11 +1373,15 @@ describe("the record's page", () => {
 
   it("qualifies a current MAC-only named entry with no profile as MAC-path-only, while a matching range entry stays unconditional", async () => {
     // 1) Current MAC-only named client with no profile: only visited on that MAC's path.
-    mockApi([{ method: "GET", path: "/clients", body: page([{ name: record.device, position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: null }]) }]);
+    mockApi([{ method: "GET", path: "/clients", body: page([
+      { name: record.device, position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: null },
+      { name: "another-client", position: 1, macs: ["aa:bb:cc:dd:ee:03"], source_ips: [], tags: [], profile: null },
+    ]) }]);
     const vMacOnly = renderApp(`/queries/${recordId(2)}`);
     const whyMac = await panel("Why this profile");
     const nowMac = (await within(whyMac).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(nowMac).toHaveTextContent(/no client entry that names this source gives it a profile/);
+    expect(nowMac).not.toHaveTextContent(/otherwise no client entry names it/);
     const passedMac = within(whyMac).getByRole("list", { name: "Client entries passed over" });
     expect(passedMac).toHaveTextContent(`${record.device} names this source only if the device carries its MAC, and sets no profile.`);
     expect(passedMac.textContent).not.toContain(`${record.device} names this source and sets no profile.`);
@@ -1401,6 +1405,15 @@ describe("the record's page", () => {
     expect(now).toHaveTextContent(/the default profile: no client entry names this source/);
     expect(within(why).getByText(/This differs from the profile applied then\. That does not have to be a change/)).toBeInTheDocument();
     expect(within(why).getByText(/no client entry has that name now/)).toBeInTheDocument();
+  });
+
+  it("explains a profile difference using the MAC recorded for the query", async () => {
+    const detail = { ...recordDetail(2), device: "aa:bb:cc:dd:ee:02" };
+    mockApi([{ method: "GET", path: `/logs/${recordId(2)}`, body: detail }]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    await within(why).findByText(/This differs from the profile applied then/, {}, T);
+    expect(why).not.toHaveTextContent(/record does not hold the device.s MAC/);
   });
 
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {

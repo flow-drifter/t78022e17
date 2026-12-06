@@ -11,6 +11,7 @@ import type { BundleStatus, ClientDef, ConfigChange, LookupProviderDef, ProfileD
 import { useNewestChanges } from "@/features/profiles/data";
 import { effectiveScope } from "@/features/profiles/model";
 import { formatTime } from "@/lib/format";
+import { normalizeMacKey } from "@/lib/net";
 import { chooseProfile, type PassedOver, type SingleThrough } from "./chooser";
 import type { LogDetail } from "./evidence";
 
@@ -313,11 +314,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                     , through either <DescribeSingleThrough through={now.through.macThrough} /> or <DescribeSingleThrough through={now.through.rangeThrough} /> (which entry applies depends on the device&apos;s MAC, which the record does not hold)
                   </>
                 ) : now.passedOver.length > 0 ? (
-                  now.passedOver.every((x) => x.conditionalReason === "mac_entry_only") ? (
-                    ", the default profile: no client entry that names this source gives it a profile (if the device carries that entry's MAC; otherwise no client entry names it)"
-                  ) : (
-                    ", the default profile: no client entry that names this source gives it a profile"
-                  )
+                  ", the default profile: no client entry that names this source gives it a profile"
                 ) : (
                   ", the default profile: no client entry names this source"
                 )}
@@ -444,8 +441,9 @@ export function WhyProfile({ r }: { r: LogDetail }) {
       )}
       {ready && !feasiblePathMatchesApplied && (
         <Explain className="mt-3">
-          This differs from the profile applied then. That does not have to be a change: the client list, a profile&apos;s admitted sources or the default profile may have been edited since, and the record does not hold the device&apos;s MAC, so an
-          entry that lists MACs is found by the name the edge logged{encrypted ? "; and a device that asks over DoH or DoT can reach a profile's own address, whatever the client list says" : ""}. The device&apos;s page under{" "}
+          This differs from the profile applied then. That does not have to be a change. The client list, a profile&apos;s admitted sources or the default profile may have been edited since.
+          {r.device && !normalizeMacKey(r.device) && " The record gives the device name. A client entry that lists MACs is matched using the name the edge logged."}
+          {encrypted && " A device using DoH or DoT can also reach a profile's own address."} The device&apos;s page under{" "}
           <Link to="/devices/$deviceKey" params={{ deviceKey: r.device ?? r.source_addr }} className={link}>
             Devices
           </Link>{" "}
