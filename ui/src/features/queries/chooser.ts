@@ -415,7 +415,7 @@ export function chooseProfile(
   };
 
   const finish = (choice: ProfileChoice): ProfileChoice => {
-    if (choice.dependsOnMac || !hasClientName || macIdx !== undefined || compiled.macOwner.size === 0) {
+    if (!hasClientName || macIdx !== undefined || compiled.macOwner.size === 0 || (choice.dependsOnMac && !choice.passedOver.length)) {
       return choice;
     }
     const skipOwnerIdx = historicalClientName ? undefined : namedIdx >= 0 ? namedIdx : undefined;
@@ -425,6 +425,9 @@ export function chooseProfile(
       skipOwnerIdx,
       choice.passedOver,
     );
+    if (choice.dependsOnMac) {
+      return { ...choice, passedOver: annotatedPassedOver };
+    }
     if (historicalClientName) {
       // Historically logged under a removed or moved range-named client: any configured MAC whose
       // effective profile differs means the current outcome depends on the hidden MAC. Preserve
@@ -682,12 +685,12 @@ export function chooseProfile(
       );
     }
     if (t) {
-      return {
+      return finish({
         profileId: null,
         through: { kind: "none" },
         passedOver,
         dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntryName || (entry.name ?? ""), reason: t.reason },
-      };
+      });
     }
   }
 
@@ -701,7 +704,12 @@ export function chooseProfile(
     });
     if (a.status === "admitted") return attachHistoricalRangeFallback(finish({ profileId: defaultProfile, through: { kind: "default" }, passedOver }));
     if (a.status === "depends_on_mac") {
-      return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason } };
+      return finish({
+        profileId: null,
+        through: { kind: "none" },
+        passedOver,
+        dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason },
+      });
     }
     return attachHistoricalRangeFallback(finish({ profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" }));
   }

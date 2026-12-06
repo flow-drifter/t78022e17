@@ -86,6 +86,23 @@ describe("the profile the client list gives a source, in the edge's order (unit)
   };
   const profiles = [profile("kids"), profile("adults"), profile("tv"), profile("lan-profile"), profile("fallback")];
 
+  it("qualifies a range denial when a configured MAC could bypass the range", () => {
+    const profiles = [profile("denied", []), profile("mac-only", ["02:00:00:00:00:01"]), profile("everyone")];
+    const source = { device: "narrow", address: "10.0.0.1" };
+    const narrow = client("narrow", [], ["10.0.0.1/32"], "denied");
+    const owner = client("owner", ["02:00:00:00:00:02"], [], "everyone");
+    const broad = client("broad", [], ["10.0.0.0/24"], "mac-only");
+    for (const ranges of [[narrow, broad], [narrow]]) {
+      const withOwner = chooseProfile(source, [...ranges, owner], profiles, "mac-only", NETS);
+      expect(withOwner.dependsOnMac?.reason).toBe("unconfigured_mac");
+      expect(withOwner.passedOver).toContainEqual({
+        entry: "narrow", profile: "denied", why: "not_admitted", conditionalOnMac: true, conditionalReason: "bypassed_by_mac",
+      });
+      const withoutOwner = chooseProfile(source, ranges, profiles, "mac-only", NETS);
+      expect(withoutOwner.passedOver).toContainEqual({ entry: "narrow", profile: "denied", why: "not_admitted" });
+    }
+  });
+
   it("a device the edge named by an entry that lists MACs gets that entry's profile, not a range entry's", () => {
     // The record holds the entry's name, not the MAC: the entry is found by its name.
     const clients = [client("lan", [], ["192.168.1.0/24"], "lan-profile"), client("kids-tablet", ["aa:bb:cc:dd:ee:02"], [], "kids")];
