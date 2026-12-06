@@ -1011,4 +1011,380 @@ describe("ordered JobsView snapshots across HTTP GET /jobs and WebSocket job fra
       expect(calls.filter((c) => c.path === "/jobs").length).toBe(1);
     }
   });
+
+  it("reconciles confirming GET /jobs with newest buffered foreign-epoch snapshot on routed StatusPage without reverting to running or duplicating GETs", async () => {
+    let jobsReply = view("epoch-a", 10, { heavy_completed: 30, heavy_running: null });
+    let holdNext = false;
+    let jobsRequests = 0;
+    const holdGates: Array<() => void> = [];
+    const { fetchMock } = mockApi([{ method: "GET", path: "/jobs", body: () => jobsReply }]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/jobs")) {
+        jobsRequests += 1;
+        const resp = await fetchMock(req);
+        if (holdNext) {
+          holdNext = false;
+          await new Promise<void>((r) => holdGates.push(r));
+        }
+        return resp;
+      }
+      return fetchMock(req);
+    });
+    try {
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(10), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+      const steadyReads = jobsRequests;
+
+      // Confirming GET /jobs captures new epoch `epoch-b` seq 1 (still running `bundle_build:b1`)
+      // and is held in flight while buffered events arrive. A superseded foreign epoch
+      // `epoch-superseded` (higher counters) also appears before the confirming GET leaves so the
+      // same single GET must adopt `epoch-b` (reconciled to seq 2) and retire `epoch-superseded`.
+      jobsReply = view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" });
+      holdNext = true;
+
+      act(() => {
+        socket().emit(
+          job("bundle_build", "b1", "start", {
+            ...view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" }),
+          }),
+        );
+      });
+      await waitFor(() => expect(holdGates).toHaveLength(1), T);
+      expect(jobsRequests).toBe(steadyReads + 1);
+
+      // While that single confirming GET is outstanding:
+      // - seq 2 reports `bundle_build:b1` ended (`heavy_running: null`, `heavy_completed: 1`)
+      // - equal seq 2 and descending seq 1 arrive in the same burst (must not regress buffered seq 2)
+      act(() => {
+        socket().emit(
+          job("bundle_build", "b1", "end", {
+            outcome: "ok",
+            ms: 1200,
+            ...view("epoch-b", 2, { heavy_completed: 1, heavy_running: null }),
+          }),
+        );
+        socket().emit(
+          job("bundle_build", "b1-dup", "end", {
+            outcome: "ok",
+            ms: 1200,
+            ...view("epoch-b", 2, { heavy_completed: 1, heavy_running: "bundle_build:stale-dup" }),
+          }),
+        );
+        socket().emit(
+          job("bundle_build", "b1-desc", "start", {
+            ...view("epoch-b", 1, { heavy_completed: 0, heavy_running: "bundle_build:b1" }),
+          }),
+        );
+      });
+      // Lifecycle history already displays the finished job; only ONE confirming GET is outstanding.
+      const finishedTable = await screen.findByRole("table", { name: "Recently finished long jobs" }, T);
+      expect(within(finishedTable).getByText("bundle_build:b1")).toBeInTheDocument();
+      expect(jobsRequests).toBe(steadyReads + 1);
+
+      // Release the confirming GET (which carried seq 1 running): Jobs must reconcile to buffered
+      // seq 2 (ended, `None`) rather than reverting to `bundle_build:b1`, with 0 duplicate GETs.
+      await act(async () => {
+        holdGates.shift()?.();
+      });
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b"), T);
+      await waitFor(() => expect(queryClient.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      await sleep(30);
+
+      expect(jobsRequests).toBe(steadyReads + 1);
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(1);
+      expect(within(figures).getByText("None")).toBeInTheDocument();
+      expect(within(figures).queryByText("bundle_build:b1")).toBeNull();
+      expect(within(finishedTable).getByText("bundle_build:b1")).toBeInTheDocument();
+
+      // After confirmation settles, a superseded `epoch-a` frame is skipped with 0 reads, and a
+      // newer `epoch-b` seq 3 frame applies immediately with 0 reads.
+      act(() => {
+        socket().emit(job("bundle_build", "old-a", "end", { ...view("epoch-a", 11, { heavy_completed: 31 }) }));
+        socket().emit(job("bundle_build", "b2", "start", { ...view("epoch-b", 3, { heavy_completed: 1, heavy_running: "bundle_build:b2" }) }));
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-b");
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(3);
+      expect(within(figures).getByText("bundle_build:b2")).toBeInTheDocument();
+      expect(jobsRequests).toBe(steadyReads + 1);
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("retains newest pending snapshot per foreign epoch across equal/descending bursts and bounded eviction without accepting superseded epochs", () => {
+    const qc = new QueryClient();
+    const cur = view("epoch-a", 10, { heavy_completed: 10, heavy_running: null });
+    qc.setQueryData(qk.jobs, acceptJobsHttpRead(qc, nextOrder(), cur));
+
+    // Burst with out-of-order, equal, and descending sequences: [1, 4, 2, 4, 3].
+    expect(applyJobsEvent(qc, view("epoch-b", 1, { heavy_running: "bundle_build:s1" }))).toBe("reconcile");
+    const sent = nextOrder();
+    applyJobsEvent(qc, view("epoch-b", 4, { heavy_completed: 4, heavy_running: null }));
+    applyJobsEvent(qc, view("epoch-b", 2, { heavy_completed: 2, heavy_running: "bundle_build:s2" }));
+    applyJobsEvent(qc, view("epoch-b", 4, { heavy_completed: 4, heavy_running: "bundle_build:dup4" }));
+    applyJobsEvent(qc, view("epoch-b", 3, { heavy_completed: 3, heavy_running: "bundle_build:s3" }));
+    // Competing superseded epoch with higher counters must be retired and never accepted.
+    applyJobsEvent(qc, view("epoch-sup", 99, { heavy_completed: 99 }));
+    const sentAfterSup = nextOrder();
+
+    // Confirming GET captures `epoch-b` seq 1 -> reconciles to retained highest seq 4 (`heavy_running: null`).
+    const adopted = acceptJobsHttpRead(qc, sentAfterSup, view("epoch-b", 1, { heavy_running: "bundle_build:s1" }));
+    qc.setQueryData(qk.jobs, adopted);
+    expect(adopted.snapshot_epoch).toBe("epoch-b");
+    expect(adopted.snapshot_seq).toBe(4);
+    expect(adopted.heavy_running).toBeNull();
+    expect(adopted.heavy_completed).toBe(4);
+    expect(applyJobsEvent(qc, view("epoch-sup", 100, { heavy_completed: 100 }))).toBe("skipped");
+
+    // When confirming GET has a HIGHER seq than buffered pending frames (seq 5 > buffered seq 3),
+    // GET wins. Also verify > 16 distinct foreign epochs remain bounded.
+    for (let i = 0; i < 20; i++) {
+      applyJobsEvent(qc, view(`epoch-noise-${i}`, 10 + i));
+    }
+    expect(applyJobsEvent(qc, view("epoch-c", 3, { heavy_completed: 3, heavy_running: "bundle_build:c3" }))).toBe("reconcile");
+    const sentC = nextOrder();
+    const adoptedC = acceptJobsHttpRead(qc, sentC, view("epoch-c", 5, { heavy_completed: 5, heavy_running: null }));
+    qc.setQueryData(qk.jobs, adoptedC);
+    expect(adoptedC.snapshot_epoch).toBe("epoch-c");
+    expect(adoptedC.snapshot_seq).toBe(5);
+    expect(adoptedC.heavy_running).toBeNull();
+    // Stale read `sent` from before `epoch-c` was observed cannot roll back or retire `epoch-c`.
+    expect(acceptJobsHttpRead(qc, sent, view("epoch-b", 9))).toEqual(adoptedC);
+    qc.clear();
+  });
+
+  it("keeps live replacement epoch progressing on routed StatusPage when late GET /identity triggers resync(qc, true) after GET /jobs learned it", async () => {
+    let dataset = "d-1111111111111111";
+    let jobsReply = view("epoch-old", 10, { heavy_completed: 10, heavy_running: null });
+    let holdIdentity = false;
+    let holdJobs = false;
+    let jobsRequests = 0;
+    const identityGates: Array<() => void> = [];
+    const jobsGates: Array<() => void> = [];
+    const { fetchMock, fixtures } = mockApi([
+      { method: "GET", path: "/identity", body: () => ({ ...(fixtures["/identity"] as Record<string, unknown>), dataset }) },
+      { method: "GET", path: "/jobs", body: () => jobsReply },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "GET" && path.endsWith("/identity")) {
+        const resp = await fetchMock(req);
+        if (holdIdentity) {
+          holdIdentity = false;
+          await new Promise<void>((r) => identityGates.push(r));
+        }
+        return resp;
+      }
+      if (req.method === "GET" && path.endsWith("/jobs")) {
+        jobsRequests += 1;
+        const resp = await fetchMock(req);
+        if (holdJobs) {
+          holdJobs = false;
+          await new Promise<void>((r) => jobsGates.push(r));
+        }
+        return resp;
+      }
+      return fetchMock(req);
+    });
+    try {
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-old"), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+
+      // Core recovers to new dataset `d-2222...` and new scheduler epoch `epoch-new`.
+      // On reconnect, hold GET /identity so GET /jobs #1 lands FIRST with `epoch-new` seq 1.
+      dataset = "d-2222222222222222";
+      jobsReply = view("epoch-new", 1, { heavy_completed: 0, heavy_running: "bundle_build:post-1" });
+      holdIdentity = true;
+
+      await reconnect();
+      await waitFor(() => expect(identityGates).toHaveLength(1), T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new"), T);
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(1);
+      expect(within(figures).getByText("bundle_build:post-1")).toBeInTheDocument();
+
+      // Now prepare GET /jobs #2 (triggered by `resync(qc, true)` when late GET /identity lands):
+      // release late GET /identity -> recovery banner shows AND GET /jobs #2 starts with `seq 2`.
+      jobsReply = view("epoch-new", 2, { heavy_completed: 1, heavy_running: null });
+      holdJobs = true;
+      await act(async () => {
+        identityGates.shift()?.();
+      });
+      await screen.findByText(/This instance was recovered from a backup/, undefined, T);
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+
+      // Release GET /jobs #2 (`epoch-new`, seq 2): MUST NOT stay stuck at seq 1!
+      await act(async () => {
+        jobsGates.shift()?.();
+      });
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2), T);
+      await waitFor(() => expect(queryClient.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      expect(within(figures).getByText("None")).toBeInTheDocument();
+      const readsAfterResync = jobsRequests;
+
+      // WS frame 3 in `epoch-new` MUST progress immediately (0 extra reads), while late
+      // `epoch-old` frame is skipped (0 extra reads).
+      act(() => {
+        socket().emit(job("bundle_build", "pre-recover-late", "end", { ...view("epoch-old", 501, { heavy_completed: 99 }) }));
+        socket().emit(job("bundle_build", "post-3", "start", { ...view("epoch-new", 3, { heavy_completed: 1, heavy_running: "bundle_build:post-3" }) }));
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(3);
+      expect(within(figures).getByText("bundle_build:post-3")).toBeInTheDocument();
+      expect(jobsRequests).toBe(readsAfterResync);
+
+      // Also verify a second recovery (`d-3333...`) where GET /jobs #2 captures seq 1 while WS
+      // frame 2 arrives during GET /jobs #2: lands at seq 2 without reverting.
+      dataset = "d-3333333333333333";
+      jobsReply = view("epoch-third", 1, { heavy_completed: 0, heavy_running: "bundle_build:third-1" });
+      holdIdentity = true;
+      await reconnect();
+      await waitFor(() => expect(identityGates).toHaveLength(1), T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-third"), T);
+
+      holdJobs = true;
+      await act(async () => {
+        identityGates.shift()?.();
+      });
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+      // Frame 2 (`epoch-third`, seq 2 ended) arrives while GET /jobs #2 (carrying seq 1) is in flight.
+      act(() => {
+        socket().emit(
+          job("bundle_build", "third-1", "end", {
+            outcome: "ok",
+            ms: 200,
+            ...view("epoch-third", 2, { heavy_completed: 1, heavy_running: null }),
+          }),
+        );
+      });
+      await act(async () => {
+        jobsGates.shift()?.();
+      });
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2), T);
+      await waitFor(() => expect(queryClient.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.heavy_running).toBeNull();
+      expect(within(figures).getByText("None")).toBeInTheDocument();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("fences pre-replacement and pre-reconnect GET /jobs reads on routed StatusPage when GET /identity arrives first or reconnect interrupts a slow read", async () => {
+    let dataset = "d-aaaa111111111111";
+    let jobsReply = view("epoch-old", 10, { heavy_completed: 10, heavy_running: null });
+    let holdIdentity = false;
+    let holdJobsCount = 0;
+    let jobsRequests = 0;
+    const identityGates: Array<() => void> = [];
+    const jobsGates: Array<() => void> = [];
+    const { fetchMock, fixtures } = mockApi([
+      { method: "GET", path: "/identity", body: () => ({ ...(fixtures["/identity"] as Record<string, unknown>), dataset }) },
+      { method: "GET", path: "/jobs", body: () => jobsReply },
+    ]);
+    vi.stubGlobal("fetch", async (req: Request) => {
+      const path = new URL(req.url).pathname;
+      if (req.method === "GET" && path.endsWith("/identity")) {
+        const resp = await fetchMock(req);
+        if (holdIdentity) {
+          holdIdentity = false;
+          await new Promise<void>((r) => identityGates.push(r));
+        }
+        return resp;
+      }
+      if (req.method === "GET" && path.endsWith("/jobs")) {
+        jobsRequests += 1;
+        // Capture current `jobsReply` before awaiting the hold gate (simulating a pre-replacement
+        // response already generated by the previous core instance that ignores AbortSignal).
+        const resp = await fetchMock(req);
+        if (holdJobsCount > 0) {
+          holdJobsCount -= 1;
+          await new Promise<void>((r) => jobsGates.push(r));
+        }
+        return resp;
+      }
+      return fetchMock(req);
+    });
+    try {
+      const { queryClient } = renderApp("/system");
+      const figures = await screen.findByRole("group", { name: "Job queues now" }, T);
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-old"), T);
+      openSocket();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0), T);
+
+      // 1. Response order B: on reconnect, GET /jobs #1 captured stale previous-instance
+      //    `epoch-old` seq 15 and stays in flight while GET /identity lands FIRST with new dataset
+      //    `d-bbbb...`, triggering `resync(qc, true)` and starting GET /jobs #2 (`epoch-new` seq 1).
+      dataset = "d-bbbb222222222222";
+      jobsReply = view("epoch-old", 15, { heavy_completed: 15, heavy_running: "bundle_build:prev-inst" });
+      holdIdentity = true;
+      holdJobsCount = 2;
+      await reconnect();
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+      await waitFor(() => expect(identityGates).toHaveLength(1), T);
+
+      // Switch `/jobs` to the recovered instance `epoch-new` seq 1, then release GET /identity FIRST.
+      jobsReply = view("epoch-new", 1, { heavy_completed: 0, heavy_running: "bundle_build:fresh-1" });
+      await act(async () => {
+        identityGates.shift()?.();
+      });
+      await screen.findByText(/This instance was recovered from a backup/, undefined, T);
+      await waitFor(() => expect(jobsGates).toHaveLength(2), T);
+
+      // Release cancelled pre-replacement GET #1 (`epoch-old` seq 15) and emit a late `epoch-old`
+      // WS frame while GET #2 (`epoch-new` seq 1) is in flight -> neither overwrites cache.
+      await act(async () => {
+        jobsGates.shift()?.();
+        socket().emit(job("bundle_build", "old-16", "end", { ...view("epoch-old", 16, { heavy_completed: 16 }) }));
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(10);
+
+      // Release GET #2 (`epoch-new` seq 1) -> adopts `epoch-new` and definitively retires `epoch-old`.
+      await act(async () => {
+        jobsGates.shift()?.();
+      });
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new"), T);
+      await waitFor(() => expect(queryClient.getQueryState(qk.jobs)?.fetchStatus).toBe("idle"), T);
+      expect(within(figures).getByText("bundle_build:fresh-1")).toBeInTheDocument();
+
+      const readsAfterNew = jobsRequests;
+      // Late `epoch-old` frame is skipped (0 reads); live `epoch-new` frame 2 progresses (0 reads).
+      act(() => {
+        socket().emit(job("bundle_build", "old-17", "end", { ...view("epoch-old", 17, { heavy_completed: 17 }) }));
+        socket().emit(job("bundle_build", "fresh-1", "end", { outcome: "ok", ms: 100, ...view("epoch-new", 2, { heavy_completed: 1, heavy_running: null }) }));
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_epoch).toBe("epoch-new");
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(2);
+      expect(within(figures).getByText("None")).toBeInTheDocument();
+      expect(jobsRequests).toBe(readsAfterNew);
+
+      // 2. Normal reconnect fence (`resync(qc)` without replacement): a slow pre-reconnect GET
+      //    resolving late after reconnect cannot roll back or corrupt post-reconnect state.
+      jobsReply = view("epoch-new", 2, { heavy_completed: 1, heavy_running: "bundle_build:pre-reconn" });
+      holdJobsCount = 1;
+      const slowPoll = queryClient.refetchQueries({ queryKey: qk.jobs, exact: true });
+      await waitFor(() => expect(jobsGates).toHaveLength(1), T);
+
+      jobsReply = view("epoch-new", 5, { heavy_completed: 2, heavy_running: null });
+      await reconnect();
+      await waitFor(() => expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(5), T);
+
+      // Release the pre-reconnect slow GET (`seq 2`, non-aborting fetch): fenced and ignored!
+      await act(async () => {
+        jobsGates.shift()?.();
+        await slowPoll.catch(() => {});
+      });
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.snapshot_seq).toBe(5);
+      expect(queryClient.getQueryData<JobsView>(qk.jobs)?.heavy_completed).toBe(2);
+      expect(within(figures).getByText("None")).toBeInTheDocument();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
 });

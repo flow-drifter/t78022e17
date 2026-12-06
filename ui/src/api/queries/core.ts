@@ -262,6 +262,7 @@ export function useJobs(refetchInterval?: number) {
       const readAt = beginJobsHttpRead(qc);
       try {
         const data = await unwrap(client.GET("/api/ui/v1/jobs", { signal }));
+        if (signal.aborted) return data;
         return acceptJobsHttpRead(qc, readAt, data);
       } finally {
         endJobsHttpRead(qc, readAt);

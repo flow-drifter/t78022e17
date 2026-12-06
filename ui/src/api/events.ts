@@ -12,7 +12,7 @@ import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
-import { applyJobsEvent, retireCurrentJobsEpoch } from "./jobs-order";
+import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement } from "./jobs-order";
 
 /**
  * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's
@@ -98,6 +98,7 @@ export function parseEvent(raw: unknown): UiEvent | null {
  * one keeps its earlier state, marked stale.
  */
 export function invalidateAll(qc: QueryClient) {
+  advanceJobsResyncFence(qc);
   const notManualFile = (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.manualFile("")[0];
   void qc.cancelQueries({ predicate: notManualFile }, { silent: true });
   void qc.invalidateQueries({ predicate: notManualFile });
@@ -157,9 +158,9 @@ export function invalidateFresh(qc: QueryClient, filters: QueryFilters | QueryFi
  * file again (manual-line.ts `replaced`).
  */
 export function resync(qc: QueryClient, replaced = false) {
+  if (replaced) prepareJobsReplacement(qc);
   invalidateAll(qc);
   if (replaced) {
-    retireCurrentJobsEpoch(qc);
     qc.removeQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive" });
     qc.removeQueries({ queryKey: qk.jobs, exact: true, type: "inactive" });
   }
