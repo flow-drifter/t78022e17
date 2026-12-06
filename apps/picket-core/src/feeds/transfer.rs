@@ -1260,16 +1260,12 @@ pub async fn import(
         ImportBody::File => manual::file_body_cap(max),
     };
     let gzip = manual::gzip_of(encoding)?;
-    // The target, checked before the body is read, with the source generation it has now: a
-    // provider-feed merge is accepted only if the feed is still that one (feeds.md §4).
+    // The target, checked before the body is read, with the source generation it has in the
+    // same read (`manual::accept`): the import is stored only into that feed (feeds.md §4).
     let mut source_gen: Option<i64> = None;
     let existing: Option<FeedDef> = match &target {
         Target::Existing { feed, replace, .. } => {
-            let def = state
-                .feeds
-                .def_or_reload(state, feed)
-                .await
-                .ok_or_else(|| SaveError::NotFound(feed.clone()))?;
+            let (def, accepted) = manual::accept(state, feed).await?;
             if !def.is_manual() && *replace {
                 return Err(invalid(
                     "replacing a provider feed's entries is refused: its next download would undo it; merge instead",
@@ -1278,11 +1274,7 @@ pub async fn import(
             if let Target::Existing { settings, .. } = &target {
                 existing_query(&def, settings)?;
             }
-            let f = feed.clone();
-            source_gen = state
-                .db
-                .read(move |c| Ok::<_, anyhow::Error>(super::store::source_gen(c, &f)?))
-                .await?;
+            source_gen = accepted;
             Some(def)
         }
         Target::NewManual { id: Some(id), .. } => {
@@ -1340,9 +1332,19 @@ pub async fn import(
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
-            state
+            // The feed this import created is the one it may store its file into: its source
+            // generation is read in the transaction that creates it, so a deletion and
+            // re-creation with its id before the file is stored refuses the import
+            // (`manual::still_current`).
+            let (_, source_gen) = state
                 .config
-                .apply(EntityKind::Feed, Op::Create(body), actor.clone(), None)
+                .apply_reading(
+                    EntityKind::Feed,
+                    actor.clone(),
+                    crate::config::SaveOpts::default(),
+                    move |_| Ok(Op::Create(body)),
+                    |tx, out| Ok(super::store::source_gen(tx, &out.id)?),
+                )
                 .await
                 .map_err(|e| match e {
                     crate::error::CoreError::Conflict(m) => SaveError::Conflict { current: m },
@@ -1351,14 +1353,15 @@ pub async fn import(
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
-            // The feed just created, with no file yet: its publication is refused if it was
-            // deleted (and created again) or saved meanwhile (`manual::still_current`).
-            let i2 = id.clone();
+            #[cfg(feature = "testkit")]
+            state
+                .feeds
+                .sqs
+                .checkpoint(super::sqs::PausePoint::ImportCreatedFeed)
+                .await;
+            // Created without a file: one saved meanwhile refuses the import too.
             let base = manual::Base {
-                source_gen: state
-                    .db
-                    .read(move |c| Ok::<_, anyhow::Error>(super::store::source_gen(c, &i2)?))
-                    .await?,
+                source_gen,
                 blob: None,
             };
             state.feeds.reload(state).await;

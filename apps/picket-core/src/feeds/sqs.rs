@@ -104,6 +104,8 @@ pub enum PausePoint {
     /// schedule's.
     AfterProviderCommit,
     BeforeGithubDiscoveryRoute,
+    /// An import into a new manual feed has created the feed and not yet stored its file.
+    ImportCreatedFeed,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,

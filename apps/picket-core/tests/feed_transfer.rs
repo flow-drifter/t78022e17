@@ -9,6 +9,8 @@ use crate::common::FileSave;
 use common::feeds::{create_feed, ui, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
+use picket_core::config::model::FeedFormat;
+use picket_core::feeds::sqs::PausePoint;
 use picket_core::modules::download::testkit::{Reply, Seen, TestServer};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -111,6 +113,149 @@ async fn import_as(c: &Core, path: &str, content_type: &str, body: Vec<u8>) -> (
         .unwrap();
     let st = r.status();
     (st, r.json().await.unwrap_or(Value::Null))
+}
+
+/// `SELECT count(*)` of `sql` with one parameter.
+async fn count(c: &Core, sql: &'static str, arg: &str) -> i64 {
+    let a = arg.to_string();
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [a], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+/// #136: an import into a new manual feed stores its file only into the feed it created. The
+/// feed's source generation is read in the transaction that creates it, so a deletion (`404`),
+/// or a deletion and re-creation with its id (`409`), after the feed was created and before its
+/// file is stored refuses the import: the feed created again gets no file, and the import's file
+/// is never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
+    let c = core_with(None).await;
+    let text = b"a.example\n".to_vec();
+    let b3 = blake3::hash(&text).to_hex().to_string();
+    for again in [false, true] {
+        let id = if again { "made-again" } else { "made-gone" };
+        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        let path = format!("/feeds/import?id={id}&format=plain");
+        let write = import(&c, &path, text.clone());
+        let race = async {
+            created.await.unwrap();
+            let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success(), "{id}: {}", r.text().await.unwrap());
+            if again {
+                create_feed(
+                    &c,
+                    json!({"id": id, "name": "Again", "provider": "manual", "format": "plain"}),
+                )
+                .await;
+            }
+            resume.send(()).unwrap();
+        };
+        let ((st, v), ()) = tokio::join!(write, race);
+        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        assert_eq!(st, want, "{id}: {v}");
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
+            0,
+            "{id}"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &b3).await,
+            0,
+            "{id}: the import's file is never registered"
+        );
+        if again {
+            assert_eq!(
+                get(&c, &format!("/feeds/{id}/file")).await.status(),
+                StatusCode::NOT_FOUND,
+                "the feed created again has no file"
+            );
+        }
+    }
+}
+
+/// #136: a write into an existing manual feed is checked against the feed it is stored into:
+/// the definition it is checked against and the source generation it is stored under come from
+/// one read, while the runtime still holds a feed deleted since (its reload is held here, so
+/// the deleted feed's purge waits too). The feed created again with the id in another format
+/// refuses an import of the old format and an append to its MISP list (`422`), and gets no
+/// file; a save to it (in the same format) is stored, the purge still waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_is_checked_against_the_feed_it_is_stored_into() {
+    let c = core_with(None).await;
+    let export = br#"{"picket_feed_export": 1, "feed": {"id": "e", "format": "plain"}, "entries": [{"raw": "a.example"}]}"#;
+    for (id, format) in [("imp", "hosts"), ("app", "misp-warninglist"), ("sav", "plain")] {
+        create_feed(
+            &c,
+            json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
+        )
+        .await;
+        // The runtime keeps the deleted feed: its next reload stops once it read the configuration.
+        let (read, publish) = c.state.feeds.sqs_pause_once(PausePoint::ReloadRead);
+        let r = ui(&c, Method::DELETE, &format!("/feeds/{id}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{id}: {}", r.text().await.unwrap());
+        read.await.unwrap();
+        let r = ui(&c, Method::POST, "/feeds")
+            .json(&json!({"id": id, "name": "New", "format": format}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{id}: {}", r.text().await.unwrap());
+        assert_eq!(
+            c.state.feeds.def(id).map(|d| d.format),
+            Some(FeedFormat::Plain),
+            "{id}: the runtime still holds the deleted feed"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM feed_purges WHERE feed_id = ?1", id).await,
+            1,
+            "{id}: the deleted feed's purge waits"
+        );
+        let saved = format == "plain";
+        let (st, v) = if format == "hosts" {
+            import(&c, &format!("/feeds/{id}/import?mode=merge"), export.to_vec()).await
+        } else {
+            let r = if saved {
+                ui(&c, Method::PUT, &format!("/feeds/{id}/file"))
+                    .header("content-type", "text/plain")
+                    .body("x.example\n")
+            } else {
+                ui(&c, Method::POST, &format!("/feeds/{id}/file/lines")).json(&json!({"lines": ["x.example"]}))
+            }
+            .send()
+            .await
+            .unwrap();
+            (r.status(), r.json().await.unwrap_or(Value::Null))
+        };
+        let want = if saved { StatusCode::OK } else { StatusCode::UNPROCESSABLE_ENTITY };
+        assert_eq!(st, want, "{id}: {v}");
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
+            i64::from(saved),
+            "{id}: only the save gives the feed created again a file"
+        );
+        publish.send(()).unwrap();
+        wait_until("the runtime to load the feed created again", || async {
+            c.state.feeds.def(id).is_some_and(|d| d.name == "New")
+        })
+        .await;
+        if saved {
+            assert_eq!(
+                get_json(&c, &format!("/feeds/{id}/file")).await["content"],
+                "x.example\n"
+            );
+        }
+    }
 }
 
 fn day(s: &str) -> String {
