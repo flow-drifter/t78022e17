@@ -404,18 +404,31 @@ impl Hub {
     /// Only then does the hello take one of the edge's tokens ([`Hub::admit_hello`]), so hellos
     /// of a replaced key never spend the edge's share (README §2, Bounded), and a refused hello
     /// replaces nothing. While the registry is stale ([`Hub::registry_stale`]) its pins vouch for
-    /// nothing: only a key the database `confirmed` during this hello registers.
+    /// nothing: only a key the database confirmed during this hello registers, `confirmed` being
+    /// [`Hub::registry_generation`] from before that read, and only while no refresh (failed or
+    /// not) has run since: a read from before a key change's commit confirms nothing.
     pub fn register(
         &self,
         edge: &str,
         fingerprint: &str,
-        confirmed: bool,
+        confirmed: Option<&RegistryGeneration>,
         addr: SocketAddr,
         boot: &str,
     ) -> Result<SessionHandle, Refused> {
         let mut sessions = self.sessions.lock().map_err(|_| Refused::NotRegistered)?;
-        if !self.pins(edge, fingerprint) || (self.registry_stale() && !confirmed) {
+        if !self.pins(edge, fingerprint) {
             return Err(Refused::NotRegistered);
+        }
+        // The stale mark is set under the sessions lock held here, and moves the refresh count on.
+        if self.registry_stale() {
+            let now = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .refreshes;
+            if confirmed.is_none_or(|g| g.refreshes != now) {
+                return Err(Refused::NotRegistered);
+            }
         }
         if !self.admit_hello(edge) {
             return Err(Refused::TooManyHellos);
@@ -761,13 +774,24 @@ mod tests {
             "read before the failed refresh"
         );
         // Its pins vouch for nothing: a hello that found its key pinned before the mark (and so
-        // asked no database) is refused when it registers after it, before it takes a token;
-        // only a key the database confirmed in this hello registers.
+        // asked no database), or whose database read came before it, is refused when it
+        // registers after it, before it takes a token; only a key the database confirmed since
+        // registers.
         assert_eq!(
-            hub.register("e1", "SHA256:old", false, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
             Some(Refused::NotRegistered)
         );
-        assert!(hub.register("e1", "SHA256:old", true, addr(), "b2").is_ok());
+        assert_eq!(
+            hub.register("e1", "SHA256:old", Some(&before), addr(), "b1")
+                .err(),
+            Some(Refused::NotRegistered),
+            "confirmed by a read from before the mark"
+        );
+        let since = hub.registry_generation();
+        assert!(
+            hub.register("e1", "SHA256:old", Some(&since), addr(), "b2")
+                .is_ok()
+        );
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(!hub.registry_stale());
         assert!(hub.pins("e1", "SHA256:new"));
@@ -780,19 +804,19 @@ mod tests {
         let hub = Hub::new();
         hub.refresh_registry(&edges(&[("e1", "SHA256:old"), ("e2", "SHA256:e2")]))
             .unwrap();
-        let before = hub.register("e1", "SHA256:old", false, addr(), "b1").unwrap();
+        let before = hub.register("e1", "SHA256:old", None, addr(), "b1").unwrap();
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(before.close.is_cancelled());
         assert_eq!(
-            hub.register("e1", "SHA256:old", false, addr(), "b1").err(),
+            hub.register("e1", "SHA256:old", None, addr(), "b1").err(),
             Some(Refused::NotRegistered)
         );
         assert_eq!(
-            hub.register("e2", "SHA256:e2", false, addr(), "b1").err(),
+            hub.register("e2", "SHA256:e2", None, addr(), "b1").err(),
             Some(Refused::NotRegistered),
             "deleted"
         );
-        assert!(hub.register("e1", "SHA256:new", false, addr(), "b2").is_ok());
+        assert!(hub.register("e1", "SHA256:new", None, addr(), "b2").is_ok());
     }
 
     #[test]

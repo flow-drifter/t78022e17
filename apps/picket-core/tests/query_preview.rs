@@ -170,7 +170,7 @@ async fn shared_matcher_and_compiled_edge_policy_agree() {
         .register(
             &edge.id,
             &edge.fingerprint,
-            false,
+            None,
             "127.0.0.1:12345".parse().unwrap(),
             "preview-test",
         )
