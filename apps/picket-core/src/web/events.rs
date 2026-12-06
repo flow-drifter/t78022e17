@@ -201,7 +201,7 @@ enum ReadyOutcome {
     Ready,
     SessionEnded,
     Closed,
-    TimedOut,
+    Aborted,
 }
 
 /// Result of authorizing, enqueuing, and flushing one outbound WebSocket frame.
@@ -210,7 +210,7 @@ enum SendOutcome {
     Sent,
     SessionEnded,
     Closed,
-    TimedOut,
+    Aborted,
 }
 
 /// Drains any pending socket output (such as an automatic pong) and waits for `socket` to be
@@ -243,7 +243,7 @@ where
         });
         tokio::select! {
             biased;
-            _ = ctx.shutdown.cancelled() => return ReadyOutcome::Closed,
+            _ = ctx.shutdown.cancelled() => return ReadyOutcome::Aborted,
             changed = ended.changed() => {
                 if changed.is_err() || !key_current(ctx.sessions, key, &ctx.limits) {
                     return ReadyOutcome::SessionEnded;
@@ -255,7 +255,7 @@ where
                     return ReadyOutcome::SessionEnded;
                 }
             }
-            () = &mut deadline => return ReadyOutcome::TimedOut,
+            () = &mut deadline => return ReadyOutcome::Aborted,
             res = ready => {
                 return match res {
                     Ok(()) => ReadyOutcome::Ready,
@@ -287,7 +287,7 @@ where
     match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut()).await {
         ReadyOutcome::Ready => {}
         ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
-        ReadyOutcome::TimedOut => return SendOutcome::TimedOut,
+        ReadyOutcome::Aborted => return SendOutcome::Aborted,
         ReadyOutcome::Closed => return SendOutcome::Closed,
     }
     let Some(enqueued) = ctx
@@ -303,8 +303,8 @@ where
     let flush = futures_util::future::poll_fn(|cx| Pin::new(&mut *socket).poll_flush(cx));
     tokio::select! {
         biased;
-        _ = ctx.shutdown.cancelled() => SendOutcome::Closed,
-        () = &mut deadline => SendOutcome::TimedOut,
+        _ = ctx.shutdown.cancelled() => SendOutcome::Aborted,
+        () = &mut deadline => SendOutcome::Aborted,
         res = flush => match res {
             Ok(()) => SendOutcome::Sent,
             Err(_) => SendOutcome::Closed,
@@ -403,7 +403,7 @@ async fn pump_stream<S, E, F>(
                     {
                         SendOutcome::Sent => ping.mark_sent(ctx.clock),
                         SendOutcome::SessionEnded => break true,
-                        SendOutcome::TimedOut => return,
+                        SendOutcome::Aborted => return,
                         SendOutcome::Closed => break false,
                     }
                 }
@@ -433,7 +433,7 @@ async fn pump_stream<S, E, F>(
                                 {
                                     SendOutcome::Sent => {}
                                     SendOutcome::SessionEnded => break true,
-                                    SendOutcome::TimedOut => return,
+                                    SendOutcome::Aborted => return,
                                     SendOutcome::Closed => break false,
                                 }
                             }
@@ -451,8 +451,9 @@ async fn pump_stream<S, E, F>(
                                 .await
                                 {
                                     SendOutcome::SessionEnded => break true,
-                                    SendOutcome::TimedOut => return,
-                                    SendOutcome::Sent | SendOutcome::Closed => break false,
+                                    SendOutcome::Aborted => return,
+                                    SendOutcome::Sent => break !key_current(ctx.sessions, &key, &ctx.limits),
+                                    SendOutcome::Closed => break false,
                                 }
                             }
                             Err(RecvError::Closed) => break false,
@@ -461,7 +462,7 @@ async fn pump_stream<S, E, F>(
                 },
             }
         };
-    // A send timeout returns directly above: closing the sink would flush the frame again.
+    // A send interrupted by shutdown or its deadline returns directly above: closing the sink would flush the frame again.
     if session_ended {
         let frame = CloseFrame {
             code: session::WS_SESSION_ENDED,
@@ -1986,6 +1987,61 @@ mod tests {
         ctl.open_post();
         assert_eq!(task.await.unwrap(), SendOutcome::Sent);
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drops_a_pending_flush_and_revocation_during_lag_closes_with_4401() {
+        let clock = std::sync::Arc::new(crate::clock::Clock::new());
+        let sessions = session::Sessions::new(clock.clone());
+        let limits = session::Limits {
+            idle: std::time::Duration::from_secs(3600),
+            lifetime: std::time::Duration::from_secs(7200),
+        };
+        for lagged in [false, true] {
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let (_, auth) = sessions
+                .create(
+                    super::super::auth::Identity::local_admin(),
+                    sessions.generation(),
+                    limits,
+                )
+                .unwrap();
+            let events = crate::state::UiEvents::new();
+            let rx = events.subscribe();
+            let count = if lagged {
+                crate::state::UiEvents::CAPACITY + 1
+            } else {
+                1
+            };
+            for _ in 0..count {
+                events.send("alert", serde_json::Value::Null);
+            }
+            let (sink, ctl) = GateSink::new(true, false);
+            let ctx = AuthCtx {
+                sessions: &sessions,
+                clock: &clock,
+                shutdown: &shutdown,
+                limits: || limits,
+                send_deadline: SEND_DEADLINE,
+            };
+            let pump = pump_stream(&ctx, sink, auth.key, rx);
+            tokio::pin!(pump);
+            assert!(futures_util::poll!(pump.as_mut()).is_pending());
+            assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
+            if lagged {
+                sessions.end(&auth.key);
+                ctl.open_post();
+                assert!(futures_util::poll!(pump.as_mut()).is_ready());
+                let sent = ctl.enqueued.lock().unwrap();
+                assert!(matches!(&sent[0], Message::Text(s) if s.contains("lagged")));
+                assert!(matches!(&sent[1], Message::Close(Some(f)) if f.code == session::WS_SESSION_ENDED));
+            } else {
+                tokio::time::advance(SEND_DEADLINE - std::time::Duration::from_secs(1)).await;
+                shutdown.cancel();
+                assert!(futures_util::poll!(pump.as_mut()).is_ready());
+                assert_eq!(ctl.flushed_len.load(Ordering::Acquire), 0);
+            }
+        }
     }
 
     /// The whole pump drops a stalled frame when the shared send deadline expires.
