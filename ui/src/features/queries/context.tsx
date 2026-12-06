@@ -62,7 +62,7 @@ export function profileChangesSince(changes: ConfigChange[], profile: string, ts
   };
 }
 
-/** Why an entry that names the source gave it no profile, after "names this source and". */
+/** Why a matching entry was passed over during profile selection. */
 function passedWords(x: PassedOver): React.ReactNode {
   if (x.conditionalReason === "mac_entry_only") {
     if (x.why === "no_profile") return "sets no profile.";
@@ -693,9 +693,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                       ? "the default profile does not admit this address without a matching MAC"
                       : now?.defaultPassedOver === "profile_missing"
                         ? "the default profile does not exist"
-                        : now && now.passedOver.length > 0
-                          ? "no client entry that names it gives it a profile, and no default profile is set"
-                          : "no client entry names it, and no default profile is set"}
+                        : "no matching client entry supplies a profile on this path, and no default profile is set"}
                     ), unless the device&apos;s MAC (not held by the record) is now <DescribeMacOverrides overrides={allMacOverrides} appliedProfile={r.profile} />.
                   </>
                 )}
@@ -720,9 +718,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                   ? "The default profile does not admit it."
                   : now?.defaultPassedOver === "profile_missing"
                     ? "The default profile does not exist."
-                    : now && now.passedOver.length > 0
-                      ? "No client entry that names it gives it a profile, and no default profile is set."
-                      : "No client entry names it, and no default profile is set."}
+                    : "No matching client entry supplies a profile, and no default profile is set."}
               </span>
             ),
           ],
@@ -734,11 +730,11 @@ export function WhyProfile({ r }: { r: LogDetail }) {
             <li key={`${x.entry}:${x.why}:${x.conditionalReason ?? ""}`}>
               {x.conditionalReason === "mac_entry_only" ? (
                 <>
-                  <SafeText mono>{x.entry}</SafeText> names this source only if the device carries its MAC, and {passedWords(x)}
+                  <SafeText mono>{x.entry}</SafeText> matches only if the device carries its MAC, and {passedWords(x)}
                 </>
               ) : (
                 <>
-                  <SafeText mono>{x.entry}</SafeText> names this source and {passedWords(x)}
+                  <SafeText mono>{x.entry}</SafeText> {passedWords(x)}
                 </>
               )}
             </li>

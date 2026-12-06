@@ -994,7 +994,7 @@ describe("the record's page", () => {
     const why2 = await panel("Why this profile");
     const now2 = (await within(why2).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(now2).toHaveTextContent(
-      `No profile by source range (no client entry that names it gives it a profile, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
+      `No profile by source range (no matching client entry supplies a profile on this path, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
     );
     expect(now2).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
     expect(why2).not.toHaveTextContent("This differs from the profile applied then.");
@@ -1128,7 +1128,7 @@ describe("the record's page", () => {
     const nowCurrent = (await within(whyCurrent).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(nowCurrent).toHaveTextContent(`listed on another client entry such as mac-owner, giving profile vip through ${record.device}`);
     const passedCurrent = within(whyCurrent).getByRole("list", { name: "Client entries passed over" });
-    expect(passedCurrent).toHaveTextContent(`${record.device} names this source and sets the profile vip, which does not admit this address without a matching MAC.`);
+    expect(passedCurrent).toHaveTextContent(`${record.device} sets the profile vip, which does not admit this address without a matching MAC.`);
     expect(passedCurrent.textContent).not.toContain("which does not admit it.");
     vCurrent.unmount();
 
@@ -1167,7 +1167,7 @@ describe("the record's page", () => {
     const nowSame = (await within(whySame).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(nowSame).toHaveTextContent("default, the default profile");
     const passedSame = within(whySame).getByRole("list", { name: "Client entries passed over" });
-    expect(passedSame).toHaveTextContent(`${record.device} names this source and sets the profile vip, which does not admit this address without a matching MAC.`);
+    expect(passedSame).toHaveTextContent(`${record.device} sets the profile vip, which does not admit this address without a matching MAC.`);
     expect(passedSame.textContent).not.toContain("which does not admit it.");
     expect(nowSame).toHaveTextContent("or through client entry mac-owner if the device's MAC, not held by the record, is listed there");
     vSame.unmount();
@@ -1248,7 +1248,7 @@ describe("the record's page", () => {
     const vBypassCurrent = renderApp(`/queries/${recordId(2)}`);
     const whyBypassCurrent = await panel("Why this profile");
     const passedBypass = await within(whyBypassCurrent).findByRole("list", { name: "Client entries passed over" }, T);
-    expect(passedBypass).toHaveTextContent("broad names this source and sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).");
+    expect(passedBypass).toHaveTextContent("broad sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).");
     expect(passedBypass.textContent).not.toContain("which does not admit it.");
     vBypassCurrent.unmount();
 
@@ -1278,11 +1278,11 @@ describe("the record's page", () => {
       const passedBafc = await within(whyBafc).findByRole("list", { name: "Client entries passed over" }, T);
       if (withOwner) {
         expect(passedBafc).toHaveTextContent(
-          `${record.device} names this source and sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).`,
+          `${record.device} sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).`,
         );
         expect(passedBafc.textContent).not.toContain("which does not admit it.");
       } else {
-        expect(passedBafc).toHaveTextContent(`${record.device} names this source and sets the profile reject, which does not admit it.`);
+        expect(passedBafc).toHaveTextContent(`${record.device} sets the profile reject, which does not admit it.`);
       }
       vBafc.unmount();
     }
@@ -1488,8 +1488,8 @@ describe("the record's page", () => {
     expect(nowMac).toHaveTextContent(/no matching client entry supplies a profile on this path/);
     expect(nowMac).not.toHaveTextContent(/otherwise no client entry names it/);
     const passedMac = within(whyMac).getByRole("list", { name: "Client entries passed over" });
-    expect(passedMac).toHaveTextContent(`${record.device} names this source only if the device carries its MAC, and sets no profile.`);
-    expect(passedMac.textContent).not.toContain(`${record.device} names this source and sets no profile.`);
+    expect(passedMac).toHaveTextContent(`${record.device} matches only if the device carries its MAC, and sets no profile.`);
+    expect(passedMac.textContent).not.toContain(`${record.device} sets no profile.`);
     vMacOnly.unmount();
 
     // 2) Range-matching client with no profile (and no other MAC owner): unconditionally names the source.
@@ -1498,7 +1498,7 @@ describe("the record's page", () => {
     const whyRange = await panel("Why this profile");
     const nowRange = (await within(whyRange).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(nowRange).toHaveTextContent(/no matching client entry supplies a profile on this path/);
-    expect(within(whyRange).getByRole("list", { name: "Client entries passed over" })).toHaveTextContent(`${record.device} names this source and sets no profile.`);
+    expect(within(whyRange).getByRole("list", { name: "Client entries passed over" })).toHaveTextContent(`${record.device} sets no profile.`);
   });
 
   it("a different profile now is said as a difference with its possible causes, not as a change", async () => {
@@ -1512,16 +1512,18 @@ describe("the record's page", () => {
     expect(within(why).getByText(/no client entry has that name now/)).toBeInTheDocument();
   });
 
-  it("allows a current MAC owner to name a source whose former client was removed", async () => {
-    mockApi([{ method: "GET", path: "/clients", body: page([
+  it.each([true, false])("allows a current MAC owner to name a source whose former client was removed (default set: %s)", async (hasDefault) => {
+    const settings = fixtures["/settings"];
+    mockApi([{ method: "GET", path: "/settings", body: hasDefault ? settings : { ...settings, settings: { ...settings.settings, default_profile: null } } },
+      { method: "GET", path: "/clients", body: page([
       { name: "first-owner", position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: null },
       { name: "second-owner", position: 1, macs: ["aa:bb:cc:dd:ee:03"], source_ips: [], tags: [], profile: null },
     ]) }]);
     renderApp(`/queries/${recordId(2)}`);
     const why = await panel("Why this profile");
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
-    expect(now).toHaveTextContent("the default profile");
-    expect(now).not.toHaveTextContent("no client entry names this source");
+    expect(now).toHaveTextContent(hasDefault ? "the default profile" : "the edge refuses queries");
+    expect(now).not.toHaveTextContent(/no client entry names (it|this source)/i);
   });
 
   it("explains a profile difference using the MAC recorded for the query", async () => {
@@ -1777,8 +1779,8 @@ describe("the record's page", () => {
         expect(nowRef).toHaveTextContent("listed on another client entry such as other1 (profile prof-r).");
       }
       const passed = within(whyRef).getByRole("list", { name: "Client entries passed over" });
-      expect(passed).toHaveTextContent("narrow names this source and sets the profile prof-x, which does not admit this address without a matching MAC.");
-      expect(passed).toHaveTextContent(`broad names this source and sets the profile ${record.profile}, which does not admit this address without a matching MAC.`);
+      expect(passed).toHaveTextContent("narrow sets the profile prof-x, which does not admit this address without a matching MAC.");
+      expect(passed).toHaveTextContent(`broad sets the profile ${record.profile}, which does not admit this address without a matching MAC.`);
       expect(whyRef).not.toHaveTextContent("This differs from the profile applied then.");
       vRef.unmount();
     }
