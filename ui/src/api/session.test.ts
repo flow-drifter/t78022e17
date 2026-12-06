@@ -855,3 +855,40 @@ describe("a page a 401 signed out", () => {
     }
   });
 });
+
+describe("telling listeners and waiting for idle", () => {
+  it("the listeners attached when a view is told each hear it once, whatever they attach or detach meanwhile", async () => {
+    const heard: string[] = [];
+    let offSecond = () => {};
+    session.onConfirmedView(() => {
+      heard.push("first");
+      offSecond();
+      session.onConfirmedView(() => heard.push("third"));
+    });
+    offSecond = session.onConfirmedView(() => heard.push("second"));
+    await session.confirm();
+    expect(heard).toEqual(["first", "second"]);
+    heard.length = 0;
+    offSecond = () => {};
+    await session.confirm();
+    expect(heard.slice(0, 2)).toEqual(["first", "third"]);
+  });
+
+  it("idle waits for a cookie change and for the check it lets go, without spinning", async () => {
+    let finishCheck!: () => void;
+    session.setConfirmer(() => new Promise<Confirmation>((resolve) => (finishCheck = () => resolve({ view: A }))));
+    const change = renewal();
+    // Held behind the change: a check once it settles.
+    noteUnauthenticated("session_expired", session.mark());
+    let idleDone = false;
+    const waiting = session.idle().then(() => (idleDone = true));
+    change.fail();
+    await change.done;
+    await vi.waitFor(() => expect(finishCheck).toBeDefined());
+    expect(idleDone).toBe(false);
+    finishCheck();
+    await waiting;
+    expect(idleDone).toBe(true);
+    expect(session.get()).toBe("ok");
+  });
+});

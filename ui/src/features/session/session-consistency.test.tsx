@@ -437,7 +437,7 @@ describe("a sign-out warning is about one session", () => {
     // shared jar now holds B, so the check is answered for B.
     tabs.otherTabChangesThePassword();
     act(() => socket().onclose?.({ code: 4401 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
     expect(gets(calls, "/session").at(-1)!.query.get("activity")).toBe("false");
     // Signed in (with B), and nothing of the warning about A.
     await waitFor(() => expect(unconfirmed()).toBeNull(), T);
@@ -475,14 +475,14 @@ describe("a sign-out warning is about one session", () => {
     let opened = FakeWebSocket.instances.length;
     const reads = gets(calls, "/session").length;
     act(() => socket().onclose?.({ code: 1006 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
     expect(gets(calls, "/session")).toHaveLength(reads + 1);
     expect(unconfirmed()).not.toBeNull();
     // Offline: no answer is no evidence of another session.
     online = false;
     opened = FakeWebSocket.instances.length;
     act(() => socket().onclose?.({ code: 1006 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
     expect(gets(calls, "/session")).toHaveLength(reads + 2);
     expect(unconfirmed()).not.toBeNull();
     online = true;
@@ -571,7 +571,7 @@ describe("a sign-out warning is about one session", () => {
       const opened = FakeWebSocket.instances.length;
       tabs.otherTabChangesThePassword();
       act(() => socket().onclose?.({ code: 4401 }));
-      await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
       // Closing, not yet gone.
       await waitFor(() => expect(unconfirmed()?.getAttribute("data-state")).toBe("closed"), T);
       expect(retry.isConnected).toBe(true);
@@ -615,7 +615,7 @@ describe("one replacement, seen once", () => {
     const opened = FakeWebSocket.instances.length;
     jar.cookie = "B";
     act(() => socket().onclose?.({ code: 4401 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
     await act(async () => identity.answer(expired()));
     await new Promise((r) => setTimeout(r, 300));
     expect(signInDialog()).toBeNull();
@@ -694,7 +694,7 @@ describe("one replacement, seen once", () => {
     online = true;
     const first = FakeWebSocket.instances.length;
     act(() => socket().onclose?.({ code: 1006 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
     act(() => socket().open());
     expect(await screen.findByRole("button", { name: "Sign out" }, T)).toBeVisible();
     // A read sent before that check, answered 401 only now, is older news.
@@ -1325,7 +1325,7 @@ describe("a startup with core out of reach", () => {
     expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
     // Core is back: identity is read on its retry, and the next socket connects.
     online = true;
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
     act(() => socket().open());
     expect(await screen.findByRole("status", { name: /Connected/ }, T)).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Sign out" }, T)).toBeVisible();
@@ -1362,7 +1362,7 @@ describe("a startup with core out of reach", () => {
     await waitFor(() => expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(1), T);
     // Core is back; the next socket connects while the startup read is still out.
     online = true;
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
     act(() => socket().open());
     expect(await screen.findByRole("status", { name: /Connected/ }, T)).toBeInTheDocument();
     await new Promise((r) => setTimeout(r, 200));
@@ -1433,7 +1433,7 @@ describe("shells mounted in one page", () => {
       act(() => olderSocket.onclose?.({ code: 1006 }));
       await waitFor(() => expect(checks(calls)).toBe(before + 1), T);
       // Its reconnect: a socket the older shell opens.
-      await waitFor(() => expect(FakeWebSocket.instances.length).toBe(sockets + 1), T);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(sockets + 1), T);
       act(() => socket().onclose?.({ code: 1006 }));
       await waitFor(() => expect(checks(calls)).toBe(before + 2), T);
     } else {
@@ -1604,7 +1604,7 @@ describe("a password change made here", () => {
     act(() => answer());
     expect(await within(form).findByText("Password changed. Every other browser was signed out; this one has a new sign-in.", undefined, T)).toBeInTheDocument();
     // The socket asked about the session only with the new cookie, and connected again.
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
     expect(order[0]).toBe("password changed");
     expect(order).toContain("GET /session");
     // The page's own reads of the session still count as activity; the socket's check doesn't.
@@ -1632,7 +1632,7 @@ describe("a refused reconnect", () => {
     expect(gets(calls, "/session").at(-1)!.query.get("activity")).toBe("false");
     // No reconnect while signed out.
     await new Promise((r) => setTimeout(r, 1500));
-    expect(FakeWebSocket.instances.length).toBe(before);
+    expect(FakeWebSocket.instances).toHaveLength(before);
   });
 
   it("an upgrade refused after a plain close is checked too", async () => {
@@ -1645,7 +1645,7 @@ describe("a refused reconnect", () => {
     const reads = gets(calls, "/session").length;
     // A close with a frame (core going away): reconnects without asking.
     act(() => socket().onclose?.({ code: 1001 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
     expect(gets(calls, "/session")).toHaveLength(reads);
     // The session ended meanwhile; core refuses the new socket's upgrade (401), which the browser
     // shows only as an abnormal close of a socket that never opened.
@@ -1676,11 +1676,11 @@ describe("a refused reconnect", () => {
     const first = FakeWebSocket.instances.length;
     const reads = gets(calls, "/session").length;
     act(() => socket().onclose?.({ code: 1006 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 1), T);
     // The next attempt fails too, never having opened: asked again, still no answer, still retrying.
     act(() => socket().onclose?.({ code: 1006 }));
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 2), T);
-    expect(gets(calls, "/session").length).toBe(reads + 2);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(first + 2), T);
+    expect(gets(calls, "/session")).toHaveLength(reads + 2);
     expect(screen.queryByRole("dialog")).toBeNull();
     // Back online, the socket opens.
     online = true;

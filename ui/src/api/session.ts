@@ -318,6 +318,64 @@ function settle() {
 /** Returned by `changeCookie` for a change whose `when` no longer held when its turn came: nothing was sent. */
 export const SKIPPED: unique symbol = Symbol("skipped");
 
+/**
+ * Waits for an owner's next check to be due: its paced turn, then no cookie change out. "stale"
+ * when its owner was retired or the session reset first (each wait ends at once then, and
+ * unsubscribes as it ends); "idle" when nothing is left to decide (signed out, and no lock wants
+ * its check); "send" otherwise.
+ */
+async function turnOf(mine: Owner, stale: () => boolean): Promise<"send" | "stale" | "idle"> {
+  await paced(mine);
+  if (stale() || (await settledUnlessRetired(mine)) || stale()) return "stale";
+  return state !== "ok" && !lockCheckWanted ? "idle" : "send";
+}
+
+/** Sends one check for `mine`: it covers every ask so far, and one that comes after it is sent needs another round. */
+async function sendCheck(mine: Owner): Promise<{ mark: SessionMark; answer: Confirmation | typeof RETIRED }> {
+  confirmAgain = false;
+  lockCheckWanted = false;
+  const mark = session.mark();
+  const asked = (async () => mine.ask())().catch((): Confirmation => null);
+  return { mark, answer: await unlessRetired(mine, asked) };
+}
+
+/** Acts on the answer to a check of a current owner, sent with `mark`, and says how it came out. */
+function judge(mine: Owner, mark: SessionMark, answer: Confirmation): Confirmed {
+  checked(mine);
+  if (answer === null) return "unknown";
+  if ("ended" in answer) {
+    if (decisive(mark)) {
+      apply(answer.ended);
+      return "ended";
+    }
+    // A change made meanwhile: what it ended is unclear; ask again after it.
+    confirmAgain = askedAgain() || mark.seq >= cookieFrom;
+    return "unknown";
+  }
+  if (!noteSessionView(answer.view, mark)) return "unknown";
+  tellViewed(mine);
+  return "ok";
+}
+
+/**
+ * Tells `mine`'s listeners the view the page holds now. The listeners attached when it begins are
+ * each told once, even if one of them detaches another or attaches a new one meanwhile (a new one
+ * hears the next view). A listener that asks again (re-entering `confirm`) gets another round; one
+ * that fails doesn't stop the others or the run.
+ */
+function tellViewed(mine: Owner) {
+  const view = current;
+  if (!view) return;
+  const attached = [...mine.views];
+  for (const fn of attached) {
+    try {
+      fn(view);
+    } catch (e) {
+      console.error(e);
+    }
+  }
+}
+
 export const session = {
   get: (): SessionState => state,
   subscribe(fn: () => void): () => void {
@@ -410,7 +468,9 @@ export const session = {
   onConfirmedView(fn: (view: SessionView) => void): () => void {
     const views = ownerFor?.views;
     views?.add(fn);
-    return () => void views?.delete(fn);
+    return () => {
+      views?.delete(fn);
+    };
   },
   /**
    * Asks core about the session once no cookie change is out, and acts on its answer: a view is
@@ -449,49 +509,12 @@ export const session = {
       let outcome: Confirmed = "unknown";
       try {
         for (;;) {
-          // Each wait ends at once if the owner is retired, and unsubscribes when it ends.
-          await paced(mine);
-          if (stale()) return finish("unknown");
-          if (await settledUnlessRetired(mine)) return finish("unknown");
-          if (stale()) return finish("unknown");
-          // Signed out, nothing is left to decide, unless a lock wants its check.
-          if (state !== "ok" && !lockCheckWanted) return finish(outcome);
-          // This check covers every ask so far; one that comes after it is sent needs another round.
-          confirmAgain = false;
-          lockCheckWanted = false;
-          const mark = session.mark();
-          const asked = (async () => mine.ask())().catch((): Confirmation => null);
-          const answer = await unlessRetired(mine, asked);
-          // A retired owner's answer changes nothing, its pacing included; nor does its read wait.
+          const turn = await turnOf(mine, stale);
+          if (turn !== "send") return finish(turn === "stale" ? "unknown" : outcome);
+          const { mark, answer } = await sendCheck(mine);
+          // A retired owner's answer changes nothing, its pacing included.
           if (answer === RETIRED || stale()) return finish("unknown");
-          checked(mine);
-          if (answer === null) {
-            outcome = "unknown";
-          } else if ("ended" in answer) {
-            if (decisive(mark)) {
-              apply(answer.ended);
-              outcome = "ended";
-            } else {
-              // A change made meanwhile: what it ended is unclear; ask again after it.
-              confirmAgain = askedAgain() || mark.seq >= cookieFrom;
-              outcome = "unknown";
-            }
-          } else if (noteSessionView(answer.view, mark)) {
-            const view = current;
-            // A listener that asks again (re-entering `confirm`) gets another round; one that
-            // fails doesn't stop the others or the run.
-            if (view)
-              for (const fn of [...mine.views]) {
-                try {
-                  fn(view);
-                } catch (e) {
-                  console.error(e);
-                }
-              }
-            outcome = "ok";
-          } else {
-            outcome = "unknown";
-          }
+          outcome = judge(mine, mark, answer);
           if (!askedAgain()) return finish(outcome);
         }
       } finally {
@@ -510,12 +533,15 @@ export const session = {
   pendingWaits(): { retire: number; settled: number } {
     return { retire: owner?.onRetire.size ?? 0, settled: settledWaiters.size };
   },
-  /** Resolves once no cookie change and no check of the session is out (tests). */
+  /**
+   * Resolves once no cookie change and no check of the session is out (tests). Either may start
+   * the other while it is waited for (a settled change lets a check go; a check may queue a round
+   * after a change), so once both have settled it looks again; each step waits on work actually out.
+   */
   async idle(): Promise<void> {
-    while (changing > 0 || confirming) {
-      await session.settled();
-      await confirming?.catch(() => undefined);
-    }
+    if (changing === 0 && !confirming) return;
+    await Promise.all([session.settled(), confirming?.catch(() => undefined)]);
+    return session.idle();
   },
   /** Tests: signed in, no cookie change queued, nothing known, no confirmer. */
   reset() {
