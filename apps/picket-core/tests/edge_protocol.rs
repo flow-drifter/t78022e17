@@ -2860,7 +2860,7 @@ async fn csr_windows_stay_bounded_through_registration_churn() {
 /// hook does, with the CSR limiter it retires windows from.
 struct Fleet {
     db: rusqlite::Connection,
-    hub: picket_core::edges::hub::Hub,
+    hub: std::sync::Arc<picket_core::edges::hub::Hub>,
     csr: picket_core::edge_api::api::CsrLimiter,
 }
 
@@ -2869,10 +2869,11 @@ impl Fleet {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE edges (id TEXT PRIMARY KEY, name TEXT, key_sha256 TEXT UNIQUE)")
             .unwrap();
+        let hub = std::sync::Arc::new(picket_core::edges::hub::Hub::new());
         Self {
             db,
-            hub: picket_core::edges::hub::Hub::new(),
-            csr: Default::default(),
+            hub: hub.clone(),
+            csr: picket_core::edge_api::api::CsrLimiter::new(hub),
         }
     }
 
@@ -2886,15 +2887,9 @@ impl Fleet {
         picket_core::edges::follow_registry(&self.hub, &self.csr, &self.db).unwrap();
     }
 
-    /// One CSR of `edge` with `key` that began under `incarnation`, its admission reading `now`.
-    fn take(
-        &self,
-        edge: &str,
-        key: &str,
-        incarnation: u64,
-        now: &picket_core::edges::hub::Incarnations,
-    ) -> picket_core::edge_api::api::CsrAdmission {
-        self.csr.admit(edge, key, incarnation, now)
+    /// One CSR of `edge` with `key` whose request was pinned to `incarnation`.
+    fn take(&self, edge: &str, key: &str, incarnation: u64) -> picket_core::edge_api::api::CsrAdmission {
+        self.csr.admit(edge, key, incarnation)
     }
 
     fn incarnation(&self, edge: &str, key: &str) -> u64 {
@@ -2912,7 +2907,7 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     // limiter once held) has its registration's whole allowance, never refused for room. A key
     // change or a re-creation with the same id and key is a new registration: a whole allowance,
     // the old count retired with the commit, the old registration's late CSRs refused even when
-    // their admission read the incarnations before the change. Windows that start at different
+    // pinned before the change. Windows that start at different
     // times end on their own; ended windows are dropped once a window.
     use picket_core::edge_api::api::CsrAdmission::{Admitted, Ended, Spent};
     use picket_core::edge_api::api::{CSR_PER_WINDOW, CSR_WINDOW};
@@ -2930,11 +2925,11 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     let mut f = Fleet::new();
     f.commit(ADD, ids.iter().map(String::as_str).zip(first.iter().map(String::as_str)));
     let spend_all = |f: &Fleet, edge: &str, key: &str| {
-        let (i, now) = (f.incarnation(edge, key), f.hub.incarnations());
+        let i = f.incarnation(edge, key);
         for _ in 0..per {
-            assert_eq!(f.take(edge, key, i, &now), Admitted);
+            assert_eq!(f.take(edge, key, i), Admitted);
         }
-        assert_eq!(f.take(edge, key, i, &now), Spent);
+        assert_eq!(f.take(edge, key, i), Spent);
     };
     // Staggered: half the fleet spends its allowance now, the other half half a window later.
     for (edge, key) in ids.iter().zip(&first).take(half) {
@@ -2949,14 +2944,13 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     // A window after the first half began, its windows have ended and the second half's not: one
     // pass drops the first half's.
     tokio::time::advance(CSR_WINDOW / 2).await;
-    let before = f.hub.incarnations();
     let i = f.incarnation(&ids[half], &first[half]);
-    assert_eq!(f.take(&ids[half], &first[half], i, &before), Spent);
+    assert_eq!(f.take(&ids[half], &first[half], i), Spent);
     assert_eq!(f.csr.held(), (fleet - half, 2));
 
     // The second half's keys change, in one commit: their windows retire with it. Each new key
     // has its whole allowance, exactly; the old keys' CSRs are refused, also those whose
-    // admission read the incarnations before the change; no window is added.
+    // pinned before the change, with no window left; no window is added.
     let old: Vec<u64> = (half..fleet).map(|e| f.incarnation(&ids[e], &first[e])).collect();
     f.commit(
         SET_KEY,
@@ -2967,15 +2961,16 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     );
     assert_eq!(f.csr.held(), (0, 2));
     for (e, was) in (half..fleet).zip(old) {
-        let (now, new) = (f.hub.incarnations(), f.incarnation(&ids[e], &second[e]));
+        let new = f.incarnation(&ids[e], &second[e]);
         assert!(new > was);
-        assert_eq!(f.take(&ids[e], &second[e], new, &now), Admitted);
-        assert_eq!(f.take(&ids[e], &first[e], was, &now), Ended);
-        assert_eq!(f.take(&ids[e], &first[e], was, &before), Ended, "read before the change");
+        assert_eq!(f.take(&ids[e], &first[e], was), Ended, "pinned before the change, no window");
+        assert_eq!(f.csr.window_of(&ids[e]), None);
+        assert_eq!(f.take(&ids[e], &second[e], new), Admitted);
+        assert_eq!(f.take(&ids[e], &first[e], was), Ended);
         for _ in 1..per {
-            assert_eq!(f.take(&ids[e], &second[e], new, &now), Admitted);
+            assert_eq!(f.take(&ids[e], &second[e], new), Admitted);
         }
-        assert_eq!(f.take(&ids[e], &second[e], new, &now), Spent);
+        assert_eq!(f.take(&ids[e], &second[e], new), Spent);
         assert_eq!(f.csr.remaining(&ids[e], new), 0);
     }
     assert_eq!(f.csr.held(), (fleet - half, 2));
@@ -2993,12 +2988,11 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
     f.commit(DELETE, pairs());
     assert_eq!(f.csr.held(), (fleet - half, 2));
     f.commit(ADD, pairs());
-    let now = f.hub.incarnations();
     for ((edge, key), was) in pairs().zip(old) {
         let new = f.incarnation(edge, key);
         assert!(new > was);
-        assert_eq!(f.take(edge, key, was, &now), Ended);
-        assert_eq!(f.take(edge, key, new, &now), Admitted);
+        assert_eq!(f.take(edge, key, was), Ended);
+        assert_eq!(f.take(edge, key, new), Admitted);
         assert_eq!(f.csr.remaining(edge, new), per - 1);
     }
     assert_eq!(f.csr.held(), (fleet, 2));
@@ -3006,9 +3000,8 @@ async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_re_creations_
 
 #[tokio::test]
 async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactly_intact() {
-    // #132: a CSR of the old registration whose admission read the incarnations before a key
-    // change, and comes after the new registration has spent part of its allowance, is refused
-    // and changes nothing of it; with admissions of both racing, the new registration's
+    // #132: a CSR of the old registration, pinned before a key change, admitted after the new
+    // registration has spent part of its allowance, is refused and changes nothing of it; with admissions of both racing, the new registration's
     // successes are exactly what was left. A refresh that fails leaves admissions unsettled until
     // one succeeds, which gives every registration a new incarnation.
     use picket_core::edge_api::api::CSR_PER_WINDOW;
@@ -3018,18 +3011,15 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
     let mut f = Fleet::new();
     f.commit(ADD, [("edge-a", old.as_str())]);
     let io = f.incarnation("edge-a", &old);
-    let before = f.hub.incarnations();
     for _ in 0..7 {
-        assert_eq!(f.take("edge-a", &old, io, &before), Admitted);
+        assert_eq!(f.take("edge-a", &old, io), Admitted);
     }
     f.commit(SET_KEY, [("edge-a", new.as_str())]);
     let i_new = f.incarnation("edge-a", &new);
-    let now = f.hub.incarnations();
     for _ in 0..10 {
-        assert_eq!(f.take("edge-a", &new, i_new, &now), Admitted);
+        assert_eq!(f.take("edge-a", &new, i_new), Admitted);
     }
-    assert_eq!(f.take("edge-a", &old, io, &before), Ended, "read before the change");
-    assert_eq!(f.take("edge-a", &old, io, &now), Ended);
+    assert_eq!(f.take("edge-a", &old, io), Ended, "pinned before the change");
     assert_eq!(f.csr.remaining("edge-a", i_new), per - 10);
 
     let f = std::sync::Arc::new(f.csr);
@@ -3038,15 +3028,14 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
     let racing: Vec<_> = (0..threads)
         .map(|t| {
             let (l, start, old, new) = (f.clone(), start.clone(), old.clone(), new.clone());
-            let (before, now) = (before.clone(), now.clone());
             std::thread::spawn(move || {
                 start.wait();
                 let (mut new_won, mut old_won) = (0u32, 0u32);
                 for i in 0..50 {
                     if (t + i) % 2 == 0 {
-                        new_won += u32::from(l.admit("edge-a", &new, i_new, &now) == Admitted);
+                        new_won += u32::from(l.admit("edge-a", &new, i_new) == Admitted);
                     } else {
-                        old_won += u32::from(l.admit("edge-a", &old, io, &before) == Admitted);
+                        old_won += u32::from(l.admit("edge-a", &old, io) == Admitted);
                     }
                 }
                 (new_won, old_won)
@@ -3060,7 +3049,7 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
     assert_eq!(new_won, per - 10, "the new registration never gets more than its allowance");
     assert_eq!(old_won, 0);
     assert_eq!(f.remaining("edge-a", i_new), 0);
-    assert_eq!(f.admit("edge-a", &new, i_new, &now), Spent);
+    assert_eq!(f.admit("edge-a", &new, i_new), Spent);
 
     // A refresh that fails: unsettled until one succeeds, then a new incarnation for everyone.
     let mut g = Fleet::new();
@@ -3068,15 +3057,14 @@ async fn a_replaced_registrations_late_admission_leaves_the_new_allowance_exactl
     let was = g.incarnation("edge-a", &new);
     g.db.execute_batch("ALTER TABLE edges RENAME TO gone").unwrap();
     assert!(picket_core::edges::follow_registry(&g.hub, &g.csr, &g.db).is_err());
-    let doubted = g.hub.incarnations();
-    assert!(doubted.doubted());
-    assert_eq!(g.take("edge-a", &new, was, &doubted), Unsettled);
+    assert!(g.hub.incarnations().doubted());
+    assert_eq!(g.take("edge-a", &new, was), Unsettled);
     g.db.execute_batch("ALTER TABLE gone RENAME TO edges").unwrap();
     picket_core::edges::follow_registry(&g.hub, &g.csr, &g.db).unwrap();
     let renewed = g.incarnation("edge-a", &new);
     assert!(renewed > was);
-    assert_eq!(g.take("edge-a", &new, was, &g.hub.incarnations()), Ended);
-    assert_eq!(g.take("edge-a", &new, renewed, &g.hub.incarnations()), Admitted);
+    assert_eq!(g.take("edge-a", &new, was), Ended);
+    assert_eq!(g.take("edge-a", &new, renewed), Admitted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3141,6 +3129,164 @@ async fn a_replaced_keys_csr_admitted_late_spends_none_of_the_new_registrations_
         assert!(signed <= per, "more than the allowance");
     }
     assert_eq!(signed, per);
+}
+
+#[test]
+fn a_csr_pinned_before_a_retirement_opens_no_window_after_it() {
+    // #132: the commit hook publishes the registrations, then retires the windows of those that
+    // ended. A CSR pinned to an ended registration, admitted after the retirement with no window
+    // left for its edge (the new registration hasn't asked yet), is refused and opens none: the
+    // admission reads the registrations under the windows lock, not a copy from before it.
+    use picket_core::edge_api::api::CsrAdmission::{Admitted, Ended};
+    let (k1, k2) = (format!("SHA256:{:064x}", 1), format!("SHA256:{:064x}", 2));
+    let mut f = Fleet::new();
+    f.commit(ADD, [("edge-a", k1.as_str())]);
+    let i1 = f.incarnation("edge-a", &k1);
+    assert_eq!(f.take("edge-a", &k1, i1), Admitted);
+    assert_eq!(f.csr.window_of("edge-a"), Some(i1));
+    // A key change: published, then i1's window retired; no replacement window yet.
+    f.commit(SET_KEY, [("edge-a", k2.as_str())]);
+    assert_eq!(f.csr.window_of("edge-a"), None);
+    assert_eq!(f.take("edge-a", &k1, i1), Ended);
+    assert_eq!(f.csr.window_of("edge-a"), None, "no window re-opened for the ended registration");
+    // A deletion and a re-creation with the same id and key: the same.
+    let i2 = f.incarnation("edge-a", &k2);
+    assert_eq!(f.take("edge-a", &k2, i2), Admitted);
+    f.commit(DELETE, [("edge-a", k2.as_str())]);
+    f.commit(ADD, [("edge-a", k2.as_str())]);
+    assert_eq!(f.csr.window_of("edge-a"), None);
+    assert_eq!(f.take("edge-a", &k2, i2), Ended);
+    assert_eq!(f.csr.window_of("edge-a"), None);
+    let i3 = f.incarnation("edge-a", &k2);
+    assert_eq!(f.take("edge-a", &k2, i3), Admitted);
+    assert_eq!(f.csr.window_of("edge-a"), Some(i3));
+}
+
+#[test]
+fn admissions_racing_publication_and_retirement_leave_no_ended_window() {
+    // #132: admissions of whatever registration was pinned last, racing a stream of key changes
+    // (each published, then retired, as a commit's hook does it): once a change has been made and
+    // an admission has run after it, the edge's window, if any, counts the registration current
+    // then, never one the change ended.
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let key = |n: u64| format!("SHA256:{n:064x}");
+    let mut f = Fleet::new();
+    f.commit(ADD, [("edge-a", key(0).as_str())]);
+    let csr = std::sync::Arc::new(std::mem::replace(
+        &mut f.csr,
+        picket_core::edge_api::api::CsrLimiter::new(f.hub.clone()),
+    ));
+    let hub = f.hub.clone();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let admitted_since = std::sync::Arc::new(AtomicU64::new(0));
+    let racer = {
+        let (csr, hub, stop, done) = (csr.clone(), hub.clone(), stop.clone(), admitted_since.clone());
+        std::thread::spawn(move || {
+            let mut pinned = None;
+            while !stop.load(Ordering::Acquire) {
+                // Pinned now, admitted a moment later: across a key change at times.
+                let now = hub.incarnations();
+                let current = (0..)
+                    .take(4096)
+                    .map(key)
+                    .find_map(|k| now.of("edge-a", &k).map(|i| (k, i)));
+                drop(now);
+                if let Some(p) = current {
+                    pinned = Some(p);
+                }
+                for _ in 0..8 {
+                    if let Some((k, i)) = &pinned {
+                        let _ = csr.admit("edge-a", k, *i);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                }
+            }
+        })
+    };
+    for n in 1..400u64 {
+        // The change, followed as a commit's hook does it, with the racer's limiter.
+        f.db.execute(SET_KEY, ["edge-a", key(n).as_str()]).unwrap();
+        picket_core::edges::follow_registry(&hub, &csr, &f.db).unwrap();
+        let current = hub.incarnations().of("edge-a", &key(n)).unwrap();
+        let seen = admitted_since.load(Ordering::Acquire);
+        while admitted_since.load(Ordering::Acquire) < seen + 2 {
+            std::hint::spin_loop();
+        }
+        let window = csr.window_of("edge-a");
+        assert!(
+            window.is_none() || window == Some(current),
+            "change {n}: window {window:?}, current {current}"
+        );
+    }
+    stop.store(true, Ordering::Release);
+    racer.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_is_bound_to_the_registration_its_request_was_pinned_to() {
+    // #132: the registration is read when the request is pinned, before the pin check can wait.
+    // A change between the pin and the handler (an edge re-created with the same id and key, its
+    // key changed away and back) is a registration the CSR isn't bound to: refused, though the
+    // handler, run after it, would find the same id and key registered. An edit that keeps the
+    // key keeps the registration across the same boundary.
+    use picket_core::edge_api::api::CsrPoint::Entered;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let other = FakeEdge::new(&c, "edge-a");
+    ended(csr_across(&c, &a, Entered, re_create(&c, &a.id, "edge-a", &a.fingerprint)).await).await;
+    let away_and_back = async {
+        replace_key(&c, &a.id, &other.fingerprint).await;
+        replace_key(&c, &a.id, &a.fingerprint).await;
+    };
+    ended(csr_across(&c, &a, Entered, away_and_back).await).await;
+    assert_eq!(csr.held().0, 0);
+    let now = incarnation(&c, &a.id, &a.fingerprint);
+    let keep = assign_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa");
+    assert_eq!(csr_across(&c, &a, Entered, keep).await.status(), 200);
+    assert_eq!(csr.remaining(&a.id, now), per - 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_admitted_after_its_registration_retired_finds_no_window_and_opens_none() {
+    // #132: a CSR held before its admission while its edge is deleted, or deleted and re-created
+    // with the same id and key, and the new registration hasn't asked yet: the commit retired the
+    // old window, and the late admission opens none; the new registration's first CSR then
+    // starts a whole allowance.
+    use picket_core::edge_api::api::CsrPoint::BeforeAdmission;
+    let c = common::start_core(plain()).await;
+    let csr = &c.state.edges.csr;
+    let per = picket_core::edge_api::api::CSR_PER_WINDOW;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let ia = incarnation(&c, &a.id, &a.fingerprint);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    assert_eq!(csr.window_of(&a.id), Some(ia));
+    let re_created = async {
+        re_create(&c, &a.id, "edge-a", &a.fingerprint).await;
+        assert_eq!(csr.window_of(&a.id), None, "retired with the commit");
+    };
+    ended(csr_across(&c, &a, BeforeAdmission, re_created).await).await;
+    assert_eq!(csr.window_of(&a.id), None, "the late admission opened none");
+    let now = incarnation(&c, &a.id, &a.fingerprint);
+    assert!(now > ia);
+    assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    assert_eq!(csr.window_of(&a.id), Some(now));
+    assert_eq!(csr.remaining(&a.id, now), per - 1);
+
+    // Deleted for good: the same, and nothing is left.
+    let deleted = async {
+        c.state
+            .config
+            .apply(EntityKind::Edge, Op::Delete(a.id.clone()), Actor::cli(), None)
+            .await
+            .unwrap();
+    };
+    let r = csr_across(&c, &a, BeforeAdmission, deleted).await;
+    ended(r).await;
+    assert_eq!(csr.held().0, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

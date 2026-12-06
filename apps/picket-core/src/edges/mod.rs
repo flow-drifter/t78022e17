@@ -69,12 +69,13 @@ pub struct Runtime {
 impl Runtime {
     /// A runtime offering the release found under `release_dir`, verified against `release_keys`.
     pub fn new(release_dir: std::path::PathBuf, release_keys: Vec<String>) -> Self {
+        let hub = Arc::new(hub::Hub::new());
         Self {
-            hub: Arc::new(hub::Hub::new()),
+            csr: Arc::new(crate::edge_api::api::CsrLimiter::new(hub.clone())),
+            hub,
             publisher: Arc::new(publish::Publisher::default()),
             releases: Arc::new(releases::Releases::new(release_dir, release_keys)),
             spikes: status::SpikeTracker::default(),
-            csr: Default::default(),
             config_seen: crate::config::Seen::default(),
             started: tokio::time::Instant::now(),
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
@@ -626,7 +627,7 @@ pub fn follow_registry(
     c: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
     hub.refresh_registry(c)?;
-    csr.retire(&hub.incarnations());
+    csr.retire();
     Ok(())
 }
 

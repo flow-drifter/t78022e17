@@ -274,19 +274,47 @@ async fn confirmed_install(
     next.run(req).await
 }
 
+/// The registration a request was pinned to ([`still_pinned`]): its incarnation
+/// ([`crate::edges::hub::Incarnations`]) as read when the request arrived, before the pin check
+/// could wait for the database. `None` while the registry hadn't settled (it follows a commit a
+/// moment after it, or a refresh failed). Set once per request, never changed; what must not
+/// outlive the registration (a CSR's admission and its certificate, [`api::csr`]) is bound to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedRegistration {
+    incarnation: Option<u64>,
+}
+
+impl PinnedRegistration {
+    pub fn incarnation(&self) -> Option<u64> {
+        self.incarnation
+    }
+}
+
 /// Refuses a request whose key is no longer registered for its edge (a key replaced or an edge
-/// deleted while the connection was open; api.md §1).
+/// deleted while the connection was open; api.md §1), and hands the handler the registration the
+/// request was pinned to ([`PinnedRegistration`]).
 async fn still_pinned(
     axum::extract::State(state): axum::extract::State<SharedState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let Some(peer) = req.extensions().get::<EdgePeer>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    // Read first, before the check below can wait for the database: a registration that ends
+    // while it waits (a re-creation with the same id and key included) is not the one the
+    // request is bound to.
+    let registration = PinnedRegistration {
+        incarnation: state
+            .edges
+            .hub
+            .incarnations()
+            .of(&peer.edge_id, &peer.fingerprint),
+    };
     if !pinned(&state, &peer).await {
         return StatusCode::FORBIDDEN.into_response();
     }
+    req.extensions_mut().insert(registration);
     next.run(req).await
 }
 
