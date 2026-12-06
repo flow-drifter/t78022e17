@@ -24,6 +24,7 @@
 # digits of the SHA-256 of the manifest's "<sha256>  <name>" lines, so it names the bytes, not the
 # time.
 set -eu
+unset CDPATH
 LC_ALL=C
 export LC_ALL
 

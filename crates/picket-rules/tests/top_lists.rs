@@ -77,49 +77,22 @@ fn is_real_dir(path: &Path) -> bool {
 /// or `/.`) without resolving a `current` symlink before acquiring the lock. Returns `None` for
 /// standalone or flat legacy directories.
 fn find_snapshots_lock_dir_in(path: &Path, cwd: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let mut parts: Vec<Component<'_>> = Vec::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(parts.last(), Some(Component::Normal(_))) {
-                    parts.pop();
-                } else if !matches!(parts.last(), Some(Component::RootDir)) {
-                    parts.push(comp);
-                }
+    let joined = cwd.join(path);
+    // Canonicalize the parent on disk: an intermediate ".." can follow a symlink
+    // into a different directory. Leave a final "current" unresolved until locked.
+    if let (Some(leaf), Some(parent)) = (joined.file_name(), joined.parent()) {
+        let parent = std::fs::canonicalize(parent).ok()?;
+        if leaf == "current" || leaf == "snapshots" {
+            let snaps = parent.join("snapshots");
+            if is_real_dir(&snaps) {
+                return Some(snaps);
             }
-            _ => parts.push(comp),
+        }
+        if parent.file_name().is_some_and(|name| name == "snapshots") && is_real_dir(&parent) {
+            return Some(parent);
         }
     }
-    let normalized: PathBuf = parts.iter().collect();
-    let leaf = normalized.file_name();
-    let parent_abs = match normalized.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => std::fs::canonicalize(parent).ok()?,
-        _ => normalized.clone(),
-    };
-    if leaf.is_some_and(|n| n == "current") {
-        let snaps = parent_abs.join("snapshots");
-        return is_real_dir(&snaps).then_some(snaps);
-    }
-    if parent_abs.file_name().is_some_and(|n| n == "snapshots") && is_real_dir(&parent_abs) {
-        return Some(parent_abs);
-    }
-    if leaf.is_some_and(|n| n == "snapshots") {
-        let snaps = parent_abs.join("snapshots");
-        return is_real_dir(&snaps).then_some(snaps);
-    }
-    let self_path = match leaf {
-        Some(name) => parent_abs.join(name),
-        None => parent_abs,
-    };
-    if let Ok(self_abs) = std::fs::canonicalize(&self_path) {
+    if let Ok(self_abs) = std::fs::canonicalize(&joined) {
         let snaps = self_abs.join("snapshots");
         if is_real_dir(&snaps) {
             return Some(snaps);
@@ -967,6 +940,14 @@ mod manifest_tests {
                 find_snapshots_lock_dir_in(Path::new("."), &cache),
                 Some(canon_snaps.clone())
             );
+            std::fs::remove_file(cache.join("current")).unwrap();
+            symlink(&s1, cache.join("current")).unwrap();
+            for path in ["current/../fedcba9876543210", "current/.."] {
+                assert_eq!(
+                    find_snapshots_lock_dir_in(Path::new(path), &cache),
+                    Some(canon_snaps.clone())
+                );
+            }
             assert_eq!(find_snapshots_lock_dir_in(&cache, tmp.path()), Some(canon_snaps));
             assert_eq!(find_snapshots_lock_dir_in(Path::new("."), &snap), None);
             assert_eq!(find_snapshots_lock_dir_in(&snap, tmp.path()), None);
@@ -1990,6 +1971,20 @@ mod manifest_tests {
             st_out.status.success(),
             "standalone verify . failed: {}",
             String::from_utf8_lossy(&st_out.stderr)
+        );
+        let relative = spawn_shell(
+            &standalone,
+            &flock_bin,
+            Some(rig.tmp.path()),
+            &[("CDPATH", ".")],
+            &["verify", "standalone-snap"],
+        )
+        .join()
+        .unwrap();
+        assert!(
+            relative.status.success(),
+            "{}",
+            String::from_utf8_lossy(&relative.stderr)
         );
         assert_eq!(verify_snapshot_checked(&standalone), Ok(Some(ids[0].clone())));
     }
