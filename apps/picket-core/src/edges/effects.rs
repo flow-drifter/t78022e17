@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use crate::compiler::spec::Spec;
 use crate::config::Model;
-use crate::config::store::{Effects, Outcome};
+use crate::config::change::{Effects, Outcome};
 use crate::error::CoreResult;
 use crate::state::SharedState;
 

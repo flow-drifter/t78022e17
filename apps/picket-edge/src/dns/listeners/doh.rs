@@ -6,7 +6,10 @@
 //! - `Cache-Control: private, max-age=<freshness>`, or `no-store` on a reply to a query with
 //!   `X-Picket-Client: extension`. The freshness is read from the reply sent: its smallest record
 //!   TTL, an authority SOA counting at most its MINIMUM ([`picket_wire::reply::freshness`];
-//!   RFC 8484 §5.1), so HTTP never keeps a reply longer than its DNS TTLs allow.
+//!   RFC 8484 §5.1), so HTTP never keeps a reply longer than its DNS TTLs allow. A reply a DNS
+//!   cache wouldn't keep (TC set, a full response code other than NOERROR or NXDOMAIN, no
+//!   records, a negative answer without a usable SOA) gets `max-age=0`: RFC 8484 §5.1 asks for
+//!   an explicit freshness lifetime, and zero is the one that lets nothing reuse it unchecked.
 //! - A profile named in the path that doesn't exist or doesn't admit the client: HTTP 403 with
 //!   the body `profile not permitted from this address`.
 //! - Bounds (README §2 "Bounded", edge.md §16, §17): `max_connections` per listener and the
@@ -426,14 +429,7 @@ async fn handle(
     let Some(reply) = out.reply else {
         return status(StatusCode::BAD_REQUEST, "");
     };
-    let cc = if extension {
-        "no-store".to_owned()
-    } else {
-        format!(
-            "private, max-age={}",
-            picket_wire::reply::freshness(&reply).unwrap_or(0)
-        )
-    };
+    let cc = cache_control(&reply, extension);
     let mut r = Response::new(ReplyBody::new(Bytes::from(reply)));
     let h = r.headers_mut();
     h.insert(
@@ -445,6 +441,18 @@ async fn handle(
     }
     r.body_mut().delivery = delivery;
     r
+}
+
+/// The `Cache-Control` of a reply: `no-store` for the extension, else `private` with the reply's
+/// freshness as `max-age`, 0 when it has none.
+fn cache_control(reply: &[u8], extension: bool) -> String {
+    if extension {
+        return "no-store".to_owned();
+    }
+    format!(
+        "private, max-age={}",
+        picket_wire::reply::freshness(reply).unwrap_or(0)
+    )
 }
 
 /// Reads a POST body (at most the DNS maximum, within [`BODY_TIMEOUT`]), charging it to the
@@ -511,5 +519,48 @@ mod tests {
         );
         assert_eq!(get_param(Some("dns=%%%")), None);
         assert_eq!(get_param(None), None);
+    }
+
+    /// Issue #141: a record-bearing error, or a reply with TC, gets an explicit zero lifetime,
+    /// not its records' TTL; an answer gets its smallest TTL; the extension never a stored copy.
+    #[test]
+    fn cache_control_follows_the_reply() {
+        use picket_wire::reply::{write_rcode, write_records};
+        use picket_wire::types::rcode;
+        use picket_wire::{RecordData, RecordSpec, ReplyTo};
+        // www.example.com IN A
+        let question = b"\x03www\x07example\x03com\x00\x00\x01\x00\x01";
+        let to = ReplyTo {
+            id: 1,
+            rd: true,
+            cd: false,
+            question,
+            client_opt: Some(false),
+            limit: 65_535,
+            payload: 1232,
+            pad: false,
+        };
+        let a = [RecordSpec {
+            owner: None,
+            ttl: 300,
+            data: RecordData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        }];
+        let mut buf = vec![0u8; 4096];
+        let reply = |buf: &mut [u8], rc: u16| {
+            let r = write_records(buf, &to, rc, &a, &[], &[]).unwrap();
+            buf[..r.len].to_vec()
+        };
+        let ok = reply(&mut buf, rcode::NOERROR);
+        assert_eq!(cache_control(&ok, false), "private, max-age=300");
+        assert_eq!(cache_control(&ok, true), "no-store");
+        for rc in [rcode::SERVFAIL, rcode::REFUSED, rcode::BADVERS] {
+            let err = reply(&mut buf, rc);
+            assert_eq!(cache_control(&err, false), "private, max-age=0", "rcode {rc}");
+        }
+        let mut tc = ok.clone();
+        tc[2] |= 0x02;
+        assert_eq!(cache_control(&tc, false), "private, max-age=0");
+        let r = write_rcode(&mut buf, &to, rcode::SERVFAIL, &[]).unwrap();
+        assert_eq!(cache_control(&buf[..r.len], false), "private, max-age=0");
     }
 }

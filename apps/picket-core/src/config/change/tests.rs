@@ -1,0 +1,457 @@
+//! Each kind's change, without core: its typed handling on an in-memory model, and what its
+//! storage sets off in an in-memory core.db.
+
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::config::model::{BundleDef, BundleFeed, FeedDef, FeedProviderDef};
+
+fn cx(path_id: Option<&str>) -> Decode {
+    Decode {
+        path_id: path_id.map(Into::into),
+        opts: SaveOpts::default(),
+        notes: Vec::new(),
+    }
+}
+
+fn saved<H: Handler>(m: &mut Model, body: Value, path_id: Option<&str>) -> CoreResult<String> {
+    save::<H>(m, body, &mut cx(path_id))
+}
+
+/// An in-memory core.db with the system objects, as `init` leaves it (their blobs in `.0`).
+fn db() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Connection::open_in_memory().unwrap();
+    crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    let tx = c.transaction().unwrap();
+    system::ensure(&tx, dir.path()).unwrap();
+    tx.commit().unwrap();
+    (dir, c)
+}
+
+fn run(c: &mut Connection, kind: EntityKind, op: Op, opts: SaveOpts) -> CoreResult<Outcome> {
+    let tx = c.transaction().unwrap();
+    let out = apply_with(&tx, kind, op, &Actor::cli(), opts)?;
+    tx.commit().unwrap();
+    Ok(out)
+}
+
+fn ok(c: &mut Connection, kind: EntityKind, op: Op) -> Outcome {
+    run(c, kind, op, SaveOpts::default()).unwrap_or_else(|e| panic!("{kind:?}: {e}"))
+}
+
+#[test]
+fn a_new_edge_gets_an_id_and_keeps_its_creation_time() {
+    let mut m = Model::default();
+    let key = "a".repeat(64);
+    let id = saved::<edge::Edge>(&mut m, json!({"name": "e", "key": key}), None).unwrap();
+    assert!(id.starts_with("e-"), "{id}");
+    let created = m.edges[&id].created_at.clone();
+    assert!(created.is_some());
+    saved::<edge::Edge>(&mut m, json!({"name": "renamed", "key": key}), Some(&id)).unwrap();
+    assert_eq!(m.edges[&id].created_at, created);
+    assert_eq!(m.edges[&id].name, "renamed");
+}
+
+#[test]
+fn an_id_never_changes_and_a_new_one_is_required_and_new() {
+    let mut m = Model::default();
+    saved::<profile::Profile>(&mut m, json!({"id": "p", "name": "p"}), None).unwrap();
+    let e = saved::<profile::Profile>(&mut m, json!({"id": "q", "name": "p"}), Some("p")).unwrap_err();
+    assert!(
+        matches!(e, CoreError::Invalid(ref s) if s.contains("never changes")),
+        "{e}"
+    );
+    let e = saved::<profile::Profile>(&mut m, json!({"id": "p", "name": "p"}), None).unwrap_err();
+    assert!(matches!(e, CoreError::Conflict(_)), "{e}");
+    let e = saved::<profile::Profile>(&mut m, json!({"name": "p"}), None).unwrap_err();
+    assert!(
+        matches!(e, CoreError::Invalid(ref s) if s.contains("needs an id")),
+        "{e}"
+    );
+    let e = saved::<profile::Profile>(&mut m, json!([]), None).unwrap_err();
+    assert!(
+        matches!(e, CoreError::Invalid(ref s) if s.contains("JSON object")),
+        "{e}"
+    );
+}
+
+#[test]
+fn clients_keep_their_place_and_new_ones_go_last() {
+    let mut m = Model::default();
+    for n in ["a", "b"] {
+        saved::<client::Client>(&mut m, json!({"name": n, "macs": ["AA-BB-CC-DD-EE-FF"]}), None).unwrap();
+    }
+    assert_eq!(m.clients[1].position, Some(1));
+    assert_eq!(m.clients[0].macs, ["aa:bb:cc:dd:ee:ff"]);
+    saved::<client::Client>(&mut m, json!({"name": "a"}), Some("a")).unwrap();
+    let names: Vec<_> = m.clients.iter().map(|c| (c.name.as_str(), c.position)).collect();
+    assert_eq!(names, [("a", Some(0)), ("b", Some(1))]);
+}
+
+#[test]
+fn a_feed_s_provider_is_its_files_and_never_changes() {
+    let mut m = Model::default();
+    let e = saved::<feed::Feed>(
+        &mut m,
+        json!({"id": "f", "name": "f", "provider": "p", "file": "x"}),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, CoreError::Invalid(ref s) if s.contains("POST feeds creates manual feeds")),
+        "{e}"
+    );
+    m.feeds.insert(
+        "f".into(),
+        FeedDef {
+            id: "f".into(),
+            name: "f".into(),
+            provider: Some("p".into()),
+            file: Some("x".into()),
+            ..FeedDef::default()
+        },
+    );
+    let e = saved::<feed::Feed>(&mut m, json!({"name": "f", "provider": "other"}), Some("f")).unwrap_err();
+    assert!(
+        matches!(e, CoreError::Invalid(ref s) if s.contains("never change")),
+        "{e}"
+    );
+    // Left out, the provider and file are the stored ones.
+    saved::<feed::Feed>(&mut m, json!({"name": "renamed"}), Some("f")).unwrap();
+    assert_eq!(m.feeds["f"].provider.as_deref(), Some("p"));
+    assert_eq!(m.feeds["f"].file.as_deref(), Some("x"));
+}
+
+#[test]
+fn deleting_a_provider_feed_excludes_its_file_and_leaves_its_bundles() {
+    let mut m = Model::default();
+    m.feed_providers.insert(
+        "p".into(),
+        FeedProviderDef {
+            id: "p".into(),
+            ..FeedProviderDef::default()
+        },
+    );
+    m.feeds.insert(
+        "f".into(),
+        FeedDef {
+            id: "f".into(),
+            provider: Some("p".into()),
+            file: Some("lists/a*.txt".into()),
+            ..FeedDef::default()
+        },
+    );
+    for (id, feeds) in [("b1", vec!["f"]), ("b2", vec![]), ("b3", vec!["f"])] {
+        m.bundles.insert(
+            id.into(),
+            BundleDef {
+                id: id.into(),
+                feeds: feeds
+                    .into_iter()
+                    .map(|f| BundleFeed {
+                        feed: f.into(),
+                        ..BundleFeed::default()
+                    })
+                    .collect(),
+                ..BundleDef::default()
+            },
+        );
+    }
+    let mut cascade = Cascade::default();
+    feed::Feed::remove(&mut m, "f", &mut cascade);
+    assert!(!m.feeds.contains_key("f"));
+    assert!(m.bundles.values().all(|b| b.feeds.is_empty()));
+    assert_eq!(
+        cascade.rewritten,
+        [
+            (EntityKind::Bundle, "b1".into()),
+            (EntityKind::Bundle, "b3".into()),
+            (EntityKind::FeedProvider, "p".into())
+        ]
+    );
+    // As a literal, which excludes no sibling.
+    assert_eq!(
+        m.feed_providers["p"].exclude,
+        [crate::modules::download::glob::escape("lists/a*.txt")]
+    );
+}
+
+#[test]
+fn delete_refusals_take_precedence_in_order() {
+    let mut m = Model::default();
+    // A built-in network: forbidden, whether or not the model holds it.
+    let e = check_delete::<network::Network>(&m, "private").unwrap_err();
+    assert!(matches!(e, CoreError::Forbidden(_)), "{e}");
+    // A system object, then a missing one.
+    let e = check_delete::<bundle::Bundle>(&m, "allow-common").unwrap_err();
+    assert!(matches!(e, CoreError::Forbidden(_)), "{e}");
+    let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
+    assert!(matches!(e, CoreError::NotFound(_)), "{e}");
+    // In use.
+    saved::<proxy::Proxy>(
+        &mut m,
+        json!({"id": "relay", "name": "relay", "address": "192.0.2.1:1080"}),
+        None,
+    )
+    .unwrap();
+    m.feed_providers.insert(
+        "p".into(),
+        FeedProviderDef {
+            id: "p".into(),
+            proxy: Some("relay".into()),
+            ..FeedProviderDef::default()
+        },
+    );
+    let e = check_delete::<proxy::Proxy>(&m, "relay").unwrap_err();
+    assert!(
+        matches!(e, CoreError::Conflict(ref s) if s.contains("feed providers p")),
+        "{e}"
+    );
+    // A system feed provider is refused as one before its feeds are counted.
+    m.feed_providers.get_mut("p").unwrap().system = true;
+    m.feeds.insert(
+        "f".into(),
+        FeedDef {
+            id: "f".into(),
+            provider: Some("p".into()),
+            ..FeedDef::default()
+        },
+    );
+    let e = check_delete::<feed_provider::FeedProvider>(&m, "p").unwrap_err();
+    assert!(matches!(e, CoreError::Forbidden(_)), "{e}");
+    m.feed_providers.get_mut("p").unwrap().system = false;
+    let e = check_delete::<feed_provider::FeedProvider>(&m, "p").unwrap_err();
+    assert!(
+        matches!(e, CoreError::Conflict(ref s) if s.contains("still has feeds (f)")),
+        "{e}"
+    );
+}
+
+#[test]
+fn only_a_save_that_asks_clears_cached_verdicts() {
+    let (_dir, mut c) = db();
+    let body = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}});
+    let created = ok(&mut c, EntityKind::LookupProvider, Op::Create(body.clone()));
+    assert_eq!(created.set_off, []);
+    let cache_generation = |c: &Connection| {
+        crate::lookups::store::current_generation(c, "lp")
+            .unwrap()
+            .unwrap()
+    };
+    let original_generation = cache_generation(&c);
+    c.execute(
+        "INSERT INTO lookup_verdicts(provider_id, name, verdict, obtained_at, generation, source)
+         VALUES ('lp', 'example.test', 'block', '2020-01-01T00:00:00Z', ?1, 'core')",
+        [&original_generation],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO lookup_blocks(provider_id, name, obtained_at, generation, source)
+         VALUES ('lp', 'example.test', '2020-01-01T00:00:00Z', ?1, 'core')",
+        [&original_generation],
+    )
+    .unwrap();
+    let row_counts = |c: &Connection| -> (i64, i64) {
+        c.query_row(
+            "SELECT (SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'lp'),
+                    (SELECT count(*) FROM lookup_blocks WHERE provider_id = 'lp')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    for clear_cached_verdicts in [None, Some(false)] {
+        let kept = run(
+            &mut c,
+            EntityKind::LookupProvider,
+            Op::Update("lp".into(), body.clone()),
+            SaveOpts {
+                clear_cached_verdicts,
+                ..SaveOpts::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.set_off, []);
+        assert_eq!(row_counts(&c), (1, 1));
+        assert_eq!(cache_generation(&c), original_generation);
+    }
+    let cleared = run(
+        &mut c,
+        EntityKind::LookupProvider,
+        Op::Update("lp".into(), body),
+        SaveOpts {
+            clear_cached_verdicts: Some(true),
+            ..SaveOpts::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared.set_off, [SetOff::VerdictsCleared("lp".into())]);
+    assert_eq!(row_counts(&c), (0, 0));
+    assert_ne!(cache_generation(&c), original_generation);
+}
+
+fn assert_created_feed_effects(c: &Connection, out: &Outcome, feed: &str) {
+    assert!(out.set_off.contains(&SetOff::FeedSource(feed.into())));
+    assert!(out.set_off.contains(&SetOff::FeedEpoch(feed.into())));
+    let (generation, epoch): (i64, String) = c
+        .query_row(
+            "SELECT source_gen, epoch_at FROM feed_state WHERE feed_id = ?1",
+            [feed],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(generation > 0 && !epoch.is_empty());
+}
+
+#[test]
+fn freeing_capacity_reports_the_feed_created_for_a_waiting_provider() {
+    let (_dir, mut c) = db();
+    let tx = c.transaction().unwrap();
+    let count: usize = tx
+        .query_row("SELECT count(*) FROM feeds", [], |row| row.get(0))
+        .unwrap();
+    for i in count..validate::max_entities(EntityKind::Feed) {
+        let id = format!("filler-{i}");
+        crate::config::store::write_feed(
+            &tx,
+            &FeedDef {
+                name: id.clone(),
+                id,
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let provider = json!({"id": "waiting", "name": "Waiting", "module": "http", "enabled": false,
+        "config": {"url": "https://lists.example/a.txt"}, "files": [{"match": "response", "feed": {"format": "plain"}}]});
+    let created = ok(&mut c, EntityKind::FeedProvider, Op::Create(provider));
+    assert!(created.feeds_added.is_empty());
+    let deleted = ok(&mut c, EntityKind::Feed, Op::Delete(format!("filler-{count}")));
+    let feed: String = c
+        .query_row("SELECT id FROM feeds WHERE provider_id = 'waiting'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_created_feed_effects(&c, &deleted, &feed);
+}
+
+#[test]
+fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
+    let (_dir, mut c) = db();
+    let proxy = |address: &str| json!({"id": "relay", "name": "relay", "address": address});
+    ok(&mut c, EntityKind::Proxy, Op::Create(proxy("192.0.2.1:1080")));
+    let provider = json!({"id": "lists", "name": "Lists", "module": "http", "enabled": false, "proxy": "relay",
+        "config": {"url": "https://lists.example/a.txt"}, "files": [{"match": "response", "feed": {"format": "plain"}}]});
+    let created = ok(&mut c, EntityKind::FeedProvider, Op::Create(provider));
+    assert!(
+        created.set_off.contains(&SetOff::ProviderSource("lists".into())),
+        "{:?}",
+        created.set_off
+    );
+    for feed in &created.feeds_added {
+        assert_created_feed_effects(&c, &created, feed);
+    }
+    let feeds = created.feeds_added;
+    assert!(!feeds.is_empty());
+    let source_generation =
+        |c: &Connection, feed: &str| crate::feeds::store::source_gen(c, feed).unwrap().unwrap();
+    let generations: Vec<_> = feeds.iter().map(|f| (f, source_generation(&c, f))).collect();
+
+    // A rename changes no route.
+    let renamed = ok(
+        &mut c,
+        EntityKind::Proxy,
+        Op::Update(
+            "relay".into(),
+            json!({"name": "renamed", "address": "192.0.2.1:1080"}),
+        ),
+    );
+    assert_eq!(renamed.set_off, []);
+    for (feed, generation) in &generations {
+        assert_eq!(source_generation(&c, feed), *generation, "{feed}");
+    }
+    let moved = ok(
+        &mut c,
+        EntityKind::Proxy,
+        Op::Update("relay".into(), proxy("192.0.2.2:1080")),
+    );
+    let mut expected = vec![
+        SetOff::ProviderSource("lists".into()),
+        SetOff::ProviderRoute("lists".into()),
+        SetOff::ProviderListing("lists".into()),
+    ];
+    expected.extend(feeds.iter().map(|f| SetOff::FeedSource(f.clone())));
+    assert_eq!(moved.set_off, expected);
+    for (feed, generation) in generations {
+        assert!(source_generation(&c, feed) > generation, "{feed}");
+    }
+    let route: i64 = c
+        .query_row(
+            "SELECT proxy_gen FROM feed_provider_state WHERE provider_id = 'lists'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(route, 1);
+
+    // Still used: the delete is refused and changes nothing.
+    let e = run(
+        &mut c,
+        EntityKind::Proxy,
+        Op::Delete("relay".into()),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(e, CoreError::Conflict(_)), "{e}");
+}
+
+#[test]
+fn deleting_a_feed_rewrites_and_journals_what_it_leaves() {
+    let (_dir, mut c) = db();
+    let provider = json!({"id": "lists", "name": "Lists", "module": "http", "enabled": false,
+        "config": {"url": "https://lists.example/a.txt"}, "files": [{"match": "response", "feed": {"format": "plain"}}]});
+    let feed = ok(&mut c, EntityKind::FeedProvider, Op::Create(provider)).feeds_added[0].clone();
+    ok(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Create(json!({"id": "b", "name": "b", "purpose": "block", "feeds": [{"feed": feed}]})),
+    );
+    let out = ok(&mut c, EntityKind::Feed, Op::Delete(feed.clone()));
+    assert_eq!(out.entity, None);
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert!(!m.feeds.contains_key(&feed));
+    assert!(m.bundles["b"].feeds.is_empty());
+    assert!(!m.feed_providers["lists"].exclude.is_empty());
+    let journaled: Vec<(String, String)> = c
+        .prepare("SELECT entity, entity_id FROM config_changes ORDER BY id DESC LIMIT 3")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        journaled,
+        [
+            ("feed".into(), feed),
+            ("feed_provider".into(), "lists".into()),
+            ("bundle".into(), "b".into())
+        ]
+    );
+}
+
+#[test]
+fn secrets_and_settings_have_their_own_endpoints() {
+    let (_dir, mut c) = db();
+    for kind in [EntityKind::Secret, EntityKind::Settings] {
+        let e = run(&mut c, kind, Op::Create(json!({})), SaveOpts::default()).unwrap_err();
+        assert!(
+            matches!(e, CoreError::Invalid(ref s) if s.contains("endpoints")),
+            "{e}"
+        );
+    }
+}

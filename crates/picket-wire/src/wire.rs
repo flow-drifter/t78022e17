@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::name::WireName;
+
 /// Why a reply, query or cache hit couldn't be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum WriteError {
@@ -127,6 +129,34 @@ pub(crate) fn skip_encoded_name(msg: &[u8], mut at: usize) -> Option<usize> {
             0x00 if len == 0 => return at.checked_add(1),
             0x00 => at = at.checked_add(1)?.checked_add(usize::from(len))?,
             0xC0 => return at.checked_add(2),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Reads the name at `at` in a message this crate wrote, following compression pointers (each
+/// must point before itself, so the walk ends), lowercased. `None` on bytes that aren't a name.
+pub(crate) fn read_encoded_name(msg: &[u8], mut at: usize) -> Option<WireName> {
+    let mut labels: Vec<&[u8]> = Vec::new();
+    // A name is at most 255 bytes, and every pointer goes back: 256 steps bound the walk.
+    for _ in 0..256 {
+        let len = *msg.get(at)?;
+        match len & 0xC0 {
+            0x00 if len == 0 => return WireName::from_labels(labels).ok(),
+            0x00 => {
+                let start = at.checked_add(1)?;
+                let end = start.checked_add(usize::from(len))?;
+                labels.push(msg.get(start..end)?);
+                at = end;
+            }
+            0xC0 => {
+                let target = usize::from(get_u16(msg, at)? & 0x3FFF);
+                if target >= at {
+                    return None;
+                }
+                at = target;
+            }
             _ => return None,
         }
     }

@@ -135,35 +135,6 @@ async fn serve(
     let _result = tokio::io::copy_bidirectional(&mut stream, &mut destination).await;
 }
 
-/// Waits until provider `id` has no check running or owed and its feed no ingest: the point to
-/// change its route or secrets at. While a nudge waits for its check the poller makes no
-/// receives (feed-scheduling.md §7 Pacing), and a check that found the feed still ingesting
-/// leaves the feed out and owes it another, which the provider's `min_interval` then holds back
-/// for a minute: a step that needs the next receive would wait that out. Moving on only from
-/// here keeps every such step on its own events, so a route change that failed to let the next
-/// check run at once would fail the test rather than be waited out.
-async fn quiet(c: &Core, id: &'static str, what: &str) {
-    wait_until(what, || async move {
-        let pending: i64 = c
-            .state
-            .db
-            .read(move |db| {
-                Ok::<_, anyhow::Error>(db.query_row(
-                    "SELECT count(*) FROM feed_provider_state WHERE provider_id = ?1 AND nudged_at IS NOT NULL",
-                    [id],
-                    |r| r.get(0),
-                )?)
-            })
-            .await
-            .unwrap();
-        pending == 0
-            && c.state.feeds.owed(id).is_none()
-            && !c.state.feeds.is_checking(id)
-            && !c.state.feeds.is_busy(id)
-    })
-    .await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn http_and_https_proxies_tunnel_downloads_and_signed_queue_operations() {
     for protocol in ["http", "https"] {

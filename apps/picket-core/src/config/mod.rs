@@ -2,6 +2,7 @@
 //! and the change journal. [`ConfigStore`] is the async handle the rest of core uses.
 
 pub mod applies;
+pub mod change;
 pub mod credentials;
 pub mod feed_live;
 pub mod journal;
