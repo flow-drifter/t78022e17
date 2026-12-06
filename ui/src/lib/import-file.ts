@@ -450,16 +450,23 @@ function* slices(text: string, size = 64 * 1024): Generator<string> {
 }
 
 /** A file's text decoded as UTF-8 as it streams (a leading BOM dropped, as `Blob.text()` does). */
-async function* decoded(file: Blob): AsyncGenerator<string> {
+async function* decoded(file: Blob, signal?: AbortSignal): AsyncGenerator<string> {
   if (typeof file.stream === "function" && typeof TextDecoderStream === "function") {
-    const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+    const reader = file.stream().pipeThrough(new TextDecoderStream(), { signal }).getReader();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return;
       yield value;
     }
   }
-  yield* slices(await blobText(file));
+  const decoder = new TextDecoder();
+  for (let offset = 0; offset < file.size; offset += HEAD_BYTES) {
+    signal?.throwIfAborted();
+    const bytes = await file.slice(offset, offset + HEAD_BYTES).arrayBuffer();
+    signal?.throwIfAborted();
+    yield decoder.decode(bytes, { stream: true });
+  }
+  yield decoder.decode();
 }
 
 const BOM = [0xef, 0xbb, 0xbf];
@@ -503,7 +510,7 @@ export function hasSource(s: ImportSourceValue): boolean {
  * it), so what past the head makes it an export decides the kind as it does for core
  * (feeds.md §4), and the import's query never sends a setting such a file declares.
  */
-export async function importBody(src: ImportSourceValue): Promise<{ body: Blob; kind: ImportKind }> {
+export async function importBody(src: ImportSourceValue, signal?: AbortSignal): Promise<{ body: Blob; kind: ImportKind }> {
   const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
   const lineFormat = info.kind === "list" || info.kind === "file-export";
   const keys = info.partial && !lineFormat ? new TopLevelKeys() : null;
@@ -516,7 +523,9 @@ export async function importBody(src: ImportSourceValue): Promise<{ body: Blob; 
     return header.result() ? "file-export" : "list";
   };
   if (src.file) {
-    if (onText) for await (const chunk of decoded(src.file)) onText(chunk);
+    signal?.throwIfAborted();
+    if (onText) for await (const chunk of decoded(src.file, signal)) onText(chunk);
+    signal?.throwIfAborted();
     const kind = onText ? kindNow() : info.kind;
     if (kind === "json-export") return { body: await withoutBom(src.file), kind };
     return { body: src.file.slice(0, src.file.size, "application/octet-stream"), kind };

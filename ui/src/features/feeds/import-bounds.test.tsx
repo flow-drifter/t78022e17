@@ -1,7 +1,7 @@
 // Import preparation is bounded (api.md §7), on every import path, and the contract compares
 // import settings as core does (feeds/transfer.rs).
 import { describe, expect, it } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient } from "@tanstack/react-query";
 import { mockApi, mutations } from "@/test/mock-api";
@@ -73,6 +73,70 @@ describe("import preparation is bounded", () => {
     expect(await downloadCap(new QueryClient())).toEqual({ bytes: 3 * 1024 * 1024, fromSettings: true });
     mockApi([{ method: "GET", path: "/settings", status: 403, body: { error: { code: "forbidden", message: "no" } } }]);
     expect(await downloadCap(new QueryClient())).toEqual({ bytes: DEFAULT_DOWNLOAD_MIB * 1024 * 1024, fromSettings: false });
+  });
+
+  it("skips the file size probe when Cancel precedes the settings answer", async () => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    const { fixtures } = mockApi();
+    let waiting = false;
+    let hold = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { calls } = mockApi([...core.routes, {
+      method: "GET", path: "/settings", body: async () => {
+        if (hold) { waiting = true; await gate; }
+        return fixtures["/settings"];
+      },
+    }]);
+    const { queryClient } = renderApp("/feeds/manual-block");
+    await screen.findByTestId("code-editor", undefined, T);
+    await user.click(screen.getByRole("button", { name: /Import…/ }));
+    const dialog = await screen.findByRole("dialog");
+    const file = new File(["x.example\n"], "list.txt");
+    await user.upload(within(dialog).getByLabelText("File"), file);
+    await within(dialog).findByText(/a plain list file/, undefined, T);
+    let slices = 0;
+    const slice = file.slice.bind(file);
+    file.slice = (...args) => { slices++; return slice(...args); };
+    hold = true;
+    try {
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(waiting).toBe(true), T);
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    } finally { release(); }
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0), T);
+    expect(slices).toBe(0);
+    expect(mutations(calls)).toHaveLength(0);
+  });
+
+  it.each(["Cancel", "unmount"] as const)("releases a stalled file stream on %s before sending an import", async (action) => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    const { calls } = mockApi([...core.routes, core.importRoute("x\n")]);
+    const { unmount, queryClient } = renderApp("/feeds/manual-block");
+    await screen.findByTestId("code-editor", undefined, T);
+    await user.click(screen.getByRole("button", { name: /Import…/ }));
+    const dialog = await screen.findByRole("dialog");
+    const file = new File(['{"padding":"' + "a".repeat(300000) + '"}'], "partial.json");
+    let reading = false;
+    let cancelled = false;
+    file.stream = () => new ReadableStream({
+      pull() { reading = true; },
+      cancel() { cancelled = true; },
+    });
+    await user.upload(within(dialog).getByLabelText("File"), file);
+    const submit = within(dialog).getByRole("button", { name: "Import" });
+    await waitFor(() => expect(submit).toBeEnabled(), T);
+    await user.click(submit);
+    await waitFor(() => expect(reading).toBe(true), T);
+    if (action === "Cancel") await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    else unmount();
+    await waitFor(() => {
+      expect(cancelled).toBe(true);
+      expect(queryClient.isMutating()).toBe(0);
+    }, T);
+    expect(mutations(calls)).toHaveLength(0);
   });
 
   it("Import… refuses a plain list over the cap without reading it or sending anything", async () => {

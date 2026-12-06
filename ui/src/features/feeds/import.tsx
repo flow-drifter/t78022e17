@@ -175,13 +175,14 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
-  const open = React.useRef(true);
+  const preparation = React.useRef<AbortController | null>(null);
   React.useLayoutEffect(() => {
-    open.current = true;
-    return () => { open.current = false; };
+    const controller = new AbortController();
+    preparation.current = controller;
+    return () => controller.abort();
   }, []);
   const close = () => {
-    open.current = false;
+    preparation.current?.abort();
     onClose();
   };
   // Keep the first base shown to this dialog, including recovery or editor data that arrives
@@ -205,16 +206,17 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     mutationFn: async () => {
       setFailed(null);
       // A file core could not take is refused before it is read (api.md §7).
-      const tooLarge = await importSizeProblem(src, await downloadCap(qc));
+      const signal = preparation.current?.signal;
+      if (!signal) throw new DOMException("Import cancelled", "AbortError");
+      const cap = await downloadCap(qc);
+      signal.throwIfAborted();
+      const tooLarge = await importSizeProblem(src, cap);
+      signal.throwIfAborted();
       if (tooLarge) throw new Error(tooLarge);
-      const ensureOpen = () => {
-        if (!open.current) throw new DOMException("Import cancelled", "AbortError");
-      };
-      ensureOpen();
       const post = async (observed?: string | null) => {
-        ensureOpen();
-        const { body, kind: sent } = await importBody(src);
-        ensureOpen();
+        signal.throwIfAborted();
+        const { body, kind: sent } = await importBody(src, signal);
+        signal.throwIfAborted();
         // The first displayed version can arrive while status or the upload body is being read.
         const base = manual && !retryFresh && boundBase.current ? boundBase.current.version : observed;
         return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
@@ -248,7 +250,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
     onSuccess: ({ result: r, repaired }) => {
       invalidateConfig(qc, "feeds");
       void qc.invalidateQueries({ queryKey: ["feeds", id] });
-      if (!open.current) return;
+      if (preparation.current?.signal.aborted) return;
       // A feed that is off gets no update (feeds.md §1): its saves are read once it is on.
       onDone(
         !manual
@@ -264,7 +266,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       close();
     },
     onError: (e) => {
-      if (!open.current) return;
+      if (preparation.current?.signal.aborted) return;
       if (manual && e instanceof ApiError && e.status === 409) {
         // A stale base_version (api.md §7): the next try inside this dialog reads core's current
         // version without unpinning or disturbing a recovery screen behind the dialog.
