@@ -77,7 +77,7 @@ stream_sha_and_bytes() { # path
 	stream_sha=""; stream_bytes=""
 	sab_out=$(
 		exec 2>/dev/null 6<"$sab_file" || exit 1
-		sab_dir=$(mktemp -d "${TMPDIR:-/tmp}/fetch-top-lists-stream.XXXXXX") || exit 1
+		sab_dir=$(mktemp -d "$scratch_dir/fetch-top-lists-stream.XXXXXX") || exit 1
 		if ! mkfifo "$sab_dir/sum.fifo" "$sab_dir/len.fifo"; then
 			rm -rf -- "$sab_dir"
 			exit 1
@@ -233,11 +233,7 @@ capture_and_validate_manifest() { # manifest require-https expected-id out-copy 
 }
 
 mktemp_manifest() {
-	mm_tmp_dir=$(cd -P -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || {
-		err "cannot create temp file for manifest"
-		return 1
-	}
-	mktemp "$mm_tmp_dir/fetch-top-lists-manifest.XXXXXX" || {
+	mktemp "$scratch_dir/fetch-top-lists-manifest.XXXXXX" || {
 		err "cannot create temp file for manifest"
 		return 1
 	}
@@ -279,10 +275,14 @@ header_version() { # file
 
 # Pins the snapshot directory once via `cd -P` in a subshell, captures MANIFEST.tsv once, and
 # streams each regular list file once from `.` to verify both its SHA-256 digest and byte count.
-verify_dir() { # snapshot-dir [expected-id] [display-dir]
+verify_dir() { # snapshot-dir [expected-id] [display-dir] [expected-dev:ino]
 	vd_arg="$1"; vd_want_id="${2:-}"; vd_display="${3:-$1}"
 	(
 		cd -P -- "$vd_arg" 2>/dev/null || { err "snapshot directory not found: $vd_display"; exit 1; }
+		if [ -n "${4:-}" ] && [ "$(stat_id .)" != "$4" ]; then
+			err "snapshot directory changed before verification: $vd_display"
+			exit 1
+		fi
 		validate_manifest "./$MANIFEST_NAME" 0 "$vd_want_id" "$vd_display/$MANIFEST_NAME" || exit 1
 		vd_id="$validated_manifest_id"; vd_rows="$validated_rows"; vd_bad=0
 		while IFS= read -r vd_line || [ -n "$vd_line" ]; do
@@ -1413,7 +1413,7 @@ verify() { # snapshot-dir
 	ver_status=0
 	if [ -n "$locked_snapshots_dir" ]; then
 		# CWD `.` is already bound to locked FD 8 (pure POSIX, no `/proc/self/fd`).
-		verify_dir "$locked_target_rel" "" "$locked_resolved_dir" || ver_status=$?
+		verify_dir "$locked_target_rel" "" "$locked_resolved_dir" "$locked_resolved_id" || ver_status=$?
 		exec 8>&-
 	else
 		verify_dir "$locked_resolved_dir" || ver_status=$?
@@ -1449,12 +1449,7 @@ reproduce() { # manifest
 			elif explicit_missing_snapshot_id "$rep_arg" "$rep_recover_lock"; then
 				rep_required_id="$requested_dangling_id"
 				recover_dangling_current "$rep_recover_root" "" "$rep_required_id" || exit 1
-			else
-				recover_dangling_current "$rep_recover_root" || exit 1
 			fi
-		fi
-		if [ -z "$rep_promoted_id" ] && [ -z "$rep_required_id" ]; then
-			recover_dangling_current "$dir" || exit 1
 		fi
 	fi
 
@@ -1549,6 +1544,7 @@ reproduce() { # manifest
 	trap - EXIT
 }
 
+scratch_dir=$(absolutize_path "${TMPDIR:-/tmp}") || die "cannot resolve the temporary directory"
 case "${1:-fetch}" in
 fetch) [ $# -le 1 ] || die "usage: $0 [fetch | verify [SNAPSHOT] | reproduce MANIFEST.tsv]"; fetch_all ;;
 verify) [ $# -le 2 ] || die "usage: $0 verify [SNAPSHOT]"; verify "${2:-$dir/current}" ;;

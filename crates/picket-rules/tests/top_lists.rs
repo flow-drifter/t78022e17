@@ -2052,6 +2052,54 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn relative_tmpdir_works_through_reproduce_and_verify() {
+        let rig = ShellRig::new("relative-tmpdir");
+        let (_, manifests) = rig.build_snapshot_fixtures(&["v1"]);
+        let cache = rig.tmp.path().join("cache");
+        let tmp = rig.tmp.path().join("scratch space");
+        std::fs::create_dir(&tmp).unwrap();
+        for args in [vec!["reproduce", manifests[0].to_str().unwrap()], vec!["verify"]] {
+            let output = rig
+                .spawn_shell(
+                    &cache,
+                    &rig.bin,
+                    Some(rig.tmp.path()),
+                    &[("TMPDIR", "scratch space")],
+                    &args,
+                )
+                .join()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(tmp.read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_unrelated_manifest_leaves_recovery_backups_in_place() {
+        let rig = ShellRig::new("unrelated-manifest");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["v1"]);
+        let cache = rig.tmp.path().join("cache");
+        assert!(rig.repro(&cache, &manifests[0]).status.success());
+        let snapshots = cache.join("snapshots");
+        let live = snapshots.join(&ids[0]);
+        let backup = snapshots.join(format!(".hold.{}.saved", ids[0]));
+        std::fs::rename(&live, &backup).unwrap();
+        // Neither the configured output cache nor an enclosing cache can establish which
+        // manifest the caller meant when the named input is unrelated to its current snapshot.
+        for missing in [rig.tmp.path().join("absent.tsv"), snapshots.join("absent.tsv")] {
+            assert!(!rig.repro(&cache, &missing).status.success());
+            assert!(!live.exists());
+            assert!(backup.join(MANIFEST_NAME).is_file());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn reproduce_validates_manifest_and_sizes_before_publishing() {
         use std::os::unix::fs::symlink;
 
