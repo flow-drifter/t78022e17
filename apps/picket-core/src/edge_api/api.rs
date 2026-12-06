@@ -178,39 +178,56 @@ fn clock_refusal() -> Response {
     )
 }
 
+/// Most CSR windows held at once: one per registration that asked within about the last window.
+/// Past it a registration without a window gets none, and is refused until ended windows are next
+/// dropped; no window is given up early, as that would restart its allowance.
+pub const MAX_CSR_WINDOWS: usize = 4096;
+
 /// CSR admission per registration: an edge and the key it is registered with (fixed windows).
-/// Each edge has one window, for the key it counts: a request with another key (the registration
-/// that replaced it, or, for the moment a key change commits, the one it replaced) starts a window
-/// of that key's own in its place. A replacement key's allowance is its own, so nothing the
-/// replaced key's requests did spends it, and key changes don't add windows. Ended windows are
-/// dropped at most once a window, so no admission pays for a pass over the others.
+/// Each registration counts in a window of its own, which only its own requests and its own end
+/// change. A replaced key's request that passed its checks late (the registry follows a commit a
+/// moment after it) counts against the replaced key and never touches the replacement's window,
+/// so the replacement's allowance is its own and is never restarted early; the replaced key's
+/// window ends like any other. Ended windows are dropped at most once a window, so no admission
+/// pays for a pass over the others, and at most [`MAX_CSR_WINDOWS`] are held. The lock is taken
+/// alone and never held across an await.
 #[derive(Default)]
 pub struct CsrLimiter {
     windows: Mutex<CsrWindows>,
     body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    signed_pause: Mutex<Option<Arc<crate::logs::analysis::Pause>>>,
+    pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
 }
 
-/// The edges' CSR windows ([`CsrLimiter`]).
+/// Tests: the places a CSR can be held ([`CsrLimiter::pause_at`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CsrPoint {
+    /// Once the registry has been asked again, before the allowance is taken from.
+    BeforeAdmission,
+    /// Once signed, before the registration is read for the last time.
+    AfterSigning,
+}
+
+/// The registrations' CSR windows ([`CsrLimiter`]).
 #[derive(Default)]
 struct CsrWindows {
-    by_edge: HashMap<String, CsrWindow>,
+    /// By edge and key.
+    by_registration: HashMap<(String, String), CsrWindow>,
     /// When ended windows were last dropped.
     dropped_at: Option<tokio::time::Instant>,
     /// Passes made to drop them (tests).
     passes: u64,
 }
 
-/// One edge's CSR window: the key it counts, when it began, and the CSRs taken in it.
+/// One registration's CSR window: when it began, and the CSRs taken in it.
 struct CsrWindow {
-    key: String,
     start: tokio::time::Instant,
     taken: u32,
 }
 
 impl CsrLimiter {
     /// Takes one CSR from the allowance of `edge` registered with `key`; false once it is spent
-    /// for this window.
+    /// for this window (or no window can be held for it now, [`MAX_CSR_WINDOWS`]).
     pub fn admit(&self, edge: &str, key: &str) -> bool {
         let now = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
@@ -218,27 +235,26 @@ impl CsrLimiter {
         };
         let w = &mut *g;
         if w.dropped_at.is_none_or(|t| now.duration_since(t) >= CSR_WINDOW) {
-            w.by_edge.retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
+            w.by_registration
+                .retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
             w.dropped_at = Some(now);
             w.passes += 1;
         }
-        match w.by_edge.get_mut(edge) {
-            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
+        let id = (edge.to_string(), key.to_string());
+        if let Some(e) = w.by_registration.get_mut(&id) {
+            if now.duration_since(e.start) < CSR_WINDOW {
                 e.taken = e.taken.saturating_add(1);
-                e.taken <= CSR_PER_WINDOW
+                return e.taken <= CSR_PER_WINDOW;
             }
-            _ => {
-                w.by_edge.insert(
-                    edge.to_string(),
-                    CsrWindow {
-                        key: key.to_string(),
-                        start: now,
-                        taken: 1,
-                    },
-                );
-                true
-            }
+            // Its own window ended: the next one.
+            *e = CsrWindow { start: now, taken: 1 };
+            return true;
         }
+        if w.by_registration.len() >= MAX_CSR_WINDOWS {
+            return false;
+        }
+        w.by_registration.insert(id, CsrWindow { start: now, taken: 1 });
+        true
     }
 
     /// The CSRs `edge` registered with `key` may still have signed in the current window.
@@ -247,10 +263,8 @@ impl CsrLimiter {
         let Ok(g) = self.windows.lock() else {
             return 0;
         };
-        match g.by_edge.get(edge) {
-            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
-                CSR_PER_WINDOW.saturating_sub(e.taken)
-            }
+        match g.by_registration.get(&(edge.to_string(), key.to_string())) {
+            Some(e) if now.duration_since(e.start) < CSR_WINDOW => CSR_PER_WINDOW.saturating_sub(e.taken),
             _ => CSR_PER_WINDOW,
         }
     }
@@ -260,7 +274,7 @@ impl CsrLimiter {
     pub fn held(&self) -> (usize, u64) {
         self.windows
             .lock()
-            .map(|g| (g.by_edge.len(), g.passes))
+            .map(|g| (g.by_registration.len(), g.passes))
             .unwrap_or_default()
     }
 
@@ -292,19 +306,18 @@ impl CsrLimiter {
         }))
     }
 
-    /// Tests: the next CSR signed signals `reached` and waits for `resume` before its
-    /// registration is read for the last time ([`csr`]).
+    /// Tests: the next CSR to reach `point` signals `reached` and waits for `resume` ([`csr`]).
     #[doc(hidden)]
-    pub fn pause_after_signing(&self) -> Arc<crate::logs::analysis::Pause> {
+    pub fn pause_at(&self, point: CsrPoint) -> Arc<crate::logs::analysis::Pause> {
         let p = Arc::new(crate::logs::analysis::Pause::default());
-        if let Ok(mut g) = self.signed_pause.lock() {
-            *g = Some(p.clone());
+        if let Ok(mut m) = self.pauses.lock() {
+            m.insert(point, p.clone());
         }
         p
     }
 
-    async fn paused_after_signing(&self) {
-        let p = self.signed_pause.lock().ok().and_then(|mut g| g.take());
+    async fn paused_at(&self, point: CsrPoint) {
+        let p = self.pauses.lock().ok().and_then(|mut m| m.remove(&point));
         if let Some(p) = p {
             p.reached.notify_one();
             p.resume.notified().await;
@@ -397,6 +410,7 @@ pub async fn csr(
     if !state.clock.synced() {
         return clock_refusal();
     }
+    state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
     if !state.edges.csr.admit(&peer.edge_id, &peer.fingerprint) {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -454,7 +468,7 @@ pub async fn csr(
             // it commits): a key change or deletion committed before this read drops it (api.md
             // §1 Key change). A read on a reader connection: signing stays off the writer, and the
             // read sees every commit made before it starts.
-            state.edges.csr.paused_after_signing().await;
+            state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
             match crate::edges::holds_key(&state.db, &peer.edge_id, &peer.fingerprint).await {
                 Ok(true) => {}
                 Ok(false) => {
