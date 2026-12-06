@@ -1895,14 +1895,15 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
         assert!(has(&g.b, cidr), "{cidr} missing");
     }
 
-    // 3. Full set with partial deletion success + timeout: the first deletion frees a slot that
-    // the retried set_full addition uses immediately (after socket reopen), while the unresolved
-    // deletion remains pending until the next re-assert.
+    // 3. Full set with partial deletion success + persistent timeout (survives fresh-socket probe):
+    // the first deletion frees a slot that the retried set_full addition uses immediately, while
+    // the unresolved deletion remains visibly pending until the next re-assert.
     let old_a = current[0].clone();
     let old_b = current[1].clone();
     current[0] = "198.51.100.10/32".into();
     current[1] = "198.51.100.11/32".into();
     g.b.st().del_ctl_faults.push_back((1, IpsetError::Timeout));
+    g.b.st().del_ctl_faults.push_back((0, IpsetError::Timeout));
     r.always_reachable = current.clone();
     let resp = g.apply(&r);
     assert!(!resp.rules_ok, "{resp:?}");
@@ -1913,8 +1914,8 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     );
     assert_eq!(
         take_log(&g.b).len(),
-        3,
-        "retry must run when one deletion succeeded"
+        4,
+        "initial add + initial del + 1 fresh-socket del probe + retry add"
     );
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
     assert!(!has(&g.b, &old_a), "confirmed deletion removed {old_a}");
@@ -1933,13 +1934,14 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
     take_log(&g.b);
 
-    // 4. One eligible set_full addition + two deletions where one succeeds and one times out:
-    // the addition succeeds on retry, yet the unresolved deletion stays pending.
+    // 4. One eligible set_full addition + two deletions where one succeeds and one persistently
+    // times out: the addition succeeds on retry, yet the unresolved deletion stays visibly pending.
     let old_c = current[2].clone();
     let old_d = current[3].clone();
     current.remove(3);
     current[2] = "198.51.100.20/32".into();
     g.b.st().del_ctl_faults.push_back((1, IpsetError::Timeout));
+    g.b.st().del_ctl_faults.push_back((0, IpsetError::Timeout));
     r.always_reachable = current.clone();
     let resp = g.apply(&r);
     assert!(!resp.rules_ok, "{resp:?}");
@@ -1956,25 +1958,29 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     assert!(!has(&g.b, &old_d));
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
 
-    // Refill to STATIC_MAX for cases 5 and 6.
+    // Refill to STATIC_MAX for cases 5a, 5b, and 6.
     current.push(old_d);
     r.always_reachable = current.clone();
     assert!(g.apply(&r).rules_ok);
     take_log(&g.b);
 
-    // 5. Mixed initial add failure (one real set_full, one timeout): only the set_full entry is
-    // retried after deletions free space, and the timed-out addition keeps the set pending.
+    // 5a. Mixed initial add failure (one real set_full + one non-transport kernel error): every
+    // add was attempted, so deletions free space, ONLY the set_full entry retries, and the kernel
+    // error stays pending.
     let old_e = current[4].clone();
     let old_f = current[5].clone();
     current[4] = "198.51.100.30/32".into();
     current[5] = "198.51.100.31/32".into();
-    g.b.st().add_ctl_faults.push_back((1, IpsetError::Timeout));
+    g.b.st().add_ctl_faults.push_back((
+        1,
+        IpsetError::Kernel(picket_edge_helper::ipset::proto::IPSET_ERR_HASH_ELEM),
+    ));
     r.always_reachable = current.clone();
     let resp = g.apply(&r);
     assert!(!resp.rules_ok, "{resp:?}");
     assert!(
         resp.pending
-            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+            .contains(&"entries:picket-static4:kernel_error_4353".to_string()),
         "{resp:?}"
     );
     let calls = take_log(&g.b);
@@ -1994,10 +2000,40 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     assert!(has(&g.b, "198.51.100.31/32"));
     take_log(&g.b);
 
-    // 6. When zero deletions succeed, set_full additions are not retried; when no deletions exist
-    // and set_full occurs, set_full is preserved in pending.
+    // 5b. Full-set mixed initial add failure with a transport interruption (set_full + Timeout):
+    // must NOT delete preexisting entries while later additions were interrupted; converges cleanly
+    // on the next re-assert pass.
+    let old_h = current[4].clone();
+    let old_i = current[5].clone();
+    current[4] = "198.51.100.35/32".into();
+    current[5] = "198.51.100.36/32".into();
+    g.b.st().add_ctl_faults.push_back((1, IpsetError::Timeout));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let calls = take_log(&g.b);
+    assert_eq!(
+        calls.len(),
+        1,
+        "must not delete preexisting coverage after transport interruption in adds: {calls:?}"
+    );
+    assert!(has(&g.b, &old_h) && has(&g.b, &old_i));
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert!(!has(&g.b, &old_h) && !has(&g.b, &old_i));
+    assert!(has(&g.b, "198.51.100.35/32") && has(&g.b, "198.51.100.36/32"));
+    take_log(&g.b);
+
+    // 6. When zero deletions succeed (persistent outage), set_full additions are not retried; when
+    // no deletions exist and set_full occurs, set_full is preserved in pending.
     let old_g = current[6].clone();
     current[6] = "198.51.100.40/32".into();
+    g.b.st().del_ctl_faults.push_back((0, IpsetError::Timeout));
     g.b.st().del_ctl_faults.push_back((0, IpsetError::Timeout));
     r.always_reachable = current.clone();
     let resp = g.apply(&r);
@@ -2009,8 +2045,8 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     );
     assert_eq!(
         take_log(&g.b).len(),
-        2,
-        "must not retry when no deletion freed space"
+        3,
+        "initial add + initial del + 1 fresh-socket del probe; must not retry set_full add"
     );
     assert!(has(&g.b, &old_g));
     assert!(!has(&g.b, "198.51.100.40/32"));
@@ -2032,4 +2068,213 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     );
     assert_eq!(take_log(&g.b).len(), 1);
     assert_eq!(nets(&g.b, sets::STATIC4), ["10.3.0.1/32"]);
+}
+
+#[test]
+fn static_and_exempt_add_transport_interruption_preserves_coverage_and_converges() {
+    use picket_edge_helper::fake::CtlLog;
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    let old_static: Vec<String> = (0..150u32).map(|i| format!("10.1.0.{i}/32")).collect();
+    let new_static: Vec<String> = (0..150u32).map(|i| format!("198.51.100.{i}/32")).collect();
+    let old_exempt: Vec<String> = (0..100u32).map(|i| format!("100.64.1.{i}/32")).collect();
+    let new_exempt: Vec<String> = (0..100u32).map(|i| format!("203.0.113.{i}/32")).collect();
+
+    let mut r = lan();
+    r.always_reachable = old_static.clone();
+    r.exempt = old_exempt.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // Interrupt multi-chunk additions on both sets (after chunk 0 of 64 entries): neither set may
+    // run ipset_del_ctl while later replacements were never attempted.
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.add_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.add_ctl_faults
+            .push_back((64, IpsetError::Io("broken pipe".into())));
+    }
+    r.always_reachable = new_static.clone();
+    r.exempt = new_exempt.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-exempt4:netlink_io".to_string()),
+        "{resp:?}"
+    );
+    let log = g.b.st().ctl_log.take().unwrap();
+    assert!(
+        log.iter().all(|c| matches!(c, CtlLog::Add { .. })),
+        "no deletions may run after interrupted adds: {log:?}"
+    );
+    assert_eq!(log.len(), 2);
+
+    // Every preexisting entry stays active alongside the 64 additions that already landed.
+    let s4_mid: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(s4_mid.len(), 150 + 64);
+    for cidr in &old_static {
+        assert!(s4_mid.contains(&net(cidr)), "lost static coverage for {cidr}");
+    }
+    let e4_mid: Vec<_> = g.b.members(sets::EXEMPT4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(e4_mid.len(), 100 + 64);
+    for cidr in &old_exempt {
+        assert!(e4_mid.contains(&net(cidr)), "lost exempt coverage for {cidr}");
+    }
+
+    // Next pass adds the remaining 86 / 36 replacements first, then deletes preexisting entries.
+    g.b.st().ctl_log = Some(Vec::new());
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    for (set, expected_add, want_list) in [
+        (sets::STATIC4, 86usize, &new_static),
+        (sets::EXEMPT4, 36usize, &new_exempt),
+    ] {
+        let calls: Vec<_> = log
+            .iter()
+            .filter(|c| match c {
+                CtlLog::Add { set: s, .. } | CtlLog::Del { set: s, .. } => *s == set,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2, "{set}: {calls:?}");
+        match calls[0] {
+            CtlLog::Add { elems, .. } => assert_eq!(elems.len(), expected_add),
+            other => panic!("expected Add, got {other:?}"),
+        }
+        match calls[1] {
+            CtlLog::Del { before, .. } => {
+                for cidr in want_list {
+                    assert!(
+                        before.contains(&net(cidr)),
+                        "{set}: replacement {cidr} must be present before deleting old entries"
+                    );
+                }
+            }
+            other => panic!("expected Del, got {other:?}"),
+        }
+        let mut installed = g.b.members(set);
+        installed.sort_unstable();
+        let mut expected: Vec<_> = want_list.iter().map(|c| (net(c), None)).collect();
+        expected.sort_unstable();
+        assert_eq!(installed, expected, "{set}");
+    }
+}
+
+#[test]
+fn static_and_exempt_interrupted_delete_recovers_promptly_and_reports_persistent_outage() {
+    use picket_edge_helper::fake::CtlLog;
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    let initial_static: Vec<String> = (0..150u32).map(|i| format!("10.2.0.{i}/32")).collect();
+    let initial_exempt: Vec<String> = (0..100u32).map(|i| format!("100.64.2.{i}/32")).collect();
+
+    let mut r = lan();
+    r.always_reachable = initial_static.clone();
+    r.exempt = initial_exempt.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // 1. Multi-hop transient transport interruptions in the middle of STATIC4's multi-chunk
+    //    deletions (150 entries: chunk 0 succeeds, chunk 1 hits Timeout, fresh socket deletes 64
+    //    more then hits Io, second fresh socket finishes remaining 22) complete promptly in ONE
+    //    apply pass without re-sending already-deleted entries.
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.del_ctl_faults
+            .push_back((64, IpsetError::Io("broken pipe".into())));
+    }
+    r.always_reachable = Vec::new();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    assert!(g.b.members(sets::STATIC4).is_empty());
+    let log = g.b.st().ctl_log.take().unwrap();
+    let s4_dels: Vec<usize> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(elems.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(s4_dels, vec![150, 86, 22]);
+
+    // 2. Single transient transport interruption on EXEMPT4 (100 entries: 64 succeed then Timeout)
+    //    recovers the remaining 36 promptly in ONE apply pass.
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+    }
+    r.exempt = Vec::new();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    assert!(g.b.members(sets::EXEMPT4).is_empty());
+    let log = g.b.st().ctl_log.take().unwrap();
+    let e4_dels: Vec<usize> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Del {
+                set: sets::EXEMPT4,
+                elems,
+                ..
+            } => Some(elems.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(e4_dels, vec![100, 36]);
+
+    // 3. Persistent delete outage after partial chunk progress: stops immediately after 1
+    //    fresh-socket probe, stays visibly pending (no silent success), and converges on the next
+    //    2 s Reassert pass once healthy.
+    r.always_reachable = initial_static.clone();
+    assert!(g.apply(&r).rules_ok);
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = Vec::new();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let log = g.b.st().ctl_log.take().unwrap();
+    let dels: Vec<usize> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(elems.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dels,
+        vec![150, 86],
+        "must stop after 1 zero-progress fresh-socket probe"
+    );
+    assert_eq!(g.b.members(sets::STATIC4).len(), 86);
+
+    // Outage clears -> next pass (2 s Reassert) revokes remaining 86 entries and clears pending.
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert!(g.b.members(sets::STATIC4).is_empty());
 }

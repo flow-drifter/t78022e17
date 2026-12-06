@@ -30,7 +30,17 @@ pub trait Backend: Send + Sync + 'static {
     fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError>;
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError>;
     fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError>;
-    fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError>;
+    fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
+        self.ipset_list_observed(name, &mut |m, _| sink(m))
+    }
+    /// Lists `name`, delivering each member alongside the monotonic timestamp (`mono()`) sampled
+    /// when the kernel reply datagram carrying that member was received, before user-space decode
+    /// and callback fan-out.
+    fn ipset_list_observed(
+        &self,
+        name: &str,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError>;
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError>;
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
@@ -155,8 +165,15 @@ impl Backend for RealBackend {
     fn ipset_destroy(&self, name: &str) -> Result<(), IpsetError> {
         Self::with(&self.ctl, |s| s.destroy(name))
     }
-    fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
-        Self::with(&self.ctl, |s| s.list(name, sink))
+    fn ipset_list_observed(
+        &self,
+        name: &str,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        let origin = self.origin;
+        Self::with(&self.ctl, |s| {
+            s.list_observed(name, &mut || origin.elapsed(), sink)
+        })
     }
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError> {
         Self::with(&self.ctl, |s| s.list_sets(name, sink))

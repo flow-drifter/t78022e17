@@ -221,6 +221,9 @@ fn record_static_results(
     succeeded
 }
 
+/// Maximum bounded fresh-socket retries for transport-interrupted static/exempt deletions.
+const MAX_STATIC_DEL_RETRIES: usize = 3;
+
 impl<B: Backend> Engine<B> {
     pub fn new(b: Arc<B>, shared: Arc<Shared>, platform: Platform) -> Self {
         Self {
@@ -589,7 +592,9 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Add before deleting to keep coverage continuous. Retry capacity failures only if a
+    /// Add before deleting to keep coverage continuous. If a transport error interrupts the
+    /// additions (leaving later replacements unattempted), stop before deleting preexisting
+    /// members so coverage is preserved for the next pass. Retry `set_full` failures only if a
     /// deletion made space, and preserve the first error that a retry cannot resolve.
     fn update_static_members(
         &self,
@@ -605,6 +610,7 @@ impl<B: Backend> Engine<B> {
         let mut adds: Vec<_> = want.difference(&have).map(op).collect();
         let mut failed = None;
         let mut capacity_error = None;
+        let mut add_interrupted = false;
         if !adds.is_empty() {
             let mut results = self.b.ipset_add_ctl(&adds).into_iter();
             adds.retain(|_| match results.next() {
@@ -614,14 +620,19 @@ impl<B: Backend> Engine<B> {
                     true
                 }
                 Some(Err(e)) => {
+                    add_interrupted |= e.is_transport();
                     failed.get_or_insert_with(|| e.reason());
                     false
                 }
                 None => {
+                    add_interrupted = true;
                     failed.get_or_insert_with(|| "short_batch".into());
                     false
                 }
             });
+            if add_interrupted {
+                return failed;
+            }
             if adds.is_empty() {
                 adds.shrink_to_fit();
             }
@@ -630,15 +641,60 @@ impl<B: Backend> Engine<B> {
         let dels: Vec<_> = have.difference(&want).map(op).collect();
         drop(want);
         drop(have);
-        let freed =
-            !dels.is_empty() && record_static_results(self.b.ipset_del_ctl(&dels), dels.len(), &mut failed);
-        drop(dels);
+        let freed = !dels.is_empty() && self.run_static_dels(dels, &mut failed);
         if !adds.is_empty() && freed {
             record_static_results(self.b.ipset_add_ctl(&adds), adds.len(), &mut failed);
         } else if !adds.is_empty() {
             return failed.or(capacity_error);
         }
         failed
+    }
+
+    /// Runs static/exempt deletions with bounded fresh-socket recovery for transport-interrupted
+    /// chunks so unfinished revocations finish promptly without retrying a broken socket or
+    /// looping on a persistent outage. Returns whether at least one deletion freed a slot.
+    fn run_static_dels(&self, mut dels: Vec<SetOp>, failed: &mut Option<String>) -> bool {
+        let mut freed = false;
+        let mut retries = 0usize;
+
+        while !dels.is_empty() {
+            let mut results = self.b.ipset_del_ctl(&dels).into_iter();
+            let mut resolved = 0usize;
+            let mut unresolved_transport: Option<String> = None;
+            dels.retain(|_| match results.next() {
+                Some(Ok(())) => {
+                    freed = true;
+                    resolved += 1;
+                    false
+                }
+                Some(Err(e)) if !e.is_transport() => {
+                    failed.get_or_insert_with(|| e.reason());
+                    resolved += 1;
+                    false
+                }
+                Some(Err(e)) => {
+                    unresolved_transport.get_or_insert_with(|| e.reason());
+                    true
+                }
+                None => {
+                    unresolved_transport.get_or_insert_with(|| "short_batch".into());
+                    true
+                }
+            });
+            if dels.is_empty() {
+                break;
+            }
+            // Stop immediately if a fresh-socket retry made zero progress (persistent outage) or
+            // once the bounded retry budget is exhausted; unresolved failures stay visibly pending.
+            if (retries > 0 && resolved == 0) || retries >= MAX_STATIC_DEL_RETRIES {
+                if let Some(reason) = unresolved_transport {
+                    failed.get_or_insert(reason);
+                }
+                break;
+            }
+            retries += 1;
+        }
+        freed
     }
 
     fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {

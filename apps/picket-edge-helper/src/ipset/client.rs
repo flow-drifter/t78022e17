@@ -34,6 +34,41 @@ struct SocketIo {
 trait Transport {
     fn send(&mut self, bytes: &[u8]) -> Result<(), IpsetError>;
     fn recv(&mut self) -> Result<Vec<Reply>, IpsetError>;
+    /// Receives one netlink datagram and stamps `now()` immediately upon receipt, before
+    /// user-space decoding or callback fan-out.
+    fn recv_observed(
+        &mut self,
+        now: &mut dyn FnMut() -> Duration,
+    ) -> Result<(Duration, Vec<Reply>), IpsetError> {
+        let replies = self.recv()?;
+        Ok((now(), replies))
+    }
+}
+
+fn recv_and_decode_observed<'a>(
+    recv_raw: impl FnOnce() -> Result<&'a [u8], IpsetError>,
+    now: &mut dyn FnMut() -> Duration,
+    decode: impl FnOnce(&'a [u8]) -> Result<Vec<Reply>, proto::DecodeError>,
+) -> Result<(Duration, Vec<Reply>), IpsetError> {
+    let buf = recv_raw()?;
+    // Stamp receipt immediately after `recv` returns raw kernel bytes, strictly before
+    // user-space datagram decoding or callback fan-out, because the kernel already snapshotted
+    // member timeouts into this datagram.
+    let received_at = now();
+    let replies = decode(buf)?;
+    Ok((received_at, replies))
+}
+
+impl SocketIo {
+    fn recv_raw(&mut self) -> Result<&[u8], IpsetError> {
+        self.buf.clear();
+        self.buf.reserve(RECV_BUF);
+        let n = self.sock.recv(&mut self.buf, MSG_TRUNC).map_err(io_err)?;
+        if n > self.buf.len() {
+            return Err(IpsetError::Io(format!("netlink datagram of {n} bytes truncated")));
+        }
+        Ok(&self.buf)
+    }
 }
 
 impl Transport for SocketIo {
@@ -46,13 +81,15 @@ impl Transport for SocketIo {
     }
 
     fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
-        self.buf.clear();
-        self.buf.reserve(RECV_BUF);
-        let n = self.sock.recv(&mut self.buf, MSG_TRUNC).map_err(io_err)?;
-        if n > self.buf.len() {
-            return Err(IpsetError::Io(format!("netlink datagram of {n} bytes truncated")));
-        }
-        Ok(proto::decode_datagram(&self.buf)?)
+        let buf = self.recv_raw()?;
+        Ok(proto::decode_datagram(buf)?)
+    }
+
+    fn recv_observed(
+        &mut self,
+        now: &mut dyn FnMut() -> Duration,
+    ) -> Result<(Duration, Vec<Reply>), IpsetError> {
+        recv_and_decode_observed(|| self.recv_raw(), now, proto::decode_datagram)
     }
 }
 
@@ -130,6 +167,54 @@ fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec
     out
 }
 
+/// A multipart dump; `on_msg` gets each ipset message's attributes together with the monotonic
+/// timestamp captured when the datagram carrying that message was received (before decoding).
+fn dump_observed<T: Transport>(
+    io: &mut T,
+    seq_gen: &mut u32,
+    req: &Request,
+    now: &mut dyn FnMut() -> Duration,
+    mut on_msg: impl FnMut(&[u8], Duration) -> Result<(), IpsetError>,
+) -> Result<(), IpsetError> {
+    let seq = next_seq(seq_gen);
+    io.send(&req.encode(seq))?;
+    loop {
+        let (received_at, replies) = io.recv_observed(now)?;
+        for r in replies {
+            if r.seq() != seq {
+                continue;
+            }
+            match r {
+                Reply::Ipset { attrs, .. } => on_msg(&attrs, received_at)?,
+                Reply::Done { errno: 0, .. } => return Ok(()),
+                Reply::Done { errno, .. } | Reply::Error { errno, .. } => {
+                    return Err(IpsetError::Kernel(errno));
+                }
+                Reply::Ack { .. } | Reply::Other { .. } => {}
+            }
+        }
+    }
+}
+
+fn list_observed_with<T: Transport>(
+    io: &mut T,
+    seq_gen: &mut u32,
+    protocol: u8,
+    name: &str,
+    now: &mut dyn FnMut() -> Duration,
+    sink: &mut dyn FnMut(Member, Duration),
+) -> Result<SetHeader, IpsetError> {
+    let mut h = SetHeader::default();
+    let req = proto::req_list(protocol, name, false);
+    let mut bad = 0usize;
+    dump_observed(io, seq_gen, &req, now, |a, observed_at| {
+        bad += proto::decode_list(a, &mut h, &mut |m| sink(m, observed_at))?;
+        Ok(())
+    })?;
+    h.undecoded = u32::try_from(bad).unwrap_or(u32::MAX);
+    Ok(h)
+}
+
 fn io_err(e: io::Error) -> IpsetError {
     if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
         IpsetError::Timeout
@@ -205,23 +290,13 @@ impl NetlinkIpset {
         req: &Request,
         on_msg: &mut dyn FnMut(&[u8]) -> Result<(), IpsetError>,
     ) -> Result<(), IpsetError> {
-        let seq = self.next_seq();
-        self.io.send(&req.encode(seq))?;
-        loop {
-            for r in self.io.recv()? {
-                if r.seq() != seq {
-                    continue;
-                }
-                match r {
-                    Reply::Ipset { attrs, .. } => on_msg(&attrs)?,
-                    Reply::Done { errno: 0, .. } => return Ok(()),
-                    Reply::Done { errno, .. } | Reply::Error { errno, .. } => {
-                        return Err(IpsetError::Kernel(errno));
-                    }
-                    Reply::Ack { .. } | Reply::Other { .. } => {}
-                }
-            }
-        }
+        dump_observed(
+            &mut self.io,
+            &mut self.seq,
+            req,
+            &mut || Duration::ZERO,
+            |a, _| on_msg(a),
+        )
     }
 
     /// `IPSET_CMD_PROTOCOL` round trip: the watchdog probe of the fast path.
@@ -296,15 +371,18 @@ impl NetlinkIpset {
 
     /// Lists a set's members with their remaining timeouts, streaming each to `sink`.
     pub fn list(&mut self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
-        let mut h = SetHeader::default();
-        let req = proto::req_list(self.protocol, name, false);
-        let mut bad = 0usize;
-        self.dump(&req, &mut |a| {
-            bad += proto::decode_list(a, &mut h, sink)?;
-            Ok(())
-        })?;
-        h.undecoded = u32::try_from(bad).unwrap_or(u32::MAX);
-        Ok(h)
+        self.list_observed(name, &mut || Duration::ZERO, &mut |m, _| sink(m))
+    }
+
+    /// Lists a set's members, delivering each alongside the monotonic timestamp captured via `now`
+    /// when the datagram carrying that member was received (before decode and callback fan-out).
+    pub fn list_observed(
+        &mut self,
+        name: &str,
+        now: &mut dyn FnMut() -> Duration,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        list_observed_with(&mut self.io, &mut self.seq, self.protocol, name, now, sink)
     }
 
     /// Lists a `list:set`'s member set names, streaming each to `sink`.
@@ -528,5 +606,156 @@ mod tests {
             }
         }
         assert_eq!(seq, BATCH as u32 - 2);
+    }
+
+    #[test]
+    fn list_observed_stamps_datagram_receipt_before_decode_and_callback_delays() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Build minimal raw IPSET_CMD_LIST reply messages (header + ADT members) matching
+        // `proto::decode_datagram` / `proto::decode_list`.
+        fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+            let len = 4 + payload.len();
+            let aligned = (len + 3) & !3;
+            let mut b = Vec::with_capacity(aligned);
+            b.extend_from_slice(&(len as u16).to_ne_bytes());
+            b.extend_from_slice(&kind.to_ne_bytes());
+            b.extend_from_slice(payload);
+            b.resize(aligned, 0);
+            b
+        }
+        fn list_dgram(seq: u32, members: &[(Ipv4Addr, u32)], done: bool) -> Vec<u8> {
+            let mut adt = Vec::new();
+            for &(ip, timeout) in members {
+                let mut data = Vec::new();
+                data.extend_from_slice(&nla(
+                    proto::IPSET_ATTR_IP | proto::NLA_F_NESTED,
+                    &nla(
+                        proto::IPSET_ATTR_IPADDR_IPV4 | proto::NLA_F_NET_BYTEORDER,
+                        &ip.octets(),
+                    ),
+                ));
+                data.extend_from_slice(&nla(
+                    proto::IPSET_ATTR_TIMEOUT | proto::NLA_F_NET_BYTEORDER,
+                    &timeout.to_be_bytes(),
+                ));
+                adt.extend_from_slice(&nla(proto::IPSET_ATTR_DATA | proto::NLA_F_NESTED, &data));
+            }
+            let mut attrs = Vec::new();
+            attrs.extend_from_slice(&nla(proto::IPSET_ATTR_SETNAME, b"picket-g4\0"));
+            attrs.extend_from_slice(&nla(proto::IPSET_ATTR_TYPENAME, b"hash:ip\0"));
+            attrs.extend_from_slice(&nla(proto::IPSET_ATTR_ADT | proto::NLA_F_NESTED, &adt));
+            let mut msg = Request {
+                cmd: proto::IPSET_CMD_LIST,
+                flags: 2, // NLM_F_MULTI
+                attrs,
+            }
+            .encode(seq);
+            if done {
+                // NLMSG_DONE (type=3, len=20, seq, pid=0, errno=0)
+                let mut end = Vec::with_capacity(20);
+                end.extend_from_slice(&20u32.to_ne_bytes());
+                end.extend_from_slice(&3u16.to_ne_bytes());
+                end.extend_from_slice(&2u16.to_ne_bytes());
+                end.extend_from_slice(&seq.to_ne_bytes());
+                end.extend_from_slice(&0u32.to_ne_bytes());
+                end.extend_from_slice(&0i32.to_ne_bytes());
+                msg.extend_from_slice(&end);
+            }
+            msg
+        }
+
+        struct RawListTransport {
+            clock: Rc<Cell<Duration>>,
+            /// `(raw_bytes, net_wait_before_receipt, decode_delay_after_receipt)`
+            dgrams: VecDeque<(Vec<u8>, Duration, Duration)>,
+            last_buf: Vec<u8>,
+        }
+
+        impl Transport for RawListTransport {
+            fn send(&mut self, _bytes: &[u8]) -> Result<(), IpsetError> {
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                unreachable!("list_observed uses recv_observed")
+            }
+            fn recv_observed(
+                &mut self,
+                now: &mut dyn FnMut() -> Duration,
+            ) -> Result<(Duration, Vec<Reply>), IpsetError> {
+                let (raw, net_wait, decode_delay) = self.dgrams.pop_front().expect("dgram");
+                let clock = self.clock.clone();
+                self.last_buf = raw;
+                let buf = &self.last_buf;
+                recv_and_decode_observed(
+                    || {
+                        // Kernel/network wait happens before recv returns bytes -> NOT charged.
+                        clock.set(clock.get() + net_wait);
+                        Ok(buf.as_slice())
+                    },
+                    now,
+                    |bytes| {
+                        // User-space decode delay happens AFTER receipt stamp -> CHARGED.
+                        let replies = proto::decode_datagram(bytes)?;
+                        clock.set(clock.get() + decode_delay);
+                        Ok(replies)
+                    },
+                )
+            }
+        }
+
+        let clock = Rc::new(Cell::new(Duration::from_secs(100)));
+        let m0 = Ipv4Addr::new(10, 0, 0, 1);
+        let m1 = Ipv4Addr::new(10, 0, 0, 2);
+        let m2 = Ipv4Addr::new(10, 0, 0, 3);
+        let mut io = RawListTransport {
+            clock: clock.clone(),
+            dgrams: VecDeque::from([
+                (
+                    list_dgram(1, &[(m0, 10), (m1, 10)], false),
+                    Duration::from_secs(10), // net wait -> arrives at 110 s
+                    Duration::from_secs(3),  // decode delay -> finishes at 113 s
+                ),
+                (
+                    list_dgram(1, &[(m2, 10)], true),
+                    Duration::from_secs(4), // net wait -> arrives at 119 s (after 2 s sink delay)
+                    Duration::from_secs(1), // decode delay -> finishes at 120 s
+                ),
+            ]),
+            last_buf: Vec::new(),
+        };
+
+        let mut seq = 0;
+        let mut observed = Vec::new();
+        let clock_now = clock.clone();
+        let clock_sink = clock.clone();
+        let hdr = list_observed_with(
+            &mut io,
+            &mut seq,
+            proto::IPSET_PROTOCOL,
+            "picket-g4",
+            &mut || clock_now.get(),
+            &mut |m, obs| {
+                observed.push((m.elem.ip, m.timeout, obs));
+                if observed.len() == 1 {
+                    // Slow callback on member 0 advances clock by 2 s (113 s -> 115 s) before
+                    // member 1 of the SAME datagram runs.
+                    clock_sink.set(clock_sink.get() + Duration::from_secs(2));
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(hdr.name, "picket-g4");
+        assert_eq!(
+            observed,
+            vec![
+                (m0.into(), Some(10), Duration::from_secs(110)),
+                (m1.into(), Some(10), Duration::from_secs(110)),
+                (m2.into(), Some(10), Duration::from_secs(119)),
+            ]
+        );
+        assert_eq!(clock.get(), Duration::from_secs(120));
     }
 }

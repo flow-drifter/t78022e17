@@ -299,8 +299,13 @@ pub struct FakeState {
     pub header_delay: Duration,
     /// Time `ipset_list` waits before observing members.
     pub list_before_delay: Duration,
-    /// Time `ipset_list` advances between successive emitted rows.
+    /// Time `ipset_list` advances between successive datagrams (or rows when `list_dgram_rows <= 1`).
     pub list_per_row_delay: Duration,
+    /// Simulated user-space decode delay applied after a datagram's timeouts and observation
+    /// timestamp are snapshotted, before invoking `sink`.
+    pub list_decode_delay: Duration,
+    /// Number of members packed into each simulated datagram (`<= 1` delivers one row per datagram).
+    pub list_dgram_rows: usize,
     /// Time `ipset_list` advances after emitting all rows.
     pub list_after_delay: Duration,
     /// Optional one-shot hook run at the end of `ipset_list` (after all rows are emitted).
@@ -372,6 +377,8 @@ impl FakeBackend {
                 header_delay: Duration::ZERO,
                 list_before_delay: Duration::ZERO,
                 list_per_row_delay: Duration::ZERO,
+                list_decode_delay: Duration::ZERO,
+                list_dgram_rows: 1,
                 list_after_delay: Duration::ZERO,
                 on_list_after: None,
                 create_fail: Vec::new(),
@@ -653,14 +660,20 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
-        let (list_fail, before_delay, per_row_delay, after_delay) = {
+    fn ipset_list_observed(
+        &self,
+        name: &str,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) -> Result<SetHeader, IpsetError> {
+        let (list_fail, before_delay, per_row_delay, decode_delay, after_delay, dgram_rows) = {
             let st = self.st();
             (
                 st.list_fail.iter().any(|s| s == name),
                 st.list_before_delay,
                 st.list_per_row_delay,
+                st.list_decode_delay,
                 st.list_after_delay,
+                st.list_dgram_rows.max(1),
             )
         };
         if list_fail {
@@ -691,26 +704,38 @@ impl Backend for FakeBackend {
         };
         if let Some(members) = members {
             let timed = h.timeout.is_some();
-            for (idx, (e, exp, nomatch)) in members.into_iter().enumerate() {
-                if idx > 0 && !per_row_delay.is_zero() {
+            let mut decoded = Vec::with_capacity(dgram_rows);
+            for (chunk_idx, chunk) in members.chunks(dgram_rows).enumerate() {
+                if chunk_idx > 0 && !per_row_delay.is_zero() {
                     self.advance(per_row_delay);
                 }
-                let row_now = self.mono();
-                let timeout = match (timed, exp) {
-                    (false, _) => None,
-                    (true, None) => Some(0),
-                    (true, Some(x)) => {
-                        if x <= row_now {
-                            continue;
+                // Kernel snapshots remaining timeouts for every member in this datagram at `obs`,
+                // strictly before user-space decoding and callback fan-out.
+                let obs = self.mono();
+                decoded.clear();
+                for &(e, exp, nomatch) in chunk {
+                    let timeout = match (timed, exp) {
+                        (false, _) => None,
+                        (true, None) => Some(0),
+                        (true, Some(x)) => {
+                            if x <= obs {
+                                continue;
+                            }
+                            Some(((x - obs).as_secs() as u32).max(1))
                         }
-                        Some(((x - row_now).as_secs() as u32).max(1))
-                    }
-                };
-                sink(Member {
-                    elem: e,
-                    timeout,
-                    nomatch,
-                });
+                    };
+                    decoded.push(Member {
+                        elem: e,
+                        timeout,
+                        nomatch,
+                    });
+                }
+                if !decode_delay.is_zero() {
+                    self.advance(decode_delay);
+                }
+                for m in decoded.drain(..) {
+                    sink(m, obs);
+                }
             }
         }
         if !after_delay.is_zero() {

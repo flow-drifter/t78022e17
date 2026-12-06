@@ -25,7 +25,7 @@ use picket_api::helper::{
 };
 
 use crate::backend::{Backend, SetOp};
-use crate::ipset::Elem;
+use crate::ipset::{Elem, IpsetError};
 
 pub const MAX_SNAPSHOTS: usize = 2;
 pub const CURSOR_TTL: Duration = Duration::from_secs(120);
@@ -298,8 +298,76 @@ fn lock(m: &Mutex<DumpStore>) -> std::sync::MutexGuard<'_, DumpStore> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Most members Picket never adds that one dump deletes; any more go at the next dump.
+/// Most members Picket never adds that one dump deletes; if more exist, the dump deletes this
+/// capped batch and fails so the caller retries until cleanup completes.
 const MAX_FOREIGN: usize = 4096;
+/// Maximum bounded fresh-socket retries for transport-interrupted foreign-member cleanup.
+const MAX_FOREIGN_DEL_RETRIES: usize = 3;
+
+struct ForeignCleanup {
+    deleted: usize,
+    failed: usize,
+    first_error: Option<String>,
+    no_set: bool,
+}
+
+/// Deletes omitted wider-prefix members with exact result-length accounting and bounded
+/// fresh-socket recovery for transport-interrupted chunks.
+fn delete_foreign_with(
+    mut ops: Vec<SetOp>,
+    mut del: impl FnMut(&[SetOp]) -> Vec<Result<(), IpsetError>>,
+) -> ForeignCleanup {
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    let mut first_error: Option<String> = None;
+    let mut no_set = false;
+    let mut retries = 0usize;
+
+    while !ops.is_empty() {
+        let mut results = del(&ops).into_iter();
+        let mut resolved = 0usize;
+        let mut transport_err: Option<String> = None;
+        ops.retain(|_| match results.next() {
+            Some(Ok(())) => {
+                deleted += 1;
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) if !e.is_transport() => {
+                no_set |= e.is_no_set();
+                failed += 1;
+                first_error.get_or_insert_with(|| e.reason());
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) => {
+                transport_err.get_or_insert_with(|| e.reason());
+                true
+            }
+            None => {
+                transport_err.get_or_insert_with(|| "short_batch".into());
+                true
+            }
+        });
+        if ops.is_empty() {
+            break;
+        }
+        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES {
+            failed += ops.len();
+            if let Some(reason) = transport_err {
+                first_error.get_or_insert(reason);
+            }
+            break;
+        }
+        retries += 1;
+    }
+    ForeignCleanup {
+        deleted,
+        failed,
+        first_error,
+        no_set,
+    }
+}
 
 /// Is this a member Picket can have added: host addresses only (`/32` or `/128` members of
 /// `hash:net,net`; `hash:ip` lists no prefix)?
@@ -308,11 +376,13 @@ pub fn is_host_member(e: &Elem) -> bool {
     host(&e.ip, e.cidr) && e.ip2.as_ref().is_none_or(|ip2| host(ip2, e.cidr2))
 }
 
-/// Lists `set` from the kernel into compact rows, encoding each row's exact expiry from its
-/// observation time so delays before listing (such as header reads) never over-age rows while
-/// delays after observation still age them accurately. Members with a wider prefix (added by hand)
-/// are left out and deleted: they would allow whole ranges, the edge can't express them in a
-/// `delete`, and the reconcile never adopts what it didn't add (edge-firewall.md §3).
+/// Lists `set` from the kernel into compact rows, encoding each row's exact expiry from the
+/// observation timestamp captured when its kernel reply datagram was received (before user-space
+/// decode and callback fan-out) so delays before receipt (header reads, kernel/network wait) never
+/// over-age rows while decode, callback, and post-list delays never overstate remaining lifetime.
+/// Members with a wider prefix (added by hand) are left out and deleted: they would allow whole
+/// ranges, the edge can't express them in a `delete`, and the reconcile never adopts what it
+/// didn't add (edge-firewall.md §3).
 fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIndex), HelperError> {
     let cap = sets::MAXELEM as usize;
     // Sized from the header (expired entries not yet collected included), so the copy isn't
@@ -325,10 +395,13 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
     let mut expiry = ExpiryIndex::new();
     let mut over = 0usize;
     let mut foreign: Vec<Elem> = Vec::new();
-    let res = b.ipset_list(set, &mut |m| {
+    let mut foreign_over = 0usize;
+    let res = b.ipset_list_observed(set, &mut |m, obs| {
         if !is_host_member(&m.elem) {
             if foreign.len() < MAX_FOREIGN {
                 foreign.push(m.elem);
+            } else {
+                foreign_over += 1;
             }
             return;
         }
@@ -340,19 +413,19 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
         let row_idx = rows.len();
         match (&mut rows, m.elem.ip, m.elem.ip2) {
             (Rows::V4Pair(v), IpAddr::V4(s), Some(IpAddr::V4(d))) => {
-                let stored = expiry.encode(row_idx, t, b.mono());
+                let stored = expiry.encode(row_idx, t, obs);
                 push(v, (s.octets(), d.octets(), stored), cap);
             }
             (Rows::V6Pair(v), IpAddr::V6(s), Some(IpAddr::V6(d))) => {
-                let stored = expiry.encode(row_idx, t, b.mono());
+                let stored = expiry.encode(row_idx, t, obs);
                 push(v, (s.octets(), d.octets(), stored), cap);
             }
             (Rows::V4(v), IpAddr::V4(d), None) => {
-                let stored = expiry.encode(row_idx, t, b.mono());
+                let stored = expiry.encode(row_idx, t, obs);
                 push(v, (d.octets(), stored), cap);
             }
             (Rows::V6(v), IpAddr::V6(d), None) => {
-                let stored = expiry.encode(row_idx, t, b.mono());
+                let stored = expiry.encode(row_idx, t, obs);
                 push(v, (d.octets(), stored), cap);
             }
             _ => {}
@@ -365,34 +438,76 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
             "dump: set holds more entries than maxelem; the rest are left out"
         );
     }
+    match res {
+        Ok(_) => {}
+        Err(e) if e.is_no_set() => {
+            return Err(HelperError {
+                code: error_code::NO_SET.into(),
+                message: format!("no set {set}"),
+            });
+        }
+        Err(e) => {
+            return Err(HelperError {
+                code: error_code::INTERNAL.into(),
+                message: e.to_string(),
+            });
+        }
+    }
     if !foreign.is_empty() {
         let ops: Vec<SetOp> = foreign
-            .iter()
-            .map(|&elem| SetOp {
+            .into_iter()
+            .map(|elem| SetOp {
                 set,
                 elem,
                 timeout: None,
             })
             .collect();
-        let failed = b.ipset_del_ctl(&ops).iter().filter(|r| r.is_err()).count();
+        let cleanup = delete_foreign_with(ops, |batch| b.ipset_del_ctl(batch));
+        if cleanup.failed > 0 {
+            let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
+            tracing::warn!(
+                set,
+                deleted = cleanup.deleted,
+                failed = cleanup.failed,
+                remaining_capped = foreign_over,
+                error = reason,
+                "dump: failed to delete members with a wider prefix than Picket adds"
+            );
+            let code = if cleanup.no_set {
+                error_code::NO_SET
+            } else {
+                error_code::INTERNAL
+            };
+            return Err(HelperError {
+                code: code.into(),
+                message: format!(
+                    "failed to delete {} wide-prefix members from {set}: {reason}",
+                    cleanup.failed
+                ),
+            });
+        }
+        if foreign_over > 0 {
+            tracing::warn!(
+                set,
+                deleted = cleanup.deleted,
+                remaining = foreign_over,
+                "dump: wide-prefix cleanup hit per-dump cap; retry dump"
+            );
+            return Err(HelperError {
+                code: error_code::INTERNAL.into(),
+                message: format!(
+                    "deleted {} wide-prefix members from {set}; {foreign_over} more remain, retry dump",
+                    cleanup.deleted
+                ),
+            });
+        }
         tracing::warn!(
             set,
-            deleted = ops.len() - failed,
-            failed,
+            deleted = cleanup.deleted,
             "dump: deleted members with a wider prefix than Picket adds"
         );
     }
-    match res {
-        Ok(_) => Ok((rows, expiry)),
-        Err(e) if e.is_no_set() => Err(HelperError {
-            code: error_code::NO_SET.into(),
-            message: format!("no set {set}"),
-        }),
-        Err(e) => Err(HelperError {
-            code: error_code::INTERNAL.into(),
-            message: e.to_string(),
-        }),
-    }
+    Ok((rows, expiry))
 }
 
 fn parse_cursor(c: &str) -> Option<(u64, usize)> {
@@ -1539,5 +1654,246 @@ mod tests {
         let st = store.lock().unwrap();
         assert_eq!(st.listing, 0);
         assert!(st.snaps.len() <= MAX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn list_decode_and_callback_delays_never_overstate_remaining_lifetime() {
+        // 1. Multi-member datagrams with header delay, pre-list network wait, inter-datagram wait,
+        //    and user-space decode delay: header/network waits are NOT charged, while decode delay
+        //    after datagram receipt IS charged so page 1 never overstates remaining lifetime.
+        let b = FakeBackend::new();
+        b.ipset_create(&CreateSpec {
+            name: "picket-g4".into(),
+            set_type: SetType::HashIp,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: sets::MAXELEM,
+        })
+        .unwrap();
+        let ops: Vec<SetOp> = (0..8u32)
+            .map(|i| SetOp {
+                set: "picket-g4",
+                elem: Elem::ip(Ipv4Addr::from(0x0a10_0000 + i).into()),
+                timeout: Some(50),
+            })
+            .collect();
+        assert!(b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+
+        {
+            let mut st = b.st();
+            st.header_delay = Duration::from_secs(20); // T0+20 (not charged)
+            st.list_before_delay = Duration::from_secs(10); // T0+30: dgram 0 snapshotted (20 s)
+            st.list_dgram_rows = 4;
+            st.list_decode_delay = Duration::from_secs(3); // T0+33 after dgram 0, T0+38 after dgram 1
+            st.list_per_row_delay = Duration::from_secs(2); // T0+35: dgram 1 snapshotted (15 s)
+        }
+        let store = Mutex::new(DumpStore::default());
+        let p = page(
+            &store,
+            &b,
+            &DumpRequest {
+                set: "picket-g4".into(),
+                cursor: None,
+                limit: 16,
+            },
+        )
+        .unwrap();
+        // Page served at T0+38 s: true remaining lifetime is 50 - 38 = 12 s for every entry.
+        assert_eq!(p.entries.len(), 8);
+        assert!(
+            p.entries.iter().all(|e| e.timeout_s == 12),
+            "decode delay must be charged so lifetimes are never overstated: {:?}",
+            p.entries
+        );
+
+        // 2. A 1 s entry whose decode takes 500 ms expires on page 1 rather than appearing live.
+        let b_exp = FakeBackend::new();
+        b_exp
+            .ipset_create(&CreateSpec {
+                name: "picket-g4".into(),
+                set_type: SetType::HashIp,
+                family: SetFamily::Inet,
+                revision: 0,
+                timeout: Some(300),
+                maxelem: sets::MAXELEM,
+            })
+            .unwrap();
+        assert!(
+            b_exp.ipset_add(&[SetOp {
+                set: "picket-g4",
+                elem: Elem::ip(Ipv4Addr::new(10, 20, 0, 1).into()),
+                timeout: Some(1),
+            }])[0]
+                .is_ok()
+        );
+        b_exp.st().list_decode_delay = Duration::from_millis(500);
+        let store_exp = Mutex::new(DumpStore::default());
+        let p_exp = page(
+            &store_exp,
+            &b_exp,
+            &DumpRequest {
+                set: "picket-g4".into(),
+                cursor: None,
+                limit: 10,
+            },
+        )
+        .unwrap();
+        assert!(p_exp.entries.is_empty());
+
+        // 3. Within a multi-row datagram, callback delay on row 0 does not push later rows'
+        //    observation stamps forward past the datagram's receipt timestamp.
+        let b_cb = setup(4);
+        b_cb.st().list_dgram_rows = 3;
+        let t0 = b_cb.mono();
+        let mut seen = Vec::new();
+        b_cb.ipset_list_observed("picket4", &mut |m, obs| {
+            seen.push((m.timeout, obs));
+            if seen.len() == 1 {
+                b_cb.advance(Duration::from_secs(2));
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (Some(10), t0),
+                (Some(11), t0),
+                (Some(12), t0),
+                // Datagram 2 starts after row 0's 2 s callback delay => observed at t0+2 s with 11 s.
+                (Some(11), t0 + Duration::from_secs(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn foreign_cleanup_failures_and_cap_fail_closed_without_saving_cursor() {
+        use crate::fake::CtlLog;
+
+        let make_wide = |i: u32| Elem {
+            ip: Ipv4Addr::new(10, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(1, 1, 1, 1).into()),
+            cidr2: Some(32),
+        };
+        let add_foreign = |b: &FakeBackend, count: u32| {
+            let ops: Vec<SetOp> = (0..count)
+                .map(|i| SetOp {
+                    set: "picket4",
+                    elem: make_wide(i),
+                    timeout: Some(300),
+                })
+                .collect();
+            assert!(b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+        };
+
+        // 1. Unit accounting check on `delete_foreign_with`: short batch and oversized result vec
+        //    never underflow or miscount deleted vs failed.
+        let dummy_ops: Vec<SetOp> = (0..4)
+            .map(|i| SetOp {
+                set: "picket4",
+                elem: make_wide(i),
+                timeout: None,
+            })
+            .collect();
+        let short = delete_foreign_with(dummy_ops.clone(), |batch| {
+            if batch.len() == 4 {
+                vec![Ok(()), Ok(())] // 2 missing entries -> short_batch
+            } else {
+                vec![] // fresh-socket retry makes zero progress -> stop
+            }
+        });
+        assert_eq!(short.deleted, 2);
+        assert_eq!(short.failed, 2);
+        assert_eq!(short.first_error.as_deref(), Some("short_batch"));
+
+        let over_err = delete_foreign_with(dummy_ops, |_| vec![Err(IpsetError::Kernel(1)); 10]);
+        assert_eq!(over_err.deleted, 0);
+        assert_eq!(over_err.failed, 4);
+        assert_eq!(over_err.first_error.as_deref(), Some("permission"));
+
+        // 2. Transient transport failure mid-cleanup recovers on a fresh socket and succeeds.
+        let b = setup(3);
+        add_foreign(&b, 100);
+        {
+            let mut st = b.st();
+            st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+            st.ctl_log = Some(Vec::new());
+        }
+        let store = Mutex::new(DumpStore::default());
+        let p = page(&store, &b, &req(None, 2)).unwrap();
+        assert_eq!(p.entries.len(), 2);
+        assert!(p.next_cursor.is_some());
+        assert_eq!(b.members("picket4").len(), 3, "all 100 foreign entries deleted");
+        let log = b.st().ctl_log.take().unwrap();
+        assert_eq!(log.len(), 2);
+        match &log[1] {
+            CtlLog::Del { elems, .. } => assert_eq!(elems.len(), 36),
+            other => panic!("expected Del, got {other:?}"),
+        }
+
+        // 3. Persistent cleanup outage fails closed: returns INTERNAL, releases slot, saves NO
+        //    snapshot or cursor, and later healthy dump cleans up remaining foreign members.
+        let b = setup(3);
+        add_foreign(&b, 4);
+        {
+            let mut st = b.st();
+            st.del_ctl_faults.push_back((1, IpsetError::Timeout));
+            st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+            st.ctl_log = Some(Vec::new());
+        }
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 2)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        {
+            let st = store.lock().unwrap();
+            assert_eq!(st.listing, 0);
+            assert!(
+                st.snaps.is_empty(),
+                "failed cleanup must not save a partial cursor"
+            );
+            assert_eq!(st.bytes(), 0);
+        }
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 2);
+        assert_eq!(b.members("picket4").len(), 3 + 3);
+
+        // Transport recovers: fresh dump cleans up the remaining 3 foreign entries and succeeds.
+        let p1 = page(&store, &b, &req(None, 2)).unwrap();
+        assert_eq!(p1.entries.len(), 2);
+        assert!(p1.next_cursor.is_some());
+        assert_eq!(b.members("picket4").len(), 3);
+
+        // 4. Non-transport kernel error during cleanup is NOT retried and fails closed.
+        let b = setup(3);
+        add_foreign(&b, 2);
+        {
+            let mut st = b.st();
+            st.del_ctl_faults.push_back((1, IpsetError::Kernel(1)));
+            st.ctl_log = Some(Vec::new());
+        }
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 2)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // 5. Foreign count exceeding MAX_FOREIGN deletes a bounded MAX_FOREIGN batch, fails closed
+        //    with no saved cursor, and the next dump deletes the rest and succeeds.
+        let b = setup(3);
+        add_foreign(&b, MAX_FOREIGN as u32 + 5);
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 2)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        {
+            let st = store.lock().unwrap();
+            assert_eq!(st.listing, 0);
+            assert!(st.snaps.is_empty());
+            assert_eq!(st.bytes(), 0);
+        }
+        assert_eq!(b.members("picket4").len(), 3 + 5);
+        let p = page(&store, &b, &req(None, 10)).unwrap();
+        assert_eq!(p.entries.len(), 3);
+        assert!(p.next_cursor.is_none());
+        assert_eq!(b.members("picket4").len(), 3);
     }
 }
