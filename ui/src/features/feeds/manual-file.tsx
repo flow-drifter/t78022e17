@@ -21,7 +21,7 @@ import { formatBytes, formatTime } from "@/lib/format";
 import { utf8Length } from "@/lib/text";
 import { feedRuns, fetchManualFile, rereadFileOut } from "./data";
 import { DISABLED_NOTICE } from "./import";
-import { getRecoveryBase, learn, lineId, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
+import { getRecoveryBase, learn, lineId, movedPast, pageWrite, pinRecoveryBase, placeable, recordSave, replaceRecoveryBase, setEditorBase, subscribeRecoveryBase, timeOrder, type Line, type RecoveryBase, type Save, type SaveNotice } from "./manual-line";
 import { UpdateResult } from "./updates";
 
 interface RecoveryCarry {
@@ -544,6 +544,7 @@ function ManualFileEditorInner({
   const setBase = (file: FeedFile | null) => {
     baseRef.current = file;
     setBaseState(file);
+    setEditorBase(line, { version: file?.version ?? null });
   };
   const setWaiting = (w: Waiting | null) => {
     waitingRef.current = w;
@@ -578,7 +579,8 @@ function ManualFileEditorInner({
     if (bannerAt.current === s.at) return;
     bannerAt.current = s.at;
     setElsewhere(s.version ?? "none");
-    // An import's base_version reads the version again rather than take this text's.
+    // Mark the cached file stale so reopening after discarding the draft refetches, while the
+    // mounted dirty editor keeps its own displayed base for Import….
     void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
   };
   /**
@@ -761,6 +763,18 @@ function ManualFileEditorInner({
   React.useEffect(() => {
     handlers.current = { onRun, onFile, onStatus, onPageSave, onSaved, onIdle, onJob, checkMoved, onReplaced };
   });
+
+  // Publish the editor's actual displayed base (including stale `baseOverride`/drafts) to the
+  // page's `Line` so `Import…` binds to what the user sees rather than a newer cached file.
+  const displayedVersion = base?.version ?? null;
+  React.useLayoutEffect(() => {
+    setEditorBase(line, { version: displayedVersion });
+  }, [line, displayedVersion]);
+  React.useLayoutEffect(() => {
+    return () => {
+      setEditorBase(line, null);
+    };
+  }, [line]);
 
   // The file the editor opened on, then each read of it while open.
   React.useEffect(() => {

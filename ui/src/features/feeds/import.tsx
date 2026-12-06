@@ -20,7 +20,7 @@ import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, impo
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { declaredDomainsAs, displayedBaseVersion, importBaseVersion, importIntoQuery, importMismatch } from "./data";
-import { getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, subscribeRecoveryBase, type Line } from "./manual-line";
+import { getDisplayedBase, getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, subscribeDisplayedBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
 export function DeclaredView({ d }: { d: DeclaredSettings }) {
@@ -175,17 +175,17 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
-  // Keep the first base shown to this dialog, including recovery data that arrives after a
-  // source was selected. An explicit retry after a 409 can read the current version.
+  // Keep the first base shown to this dialog, including recovery or editor data that arrives
+  // after opening or choosing a source. An explicit retry after a 409 can read the current version.
   const [boundBase, setBoundBase] = React.useState<{ version: string | null } | null>(() => (manual ? displayedBaseVersion(qc, id, line) : null));
   React.useEffect(() => {
     if (!manual || boundBase !== null) return;
-    const bindRecovery = () => {
-      const shown = getRecoveryBase(line);
-      if (shown) setBoundBase((first) => first ?? { version: shown.version });
+    const bindDisplayed = () => {
+      const shown = getDisplayedBase(line);
+      if (shown) setBoundBase((first) => first ?? shown);
     };
-    const unsubscribe = subscribeRecoveryBase(line, bindRecovery);
-    bindRecovery();
+    const unsubscribe = subscribeDisplayedBase(line, bindDisplayed);
+    bindDisplayed();
     return unsubscribe;
   }, [manual, boundBase, line]);
   const [retryFresh, setRetryFresh] = React.useState(false);
@@ -255,7 +255,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
         // A stale base_version (api.md §7): the next try inside this dialog reads core's current
         // version without unpinning or disturbing a recovery screen behind the dialog.
         setRetryFresh(true);
-        if (getRecoveryBase(line) === null) {
+        if (getDisplayedBase(line) === null) {
           void qc.invalidateQueries({ queryKey: qk.manualFile(id), refetchType: "none" });
         }
         setFailed("The file changed since this page read it (a save, an import or an append elsewhere). Import again to use the current file.");

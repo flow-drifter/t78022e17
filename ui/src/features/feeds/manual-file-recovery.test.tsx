@@ -1074,4 +1074,301 @@ describe("manual file recovery on GET /file failure", () => {
     expect(put.query.get("base_version")).toBe(v3);
     expect(editorView().state.doc.toString()).toBe("||fresh-page-replacement.example^\n");
   });
+
+  it("binds Import… to the dirty editor's displayed stale baseOverride after Retry reading or instance replacement while cache holds readable B", async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Retry reading preserves dirty draft displaying base A while cache now holds readable B.
+    {
+      const core = manualCore();
+      const baseA = core.st.version;
+      let damaged = true;
+      let holdRetry = false;
+      let releaseRetry!: () => void;
+      const retryGate = new Promise<void>((resolve) => {
+        releaseRetry = resolve;
+      });
+      const sentVersions: (string | null)[] = [];
+      mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: async () => {
+            core.st.fileReads++;
+            if (holdRetry) await retryGate;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          refuses: true,
+          body: (c: Call) => {
+            const base = c.query.get("base_version");
+            sentVersions.push(base);
+            if (base !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+
+      holdRetry = true;
+      damaged = false;
+      const versionB = core.save("||readable-b.example^\n");
+      await user.click(screen.getByRole("button", { name: /Retry reading/ }));
+      await waitFor(() => expect(core.st.fileReads).toBe(2), T);
+      await setEditorText("||preserved-draft.example^\n");
+      holdRetry = false;
+      await act(async () => releaseRetry());
+
+      expect(await screen.findByText("The file changed elsewhere", undefined, T)).toBeInTheDocument();
+      expect(editorView().state.doc.toString()).toBe("||preserved-draft.example^\n");
+
+      // Opening Import… must bind to displayed base A (not cached readable B) and get 409.
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||import-attempt.example^\n"], "imp.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      expect(sentVersions).toEqual([baseA]);
+
+      // Cancelling preserves the dirty editor and its stale displayed base A across tab switch to Overview.
+      await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      await user.click(screen.getByRole("tab", { name: "Overview" }));
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog2 = await screen.findByRole("dialog");
+      await user.upload(within(dialog2).getByLabelText("File"), new File(["||import-attempt.example^\n"], "imp.txt"));
+      await within(dialog2).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+      expect(await within(dialog2).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      expect(sentVersions).toEqual([baseA, baseA]);
+
+      // Explicit retry after 409 refreshes to B and succeeds.
+      await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      expect(sentVersions).toEqual([baseA, baseA, versionB]);
+      unmount();
+    }
+
+    // Case 2: Instance replacement preserves dirty recovery draft displaying base A while cache holds readable backup B.
+    {
+      const core = manualCore();
+      const baseA = core.st.version;
+      let damaged = true;
+      const sentVersions: (string | null)[] = [];
+      mockApi([
+        ...core.routes.filter((r) => !(r.method === "GET" && r.path === "/feeds/manual-block/file")),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          refuses: true,
+          body: () => {
+            core.st.fileReads++;
+            if (damaged) return unreadableReply(core.st.version, core.st.savedAt, core.st.content.length);
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          refuses: true,
+          body: (c: Call) => {
+            const base = c.query.get("base_version");
+            sentVersions.push(base);
+            if (base !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      expect(await screen.findByTestId("file-recovery-alert", undefined, T)).toBeInTheDocument();
+      await setEditorText("||unsaved-recovery-draft.example^\n");
+
+      const backupB = core.replace("||readable-backup-b.example^\n", "2026-11-20T08:00:00.000000Z");
+      damaged = false;
+      act(() => resync(queryClient, true));
+      expect(await screen.findByText("The file changed elsewhere", undefined, T)).toBeInTheDocument();
+      expect(editorView().state.doc.toString()).toBe("||unsaved-recovery-draft.example^\n");
+
+      // Opening Import… must bind to stale displayed base A (not cached backup B).
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||import-after-replace.example^\n"], "rep.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      expect(sentVersions).toEqual([baseA]);
+
+      // Explicit retry sends backup B and succeeds.
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      expect(sentVersions).toEqual([baseA, backupB]);
+      unmount();
+    }
+
+    // Case 3: Import opened while BOTH healthy GET /file and GET /status are still pending binds
+    // via subscribeDisplayedBase to first displayed editor version A across replacement to B.
+    {
+      const core = manualCore();
+      const versionA = core.st.version;
+      let holdFirst = true;
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let holdStatus = true;
+      let releaseStatus!: () => void;
+      const statusGate = new Promise<void>((resolve) => {
+        releaseStatus = resolve;
+      });
+      const sentVersions: (string | null)[] = [];
+      mockApi([
+        ...core.routes.filter(
+          (r) =>
+            !(r.method === "GET" && r.path === "/feeds/manual-block/file") &&
+            !(r.method === "GET" && r.path === "/feeds/manual-block/status"),
+        ),
+        {
+          method: "GET",
+          path: "/feeds/manual-block/status",
+          body: async () => {
+            core.st.statusReads++;
+            if (holdStatus) await statusGate;
+            return { ...captured["/feeds/manual-block/status"], version: core.st.version, saved_at: core.st.savedAt };
+          },
+        },
+        {
+          method: "GET",
+          path: "/feeds/manual-block/file",
+          body: async () => {
+            core.st.fileReads++;
+            if (holdFirst) {
+              holdFirst = false;
+              await firstGate;
+            }
+            return { version: core.st.version, content: core.st.content, saved_at: core.st.savedAt, size: core.st.content.length };
+          },
+        },
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          refuses: true,
+          body: (c: Call) => {
+            const base = c.query.get("base_version");
+            sentVersions.push(base);
+            if (base !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { queryClient, unmount } = renderApp("/feeds/manual-block");
+      await waitFor(() => expect(core.st.fileReads).toBe(1), T);
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||early-pick.example^\n"], "early.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+
+      await act(async () => releaseFirst());
+      await screen.findByTestId("code-editor", undefined, T);
+
+      const backupB = core.replace("||replaced-healthy-b.example^\n", "2026-11-20T08:00:00.000000Z");
+      holdStatus = false;
+      await act(async () => releaseStatus());
+      act(() => resync(queryClient, true));
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||replaced-healthy-b.example^\n"), T);
+
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      expect(sentVersions).toEqual([versionA]);
+
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      expect(sentVersions).toEqual([versionA, backupB]);
+      unmount();
+    }
+
+    // Case 4: Dirty healthy editor after feed_run (changed-elsewhere banner) keeps Import… bound
+    // to displayed base A until explicitly retried or reloaded.
+    {
+      const core = manualCore();
+      const baseA = core.st.version;
+      const sentVersions: (string | null)[] = [];
+      mockApi([
+        ...core.routes,
+        {
+          method: "POST",
+          path: "/feeds/manual-block/import",
+          refuses: true,
+          body: (c: Call) => {
+            const base = c.query.get("base_version");
+            sentVersions.push(base);
+            if (base !== core.st.version) {
+              return reply(409, { error: { code: "conflict", message: `the file changed (version ${core.st.version})` } });
+            }
+            const text = typeof c.body === "string" ? c.body : "";
+            core.save(text);
+            return { feed: "manual-block", created: false, version: core.st.version, saved_at: core.st.savedAt, changed: true, run_queued: false, entries: null };
+          },
+        },
+      ]);
+
+      const { unmount } = renderApp("/feeds/manual-block");
+      await screen.findByTestId("code-editor", undefined, T);
+      await setEditorText("||dirty-healthy-draft.example^\n");
+
+      const versionB = core.append("||elsewhere-b.example^");
+      const run = core.finishRun(versionB);
+      act(() => socket().emit(feedRunFrame([core.item(run)])));
+      expect(await screen.findByText("The file changed elsewhere", undefined, T)).toBeInTheDocument();
+
+      // Opening Import… must bind to displayed base A (not silently advance to B via /status).
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog = await screen.findByRole("dialog");
+      await user.upload(within(dialog).getByLabelText("File"), new File(["||import-after-run.example^\n"], "run.txt"));
+      await within(dialog).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
+      expect(sentVersions).toEqual([baseA]);
+
+      // Explicit retry sends B and succeeds (creating C).
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      const versionC = core.st.version;
+      expect(sentVersions).toEqual([baseA, versionB]);
+
+      // Reloading the editor adopts C and subsequent Import… binds cleanly to C on first try.
+      await user.click(screen.getByRole("button", { name: /Reload the file/ }));
+      await waitFor(() => expect(editorView().state.doc.toString()).toBe("||import-after-run.example^\n"), T);
+      await user.click(screen.getByRole("button", { name: /Import…/ }));
+      const dialog2 = await screen.findByRole("dialog");
+      await user.upload(within(dialog2).getByLabelText("File"), new File(["||import-after-reload.example^\n"], "rel.txt"));
+      await within(dialog2).findByText(/a plain list file/, undefined, T);
+      await user.click(within(dialog2).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), T);
+      expect(sentVersions).toEqual([baseA, versionB, versionC]);
+      unmount();
+    }
+  });
 });

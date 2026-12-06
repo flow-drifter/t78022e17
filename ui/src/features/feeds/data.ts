@@ -9,7 +9,7 @@ import type { BundleDef, FeedDef, FeedFile, FeedStatus, ResolvedView, RunRow } f
 import type { Tone } from "@/components/patterns/status";
 import { effectiveOptions, readsAlike } from "@/lib/feed-formats";
 import type { DeclaredSettings, ImportKind } from "@/lib/import-file";
-import { getRecoveryBase, type Line } from "./manual-line";
+import { getDisplayedBase, type Line } from "./manual-line";
 
 /** The key a feed's way to the edges is followed under. */
 export const feedFollowKey = (id: string) => `feed:${id}`;
@@ -100,13 +100,14 @@ export async function feedRuns(id: string): Promise<RunRow[]> {
 
 /**
  * The manual file version the page currently displays synchronously (without a network read):
- * a pinned recovery base first, otherwise the non-invalidated manual-file cache, otherwise the
- * non-invalidated feed status cache. Returns `{ version }` when known (`version: null` means the
- * feed has no file yet), or `null` when unknown.
+ * the recovery screen's pinned base or the mounted editor's actual base (including a stale
+ * `baseOverride` / preserved draft) first, otherwise the non-invalidated manual-file cache,
+ * otherwise the non-invalidated feed status cache. Returns `{ version }` when known (`version: null`
+ * means the feed has no file yet), or `null` when unknown.
  */
 export function displayedBaseVersion(qc: QueryClient, id: string, line?: Line): { version: string | null } | null {
-  const recovery = line ? getRecoveryBase(line) : null;
-  if (recovery) return { version: recovery.version };
+  const shown = line ? getDisplayedBase(line) : null;
+  if (shown) return shown;
   const file = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
   if (file?.data !== undefined && !file.isInvalidated) return { version: file.data?.version ?? null };
   const status = qc.getQueryState<FeedStatus>(qk.feed(id, "status"));
@@ -116,8 +117,9 @@ export function displayedBaseVersion(qc: QueryClient, id: string, line?: Line): 
 
 /**
  * An import's `base_version` (api.md §7): the manual file's version bound when the Import dialog
- * opened (or the pinned recovery base / cached file); without it, or on an explicit retry after a
- * 409 (`fresh = true`), the feed's status says the file's version without its content.
+ * opened (or the page's currently displayed recovery/editor base, or cached file); without it, or
+ * on an explicit retry after a 409 (`fresh = true`), the feed's status says the file's version
+ * without its content.
  */
 export async function importBaseVersion(
   qc: QueryClient,
@@ -128,8 +130,8 @@ export async function importBaseVersion(
 ): Promise<string | null> {
   if (!fresh) {
     if (bound) return bound.version;
-    const recovery = line ? getRecoveryBase(line) : null;
-    if (recovery) return recovery.version;
+    const shown = line ? getDisplayedBase(line) : null;
+    if (shown) return shown.version;
     const state = qc.getQueryState<FeedFile | null>(qk.manualFile(id));
     if (state?.data !== undefined && !state.isInvalidated) return state.data?.version ?? null;
   }

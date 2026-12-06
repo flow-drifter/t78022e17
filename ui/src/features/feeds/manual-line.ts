@@ -74,7 +74,7 @@ export { timeOrder };
 
 export function createLine(): Line {
   const l: Line = { newest: null, writes: 0, listeners: new Set(), rechecks: new Set(), recorded: 0, replacements: new Set(), era: 0 };
-  recoverySlots.set(l, { id: ++nextLineId, base: null, listeners: new Set() });
+  recoverySlots.set(l, { id: ++nextLineId, base: null, editorBase: null, listeners: new Set(), displayedListeners: new Set() });
   return l;
 }
 
@@ -144,18 +144,20 @@ export function recordSave(l: Line, n: SaveNotice): void {
 interface RecoverySlot {
   id: number;
   base: RecoveryBase | null;
+  editorBase: { version: string | null } | null;
   listeners: Set<() => void>;
+  displayedListeners: Set<() => void>;
 }
 
 let nextLineId = 0;
 
-/** Per-page recovery state scoped to each `Line` instance's lifetime without adding enumerable keys to `Line`. */
+/** Per-page recovery and displayed-base state scoped to each `Line` instance's lifetime without adding enumerable keys to `Line`. */
 const recoverySlots = new WeakMap<Line, RecoverySlot>();
 
 function recoverySlot(l: Line): RecoverySlot {
   let slot = recoverySlots.get(l);
   if (!slot) {
-    slot = { id: ++nextLineId, base: null, listeners: new Set() };
+    slot = { id: ++nextLineId, base: null, editorBase: null, listeners: new Set(), displayedListeners: new Set() };
     recoverySlots.set(l, slot);
   }
   return slot;
@@ -166,13 +168,35 @@ export function lineId(l: Line): number {
   return recoverySlots.get(l)?.id ?? 0;
 }
 
+function notifyDisplayed(slot: RecoverySlot): void {
+  for (const f of [...slot.displayedListeners]) f();
+}
+
 function notifyRecovery(slot: RecoverySlot): void {
   for (const f of [...slot.listeners]) f();
+  notifyDisplayed(slot);
 }
 
 /** The pinned unreadable-file recovery metadata for this feed page, or null when not in recovery. */
 export function getRecoveryBase(l: Line): RecoveryBase | null {
   return recoverySlots.get(l)?.base ?? null;
+}
+
+/** The file version currently displayed by this page's recovery screen or mounted editor (including stale `baseOverride`/drafts), or null when none is displayed. */
+export function getDisplayedBase(l: Line): { version: string | null } | null {
+  const slot = recoverySlots.get(l);
+  if (!slot) return null;
+  if (slot.base !== null) return { version: slot.base.version };
+  return slot.editorBase;
+}
+
+/** Records or clears the file version currently displayed by a mounted normal editor (`ManualFileEditorInner`). */
+export function setEditorBase(l: Line, base: { version: string | null } | null): void {
+  const slot = recoverySlot(l);
+  if (slot.editorBase === null && base === null) return;
+  if (slot.editorBase !== null && base !== null && slot.editorBase.version === base.version) return;
+  slot.editorBase = base;
+  notifyDisplayed(slot);
 }
 
 /** Pins the unreadable file metadata once shown; ignores background reads while already pinned. */
@@ -197,6 +221,15 @@ export function subscribeRecoveryBase(l: Line, cb: () => void): () => void {
   slot.listeners.add(cb);
   return () => {
     slot.listeners.delete(cb);
+  };
+}
+
+/** Subscribes to changes in this line's displayed base (recovery screen or mounted normal editor). */
+export function subscribeDisplayedBase(l: Line, cb: () => void): () => void {
+  const slot = recoverySlot(l);
+  slot.displayedListeners.add(cb);
+  return () => {
+    slot.displayedListeners.delete(cb);
   };
 }
 
