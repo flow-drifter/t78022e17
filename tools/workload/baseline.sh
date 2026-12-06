@@ -59,12 +59,30 @@ if [[ -z "$scratch" ]]; then
   own_scratch=1
 fi
 
-active_child_pid=""
+# Each long-running child runs in its own session/process group via `setsid` so TERM/INT cleans
+# up the child and ALL descendants without ever signaling the caller's process group.
+active_child_pgid=""
+terminate_child_pgid() {
+  local pgid="$1"
+  local grace_tenths="${2:-100}"
+  if [[ -z "$pgid" || "$pgid" -le 1 || "$pgid" -eq "$$" ]]; then
+    return 0
+  fi
+  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+  local i=0
+  while kill -0 -- "-$pgid" 2>/dev/null && (( i < grace_tenths )); do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+  fi
+  wait "$pgid" 2>/dev/null || true
+}
 cleanup_baseline() {
-  if [[ -n "$active_child_pid" ]]; then
-    kill -TERM "$active_child_pid" 2>/dev/null || true
-    wait "$active_child_pid" 2>/dev/null || true
-    active_child_pid=""
+  if [[ -n "$active_child_pgid" ]]; then
+    terminate_child_pgid "$active_child_pgid" 20
+    active_child_pgid=""
   fi
   if [[ $own_scratch -eq 1 && $keep -eq 0 && -n "$scratch" ]]; then
     rm -rf "$scratch"
@@ -72,18 +90,9 @@ cleanup_baseline() {
 }
 on_signal_baseline() {
   local sig="$1"
-  if [[ -n "$active_child_pid" ]]; then
-    kill -TERM "$active_child_pid" 2>/dev/null || true
-    local i=0
-    while kill -0 "$active_child_pid" 2>/dev/null && (( i < 100 )); do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    if kill -0 "$active_child_pid" 2>/dev/null; then
-      kill -KILL "$active_child_pid" 2>/dev/null || true
-    fi
-    wait "$active_child_pid" 2>/dev/null || true
-    active_child_pid=""
+  if [[ -n "$active_child_pgid" ]]; then
+    terminate_child_pgid "$active_child_pgid" 100
+    active_child_pgid=""
   fi
   exit $((128 + sig))
 }
@@ -92,11 +101,15 @@ trap 'on_signal_baseline 2' INT
 trap 'cleanup_baseline' EXIT
 
 run_child() {
-  "$@" &
-  active_child_pid=$!
+  setsid "$@" &
+  active_child_pgid=$!
   local rc=0
-  wait "$active_child_pid" || rc=$?
-  active_child_pid=""
+  wait "$active_child_pgid" || rc=$?
+  # Ensure no stranded descendant outlives the child leader in its isolated group.
+  if [[ -n "$active_child_pgid" ]] && kill -0 -- "-$active_child_pgid" 2>/dev/null; then
+    terminate_child_pgid "$active_child_pgid" 20
+  fi
+  active_child_pgid=""
   return "$rc"
 }
 
@@ -169,6 +182,6 @@ done
 
 base=${labels[0]}
 for short in "${labels[@]:1}"; do
-  "$harness" compare "$out/$base" "$out/$short" --out "$out/compare-$base-$short.md" > /dev/null
+  run_child "$harness" compare "$out/$base" "$out/$short" --out "$out/compare-$base-$short.md" > /dev/null
   echo "== wrote compare-$base-$short.md"
 done

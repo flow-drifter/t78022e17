@@ -9,7 +9,8 @@
 # OUT_DIR must either not exist or be empty (prior outputs are never overwritten).
 # All scratch builds, private raw diagnostics, and short edge runtime dirs live in exclusively
 # owned mode-0700 mktemp directories cleaned on EXIT; caller-supplied parent directories are never
-# deleted. SIGTERM/SIGINT immediately cancels any running harness and its descendants.
+# deleted. SIGTERM/SIGINT immediately cleans owned isolated child process groups (builds,
+# harness, descendants, and Python finalizer/publisher) without ever signaling the caller's group.
 #
 # Environment knobs:
 #   BASE_COMMIT       earlier in-repo commit for same-machine ABBA comparison (default: e56249f)
@@ -47,29 +48,38 @@ diag_dir="$run_scratch/diag"
 mkdir -p "$diag_dir"
 chmod 700 "$diag_dir"
 
-active_child_pid=""
+# Each spawned stage runs in its own session/process group via `setsid` so TERM/INT cleans up
+# the entire owned subtree without ever signaling the caller's process group.
+active_child_pgid=""
+terminate_child_pgid() {
+  local pgid="$1"
+  local grace_tenths="${2:-150}"
+  if [[ -z "$pgid" || "$pgid" -le 1 || "$pgid" -eq "$$" ]]; then
+    return 0
+  fi
+  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+  local i=0
+  while kill -0 -- "-$pgid" 2>/dev/null && (( i < grace_tenths )); do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 -- "-$pgid" 2>/dev/null; then
+    kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null || true
+  fi
+  wait "$pgid" 2>/dev/null || true
+}
 cleanup_all() {
-  if [[ -n "$active_child_pid" ]]; then
-    kill -TERM "$active_child_pid" 2>/dev/null || true
-    wait "$active_child_pid" 2>/dev/null || true
-    active_child_pid=""
+  if [[ -n "$active_child_pgid" ]]; then
+    terminate_child_pgid "$active_child_pgid" 20
+    active_child_pgid=""
   fi
   rm -rf "$run_scratch" "$rt_scratch"
 }
 on_signal() {
   local sig="$1"
-  if [[ -n "$active_child_pid" ]]; then
-    kill -TERM "$active_child_pid" 2>/dev/null || true
-    local i=0
-    while kill -0 "$active_child_pid" 2>/dev/null && (( i < 150 )); do
-      sleep 0.1
-      i=$((i + 1))
-    done
-    if kill -0 "$active_child_pid" 2>/dev/null; then
-      kill -KILL "$active_child_pid" 2>/dev/null || true
-    fi
-    wait "$active_child_pid" 2>/dev/null || true
-    active_child_pid=""
+  if [[ -n "$active_child_pgid" ]]; then
+    terminate_child_pgid "$active_child_pgid" 150
+    active_child_pgid=""
   fi
   exit $((128 + sig))
 }
@@ -79,11 +89,26 @@ trap 'cleanup_all' EXIT
 
 run_logged() {
   local log_file="$1"; shift
-  "$@" >"$log_file" 2>&1 &
-  active_child_pid=$!
+  setsid "$@" >"$log_file" 2>&1 &
+  active_child_pgid=$!
   local rc=0
-  wait "$active_child_pid" || rc=$?
-  active_child_pid=""
+  wait "$active_child_pgid" || rc=$?
+  if [[ -n "$active_child_pgid" ]] && kill -0 -- "-$active_child_pgid" 2>/dev/null; then
+    terminate_child_pgid "$active_child_pgid" 20
+  fi
+  active_child_pgid=""
+  return "$rc"
+}
+
+run_isolated() {
+  setsid "$@" &
+  active_child_pgid=$!
+  local rc=0
+  wait "$active_child_pgid" || rc=$?
+  if [[ -n "$active_child_pgid" ]] && kill -0 -- "-$active_child_pgid" 2>/dev/null; then
+    terminate_child_pgid "$active_child_pgid" 20
+  fi
+  active_child_pgid=""
   return "$rc"
 }
 
@@ -104,9 +129,9 @@ discover_preload_lib() {
     fi
   fi
   for cand in \
+    /usr/lib/heaptrack/libheaptrack_preload.so \
     /usr/lib/x86_64-linux-gnu/heaptrack/libheaptrack_preload.so \
     /usr/lib/aarch64-linux-gnu/heaptrack/libheaptrack_preload.so \
-    /usr/lib/heaptrack/libheaptrack_preload.so \
     /usr/lib64/heaptrack/libheaptrack_preload.so; do
     if [[ -r "$cand" ]]; then
       echo "$cand"
@@ -277,10 +302,9 @@ if (( fanout_repeats > 0 )); then
 fi
 
 # Isolated heaptrack allocation profile on TARGET_COMMIT's restarted core process (run #2 only).
-# Preloads libheaptrack_preload.so directly with a monitored FIFO and explicit raw compressor so
-# Ubuntu's /usr/bin/heaptrack wrapper cannot mask compressor failures (e.g. exit 73) behind core's
-# exit status. Interpretation, re-compression, archive verification, and heaptrack_print run
-# explicitly afterwards with full exit-code and stderr validation.
+# Supervises libheaptrack_preload.so + raw compressor concurrently over a non-blocking O_RDWR
+# guarded FIFO so early compressor failure (e.g. exit 73) can never deadlock preload's FIFO open
+# or be masked behind core's exit status.
 ht_dir="$out_dir/heaptrack"
 mkdir -p "$ht_dir"
 if [[ "$run_heaptrack" == "1" ]]; then
@@ -303,6 +327,7 @@ real_core="${REAL_CORE_BIN:?}"
 prof_dir="${HEAPTRACK_OUT_DIR:?}"
 preload_lib="${HEAPTRACK_PRELOAD_LIB:?}"
 raw_comp_bin="${HEAPTRACK_RAW_COMP_BIN:?}"
+helper_py="${HEAPTRACK_HELPER_PY:?}"
 counter_file="$prof_dir/run-count"
 if [[ "${1:-}" == "run" ]]; then
   n=0
@@ -314,59 +339,26 @@ if [[ "${1:-}" == "run" ]]; then
   # Profile only run #2 (the restarted core process after step 5 restart).
   if [[ "$n" -eq 2 ]]; then
     echo "$$" > "$prof_dir/restarted-wrapper-pid"
-    trap ':' TERM
-    fifo="$prof_dir/heaptrack.fifo"
-    rm -f "$fifo"
-    mkfifo -m 600 "$fifo"
-    case "$(basename "$raw_comp_bin")" in
-      zstd*) raw_ext="zst" ;;
-      *)     raw_ext="gz" ;;
-    esac
-    raw_out="$prof_dir/picket-core-run-2.raw.$raw_ext"
-    (
-      set +e
-      "$raw_comp_bin" -c < "$fifo" > "$raw_out" 2> "$prof_dir/raw-compressor.stderr"
-      rc=$?
-      echo "$rc" > "$prof_dir/raw-compressor.rc"
-      exit "$rc"
-    ) &
-    comp_pid=$!
-    # Hold a write descriptor open in the wrapper so the compressor never deadlocks if preload fails;
-    # close it in the child (3>&-) and right after wait "$core_pid" so the compressor receives clean EOF.
-    exec 3>"$fifo"
-    set +e
-    LD_PRELOAD="$preload_lib${LD_PRELOAD:+:$LD_PRELOAD}" \
-      DUMP_HEAPTRACK_OUTPUT="$fifo" \
-      "$real_core" "$@" 3>&- &
-    core_pid=$!
-    wait "$core_pid"
-    core_rc=$?
-    exec 3>&-
-    wait "$comp_pid"
-    comp_rc=$?
-    set -e
-    echo "$core_rc" > "$prof_dir/raw-core.rc"
-    echo "$comp_rc" > "$prof_dir/raw-compressor.rc"
-    rm -f "$fifo"
-    if [[ "$core_rc" -ne 0 ]]; then
-      exit "$core_rc"
-    fi
-    if [[ "$comp_rc" -ne 0 ]]; then
-      exit "$comp_rc"
-    fi
-    exit 0
+    exec python3 -B "$helper_py" supervise-heaptrack \
+      --prof-dir "$prof_dir" \
+      --preload-lib "$preload_lib" \
+      --raw-comp-bin "$raw_comp_bin" \
+      --real-core "$real_core" \
+      -- "$@"
   fi
 fi
 exec "$real_core" "$@"
 WRAPPER
     chmod +x "$ht_work/core-heaptrack-wrapper.sh"
 
-    if run_logged "$diag_dir/heaptrack-workload.log" \
+    ht_rc=0
+    run_logged "$diag_dir/heaptrack-workload.log" \
       env TMPDIR="$rt_scratch" \
         REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
         HEAPTRACK_OUT_DIR="$ht_work" \
         HEAPTRACK_PRELOAD_LIB="$preload_lib" \
         HEAPTRACK_RAW_COMP_BIN="$raw_comp_bin" \
+        HEAPTRACK_HELPER_PY="$tool/summarize-core-memory-158.py" \
         "$harness_bin" run \
           --core-bin "$ht_work/core-heaptrack-wrapper.sh" \
           --edge-bin "$bins_dir/$target_short/picket-edge" \
@@ -377,12 +369,17 @@ WRAPPER
           --profile standard \
           --repeat 1 \
           --settle-s "$settle_s" \
-          --work-dir "$ht_work/run-work"; then
+          --work-dir "$ht_work/run-work" || ht_rc=$?
+    if (( ht_rc >= 128 )); then
+      exit "$ht_rc"
+    fi
+    if (( ht_rc == 0 )); then
       ht_workload_ok=1
     fi
   fi
 
-  python3 -B "$tool/summarize-core-memory-158.py" finalize-heaptrack \
+  fin_rc=0
+  run_isolated python3 -B "$tool/summarize-core-memory-158.py" finalize-heaptrack \
     --ht-work "$ht_work" \
     --ht-dir "$ht_dir" \
     --target-sha "$target_sha" \
@@ -393,7 +390,12 @@ WRAPPER
     --settle-s "$settle_s" \
     --scratch-root "$run_scratch" \
     --repo-root "$repo" \
-    --workload-ok "$ht_workload_ok" || true
+    --workload-ok "$ht_workload_ok" || fin_rc=$?
+  # Never mask signal interruption (128+); normal failure (1) is recorded in status.json and
+  # rejected by summarize below.
+  if (( fin_rc >= 128 )); then
+    exit "$fin_rc"
+  fi
 else
   cat > "$ht_dir/status.json" <<EOF
 {
@@ -413,9 +415,9 @@ echo "loadavg_end=$(cat /proc/loadavg)" >> "$out_dir/machine.txt"
 
 # Strictly validate completeness, schema-selected environment/limits, artifact hashes, per-repeat
 # provenance binding, restarted PID/exe/clock, confirmed drain, graceful shutdown, settled window,
-# smaps, heaptrack pipeline/allocations/executable/massif alignment, and privacy; atomically
-# publish ONLY if all checks succeed.
-python3 -B "$tool/summarize-core-memory-158.py" summarize \
+# smaps, heaptrack pipeline/allocations/executable/massif alignment, and privacy; emit ONLY
+# schema-approved public artifacts atomically when all checks succeed.
+run_isolated python3 -B "$tool/summarize-core-memory-158.py" summarize \
   --out-dir "$out_dir" \
   --publish-dir "$out_dir/publish" \
   --base-sha "$base_sha" \

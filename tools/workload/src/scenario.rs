@@ -505,14 +505,14 @@ fn hex(b: &[u8]) -> String {
 
 async fn binary(p: &Path) -> Result<Binary> {
     let (sha256, bytes) = sha256_file(p)?;
-    let out = Command::new(p).arg("--version").output().await?;
+    let version = run_cmd(p, &["--version"]).await?.trim().to_string();
     Ok(Binary {
         path: p
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         sha256,
-        version: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        version,
         bytes,
     })
 }
@@ -972,8 +972,30 @@ fn log_file(p: &Path) -> Result<Stdio> {
     Ok(Stdio::from(f))
 }
 
+/// Runs a one-shot setup/metadata command inside its own process group with an armed
+/// [`ProcessGroupGuard`] so cancelling the future (e.g. on harness `SIGTERM`) cleans up both
+/// the command and any child processes it spawned.
 async fn run_cmd(bin: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new(bin).args(args).stdin(Stdio::null()).output().await?;
+    let child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning {}", bin.display()))?;
+    let mut guard = ProcessGroupGuard::new(child.id());
+    let out = child.wait_with_output().await?;
+    if let Some(pg) = guard.pgid()
+        && !wait_pgid_gone(pg, Duration::from_millis(200)).await
+    {
+        signal_process_group("-KILL", pg).await;
+        let _ = wait_pgid_gone(pg, Duration::from_secs(2)).await;
+    }
+    if guard.pgid().is_none_or(|pg| !procstat::pgid_alive(pg)) {
+        guard.disarm();
+    }
     if !out.status.success() {
         bail!(
             "{} {}: {}\n{}",
@@ -1714,6 +1736,7 @@ async fn drain_counters(core: &Core) -> (Option<f64>, Option<f64>) {
 
 /// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
 /// polling and the probes; `stop` ends the sending early.
+#[cfg(test)]
 fn open_loop_thread(
     target: SocketAddr,
     socks: &[Arc<ClientSock>],
@@ -1728,6 +1751,40 @@ fn open_loop_thread(
 
 async fn joined(h: tokio::task::JoinHandle<load::Recorded>, what: &str) -> Result<load::Recorded> {
     h.await.map_err(|e| anyhow!("{what} load: {e}"))
+}
+
+/// Runs a fixed-duration blocking open-loop load that aborts promptly on future cancellation.
+async fn run_open_loop_cancellable(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    rate: f64,
+    secs: f64,
+) -> Result<load::Recorded> {
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, abort_w) = (socks.to_vec(), abort.0.clone());
+    let h = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(target, &socks, qgen, rate, secs, None, Some(&abort_w))
+    });
+    joined(h, what).await
+}
+
+/// Runs a fixed-duration blocking closed-loop load that aborts promptly on future cancellation.
+async fn run_closed_loop_cancellable(
+    what: &str,
+    target: SocketAddr,
+    socks: &[Arc<ClientSock>],
+    qgen: QueryGen,
+    seed: u64,
+    secs: f64,
+) -> Result<load::Recorded> {
+    let abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (socks, abort_w) = (socks.to_vec(), abort.0.clone());
+    let h = tokio::task::spawn_blocking(move || {
+        load::closed_loop_abortable(target, &socks, &qgen, seed, secs, Some(&abort_w))
+    });
+    joined(h, what).await
 }
 
 /// Runs `work` under a blocking open-loop load that stops promptly via [`AbortOnDrop`] if the
@@ -1930,7 +1987,22 @@ async fn tls_phase(
         },
     )
     .await?;
-    let udp = open_loop_thread(inst.dns, socks, qgen.fork(seed, "tls-udp"), rate, p.tls_s, None);
+    let udp_abort = AbortOnDrop(Arc::new(AtomicBool::new(false)));
+    let (udp_socks, udp_abort_w) = (socks.to_vec(), udp_abort.0.clone());
+    let udp_qgen = qgen.fork(seed, "tls-udp");
+    let udp_target = inst.dns;
+    let udp_secs = p.tls_s;
+    let udp = tokio::task::spawn_blocking(move || {
+        load::open_loop_abortable(
+            udp_target,
+            &udp_socks,
+            udp_qgen,
+            rate,
+            udp_secs,
+            None,
+            Some(&udp_abort_w),
+        )
+    });
     let (d, h) = tokio::join!(
         tls::dot(
             dot,
@@ -1990,15 +2062,15 @@ async fn run_once(
     if p.control_s > 0.0 {
         let echo = load::Echo::start()?;
         let from = sampler.now_ms();
-        let h = open_loop_thread(
+        let rec = run_open_loop_cancellable(
+            "control",
             echo.addr,
             &socks,
             qgen.fork(args.seed, &format!("control-{rep}")),
             rate,
             p.control_s,
-            None,
-        );
-        let rec = joined(h, "control").await?;
+        )
+        .await?;
         marks.push((
             "control".into(),
             from,
@@ -2050,30 +2122,24 @@ async fn run_once(
     marks.push(("import".into(), from, sampler.now_ms(), None));
 
     // 2. warmup, steady
-    let w = joined(
-        open_loop_thread(
-            inst.dns,
-            &socks,
-            qgen.fork(args.seed, &format!("warmup-{rep}")),
-            rate,
-            p.warmup_s,
-            None,
-        ),
+    let w = run_open_loop_cancellable(
         "warmup",
+        inst.dns,
+        &socks,
+        qgen.fork(args.seed, &format!("warmup-{rep}")),
+        rate,
+        p.warmup_s,
     )
     .await?;
     answered += served(&w);
     let from = sampler.now_ms();
-    let rec = joined(
-        open_loop_thread(
-            inst.dns,
-            &socks,
-            qgen.fork(args.seed, &format!("steady-{rep}")),
-            rate,
-            p.steady_s,
-            None,
-        ),
+    let rec = run_open_loop_cancellable(
         "steady",
+        inst.dns,
+        &socks,
+        qgen.fork(args.seed, &format!("steady-{rep}")),
+        rate,
+        p.steady_s,
     )
     .await?;
     let to = sampler.now_ms();
@@ -2192,9 +2258,7 @@ async fn run_once(
     let csocks = load::bind_clients(p.saturate_concurrency, 100)?;
     let (target, g, secs) = (inst.dns, qgen.fork(args.seed, "saturate"), p.saturate_s);
     let seed = args.seed.wrapping_add(u64::try_from(rep).unwrap_or(0));
-    let rec = tokio::task::spawn_blocking(move || load::closed_loop(target, &csocks, &g, seed, secs))
-        .await
-        .map_err(|e| anyhow!("saturate load: {e}"))?;
+    let rec = run_closed_loop_cancellable("saturate", target, &csocks, g, seed, secs).await?;
     let to = sampler.now_ms();
     answered += served(&rec);
     marks.push(("saturate".into(), from, to, Some(report::dns_figures(&rec))));
@@ -4116,6 +4180,92 @@ mod tests {
         let mut bad_prof = ok_run;
         bad_prof.meta.as_mut().unwrap().profile = profile("fanout").unwrap();
         assert!(verify_run_binding(&base_meta, &[bad_prof]).is_err());
+    }
+
+    #[test]
+    fn run_cmd_cleans_up_process_group_on_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = exclusive_runtime_dir().unwrap();
+        let script = dir.0.join("slow-setup.sh");
+        let pgid_file = dir.0.join("child.pgid");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$$\" > \"{}\"\nsleep 60 &\nwait\n",
+                pgid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = test_runtime();
+        rt.block_on(async {
+            let cmd_fut = run_cmd(&script, &[]);
+            tokio::select! {
+                _ = cmd_fut => panic!("slow setup command should not finish"),
+                _ = async {
+                    until(
+                        "setup pgid file",
+                        Duration::from_secs(3),
+                        Duration::from_millis(20),
+                        || async { std::fs::metadata(&pgid_file).is_ok_and(|m| m.is_file()) },
+                    )
+                    .await
+                    .unwrap();
+                } => {}
+            }
+            let pgid: u32 = std::fs::read_to_string(&pgid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                wait_pgid_gone(pgid, Duration::from_secs(2)).await,
+                "cancelling run_cmd must clean up its entire process group"
+            );
+        });
+    }
+
+    #[test]
+    fn steady_and_saturate_loads_stop_promptly_on_cancellation() {
+        let echo = load::Echo::start().unwrap();
+        let socks_open = load::bind_clients(1, 70).unwrap();
+        let socks_closed = load::bind_clients(2, 80).unwrap();
+        let rt = test_runtime();
+        let started = std::time::Instant::now();
+        rt.block_on(async {
+            let open_fut =
+                run_open_loop_cancellable("steady", echo.addr, &socks_open, test_qgen(), 0.5, 60.0);
+            tokio::select! {
+                _ = open_fut => panic!("steady load should not finish early"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            until(
+                "cancelled steady worker exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { Arc::strong_count(&socks_open[0]) == 1 },
+            )
+            .await
+            .unwrap();
+
+            let closed_fut =
+                run_closed_loop_cancellable("saturate", echo.addr, &socks_closed, test_qgen(), 1, 60.0);
+            tokio::select! {
+                _ = closed_fut => panic!("saturate load should not finish early"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            until(
+                "cancelled saturate workers exit",
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                || async { socks_closed.iter().all(|s| Arc::strong_count(s) == 1) },
+            )
+            .await
+            .unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
