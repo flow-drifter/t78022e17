@@ -317,6 +317,7 @@ struct LegacyBoundsCandidate {
     stored_last: String,
     min_hour: Timestamp,
     max_hour: Timestamp,
+    transition_counts: BTreeMap<Timestamp, (i64, i64)>,
 }
 
 fn negative_year_start(year: i32) -> Timestamp {
@@ -327,12 +328,47 @@ fn negative_year_start(year: i32) -> Timestamp {
         .unwrap_or(Timestamp::MIN)
 }
 
+fn parse_transition_counts_hours(json: &str) -> BTreeMap<Timestamp, (i64, i64)> {
+    let raw: BTreeMap<String, (i64, i64)> = serde_json::from_str(json).unwrap_or_default();
+    let mut out: BTreeMap<Timestamp, (i64, i64)> = BTreeMap::new();
+    for (key, (kept, not_kept)) in raw {
+        if kept <= 0 && not_kept <= 0 {
+            continue;
+        }
+        if let Some(hour) = super::partition::parse_hour_key(&key) {
+            let entry = out.entry(hour).or_insert((0, 0));
+            *entry = (entry.0.max(kept), entry.1.max(not_kept));
+        }
+    }
+    out
+}
+
+fn fold_ts_bounds(pair: &mut (String, String), ts: &str) {
+    if crate::blobs::cmp_ts(ts, &pair.0).is_lt() {
+        pair.0 = ts.to_string();
+    }
+    if crate::blobs::cmp_ts(ts, &pair.1).is_gt() {
+        pair.1 = ts.to_string();
+    }
+}
+
+fn fold_hour_bucket(pair: &mut (String, String), hour: &Timestamp) {
+    let hour_lo = crate::util::ts(hour);
+    let hour_hi = crate::util::ts(&picket_api::time::saturating_sub(
+        super::partition::hour_end(hour),
+        jiff::SignedDuration::from_micros(1),
+    ));
+    fold_ts_bounds(pair, &hour_lo);
+    fold_ts_bounds(pair, &hour_hi);
+}
+
 fn legacy_candidate(
     table: LegacyBoundsTable,
     edge_id: String,
     attempt_id: String,
     stored_first: String,
     stored_last: String,
+    transition_counts_json: &str,
 ) -> Option<LegacyBoundsCandidate> {
     let (fy, fr) = crate::blobs::parse_negative_year_ts(&stored_first)?;
     let (ly, lr) = crate::blobs::parse_negative_year_ts(&stored_last)?;
@@ -341,9 +377,14 @@ fn legacy_candidate(
     }
     // Retained events for this reversed pair lie in `[start of ly, end of fy]`, plus `+1 hour`
     // (`start of fy + 1`) so legacy pre-epoch last-second records filed in the neighbour partition
-    // are recovered too.
-    let min_hour = negative_year_start(ly);
-    let max_hour = negative_year_start(fy.saturating_add(1));
+    // are recovered too, and any hour named in `transition_counts_json`.
+    let transition_counts = parse_transition_counts_hours(transition_counts_json);
+    let mut min_hour = negative_year_start(ly);
+    let mut max_hour = negative_year_start(fy.saturating_add(1));
+    for &hour in transition_counts.keys() {
+        min_hour = min_hour.min(hour);
+        max_hour = max_hour.max(hour);
+    }
     Some(LegacyBoundsCandidate {
         table,
         edge_id,
@@ -352,6 +393,7 @@ fn legacy_candidate(
         stored_last,
         min_hour,
         max_hour,
+        transition_counts,
     })
 }
 
@@ -370,14 +412,10 @@ async fn repair_legacy_candidates(
                 .iter()
                 .map(|c| (c.stored_last.clone(), c.stored_first.clone()))
                 .collect();
-            let fold = |pair: &mut (String, String), ts: &str| {
-                if crate::blobs::cmp_ts(ts, &pair.0).is_lt() {
-                    pair.0 = ts.to_string();
-                }
-                if crate::blobs::cmp_ts(ts, &pair.1).is_gt() {
-                    pair.1 = ts.to_string();
-                }
-            };
+            let mut merged_counts: Vec<BTreeMap<Timestamp, (i64, i64)>> =
+                candidates.iter().map(|c| c.transition_counts.clone()).collect();
+            let mut found_t_only_rows: Vec<BTreeMap<Timestamp, i64>> =
+                vec![BTreeMap::new(); candidates.len()];
             let list = store.list()?;
             for (hour, _) in list {
                 let matching: Vec<usize> = candidates
@@ -395,12 +433,8 @@ async fn repair_legacy_candidates(
                 let has_events = part.has_column("events", "attempt_id");
                 let has_t_only = part.has_table(super::partition::TRANSITION_ONLY)
                     && part.has_column(super::partition::TRANSITION_ONLY, "attempt_id");
+                let has_t_totals = part.has_table("transition_only_totals");
                 let has_t_seen = part.has_table("transition_only_seen");
-                let hour_lo = crate::util::ts(&hour);
-                let hour_hi = crate::util::ts(&picket_api::time::saturating_sub(
-                    super::partition::hour_end(&hour),
-                    jiff::SignedDuration::from_micros(1),
-                ));
                 for idx in matching {
                     let cand = &candidates[idx];
                     if has_events {
@@ -415,29 +449,50 @@ async fn repair_legacy_candidates(
                         let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
                         while let Some(r) = rows.next()? {
                             if let Some(lo) = r.get::<_, Option<String>>(0)? {
-                                fold(&mut bounds[idx], &lo);
+                                fold_ts_bounds(&mut bounds[idx], &lo);
                             }
                             if let Some(hi) = r.get::<_, Option<String>>(1)? {
-                                fold(&mut bounds[idx], &hi);
+                                fold_ts_bounds(&mut bounds[idx], &hi);
                             }
                         }
                     }
+                    let mut t_only_rows = 0i64;
                     if has_t_only {
                         let mut st = part.conn.prepare_cached(&format!(
-                            "SELECT min(ts), max(ts) FROM {}
+                            "SELECT count(*), min(ts), max(ts) FROM {}
                              WHERE edge_id = ?1 AND attempt_id = ?2
                              GROUP BY substr(ts, 1, 7)",
                             super::partition::TRANSITION_ONLY
                         ))?;
                         let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
                         while let Some(r) = rows.next()? {
-                            if let Some(lo) = r.get::<_, Option<String>>(0)? {
-                                fold(&mut bounds[idx], &lo);
+                            t_only_rows = t_only_rows.saturating_add(r.get::<_, i64>(0)?);
+                            if let Some(lo) = r.get::<_, Option<String>>(1)? {
+                                fold_ts_bounds(&mut bounds[idx], &lo);
                             }
-                            if let Some(hi) = r.get::<_, Option<String>>(1)? {
-                                fold(&mut bounds[idx], &hi);
+                            if let Some(hi) = r.get::<_, Option<String>>(2)? {
+                                fold_ts_bounds(&mut bounds[idx], &hi);
                             }
                         }
+                        if t_only_rows > 0 {
+                            found_t_only_rows[idx].insert(hour, t_only_rows);
+                        }
+                    }
+                    if has_t_totals
+                        && let Some((kept, not_kept)) = part
+                            .conn
+                            .prepare_cached(
+                                "SELECT kept, not_kept FROM transition_only_totals
+                                 WHERE edge_id = ?1 AND attempt_id = ?2",
+                            )?
+                            .query_row(params![cand.edge_id, cand.attempt_id], |r| {
+                                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                            })
+                            .optional()?
+                        && (kept > 0 || not_kept > 0)
+                    {
+                        let entry = merged_counts[idx].entry(hour).or_insert((0, 0));
+                        *entry = (entry.0.max(kept), entry.1.max(not_kept));
                     }
                     if has_t_seen {
                         let overflowed = part
@@ -448,10 +503,35 @@ async fn repair_legacy_candidates(
                                  LIMIT 1",
                             )?
                             .exists(params![cand.edge_id, cand.attempt_id])?;
-                        if overflowed {
-                            fold(&mut bounds[idx], &hour_lo);
-                            fold(&mut bounds[idx], &hour_hi);
+                        let unstored_seen = !has_t_totals
+                            && t_only_rows == 0
+                            && part
+                                .conn
+                                .prepare_cached(
+                                    "SELECT 1 FROM transition_only_seen
+                                     WHERE edge_id = ?1 AND attempt_id = ?2
+                                     LIMIT 1",
+                                )?
+                                .exists(params![cand.edge_id, cand.attempt_id])?;
+                        if overflowed || unstored_seen {
+                            fold_hour_bucket(&mut bounds[idx], &hour);
                         }
+                    }
+                }
+            }
+            // Fold durable hourly transition-only count evidence (from `transition_counts_json`
+            // on schema-6 / missing partitions and `transition_only_totals` on schema-7): keep
+            // precise row timestamps when every kept row was present (`not_kept == 0` and all
+            // `kept` rows were read), and conservatively expand to the full hour bucket whenever
+            // any transition-only query in that hour lacks a retained row timestamp.
+            for (idx, counts) in merged_counts.iter().enumerate() {
+                for (&hour, &(kept, not_kept)) in counts {
+                    if kept <= 0 && not_kept <= 0 {
+                        continue;
+                    }
+                    let found = found_t_only_rows[idx].get(&hour).copied().unwrap_or(0);
+                    if not_kept > 0 || found < kept {
+                        fold_hour_bucket(&mut bounds[idx], &hour);
                     }
                 }
             }
@@ -523,7 +603,7 @@ pub(crate) async fn repair_legacy_reversed_bounds(
         .read(move |c| {
             static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                 format!(
-                    "SELECT edge_id, attempt_id, first_query_at, last_query_at
+                    "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
                      FROM activation_windows
                      WHERE {}
                      LIMIT ?1",
@@ -532,7 +612,7 @@ pub(crate) async fn repair_legacy_reversed_bounds(
             });
             static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                 format!(
-                    "SELECT edge_id, attempt_id, first_query_at, last_query_at
+                    "SELECT edge_id, attempt_id, first_query_at, last_query_at, transition_counts_json
                      FROM activation_query_bounds
                      WHERE {}
                      LIMIT ?1",
@@ -544,12 +624,14 @@ pub(crate) async fn repair_legacy_reversed_bounds(
                 let mut st = c.prepare_cached(&FIND_WIN_SQL)?;
                 let mut rows = st.query([lim])?;
                 while let Some(r) = rows.next()? {
+                    let counts_json: String = r.get(4)?;
                     if let Some(cand) = legacy_candidate(
                         LegacyBoundsTable::Windows,
                         r.get(0)?,
                         r.get(1)?,
                         r.get(2)?,
                         r.get(3)?,
+                        &counts_json,
                     ) {
                         out.push(cand);
                     }
@@ -560,12 +642,14 @@ pub(crate) async fn repair_legacy_reversed_bounds(
                 let mut st = c.prepare_cached(&FIND_BOUNDS_SQL)?;
                 let mut rows = st.query([remaining])?;
                 while let Some(r) = rows.next()? {
+                    let counts_json: String = r.get(4)?;
                     if let Some(cand) = legacy_candidate(
                         LegacyBoundsTable::QueryBounds,
                         r.get(0)?,
                         r.get(1)?,
                         r.get(2)?,
                         r.get(3)?,
+                        &counts_json,
                     ) {
                         out.push(cand);
                     }
@@ -595,35 +679,55 @@ pub(crate) async fn repair_legacy_reversed_attempts(
         .read(move |c| {
             let mut out = Vec::new();
             let mut q_win = c.prepare_cached(
-                "SELECT first_query_at, last_query_at FROM activation_windows
+                "SELECT first_query_at, last_query_at, transition_counts_json FROM activation_windows
                  WHERE edge_id = ?1 AND attempt_id = ?2
                    AND first_query_at >= '-' AND first_query_at < '.'
                    AND last_query_at >= '-' AND last_query_at < '.'",
             )?;
             let mut q_bounds = c.prepare_cached(
-                "SELECT first_query_at, last_query_at FROM activation_query_bounds
+                "SELECT first_query_at, last_query_at, transition_counts_json FROM activation_query_bounds
                  WHERE edge_id = ?1 AND attempt_id = ?2
                    AND first_query_at >= '-' AND first_query_at < '.'
                    AND last_query_at >= '-' AND last_query_at < '.'",
             )?;
             for aid in &attempts {
-                if let Some((f, l)) = q_win
+                if let Some((f, l, counts_json)) = q_win
                     .query_row(params![edge_s, aid], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
                     })
                     .optional()?
-                    && let Some(cand) =
-                        legacy_candidate(LegacyBoundsTable::Windows, edge_s.clone(), aid.clone(), f, l)
+                    && let Some(cand) = legacy_candidate(
+                        LegacyBoundsTable::Windows,
+                        edge_s.clone(),
+                        aid.clone(),
+                        f,
+                        l,
+                        &counts_json,
+                    )
                 {
                     out.push(cand);
                 }
-                if let Some((f, l)) = q_bounds
+                if let Some((f, l, counts_json)) = q_bounds
                     .query_row(params![edge_s, aid], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
                     })
                     .optional()?
-                    && let Some(cand) =
-                        legacy_candidate(LegacyBoundsTable::QueryBounds, edge_s.clone(), aid.clone(), f, l)
+                    && let Some(cand) = legacy_candidate(
+                        LegacyBoundsTable::QueryBounds,
+                        edge_s.clone(),
+                        aid.clone(),
+                        f,
+                        l,
+                        &counts_json,
+                    )
                 {
                     out.push(cand);
                 }
@@ -969,11 +1073,17 @@ fn consume_pending_query_bounds_in(
         return Ok(());
     };
     // Older lexical min/max ingestion can leave pre-existing negative-year bounds reversed on
-    // disk (`first_query_at > last_query_at` temporally): normalize before transferring.
+    // disk (`first_query_at > last_query_at` temporally): normalize before transferring. If a
+    // direct caller bypassed `repair_legacy_reversed_attempts`, still fold any durable hourly
+    // transition-only buckets so unstored queries cannot shorten the pin window.
     let (first_ts, last_ts) = if crate::blobs::cmp_ts(&first_ts, &last_ts).is_le() {
         (first_ts, last_ts)
     } else {
-        (last_ts, first_ts)
+        let mut pair = (last_ts, first_ts);
+        for hour in parse_transition_counts_hours(&bounds_counts).keys() {
+            fold_hour_bucket(&mut pair, hour);
+        }
+        pair
     };
     let window_counts: String = tx
         .prepare_cached(

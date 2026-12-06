@@ -307,7 +307,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
-            let repaired = if crate::blobs::parse_negative_year_ts(&cutoff).is_some() {
+            let repaired = if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
                 crate::logs::transition_check::repair_legacy_reversed_bounds(
                     &self.db,
                     &self.logs,

@@ -3312,3 +3312,492 @@ async fn legacy_multi_event_negative_year_bounds_recover_omitted_latest_and_pres
         "truly-expired head blob collected once retention window elapses"
     );
 }
+
+/// #130: Offline upgrade with a schema-6 partition (`PRAGMA user_version = 6`, no
+/// `transition_only*` tables) where a later transition-only query at `06:10` only survived as a
+/// durable hourly count in `transition_counts_json`. Reversed-bounds recovery must fold that
+/// hourly bucket conservatively (preserving live manifest/bundle pins past cutoff `04:00` for both
+/// `activation_windows` and `activation_query_bounds`), keep schema-7 retained rows precise
+/// (`05:10`, expiring at `05:11`), stay idempotent across repeated repair/reopen, and expire
+/// cleanly past `07:00`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_reversed_bounds_recovers_schema6_transition_counts_json_and_preserves_pins() {
+    use picket_api::edge_config::Manifest;
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::edges::EdgesRetention;
+    use picket_core::logs::transition_check::pinned_revisions;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let fmt = picket_core::util::ts;
+    let t_old_ver: Timestamp = "-000008-01-01T00:00:00Z".parse().unwrap();
+    let t_q1_neg6: Timestamp = "-000006-12-31T23:00:00Z".parse().unwrap();
+    let t_neg6_close: Timestamp = "-000006-12-31T23:30:00Z".parse().unwrap();
+    let t_q2_neg5: Timestamp = "-000005-01-01T02:00:00Z".parse().unwrap();
+    let t_cutoff_04: Timestamp = "-000005-01-01T04:00:00Z".parse().unwrap();
+    let t_s7_precise: Timestamp = "-000005-01-01T05:10:00Z".parse().unwrap();
+    let t_s7_bucket_end: Timestamp = "-000005-01-01T05:59:59.999999Z".parse().unwrap();
+    let t_cutoff_0511: Timestamp = "-000005-01-01T05:11:00Z".parse().unwrap();
+    let t_s6_hour: Timestamp = "-000005-01-01T06:00:00Z".parse().unwrap();
+    let t_s6_bucket_end: Timestamp = "-000005-01-01T06:59:59.999999Z".parse().unwrap();
+    let t_cutoff_07: Timestamp = "-000005-01-01T07:00:00Z".parse().unwrap();
+
+    // Create a clean initial directory, enroll an edge, and seed pre-upgrade schema-6 / schema-7
+    // partitions plus reversed rows, then snapshot & reopen a fresh Core to exercise offline upgrade.
+    let c0 = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c0.state.clock.pin(true);
+    common::settled(&c0).await;
+    let edge = common::edge::FakeEdge::registered(&c0, "edge-s6-rev").await;
+    let boot = "1234567890abcdef";
+    let log_window = c0.state.settings().retention.query_logs.as_duration();
+    let bundle_window = c0.state.settings().retention.bundle_versions.as_duration();
+
+    let labels = ["s6_win", "s6_bound_xfer", "s7_precise", "s7_dropped"];
+    let mut head_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut manifest_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut reg_blobs: Vec<(String, u64)> = Vec::new();
+    let mut manifests_to_insert: Vec<(String, i64, String)> = Vec::new();
+    for (idx, label) in labels.iter().enumerate() {
+        let payload = format!("schema6-counts-recovery-head-{label}");
+        let head = picket_core::blobs::write_file(&c0.state.data_dir, payload.as_bytes()).unwrap();
+        head_ids.insert(*label, head.clone());
+        reg_blobs.push((head.clone(), payload.len() as u64));
+        let mut m = Manifest::default();
+        m.bundles.insert("s6pin".into(), head);
+        let body = serde_json::to_string(&m).unwrap();
+        let mid = picket_api::ids::object_id(body.as_bytes());
+        manifest_ids.insert(*label, mid.clone());
+        manifests_to_insert.push((mid, idx as i64 + 1, body));
+    }
+
+    let aid_s6_win = "ff00000000000001";
+    let aid_s6_bound_ro = "ff00000000000002";
+    let aid_s6_bound_xfer = "ff00000000000003";
+    let aid_s7_precise = "ff00000000000004";
+    let aid_s7_dropped = "ff00000000000005";
+
+    let store0 = c0.state.logs.writer().store().clone();
+    let s6_hour_key = picket_core::logs::partition::hour_key(&t_s6_hour);
+    let s7_hour = picket_core::logs::partition::hour_start(&t_s7_precise);
+    let s7_hour_key = picket_core::logs::partition::hour_key(&s7_hour);
+
+    // Build an authentic schema-6 partition at `-005-01-01T06.db` (`PRAGMA user_version = 6`,
+    // without `transition_only`, `transition_only_seen`, or `transition_only_totals`).
+    {
+        let p6 = store0.open(&t_s6_hour, true).unwrap().unwrap();
+        p6.conn
+            .execute_batch(
+                "DROP TABLE transition_only;
+                 DROP TABLE transition_only_seen;
+                 DROP TABLE transition_only_totals;
+                 PRAGMA user_version = 6;",
+            )
+            .unwrap();
+    }
+    let reopened_p6 = store0.open(&t_s6_hour, false).unwrap().unwrap();
+    assert_eq!(reopened_p6.schema_version, 6);
+    assert!(!reopened_p6.has_table(picket_core::logs::partition::TRANSITION_ONLY));
+    assert!(!reopened_p6.has_table("transition_only_seen"));
+    assert!(!reopened_p6.has_table("transition_only_totals"));
+    drop(reopened_p6);
+
+    // Seed retained `events` rows at `-6 23:00` and `-5 02:00` for every attempt.
+    let mut seq = 1i64;
+    for aid in [
+        aid_s6_win,
+        aid_s6_bound_ro,
+        aid_s6_bound_xfer,
+        aid_s7_precise,
+        aid_s7_dropped,
+    ] {
+        for ts in [t_q1_neg6, t_q2_neg5] {
+            let h = picket_core::logs::partition::hour_start(&ts);
+            let p = store0.open(&h, true).unwrap().unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'ev.example', 'allow', ?5)",
+                    rusqlite::params![edge.id, boot, seq, fmt(&ts), aid],
+                )
+                .unwrap();
+            seq += 1;
+        }
+    }
+
+    // Seed schema-7 partition at `-005-01-01T05.db`:
+    // - `aid_s7_precise`: 1 kept `transition_only` row at `05:10:00` + matching totals `(1, 0)`
+    // - `aid_s7_dropped`: totals `(1, 0)` with NO retained `transition_only` row (simulating rows
+    //   already dropped or absent -> must conservatively use the `05` hour bucket).
+    {
+        let p7 = store0.open(&s7_hour, true).unwrap().unwrap();
+        assert_eq!(p7.schema_version, 7);
+        p7.conn
+            .execute(
+                "INSERT INTO transition_only(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                 VALUES (?1, ?2, ?3, ?4, 'precise.example', 'allow', ?5)",
+                rusqlite::params![edge.id, boot, seq, fmt(&t_s7_precise), aid_s7_precise],
+            )
+            .unwrap();
+        p7.conn
+            .execute(
+                "INSERT INTO transition_only_seen(edge_id, boot, seq, attempt_id, kept)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                rusqlite::params![edge.id, boot, seq, aid_s7_precise],
+            )
+            .unwrap();
+        p7.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 1, 0)",
+                rusqlite::params![edge.id, aid_s7_precise],
+            )
+            .unwrap();
+        p7.conn
+            .execute(
+                "INSERT INTO transition_only_totals(edge_id, attempt_id, kept, not_kept)
+                 VALUES (?1, ?2, 1, 0)",
+                rusqlite::params![edge.id, aid_s7_dropped],
+            )
+            .unwrap();
+    }
+
+    // Seed pre-upgrade reversed rows in `core.db` (`first = -5 02:00`, `last = -6 23:00`) with
+    // `transition_counts_json` capturing the `06:10` schema-6 transition-only query as `[0, 1]`.
+    let s6_counts_json =
+        serde_json::to_string(&BTreeMap::from([(s6_hour_key.clone(), (0i64, 1i64))])).unwrap();
+    let s7_counts_json =
+        serde_json::to_string(&BTreeMap::from([(s7_hour_key.clone(), (1i64, 0i64))])).unwrap();
+    let edge_id = edge.id.clone();
+    let all_heads: Vec<String> = head_ids.values().cloned().collect();
+    let old_ts_s = fmt(&t_old_ver);
+    let q1_s = fmt(&t_q1_neg6);
+    let close_s = fmt(&t_neg6_close);
+    let q2_s = fmt(&t_q2_neg5);
+    let m_s6_win = manifest_ids["s6_win"].clone();
+    let m_s7_prec = manifest_ids["s7_precise"].clone();
+    let m_s7_drop = manifest_ids["s7_dropped"].clone();
+    c0.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            for (blob, size) in &reg_blobs {
+                picket_core::blobs::register_at(
+                    &tx,
+                    blob,
+                    picket_core::blobs::kind::BUNDLE,
+                    *size,
+                    &old_ts_s,
+                )?;
+            }
+            for head in &all_heads {
+                tx.execute(
+                    "INSERT INTO bundle_versions
+                       (bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, superseded_at)
+                     VALUES ('s6pin', ?1, '{}', '{}', 'def', ?2, ?2)",
+                    rusqlite::params![head, old_ts_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('s6pin', ?1, ?1)",
+                    [head],
+                )?;
+            }
+            for (mid, pub_seq, body) in &manifests_to_insert {
+                tx.execute(
+                    "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![mid, edge_id, pub_seq, old_ts_s, body],
+                )?;
+            }
+            for (aid, mid, start_seq, counts_json, kept_n, not_kept_n) in [
+                (aid_s6_win, m_s6_win.as_str(), 1i64, s6_counts_json.as_str(), 0i64, 1i64),
+                (aid_s7_precise, m_s7_prec.as_str(), 2, s7_counts_json.as_str(), 1, 0),
+                (aid_s7_dropped, m_s7_drop.as_str(), 3, s7_counts_json.as_str(), 1, 0),
+            ] {
+                tx.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind, target_object_id,
+                         start_seq, end_seq, started_at, closed_at,
+                         first_query_at, last_query_at, status, dirty,
+                         transition_counts_json, transition_only_count, transition_only_not_kept
+                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?5, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?11, ?12)",
+                    rusqlite::params![
+                        edge_id,
+                        aid,
+                        boot,
+                        mid,
+                        start_seq,
+                        q1_s,
+                        close_s,
+                        q2_s,
+                        q1_s,
+                        counts_json,
+                        kept_n,
+                        not_kept_n,
+                    ],
+                )?;
+            }
+            for aid in [aid_s6_bound_ro, aid_s6_bound_xfer] {
+                tx.execute(
+                    "INSERT INTO activation_query_bounds(
+                         edge_id, attempt_id, first_query_at, last_query_at,
+                         transition_counts_json, transition_only_count, transition_only_not_kept
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1)",
+                    rusqlite::params![edge_id, aid, q2_s, q1_s, s6_counts_json],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // Simulate offline upgrade by shutting down `c0`, snapshotting its directory, and booting a
+    // fresh Core (`c`) on the seeded on-disk database and schema-6/schema-7 partitions.
+    let reopen = |old: common::Core| async move {
+        old.stop.cancel();
+        let dir = tempfile::tempdir().unwrap();
+        common::snapshot_dir(old.dir.path(), dir.path());
+        let init = old.init.clone();
+        drop(old);
+        let fresh = common::start_core_in(
+            dir,
+            init,
+            picket_core::run::StartOptions {
+                release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            },
+        )
+        .await;
+        fresh.state.clock.pin(true);
+        common::settled(&fresh).await;
+        fresh
+    };
+    let c = reopen(c0).await;
+
+    async fn read_pair(
+        st: &picket_core::state::AppState,
+        eid: &str,
+        table: &'static str,
+        aid: &'static str,
+    ) -> (String, String) {
+        let eid = eid.to_string();
+        st.db
+            .read(move |conn| {
+                Ok::<_, anyhow::Error>(conn.query_row(
+                    &format!(
+                        "SELECT first_query_at, last_query_at FROM {table}
+                         WHERE edge_id = ?1 AND attempt_id = ?2"
+                    ),
+                    rusqlite::params![eid, aid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+    async fn run_edges_and_bundles_at(st: &picket_core::state::AppState, at: Timestamp) {
+        let cx = RetentionCx {
+            clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at))).into(),
+            settings: st.settings(),
+        };
+        let edges_hook = EdgesRetention::of(st);
+        while edges_hook.step(&cx).await.unwrap() == Step::More {}
+        let bundle_hook = BundleRetention::of(st);
+        while bundle_hook.step(&cx).await.unwrap() == Step::More {}
+    }
+    async fn remaining_heads(st: &picket_core::state::AppState) -> BTreeSet<String> {
+        st.db
+            .read(|conn| {
+                let mut q =
+                    conn.prepare("SELECT head_id FROM bundle_versions WHERE bundle_id = 's6pin'")?;
+                let set = q
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                Ok::<_, anyhow::Error>(set)
+            })
+            .await
+            .unwrap()
+    }
+    async fn ids_in(
+        st: &picket_core::state::AppState,
+        eid: &str,
+        table: &'static str,
+    ) -> BTreeSet<String> {
+        let eid = eid.to_string();
+        st.db
+            .read(move |conn| {
+                let mut q =
+                    conn.prepare(&format!("SELECT attempt_id FROM {table} WHERE edge_id = ?1"))?;
+                let set = q
+                    .query_map([&eid], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                Ok::<_, anyhow::Error>(set)
+            })
+            .await
+            .unwrap()
+    }
+
+    // 1. Transfer reversed pending bound (`aid_s6_bound_xfer`) via `activation_completed` ingest
+    // BEFORE retention runs: must recover the schema-6 `06` bucket (`06:59:59.999999Z`) rather
+    // than normalizing to `(-6 23:00, -5 02:00)`.
+    let ev_xfer = json!({
+        "t": "event",
+        "ts": "2026-01-01T00:00:00.000000Z",
+        "boot": boot,
+        "seq": 301,
+        "kind": "activation_completed",
+        "attempt_id": aid_s6_bound_xfer,
+        "target_object": manifest_ids["s6_bound_xfer"],
+        "seq_start": 1,
+        "seq_end": 301,
+    })
+    .to_string();
+    let ctx_xfer = picket_core::logs::decode::Context {
+        now: t_neg6_close,
+        oldest: picket_core::util::window_start(t_neg6_close, log_window),
+    };
+    let batch_xfer = picket_core::logs::decode::decode_lines(
+        ev_xfer.as_bytes(),
+        &ctx_xfer,
+        &picket_core::logs::decode::LIMITS,
+    )
+    .unwrap();
+    assert!(batch_xfer.dropped.is_empty(), "{:?}", batch_xfer.dropped);
+    c.state
+        .logs
+        .store_batch(&c.state, &edge.id, &edge.fingerprint, batch_xfer)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_pair(&c.state, &edge.id, "activation_windows", aid_s6_bound_xfer).await,
+        (fmt(&t_q1_neg6), fmt(&t_s6_bucket_end)),
+        "ingesting activation_completed against reversed schema-6 pending bound recovers 06 bucket"
+    );
+
+    // 2. Run EdgesRetention + BundleRetention at cutoff `-5 04:00`:
+    // - `aid_s6_win` and `aid_s6_bound_ro` recover `(-6 23:00, -5 06:59:59.999999Z)` from
+    //   `transition_counts_json` and survive with live pins!
+    // - `aid_s7_precise` recovers exact `(-6 23:00, -5 05:10:00.000000Z)` (NOT inflated to 05:59:59.999999).
+    // - `aid_s7_dropped` recovers conservative `(-6 23:00, -5 05:59:59.999999Z)` since its kept row is absent.
+    let at_04 = t_cutoff_04.checked_add(log_window).unwrap();
+    run_edges_and_bundles_at(&c.state, at_04).await;
+    assert_eq!(
+        read_pair(&c.state, &edge.id, "activation_windows", aid_s6_win).await,
+        (fmt(&t_q1_neg6), fmt(&t_s6_bucket_end))
+    );
+    assert_eq!(
+        read_pair(&c.state, &edge.id, "activation_query_bounds", aid_s6_bound_ro).await,
+        (fmt(&t_q1_neg6), fmt(&t_s6_bucket_end))
+    );
+    assert_eq!(
+        read_pair(&c.state, &edge.id, "activation_windows", aid_s7_precise).await,
+        (fmt(&t_q1_neg6), fmt(&t_s7_precise)),
+        "schema-7 retained transition_only row keeps precise 05:10:00 timestamp"
+    );
+    assert_eq!(
+        read_pair(&c.state, &edge.id, "activation_windows", aid_s7_dropped).await,
+        (fmt(&t_q1_neg6), fmt(&t_s7_bucket_end)),
+        "schema-7 dropped transition_only row falls back to full 05 hour bucket"
+    );
+    let cutoff_04_s = fmt(&t_cutoff_04);
+    let pinned_04 = c
+        .state
+        .db
+        .read(move |conn| Ok::<_, anyhow::Error>(pinned_revisions(conn, &cutoff_04_s)?))
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned_04.bundles,
+        BTreeSet::from([
+            ("s6pin".into(), head_ids["s6_win"].clone()),
+            ("s6pin".into(), head_ids["s6_bound_xfer"].clone()),
+            ("s6pin".into(), head_ids["s7_precise"].clone()),
+            ("s6pin".into(), head_ids["s7_dropped"].clone()),
+        ]),
+        "all four schema-6 and schema-7 windows remain pinned at cutoff 04:00"
+    );
+    assert_eq!(
+        remaining_heads(&c.state).await,
+        head_ids.values().cloned().collect::<BTreeSet<_>>()
+    );
+
+    // 3. Reopen Core a second time and re-run retention: repeated repair/reopen is a no-op and
+    // preserves all recovered bounds and pins.
+    let c2 = reopen(c).await;
+    run_edges_and_bundles_at(
+        &c2.state,
+        at_04.checked_add(jiff::SignedDuration::from_mins(1)).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        read_pair(&c2.state, &edge.id, "activation_windows", aid_s6_win).await,
+        (fmt(&t_q1_neg6), fmt(&t_s6_bucket_end))
+    );
+    assert_eq!(
+        read_pair(&c2.state, &edge.id, "activation_windows", aid_s7_precise).await,
+        (fmt(&t_q1_neg6), fmt(&t_s7_precise))
+    );
+    assert_eq!(
+        ids_in(&c2.state, &edge.id, "activation_query_bounds").await,
+        BTreeSet::from([aid_s6_bound_ro.into()])
+    );
+
+    // 4. Advance cutoff to `-5 05:11:00`: precise schema-7 window (`05:10:00`) expires and
+    // releases its pin, while bucket-only schema-7 (`05:59:59.999999`) and schema-6 (`06:59:59.999999`)
+    // stay alive and pinned!
+    let at_0511 = t_cutoff_0511.checked_add(log_window).unwrap();
+    run_edges_and_bundles_at(&c2.state, at_0511).await;
+    assert_eq!(
+        ids_in(&c2.state, &edge.id, "activation_windows").await,
+        BTreeSet::from([aid_s6_win.into(), aid_s6_bound_xfer.into(), aid_s7_dropped.into()]),
+        "precise 05:10 window expires at 05:11 while bucket-only 05 and 06 windows survive"
+    );
+    let cutoff_0511_s = fmt(&t_cutoff_0511);
+    let pinned_0511 = c2
+        .state
+        .db
+        .read(move |conn| Ok::<_, anyhow::Error>(pinned_revisions(conn, &cutoff_0511_s)?))
+        .await
+        .unwrap();
+    assert!(
+        !pinned_0511
+            .bundles
+            .contains(&("s6pin".into(), head_ids["s7_precise"].clone())),
+        "precise 05:10 window released its pin at 05:11"
+    );
+    assert!(
+        pinned_0511
+            .bundles
+            .contains(&("s6pin".into(), head_ids["s6_win"].clone())),
+        "schema-6 window stays pinned past 05:11"
+    );
+
+    // 5. Eventual expiry past `-5 07:00` + `log_window` + `bundle_window`: every schema-6 and
+    // schema-7 window, pending bound, bundle version, and blob is collected cleanly.
+    let at_expired = t_cutoff_07
+        .checked_add(log_window)
+        .unwrap()
+        .checked_add(bundle_window)
+        .unwrap()
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    run_edges_and_bundles_at(&c2.state, at_expired).await;
+    assert!(ids_in(&c2.state, &edge.id, "activation_windows").await.is_empty());
+    assert!(
+        ids_in(&c2.state, &edge.id, "activation_query_bounds")
+            .await
+            .is_empty()
+    );
+    assert!(remaining_heads(&c2.state).await.is_empty());
+    for (label, head) in &head_ids {
+        assert!(
+            !picket_core::blobs::path(&c2.state.data_dir, head)
+                .unwrap()
+                .exists(),
+            "blob for {label} collected once retention elapses"
+        );
+    }
+}
