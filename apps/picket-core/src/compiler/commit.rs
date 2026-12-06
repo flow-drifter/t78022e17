@@ -598,7 +598,7 @@ pub(super) async fn current_hashes_and_seq(
             };
             let saved = super::spec::Spec::of(def, &model);
             let saved_hash = saved.def_hash.clone();
-            let (eff, _) = super::tier::effective_in(&tx, &saved, now)?;
+            let (eff, _) = super::tier::effective_in_for(&tx, &saved, now, Some(expected_incarnation))?;
             let observed_seq = store::build_state(&tx, &b)?
                 .filter(|st| store::row_matches_incarnation(st, Some(expected_incarnation)))
                 .map_or(0, |st| st.config_seq);

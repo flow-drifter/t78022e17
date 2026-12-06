@@ -196,7 +196,7 @@ export const CHECK_TRIGGER: Terms = {
 /** A bundle's build (`BundleStatus.status`, and `building`). A build says nothing about edges. */
 export const BUILD_STATE: Terms = {
   ok: { label: "Built", help: "The last build succeeded. Whether edges run it is the delivery's to say." },
-  failed: { label: "Build failed", help: "The last build failed. Edges keep the last published version." },
+  failed: { label: "Build failed", help: "The last build failed. Edges keep the last published version, or deliver nothing if it has never been built." },
   never: { label: "Not built yet", help: "No build has finished. Nothing of this bundle is published." },
   building: { label: "Building", help: "A build is running or waiting its turn." },
 };

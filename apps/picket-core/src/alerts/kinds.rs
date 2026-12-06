@@ -815,7 +815,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Bundle build failed",
-        "A bundle failed to build; edges keep its last good version.",
+        "A bundle failed to build; edges keep its last published version, or deliver nothing if it has never been built.",
         BUILD,
         Event("Resolved by the bundle's next successful build."),
         NotRaised,

@@ -639,7 +639,7 @@ impl BuildJob {
         self.attempt_config_seq = Some(observed_config_seq);
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
         // Tiering): meanwhile the build applies the split the bundle's builds last applied.
-        let spec = super::tier::effective_spec(&self.cx, saved_spec).await?;
+        let spec = super::tier::effective_spec_for(&self.cx, saved_spec, incarnation).await?;
         self.attempt_def_hash = Some(spec.def_hash.clone());
         let bundle = self.bundle.clone();
         let dd = self.cx.data_dir.clone();

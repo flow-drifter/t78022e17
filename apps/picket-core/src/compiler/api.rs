@@ -361,7 +361,7 @@ async fn bundle_status(
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 (shards, ips)
             };
-            let dry = super::tier::last_dry_run(&tx, &b)?;
+            let dry = super::tier::last_dry_run_for(&tx, &b, inc)?;
             let checks = super::warn::safety_checks(&tx, &model, &b, &building)?;
             Ok::<_, anyhow::Error>(Some((status, shards, ips, dry, checks)))
         })

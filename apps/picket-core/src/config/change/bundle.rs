@@ -52,10 +52,27 @@ impl Handler for Bundle {
         write_bundle(tx, &m.bundles[id])
     }
 
+    fn persist(
+        tx: &Transaction<'_>,
+        before: &Model,
+        after: &Model,
+        id: &str,
+        _set_off: &mut Vec<super::SetOff>,
+    ) -> Result<()> {
+        Self::write(tx, after, id)?;
+        if !before.bundles.contains_key(id) {
+            // A freshly created (or recreated) bundle incarnation never inherits a prior
+            // incarnation's dry run or released split.
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
         crate::compiler::store::seal_incarnation_before_delete(tx, id)?;
         tx.execute("DELETE FROM bundles WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [id])?;
+        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
         // A preset install waiting to attach feeds to it ends here, visibly: a bundle made
         // again with this id is not the one the install meant.
         tx.execute(

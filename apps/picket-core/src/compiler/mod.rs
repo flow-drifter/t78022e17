@@ -294,6 +294,10 @@ pub struct Compiler {
     /// Awaited by the next [`tier::submit_dry_runs`] right before it registers a due proposal
     /// (tests: a pause set while it is suspended there).
     dry_run_register_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Awaited inside the next [`tier::dry_run_step`] right before persisting progress/completion
+    /// (tests: a bundle deleted and recreated while an earlier incarnation's dry run is in flight).
+    #[cfg(feature = "testkit")]
+    dry_run_store_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Per bundle, an error its next build fails with right after it starts (tests).
     inject_failure: Mutex<HashMap<String, String>>,
     /// Per bundle, an error its next `fail_attempt` DB write fails with (tests: transient
@@ -393,6 +397,22 @@ impl Compiler {
     #[doc(hidden)]
     pub fn pause_next_status_read<F: FnOnce() + Send + 'static>(&self, pause: F) {
         *self.status_read_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(pause));
+    }
+
+    /// Awaits `pause` once inside the next `tier::dry_run_step` right before persisting dry-run
+    /// progress or completion (tests: late dry-run completion across delete/recreate).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn pause_next_dry_run_store(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self.dry_run_store_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_dry_run_store_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.dry_run_store_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     #[cfg(feature = "testkit")]
@@ -882,13 +902,29 @@ pub(crate) async fn fail_attempt(
                 return Ok::<_, anyhow::Error>(None);
             };
             store::clear_work(&tx, &b)?;
+            let row_after = store::build_row(&tx, &b)?;
+            let has_published_version = row_after.as_ref().is_some_and(|r| r.head_id.is_some());
+            let has_previous_version =
+                has_published_version || row_after.as_ref().is_some_and(|r| r.built_at.is_some());
+            let title = if has_published_version {
+                format!("Bundle {b} failed to build; edges keep its previous version")
+            } else if has_previous_version {
+                format!("Bundle {b} failed to build; the previous version stays")
+            } else {
+                format!("Bundle {b} failed to build; there is no built version yet")
+            };
             let mut ch = Changes::default();
             let spec = RaiseSpec::new(
                 "bundle_build_failed",
                 Severity::Warning,
                 format!("bundle_build_failed:{b}"),
-                format!("Bundle {b} failed to build; edges keep its previous version"),
-                json!({"bundle": b, "error": msg}),
+                title,
+                json!({
+                    "bundle": b,
+                    "error": msg,
+                    "has_previous_version": has_previous_version,
+                    "has_published_version": has_published_version,
+                }),
             )
             .bundle(b.clone());
             alerts.raise_in(&tx, &spec, &mut ch)?;
@@ -953,9 +989,15 @@ pub(crate) async fn fail_attempt(
 }
 
 /// A deleted bundle: its compiled state goes (its versions age out with retention, while edges
-/// still run them).
+/// still run them). Explicit callers retire compiled state unconditionally.
 pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
-    retire_incarnation(cx, bundle, None).await
+    retire_inner(cx, bundle, RetireMode::Force).await
+}
+
+enum RetireMode {
+    Force,
+    IfDeleted,
+    Incarnation(i64),
 }
 
 enum RetireOutcome {
@@ -973,30 +1015,47 @@ pub(crate) async fn retire_incarnation(
     bundle: &str,
     retiring_inc: Option<i64>,
 ) -> anyhow::Result<()> {
+    let mode = match retiring_inc {
+        Some(inc) => RetireMode::Incarnation(inc),
+        None => RetireMode::IfDeleted,
+    };
+    retire_inner(cx, bundle, mode).await
+}
+
+async fn retire_inner(cx: &BuildCx, bundle: &str, mode: RetireMode) -> anyhow::Result<()> {
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
+    let retiring_inc = match mode {
+        RetireMode::Incarnation(inc) => Some(inc),
+        RetireMode::Force | RetireMode::IfDeleted => None,
+    };
+    let force = matches!(mode, RetireMode::Force);
     let outcome = cx
         .db
         .write(move |c| {
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 let live_inc = store::incarnation(tx, &b)?;
-                // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
-                // replacement now exists, leave it alone; its own setup/build owns its state.
-                if retiring_inc.is_none() && live_inc.is_some() {
-                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                }
-                if retiring_inc.is_some() && live_inc == retiring_inc {
-                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                }
-                let row_state = store::build_state(tx, &b)?;
-                let row_belongs_to_live =
-                    live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
-                let live_already_committed =
-                    row_belongs_to_live && row_state.as_ref().is_some_and(|s| s.attempt > 0);
-                if live_already_committed {
-                    return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
-                }
+                let row_belongs_to_live = if force {
+                    false
+                } else {
+                    // Untargeted retire (from `derive_pending` seeing a deleted bundle): if a live
+                    // replacement now exists, leave it alone; its own setup/build owns its state.
+                    if retiring_inc.is_none() && live_inc.is_some() {
+                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                    }
+                    if retiring_inc.is_some() && live_inc == retiring_inc {
+                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                    }
+                    let row_state = store::build_state(tx, &b)?;
+                    let belongs =
+                        live_inc.is_some() && row_state.as_ref().and_then(|s| s.incarnation) == live_inc;
+                    let live_already_committed = belongs && row_state.as_ref().is_some_and(|s| s.attempt > 0);
+                    if live_already_committed {
+                        return Ok(crate::store::publish::Decision::Drop(RetireOutcome::Skipped));
+                    }
+                    belongs
+                };
                 let mut ch = Changes::default();
                 guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
                 let retired = keys.retire(tx, &b)?;
@@ -1004,10 +1063,15 @@ pub(crate) async fn retire_incarnation(
                 for t in ["bundle_shards", "bundle_ip_shards"] {
                     tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [&b])?;
                 }
-                // Preserve `bundle_builds` when a replacement incarnation already recorded
-                // durable state (e.g. accepted `Build now` requests waiting to run).
+                // Preserve `bundle_builds` and `tier_dry_runs` when a replacement incarnation
+                // already recorded durable state (e.g. accepted `Build now` requests or a new dry
+                // run waiting to finish), and keep a live bundle's `tier_dry_runs` across an
+                // explicit `retire` of its compiled state.
                 if !row_belongs_to_live {
                     tx.execute("DELETE FROM bundle_builds WHERE bundle_id = ?1", [&b])?;
+                    if !(force && live_inc.is_some()) {
+                        tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&b])?;
+                    }
                 }
                 store::clear_work(tx, &b)?;
                 Ok(crate::store::publish::Decision::Publish(RetireOutcome::Retired(
@@ -1088,15 +1152,15 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
             let incs = store::incarnations(&tx)?;
             let mut due: Vec<(String, bool)> = Vec::new();
             for saved in &specs2 {
-                // The split a build would apply now: a proposed one waits for its dry run.
-                let (s, _) = tier::effective_in(&tx, saved, now)?;
-                let effective_matches_saved = s.def_hash == saved.def_hash;
-                let s = &s;
-                let runs = spec::snapshot(&entries, s).runs;
-                let Some(live_inc) = incs.get(&s.id).copied() else {
+                let Some(live_inc) = incs.get(&saved.id).copied() else {
                     // Deleted between the cached model snapshot and the DB read: never schedule a build.
                     continue;
                 };
+                // The split a build would apply now: a proposed one waits for its dry run.
+                let (s, _) = tier::effective_in_for(&tx, saved, now, Some(live_inc))?;
+                let effective_matches_saved = s.def_hash == saved.def_hash;
+                let s = &s;
+                let runs = spec::snapshot(&entries, s).runs;
                 let row = rows
                     .get(&s.id)
                     .filter(|r| store::row_matches_incarnation(&r.state, Some(live_inc)));
@@ -1132,7 +1196,7 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
         })
         .await?;
     for b in &gone {
-        retire(cx, b).await?;
+        retire_incarnation(cx, b, None).await?;
     }
     let count = due.len();
     for (b, force) in due {

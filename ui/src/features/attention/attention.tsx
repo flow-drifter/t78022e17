@@ -38,7 +38,7 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "This feed's stored entries were damaged on disk and were built again. How many entries could be read back is in the feed's update history.",
     next: "The bundles that use the feed are built again in full.",
   },
-  bundle_build_failed: { effect: "Edges keep the last published version of this bundle. Newer feed content is not delivered.", next: "The build is tried again when its feeds change." },
+  bundle_build_failed: { effect: "Edges keep the last published version of this bundle. Newer feed content is not delivered.", next: "The build is tried again when its feeds change, or with Build now." },
   bundle_over_budget: { effect: "Part of a configuration does not fit an edge's memory budget, so that edge keeps what it runs until it fits." },
   bundle_cold_share: { effect: "Many blocks of this bundle come from disk, which is slower than memory." },
   broad_block: { effect: "A rule in this bundle blocks a very broad set of names." },
@@ -137,11 +137,35 @@ function skippedCount(a: Alert): number | null {
   return typeof n === "number" && n > 0 ? n : null;
 }
 
+const FIRST_BUILD_FAILED = {
+  effect: "There is no built version to deliver yet.",
+  next: "The build is tried again when its feeds change, or with Build now.",
+};
+
+const HEADLESS_BUILD_FAILED = {
+  effect: "This bundle keeps its last built version. Newer feed content is not included yet.",
+  next: "The build is tried again when its feeds change, or with Build now.",
+};
+
+function bundleBuildFailedEffect(alert: Pick<Alert, "details" | "title">): { effect: string; next?: string } | null {
+  const details = alert.details && typeof alert.details === "object"
+    ? (alert.details as { has_previous_version?: unknown; has_published_version?: unknown })
+    : null;
+  if (details?.has_previous_version === false) return FIRST_BUILD_FAILED;
+  if (details?.has_previous_version === true && details.has_published_version === false) return HEADLESS_BUILD_FAILED;
+  if (details?.has_previous_version === undefined && /no built version/i.test(alert.title)) return FIRST_BUILD_FAILED;
+  return null;
+}
+
 /**
  * What an alert of this kind means for protection, and what Picket does next by itself: the same
  * words in the attention list and on the alert's own page (features/alerts).
  */
-export function alertEffect(kind: string, area: AlertArea = "health"): { effect: string; next?: string } {
+export function alertEffect(kind: string, area: AlertArea = "health", alert?: Pick<Alert, "details" | "title">): { effect: string; next?: string } {
+  if (kind === "bundle_build_failed" && alert) {
+    const specific = bundleBuildFailedEffect(alert);
+    if (specific) return specific;
+  }
   // A kind without words of its own (one core added since) gets its area's sentence; the area
   // is the alert's own (`Alert.area`).
   return EFFECT[kind] ?? { effect: AREA_EFFECT[area] };
@@ -243,7 +267,7 @@ export function attentionFromAlerts(alerts: Alert[]): AttentionItem[] {
     const area = areaOfAlert(a);
     const grouped = isNewFeed(a);
     const skipped = a.kind === "feed_added" && !a.feed;
-    const e = skipped ? SKIPPED_PAST_CAP : alertEffect(a.kind, area);
+    const e = skipped ? SKIPPED_PAST_CAP : alertEffect(a.kind, area, a);
     const files = skipped ? skippedCount(a) : null;
     const alertId = String(a.id);
     items.push({

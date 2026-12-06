@@ -355,6 +355,9 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+        if reset {
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        }
     }
     if reset {
         tx.execute(
@@ -395,6 +398,9 @@ pub fn record_config_change(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+        if reset {
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        }
     }
     if reset {
         tx.execute(
@@ -473,6 +479,9 @@ pub fn record_failure_attempt(
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
         tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+        if reset {
+            tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [bundle])?;
+        }
     }
     if reset {
         tx.execute(
@@ -914,6 +923,22 @@ mod tests {
                  overlay_entries INTEGER NOT NULL DEFAULT 0,
                  deltas INTEGER NOT NULL DEFAULT 0,
                  created_at TEXT
+             );
+             CREATE TABLE tier_dry_runs (
+                 bundle_id TEXT PRIMARY KEY,
+                 definition_hash TEXT NOT NULL,
+                 proposed_json TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 window_from TEXT,
+                 window_to TEXT,
+                 blocks INTEGER,
+                 cold_blocks INTEGER,
+                 detail_json TEXT,
+                 error TEXT,
+                 progress_json TEXT,
+                 released_json TEXT
              );",
         )
         .unwrap();
@@ -1035,9 +1060,24 @@ mod tests {
         assert_eq!(shard_rows(&conn, "b").unwrap().len(), 1);
         assert_eq!(ip_shard_rows(&conn, "b").unwrap().len(), 1);
 
-        // Committing `accept_build_request` on incarnation 200 resets state and clears old shards atomically.
+        // Committing `accept_build_request` on incarnation 200 resets state and clears old shards
+        // and any stale `tier_dry_runs` row atomically.
+        conn.execute(
+            "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, finished_at, released_json)
+             VALUES ('b', 'd1', '{\"hot_max_mib\":null,\"tiers\":{\"f\":\"cold\"}}', 'done', '2026-12-06T00:00:00Z', '2026-12-06T00:00:10Z', '{\"hot_max_mib\":null,\"tiers\":{\"f\":\"cold\"}}')",
+            [],
+        )
+        .unwrap();
         let tx = conn.transaction().unwrap();
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((200, 1)));
+        let dry_left: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tier_dry_runs WHERE bundle_id = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dry_left, 0, "stale tier_dry_runs cleared on incarnation reset");
         // A stale in-flight failure from incarnation 100 must be rejected without mutating 200.
         assert_eq!(
             record_failure_attempt(
@@ -1116,6 +1156,22 @@ mod tests {
                  overlay_bytes INTEGER NOT NULL DEFAULT 0,
                  deltas INTEGER NOT NULL DEFAULT 0,
                  created_at TEXT
+             );
+             CREATE TABLE tier_dry_runs (
+                 bundle_id TEXT PRIMARY KEY,
+                 definition_hash TEXT NOT NULL,
+                 proposed_json TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 window_from TEXT,
+                 window_to TEXT,
+                 blocks INTEGER,
+                 cold_blocks INTEGER,
+                 detail_json TEXT,
+                 error TEXT,
+                 progress_json TEXT,
+                 released_json TEXT
              );",
         )
         .unwrap();

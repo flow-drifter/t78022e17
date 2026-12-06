@@ -13,8 +13,8 @@ import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
-import { FOLLOW_MAX_MS, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
-import { bundleBaseline, bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
+import { FOLLOW_MAX_MS, endFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
+import { bundleBaseline, bundleRollout, configRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
 import { parseBuildRequestId, type BuildAsk, type BuildProgress } from "./data";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
@@ -328,7 +328,17 @@ export function BundleDelivery({
     fallbackBaseline: BundleBuildBaseline | null;
   }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
   const reset = track.followId !== followId;
-  const settled = reset ? false : track.settled;
+  const noDelivery =
+    follow !== null &&
+    !follow.pendingWrite &&
+    follow.effects !== undefined &&
+    (follow.effects.none || (!follow.effects.builds.includes(id) && follow.effects.edges.length === 0));
+  const settled = noDelivery || (reset ? false : track.settled);
+  const noDeliveryFollowId = noDelivery ? follow.id : undefined;
+  React.useEffect(() => {
+    if (noDeliveryFollowId === undefined) return;
+    endFollow(bundleFollowKey(id), noDeliveryFollowId);
+  }, [id, noDeliveryFollowId]);
   // Never adopt a first-build failure recorded before navigation (or an outcome causally proven
   // to satisfy this write's own revision / definition hash) as a pre-save baseline.
   const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
@@ -392,8 +402,22 @@ export function BundleDelivery({
   const total = Object.keys(d.edges).length;
   const publishedTo = Object.values(d.edges).filter((h) => d.head && h.published === d.head).length;
   const settledBuild = built.state === "done";
-  // The followed change is through when its build is in (or failed) and the edges that can apply it have.
-  const through = built.state === "failed" || (settledBuild && (!delivered || total === 0 || (publishedTo === total && rolloutSettled(edges))));
+  const expectsBuild = follow?.effects ? follow.effects.builds.includes(id) : true;
+  const effectEdges = follow?.effects?.edges ?? [];
+  const edgeConfigSettled =
+    effectEdges.length === 0 ||
+    rolloutSettled(configRollout(statuses, follow, clock.late).filter((e) => effectEdges.includes(e.edge)));
+  const bundleEdgesSettled =
+    !delivered || (total === 0 ? edgeConfigSettled : publishedTo === total && rolloutSettled(edges));
+  // The followed change is through when core says it has nothing to deliver, once edge-only
+  // effects without a rebuild of this bundle have applied, or once its build is in (or failed)
+  // and the edges that can apply it have.
+  const through =
+    noDelivery ||
+    (!follow?.pendingWrite &&
+      (!expectsBuild
+        ? edgeConfigSettled
+        : built.state === "failed" || (settledBuild && bundleEdgesSettled)));
   const nextSettled = follow ? through : false;
   if (reset || nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt) {
     setTrack({ followId, settled: nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
@@ -429,7 +453,11 @@ export function BundleDelivery({
             item={{
               tone: "critical",
               title: "The last build failed",
-              effect: d.head ? "This build did not update the published version." : "There is no built version to deliver.",
+              effect: d.head
+                ? "This build did not update the published version."
+                : d.built_at
+                  ? "This build did not update the previous version."
+                  : "There is no built version to deliver.",
               next: "The build is tried again when its feeds change, or with Build now.",
             }}
             actions={<SafeText multiline className="block w-full font-mono text-small">{d.error}</SafeText>}

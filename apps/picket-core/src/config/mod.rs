@@ -437,7 +437,7 @@ impl ConfigStore {
                             delete_unselected: true,
                             ..Default::default()
                         };
-                        store::apply_selected(&tx, kind, op, &actor, opts, &modules).map(Some)
+                        change::apply_preview(&tx, kind, op, &actor, opts, &modules).map(Some)
                     }
                     Proposed::Settings(patch) => {
                         store::apply_settings_from(&tx, &patch, &actor, false, None, &modules).map(|_| None)

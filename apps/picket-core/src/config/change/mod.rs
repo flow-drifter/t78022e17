@@ -36,7 +36,7 @@ mod upstream_group;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Result;
 use rusqlite::Transaction;
@@ -128,6 +128,20 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub build_revisions: BTreeMap<String, String>,
+    /// Precomputed changed bundles and their definition hashes from this change's exact delta,
+    /// reused by [`crate::edges::effects::fill`] and [`crate::web::impact`] without recomputing
+    /// specs over every bundle.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub build_delta: Option<BuildDelta>,
+}
+
+/// Changed bundles and their new compiler definition hashes computed once from a configuration
+/// change's exact entity delta.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildDelta {
+    pub builds: Vec<String>,
+    pub build_definitions: BTreeMap<String, String>,
 }
 
 /// What a configuration change sets in motion (UI need A-3), so a page can follow exactly this
@@ -505,7 +519,24 @@ pub fn apply_selected(
 ) -> CoreResult<Outcome> {
     by_kind!(
         kind,
-        H => apply_kind::<H>(tx, op, actor, opts, modules),
+        H => apply_kind::<H>(tx, op, actor, opts, modules, true),
+        Err(invalid("use the secrets or settings endpoints"))
+    )
+}
+
+/// [`apply_selected`] for rolled-back impact previews (`POST /config/impact`): computes the exact
+/// [`BuildDelta`] without writing `bundle_builds` revisions that would only be rolled back.
+pub(crate) fn apply_preview(
+    tx: &Transaction<'_>,
+    kind: EntityKind,
+    op: Op,
+    actor: &Actor,
+    opts: SaveOpts,
+    modules: &crate::modules::Catalogues,
+) -> CoreResult<Outcome> {
+    by_kind!(
+        kind,
+        H => apply_kind::<H>(tx, op, actor, opts, modules, false),
         Err(invalid("use the secrets or settings endpoints"))
     )
 }
@@ -572,6 +603,7 @@ fn apply_kind<H: Handler>(
     actor: &Actor,
     opts: SaveOpts,
     modules: &crate::modules::Catalogues,
+    stamp_revisions: bool,
 ) -> CoreResult<Outcome> {
     let kind = H::KIND;
     let before = load_selected(tx, None, modules)?;
@@ -649,15 +681,73 @@ fn apply_kind<H: Handler>(
         set_off.push(SetOff::FeedSource(feed.clone()));
         set_off.push(SetOff::FeedEpoch(feed.clone()));
     }
-    let mut build_revisions = BTreeMap::new();
-    let (changed_bundles, _) = crate::edges::effects::builds_with_definitions(&before, &after);
-    for bundle_id in changed_bundles {
-        if let Some((inc, seq)) = crate::compiler::store::record_config_change(tx, &bundle_id)
-            .map_err(|e| CoreError::Other(e.into()))?
-        {
-            build_revisions.insert(bundle_id, crate::compiler::store::format_request_id(inc, seq));
+    let mut candidate_bundles: BTreeSet<&str> = BTreeSet::new();
+    let mut touched_feeds: HashSet<&str> = HashSet::new();
+    if kind == EntityKind::Bundle {
+        if after.bundles.contains_key(&id) {
+            candidate_bundles.insert(id.as_str());
+        }
+    } else if kind == EntityKind::Feed {
+        touched_feeds.insert(id.as_str());
+    }
+    for (k, other) in &cascade.rewritten {
+        if *k == EntityKind::Bundle && after.bundles.contains_key(other) {
+            candidate_bundles.insert(other.as_str());
+        } else if *k == EntityKind::Feed {
+            touched_feeds.insert(other.as_str());
         }
     }
+    for f in cascade.unselected.iter().chain(&selected.added).chain(&retried) {
+        touched_feeds.insert(f.as_str());
+    }
+    let meta_changed_feeds: HashSet<&str> = touched_feeds
+        .into_iter()
+        .filter(|fid| !crate::compiler::spec::same_feed_meta(&before, &after, fid))
+        .collect();
+    if !meta_changed_feeds.is_empty() {
+        for (bid, def) in &after.bundles {
+            if def
+                .feeds
+                .iter()
+                .any(|f| meta_changed_feeds.contains(f.feed.as_str()))
+            {
+                candidate_bundles.insert(bid.as_str());
+            }
+        }
+    }
+    let mut builds = Vec::new();
+    let mut build_definitions = BTreeMap::new();
+    let mut build_revisions = BTreeMap::new();
+    for bundle_id in candidate_bundles {
+        let def = &after.bundles[bundle_id];
+        let unchanged = before.bundles.get(bundle_id).is_some_and(|old| {
+            crate::compiler::spec::Spec::same_bundle_def(old, def)
+                && (meta_changed_feeds.is_empty()
+                    || !def
+                        .feeds
+                        .iter()
+                        .any(|f| meta_changed_feeds.contains(f.feed.as_str())))
+        });
+        if unchanged {
+            continue;
+        }
+        let spec = crate::compiler::spec::Spec::of(def, &after);
+        builds.push(bundle_id.to_string());
+        build_definitions.insert(bundle_id.to_string(), spec.def_hash);
+        if stamp_revisions
+            && let Some((inc, seq)) = crate::compiler::store::record_config_change(tx, bundle_id)
+                .map_err(|e| CoreError::Other(e.into()))?
+        {
+            build_revisions.insert(
+                bundle_id.to_string(),
+                crate::compiler::store::format_request_id(inc, seq),
+            );
+        }
+    }
+    let build_delta = Some(BuildDelta {
+        builds,
+        build_definitions,
+    });
 
     let mut warnings = warnings_for(&after, kind, &id);
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
@@ -706,6 +796,7 @@ fn apply_kind<H: Handler>(
         models: None,
         set_off,
         build_revisions,
+        build_delta,
     })
 }
 

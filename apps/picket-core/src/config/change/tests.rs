@@ -455,3 +455,176 @@ fn secrets_and_settings_have_their_own_endpoints() {
         );
     }
 }
+
+#[test]
+fn build_delta_matches_full_scan_and_avoids_unrelated_spec_work() {
+    use crate::config::model::{BundleDef, BundleFeed, BundlePurpose, Category, FeedDef, Tier};
+    use crate::edges::effects::builds_with_definitions;
+
+    let (_dir, mut c) = db();
+    // Seed a 256-feed x 256-bundle model directly (matching the verified cost benchmark shape).
+    {
+        let tx = c.transaction().unwrap();
+        for i in 0..256 {
+            let feed = FeedDef {
+                id: format!("f{i:03}"),
+                name: format!("Feed {i}"),
+                provider: None,
+                file: None,
+                category: Category::Privacy,
+                ..Default::default()
+            };
+            crate::config::store::write_feed(&tx, &feed).unwrap();
+        }
+        let all_feeds: Vec<BundleFeed> = (0..256)
+            .map(|i| BundleFeed {
+                feed: format!("f{i:03}"),
+                rule_types: None,
+                tier: None,
+            })
+            .collect();
+        for i in 0..256 {
+            let bundle = BundleDef {
+                id: format!("b{i:03}"),
+                name: format!("Bundle {i}"),
+                purpose: BundlePurpose::Block,
+                feeds: all_feeds.clone(),
+                ..Default::default()
+            };
+            crate::config::store::write_bundle(&tx, &bundle).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    let check_apply = |c: &mut Connection, kind: EntityKind, op: Op, preview: bool| {
+        let before = crate::config::store::load_model(c).unwrap();
+        let t0 = std::time::Instant::now();
+        let tx = c.transaction().unwrap();
+        let out = if preview {
+            super::apply_preview(
+                &tx,
+                kind,
+                op,
+                &Actor::ui(None),
+                SaveOpts::default(),
+                &Default::default(),
+            )
+            .unwrap()
+        } else {
+            super::apply_selected(
+                &tx,
+                kind,
+                op,
+                &Actor::ui(None),
+                SaveOpts::default(),
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        let elapsed = t0.elapsed();
+        let after = crate::config::store::load_model(&tx).unwrap();
+        if preview {
+            // Previews must not write bundle_builds rows before rollback.
+            assert!(out.build_revisions.is_empty());
+            tx.rollback().unwrap();
+        } else {
+            tx.commit().unwrap();
+        }
+        let expected = builds_with_definitions(&before, &after);
+        let delta = out.build_delta.as_ref().expect("build_delta populated");
+        assert_eq!(delta.builds, expected.0, "builds diverged for {kind:?}");
+        assert_eq!(
+            delta.build_definitions, expected.1,
+            "build_definitions diverged for {kind:?}"
+        );
+        (out, elapsed)
+    };
+
+    // 1. Unrelated save (Client): zero builds, zero bundle_builds rows stamped.
+    let (client_out, t_client) = check_apply(
+        &mut c,
+        EntityKind::Client,
+        Op::Create(json!({"name": "laptop", "source_ips": ["192.0.2.10"]})),
+        false,
+    );
+    assert!(client_out.build_delta.as_ref().unwrap().builds.is_empty());
+    assert!(client_out.build_revisions.is_empty());
+    let rows_after_client: i64 = c
+        .query_row("SELECT COUNT(*) FROM bundle_builds", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows_after_client, 0);
+
+    // 2. Bundle name-only edit: zero builds, zero bundle_builds rows stamped.
+    let b0 = crate::config::store::load_model(&c).unwrap().bundles["b000"].clone();
+    let mut b0_renamed = b0.clone();
+    b0_renamed.name = "Bundle 0 renamed".into();
+    let (rename_out, t_rename) = check_apply(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Update("b000".into(), serde_json::to_value(&b0_renamed).unwrap()),
+        false,
+    );
+    assert!(rename_out.build_delta.as_ref().unwrap().builds.is_empty());
+    assert!(rename_out.build_revisions.is_empty());
+
+    // 3. Preview of single-bundle spec edit: computes exact delta without stamping bundle_builds.
+    let mut b0_cold = b0_renamed.clone();
+    b0_cold.feeds[0].tier = Some(Tier::Cold);
+    let (preview_out, t_preview) = check_apply(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Update("b000".into(), serde_json::to_value(&b0_cold).unwrap()),
+        true,
+    );
+    assert_eq!(preview_out.build_delta.as_ref().unwrap().builds, vec!["b000"]);
+    let rows_after_preview: i64 = c
+        .query_row("SELECT COUNT(*) FROM bundle_builds", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows_after_preview, 0);
+
+    // 4. Real single-bundle spec edit: stamps ONLY `b000` with incarnation-based revision.
+    let (spec_out, t_spec) = check_apply(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Update("b000".into(), serde_json::to_value(&b0_cold).unwrap()),
+        false,
+    );
+    assert_eq!(spec_out.build_delta.as_ref().unwrap().builds, vec!["b000"]);
+    assert_eq!(spec_out.build_revisions.len(), 1);
+    assert!(spec_out.build_revisions.contains_key("b000"));
+
+    // 5. Feed metadata edit (category Privacy -> Security changes effective_safety_check_against):
+    //    delta identifies all 256 referencing bundles and matches full scan exactly.
+    let f0 = crate::config::store::load_model(&c).unwrap().feeds["f000"].clone();
+    let mut f0_sec = f0.clone();
+    f0_sec.category = Category::Security;
+    let (feed_meta_out, t_feed_meta) = check_apply(
+        &mut c,
+        EntityKind::Feed,
+        Op::Update("f000".into(), serde_json::to_value(&f0_sec).unwrap()),
+        false,
+    );
+    assert_eq!(feed_meta_out.build_delta.as_ref().unwrap().builds.len(), 256);
+    assert_eq!(feed_meta_out.build_revisions.len(), 256);
+
+    // 6. Feed name-only edit (no metadata change): zero builds!
+    let mut f0_renamed = f0_sec.clone();
+    f0_renamed.name = "Feed 0 renamed".into();
+    let (feed_name_out, t_feed_name) = check_apply(
+        &mut c,
+        EntityKind::Feed,
+        Op::Update("f000".into(), serde_json::to_value(&f0_renamed).unwrap()),
+        false,
+    );
+    assert!(feed_name_out.build_delta.as_ref().unwrap().builds.is_empty());
+    assert!(feed_name_out.build_revisions.is_empty());
+
+    // 7. Feed delete cascade: rewrites bundles and matches full scan exactly.
+    let (feed_del_out, t_feed_del) = check_apply(&mut c, EntityKind::Feed, Op::Delete("f001".into()), false);
+    assert_eq!(feed_del_out.build_delta.as_ref().unwrap().builds.len(), 256);
+    assert_eq!(feed_del_out.build_revisions.len(), 256);
+
+    eprintln!(
+        "256x256 timings: client={t_client:?} bundle_rename={t_rename:?} preview_1bundle={t_preview:?} save_1bundle={t_spec:?} feed_rename={t_feed_name:?} feed_meta_256={t_feed_meta:?} feed_del_256={t_feed_del:?}"
+    );
+}

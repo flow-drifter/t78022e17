@@ -251,7 +251,7 @@ pub async fn impact(
 ) -> ApiResult<Json<Impact>> {
     let proposed = b.proposed()?;
     let preview = s.config.preview(proposed).await?;
-    let (out, after) = match preview.result {
+    let (mut out, after) = match preview.result {
         Err(e) => {
             let (r, issues) = refusal(e)?;
             return Ok(Json(Impact {
@@ -267,7 +267,13 @@ pub async fn impact(
         Ok(x) => x,
     };
     let before = preview.before;
-    let effects = crate::edges::effects::of(&s, &before, &after).await?;
+    // Reuse the exact bundle build delta computed by `apply_preview` (or empty for settings
+    // previews, which never touch bundles or feeds) without recomputing every bundle spec.
+    let delta = match out.as_mut() {
+        Some(o) => o.build_delta.take(),
+        None => Some(crate::config::change::BuildDelta::default()),
+    };
+    let effects = crate::edges::effects::of_with_builds(&s, &before, &after, delta).await?;
     let changed = changed(&before, &after);
     let affected_profiles = profiles(&before, &after, &changed);
     let clients: BTreeSet<String> = after

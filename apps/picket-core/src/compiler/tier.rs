@@ -391,7 +391,33 @@ struct HoldRow {
     released: Option<String>,
 }
 
-fn hold_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<HoldRow>> {
+/// True when `bundle`'s `tier_dry_runs` row is valid for `expected_inc` (or its live incarnation).
+///
+/// - When `expected_inc` is `Some(exp)`: the live `bundles.incarnation` MUST equal `Some(exp)`.
+/// - When a live bundle row exists AND `bundle_builds` holds a row belonging to a different or
+///   unowned incarnation, any leftover `tier_dry_runs` row cannot belong to the live incarnation.
+/// - When `expected_inc` is `None` and no `bundles` row exists (bare unit-test SQLite DB), allows
+///   reading `tier_dry_runs` directly.
+fn dry_run_row_owned(c: &Connection, bundle: &str, expected_inc: Option<i64>) -> rusqlite::Result<bool> {
+    let live_inc = super::store::incarnation(c, bundle)?;
+    if let Some(exp) = expected_inc
+        && live_inc != Some(exp)
+    {
+        return Ok(false);
+    }
+    if let Some(live) = live_inc
+        && let Some(st) = super::store::build_state(c, bundle)?
+        && !super::store::row_matches_incarnation(&st, Some(live))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn hold_row(c: &Connection, bundle: &str, expected_inc: Option<i64>) -> rusqlite::Result<Option<HoldRow>> {
+    if !dry_run_row_owned(c, bundle, expected_inc)? {
+        return Ok(None);
+    }
     c.query_row(
         "SELECT proposed_json, status, started_at, released_json FROM tier_dry_runs WHERE bundle_id = ?1",
         [bundle],
@@ -475,11 +501,22 @@ fn held(spec: &Spec, released: Option<&str>) -> Spec {
 /// going out while the proposal waits. The flag is true when `spec`'s proposal becomes the one
 /// applied (`released_json`).
 pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result<(Spec, bool)> {
+    effective_in_for(c, spec, now, None)
+}
+
+/// [`effective_in`] scoped to a specific live bundle incarnation (`expected_inc`), ignoring any
+/// leftover `tier_dry_runs` row from a deleted or superseded incarnation.
+pub fn effective_in_for(
+    c: &Connection,
+    spec: &Spec,
+    now: jiff::Timestamp,
+    expected_inc: Option<i64>,
+) -> Result<(Spec, bool)> {
     if spec.purpose != crate::config::model::BundlePurpose::Block {
         return Ok((spec.clone(), false));
     }
     let p = proposed(spec).to_string();
-    let row = hold_row(c, &spec.id)?;
+    let row = hold_row(c, &spec.id, expected_inc)?;
     let released_already = row
         .as_ref()
         .is_some_and(|r| r.released.as_deref() == Some(p.as_str()));
@@ -499,17 +536,44 @@ pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result
 
 /// [`effective_in`] for a build that starts now; records a proposal it applies.
 pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
+    effective_spec_inner(cx, spec, None).await
+}
+
+/// [`effective_spec`] strictly scoped to `expected_inc`, ensuring a build for an older incarnation
+/// never releases or updates `tier_dry_runs.released_json` on a recreated incarnation.
+pub(crate) async fn effective_spec_for(cx: &BuildCx, spec: Spec, expected_inc: i64) -> Result<Spec> {
+    effective_spec_inner(cx, spec, Some(expected_inc)).await
+}
+
+async fn effective_spec_inner(cx: &BuildCx, spec: Spec, expected_inc: Option<i64>) -> Result<Spec> {
     let s = spec.clone();
     let now = cx.clock.now();
-    let (eff, release) = cx.db.read(move |c| effective_in(c, &s, now)).await?;
+    let (live_inc, eff, release) = cx
+        .db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let live = super::store::incarnation(&tx, &s.id)?;
+            let target = expected_inc.or(live);
+            let (eff, release) = effective_in_for(&tx, &s, now, target)?;
+            Ok::<_, anyhow::Error>((target, eff, release))
+        })
+        .await?;
     if release {
         let (b, p) = (spec.id.clone(), proposed(&spec).to_string());
         cx.db
             .write(move |c| {
-                c.execute(
+                let tx = c.transaction()?;
+                if let Some(inc) = live_inc
+                    && (super::store::incarnation(&tx, &b)? != Some(inc)
+                        || !dry_run_row_owned(&tx, &b, Some(inc))?)
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tx.execute(
                     "UPDATE tier_dry_runs SET released_json = ?2 WHERE bundle_id = ?1",
                     params![b, p],
                 )?;
+                tx.commit()?;
                 Ok::<_, anyhow::Error>(())
             })
             .await?;
@@ -524,37 +588,59 @@ pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
 /// run (before the first split), one whose `hot_max_mib` or tiers differ from its last dry run,
 /// and one whose dry run a stop interrupted (it resumes).
 pub async fn dry_runs_due(cx: &BuildCx) -> Result<Vec<Spec>> {
-    let model = cx.config.model().await?;
-    let mut due = Vec::new();
-    let last: HashMap<String, (String, String)> = cx
-        .db
+    Ok(dry_runs_due_with_incarnation(cx)
+        .await?
+        .into_iter()
+        .map(|(spec, _)| spec)
+        .collect())
+}
+
+async fn dry_runs_due_with_incarnation(cx: &BuildCx) -> Result<Vec<(Spec, i64)>> {
+    cx.db
         .read(|c| {
-            let mut st = c.prepare("SELECT bundle_id, proposed_json, status FROM tier_dry_runs")?;
-            let rows = st
+            let tx = c.unchecked_transaction()?;
+            let model = crate::config::store::load_model(&tx)?;
+            let incs = super::store::incarnations(&tx)?;
+            let build_rows = super::store::build_rows(&tx)?;
+            let mut st = tx.prepare("SELECT bundle_id, proposed_json, status FROM tier_dry_runs")?;
+            let last: HashMap<String, (String, String)> = st
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
                     ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(rows.into_iter().collect())
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            let mut due = Vec::new();
+            for def in model.bundles.values() {
+                if def.purpose != crate::config::model::BundlePurpose::Block {
+                    continue;
+                }
+                let Some(live_inc) = incs.get(&def.id).copied() else {
+                    continue;
+                };
+                let stale = build_rows
+                    .get(&def.id)
+                    .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, Some(live_inc)));
+                let spec = Spec::of(def, &model);
+                let p = proposed(&spec).to_string();
+                let current = if stale { None } else { last.get(&spec.id) };
+                match current {
+                    Some((prev, status)) if *prev == p && status != "running" => {}
+                    Some(_) => due.push((spec, live_inc)),
+                    None if spec.cold_capable() => due.push((spec, live_inc)),
+                    None => {}
+                }
+            }
+            Ok::<_, anyhow::Error>(due)
         })
-        .await?;
-    for def in model.bundles.values() {
-        if def.purpose != crate::config::model::BundlePurpose::Block {
-            continue;
-        }
-        let spec = Spec::of(def, &model);
-        let p = proposed(&spec).to_string();
-        match last.get(&spec.id) {
-            Some((prev, status)) if *prev == p && status != "running" => {}
-            Some(_) => due.push(spec),
-            None if spec.cold_capable() => due.push(spec),
-            None => {}
-        }
-    }
-    Ok(due)
+        .await
+}
+
+enum RegisterOutcome {
+    Registered,
+    Paused,
+    Stale,
 }
 
 /// Submits the dry runs due ([`dry_runs_due`]) to the heavy lane at P2, beside the re-rank they
@@ -567,21 +653,23 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
     if let Err(e) = forget_unconfigured(cx).await {
         tracing::warn!(error = %format!("{e:#}"), "cannot drop dry runs of removed bundles");
     }
-    match dry_runs_due(cx).await {
+    match dry_runs_due_with_incarnation(cx).await {
         // Paused while it read what's due (tests): nothing is registered, run or released. A
         // call already past the check above at the pause would otherwise act on rows written
         // after it.
         Ok(_) if cx.compiler.dry_runs_paused() => return,
         Ok(due) => {
-            for spec in due {
+            for (spec, incarnation) in due {
                 if let Some(p) = cx.compiler.take_dry_run_register_pause() {
                     p.await;
                 }
                 // Seen now: the split's wait counts from here, not from when the lane gets to it.
-                match register(cx, &spec).await {
-                    Ok(true) => {}
+                match register(cx, &spec, incarnation).await {
+                    Ok(RegisterOutcome::Registered) => {}
                     // Paused (tests): nothing more is registered or submitted.
-                    Ok(false) => return,
+                    Ok(RegisterOutcome::Paused) => return,
+                    // Bundle deleted or recreated since `dry_runs_due`: skip without touching the new incarnation.
+                    Ok(RegisterOutcome::Stale) => continue,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), bundle = %spec.id, "cannot record a proposed split");
                         continue;
@@ -592,7 +680,7 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
                 }
                 cx.heavy.submit(
                     crate::scheduler::Priority::P2,
-                    Box::new(DryRunJob::new(cx.clone(), spec)),
+                    Box::new(DryRunJob::new_for_incarnation(cx.clone(), spec, incarnation)),
                 );
             }
         }
@@ -607,50 +695,66 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
 }
 
 /// Drops the `tier_dry_runs` rows of bundles the configuration no longer has as block bundles
-/// (deleted, or gone in an instance recovery).
+/// (deleted, or gone in an instance recovery) or whose persisted state belongs to an older
+/// incarnation.
 async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
-    let model = cx.config.model().await?;
-    let keep: std::collections::HashSet<String> = model
-        .bundles
-        .values()
-        .filter(|d| d.purpose == crate::config::model::BundlePurpose::Block)
-        .map(|d| d.id.clone())
-        .collect();
     cx.db
-        .write(move |c| {
+        .write(|c| {
+            let tx = c.transaction()?;
+            let mut st = tx.prepare("SELECT id, incarnation FROM bundles WHERE \"purpose\" = 'block'")?;
+            let live_blocks: HashMap<String, i64> = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            drop(st);
+            let build_rows = super::store::build_rows(&tx)?;
             let ids: Vec<String> = {
-                let mut st = c.prepare("SELECT bundle_id FROM tier_dry_runs")?;
+                let mut st = tx.prepare("SELECT bundle_id FROM tier_dry_runs")?;
                 st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
             };
-            for id in ids.iter().filter(|id| !keep.contains(*id)) {
-                c.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [id])?;
+            for id in ids {
+                let keep = live_blocks.get(&id).is_some_and(|&live_inc| {
+                    build_rows
+                        .get(&id)
+                        .is_none_or(|r| super::store::row_matches_incarnation(&r.state, Some(live_inc)))
+                });
+                if !keep {
+                    tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+                }
             }
+            tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
         .await
 }
 
-/// Records `spec`'s proposal as seen (a `running` row from now), unless its dry run is already
-/// recorded; the split last applied stays. False, with nothing written, while dry runs are paused
-/// (checked on the writer, right before the write).
-async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
+/// Records `spec`'s proposal as seen (a `running` row from now) for `expected_inc`, unless its dry
+/// run is already recorded for this incarnation; the split last applied stays. Returns `Paused`
+/// with nothing written while dry runs are paused, or `Stale` if the bundle was deleted or
+/// recreated under another incarnation.
+async fn register(cx: &BuildCx, spec: &Spec, expected_inc: i64) -> Result<RegisterOutcome> {
     let (id, hash, p, now) = (
         spec.id.clone(),
         spec.def_hash.clone(),
         proposed(spec).to_string(),
-        crate::util::now_ts(),
+        cx.clock.now_ts(),
     );
     let compiler = std::sync::Arc::clone(&cx.compiler);
     // The write may run after this future is gone (a stop): it holds the directory's lock.
     let lock = std::sync::Arc::clone(&cx.lock);
-    cx
-        .db
+    cx.db
         .write(move |c| {
             let _held = &lock;
             if compiler.dry_runs_paused() {
-                return Ok::<_, anyhow::Error>(false);
+                return Ok::<_, anyhow::Error>(RegisterOutcome::Paused);
             }
-            c.execute(
+            let tx = c.transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+                return Ok(RegisterOutcome::Stale);
+            }
+            if !dry_run_row_owned(&tx, &id, Some(expected_inc))? {
+                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+            }
+            tx.execute(
                 "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at)
                  VALUES (?1, ?2, ?3, 'running', ?4)
                  ON CONFLICT(bundle_id) DO UPDATE SET definition_hash = excluded.definition_hash,
@@ -660,28 +764,32 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
                  WHERE tier_dry_runs.proposed_json <> excluded.proposed_json",
                 params![id, hash, p, now],
             )?;
-            Ok(true)
+            tx.commit()?;
+            Ok(RegisterOutcome::Registered)
         })
         .await
 }
 
 /// Asks for a build of every bundle whose current proposal waits no more but isn't applied yet.
 async fn release_reported(cx: &BuildCx) -> Result<()> {
-    let model = cx.config.model().await?;
-    let specs: Vec<Spec> = model
-        .bundles
-        .values()
-        .filter(|d| d.purpose == crate::config::model::BundlePurpose::Block)
-        .map(|d| Spec::of(d, &model))
-        .collect();
     let now = cx.clock.now();
     let ready: Vec<Spec> = cx
         .db
         .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let model = crate::config::store::load_model(&tx)?;
+            let incs = super::store::incarnations(&tx)?;
             let mut out = Vec::new();
-            for s in specs {
+            for def in model.bundles.values() {
+                if def.purpose != crate::config::model::BundlePurpose::Block {
+                    continue;
+                }
+                let Some(live_inc) = incs.get(&def.id).copied() else {
+                    continue;
+                };
+                let s = Spec::of(def, &model);
                 let p = proposed(&s).to_string();
-                if let Some(r) = hold_row(c, &s.id)?
+                if let Some(r) = hold_row(&tx, &s.id, Some(live_inc))?
                     && r.released.as_deref() != Some(p.as_str())
                     && splits(&s, r.released.as_deref())
                     && r.releases(&p, now)
@@ -698,19 +806,24 @@ async fn release_reported(cx: &BuildCx) -> Result<()> {
     Ok(())
 }
 
-/// [`splits`] for `spec` and the split its builds last applied.
-async fn needs_split(cx: &BuildCx, spec: &Spec) -> bool {
-    if spec.cold_capable() {
-        return true;
-    }
+/// [`splits`] for `spec` and the split its builds last applied, scoped to `expected_inc`.
+async fn needs_split(cx: &BuildCx, spec: &Spec, expected_inc: i64) -> bool {
     let id = spec.id.clone();
-    let released = cx
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(hold_row(c, &id)?.and_then(|r| r.released)))
+    let cold_capable = spec.cold_capable();
+    cx.db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            if cold_capable {
+                return Ok(true);
+            }
+            let released = hold_row(&tx, &id, Some(expected_inc))?.and_then(|r| r.released);
+            Ok(released_cold(released.as_deref()))
+        })
         .await
-        .ok()
-        .flatten();
-    released_cold(released.as_deref())
+        .unwrap_or(false)
 }
 
 /// The build that applies `spec`'s split (its definition changed, so it recomputes every key; a
@@ -824,6 +937,7 @@ struct Progress {
 pub struct DryRunJob {
     cx: BuildCx,
     spec: Spec,
+    incarnation: Option<i64>,
     started: bool,
 }
 
@@ -832,6 +946,16 @@ impl DryRunJob {
         Self {
             cx,
             spec,
+            incarnation: None,
+            started: false,
+        }
+    }
+
+    pub(crate) fn new_for_incarnation(cx: BuildCx, spec: Spec, incarnation: i64) -> Self {
+        Self {
+            cx,
+            spec,
+            incarnation: Some(incarnation),
             started: false,
         }
     }
@@ -850,18 +974,38 @@ impl crate::scheduler::HeavyJob for DryRunJob {
         Box::pin(async move {
             let first = !self.started;
             self.started = true;
-            if first {
-                // A proposal changed again since this job was queued: the newer one's job runs.
-                let model = self.cx.config.model().await?;
-                let current = model
-                    .bundles
-                    .get(&self.spec.id)
-                    .map(|d| proposed(&Spec::of(d, &model)));
-                if current.as_ref() != Some(&proposed(&self.spec)) {
-                    return Ok(crate::scheduler::Step::Done);
-                }
-            }
-            let done = dry_run_step(&self.cx, &self.spec, self.cx.clock.now(), first).await?;
+            let b = self.spec.id.clone();
+            let want = proposed(&self.spec);
+            let pinned_inc = self.incarnation;
+            let live_inc = self
+                .cx
+                .db
+                .read(move |c| {
+                    let tx = c.unchecked_transaction()?;
+                    let Some(inc) = super::store::incarnation(&tx, &b)? else {
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    if pinned_inc.is_some_and(|p| p != inc) {
+                        return Ok(None);
+                    }
+                    let model = crate::config::store::load_model(&tx)?;
+                    let current = model
+                        .bundles
+                        .get(&b)
+                        .filter(|d| d.purpose == crate::config::model::BundlePurpose::Block)
+                        .map(|d| proposed(&Spec::of(d, &model)));
+                    if current.as_ref() != Some(&want) {
+                        return Ok(None);
+                    }
+                    Ok(Some(inc))
+                })
+                .await?;
+            let Some(incarnation) = live_inc else {
+                // Bundle deleted, recreated as another incarnation, or proposal changed: stop.
+                return Ok(crate::scheduler::Step::Done);
+            };
+            self.incarnation = Some(incarnation);
+            let done = dry_run_step(&self.cx, &self.spec, incarnation, self.cx.clock.now(), first).await?;
             Ok(if done.is_some() {
                 crate::scheduler::Step::Done
             } else {
@@ -878,22 +1022,32 @@ impl crate::scheduler::HeavyJob for DryRunJob {
 /// Runs the dry run of `spec`'s proposed split over the log window ending `now` to its end (or
 /// returns the finished one), and stores it.
 pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
+    let id = spec.id.clone();
+    let Some(incarnation) = cx
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(super::store::incarnation(c, &id)?))
+        .await?
+    else {
+        return Ok(DryRun::default());
+    };
     let mut first = true;
     loop {
-        if let Some(r) = dry_run_step(cx, spec, now, first).await? {
+        if let Some(r) = dry_run_step(cx, spec, incarnation, now, first).await? {
             return Ok(r);
         }
         first = false;
     }
 }
 
-/// One step of `spec`'s dry run; `Some(report)` once it has finished. A first step that finds a
-/// finished dry run of the same proposal returns it; one that finds a running one resumes it;
-/// otherwise it starts a new one over the window ending `now` (when core first saw the proposal
-/// stays as recorded).
+/// One step of `spec`'s dry run for `expected_inc`; `Some(report)` once it has finished (or when
+/// superseded by a newer proposal or bundle incarnation). A first step that finds a finished dry
+/// run of the same proposal for the same incarnation returns it; one that finds a running one
+/// resumes it; otherwise it starts a new one over the window ending `now` (keeping when core first
+/// saw this incarnation's proposal).
 async fn dry_run_step(
     cx: &BuildCx,
     spec: &Spec,
+    expected_inc: i64,
     now: jiff::Timestamp,
     first: bool,
 ) -> Result<Option<DryRun>> {
@@ -901,28 +1055,43 @@ async fn dry_run_step(
     let _g = lock.lock().await;
     let id = spec.id.clone();
     let p = proposed(spec).to_string();
-    // The run's row.
-    let row: Option<(DryRun, Option<String>)> = {
+    // The run's row, strictly scoped to `expected_inc`.
+    enum LiveDryRun {
+        Stale,
+        Live(Option<(Box<DryRun>, Option<String>)>),
+    }
+    let row = {
         let id = id.clone();
         cx.db
             .read(move |c| {
-                let d = last_dry_run(c, &id)?;
-                let prog: Option<String> = c
-                    .query_row(
+                let tx = c.unchecked_transaction()?;
+                if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+                    return Ok::<_, anyhow::Error>(LiveDryRun::Stale);
+                }
+                let d = last_dry_run_for(&tx, &id, expected_inc)?;
+                let prog: Option<String> = if d.is_some() {
+                    tx.query_row(
                         "SELECT progress_json FROM tier_dry_runs WHERE bundle_id = ?1",
                         [&id],
                         |r| r.get(0),
                     )
                     .optional()?
-                    .flatten();
-                Ok::<_, anyhow::Error>(d.map(|d| (d, prog)))
+                    .flatten()
+                } else {
+                    None
+                };
+                Ok(LiveDryRun::Live(d.map(|d| (Box::new(d), prog))))
             })
             .await?
+    };
+    let LiveDryRun::Live(row) = row else {
+        // Bundle deleted or recreated under another incarnation.
+        return Ok(Some(DryRun::default()));
     };
     let running = row
         .as_ref()
         .filter(|(d, _)| d.proposed == proposed(spec))
-        .map(|(d, prog)| (d.clone(), prog.clone()));
+        .map(|(d, prog)| ((**d).clone(), prog.clone()));
     let (run, mut prog) = match running {
         Some((d, _)) if d.status == "done" || d.status == "failed" => return Ok(Some(d)),
         Some((d, Some(prog))) => (d, serde_json::from_str::<Progress>(&prog).unwrap_or_default()),
@@ -931,7 +1100,10 @@ async fn dry_run_step(
                 // Replaced by a newer proposal's run: this one stops.
                 return Ok(Some(DryRun::default()));
             }
-            start_run(cx, spec, now, other.map(|(d, _)| d)).await?
+            let Some(started) = start_run(cx, spec, expected_inc, now, other.map(|(d, _)| d)).await? else {
+                return Ok(Some(DryRun::default()));
+            };
+            started
         }
     };
     let from = run
@@ -950,17 +1122,25 @@ async fn dry_run_step(
             let mut out = run.clone();
             out.status = "failed".into();
             out.error = Some(format!("{e:#}"));
-            out.finished_at = Some(crate::util::now_ts());
-            store_run(cx, &id, &out, None).await?;
+            out.finished_at = Some(cx.clock.now_ts());
+            if !store_run(cx, &id, expected_inc, &out, None).await? {
+                return Ok(Some(DryRun::default()));
+            }
             // A failed dry run holds the split no longer.
-            if needs_split(cx, spec).await {
+            if needs_split(cx, spec, expected_inc).await {
                 request_split(cx, spec);
             }
             return Ok(Some(out));
         }
     };
+    #[cfg(feature = "testkit")]
+    if let Some(pause) = cx.compiler.take_dry_run_store_pause() {
+        pause.await;
+    }
     if !finished {
-        store_progress(cx, &id, &p, &prog).await?;
+        if !store_progress(cx, &id, expected_inc, &p, &prog).await? {
+            return Ok(Some(DryRun::default()));
+        }
         return Ok(None);
     }
     let mut out = run;
@@ -974,24 +1154,29 @@ async fn dry_run_step(
         "by_tier": prog.by_tier,
         "top_cold_keys": top.iter().map(|(k, n)| serde_json::json!({"key": k, "blocks": n})).collect::<Vec<_>>(),
     }));
-    out.finished_at = Some(crate::util::now_ts());
-    store_run(cx, &id, &out, None).await?;
+    out.finished_at = Some(cx.clock.now_ts());
+    if !store_run(cx, &id, expected_inc, &out, None).await? {
+        return Ok(Some(DryRun::default()));
+    }
     tracing::info!(bundle = %id, blocks = ?out.blocks, cold = ?out.cold_blocks, "tiering dry run");
     // The split waited for this report: build it now.
-    if needs_split(cx, spec).await {
+    if needs_split(cx, spec, expected_inc).await {
         request_split(cx, spec);
     }
     Ok(Some(out))
 }
 
-/// Starts a dry run of `spec`'s proposal: the window, the cutoff, a `running` row (keeping when core
-/// first saw this proposal, and the split last applied).
+/// Starts a dry run of `spec`'s proposal for `expected_inc`: the window, the cutoff, a `running`
+/// row (keeping when core first saw this incarnation's proposal, and the split last applied).
+/// Returns `Ok(None)` without writing if the bundle was deleted or recreated under another
+/// incarnation.
 async fn start_run(
     cx: &BuildCx,
     spec: &Spec,
+    expected_inc: i64,
     now: jiff::Timestamp,
     same: Option<DryRun>,
-) -> Result<(DryRun, Progress)> {
+) -> Result<Option<(DryRun, Progress)>> {
     let window = cx
         .settings()
         .retention
@@ -1003,13 +1188,22 @@ async fn start_run(
     let keys = cx.keys.clone();
     let cutoff = cx
         .db
-        .read(move |c| it_cutoff(&keys.head(c, &id), mib, &from_s))
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            Ok(Some(it_cutoff(&keys.head(&tx, &id), mib, &from_s)?))
+        })
         .await?;
+    let Some(cutoff) = cutoff else {
+        return Ok(None);
+    };
     let run = DryRun {
         definition_hash: spec.def_hash.clone(),
         proposed: proposed(spec),
         status: "running".into(),
-        started_at: same.map(|d| d.started_at).unwrap_or_else(crate::util::now_ts),
+        started_at: same.map(|d| d.started_at).unwrap_or_else(|| cx.clock.now_ts()),
         window_from: Some(crate::util::ts(&from)),
         window_to: Some(crate::util::ts(&now)),
         ..Default::default()
@@ -1018,18 +1212,32 @@ async fn start_run(
         cutoff: Some(cutoff),
         ..Default::default()
     };
-    store_run(cx, &spec.id, &run, Some(&prog)).await?;
-    Ok((run, prog))
+    if !store_run(cx, &spec.id, expected_inc, &run, Some(&prog)).await? {
+        return Ok(None);
+    }
+    Ok(Some((run, prog)))
 }
 
-async fn store_run(cx: &BuildCx, bundle: &str, o: &DryRun, prog: Option<&Progress>) -> Result<()> {
+async fn store_run(
+    cx: &BuildCx,
+    bundle: &str,
+    expected_inc: i64,
+    o: &DryRun,
+    prog: Option<&Progress>,
+) -> Result<bool> {
     let o = o.clone();
     let id = bundle.to_string();
     let prog = prog.map(serde_json::to_string).transpose()?;
-    cx
-        .db
+    cx.db
         .write(move |c| {
-            c.execute(
+            let tx = c.transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected_inc) {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            if !dry_run_row_owned(&tx, &id, Some(expected_inc))? {
+                tx.execute("DELETE FROM tier_dry_runs WHERE bundle_id = ?1", [&id])?;
+            }
+            tx.execute(
                 "INSERT INTO tier_dry_runs(bundle_id, definition_hash, proposed_json, status, started_at, finished_at,
                     window_from, window_to, blocks, cold_blocks, detail_json, error, progress_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -1054,25 +1262,38 @@ async fn store_run(cx: &BuildCx, bundle: &str, o: &DryRun, prog: Option<&Progres
                     prog
                 ],
             )?;
-            Ok::<_, anyhow::Error>(())
+            tx.commit()?;
+            Ok(true)
         })
         .await
 }
 
-async fn store_progress(cx: &BuildCx, bundle: &str, proposal: &str, prog: &Progress) -> Result<()> {
+async fn store_progress(
+    cx: &BuildCx,
+    bundle: &str,
+    expected_inc: i64,
+    proposal: &str,
+    prog: &Progress,
+) -> Result<bool> {
     let (id, p, j) = (
         bundle.to_string(),
         proposal.to_string(),
         serde_json::to_string(prog)?,
     );
-    cx
-        .db
+    cx.db
         .write(move |c| {
-            c.execute(
+            let tx = c.transaction()?;
+            if super::store::incarnation(&tx, &id)? != Some(expected_inc)
+                || !dry_run_row_owned(&tx, &id, Some(expected_inc))?
+            {
+                return Ok::<_, anyhow::Error>(false);
+            }
+            let updated = tx.execute(
                 "UPDATE tier_dry_runs SET progress_json = ?3 WHERE bundle_id = ?1 AND proposed_json = ?2 AND status = 'running'",
                 params![id, p, j],
             )?;
-            Ok::<_, anyhow::Error>(())
+            tx.commit()?;
+            Ok(updated > 0)
         })
         .await
 }
@@ -1250,6 +1471,22 @@ type BTreeMapCounts = std::collections::BTreeMap<String, i64>;
 
 /// The last dry run of a bundle.
 pub fn last_dry_run(c: &Connection, bundle: &str) -> rusqlite::Result<Option<DryRun>> {
+    last_dry_run_inner(c, bundle, None)
+}
+
+/// The last dry run of a bundle, strictly scoped to `expected_inc`.
+pub fn last_dry_run_for(c: &Connection, bundle: &str, expected_inc: i64) -> rusqlite::Result<Option<DryRun>> {
+    last_dry_run_inner(c, bundle, Some(expected_inc))
+}
+
+fn last_dry_run_inner(
+    c: &Connection,
+    bundle: &str,
+    expected_inc: Option<i64>,
+) -> rusqlite::Result<Option<DryRun>> {
+    if !dry_run_row_owned(c, bundle, expected_inc)? {
+        return Ok(None);
+    }
     c.query_row(
         "SELECT definition_hash, proposed_json, status, started_at, finished_at, window_from, window_to, blocks,
                 cold_blocks, detail_json, error FROM tier_dry_runs WHERE bundle_id = ?1",

@@ -2905,6 +2905,439 @@ async fn causal_build_revisions_survive_repeated_cold_definitions_inflight_and_r
     assert_eq!(st8["built_config_seq"].as_u64(), Some(8), "{st8}");
 }
 
+/// Regression for Finding (1): deleting and recreating a bundle with the same ID creates a new
+/// incarnation whose `tier_dry_runs` state (reads, writes, release, restart, and any late
+/// completion from an earlier incarnation's in-flight `DryRunJob`) is strictly scoped to the live
+/// incarnation and never inherits a deleted incarnation's start/finish or released split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recreated_bundle_dry_run_is_incarnation_scoped_across_recreate_restart_and_late_write() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n||b.example^\n").await;
+    idle(&c).await;
+
+    let cold_body = json!({
+        "id": "b-tier",
+        "name": "Tiered",
+        "purpose": "block",
+        "feeds": [{"feed": "f", "tier": "cold"}],
+    });
+
+    // 1. First incarnation (`inc1`): create cold block bundle, wait for dry run and cold build.
+    let create1 = ui(&c, Method::POST, "/bundles")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(create1.status().is_success());
+    let out1: serde_json::Value = create1.json().await.unwrap();
+    let hash_cold = out1["effects"]["build_definitions"]["b-tier"]
+        .as_str()
+        .expect("cold def_hash")
+        .to_string();
+
+    // Wait until inc1 finishes its dry run and releases its cold split.
+    common::wait::Signals::of(&c.state)
+        .until("inc1 cold build and dry run complete", || async {
+            let (code, st) = get(&c, "/bundles/b-tier/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && st["built_definition_hash"].as_str() == Some(hash_cold.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c).await;
+
+    let (_, st1) = get(&c, "/bundles/b-tier/status").await;
+    let inc1 = st1["incarnation"].as_str().expect("inc1").to_string();
+    let inc1_started = st1["dry_run"]["started_at"]
+        .as_str()
+        .expect("inc1 started_at")
+        .to_string();
+    let inc1_finished = st1["dry_run"]["finished_at"]
+        .as_str()
+        .expect("inc1 finished_at")
+        .to_string();
+
+    // 2. Advance clock, pause dry runs, delete and recreate `b-tier` (`inc2`) with the exact same
+    //    cold proposal: `inc2` must NOT inherit `inc1`'s `dry_run` start/finish or `released_json`,
+    //    and its initial build must stay held hot until `inc2` completes its own dry run.
+    time.advance(std::time::Duration::from_secs(90));
+    c.state.compiler.set_dry_runs_paused(true);
+
+    let del1 = ui(&c, Method::DELETE, "/bundles/b-tier")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del1.status().is_success());
+    let dry_rows_after_delete: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT COUNT(*) FROM tier_dry_runs WHERE bundle_id = 'b-tier'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        dry_rows_after_delete, 0,
+        "DELETE /bundles/b-tier must remove prior incarnation's tier_dry_runs row"
+    );
+
+    idle(&c).await;
+    let create2 = ui(&c, Method::POST, "/bundles")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(create2.status().is_success());
+    common::wait::Signals::of(&c.state)
+        .until("inc2 initial held build completes", || async {
+            let (code, st) = get(&c, "/bundles/b-tier/status").await;
+            code == reqwest::StatusCode::OK
+                && st["incarnation"].as_str() != Some(inc1.as_str())
+                && st["status"] == "ok"
+                && !st["building"].as_bool().unwrap_or(true)
+        })
+        .await;
+    idle(&c).await;
+
+    let (_, st2_held) = get(&c, "/bundles/b-tier/status").await;
+    let inc2 = st2_held["incarnation"].as_str().expect("inc2").to_string();
+    assert_ne!(inc2, inc1);
+    assert!(
+        st2_held["dry_run"].is_null(),
+        "recreated inc2 must not inherit inc1's dry_run before running its own: {st2_held}"
+    );
+    assert_ne!(
+        st2_held["built_definition_hash"].as_str(),
+        Some(hash_cold.as_str()),
+        "recreated inc2 must hold cold split instead of inheriting inc1's release: {st2_held}"
+    );
+
+    // 3. Restart core while `inc2` still has no dry run: after restart, `inc2` runs its own fresh
+    //    dry run with new timestamps strictly newer than `inc1` and releases the cold split.
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+
+    let c2 = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    settled(&c2).await;
+
+    common::wait::Signals::of(&c2.state)
+        .until("inc2 dry run and cold release complete after restart", || async {
+            let (code, st) = get(&c2, "/bundles/b-tier/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && st["built_definition_hash"].as_str() == Some(hash_cold.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c2).await;
+
+    let (_, st2_done) = get(&c2, "/bundles/b-tier/status").await;
+    let inc2_started = st2_done["dry_run"]["started_at"]
+        .as_str()
+        .expect("inc2 started_at")
+        .to_string();
+    let inc2_finished = st2_done["dry_run"]["finished_at"]
+        .as_str()
+        .expect("inc2 finished_at")
+        .to_string();
+    assert_ne!(inc2_started, inc1_started, "inc2 must record fresh started_at");
+    assert_ne!(inc2_finished, inc1_finished, "inc2 must record fresh finished_at");
+    assert!(
+        inc2_started > inc1_finished,
+        "inc2 started_at ({inc2_started}) must be strictly after inc1 finished_at ({inc1_finished})"
+    );
+
+    // 4. Late completion race: pause `inc3`'s `DryRunJob` right before storing completion, then
+    //    delete + recreate `b-tier` as `inc4` (with new dry runs paused), release `inc3`'s stale
+    //    write, and verify `inc3` writes nothing into `inc4`'s `tier_dry_runs` and does not
+    //    release `inc4`'s cold split.
+    time.advance(std::time::Duration::from_secs(90));
+    let (at_store_tx, at_store_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_store_tx, release_store_rx) = tokio::sync::oneshot::channel::<()>();
+    c2.state.compiler.pause_next_dry_run_store(Box::pin(async move {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = at_store_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = release_store_rx.await;
+    }));
+
+    let del2 = ui(&c2, Method::DELETE, "/bundles/b-tier")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del2.status().is_success());
+    let create3 = ui(&c2, Method::POST, "/bundles")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(create3.status().is_success());
+
+    tokio::time::timeout(common::wait::LIMIT, at_store_rx)
+        .await
+        .expect("inc3 dry run paused before storing completion")
+        .unwrap();
+
+    // Freeze new dry runs and replace `inc3` with `inc4` via API while `inc3` is poised to store.
+    c2.state.compiler.set_dry_runs_paused(true);
+    let del3 = ui(&c2, Method::DELETE, "/bundles/b-tier")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del3.status().is_success());
+    let create4 = ui(&c2, Method::POST, "/bundles")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(create4.status().is_success());
+
+    // Release `inc3`'s late completion write and let the heavy lane drain.
+    release_store_tx.send(()).unwrap();
+    common::wait::Signals::of(&c2.state)
+        .until("inc4 held build settled", || async {
+            let (code, st) = get(&c2, "/bundles/b-tier/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && !st["building"].as_bool().unwrap_or(true)
+        })
+        .await;
+    idle(&c2).await;
+
+    let (_, st4_held) = get(&c2, "/bundles/b-tier/status").await;
+    let inc4 = st4_held["incarnation"].as_str().expect("inc4").to_string();
+    assert_ne!(inc4, inc2);
+    assert!(
+        st4_held["dry_run"].is_null(),
+        "stale late dry run from inc3 must not populate inc4 dry_run: {st4_held}"
+    );
+    assert_ne!(
+        st4_held["built_definition_hash"].as_str(),
+        Some(hash_cold.as_str()),
+        "stale late dry run from inc3 must not release inc4 cold split: {st4_held}"
+    );
+    let dry_rows_inc4: i64 = c2
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT COUNT(*) FROM tier_dry_runs WHERE bundle_id = 'b-tier'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(dry_rows_inc4, 0, "inc3 late completion must write zero rows");
+
+    // Unpause dry runs: `inc4` runs its own dry run and releases cleanly.
+    c2.state.compiler.set_dry_runs_paused(false);
+    picket_core::compiler::tier::submit_dry_runs(&picket_core::compiler::BuildCx::of(&c2.state)).await;
+    common::wait::Signals::of(&c2.state)
+        .until("inc4 own dry run and cold release complete", || async {
+            let (code, st) = get(&c2, "/bundles/b-tier/status").await;
+            code == reqwest::StatusCode::OK
+                && st["status"] == "ok"
+                && st["built_definition_hash"].as_str() == Some(hash_cold.as_str())
+                && st["dry_run"]["status"] == "done"
+        })
+        .await;
+    idle(&c2).await;
+}
+
+/// Regression for Finding (4): first-build failures with `head: null` and `built_at: null` raise
+/// `bundle_build_failed` stating there is no built version yet (never claiming edges keep a
+/// previous version), while failures after a headless or published build report exact previous-
+/// version semantics and keep `details.has_previous_version` / `has_published_version` accurate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_build_failure_alert_and_subsequent_failure_distinguish_previous_version() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n").await;
+    idle(&c).await;
+
+    let mut events = c.state.compiler.events();
+
+    // 1. Block bundle first-build failure (`head == null && built_at == null`).
+    c.state.compiler.fail_next_build("b-fail-copy", "disk full");
+    let create = ui(&c, Method::POST, "/bundles")
+        .json(
+            &json!({"id": "b-fail-copy", "name": "Fail Copy", "purpose": "block", "feeds": [{"feed": "f"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(create.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-fail-copy").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let (_, st_first) = get(&c, "/bundles/b-fail-copy/status").await;
+    assert_eq!(st_first["status"], "failed", "{st_first}");
+    assert!(st_first["head"].is_null(), "{st_first}");
+    assert!(st_first["built_at"].is_null(), "{st_first}");
+
+    let (_, alerts_first) = get(&c, "/alerts?kind=bundle_build_failed").await;
+    let first_alert = alerts_first["items"]
+        .as_array()
+        .expect("alerts items")
+        .iter()
+        .find(|a| a["bundle"].as_str() == Some("b-fail-copy"))
+        .expect("bundle_build_failed alert for b-fail-copy");
+    let first_title = first_alert["title"].as_str().expect("title");
+    assert_eq!(
+        first_title,
+        "Bundle b-fail-copy failed to build; there is no built version yet"
+    );
+    assert!(
+        !first_title.to_lowercase().contains("previous version"),
+        "first build failure must not claim a previous version: {first_title}"
+    );
+    assert_eq!(first_alert["details"]["has_previous_version"], json!(false));
+    assert_eq!(first_alert["details"]["has_published_version"], json!(false));
+
+    // 2. Build succeeds -> alert resolves -> subsequent build fails with published `head != null`.
+    let build_ok = ui(&c, Method::POST, "/bundles/b-fail-copy/build")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(build_ok.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-fail-copy").await,
+        BuildEvent::Built { head: Some(_), .. }
+    ));
+    idle(&c).await;
+
+    c.state.compiler.fail_next_build("b-fail-copy", "second boom");
+    let build_fail2 = ui(&c, Method::POST, "/bundles/b-fail-copy/build")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(build_fail2.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-fail-copy").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let (_, st_second) = get(&c, "/bundles/b-fail-copy/status").await;
+    assert_eq!(st_second["status"], "failed", "{st_second}");
+    assert!(st_second["head"].is_string(), "{st_second}");
+    assert!(st_second["built_at"].is_string(), "{st_second}");
+
+    let (_, alerts_second) = get(&c, "/alerts?kind=bundle_build_failed").await;
+    let second_alert = alerts_second["items"]
+        .as_array()
+        .expect("alerts items")
+        .iter()
+        .find(|a| a["bundle"].as_str() == Some("b-fail-copy"))
+        .expect("updated bundle_build_failed alert for b-fail-copy");
+    assert_eq!(
+        second_alert["title"].as_str(),
+        Some("Bundle b-fail-copy failed to build; edges keep its previous version")
+    );
+    assert_eq!(second_alert["details"]["has_previous_version"], json!(true));
+    assert_eq!(second_alert["details"]["has_published_version"], json!(true));
+
+    // 3. Headless (`reference`) bundle: first failure has no built version; failure after a
+    //    headless build (`head == null && built_at != null`) says the previous version stays
+    //    without claiming edges keep a published version.
+    c.state.compiler.fail_next_build("b-ref-copy", "ref first err");
+    let create_ref = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-ref-copy", "name": "Ref Copy", "purpose": "reference", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(create_ref.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-ref-copy").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let (_, alerts_ref1) = get(&c, "/alerts?kind=bundle_build_failed").await;
+    let ref1 = alerts_ref1["items"]
+        .as_array()
+        .expect("alerts items")
+        .iter()
+        .find(|a| a["bundle"].as_str() == Some("b-ref-copy"))
+        .expect("first ref failure alert");
+    assert_eq!(
+        ref1["title"].as_str(),
+        Some("Bundle b-ref-copy failed to build; there is no built version yet")
+    );
+    assert_eq!(ref1["details"]["has_previous_version"], json!(false));
+    assert_eq!(ref1["details"]["has_published_version"], json!(false));
+
+    let ref_ok = ui(&c, Method::POST, "/bundles/b-ref-copy/build")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(ref_ok.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-ref-copy").await,
+        BuildEvent::Built { head: None, .. }
+    ));
+    idle(&c).await;
+
+    c.state.compiler.fail_next_build("b-ref-copy", "ref second err");
+    let ref_fail2 = ui(&c, Method::POST, "/bundles/b-ref-copy/build")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(ref_fail2.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-ref-copy").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let (_, alerts_ref2) = get(&c, "/alerts?kind=bundle_build_failed").await;
+    let ref2 = alerts_ref2["items"]
+        .as_array()
+        .expect("alerts items")
+        .iter()
+        .find(|a| a["bundle"].as_str() == Some("b-ref-copy"))
+        .expect("second ref failure alert");
+    assert_eq!(
+        ref2["title"].as_str(),
+        Some("Bundle b-ref-copy failed to build; the previous version stays")
+    );
+    assert_eq!(ref2["details"]["has_previous_version"], json!(true));
+    assert_eq!(ref2["details"]["has_published_version"], json!(false));
+}
+
 fn request_bundle(c: &Core, bundle: &str, reason: &str, force: bool) {
     c.state.compiler.request(
         &picket_core::compiler::BuildCx::of(&c.state),

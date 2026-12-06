@@ -844,4 +844,55 @@ describe("an alert's page", () => {
     renderApp(`/alerts/${id}`);
     expect(await screen.findByText("Core did not keep this alert's details: they were too large.", undefined, T)).toBeInTheDocument();
   });
+
+  it("shows exact build-failure effects for first-build vs previously published bundle_build_failed alerts and links to the bundle", async () => {
+    const firstBuild = {
+      alert: {
+        ...detail.alert,
+        id: 901,
+        type: "operational" as const,
+        severity: "warning" as const,
+        kind: "bundle_build_failed",
+        area: "health" as const,
+        dedupe_key: "bundle_build_failed:b-first",
+        title: "Bundle b-first failed to build; there is no built version yet",
+        bundle: "b-first",
+        edge: null,
+        feed: null,
+        feed_provider: null,
+        details: { bundle: "b-first", error: "disk full", has_previous_version: false, has_published_version: false },
+      },
+      history: [{ at: "2026-12-06T01:00:00Z", change: "raised", detail: null }],
+    };
+    const prevPublished = {
+      alert: {
+        ...firstBuild.alert,
+        id: 902,
+        dedupe_key: "bundle_build_failed:b-prev",
+        title: "Bundle b-prev failed to build; edges keep its previous version",
+        bundle: "b-prev",
+        details: { bundle: "b-prev", error: "bad feed", has_previous_version: true, has_published_version: true },
+      },
+      history: firstBuild.history,
+    };
+    mockApi([
+      { method: "GET", path: "/alerts/901", body: firstBuild },
+      { method: "GET", path: "/alerts/902", body: prevPublished },
+    ]);
+
+    const firstView = renderApp("/alerts/901");
+    expect(await screen.findByRole("heading", { name: firstBuild.alert.title, level: 1 }, T)).toBeInTheDocument();
+    const meansFirst = screen.getByRole("heading", { name: "What this means" }).closest("section") as HTMLElement;
+    expect(within(meansFirst).getByText("There is no built version to deliver yet.")).toBeInTheDocument();
+    expect(within(meansFirst).getByText("The build is tried again when its feeds change, or with Build now.")).toBeInTheDocument();
+    expect(meansFirst).not.toHaveTextContent(/previous version|last published version/i);
+    expect(within(meansFirst).getByRole("link", { name: "bundle b-first" })).toHaveAttribute("href", "/bundles/b-first");
+    firstView.unmount();
+
+    renderApp("/alerts/902");
+    expect(await screen.findByRole("heading", { name: prevPublished.alert.title, level: 1 }, T)).toBeInTheDocument();
+    const meansPrev = screen.getByRole("heading", { name: "What this means" }).closest("section") as HTMLElement;
+    expect(within(meansPrev).getByText("Edges keep the last published version of this bundle. Newer feed content is not delivered.")).toBeInTheDocument();
+    expect(within(meansPrev).getByRole("link", { name: "bundle b-prev" })).toHaveAttribute("href", "/bundles/b-prev");
+  });
 });

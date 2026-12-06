@@ -244,14 +244,18 @@ export function publishedStage(list: EdgeRollout[], publishedCount: number): Sta
  */
 export function ConfigRollout({ followKey, title = "Delivery to edges" }: { followKey: string; title?: string }) {
   const follow = useFollow(followKey);
+  const followId = follow ? (follow.id ?? follow.since) : null;
+  const noDelivery = follow !== null && !follow.pendingWrite && follow.effects?.none === true;
   // Read once without the follow's clock to know whether the rollout settled, then poll while it has not.
-  const [settled, setSettled] = React.useState(false);
+  const [track, setTrack] = React.useState<{ followId: number | null; settled: boolean }>({ followId: null, settled: false });
+  const reset = track.followId !== followId;
+  const settled = noDelivery || (reset ? false : track.settled);
   const clock = useFollowClock(follow, settled);
   const s = useEdgeStatuses(clock.interval);
   if (!follow) return null;
   const list = configRollout(s, follow, clock.late);
-  const now = rolloutSettled(list);
-  if (now !== settled) setSettled(now);
+  const now = noDelivery || (!follow.pendingWrite && rolloutSettled(list));
+  if (reset || now !== track.settled) setTrack({ followId, settled: now });
   const applied = appliedStage(list);
   const published = list.filter((e) => e.state === "applied" || e.state === "pending").length;
   const stages: Stage[] = [{ id: "saved", state: "done", detail: follow.what }, publishedStage(list, published), applied];

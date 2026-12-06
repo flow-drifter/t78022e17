@@ -153,6 +153,32 @@ impl Spec {
         s
     }
 
+    /// True when `old` and `now` declare the exact same compiler-visible bundle fields (ignoring
+    /// display `name`, `system`, and non-block `tier`/`hot_max_mib`, and normalizing rule types),
+    /// without allocating JSON or hashing.
+    pub fn same_bundle_def(old: &BundleDef, now: &BundleDef) -> bool {
+        if old.id != now.id
+            || old.purpose != now.purpose
+            || old.max_shard_keys != now.max_shard_keys
+            || (old.purpose == BundlePurpose::Block && old.hot_max_mib != now.hot_max_mib)
+            || old.feeds.len() != now.feeds.len()
+        {
+            return false;
+        }
+        let is_block = old.purpose == BundlePurpose::Block;
+        old.feeds.iter().zip(&now.feeds).all(|(o, n)| {
+            o.feed == n.feed
+                && rule_types_mask(o.rule_types.as_deref()) == rule_types_mask(n.rule_types.as_deref())
+                && (!is_block || o.tier.unwrap_or(Tier::Hot) == n.tier.unwrap_or(Tier::Hot))
+        })
+    }
+
+    /// True when [`Spec::of(old, before)`] and [`Spec::of(now, after)`] would be equal, without
+    /// allocating JSON or computing BLAKE3 definition hashes.
+    pub fn same_inputs(old: &BundleDef, before: &Model, now: &BundleDef, after: &Model) -> bool {
+        Self::same_bundle_def(old, now) && old.feeds.iter().all(|f| same_feed_meta(before, after, &f.feed))
+    }
+
     /// The member for a feed id.
     pub fn member(&self, feed: &str) -> Option<&Member> {
         self.members.iter().find(|m| m.feed == feed)
@@ -219,6 +245,48 @@ pub fn rules_action(a: BundlePurpose) -> picket_rules::BundlePurpose {
         BundlePurpose::Allow => picket_rules::BundlePurpose::Allow,
         BundlePurpose::LookupScope => picket_rules::BundlePurpose::LookupScope,
         BundlePurpose::Block | BundlePurpose::Reference => picket_rules::BundlePurpose::Block,
+    }
+}
+
+const DEFAULT_SECURITY_SAFETY: &[&str] = &["warn-common"];
+
+/// True when `feed_id`'s compiler-visible metadata (`is_manual`, `effective_safety_check_against`)
+/// is identical between `before` and `after`, without allocating.
+pub fn same_feed_meta(before: &Model, after: &Model, feed_id: &str) -> bool {
+    let b = before.feeds.get(feed_id);
+    let a = after.feeds.get(feed_id);
+    if b.is_some_and(|f| !f.is_manual()) != a.is_some_and(|f| !f.is_manual()) {
+        return false;
+    }
+    fn safety(f: Option<&crate::config::model::FeedDef>) -> Result<&[String], &'static [&'static str]> {
+        match f {
+            Some(f) => match f.safety_check_against.as_deref() {
+                Some(w) => Ok(w),
+                None if f.category == crate::config::model::Category::Security => {
+                    Err(DEFAULT_SECURITY_SAFETY)
+                }
+                None => Err(&[]),
+            },
+            None => Err(&[]),
+        }
+    }
+    match (safety(b), safety(a)) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(x), Err(y)) => x == y,
+        (Ok(x), Err(y)) | (Err(y), Ok(x)) => x.len() == y.len() && x.iter().zip(y).all(|(s, t)| s == *t),
+    }
+}
+
+fn rule_types_mask(ts: Option<&[crate::config::model::RuleType]>) -> u8 {
+    match ts {
+        None => 0b111,
+        Some(ts) => ts.iter().fold(0u8, |mask, t| {
+            mask | match t {
+                crate::config::model::RuleType::Dns => 1,
+                crate::config::model::RuleType::Ip => 2,
+                crate::config::model::RuleType::Browser => 4,
+            }
+        }),
     }
 }
 
@@ -340,5 +408,131 @@ mod tests {
             parse_runs(&runs_json(&Runs::from([("a".into(), 7)]))),
             Runs::from([("a".into(), 7)])
         );
+    }
+
+    #[test]
+    fn same_inputs_matches_spec_of_equality() {
+        use crate::config::model::Category;
+
+        let base_model = model();
+        let base_def = BundleDef {
+            id: "b".into(),
+            name: "One".into(),
+            purpose: BundlePurpose::Block,
+            max_shard_keys: 100,
+            hot_max_mib: Some(64),
+            feeds: vec![
+                BundleFeed {
+                    feed: "a".into(),
+                    rule_types: None,
+                    tier: None,
+                },
+                BundleFeed {
+                    feed: "b".into(),
+                    rule_types: Some(vec![CRuleType::Ip, CRuleType::Dns]),
+                    tier: Some(Tier::Cold),
+                },
+            ],
+            ..Default::default()
+        };
+        let check = |old: &BundleDef, before: &Model, now: &BundleDef, after: &Model| {
+            let expected = Spec::of(old, before) == Spec::of(now, after);
+            assert_eq!(
+                Spec::same_inputs(old, before, now, after),
+                expected,
+                "same_inputs diverged from Spec::of equality"
+            );
+        };
+
+        // Display name / system / normalized rule_types / explicit Hot default on block bundles.
+        let mut cosmetic = base_def.clone();
+        cosmetic.name = "Renamed".into();
+        cosmetic.system = true;
+        cosmetic.feeds[0].rule_types = Some(vec![CRuleType::Browser, CRuleType::Dns, CRuleType::Ip]);
+        cosmetic.feeds[0].tier = Some(Tier::Hot);
+        cosmetic.feeds[1].rule_types = Some(vec![CRuleType::Dns, CRuleType::Ip, CRuleType::Dns]);
+        check(&base_def, &base_model, &cosmetic, &base_model);
+        assert!(Spec::same_inputs(&base_def, &base_model, &cosmetic, &base_model));
+
+        // Non-block bundles ignore `hot_max_mib` and per-feed `tier`.
+        let mut allow_a = base_def.clone();
+        allow_a.purpose = BundlePurpose::Allow;
+        let mut allow_b = allow_a.clone();
+        allow_b.hot_max_mib = Some(128);
+        allow_b.feeds[1].tier = Some(Tier::Auto);
+        check(&allow_a, &base_model, &allow_b, &base_model);
+        assert!(Spec::same_inputs(&allow_a, &base_model, &allow_b, &base_model));
+
+        // Block bundle changes to tier, hot_max_mib, max_shard_keys, rule_types, feed order.
+        let mut tier_diff = base_def.clone();
+        tier_diff.feeds[0].tier = Some(Tier::Cold);
+        check(&base_def, &base_model, &tier_diff, &base_model);
+        assert!(!Spec::same_inputs(
+            &base_def,
+            &base_model,
+            &tier_diff,
+            &base_model
+        ));
+
+        let mut mib_diff = base_def.clone();
+        mib_diff.hot_max_mib = Some(32);
+        check(&base_def, &base_model, &mib_diff, &base_model);
+
+        let mut shard_diff = base_def.clone();
+        shard_diff.max_shard_keys = 200;
+        check(&base_def, &base_model, &shard_diff, &base_model);
+
+        let mut type_diff = base_def.clone();
+        type_diff.feeds[1].rule_types = Some(vec![CRuleType::Dns]);
+        check(&base_def, &base_model, &type_diff, &base_model);
+
+        // Feed metadata: downloaded (manual vs provider), category default vs explicit safety_check_against,
+        // and absent feed vs manual feed with empty safety_check_against.
+        let mut manual_model = base_model.clone();
+        manual_model.feeds.get_mut("a").unwrap().provider = None;
+        check(&base_def, &base_model, &base_def, &manual_model);
+        assert!(!Spec::same_inputs(
+            &base_def,
+            &base_model,
+            &base_def,
+            &manual_model
+        ));
+
+        let mut sec_default = base_model.clone();
+        sec_default.feeds.get_mut("a").unwrap().category = Category::Security;
+        sec_default.feeds.get_mut("a").unwrap().safety_check_against = None;
+        let mut explicit_same = base_model.clone();
+        explicit_same.feeds.get_mut("a").unwrap().category = Category::Privacy;
+        explicit_same.feeds.get_mut("a").unwrap().safety_check_against = Some(vec!["warn-common".into()]);
+        check(&base_def, &sec_default, &base_def, &explicit_same);
+        assert!(Spec::same_inputs(
+            &base_def,
+            &sec_default,
+            &base_def,
+            &explicit_same
+        ));
+
+        let mut explicit_empty = base_model.clone();
+        explicit_empty.feeds.get_mut("a").unwrap().safety_check_against = Some(vec![]);
+        check(&base_def, &sec_default, &base_def, &explicit_empty);
+        assert!(!Spec::same_inputs(
+            &base_def,
+            &sec_default,
+            &base_def,
+            &explicit_empty
+        ));
+
+        let mut missing_feed = manual_model.clone();
+        missing_feed.feeds.remove("a");
+        let mut manual_empty = manual_model.clone();
+        manual_empty.feeds.get_mut("a").unwrap().category = Category::Privacy;
+        manual_empty.feeds.get_mut("a").unwrap().safety_check_against = Some(vec![]);
+        check(&base_def, &missing_feed, &base_def, &manual_empty);
+        assert!(Spec::same_inputs(
+            &base_def,
+            &missing_feed,
+            &base_def,
+            &manual_empty
+        ));
     }
 }

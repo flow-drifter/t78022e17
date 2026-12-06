@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { BundleDef, BundleDetail } from "@/api/types";
-import { FOLLOW_POLL_MS, clearFollows, useFollow } from "@/features/rollout/follow";
+import { qk } from "@/api/queries";
+import { FOLLOW_POLL_MS, clearFollows, endFollow, followEffects, reserveFollow, startFollow, useFollow } from "@/features/rollout/follow";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { jobFrame } from "@/test/events";
 import { openSocket, socket } from "@/test/sockets";
@@ -2182,5 +2183,198 @@ describe("adding feeds to a bundle", () => {
     };
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("settles a name-only save (effects.none === true) immediately without 3s Overview polling while keeping pending, failed, newer, and edge-only saves distinct", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const baseEdgeStatus = base["/edges/edge-1/status"] as Rec;
+    const edgeItem = (id: string, applied: boolean) => ({
+      kind: "config",
+      target: "",
+      published: id,
+      published_at: "2026-12-06T00:00:00Z",
+      applied: applied ? id : null,
+      applied_at: applied ? "2026-12-06T00:00:00Z" : null,
+      state: applied ? "applied" : "pending",
+      reason: applied ? null : "activating",
+      detail: null,
+      mixed: false,
+    });
+    let bundleDoc: Rec = {
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }],
+      hot_max_mib: null,
+      id: "b-ads",
+      max_shard_keys: 1_000_000,
+      name: "Ads",
+    };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "never",
+      error: null,
+      failed_at: null,
+      head: null,
+      built_at: null,
+      incarnation: "9007199254741001",
+      attempt: 0,
+      attempt_config_seq: 0,
+      built_config_seq: 0,
+      feed_runs: {},
+      edges: { "edge-1": { published: null, active: null } },
+    };
+    let edgeStatus: Rec = {
+      ...baseEdgeStatus,
+      edge: "edge-1",
+      name: "edge-1",
+      online: true,
+      rollout: {
+        state: "applied",
+        config: edgeItem("cfg-1", true),
+        bundles: [],
+        verdict_sets: [],
+      },
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: [], edges: [], none: true },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+      { method: "GET", path: "/edges", pure: true, body: () => ({ items: [{ id: "edge-1", name: "edge-1" }], next_cursor: null }) },
+      { method: "GET", path: "/edges/edge-1/status", body: () => ({ ...edgeStatus }) },
+    ]);
+
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    const followKey = "bundle:b-ads";
+    const { result: followSnap } = renderHook(() => useFollow(followKey));
+    try {
+      const { queryClient } = renderApp("/bundles/b-ads");
+      const edgePolling = () =>
+        (queryClient.getQueryCache().find({ queryKey: qk.edgeStatus("edge-1") })?.observers ?? []).some(
+          (o) => (o.options as { refetchInterval?: unknown }).refetchInterval === FOLLOW_POLL_MS,
+        );
+      await waitFor(() => expect(screen.getByRole("list", { name: "Delivery to edges" })).toBeInTheDocument(), T);
+      await waitFor(() => expect(edgePolling()).toBe(false), T);
+
+      // 1. Mounted Overview + pending write -> 3s polling IS active while write is in flight.
+      const beforePendingPolls = setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length;
+      let pendingId = 0;
+      act(() => {
+        pendingId = startFollow(followKey, { what: "Bundle saved", pendingWrite: true });
+      });
+      await waitFor(() => expect(edgePolling()).toBe(true), T);
+      expect(setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length).toBeGreaterThan(beforePendingPolls);
+
+      // Another write reserves ownership while the displayed write settles with `effects.none === true`:
+      // this follow settles immediately without 3s polling AND clears only itself, keeping the newer reservation intact.
+      let reservedId = 0;
+      act(() => {
+        reservedId = reserveFollow(followKey);
+        followEffects(followKey, { builds: [], edges: [], none: true }, pendingId);
+      });
+      await waitFor(() => expect(edgePolling()).toBe(false), T);
+      await waitFor(() => expect(followSnap.current).toBeNull(), T);
+
+      // The newer reserved write can still start and later fail cleanly (endFollow stops its 3s polling).
+      act(() => {
+        startFollow(followKey, { what: "Newer save", pendingWrite: true }, reservedId);
+      });
+      await waitFor(() => expect(edgePolling()).toBe(true), T);
+      act(() => {
+        endFollow(followKey, reservedId);
+      });
+      await waitFor(() => expect(edgePolling()).toBe(false), T);
+
+      // 2. Routed Settings name-only save -> returning to Overview must NOT start any 3s poll.
+      await user.click(screen.getByRole("tab", { name: "Settings" }));
+      const nameInput = await screen.findByLabelText("Name", undefined, T);
+      await user.clear(nameInput);
+      await user.type(nameInput, "Ads renamed");
+      await user.click(screen.getByRole("button", { name: "Save bundle" }));
+      await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+
+      const pollsBeforeOverview = setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length;
+      await user.click(screen.getByRole("tab", { name: "Overview" }));
+      await waitFor(() => expect(screen.getByRole("list", { name: "Delivery to edges" })).toBeInTheDocument(), T);
+      await waitFor(() => expect(followSnap.current).toBeNull(), T);
+      expect(edgePolling()).toBe(false);
+      expect(setIntervalSpy.mock.calls.filter(([, ms]) => ms === FOLLOW_POLL_MS).length).toBe(pollsBeforeOverview);
+
+      // 3. Save with `effects.edges` non-empty (no rebuild of this bundle) keeps polling at 3s
+      //    until the affected edge applies its new configuration, even when the bundle is already ok.
+      statusBody = {
+        ...statusBody,
+        status: "ok",
+        head: "h-1",
+        built_at: "2026-12-06T00:00:00Z",
+        feed_runs: { "manual-block": 7 },
+        edges: { "edge-1": { published: "h-1", active: "h-1" } },
+      };
+      edgeStatus = {
+        ...edgeStatus,
+        rollout: {
+          state: "applied",
+          config: edgeItem("cfg-1", true),
+          bundles: [
+            {
+              kind: "bundle",
+              target: "b-ads",
+              published: "h-1",
+              published_at: "2026-12-06T00:00:00Z",
+              applied: "h-1",
+              applied_at: "2026-12-06T00:00:00Z",
+              state: "applied",
+              reason: null,
+              detail: null,
+              mixed: false,
+            },
+          ],
+          verdict_sets: [],
+        },
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: qk.bundle("b-ads", "status") });
+        await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
+      });
+      await waitFor(() => expect(within(screen.getByRole("list", { name: "Delivery to edges" })).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+
+      act(() => {
+        startFollow(followKey, {
+          what: "Edge config saved",
+          baseline: new Map([["edge-1", "cfg-1"]]),
+          effects: { builds: [], edges: ["edge-1"], none: false },
+        });
+      });
+      await waitFor(() => expect(edgePolling()).toBe(true), T);
+
+      // Once edge-1 applies the new config `cfg-2`, 3s polling settles cleanly.
+      edgeStatus = {
+        ...edgeStatus,
+        rollout: {
+          ...(edgeStatus.rollout as Rec),
+          config: edgeItem("cfg-2", true),
+        },
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: qk.edgeStatus("edge-1") });
+      });
+      await waitFor(() => expect(edgePolling()).toBe(false), T);
+    } finally {
+      setIntervalSpy.mockRestore();
+    }
   });
 });

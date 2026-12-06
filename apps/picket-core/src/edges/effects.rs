@@ -8,26 +8,39 @@
 //! read once, now, so only the configuration differs), or when it names a bundle that is built
 //! again. A change that differs in nothing an edge or a build reads has `none`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use crate::compiler::spec::Spec;
+use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
-use crate::config::change::{Effects, Outcome};
+use crate::config::change::{BuildDelta, Effects, Outcome};
 use crate::error::CoreResult;
 use crate::state::SharedState;
 
 /// The bundles whose compiler view differs between `before` and `after` (a new bundle among
 /// them; a deleted one builds nothing), together with each changed bundle's new definition hash.
+///
+/// Uses zero-hash structural comparisons (`Spec::same_bundle_def` / `spec::same_feed_meta`) to
+/// skip unchanged bundles without serializing JSON or computing BLAKE3 hashes.
 pub fn builds_with_definitions(before: &Model, after: &Model) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut meta_changed_feeds: HashSet<&str> = HashSet::new();
+    for id in after.feeds.keys().chain(before.feeds.keys()) {
+        if !meta_changed_feeds.contains(id.as_str()) && !spec::same_feed_meta(before, after, id) {
+            meta_changed_feeds.insert(id.as_str());
+        }
+    }
     let mut builds = Vec::new();
     let mut definitions = BTreeMap::new();
     for (id, def) in &after.bundles {
-        let now = Spec::of(def, after);
-        if before
-            .bundles
-            .get(id)
-            .is_none_or(|old| Spec::of(old, before) != now)
-        {
+        let unchanged = before.bundles.get(id).is_some_and(|old| {
+            Spec::same_bundle_def(old, def)
+                && (meta_changed_feeds.is_empty()
+                    || !def
+                        .feeds
+                        .iter()
+                        .any(|f| meta_changed_feeds.contains(f.feed.as_str())))
+        });
+        if !unchanged {
+            let now = Spec::of(def, after);
             builds.push(id.clone());
             definitions.insert(id.clone(), now.def_hash);
         }
@@ -43,7 +56,21 @@ pub fn builds(before: &Model, after: &Model) -> Vec<String> {
 
 /// The effects of a change from `before` to `after`.
 pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResult<Effects> {
-    let (builds, build_definitions) = builds_with_definitions(before, after);
+    of_with_builds(state, before, after, None).await
+}
+
+/// [`of`] reusing a precomputed [`BuildDelta`] from `config::change` when available so bundle
+/// specs and definition hashes are never computed a second time.
+pub async fn of_with_builds(
+    state: &SharedState,
+    before: &Model,
+    after: &Model,
+    delta: Option<BuildDelta>,
+) -> CoreResult<Effects> {
+    let (builds, build_definitions) = match delta {
+        Some(d) => (d.builds, d.build_definitions),
+        None => builds_with_definitions(before, after),
+    };
     // Writes nothing: `after` may be a preview's model that is never committed (the publisher
     // ends the holds it no longer needs when it renders the committed one).
     let shared = crate::edges::publish::SharedInputs::peek(state, after).await?;
@@ -83,9 +110,10 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
 /// Fills `out.effects` from the models its change recorded; left null when it recorded none or
 /// they can't be worked out (the change itself is committed either way).
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
+    let delta = out.build_delta.take();
     let build_revisions = std::mem::take(&mut out.build_revisions);
     if let Some(m) = out.models.take() {
-        match of(state, &m.0, &m.1).await {
+        match of_with_builds(state, &m.0, &m.1, delta).await {
             Ok(mut e) => {
                 for id in &e.builds {
                     if let Some(rev) = build_revisions.get(id) {

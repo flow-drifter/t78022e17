@@ -159,3 +159,100 @@ describe("more open alerts than one read returns", () => {
     expect(await screen.findByText(/25,000 open alerts, grouped by cause\./, undefined, T)).toBeInTheDocument();
   }, 30_000);
 });
+
+describe("bundle_build_failed attention and delivery sync", () => {
+  it("distinguishes first-build failures from previously published and headless failures with working bundle links", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Record<string, unknown>;
+    const mkAlert = (id: number, bundle: string, title: string, details: Record<string, unknown>): Alert => ({
+      id,
+      type: "operational",
+      severity: "warning",
+      state: "open",
+      kind: "bundle_build_failed",
+      area: areaOfKind("bundle_build_failed"),
+      dedupe_key: `bundle_build_failed:${bundle}`,
+      title,
+      count: 1,
+      first_seen: "2026-12-06T01:00:00Z",
+      last_seen: "2026-12-06T01:00:00Z",
+      details,
+      feed: null,
+      feed_provider: null,
+      bundle,
+      edge: null,
+    });
+    const alerts = [
+      mkAlert(101, "b-first", "Bundle b-first failed to build; there is no built version yet", {
+        bundle: "b-first",
+        error: "disk full",
+        has_previous_version: false,
+        has_published_version: false,
+      }),
+      mkAlert(102, "b-prev", "Bundle b-prev failed to build; edges keep its previous version", {
+        bundle: "b-prev",
+        error: "bad feed",
+        has_previous_version: true,
+        has_published_version: true,
+      }),
+      mkAlert(103, "b-ref", "Bundle b-ref failed to build; the previous version stays", {
+        bundle: "b-ref",
+        error: "ref boom",
+        has_previous_version: true,
+        has_published_version: false,
+      }),
+    ];
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: alerts, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/b-first",
+        pure: true,
+        body: { id: "b-first", name: "First bundle", purpose: "block", feeds: [{ feed: "manual-block" }], max_shard_keys: 1_000_000, hot_max_mib: null },
+      },
+      {
+        method: "GET",
+        path: "/bundles/b-first/status",
+        body: {
+          ...baseStatus,
+          bundle: "b-first",
+          status: "failed",
+          head: null,
+          built_at: null,
+          error: "disk full",
+          building: false,
+          edges: {},
+        },
+      },
+    ]);
+
+    const { router } = renderApp("/");
+    const needs = (await screen.findByRole("heading", { name: "Needs attention" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(needs).toHaveTextContent("Bundle b-first failed to build; there is no built version yet"), T);
+
+    const firstRow = screen.getByText("Bundle b-first failed to build; there is no built version yet").closest("li") as HTMLElement;
+    expect(firstRow).toHaveTextContent("There is no built version to deliver yet.");
+    expect(firstRow).toHaveTextContent("The build is tried again when its feeds change, or with Build now.");
+    expect(firstRow).not.toHaveTextContent(/previous version|last published version/i);
+    const firstLink = firstRow.querySelector("a") as HTMLAnchorElement;
+    expect(firstLink).toHaveAttribute("href", "/bundles/b-first");
+
+    const prevRow = screen.getByText("Bundle b-prev failed to build; edges keep its previous version").closest("li") as HTMLElement;
+    expect(prevRow).toHaveTextContent("Edges keep the last published version of this bundle. Newer feed content is not delivered.");
+    expect(prevRow.querySelector("a")).toHaveAttribute("href", "/bundles/b-prev");
+
+    const refRow = screen.getByText("Bundle b-ref failed to build; the previous version stays").closest("li") as HTMLElement;
+    expect(refRow).toHaveTextContent("This bundle keeps its last built version. Newer feed content is not included yet.");
+    expect(refRow.querySelector("a")).toHaveAttribute("href", "/bundles/b-ref");
+
+    // Following Attention's action link to the first-build-failed bundle shows matching Delivery copy.
+    await user.click(firstLink);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/bundles/b-first"), T);
+    const delivery = (await screen.findByRole("heading", { name: "Delivery to edges" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(delivery).toHaveTextContent("The last build failed"), T);
+    expect(delivery).toHaveTextContent("There is no built version to deliver.");
+    expect(delivery).toHaveTextContent("The build is tried again when its feeds change, or with Build now.");
+    expect(delivery).not.toHaveTextContent(/previous version|last published version/i);
+  });
+});
