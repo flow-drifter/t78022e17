@@ -516,6 +516,12 @@ impl Flight {
     }
 }
 
+/// The owner of an address whose records disagree, with no departure to settle them (past the
+/// bound of [`Neighbours::departed`]): the last sighting names one device and the watch's record
+/// another, in an order nothing tells. No device has it (it is the broadcast address), so the
+/// address is every device's to be refused until the table shows it again.
+const DISPUTED: Mac = [0xff; 6];
+
 /// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
 const SIGHTING_ROOM: usize = 256;
 
@@ -1931,12 +1937,16 @@ impl FwClient {
             .unwrap_or_else(|p| p.into_inner())
             .get(&ip)
             .copied();
-        match (seen, last) {
+        // Past the bound of departures: the newer of the flight's owner and the last sighting,
+        // settled against the watch's record ([`Self::settle_with_watch`]).
+        let (candidate, from_flight) = match (seen, last) {
             (Some((_, since)), Some((mac, at))) if at > since => (Some(mac), false),
             (Some((mac, _)), _) => (Some(mac), true),
             (None, Some((mac, _))) => (Some(mac), false),
-            (None, None) => (self.last_owner(&ip), false),
-        }
+            (None, None) => (None, false),
+        };
+        let owner = self.settle_with_watch(&ip, candidate);
+        (owner, from_flight && owner == candidate)
     }
 
     /// [`Self::owner_mac`] against a snapshot of the neighbour table (a caller deciding several
@@ -1951,10 +1961,10 @@ impl FwClient {
     }
 
     /// The device an address out of the table belongs to: the one it had when it left the
-    /// table ([`Neighbours::departed`], however late the watch hears of it), else the one it
-    /// was last seen with (`last_seen`, past the bound of departures), else the one the
-    /// neighbour watch last recorded for it (`addr_owner`). Takes the locks one after the
-    /// other, never together.
+    /// table ([`Neighbours::departed`], however late the watch hears of it). Past the bound of
+    /// departures, the one it was last seen with (`last_seen`) or the one the neighbour watch
+    /// last recorded for it (`addr_owner`), and [`DISPUTED`] when the two name different
+    /// devices. Takes the locks one after the other, never together.
     fn last_owner(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
         if let Some(mac) = self.neighbours.departed(ip) {
             return Some(mac);
@@ -1965,13 +1975,23 @@ impl FwClient {
             .unwrap_or_else(|p| p.into_inner())
             .get(ip)
             .map(|&(mac, _)| mac);
-        seen.or_else(|| {
-            self.addr_owner
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(ip)
-                .copied()
-        })
+        self.settle_with_watch(ip, seen)
+    }
+
+    /// `candidate` for the owner of an address with no departure, checked against the watch's
+    /// record: [`DISPUTED`] when they name different devices, the record when there is no
+    /// candidate.
+    fn settle_with_watch(&self, ip: &IpAddr, candidate: Option<Mac>) -> Option<Mac> {
+        let watch = self
+            .addr_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(ip)
+            .copied();
+        match (candidate, watch) {
+            (Some(c), Some(w)) if c != w => Some(DISPUTED),
+            (c, w) => c.or(w),
+        }
     }
 
     /// Whether the device with share `owner` may hold an allow on `ip`: no other device owns
@@ -2428,8 +2448,11 @@ impl FwClient {
             // the address gone from the table (the event delayed past its aging out), the
             // event's owner still drives the cleanup, but isn't recorded as seen: its order is
             // unknown, and a later sighting may have recorded another owner since.
+            // With the address out of the table, the owner it left with goes ahead of the
+            // event's, and nobody holds it to backfill grants to.
             let (now_mac, _) = self.observe(&mut self.inflight(), ip, true);
-            let mac = now_mac.unwrap_or(mac);
+            let live = now_mac.is_some();
+            let mac = now_mac.or_else(|| self.neighbours.departed(&ip)).unwrap_or(mac);
             let owner_text = crate::neighbours::format_mac(&mac);
             let owner = owner_of(&owner_text);
             let adopt = {
@@ -2460,7 +2483,7 @@ impl FwClient {
                 self.reconcile_key(&mut sh, &mut out, k, mac, adopt, force);
             }
             drop(inflight);
-            for (set, dst, exp) in sh.grants_of(&mac, now) {
+            for (set, dst, exp) in sh.grants_of(&mac, now).into_iter().filter(|_| live) {
                 if dst.is_ipv4() != v4 {
                     continue;
                 }
@@ -5658,6 +5681,71 @@ mod tests {
             c.grant_allow(&a_text, &[x], dst, 600).await.is_err(),
             "a's grant on the address b held last"
         );
+    }
+
+    /// A device's `Gained` handled after its address has left the table, with another device
+    /// the one it left with, backfills none of the event's device's grants there: nobody holds
+    /// the address, and the owner it left with goes ahead of the event's.
+    #[tokio::test]
+    async fn a_delayed_gain_after_the_address_left_backfills_nothing() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let (x, y): (IpAddr, IpAddr) = ("192.168.1.50".parse().unwrap(), "192.168.1.51".parse().unwrap());
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        // b holds a live DNS grant, from an answer on its other address.
+        c.neighbours.replace(&[(y, b)]);
+        ensure_mac(&c, y, b, dst, 600).await;
+        assert!(c.live_exp(&pkey("192.168.1.51", "100.100.100.100")).is_some());
+        // x was m's when it left the table; b's earlier Gained for it is handled only now.
+        c.neighbours.replace(&[(y, b), (x, m)]);
+        c.neighbours.replace(&[(y, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        assert!(
+            c.live_exp(&pkey("192.168.1.50", "100.100.100.100")).is_none(),
+            "b's grant backfilled onto the address m left with"
+        );
+        assert_eq!(c.owner_mac(&x), Some(m));
+    }
+
+    /// Past the bound of departures, an address whose last sighting names one device and whose
+    /// watch record names another is disputed: neither device is granted it.
+    #[tokio::test]
+    async fn an_address_with_disagreeing_records_is_nobodys() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        assert_eq!(c.owner_mac(&x), Some(a));
+        // x moves to b and leaves the table; the watch hears of the move only then.
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbours.replace(&[]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        // Its departure is pushed out by others'.
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert_eq!(c.neighbours.departed(&x), None);
+        assert_eq!(c.last_seen.lock().unwrap().get(&x).map(|e| e.0), Some(a));
+        assert_eq!(c.addr_owner.lock().unwrap().get(&x), Some(&b));
+        for (who, mac) in [("a", a), ("b", b)] {
+            let text = crate::neighbours::format_mac(&mac);
+            assert!(
+                c.grant_allow(&text, &[x], dst, 600).await.is_err(),
+                "{who} granted a disputed address"
+            );
+        }
     }
 
     /// A neighbour event handled after its address has aged out of the table doesn't record its

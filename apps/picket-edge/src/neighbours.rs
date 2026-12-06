@@ -141,7 +141,10 @@ impl Neighbours {
     /// with the table under the lock its changes take, so the two agree.
     pub fn departed(&self, ip: &IpAddr) -> Option<Mac> {
         let ip = ip.to_canonical();
-        let d = self.departed.lock().unwrap_or_else(|p| p.into_inner());
+        let d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.map.load().by_ip.contains_key(&ip) {
             return None;
         }
@@ -177,7 +180,10 @@ impl Neighbours {
         for c in changes {
             apply_one(&mut next, *c, &mut events);
         }
-        let mut d = self.departed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         d.note(&events, &next);
         self.map.store(Arc::new(next));
         drop(d);
@@ -210,7 +216,10 @@ impl Neighbours {
                 events.push(NeighbourEvent::Lost { mac: *mac, ip: *ip });
             }
         }
-        let mut d = self.departed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         d.note(&events, &next);
         self.map.store(Arc::new(next));
         drop(d);
