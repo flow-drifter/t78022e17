@@ -9914,7 +9914,7 @@ mod manifest_tests {
             ),
         );
 
-        // Stub `mv` that fails to detach doomed A with zero children removed.
+        // Report failure either before or after the actual rename.
         let fail_detach_bin = rig.tmp.path().join("fail-detach-mv-bin");
         std::fs::create_dir_all(&fail_detach_bin).unwrap();
         std::fs::copy(rig.bin.join("curl"), fail_detach_bin.join("curl")).unwrap();
@@ -9926,6 +9926,7 @@ mod manifest_tests {
                 "case \"$last\" in\n",
                 "  */.pruning.*/\"$TARGET_A\")\n",
                 "    : > \"$DETACH_FAIL_HIT\"\n",
+                "    if [ \"${MOVE_FIRST:-0}\" = 1 ]; then /usr/bin/mv \"$@\"; fi\n",
                 "    exit 1 ;;\n",
                 "esac\n",
                 "exec /usr/bin/mv \"$@\"\n",
@@ -10114,6 +10115,26 @@ mod manifest_tests {
                 "[{label}] zero-removed detach failure altered A's mtime"
             );
             assert!(matching_entries(&snaps3, ".pruning.").is_empty());
+            let moved = rig.run_with_shell(
+                shell_bin,
+                &c3,
+                Some(&fail_detach_bin),
+                &[
+                    ("TARGET_A", id_a.as_str()),
+                    ("DETACH_FAIL_HIT", d_hit.to_str().unwrap()),
+                    ("MOVE_FIRST", "1"),
+                ],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(!moved.status.success());
+            assert!(!snaps3.join(id_a).exists());
+            let detached = matching_entries(&snaps3, ".pruning.");
+            assert_eq!(detached.len(), 1);
+            assert!(detached[0].join(".picket-pruning").is_file());
+            assert_eq!(
+                verify_snapshot_checked(&detached[0].join(id_a)),
+                Ok(Some(id_a.clone()))
+            );
             let retry3 = rig.run_with_shell(
                 shell_bin,
                 &c3,

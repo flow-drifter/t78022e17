@@ -766,14 +766,15 @@ detach_and_remove_snapshot_dir() { # snaps-dir basename
 	if [ ! -w "$dars_path" ]; then
 		chmod u+rwx -- "$dars_path" 2>/dev/null || true
 	fi
+	# From this point the marker owns recovery, even if mv renames and then reports failure.
+	clear_pruning_dir_vars
 	if ! mv -- "$dars_path" "$dars_dir/$dars_name" 2>/dev/null; then
-		rm -f -- "$dars_dir/$PRUNING_MARKER_NAME" 2>/dev/null || true
-		rmdir -- "$dars_dir" 2>/dev/null || true
-		clear_pruning_dir_vars
+		if list_safe_dir_entries "$dars_dir" '*' && [ "$listed_entries" = "${PRUNING_MARKER_NAME}${nl}" ]; then
+			rm -f -- "$dars_dir/$PRUNING_MARKER_NAME" && rmdir -- "$dars_dir"
+		fi
 		err "could not detach $dars_path for pruning"
 		return 1
 	fi
-	clear_pruning_dir_vars
 	finish_pruning_dir "$dars_dir"
 }
 
