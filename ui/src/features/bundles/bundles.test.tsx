@@ -1660,4 +1660,527 @@ describe("adding feeds to a bundle", () => {
     );
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
+
+  it("uses durable build_revisions to block old failures and old successes of reusable cold-tier definitions when the first status read is delayed or baseline is stale", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254740993";
+
+    // Unit causal matrix: absent baseline, delayed read, stale baseline, tier hold, and incarnation mismatch.
+    const coldBundle: BundleDef = {
+      id: "b-ads",
+      purpose: "block",
+      feeds: [{ feed: "manual-block", tier: "cold" }],
+    };
+    const oldFailureSameHash: BundleDetail = {
+      ...(baseStatus as BundleDetail),
+      bundle: "b-ads",
+      building: false,
+      status: "failed",
+      error: "old cold failure",
+      failed_at: "2026-12-06T00:00:00Z",
+      incarnation: inc,
+      attempt: 3,
+      built_definition_hash: "H_hot",
+      attempt_definition_hash: "H_hot",
+      attempt_saved_definition_hash: "H_cold",
+      attempt_config_seq: 2,
+      built_config_seq: 1,
+      head: "h-hot-1",
+      built_at: "2026-12-05T23:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const oldSuccessSameHash: BundleDetail = {
+      ...(baseStatus as BundleDetail),
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 3,
+      built_definition_hash: "H_cold",
+      attempt_definition_hash: "H_cold",
+      attempt_saved_definition_hash: "H_cold",
+      attempt_config_seq: 2,
+      built_config_seq: 2,
+      head: "h-cold-old",
+      built_at: "2026-12-06T00:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const causalFollow = {
+      id: 41,
+      what: "Bundle saved",
+      since: 41_000,
+      effects: {
+        builds: ["b-ads"],
+        build_definitions: { "b-ads": "H_cold" },
+        build_revisions: { "b-ads": `${inc}:4` },
+        edges: [],
+        none: false,
+      },
+    };
+    const staleBaseline = {
+      status: "ok",
+      head: "h-older",
+      builtAt: "2026-12-05T20:00:00Z",
+      error: null,
+      failedAt: null,
+      building: false,
+      attempt: 1,
+      builtDefinitionHash: "H_hot",
+      attemptDefinitionHash: "H_hot",
+      attemptSavedDefinitionHash: "H_hot",
+      feedRuns: { "manual-block": 7 },
+      readAt: 0,
+    };
+
+    // Old failure with matching reusable hash MUST wait when baseline is absent OR stale.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: oldFailureSameHash,
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: oldFailureSameHash,
+        follow: causalFollow,
+        baseline: staleBaseline,
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Old success with matching reusable hash MUST wait when baseline is absent OR stale.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: oldSuccessSameHash,
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: oldSuccessSameHash,
+        follow: causalFollow,
+        baseline: staleBaseline,
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Held ok attempt (`attempt_config_seq = 4`, `built_config_seq = 3 < 4`) stays waiting.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: {
+          ...oldSuccessSameHash,
+          attempt: 4,
+          built_definition_hash: "H_hot",
+          attempt_definition_hash: "H_hot",
+          attempt_saved_definition_hash: "H_cold",
+          attempt_config_seq: 4,
+          built_config_seq: 3,
+        },
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Fresh failure (`attempt_config_seq = 4 >= 4`) and fresh completion (`built_config_seq = 4 >= 4`)
+    // both settle even without a pre-save baseline; a different incarnation stays waiting.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: { ...oldFailureSameHash, attempt: 4, attempt_config_seq: 4 },
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false, failed: true });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: { ...oldSuccessSameHash, attempt: 5, attempt_config_seq: 4, built_config_seq: 4 },
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: coldBundle,
+        d: { ...oldSuccessSameHash, incarnation: "9007199254740994", attempt: 5, attempt_config_seq: 4, built_config_seq: 4 },
+        follow: causalFollow,
+        baseline: null,
+        fromPreSave: false,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Routed Settings flow (1): delayed first `GET /bundles/b-ads/status` + resaving previously
+    // FAILED cold-tier definition (`attempt: 3`, same hash `H_cold`, `attempt_config_seq: 2 < 4`),
+    // followed by post-restart completion at `attempt: 5` (`built_config_seq: 4`).
+    let releaseFirstStatus: (() => void) | null = null;
+    const firstStatusGate = new Promise<void>((resolve) => {
+      releaseFirstStatus = resolve;
+    });
+    let statusReadCount = 0;
+    let bundleDoc: Rec = {
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }],
+      hot_max_mib: null,
+      id: "b-ads",
+      max_shard_keys: 1_000_000,
+      name: "Ads",
+    };
+    let statusBody: Rec = { ...oldFailureSameHash };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          const feeds = bundleDoc.feeds as Rec[];
+          const isCold = (feeds[0]?.tier ?? null) === "cold";
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: {
+              builds: ["b-ads"],
+              build_definitions: { "b-ads": isCold ? "H_cold" : "H_hot" },
+              build_revisions: { "b-ads": isCold ? `${inc}:4` : `${inc}:5` },
+              edges: [],
+              none: false,
+            },
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: async () => {
+          statusReadCount += 1;
+          if (statusReadCount === 1) await firstStatusGate;
+          return { ...statusBody };
+        },
+      },
+    ]);
+
+    renderApp("/bundles/b-ads?tab=settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    // Save cold-tier definition BEFORE the first `/status` request resolves (no pre-save baseline).
+    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
+    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
+    // Now release the delayed first status read carrying old pre-save failure (`attempt: 3`,
+    // matching reusable hash `H_cold`, `attempt_config_seq: 2 < 4`): MUST stay waiting!
+    releaseFirstStatus!();
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+    expect(within(chain()).getByText("Waiting for the new build")).toBeInTheDocument();
+
+    // Simulate restart completing `attempt: 5` (`built_config_seq: 4`, `built_definition_hash: H_cold`).
+    openSocket();
+    statusBody = {
+      ...oldSuccessSameHash,
+      attempt: 5,
+      head: "h-cold-restart-5",
+      built_at: "2026-12-06T00:05:00Z",
+      attempt_config_seq: 4,
+      built_config_seq: 4,
+    };
+    const readsBeforeRestartDone = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(readsBeforeRestartDone),
+      T,
+    );
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+
+    // Current-baseline control: switching back to hot (`seq: 5`) waits while `attempt: 5` (`seq: 4`)
+    // remains, then settles `done` once `attempt: 6` (`built_config_seq: 5`, `H_hot`) arrives.
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
+    await user.click(await screen.findByRole("option", { name: "In memory" }, T));
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    statusBody = {
+      ...oldSuccessSameHash,
+      attempt: 6,
+      head: "h-hot-6",
+      built_at: "2026-12-06T00:08:00Z",
+      built_definition_hash: "H_hot",
+      attempt_definition_hash: "H_hot",
+      attempt_saved_definition_hash: "H_hot",
+      attempt_config_seq: 5,
+      built_config_seq: 5,
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 180, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("blocks an old success of a repeated cold-tier definition (A -> B -> A) when the first status read is delayed", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254740995";
+
+    let releaseFirstStatus: (() => void) | null = null;
+    const firstStatusGate = new Promise<void>((resolve) => {
+      releaseFirstStatus = resolve;
+    });
+    let statusReadCount = 0;
+    let bundleDoc: Rec = {
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }],
+      hot_max_mib: null,
+      id: "b-ads",
+      max_shard_keys: 1_000_000,
+      name: "Ads",
+    };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 3,
+      head: "h-cold-prev",
+      built_at: "2026-12-06T00:00:00Z",
+      built_definition_hash: "H_cold",
+      attempt_definition_hash: "H_cold",
+      attempt_saved_definition_hash: "H_cold",
+      attempt_config_seq: 2,
+      built_config_seq: 2,
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: {
+              builds: ["b-ads"],
+              build_definitions: { "b-ads": "H_cold" },
+              build_revisions: { "b-ads": `${inc}:4` },
+              edges: [],
+              none: false,
+            },
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/b-ads/status",
+        body: async () => {
+          statusReadCount += 1;
+          if (statusReadCount === 1) await firstStatusGate;
+          return { ...statusBody };
+        },
+      },
+    ]);
+
+    renderApp("/bundles/b-ads?tab=settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
+    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
+    // Delayed first status read arrives with OLD pre-save success (`attempt: 3`, matching reusable
+    // `H_cold`, `built_config_seq: 2 < 4`): MUST stay waiting rather than settling done!
+    releaseFirstStatus!();
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Fresh completion (`attempt: 5`, `built_config_seq: 4`) settles Built cleanly to `done`.
+    openSocket();
+    statusBody = {
+      ...statusBody,
+      attempt: 5,
+      head: "h-cold-fresh-5",
+      built_at: "2026-12-06T00:05:00Z",
+      attempt_config_seq: 4,
+      built_config_seq: 4,
+    };
+    const readsBeforeDone = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(readsBeforeDone),
+      T,
+    );
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("blocks an old pre-save failure when Settings saves against a stale cached baseline", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254740996";
+    let bundleDoc: Rec = {
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }],
+      hot_max_mib: null,
+      id: "b-ads",
+      max_shard_keys: 1_000_000,
+      name: "Ads",
+    };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      head: "h-hot-1",
+      built_at: "2026-12-05T20:00:00Z",
+      built_definition_hash: "H_hot",
+      attempt_definition_hash: "H_hot",
+      attempt_saved_definition_hash: "H_hot",
+      attempt_config_seq: 1,
+      built_config_seq: 1,
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          // Before this save's build starts, server still holds an earlier pre-save cold failure
+          // (`attempt: 3 > stale baseline attempt: 1`, `attempt_config_seq: 2 < 4`).
+          statusBody = {
+            ...statusBody,
+            status: "failed",
+            error: "earlier cold failure",
+            failed_at: "2026-12-06T00:00:00Z",
+            attempt: 3,
+            attempt_definition_hash: "H_hot",
+            attempt_saved_definition_hash: "H_cold",
+            attempt_config_seq: 2,
+            built_config_seq: 1,
+          };
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: {
+              builds: ["b-ads"],
+              build_definitions: { "b-ads": "H_cold" },
+              build_revisions: { "b-ads": `${inc}:4` },
+              edges: [],
+              none: false,
+            },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    await user.click(screen.getByLabelText("Where manual-block's entries live on an edge"));
+    await user.click(await screen.findByRole("option", { name: "On disk" }, T));
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+
+    // Trigger a fresh status read returning the pre-save `attempt: 3` failure (`attempt_config_seq: 2 < 4`):
+    // MUST stay waiting despite `attempt: 3 > baseline attempt: 1` and matching reusable hash `H_cold`.
+    const beforeStaleCheck = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 100, outcome: "failed" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeStaleCheck),
+      T,
+    );
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // Once the post-save build (`attempt: 5`, `built_config_seq: 4`) finishes, Built settles `done`.
+    statusBody = {
+      ...statusBody,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 5,
+      head: "h-cold-5",
+      built_at: "2026-12-06T00:05:00Z",
+      built_definition_hash: "H_cold",
+      attempt_definition_hash: "H_cold",
+      attempt_saved_definition_hash: "H_cold",
+      attempt_config_seq: 4,
+      built_config_seq: 4,
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 200, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
 });

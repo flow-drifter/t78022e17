@@ -30,14 +30,14 @@ use crate::store::publish::Decision;
 /// How the commit's transaction ended.
 enum Ended {
     /// The version is in: the alerts it changed, the head it published (if new), the keys it
-    /// changed (when few enough to list), the finalized build stats JSON, and whether newer
-    /// `Build now` requests arrived during this build.
+    /// changed (when few enough to list), the finalized build stats JSON, and any follow-up work
+    /// (newer `Build now` requests or config saves) that arrived while this build ran.
     Committed(
         Changes,
         Option<String>,
         Option<Vec<String>>,
         serde_json::Value,
-        bool,
+        store::AttemptPending,
     ),
     /// The bundle is no longer defined, or was created again since the build's setup.
     Deleted,
@@ -89,6 +89,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let def_hash = ctx.spec.def_hash.clone();
     let built_hash = def_hash.clone();
     let saved_def_hash = ctx.saved_def_hash.clone();
+    let observed_config_seq = ctx.observed_config_seq;
     // Replay reads each member feed as this version took it (core.md §6 step 1).
     let def_json = crate::logs::replay::definition_json(&ctx.spec);
     let mode = ctx.mode;
@@ -367,13 +368,23 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             next_state.attempt = cur_state.attempt.saturating_add(1);
             next_state.attempt_definition_hash = Some(def_hash.clone());
             next_state.attempt_saved_definition_hash = Some(saved_def_hash.clone());
+            next_state.config_seq = cur_state.config_seq;
+            next_state.attempt_config_seq = cur_state.attempt_config_seq.max(observed_config_seq);
+            next_state.built_config_seq = if def_hash == saved_def_hash {
+                cur_state.built_config_seq.max(observed_config_seq)
+            } else {
+                cur_state.built_config_seq
+            };
             next_state.next_request_id = cur_state.next_request_id;
             next_state.served_request_id = cur_state.served_request_id;
             next_state.request_outcomes = cur_state.request_outcomes;
             if let Some(target_seq) = target_request_seq {
                 store::apply_request_outcome(&mut next_state, incarnation, target_seq, "ok", Some(duration_ms));
             }
-            let has_more_pending = next_state.next_request_id > next_state.served_request_id;
+            let pending = store::AttemptPending {
+                more_requests: next_state.next_request_id > next_state.served_request_id,
+                unseen_config: next_state.config_seq > next_state.attempt_config_seq,
+            };
             let state_s = serde_json::to_string(&next_state).unwrap_or_else(|_| "{}".into());
             tx.execute(
                 "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error,
@@ -448,7 +459,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             };
             let work = store::clear_work(tx, &b)?;
             Ok(Decision::Publish(Outcome(
-                Ended::Committed(ch, published, changed, final_stats, has_more_pending),
+                Ended::Committed(ch, published, changed, final_stats, pending),
                 work,
             )))
             })?;
@@ -461,10 +472,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     cx.keys.end_build(bundle);
     let Outcome(committed, work) = committed;
     cx.retention.note_build_work(cx.clock.instant(), work);
-    let (ch, published, changed, stats, has_more_pending) = match committed {
-        Ended::Committed(ch, published, changed, stats, has_more_pending) => {
-            (ch, published, changed, stats, has_more_pending)
-        }
+    let (ch, published, changed, stats, pending) = match committed {
+        Ended::Committed(ch, published, changed, stats, pending) => (ch, published, changed, stats, pending),
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
             return super::retire_incarnation(cx, bundle, Some(incarnation)).await;
@@ -534,11 +543,13 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         })
         .await;
     }
-    // A definition saved while the build ran, other than the one it built (#168): one more
-    // build takes it. Read after the commit, so a save the config watch compared with the
-    // previous version (and found nothing to do) is seen here, and a later one there.
-    if let Some(current) = current_hash(cx, bundle).await
-        && current != built_hash
+    // A definition saved while the build ran (#168 — including a bounce back to a reusable hash
+    // that bumped `config_seq`, or a definition change that altered effective hash): one more
+    // build takes it.
+    if pending.unseen_config
+        || current_hash(cx, bundle)
+            .await
+            .is_some_and(|current| current != built_hash)
     {
         cx.compiler.request(
             cx,
@@ -550,7 +561,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             crate::scheduler::Priority::P0,
         );
     }
-    if has_more_pending {
+    if pending.more_requests {
         cx.compiler.request(
             cx,
             bundle,
@@ -564,6 +575,37 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     }
     cx.compiler.announce(built);
     Ok(())
+}
+
+/// Effective definition hash, saved originating definition hash (`Spec::of`), and durable
+/// per-incarnation `config_seq` read together from one consistent SQLite snapshot.
+pub(super) async fn current_hashes_and_seq(
+    cx: &BuildCx,
+    bundle: &str,
+    expected_incarnation: i64,
+) -> (Option<String>, Option<String>, Option<u64>) {
+    let b = bundle.to_string();
+    let now = cx.clock.now();
+    cx.db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            if store::incarnation(&tx, &b)? != Some(expected_incarnation) {
+                return Ok::<_, anyhow::Error>((None, None, None));
+            }
+            let model = crate::config::store::load_model(&tx)?;
+            let Some(def) = model.bundles.get(&b) else {
+                return Ok((None, None, None));
+            };
+            let saved = super::spec::Spec::of(def, &model);
+            let saved_hash = saved.def_hash.clone();
+            let (eff, _) = super::tier::effective_in(&tx, &saved, now)?;
+            let observed_seq = store::build_state(&tx, &b)?
+                .filter(|st| store::row_matches_incarnation(st, Some(expected_incarnation)))
+                .map_or(0, |st| st.config_seq);
+            Ok((Some(eff.def_hash), Some(saved_hash), Some(observed_seq)))
+        })
+        .await
+        .unwrap_or((None, None, None))
 }
 
 /// Both the effective definition hash a build of `bundle` would apply now (honoring any tiering

@@ -123,6 +123,11 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub set_off: Vec<SetOff>,
+    /// Per-bundle durable causal revisions (`<incarnation>:<config_seq>`) stamped atomically in
+    /// this change's own transaction for [`crate::edges::effects::fill`].
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub build_revisions: BTreeMap<String, String>,
 }
 
 /// What a configuration change sets in motion (UI need A-3), so a page can follow exactly this
@@ -136,6 +141,11 @@ pub struct Effects {
     /// bind follow tracking to this write's definition rather than a later superseding edit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub build_definitions: BTreeMap<String, String>,
+    /// For each bundle in `builds`, a restart-safe causal revision (`<incarnation>:<config_seq>`)
+    /// bumped atomically in this write's SQLite transaction so callers can verify a build outcome
+    /// observed this save rather than a prior attempt of a reusable definition hash.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_revisions: BTreeMap<String, String>,
     /// Edges whose configuration object changes: now, or once one of `builds` has a new head
     /// (the edge's config names that bundle).
     pub edges: Vec<String>,
@@ -639,6 +649,15 @@ fn apply_kind<H: Handler>(
         set_off.push(SetOff::FeedSource(feed.clone()));
         set_off.push(SetOff::FeedEpoch(feed.clone()));
     }
+    let mut build_revisions = BTreeMap::new();
+    let (changed_bundles, _) = crate::edges::effects::builds_with_definitions(&before, &after);
+    for bundle_id in changed_bundles {
+        if let Some((inc, seq)) = crate::compiler::store::record_config_change(tx, &bundle_id)
+            .map_err(|e| CoreError::Other(e.into()))?
+        {
+            build_revisions.insert(bundle_id, crate::compiler::store::format_request_id(inc, seq));
+        }
+    }
 
     let mut warnings = warnings_for(&after, kind, &id);
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
@@ -686,6 +705,7 @@ fn apply_kind<H: Handler>(
         effects: None,
         models: None,
         set_off,
+        build_revisions,
     })
 }
 

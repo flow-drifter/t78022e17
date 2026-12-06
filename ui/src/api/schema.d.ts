@@ -3312,6 +3312,14 @@ export interface components {
              */
             attempt?: number;
             /**
+             * Format: uint64
+             * @description Highest per-incarnation `config_seq` actually observed by a completed build attempt (`ok`,
+             *     `failed`, or up-to-date verification), allowing callers to verify causal completion of a
+             *     save even when definition hashes repeat or pre-save status reads were delayed.
+             * @default 0
+             */
+            attempt_config_seq?: number;
+            /**
              * @description The effective definition hash targeted by the most recent completed build attempt
              *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
@@ -3327,6 +3335,14 @@ export interface components {
             /** @description A build is running or waiting. */
             building: boolean;
             built_at?: string | null;
+            /**
+             * Format: uint64
+             * @description Highest per-incarnation `config_seq` satisfied by a committed or verified up-to-date `ok`
+             *     build whose effective definition matched the saved definition (not advanced while a
+             *     tiering dry-run hold applies an older split).
+             * @default 0
+             */
+            built_config_seq?: number;
             /** @description The definition hash of the last committed build (null when never built). */
             built_definition_hash?: string | null;
             bundle: string;
@@ -3452,6 +3468,14 @@ export interface components {
              */
             attempt?: number;
             /**
+             * Format: uint64
+             * @description Highest per-incarnation `config_seq` actually observed by a completed build attempt (`ok`,
+             *     `failed`, or up-to-date verification), allowing callers to verify causal completion of a
+             *     save even when definition hashes repeat or pre-save status reads were delayed.
+             * @default 0
+             */
+            attempt_config_seq?: number;
+            /**
              * @description The effective definition hash targeted by the most recent completed build attempt
              *     (or the last committed build when no attempt hash was recorded and status is `ok`).
              */
@@ -3467,6 +3491,14 @@ export interface components {
             /** @description A build is running or waiting. */
             building: boolean;
             built_at?: string | null;
+            /**
+             * Format: uint64
+             * @description Highest per-incarnation `config_seq` satisfied by a committed or verified up-to-date `ok`
+             *     build whose effective definition matched the saved definition (not advanced while a
+             *     tiering dry-run hold applies an older split).
+             * @default 0
+             */
+            built_config_seq?: number;
             /** @description The definition hash of the last committed build (null when never built). */
             built_definition_hash?: string | null;
             bundle: string;
@@ -4643,6 +4675,14 @@ export interface components {
              *     bind follow tracking to this write's definition rather than a later superseding edit.
              */
             build_definitions?: {
+                [key: string]: string;
+            };
+            /**
+             * @description For each bundle in `builds`, a restart-safe causal revision (`<incarnation>:<config_seq>`)
+             *     bumped atomically in this write's SQLite transaction so callers can verify a build outcome
+             *     observed this save rather than a prior attempt of a reusable definition hash.
+             */
+            build_revisions?: {
                 [key: string]: string;
             };
             /**

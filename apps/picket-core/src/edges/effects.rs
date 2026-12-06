@@ -74,6 +74,7 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
     Ok(Effects {
         builds,
         build_definitions,
+        build_revisions: BTreeMap::new(),
         edges,
         none,
     })
@@ -82,9 +83,17 @@ pub async fn of(state: &SharedState, before: &Model, after: &Model) -> CoreResul
 /// Fills `out.effects` from the models its change recorded; left null when it recorded none or
 /// they can't be worked out (the change itself is committed either way).
 pub async fn fill(state: &SharedState, mut out: Outcome) -> Outcome {
+    let build_revisions = std::mem::take(&mut out.build_revisions);
     if let Some(m) = out.models.take() {
         match of(state, &m.0, &m.1).await {
-            Ok(e) => out.effects = Some(e),
+            Ok(mut e) => {
+                for id in &e.builds {
+                    if let Some(rev) = build_revisions.get(id) {
+                        e.build_revisions.insert(id.clone(), rev.clone());
+                    }
+                }
+                out.effects = Some(e);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "cannot work out what a configuration change sets in motion")
             }

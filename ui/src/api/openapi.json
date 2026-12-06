@@ -1866,6 +1866,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "attempt_config_seq": {
+            "default": 0,
+            "description": "Highest per-incarnation `config_seq` actually observed by a completed build attempt (`ok`,\n`failed`, or up-to-date verification), allowing callers to verify causal completion of a\nsave even when definition hashes repeat or pre-save status reads were delayed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "attempt_definition_hash": {
             "description": "The effective definition hash targeted by the most recent completed build attempt\n(or the last committed build when no attempt hash was recorded and status is `ok`).",
             "type": [
@@ -1896,6 +1903,13 @@
               "string",
               "null"
             ]
+          },
+          "built_config_seq": {
+            "default": 0,
+            "description": "Highest per-incarnation `config_seq` satisfied by a committed or verified up-to-date `ok`\nbuild whose effective definition matched the saved definition (not advanced while a\ntiering dry-run hold applies an older split).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "built_definition_hash": {
             "description": "The definition hash of the last committed build (null when never built).",
@@ -2168,6 +2182,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "attempt_config_seq": {
+            "default": 0,
+            "description": "Highest per-incarnation `config_seq` actually observed by a completed build attempt (`ok`,\n`failed`, or up-to-date verification), allowing callers to verify causal completion of a\nsave even when definition hashes repeat or pre-save status reads were delayed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "attempt_definition_hash": {
             "description": "The effective definition hash targeted by the most recent completed build attempt\n(or the last committed build when no attempt hash was recorded and status is `ok`).",
             "type": [
@@ -2198,6 +2219,13 @@
               "string",
               "null"
             ]
+          },
+          "built_config_seq": {
+            "default": 0,
+            "description": "Highest per-incarnation `config_seq` satisfied by a committed or verified up-to-date `ok`\nbuild whose effective definition matched the saved definition (not advanced while a\ntiering dry-run hold applies an older split).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "built_definition_hash": {
             "description": "The definition hash of the last committed build (null when never built).",
@@ -4753,6 +4781,13 @@
               "type": "string"
             },
             "description": "For each bundle in `builds`, the definition hash produced by this write so callers can\nbind follow tracking to this write's definition rather than a later superseding edit.",
+            "type": "object"
+          },
+          "build_revisions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "For each bundle in `builds`, a restart-safe causal revision (`<incarnation>:<config_seq>`)\nbumped atomically in this write's SQLite transaction so callers can verify a build outcome\nobserved this save rather than a prior attempt of a reusable definition hash.",
             "type": "object"
           },
           "builds": {

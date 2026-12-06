@@ -102,6 +102,25 @@ pub struct BuildState {
     pub served_request_id: u64,
     /// Bounded recent terminal outcomes of explicit `Build now` attempts for this incarnation.
     pub request_outcomes: Vec<BuildRequestOutcome>,
+    /// Monotonic per-incarnation revision bumped atomically in SQLite whenever a configuration
+    /// save changes this bundle's compiler view (`Spec::of`). Survives restarts and retention.
+    pub config_seq: u64,
+    /// Highest `config_seq` actually observed when reading this bundle's model in `BuildJob::setup`
+    /// for a completed build attempt (`ok`, `failed`, or up-to-date verification).
+    pub attempt_config_seq: u64,
+    /// Highest `config_seq` durably satisfied by a committed or verified up-to-date `status = "ok"`
+    /// build whose effective definition matched the saved originating definition (not bumped while
+    /// a tiering dry-run hold builds an older split).
+    pub built_config_seq: u64,
+}
+
+/// Follow-up work discovered inside a completed build attempt's transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttemptPending {
+    /// Newer explicit `Build now` requests arrived during this attempt.
+    pub more_requests: bool,
+    /// A newer configuration save (`config_seq`) committed after the snapshot this attempt read.
+    pub unseen_config: bool,
 }
 
 /// True when `st` is durably owned by a live `bundles.incarnation`.
@@ -355,20 +374,60 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     Ok(Some((inc, seq)))
 }
 
+/// Durably bumps this live bundle incarnation's monotonic `config_seq` inside a configuration
+/// save transaction, returning `(incarnation, config_seq)` so the write's `Effects` can carry
+/// causal proof (`<incarnation>:<config_seq>`) that survives restarts, retention, and reusable
+/// definition hashes.
+///
+/// When taking over a stale or absent `bundle_builds` row for a new incarnation, also clears any
+/// unretired shard bookkeeping (`bundle_shards`, `bundle_ip_shards`) in the same transaction.
+pub fn record_config_change(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<Option<(i64, u64)>> {
+    let Some(inc) = incarnation(tx, bundle)? else {
+        return Ok(None);
+    };
+    let existing = build_state(tx, bundle)?;
+    let is_new_row = existing.is_none();
+    let mut st = existing.unwrap_or_default();
+    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
+    st.config_seq = st.config_seq.saturating_add(1);
+    let seq = st.config_seq;
+    let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+    if reset || is_new_row {
+        tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
+        tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [bundle])?;
+    }
+    if reset {
+        tx.execute(
+            "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json)
+             VALUES (?1, '{}', '', NULL, NULL, 'never', NULL, NULL, NULL, ?2)
+             ON CONFLICT(bundle_id) DO UPDATE SET feed_runs_json = '{}', definition_hash = '', head_id = NULL,
+                 built_at = NULL, status = 'never', error = NULL, failed_at = NULL, stats_json = NULL, state_json = ?2",
+            params![bundle, state_s],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO bundle_builds(bundle_id, status, state_json) VALUES (?1, 'never', ?2)
+             ON CONFLICT(bundle_id) DO UPDATE SET state_json = ?2",
+            params![bundle, state_s],
+        )?;
+    }
+    Ok(Some((inc, seq)))
+}
+
 /// Records a failed build: the previous version stays (bundles.md §2; core.md §9
 /// `bundle_build_failed`).
 pub fn record_failure(tx: &Transaction<'_>, bundle: &str, error: &str, now: &str) -> rusqlite::Result<()> {
-    let _ = record_failure_attempt(tx, bundle, error, now, None, None, None, None, None)?;
+    let _ = record_failure_attempt(tx, bundle, error, now, None, None, None, None, None, None)?;
     Ok(())
 }
 
 /// Records a failed build attempt together with its durable attempt count, effective and saved
-/// definition hashes, and explicit `Build now` request outcomes.
+/// definition hashes, observed `config_seq`, and explicit `Build now` request outcomes.
 ///
 /// Returns `Ok(None)` without mutating `bundle_builds` when `expected_incarnation` does not
 /// match the bundle's live incarnation (a stale in-flight failure after delete or recreate).
-/// Otherwise returns `Ok(Some(has_more_pending))` where `has_more_pending` is true if newer
-/// explicit `Build now` requests arrived during this attempt.
+/// Otherwise returns `Ok(Some(pending))` describing newer `Build now` requests or config saves
+/// that arrived after the snapshot this attempt read.
 #[expect(
     clippy::too_many_arguments,
     reason = "single transaction write combining attempt metadata and request outcomes"
@@ -381,9 +440,10 @@ pub fn record_failure_attempt(
     expected_incarnation: Option<i64>,
     definition_hash: Option<String>,
     saved_definition_hash: Option<String>,
+    observed_config_seq: Option<u64>,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
-) -> rusqlite::Result<Option<bool>> {
+) -> rusqlite::Result<Option<AttemptPending>> {
     let current_inc = incarnation(tx, bundle)?;
     if let Some(expected) = expected_incarnation
         && current_inc != Some(expected)
@@ -397,10 +457,18 @@ pub fn record_failure_attempt(
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = definition_hash;
     st.attempt_saved_definition_hash = saved_definition_hash;
+    if let Some(seq) = observed_config_seq {
+        st.attempt_config_seq = st.attempt_config_seq.max(seq);
+    }
     if let (Some(inc), Some(target_seq)) = (current_inc, target_request_seq) {
         apply_request_outcome(&mut st, inc, target_seq, "failed", duration_ms);
     }
-    let has_more_pending = current_inc.is_some() && st.next_request_id > st.served_request_id;
+    let pending = AttemptPending {
+        more_requests: current_inc.is_some() && st.next_request_id > st.served_request_id,
+        unseen_config: current_inc.is_some()
+            && observed_config_seq.is_some()
+            && st.config_seq > st.attempt_config_seq,
+    };
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     if reset || is_new_row {
         tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [bundle])?;
@@ -421,21 +489,26 @@ pub fn record_failure_attempt(
             params![bundle, error, now, state_s],
         )?;
     }
-    Ok(Some(has_more_pending))
+    Ok(Some(pending))
 }
 
 /// Records an up-to-date check attempt durably in `state_json` for the live incarnation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single transaction write combining up-to-date causal progress and request outcomes"
+)]
 pub fn record_up_to_date(
     tx: &Transaction<'_>,
     bundle: &str,
     expected_incarnation: i64,
     definition_hash: &str,
     saved_definition_hash: &str,
+    observed_config_seq: u64,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<AttemptPending> {
     if incarnation(tx, bundle)? != Some(expected_incarnation) {
-        return Ok(());
+        return Ok(AttemptPending::default());
     }
     let existing = build_state(tx, bundle)?;
     let existed = existing.is_some();
@@ -444,15 +517,23 @@ pub fn record_up_to_date(
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = Some(definition_hash.to_string());
     st.attempt_saved_definition_hash = Some(saved_definition_hash.to_string());
+    st.attempt_config_seq = st.attempt_config_seq.max(observed_config_seq);
+    if definition_hash == saved_definition_hash {
+        st.built_config_seq = st.built_config_seq.max(observed_config_seq);
+    }
     if let Some(target_seq) = target_request_seq {
         apply_request_outcome(&mut st, expected_incarnation, target_seq, "ok", duration_ms);
     }
+    let pending = AttemptPending {
+        more_requests: st.next_request_id > st.served_request_id,
+        unseen_config: st.config_seq > st.attempt_config_seq,
+    };
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
     tx.execute(
         "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
         params![bundle, state_s],
     )?;
-    Ok(())
+    Ok(pending)
 }
 
 /// Every live bundle's incarnation in a single query.
@@ -839,9 +920,10 @@ mod tests {
         conn.execute("INSERT INTO bundles(id, incarnation) VALUES ('b', 100)", [])
             .unwrap();
 
-        // Coalesced requests [1..=2] fail in attempt 1 while seq 3 arrives mid-flight (`has_more_pending = true`);
+        // Coalesced requests [1..=2] fail in attempt 1 while seq 3 arrives mid-flight (`more_requests = true`);
         // separate request [3..=3] then succeeds in attempt 2.
         let tx = conn.transaction().unwrap();
+        assert_eq!(record_config_change(&tx, "b").unwrap(), Some((100, 1)));
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 1)));
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 2)));
         assert_eq!(accept_build_request(&tx, "b").unwrap(), Some((100, 3)));
@@ -854,14 +936,47 @@ mod tests {
                 Some(100),
                 Some("eff1".into()),
                 Some("saved1".into()),
+                Some(1),
                 Some(2),
                 Some(1234),
             )
             .unwrap(),
-            Some(true),
+            Some(AttemptPending {
+                more_requests: true,
+                unseen_config: false,
+            }),
             "seq 3 arrived after attempt 1's watermark"
         );
-        record_up_to_date(&tx, "b", 100, "eff1", "saved1", Some(3), Some(567)).unwrap();
+        // Up-to-date while a tier hold is active (`eff1 != saved1`): advances attempt_config_seq
+        // without falsely advancing built_config_seq.
+        assert_eq!(
+            record_up_to_date(&tx, "b", 100, "eff1", "saved1", 1, Some(3), Some(567)).unwrap(),
+            AttemptPending {
+                more_requests: false,
+                unseen_config: false,
+            }
+        );
+        // A newer save (`config_seq = 2`) arrives while an older snapshot (`observed = 1`) finishes:
+        // unseen_config reports true and built_config_seq stays at 1 until seq 2 is observed.
+        assert_eq!(record_config_change(&tx, "b").unwrap(), Some((100, 2)));
+        assert_eq!(
+            record_up_to_date(&tx, "b", 100, "saved1", "saved1", 1, None, Some(10)).unwrap(),
+            AttemptPending {
+                more_requests: false,
+                unseen_config: true,
+            }
+        );
+        let mid = build_state(&tx, "b").unwrap().unwrap();
+        assert_eq!(mid.config_seq, 2);
+        assert_eq!(mid.attempt_config_seq, 1);
+        assert_eq!(mid.built_config_seq, 1);
+        assert_eq!(
+            record_up_to_date(&tx, "b", 100, "saved2", "saved2", 2, None, Some(20)).unwrap(),
+            AttemptPending {
+                more_requests: false,
+                unseen_config: false,
+            }
+        );
         // Seed old incarnation shard bookkeeping to verify atomic takeover cleanup.
         tx.execute(
             "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b', 'hot', 0, 42)",
@@ -876,6 +991,9 @@ mod tests {
         tx.commit().unwrap();
 
         let st = build_state(&conn, "b").unwrap().unwrap();
+        assert_eq!(st.config_seq, 2);
+        assert_eq!(st.attempt_config_seq, 2);
+        assert_eq!(st.built_config_seq, 2);
         assert_eq!(st.next_request_id, 3);
         assert_eq!(st.served_request_id, 3);
         assert_eq!(st.request_outcomes.len(), 2);
@@ -930,6 +1048,7 @@ mod tests {
                 Some(100),
                 Some("eff1".into()),
                 Some("saved1".into()),
+                Some(2),
                 Some(2),
                 Some(999),
             )

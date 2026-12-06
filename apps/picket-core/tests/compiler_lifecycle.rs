@@ -1172,9 +1172,10 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
         .unwrap();
     assert!(create.status().is_success(), "{}", create.text().await.unwrap());
 
-    // Confirm `retire` has NOT run yet (inc1's shards are still in SQLite), yet `GET /status`
-    // hides them and `POST /bundles/b/build` atomically resets them instead of stamping `inc2` on them.
-    let shards_before_accept: (i64, i64) = c
+    // Confirm `POST /bundles` (recreate) atomically resets stale `inc1` shards and state to
+    // `inc2` before `retire` runs, and `POST /bundles/b/build` preserves that clean `never` state
+    // instead of stamping `inc2` onto `inc1`'s head or shards.
+    let shards_after_create: (i64, i64) = c
         .state
         .db
         .read(|db| {
@@ -1193,9 +1194,10 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
         })
         .await
         .unwrap();
-    assert!(
-        shards_before_accept.0 > 0 && shards_before_accept.1 > 0,
-        "old shards still present before replacement Build now: {shards_before_accept:?}"
+    assert_eq!(
+        shards_after_create,
+        (0, 0),
+        "recreating bundle must atomically clear old incarnation shards: {shards_after_create:?}"
     );
     let req_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
     assert_eq!(req_resp.status(), reqwest::StatusCode::ACCEPTED);
@@ -1312,7 +1314,7 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
         create_ref.text().await.unwrap()
     );
 
-    let shards_before_headless_commit: (i64, i64) = c
+    let shards_after_headless_recreate: (i64, i64) = c
         .state
         .db
         .read(|db| {
@@ -1331,10 +1333,32 @@ async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
         })
         .await
         .unwrap();
-    assert!(
-        shards_before_headless_commit.0 > 0 && shards_before_headless_commit.1 > 0,
-        "coalesced delete+recreate skipped retire, leaving old shards before headless commit: {shards_before_headless_commit:?}"
+    assert_eq!(
+        shards_after_headless_recreate,
+        (0, 0),
+        "recreating as headless reference must already clear old shards atomically"
     );
+    // Also seed leftover domain/IP shard rows before headless commit (e.g. purpose change or
+    // legacy state) to prove headless commit itself still deletes both tables atomically.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
+                    overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes)
+                 VALUES ('b', 'hot', 0, 0, 0, 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0, 0, 0)",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, base_seq, seq, overlay_bytes,
+                    created_at, runs, mem_bytes, overlay_entries, deltas)
+                 VALUES ('b', 'v4/10', 'deadbeef', 1, 1, 0, '2026-12-01T00:00:00Z', 1, 1, 0, 0)",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
 
     resume_watch.send(()).unwrap();
     assert_eq!(
@@ -1607,6 +1631,39 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
                 "b-rollback" | "b-pruned" | "b-missing" | "b-rec-allow" | "b-rec-browser"
             ) {
                 let old_inc = picket_core::compiler::store::incarnation(&conn, id).unwrap();
+                // Snapshot pre-delete `bundle_builds` row so we can restore the exact `c3df720`
+                // offline state (in `c3df720`, `Op::Delete` / `Op::Create` did not touch `bundle_builds`).
+                struct PreBuildRow {
+                    feed_runs_json: String,
+                    definition_hash: String,
+                    head_id: Option<String>,
+                    built_at: Option<String>,
+                    status: String,
+                    error: Option<String>,
+                    failed_at: Option<String>,
+                    stats_json: Option<String>,
+                    state_json: Option<String>,
+                }
+                let pre_row = conn
+                    .query_row(
+                        "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json
+                         FROM bundle_builds WHERE bundle_id = ?1",
+                        [id],
+                        |r| {
+                            Ok(PreBuildRow {
+                                feed_runs_json: r.get(0)?,
+                                definition_hash: r.get(1)?,
+                                head_id: r.get(2)?,
+                                built_at: r.get(3)?,
+                                status: r.get(4)?,
+                                error: r.get(5)?,
+                                failed_at: r.get(6)?,
+                                stats_json: r.get(7)?,
+                                state_json: r.get(8)?,
+                            })
+                        },
+                    )
+                    .unwrap();
                 let tx = conn.transaction().unwrap();
                 picket_core::config::change::apply(
                     &tx,
@@ -1631,10 +1688,25 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
                     old_inc,
                     picket_core::compiler::store::incarnation(&conn, id).unwrap()
                 );
-                // Re-strip `$.incarnation` to simulate actual `c3df720` delete/recreate (which did not seal).
+                // Restore the exact unowned `c3df720` `bundle_builds` row (no `incarnation` or `config_seq`).
                 conn.execute(
-                    "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = ?1",
-                    [id],
+                    "UPDATE bundle_builds
+                     SET feed_runs_json = ?2, definition_hash = ?3, head_id = ?4, built_at = ?5,
+                         status = ?6, error = ?7, failed_at = ?8, stats_json = ?9,
+                         state_json = json_remove(?10, '$.incarnation', '$.config_seq', '$.attempt_config_seq', '$.built_config_seq')
+                     WHERE bundle_id = ?1",
+                    rusqlite::params![
+                        id,
+                        pre_row.feed_runs_json,
+                        pre_row.definition_hash,
+                        pre_row.head_id,
+                        pre_row.built_at,
+                        pre_row.status,
+                        pre_row.error,
+                        pre_row.failed_at,
+                        pre_row.stats_json,
+                        pre_row.state_json,
+                    ],
                 )
                 .unwrap();
             }
@@ -2514,6 +2586,323 @@ async fn retry_retains_owned_compaction_across_queued_rerank_setup_failure_and_r
     let (_, st_new) = get(&c, "/bundles/b-comp/status").await;
     assert_eq!(st_new["status"], "ok");
     assert_eq!(st_new["attempt"].as_u64(), Some(1));
+}
+
+/// Verifies durable per-incarnation causal `build_revisions` (`<incarnation>:<config_seq>`) and
+/// status watermarks (`attempt_config_seq`, `built_config_seq`) across:
+/// - resaving a previously failed or succeeded cold-tier definition (reusable definition hash);
+/// - tiering dry-run hold (held attempts advance `attempt_config_seq` without advancing
+///   `built_config_seq` until the proposed split actually releases and commits);
+/// - mid-flight `A -> B -> A` bounce while an older build of `A` is paused before commit;
+/// - core restart recovering an unseen `config_seq` even when `definition_hash` already matched;
+/// - `POST /config/impact` previews rolling back without bumping `config_seq`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn causal_build_revisions_survive_repeated_cold_definitions_inflight_and_restart() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||ads.example^\n||tracker.example^\n").await;
+    idle(&c).await;
+
+    let mut events = c.state.compiler.events();
+
+    // 1. Create hot bundle (`config_seq = 1`) and verify initial build satisfies seq 1.
+    let create = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-causal", "name": "Causal", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(create.status().is_success());
+    let create_body: serde_json::Value = create.json().await.unwrap();
+    let hash_hot = create_body["effects"]["build_definitions"]["b-causal"]
+        .as_str()
+        .expect("hot def hash")
+        .to_string();
+    let rev1 = create_body["effects"]["build_revisions"]["b-causal"]
+        .as_str()
+        .expect("rev1")
+        .to_string();
+    let (inc, seq1) = rev1.split_once(':').expect("inc:seq");
+    let inc = inc.to_string();
+    assert_eq!(seq1, "1", "{create_body}");
+
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::Built { head: Some(_), .. }
+    ));
+    idle(&c).await;
+    let (_, st1) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st1["status"], "ok", "{st1}");
+    assert_eq!(st1["incarnation"].as_str(), Some(inc.as_str()), "{st1}");
+    assert_eq!(st1["attempt"].as_u64(), Some(1), "{st1}");
+    assert_eq!(st1["attempt_config_seq"].as_u64(), Some(1), "{st1}");
+    assert_eq!(st1["built_config_seq"].as_u64(), Some(1), "{st1}");
+    assert_eq!(st1["built_definition_hash"].as_str(), Some(hash_hot.as_str()));
+
+    // Preview (`POST /config/impact`) must roll back without bumping `config_seq` or returning `build_revisions`.
+    let preview = ui(&c, Method::POST, "/config/impact")
+        .json(&json!({
+            "kind": "bundle",
+            "op": "put",
+            "id": "b-causal",
+            "body": {"id": "b-causal", "name": "Causal", "feeds": [{"feed": "f", "tier": "cold"}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(preview.status().is_success());
+    let preview_body: serde_json::Value = preview.json().await.unwrap();
+    assert!(
+        preview_body["effects"].get("build_revisions").is_none(),
+        "preview must not mint build_revisions: {preview_body}"
+    );
+
+    // 2. Save cold-tier definition (`config_seq = 2`) with dry-runs paused and injected failure:
+    //    records failed attempt with `attempt_config_seq = 2` while `built_config_seq` stays `1`.
+    c.state.compiler.set_dry_runs_paused(true);
+    c.state.compiler.fail_next_build("b-causal", "cold tier fail");
+    let cold_body = json!({"id": "b-causal", "name": "Causal", "feeds": [{"feed": "f", "tier": "cold"}]});
+    let put_cold1 = ui(&c, Method::PUT, "/bundles/b-causal")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(put_cold1.status().is_success());
+    let cold1_out: serde_json::Value = put_cold1.json().await.unwrap();
+    let hash_cold = cold1_out["effects"]["build_definitions"]["b-causal"]
+        .as_str()
+        .expect("cold def hash")
+        .to_string();
+    assert_ne!(hash_cold, hash_hot);
+    assert_eq!(
+        cold1_out["effects"]["build_revisions"]["b-causal"].as_str(),
+        Some(format!("{inc}:2").as_str()),
+        "{cold1_out}"
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+    let (_, st2) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st2["status"], "failed", "{st2}");
+    assert_eq!(st2["attempt"].as_u64(), Some(2), "{st2}");
+    assert_eq!(
+        st2["attempt_saved_definition_hash"].as_str(),
+        Some(hash_cold.as_str()),
+        "{st2}"
+    );
+    assert_eq!(st2["attempt_config_seq"].as_u64(), Some(2), "{st2}");
+    assert_eq!(st2["built_config_seq"].as_u64(), Some(1), "{st2}");
+
+    // 3. Edit back to hot (`config_seq = 3`): builds ok (`built_config_seq = 3`).
+    let hot_body = json!({"id": "b-causal", "name": "Causal", "feeds": [{"feed": "f"}]});
+    let put_hot = ui(&c, Method::PUT, "/bundles/b-causal")
+        .json(&hot_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(put_hot.status().is_success());
+    let hot_out: serde_json::Value = put_hot.json().await.unwrap();
+    assert_eq!(
+        hot_out["effects"]["build_revisions"]["b-causal"].as_str(),
+        Some(format!("{inc}:3").as_str()),
+        "{hot_out}"
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st3) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st3["status"], "ok", "{st3}");
+    assert_eq!(st3["attempt_config_seq"].as_u64(), Some(3), "{st3}");
+    assert_eq!(st3["built_config_seq"].as_u64(), Some(3), "{st3}");
+
+    // 4. Resave the SAME reusable cold-tier definition (`config_seq = 4`) while dry-runs are paused:
+    //    held check advances `attempt_config_seq = 4`, but `built_config_seq` MUST stay `3` until
+    //    the dry run releases and the actual cold split commits!
+    let put_cold2 = ui(&c, Method::PUT, "/bundles/b-causal")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(put_cold2.status().is_success());
+    let cold2_out: serde_json::Value = put_cold2.json().await.unwrap();
+    assert_eq!(
+        cold2_out["effects"]["build_definitions"]["b-causal"].as_str(),
+        Some(hash_cold.as_str()),
+        "reusable cold hash matches previous save: {cold2_out}"
+    );
+    assert_eq!(
+        cold2_out["effects"]["build_revisions"]["b-causal"].as_str(),
+        Some(format!("{inc}:4").as_str()),
+        "{cold2_out}"
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::UpToDate { .. }
+    ));
+    idle(&c).await;
+    let (_, st4_held) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st4_held["status"], "ok", "{st4_held}");
+    assert_eq!(st4_held["attempt_config_seq"].as_u64(), Some(4), "{st4_held}");
+    assert_eq!(
+        st4_held["built_config_seq"].as_u64(),
+        Some(3),
+        "held split must not advance built_config_seq to 4: {st4_held}"
+    );
+    assert_eq!(
+        st4_held["built_definition_hash"].as_str(),
+        Some(hash_hot.as_str()),
+        "{st4_held}"
+    );
+
+    // Unpause dry runs: the dry run releases cold split and commits `built_config_seq = 4`.
+    c.state.compiler.set_dry_runs_paused(false);
+    picket_core::compiler::tier::submit_dry_runs(&picket_core::compiler::BuildCx::of(&c.state)).await;
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st4_done) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st4_done["status"], "ok", "{st4_done}");
+    assert_eq!(
+        st4_done["built_definition_hash"].as_str(),
+        Some(hash_cold.as_str()),
+        "{st4_done}"
+    );
+    assert_eq!(st4_done["attempt_config_seq"].as_u64(), Some(4), "{st4_done}");
+    assert_eq!(st4_done["built_config_seq"].as_u64(), Some(4), "{st4_done}");
+
+    // 5. Mid-flight `A -> B -> A` bounce while an older build of `A` (`observed_config_seq = 4`)
+    //    is paused right before commit: committing the older build must keep `built_config_seq = 4`
+    //    and immediately schedule a follow-up build that advances `built_config_seq` to `6`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    c.state.compiler.pause_next_commit(Box::pin(async move {
+        entered_tx.send(()).ok();
+        release_rx.await.ok();
+    }));
+    request_bundle(&c, "b-causal", "inflight check", true);
+    tokio::time::timeout(common::wait::LIMIT, entered_rx)
+        .await
+        .expect("build entered commit pause")
+        .unwrap();
+
+    let put_b = ui(&c, Method::PUT, "/bundles/b-causal")
+        .json(&hot_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(put_b.status().is_success());
+    let b_out: serde_json::Value = put_b.json().await.unwrap();
+    assert_eq!(
+        b_out["effects"]["build_revisions"]["b-causal"].as_str(),
+        Some(format!("{inc}:5").as_str())
+    );
+    let put_a_again = ui(&c, Method::PUT, "/bundles/b-causal")
+        .json(&cold_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(put_a_again.status().is_success());
+    let a_again_out: serde_json::Value = put_a_again.json().await.unwrap();
+    assert_eq!(
+        a_again_out["effects"]["build_revisions"]["b-causal"].as_str(),
+        Some(format!("{inc}:6").as_str()),
+        "{a_again_out}"
+    );
+
+    release_tx.send(()).unwrap();
+    // First the paused older build commits (observing seq 4), then unseen_config triggers the
+    // follow-up verification observing seq 6.
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::Built { .. }
+    ));
+    assert!(matches!(
+        next_build(&c, &mut events, "b-causal").await,
+        BuildEvent::UpToDate { .. } | BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st6) = get(&c, "/bundles/b-causal/status").await;
+    assert_eq!(st6["status"], "ok", "{st6}");
+    assert_eq!(st6["built_definition_hash"].as_str(), Some(hash_cold.as_str()));
+    assert_eq!(st6["attempt_config_seq"].as_u64(), Some(6), "{st6}");
+    assert_eq!(st6["built_config_seq"].as_u64(), Some(6), "{st6}");
+
+    // 6. Restart durability: an unseen `config_seq = 8` (from `cold -> hot -> cold` saved right
+    //    before shutdown / offline) is recovered by `derive_pending_inner` on startup even though
+    //    `definition_hash` already equals `hash_cold` and `status == "ok"`.
+    let attempt_before_restart = st6["attempt"].as_u64().unwrap();
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    {
+        let mut conn = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+        let tx = conn.transaction().unwrap();
+        let out_hot = picket_core::config::change::apply(
+            &tx,
+            picket_core::config::model::EntityKind::Bundle,
+            picket_core::config::change::Op::Update("b-causal".into(), hot_body),
+            &picket_core::config::change::Actor::cli(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out_hot.build_revisions.get("b-causal").map(String::as_str),
+            Some(format!("{inc}:7").as_str())
+        );
+        tx.commit().unwrap();
+        let tx = conn.transaction().unwrap();
+        let out_cold = picket_core::config::change::apply(
+            &tx,
+            picket_core::config::model::EntityKind::Bundle,
+            picket_core::config::change::Op::Update("b-causal".into(), cold_body),
+            &picket_core::config::change::Actor::cli(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            out_cold.build_revisions.get("b-causal").map(String::as_str),
+            Some(format!("{inc}:8").as_str())
+        );
+        tx.commit().unwrap();
+        // Verify pre-restart state still sits at seq 6 while durable config_seq is 8.
+        let pre = picket_core::compiler::store::build_state(&conn, "b-causal")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre.config_seq, 8);
+        assert_eq!(pre.attempt_config_seq, 6);
+        assert_eq!(pre.built_config_seq, 6);
+    }
+
+    let c2 = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    settled(&c2).await;
+    idle(&c2).await;
+    let (_, st8) = get(&c2, "/bundles/b-causal/status").await;
+    assert_eq!(st8["status"], "ok", "{st8}");
+    assert_eq!(st8["built_definition_hash"].as_str(), Some(hash_cold.as_str()));
+    assert!(
+        st8["attempt"].as_u64().unwrap_or(0) > attempt_before_restart,
+        "restart must run verification attempt for unseen config_seq=8: {st8}"
+    );
+    assert_eq!(st8["attempt_config_seq"].as_u64(), Some(8), "{st8}");
+    assert_eq!(st8["built_config_seq"].as_u64(), Some(8), "{st8}");
 }
 
 fn request_bundle(c: &Core, bundle: &str, reason: &str, force: bool) {

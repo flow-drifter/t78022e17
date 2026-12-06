@@ -198,6 +198,8 @@ pub struct Ctx {
     pub spec: Spec,
     /// Saved originating definition hash (`Spec::of`) before any tiering dry-run hold.
     pub saved_def_hash: String,
+    /// Per-incarnation `config_seq` atomically snapshotted alongside the saved model in `setup()`.
+    pub observed_config_seq: u64,
     pub runs: Runs,
     /// Keeps the member feeds readable at `runs` until the build ends.
     pub pin: crate::entries::Pin,
@@ -325,6 +327,8 @@ pub struct BuildJob {
     attempt_def_hash: Option<String>,
     /// The saved originating definition hash (`Spec::of`) that triggered this build attempt.
     attempt_saved_def_hash: Option<String>,
+    /// Per-incarnation `config_seq` atomically snapshotted alongside the saved model in `setup()`.
+    attempt_config_seq: Option<u64>,
     /// Highest accepted `Build now` sequence watermark snapshotted from SQLite at setup when
     /// unserved explicit requests existed for this incarnation.
     attempt_target_seq: Option<u64>,
@@ -351,6 +355,7 @@ impl BuildJob {
             attempt_incarnation: None,
             attempt_def_hash: None,
             attempt_saved_def_hash: None,
+            attempt_config_seq: None,
             attempt_target_seq: None,
             attempt_request: None,
             attempt_retry_work: super::RetryWork::default(),
@@ -583,26 +588,55 @@ impl BuildJob {
         }
         #[cfg(feature = "testkit")]
         if let Some(msg) = self.cx.compiler.take_injected_panic(&self.bundle) {
-            let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
+            let (eff, saved, observed_seq) =
+                super::commit::current_hashes_and_seq(&self.cx, &self.bundle, incarnation).await;
             self.attempt_def_hash = eff;
             self.attempt_saved_def_hash = saved;
+            self.attempt_config_seq = observed_seq;
             panic!("{msg}");
         }
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
-            let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
+            let (eff, saved, observed_seq) =
+                super::commit::current_hashes_and_seq(&self.cx, &self.bundle, incarnation).await;
             self.attempt_def_hash = eff;
             self.attempt_saved_def_hash = saved;
+            self.attempt_config_seq = observed_seq;
             anyhow::bail!(error);
         }
-        let model = self.cx.config.model().await?;
-        let Some(def) = model.bundles.get(&self.bundle).cloned() else {
-            // Deleted: its rows go (versions age out with retention).
+        // Read the saved model and this incarnation's durable `config_seq` together in one
+        // consistent SQLite snapshot so `observed_config_seq` strictly reflects the exact saved
+        // definition this build compiles.
+        let b_model = self.bundle.clone();
+        let loaded = self
+            .cx
+            .db
+            .read(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let Some(now_inc) = store::incarnation(&tx, &b_model)? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                if now_inc != incarnation {
+                    return Ok(None);
+                }
+                let model = crate::config::store::load_model(&tx)?;
+                let Some(def) = model.bundles.get(&b_model).cloned() else {
+                    return Ok(None);
+                };
+                let saved_spec = Spec::of(&def, &model);
+                let observed_config_seq = store::build_state(&tx, &b_model)?
+                    .filter(|st| store::row_matches_incarnation(st, Some(incarnation)))
+                    .map_or(0, |st| st.config_seq);
+                Ok(Some((saved_spec, observed_config_seq)))
+            })
+            .await?;
+        let Some((saved_spec, observed_config_seq)) = loaded else {
+            // Deleted or recreated since setup began: retire only our old incarnation.
             super::retire_incarnation(&self.cx, &self.bundle, Some(incarnation)).await?;
             return Ok(None);
         };
-        let saved_spec = Spec::of(&def, &model);
         let saved_def_hash = saved_spec.def_hash.clone();
         self.attempt_saved_def_hash = Some(saved_def_hash.clone());
+        self.attempt_config_seq = Some(observed_config_seq);
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
         // Tiering): meanwhile the build applies the split the bundle's builds last applied.
         let spec = super::tier::effective_spec(&self.cx, saved_spec).await?;
@@ -745,30 +779,57 @@ impl BuildJob {
                 .started
                 .map(|s| picket_api::duration::as_millis_u64(s.elapsed()));
             let lock = Arc::clone(&self.cx.lock);
-            if let Err(e) = self
+            let pending = match self
                 .cx
                 .db
                 .write(move |c| {
                     let _held = &lock;
                     let tx = c.transaction()?;
-                    store::record_up_to_date(
+                    let pending = store::record_up_to_date(
                         &tx,
                         &b,
                         incarnation,
                         &def_hash,
                         &saved_hash,
+                        observed_config_seq,
                         target_seq,
                         duration_ms,
                     )?;
                     tx.commit()?;
-                    Ok::<_, anyhow::Error>(())
+                    Ok::<_, anyhow::Error>(pending)
                 })
                 .await
             {
-                tracing::warn!(
-                    bundle = %self.bundle,
-                    error = %format!("{e:#}"),
-                    "cannot record up-to-date build attempt"
+                Ok(pending) => pending,
+                Err(e) => {
+                    tracing::warn!(
+                        bundle = %self.bundle,
+                        error = %format!("{e:#}"),
+                        "cannot record up-to-date build attempt"
+                    );
+                    store::AttemptPending::default()
+                }
+            };
+            if pending.more_requests {
+                self.cx.compiler.request(
+                    &self.cx,
+                    &self.bundle,
+                    Request {
+                        reasons: ["build now (UI)".to_string()].into(),
+                        force: true,
+                        ..Request::default()
+                    },
+                    crate::scheduler::Priority::P0,
+                );
+            } else if pending.unseen_config {
+                self.cx.compiler.request(
+                    &self.cx,
+                    &self.bundle,
+                    Request {
+                        reasons: ["definition changed during the build".to_string()].into(),
+                        ..Request::default()
+                    },
+                    crate::scheduler::Priority::P0,
                 );
             }
             self.cx.compiler.announce(super::BuildEvent::UpToDate {
@@ -842,6 +903,7 @@ impl BuildJob {
             wide_pass: Some(WidePass::new(purpose)),
             spec,
             saved_def_hash,
+            observed_config_seq,
             runs,
             pin,
             old_runs,
@@ -2129,6 +2191,7 @@ impl HeavyJob for BuildJob {
                     self.ctx = None;
                     self.attempt_def_hash = None;
                     self.attempt_saved_def_hash = None;
+                    self.attempt_config_seq = None;
                     self.attempt_target_seq = None;
                     let direct = self.attempt_request.take().unwrap_or_default();
                     let mut carry = std::mem::take(&mut self.attempt_retry_work);
@@ -2157,6 +2220,7 @@ impl HeavyJob for BuildJob {
                     let retiring = self.attempt_incarnation.take();
                     self.attempt_def_hash = None;
                     self.attempt_saved_def_hash = None;
+                    self.attempt_config_seq = None;
                     self.attempt_target_seq = None;
                     self.attempt_request = None;
                     self.attempt_retry_work = super::RetryWork::default();
@@ -2193,6 +2257,7 @@ impl HeavyJob for BuildJob {
                         attempt_inc,
                         self.attempt_def_hash.take(),
                         self.attempt_saved_def_hash.take(),
+                        self.attempt_config_seq.take(),
                         self.attempt_target_seq.take(),
                         duration_ms,
                         carry,

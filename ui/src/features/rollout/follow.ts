@@ -35,7 +35,13 @@ export interface Follow {
    */
   baseline?: Map<string, string | null>;
   /** What core said the save sets in motion (`Outcome.effects`), once its answer is in. */
-  effects?: { builds: string[]; build_definitions?: Record<string, string>; edges: string[]; none: boolean };
+  effects?: {
+    builds: string[];
+    build_definitions?: Record<string, string>;
+    build_revisions?: Record<string, string>;
+    edges: string[];
+    none: boolean;
+  };
   /** For a bundle change: the bundle's build status read just before the save. */
   bundle?: BundleBuildBaseline;
   /** True while a prestarted follow's write is still in flight (cleared by `followEffects`). */

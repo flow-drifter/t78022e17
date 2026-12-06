@@ -107,7 +107,11 @@ export function followBuildState(opts: {
   const { id, bundle, d, follow, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
   const unbuilt = feedsUnbuilt(bundle, d);
   const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+  const targetRev = parseBuildRequestId(follow?.effects?.build_revisions?.[id]);
   const failedSaveHash = d.attempt_saved_definition_hash ?? d.attempt_definition_hash;
+  const revSameInc = targetRev === null || !d.incarnation || d.incarnation === targetRev.inc;
+  const revAttempted = targetRev !== null && revSameInc && (d.attempt_config_seq ?? 0) >= targetRev.seq;
+  const revBuilt = targetRev !== null && revSameInc && (d.built_config_seq ?? 0) >= targetRev.seq;
 
   // A Build now request newer than (or without) a followed save governs the built stage while it
   // is in flight or failed for this target; once it succeeds (or fails/recovers for a different
@@ -125,6 +129,9 @@ export function followBuildState(opts: {
         // saved definition hash, the live incarnation changed, the request aged out of retention,
         // a newer build is running, or current status already succeeded (`ok`).
         if (targetDefHash !== null && failedSaveHash !== targetDefHash) {
+          break;
+        }
+        if (targetRev !== null && !revAttempted) {
           break;
         }
         if (build.ask.requestId) {
@@ -158,8 +165,10 @@ export function followBuildState(opts: {
   if (d.building) return { waiting: true, running: true };
 
   const read = readOrder(d);
-  // A status read sent before (or at) the pre-save baseline cannot report the new build's outcome.
-  if (baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
+  // Without a save-bound causal revision (`build_revisions`), a status read sent before (or at)
+  // the pre-save baseline cannot report the new build's outcome. With `build_revisions`, any
+  // pre-save read already fails the `attempt_config_seq` / `built_config_seq` floor.
+  if (targetRev === null && baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
     if (report?.phase === "start" && !reportOver(report, read, d.building)) return { waiting: true, running: true };
     return { waiting: true };
   }
@@ -187,7 +196,7 @@ export function followBuildState(opts: {
     // actual outcome from refreshed status so a late unrelated `end`/`failed` never overrides a
     // fresh success for our saved hash (or misattributes another build's failure).
     if (read > 0 && read <= report.seen) return { waiting: true };
-    if (report.outcome === "failed" && targetDefHash === null) {
+    if (report.outcome === "failed" && targetDefHash === null && targetRev === null) {
       // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
       // refreshed status already shows a fresh successful build.
       const freshLegacyOk =
@@ -217,6 +226,14 @@ export function followBuildState(opts: {
     (report?.phase === "start" && reportOver(report, read, d.building));
 
   if (d.status === "failed") {
+    if (targetRev !== null) {
+      // Durable causal proof from core's per-incarnation `config_seq`: only a failed attempt that
+      // observed at least this save's revision (and matches its saved definition hash when known)
+      // settles this follow, even when pre-save baselines were absent, delayed, or stale.
+      if (!revAttempted) return { waiting: true };
+      if (targetDefHash !== null && failedSaveHash !== targetDefHash) return { waiting: true };
+      return { waiting: false, failed: true };
+    }
     if (targetDefHash !== null) {
       // With a write-bound definition hash, attribute to `attempt_saved_definition_hash` when
       // present (falling back to `attempt_definition_hash` for older servers/mocks) and require
@@ -246,6 +263,12 @@ export function followBuildState(opts: {
   }
   if (d.status === "never" || !d.built_at) return { waiting: true };
   if (unbuilt || wrongBuiltDef || wrongAttemptDef || wrongSavedDef) return { waiting: true };
+  if (targetRev !== null) {
+    // Durable causal proof from core's `built_config_seq`: an older success of a reusable
+    // definition hash (or a held-tier build whose effective split didn't match the saved
+    // definition) has `built_config_seq < targetRev.seq` and never settles this follow.
+    return revBuilt ? { waiting: false } : { waiting: true };
+  }
 
   const samePreviousOk =
     !attemptAdvanced &&
@@ -306,16 +329,28 @@ export function BundleDelivery({
   }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
   const reset = track.followId !== followId;
   const settled = reset ? false : track.settled;
-  // Never adopt a first-build failure recorded before navigation (or a build already matching
-  // this write's own definition hash) as a pre-save baseline.
+  // Never adopt a first-build failure recorded before navigation (or an outcome causally proven
+  // to satisfy this write's own revision / definition hash) as a pre-save baseline.
   const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+  const targetRev = parseBuildRequestId(follow?.effects?.build_revisions?.[id]);
   const isOwnOutcomeWithoutBaseline =
-    targetDefHash !== null
-      ? d.status === "failed"
-        ? (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash
-        : d.attempt_definition_hash === targetDefHash &&
-          (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash)
-      : d.status === "failed" && !d.built_at && !d.head;
+    targetRev !== null
+      ? (!d.incarnation || d.incarnation === targetRev.inc) &&
+        (d.status === "failed"
+          ? (d.attempt_config_seq ?? 0) >= targetRev.seq &&
+            (targetDefHash === null || (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash)
+          : d.status === "ok" &&
+            (d.built_config_seq ?? 0) >= targetRev.seq &&
+            (targetDefHash === null ||
+              (d.built_definition_hash === targetDefHash &&
+                (d.attempt_definition_hash == null || d.attempt_definition_hash === targetDefHash) &&
+                (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash))))
+      : targetDefHash !== null
+        ? d.status === "failed"
+          ? (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash
+          : d.attempt_definition_hash === targetDefHash &&
+            (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash)
+        : d.status === "failed" && !d.built_at && !d.head;
   const fallbackBaseline = reset
     ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline
       ? (bundleBaseline(d) ?? null)

@@ -822,6 +822,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
         None,
         None,
         None,
+        None,
         RetryWork::default(),
     )
     .await;
@@ -838,6 +839,7 @@ pub(crate) async fn fail_attempt(
     expected_incarnation: Option<i64>,
     definition_hash: Option<String>,
     saved_definition_hash: Option<String>,
+    observed_config_seq: Option<u64>,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
     retry_work: RetryWork,
@@ -862,7 +864,7 @@ pub(crate) async fn fail_attempt(
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
             let tx = c.transaction()?;
-            let Some(has_more_pending) = store::record_failure_attempt(
+            let Some(pending) = store::record_failure_attempt(
                 &tx,
                 &b,
                 &msg,
@@ -870,6 +872,7 @@ pub(crate) async fn fail_attempt(
                 expected_incarnation,
                 def_hash_for_db,
                 saved_definition_hash,
+                observed_config_seq,
                 target_request_seq,
                 duration_ms,
             )?
@@ -891,11 +894,11 @@ pub(crate) async fn fail_attempt(
             alerts.raise_in(&tx, &spec, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok(Some((ch, has_more_pending)))
+            Ok(Some((ch, pending)))
         })
         .await;
     cx.keys.end_build(bundle);
-    let mut has_more_pending = false;
+    let mut pending = store::AttemptPending::default();
     match r {
         Ok(None) => {
             // Stale in-flight failure for an already deleted/recreated incarnation: retire only
@@ -905,16 +908,16 @@ pub(crate) async fn fail_attempt(
             }
             return;
         }
-        Ok(Some((ch, more))) => {
-            has_more_pending = more;
+        Ok(Some((ch, p))) => {
+            pending = p;
             cx.alerts.announce(ch);
         }
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
     }
-    // A definition saved while this build ran, other than the one that failed (#168), or a newer
-    // explicit Build now accepted while this build ran: build right away instead of waiting for
-    // RETRY_AFTER.
-    if has_more_pending {
+    // A definition saved while this build ran (#168 — including a bounce back to a reusable hash
+    // that bumped `config_seq`), or a newer explicit Build now accepted while this build ran:
+    // build right away instead of waiting for RETRY_AFTER.
+    if pending.more_requests {
         cx.compiler.request(
             cx,
             bundle,
@@ -925,9 +928,11 @@ pub(crate) async fn fail_attempt(
             },
             Priority::P0,
         );
-    } else if let Some(ref attempted) = definition_hash
-        && let Some(current) = commit::current_hash(cx, bundle).await
-        && &current != attempted
+    } else if pending.unseen_config
+        || (definition_hash.is_some()
+            && commit::current_hash(cx, bundle)
+                .await
+                .is_some_and(|current| definition_hash.as_deref() != Some(current.as_str())))
     {
         cx.compiler.request(
             cx,
@@ -1082,9 +1087,10 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
             let rows = store::build_rows(&tx)?;
             let incs = store::incarnations(&tx)?;
             let mut due: Vec<(String, bool)> = Vec::new();
-            for s in &specs2 {
+            for saved in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
-                let (s, _) = tier::effective_in(&tx, s, now)?;
+                let (s, _) = tier::effective_in(&tx, saved, now)?;
+                let effective_matches_saved = s.def_hash == saved.def_hash;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
                 let Some(live_inc) = incs.get(&s.id).copied() else {
@@ -1099,6 +1105,8 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                     Some(r) => {
                         r.definition_hash != s.def_hash
                             || r.status != "ok"
+                            || r.state.config_seq > r.state.attempt_config_seq
+                            || (effective_matches_saved && r.state.config_seq > r.state.built_config_seq)
                             || runs
                                 .iter()
                                 .any(|(f, run)| r.feed_runs.get(f).copied().unwrap_or(0) < *run)
@@ -1412,6 +1420,16 @@ pub struct BundleStatus {
     /// completed build attempt (differs from `attempt_definition_hash` while a tiering dry-run
     /// hold applies the previous split).
     pub attempt_saved_definition_hash: Option<String>,
+    /// Highest per-incarnation `config_seq` actually observed by a completed build attempt (`ok`,
+    /// `failed`, or up-to-date verification), allowing callers to verify causal completion of a
+    /// save even when definition hashes repeat or pre-save status reads were delayed.
+    #[serde(default)]
+    pub attempt_config_seq: u64,
+    /// Highest per-incarnation `config_seq` satisfied by a committed or verified up-to-date `ok`
+    /// build whose effective definition matched the saved definition (not advanced while a
+    /// tiering dry-run hold applies an older split).
+    #[serde(default)]
+    pub built_config_seq: u64,
     /// Recent completed explicit `Build now` attempts and their terminal outcomes, preserved
     /// across separate attempts, automatic retries, and core restarts.
     #[serde(default)]
@@ -1484,6 +1502,8 @@ pub(crate) fn status_from_row(
         built_definition_hash,
         attempt_definition_hash,
         attempt_saved_definition_hash,
+        attempt_config_seq: r.map_or(0, |r| r.state.attempt_config_seq),
+        built_config_seq: r.map_or(0, |r| r.state.built_config_seq),
         request_outcomes,
         head: r.and_then(|r| r.head_id.clone()),
         built_at: r.and_then(|r| r.built_at.clone()),
