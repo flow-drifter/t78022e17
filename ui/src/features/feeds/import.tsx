@@ -20,7 +20,7 @@ import { EMPTY_SOURCE, HEAD_BYTES, KIND_LABEL, declaresSettings, hasSource, impo
 import { CATEGORY, FEED_FORMAT, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { declaredDomainsAs, displayedBaseVersion, importBaseVersion, importIntoQuery, importMismatch } from "./data";
-import { getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, type Line } from "./manual-line";
+import { getRecoveryBase, pageWrite, recordSave, replaceRecoveryBase, subscribeRecoveryBase, type Line } from "./manual-line";
 
 /** The settings an export declares, as the form shows them (feeds.md §4). */
 export function DeclaredView({ d }: { d: DeclaredSettings }) {
@@ -175,11 +175,19 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [src, setSrc] = React.useState<ImportSourceValue>(EMPTY_SOURCE);
   const [mode, setMode] = React.useState<"replace" | "merge">(manual ? "replace" : "merge");
   const [failed, setFailed] = React.useState<string | null>(null);
-  // Bind the dialog's first submission to the version the user saw when opening the dialog (or
-  // when first picking a source if the page was still loading), so a background change or instance
-  // replacement while the dialog is open produces a 409 instead of posting the old body against
-  // the new backup version; only an explicit 409 retry reads the current version.
+  // Keep the first base shown to this dialog, including recovery data that arrives after a
+  // source was selected. An explicit retry after a 409 can read the current version.
   const [boundBase, setBoundBase] = React.useState<{ version: string | null } | null>(() => (manual ? displayedBaseVersion(qc, id, line) : null));
+  React.useEffect(() => {
+    if (!manual || boundBase !== null) return;
+    const bindRecovery = () => {
+      const shown = getRecoveryBase(line);
+      if (shown) setBoundBase((first) => first ?? { version: shown.version });
+    };
+    const unsubscribe = subscribeRecoveryBase(line, bindRecovery);
+    bindRecovery();
+    return unsubscribe;
+  }, [manual, boundBase, line]);
   const [retryFresh, setRetryFresh] = React.useState(false);
   const kind = src.info?.kind ?? "list";
   useUiEvent((ev) => {
@@ -297,7 +305,8 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
             onChange={(v) => {
               setSrc(v);
               if (manual && boundBase === null && hasSource(v)) {
-                setBoundBase(displayedBaseVersion(qc, id, line));
+                const shown = displayedBaseVersion(qc, id, line);
+                if (shown) setBoundBase((first) => first ?? shown);
               }
               setRetryFresh(false);
               setFailed(null);

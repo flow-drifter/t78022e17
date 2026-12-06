@@ -840,6 +840,42 @@ describe("manual file recovery on GET /file failure", () => {
     }
   });
 
+  it.each(["partial", "unavailable"])("binds the first recovery version displayed after choosing a file (%s)", async (response) => {
+    const user = userEvent.setup();
+    const core = manualCore();
+    const original = core.st.version;
+    const sent: (string | null)[] = [];
+    let release!: () => void;
+    const statusGate = new Promise<void>((resolve) => { release = resolve; });
+    const { calls } = mockApi([
+      { method: "GET", path: "/feeds/manual-block/file", refuses: true, body: () =>
+        response === "partial" ? { version: core.st.version } : reply(500, { error: { code: "internal", message: "file unavailable" } }) },
+      { method: "GET", path: "/feeds/manual-block/status", body: async () => {
+        await statusGate;
+        return { ...captured["/feeds/manual-block/status"], version: core.st.version, saved_at: core.st.savedAt };
+      } },
+      { method: "POST", path: "/feeds/manual-block/import", refuses: true, body: (call: Call) => {
+        sent.push(call.query.get("base_version"));
+        return reply(409, { error: { code: "conflict", message: "file changed" } });
+      } },
+      ...core.routes,
+    ]);
+    const { queryClient } = renderApp("/feeds/manual-block");
+    await waitFor(() => expect(calls.some((c) => c.path === "/feeds/manual-block/status")).toBe(true), T);
+    await user.click(screen.getByRole("button", { name: /Import…/ }));
+    const dialog = await screen.findByRole("dialog");
+    await user.upload(within(dialog).getByLabelText("File"), new File(["||example.org^\n"], "list.txt"));
+    await within(dialog).findByText(/a plain list file/, undefined, T);
+    await act(async () => release());
+    const recovery = await screen.findByTestId("file-recovery-alert", undefined, T);
+    expect(recovery).toHaveTextContent(original);
+    const restored = core.replace("||restored.example^\n", "2026-11-20T08:00:00.000000Z");
+    act(() => resync(queryClient, true));
+    await waitFor(() => expect(screen.getByTestId("file-recovery-alert")).toHaveTextContent(restored), T);
+    await user.click(within(dialog).getByRole("button", { name: "Import" }));
+    await waitFor(() => expect(sent).toEqual([original]), T);
+  });
+
   it("binds open Import… dialog first submission to the user's displayed version across instance replacement (readable or unreadable backup)", async () => {
     const user = userEvent.setup();
 
