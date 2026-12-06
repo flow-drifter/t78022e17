@@ -626,34 +626,27 @@ async fn waiters_cover_subscriber_reaction_interval_and_dirty_handoff() {
     );
     assert_ne!(row.head_id.as_deref(), Some(h1.as_str()));
 
-    // Dirty-set hand-off: hold the heavy lane, queue a manual feed save (without waiting for
-    // ingest yet, so the ingest job waits behind the barrier and marks `b` dirty right before
-    // heavy goes idle), then start `settled(&c)` before releasing the barrier. `settled(&c)` must
-    // flush the dirty bundle, build it and wait for edge publish.
+    // Manual-save pre-submission gap + dirty-set hand-off: pause `manual::run` BEFORE
+    // `PUT /feeds/f/file` so `manual::run` pauses after `tokio::spawn` and before DB read /
+    // `feed_ingest` submission. Start `settled(&c)` during that pre-submission gap while the
+    // heavy lane, compiler, dirty set, and edge publisher are all idle; it must wait through
+    // ingest admission, ingest completion, dirty flush, bundle build, and edge publish.
     let (_, file) = get(&c, "/feeds/f/file").await;
     let base = file["version"].as_str().map(str::to_string);
-    let (h_in_tx, h_in) = tokio::sync::oneshot::channel::<()>();
-    let (h_out, h_wait) = tokio::sync::oneshot::channel::<()>();
-    c.state
-        .scheduler
-        .heavy
-        .submit_fn("test", "hold-before-dirty", Priority::P0, move || async move {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "test synchronization channel where peer may already have exited"
-            )]
-            let _ = h_in_tx.send(());
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "test synchronization channel where peer may already have exited"
-            )]
-            let _ = h_wait.await;
-            Ok(())
-        });
-    tokio::time::timeout(Duration::from_secs(30), h_in)
-        .await
-        .expect("heavy barrier running")
-        .unwrap();
+    let (at_manual_tx, at_manual) = tokio::sync::oneshot::channel::<()>();
+    let (release_manual, manual_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_manual_run(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_manual_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = manual_released.await;
+    }));
 
     use common::FileSave;
     let r = ui(&c, Method::PUT, "/feeds/f/file")
@@ -664,50 +657,52 @@ async fn waiters_cover_subscriber_reaction_interval_and_dirty_handoff() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    // Wait deterministically for the manual save's ingest job to be admitted behind our barrier
-    // before checking `settled()` and releasing the barrier.
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        common::wait::Signals::of(&c.state).until("manual ingest job queued behind barrier", || async {
-            c.state
-                .scheduler
-                .heavy
-                .queue_view(Some("feed_ingest"))
-                .waiting
-                .iter()
-                .any(|j| j.target == "f")
-        }),
-    )
-    .await
-    .expect("manual feed ingest queued");
+    tokio::time::timeout(Duration::from_secs(30), at_manual)
+        .await
+        .expect("manual::run paused before DB read and feed_ingest admission")
+        .unwrap();
+
+    // At this exact point `manual::run` has not submitted `feed_ingest` yet, so every queue is
+    // idle while the spawned submission is in flight. Both `is_idle` and `is_settled` must report
+    // false and `settled()` started here must stay pending.
+    assert!(c.state.scheduler.heavy.idle(), "heavy lane has no job yet");
+    assert!(c.state.compiler.idle(), "compiler has no build yet");
+    assert!(c.state.feeds.dirty().idle(), "dirty set is still empty");
+    assert!(c.state.edges.publisher.idle(), "publisher is still idle");
+    assert!(
+        !c.state.feeds.submissions_idle(),
+        "in-flight manual::run must be tracked before admission"
+    );
+    assert!(!common::wait::is_idle(&c.state));
     assert!(!common::wait::is_settled(&c.state));
     let mut dirty_settled = std::pin::pin!(settled(&c));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut dirty_settled)
             .await
             .is_err(),
-        "settled() must wait while ingest is held behind the heavy-lane barrier"
+        "settled() must wait while manual::run is paused before feed_ingest admission"
     );
-    h_out.send(()).unwrap();
+    release_manual.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(30), dirty_settled)
         .await
-        .expect("settled() finishes after dirty flush, build and publish");
+        .expect("settled() finishes after ingest admission, dirty flush, build and publish");
 
     let head = build_row(&c, "b").await.unwrap().1.expect("new head");
     let (bundle, pages, _) = load(&c, &head);
     assert_eq!(
         decide(&bundle, &pages, &Q::name("dirty-settled.example")),
         "block",
-        "settled() waited for dirty flush and bundle build"
+        "settled() waited for manual::run admission, dirty flush and bundle build"
     );
+    assert!(c.state.feeds.submissions_idle());
     assert!(c.state.feeds.dirty().idle());
     assert!(c.state.edges.publisher.idle());
 }
 
-/// #144 item 17: `PurgeJob` completes its successful hand-off (`purge_done`, `config.model()`,
-/// and `dirty().mark(...)`) while the heavy job is still running, so holding the gap right before
-/// `config.model()` / `dirty().mark()` keeps `is_idle`, `is_settled`, and `settled()` waiting
-/// continuously through the resulting dirty flush, rebuild, and edge render.
+/// #144 item 17: `PurgeJob` completes its successful hand-off (`purge_done` and
+/// `dirty().mark(...)`) while the heavy job is still running, so holding the gap right before
+/// `dirty().mark()` keeps `is_idle`, `is_settled`, and `settled()` waiting continuously through
+/// the resulting dirty flush, rebuild, and edge render.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn settled_waits_across_purge_handoff_before_dirty_mark() {
     use std::sync::Arc;
@@ -723,8 +718,7 @@ async fn settled_waits_across_purge_handoff_before_dirty_mark() {
         assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "block");
     }
 
-    // Hold `PurgeJob` after `finish()` and `purge_done()` and before `config.model()` /
-    // `dirty().mark(...)`.
+    // Hold `PurgeJob` after `finish()` and `purge_done()` and before `dirty().mark(...)`.
     let (at_handoff_tx, at_handoff) = tokio::sync::oneshot::channel::<()>();
     let (release_handoff, handoff_released) = tokio::sync::oneshot::channel::<()>();
     c.state.feeds.pause_next_purge_handoff(Box::pin(async move {
@@ -861,4 +855,521 @@ async fn settled_waits_across_purge_handoff_before_dirty_mark() {
     );
     assert!(c.state.feeds.dirty().idle());
     assert!(c.state.edges.publisher.idle());
+}
+
+/// #144 item 17: re-enabling a manual feed spawns `manual::run` and acknowledges
+/// `feeds.config_seen` before `manual::run` finishes DB reads or submits `feed_ingest`. Both
+/// `idle` and `settled` must stay pending across that pre-submission interval (when work is
+/// submitted, when there is no saved file, and when `manual::run` errors) and only resolve after
+/// the resulting ingest / rebuild / publish completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_wait_when_reenabling_manual_feed_before_ingest_admission() {
+    use common::FileSave;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c).await;
+    settled(&c).await;
+
+    // 1. Saved-file path: save to a disabled manual feed, then re-enable it while pausing
+    // `manual::run` before its DB read / `feed_ingest` submission.
+    manual_feed(&c, "f-dis", json!({"enabled": false})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-dis",
+        json!({"id": "b-dis", "name": "b-dis", "feeds": [{"feed": "f-dis"}]}),
+    )
+    .await;
+    settled(&c).await;
+
+    let (_, file) = get(&c, "/feeds/f-dis/file").await;
+    let base = file["version"].as_str().map(str::to_string);
+    let r = ui(&c, Method::PUT, "/feeds/f-dis/file")
+        .base_version(&base)
+        .header("content-type", "text/plain")
+        .body("||reenabled.example^\n")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    settled(&c).await;
+    assert_eq!(
+        runs(&c, "f-dis").await,
+        0,
+        "disabled manual feed does not ingest on save"
+    );
+
+    let (at_manual_tx, at_manual) = tokio::sync::oneshot::channel::<()>();
+    let (release_manual, manual_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_manual_run(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_manual_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = manual_released.await;
+    }));
+
+    manual_feed(&c, "f-dis", json!({"enabled": true})).await;
+    let generation = *c.state.config.subscribe().borrow();
+
+    tokio::time::timeout(Duration::from_secs(30), at_manual)
+        .await
+        .expect("re-enabled manual::run paused before DB read and admission")
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("all subscribers saw re-enable generation", || async {
+            c.state.compiler.config_seen() >= generation
+                && c.state.feeds.config_seen().get() >= generation
+                && c.state.edges.config_seen.get() >= generation
+                && c.state.compiler.idle()
+                && c.state.scheduler.heavy.idle()
+                && c.state.feeds.dirty().idle()
+                && c.state.edges.publisher.idle()
+        }),
+    )
+    .await
+    .expect("subscribers acknowledged re-enable while manual::run is still paused");
+
+    // Exact gap: all three config_seen counters have caught up and every queue is idle, while
+    // `manual::run` has not admitted `feed_ingest` yet.
+    assert!(c.state.feeds.config_seen().get() >= generation);
+    assert!(c.state.compiler.idle());
+    assert!(c.state.scheduler.heavy.idle());
+    assert!(c.state.feeds.dirty().idle());
+    assert!(c.state.edges.publisher.idle());
+    assert!(!c.state.feeds.submissions_idle());
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    let mut idle_fut = std::pin::pin!(idle(&c));
+    let mut settled_fut = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut idle_fut)
+            .await
+            .is_err(),
+        "idle() must stay pending during the manual re-enable pre-submission gap"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must stay pending during the manual re-enable pre-submission gap"
+    );
+
+    // Hold the rebuild triggered by the ingested file at commit and continuously sample
+    // `is_settled` across releasing `manual::run`: it must never read true before commit.
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_settled = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_settled);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_settled(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_manual.send(()).unwrap();
+    // `idle()` started during the gap must wait until `feed_ingest` is admitted and completes.
+    tokio::time::timeout(Duration::from_secs(30), &mut idle_fut)
+        .await
+        .expect("idle() finishes after re-enabled manual ingest completes");
+    assert_eq!(
+        runs(&c, "f-dis").await,
+        1,
+        "idle() waited for the re-enabled manual feed's ingest run"
+    );
+    assert!(
+        !c.state.feeds.dirty().idle(),
+        "ingested manual feed marked dependent bundle dirty"
+    );
+    assert!(!common::wait::is_settled(&c.state));
+
+    // Drive `settled()` (also started during the gap) so it flushes the dirty bundle and waits
+    // until the rebuild commits and publishes.
+    let (commit_reached, settled_early) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), at_commit) => {
+            res.expect("re-enabled bundle rebuild reaches commit").unwrap();
+            (true, false)
+        }
+        () = &mut settled_fut => (false, true),
+    };
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !settled_early && commit_reached,
+        "settled() must not return before the re-enabled feed's rebuild commits"
+    );
+    assert!(
+        !saw_false_settled.load(Ordering::Acquire),
+        "is_settled must never read true across manual::run -> ingest -> dirty -> build hand-off"
+    );
+
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), settled_fut)
+        .await
+        .expect("settled() finishes after rebuild commits and edge publishes");
+
+    let head = build_row(&c, "b-dis").await.unwrap().1.expect("rebuilt head");
+    let (bundle, pages, _) = load(&c, &head);
+    assert_eq!(
+        decide(&bundle, &pages, &Q::name("reenabled.example")),
+        "block",
+        "re-enabled manual feed rules compiled before settled() returned"
+    );
+    assert!(c.state.feeds.submissions_idle());
+    assert!(c.state.feeds.dirty().idle());
+    assert!(c.state.edges.publisher.idle());
+
+    // 2. No-work path: re-enabling a manual feed with no saved file holds waiters until
+    // `manual::run` finishes and then releases cleanly without leaking the submission counter.
+    manual_feed(&c, "f-empty", json!({"enabled": false})).await;
+    settled(&c).await;
+    let (at_empty_tx, at_empty) = tokio::sync::oneshot::channel::<()>();
+    let (release_empty, empty_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_manual_run(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_empty_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = empty_released.await;
+    }));
+    manual_feed(&c, "f-empty", json!({"enabled": true})).await;
+    let gen_empty = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(Duration::from_secs(30), at_empty)
+        .await
+        .expect("no-work manual::run paused")
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("subscribers saw empty re-enable", || async {
+            c.state.compiler.config_seen() >= gen_empty
+                && c.state.feeds.config_seen().get() >= gen_empty
+                && c.state.edges.config_seen.get() >= gen_empty
+                && c.state.compiler.idle()
+                && c.state.scheduler.heavy.idle()
+                && c.state.feeds.dirty().idle()
+                && c.state.edges.publisher.idle()
+        }),
+    )
+    .await
+    .expect("subscribers acknowledged empty re-enable");
+    assert!(!c.state.feeds.submissions_idle());
+    assert!(!common::wait::is_idle(&c.state));
+    let mut empty_idle = std::pin::pin!(idle(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut empty_idle)
+            .await
+            .is_err(),
+        "idle() waits during no-work manual::run"
+    );
+    release_empty.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), empty_idle)
+        .await
+        .expect("idle() completes after no-work manual::run returns");
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() completes after no-work manual::run returns");
+    assert!(c.state.feeds.submissions_idle());
+    assert!(!c.state.feeds.is_busy("f-empty"));
+    assert_eq!(runs(&c, "f-empty").await, 0);
+
+    // 3. Error path: if `manual::run` fails its DB read, the guard still drops and frees waiters.
+    manual_feed(&c, "f-err", json!({"enabled": false})).await;
+    settled(&c).await;
+    let (at_err_tx, at_err) = tokio::sync::oneshot::channel::<()>();
+    let (release_err, err_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_manual_run(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_err_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = err_released.await;
+    }));
+    manual_feed(&c, "f-err", json!({"enabled": true})).await;
+    let gen_err = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(Duration::from_secs(30), at_err)
+        .await
+        .expect("error-path manual::run paused")
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("subscribers saw error-path re-enable", || async {
+            c.state.compiler.config_seen() >= gen_err
+                && c.state.feeds.config_seen().get() >= gen_err
+                && c.state.edges.config_seen.get() >= gen_err
+                && c.state.compiler.idle()
+                && c.state.scheduler.heavy.idle()
+                && c.state.feeds.dirty().idle()
+                && c.state.edges.publisher.idle()
+        }),
+    )
+    .await
+    .expect("subscribers acknowledged error-path re-enable");
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE manual_files RENAME TO manual_files_hidden")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let mut err_idle = std::pin::pin!(idle(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut err_idle)
+            .await
+            .is_err(),
+        "idle() waits while error-path manual::run is paused"
+    );
+    release_err.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), err_idle)
+        .await
+        .expect("idle() completes after manual::run errors");
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() completes after manual::run errors");
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE manual_files_hidden RENAME TO manual_files")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(c.state.feeds.submissions_idle());
+    assert!(!c.state.feeds.is_busy("f-err"));
+}
+
+/// #144 item 17: `PurgeJob` looks up dependent bundles inside the purge transaction before
+/// committing, so a lookup error rolls back the purge, keeps `feed_purges`, `feed_runs`, and
+/// `feed_run_ids` intact, leaves the feed id busy for retry, and never drops dependent rebuilds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
+    use std::time::Duration;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c).await;
+    let h1 = with_bundle(&c).await;
+    settled(&c).await;
+    {
+        let (bundle, pages, _) = load(&c, &h1);
+        assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "block");
+    }
+
+    // Hold the heavy lane behind a P0 barrier while scheduling a purge for `f` and reloading
+    // feeds so `Feeds` marks `f` busy/purging and queues `PurgeJob` behind the barrier.
+    let (h_in_tx, h_in) = tokio::sync::oneshot::channel::<()>();
+    let (h_out, h_wait) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold-before-purge", Priority::P0, move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = h_in_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = h_wait.await;
+            Ok(())
+        });
+    tokio::time::timeout(Duration::from_secs(30), h_in)
+        .await
+        .expect("heavy barrier running")
+        .unwrap();
+
+    let run: i64 = c
+        .state
+        .db
+        .write(|db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM manual_files WHERE feed_id = 'f'", [])?;
+            picket_core::feeds::purge::schedule_in(&tx, "f")?;
+            let run: i64 = tx.query_row("SELECT run_id FROM feed_purges WHERE feed_id = 'f'", [], |r| {
+                r.get(0)
+            })?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(run)
+        })
+        .await
+        .unwrap();
+
+    // Trigger a config reload via an unrelated disabled manual feed (does not touch bundle `b`)
+    // so `Feeds::reload` discovers the `feed_purges` row, marks `f` busy, and queues `PurgeJob`.
+    manual_feed(&c, "unrelated", json!({"enabled": false})).await;
+    let generation = *c.state.config.subscribe().borrow();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("purge queued behind heavy barrier", || async {
+            c.state.compiler.config_seen() >= generation
+                && c.state.feeds.config_seen().get() >= generation
+                && c.state.edges.config_seen.get() >= generation
+                && c.state.compiler.idle()
+                && c.state.edges.publisher.idle()
+                && c.state
+                    .scheduler
+                    .heavy
+                    .queue_view(Some("feed_purge"))
+                    .waiting
+                    .iter()
+                    .any(|j| j.target == "f")
+        }),
+    )
+    .await
+    .expect("PurgeJob queued behind barrier");
+    assert!(c.state.feeds.is_busy("f"), "feed id held busy by pending purge");
+
+    // Break `store::bundles_of(&tx, &feed)` inside `PurgeJob::finish` by hiding `bundle_feeds`,
+    // then release the barrier so the purge runs and fails on the dependent-bundle lookup.
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE bundle_feeds RENAME TO bundle_feeds_hidden")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    h_out.send(()).unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("failed purge completes and lane goes idle", || async {
+            c.state.scheduler.heavy.stats().failed > failed_before && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("PurgeJob failed on bundle_feeds lookup");
+
+    // Failed lookup must have rolled back the transaction, preserved the durable retry record,
+    // kept `f` busy, and emitted no premature dirty mark.
+    let (purges_left, runs_left, run_id_left): (i64, i64, i64) = c
+        .state
+        .db
+        .read(move |db| {
+            let p: i64 = db.query_row(
+                "SELECT count(*) FROM feed_purges WHERE feed_id = 'f' AND run_id = ?1",
+                [run],
+                |r| r.get(0),
+            )?;
+            let r: i64 = db.query_row(
+                "SELECT count(*) FROM feed_runs WHERE feed_id = 'f' AND id < ?1",
+                [run],
+                |r| r.get(0),
+            )?;
+            let id: i64 = db.query_row("SELECT count(*) FROM feed_run_ids WHERE id = ?1", [run], |r| {
+                r.get(0)
+            })?;
+            Ok::<_, anyhow::Error>((p, r, id))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        purges_left, 1,
+        "durable feed_purges retry record preserved on lookup error"
+    );
+    assert!(runs_left >= 1, "feed_runs rolled back rather than tombstoned");
+    assert_eq!(run_id_left, 1, "feed_run_ids row preserved for retry");
+    assert!(
+        c.state.feeds.is_busy("f"),
+        "feed id stays busy while failed purge awaits retry"
+    );
+    assert!(
+        c.state.feeds.dirty().pending().is_empty(),
+        "failed purge must not mark bundles dirty before committing"
+    );
+    assert_eq!(
+        build_row(&c, "b").await.unwrap().1.as_deref(),
+        Some(h1.as_str()),
+        "bundle head unchanged while purge has not succeeded"
+    );
+
+    // Restore `bundle_feeds`, run the retry `PurgeJob` immediately, and verify the purge commits,
+    // frees `f`, and rebuilds `b` without `a.example`.
+    c.state
+        .db
+        .write(|db| {
+            db.execute_batch("ALTER TABLE bundle_feeds_hidden RENAME TO bundle_feeds")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    c.state.scheduler.heavy.submit(
+        Priority::P1,
+        Box::new(picket_core::feeds::purge::PurgeJob::new(
+            c.state.clone(),
+            "f",
+            run,
+        )),
+    );
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() finishes after purge retry succeeds and rebuilds dependent bundle");
+
+    let purges_after: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_purges WHERE feed_id = 'f'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(purges_after, 0, "retry committed and cleared feed_purges");
+    assert!(
+        !c.state.feeds.is_busy("f"),
+        "feed id released after retry succeeds"
+    );
+    let h2 = build_row(&c, "b")
+        .await
+        .unwrap()
+        .1
+        .expect("rebuilt head after retry");
+    assert_ne!(h2, h1, "dependent bundle rebuilt after purge retry");
+    {
+        let (bundle, pages, _) = load(&c, &h2);
+        assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "none");
+    }
+
+    // Feed id reuse works cleanly after the recovered purge.
+    save(&c, "f", "||reused.example^\n").await;
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() finishes after feed id reuse");
+    let h3 = build_row(&c, "b").await.unwrap().1.expect("head after reuse");
+    assert_ne!(h3, h2);
+    let (bundle, pages, _) = load(&c, &h3);
+    assert_eq!(decide(&bundle, &pages, &Q::name("reused.example")), "block");
+    assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "none");
 }

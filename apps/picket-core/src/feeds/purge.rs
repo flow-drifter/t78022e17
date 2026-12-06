@@ -107,8 +107,9 @@ impl PurgeJob {
     }
 
     /// The final transaction: runs to the tombstone, the rest of the feed's data, the purge
-    /// row.
-    async fn finish(&self) -> Result<()> {
+    /// row, and the bundles naming the feed (looked up inside the transaction so a failure rolls
+    /// back the purge and keeps the durable retry row intact).
+    async fn finish(&self) -> Result<Vec<String>> {
         let (feed, run) = (self.feed.clone(), self.run);
         let tomb = super::retention::tombstone(&feed, run);
         let reg = self.state.entries.registry().clone();
@@ -158,33 +159,13 @@ impl PurgeJob {
                     params![feed, run],
                 )?;
                 tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run])?;
+                // Look up dependent bundles before committing: any error rolls back the purge and
+                // preserves the retry row so dependent rebuilds are never silently lost.
+                let bundles = super::store::bundles_of(&tx, &feed)?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(bundles)
             })
             .await
-    }
-    /// Completes a successful purge's hand-off while the heavy job is still running: frees the
-    /// feed id (`purge_done`) and marks every bundle naming it dirty before the heavy lane clears
-    /// `running`, so idle/settled waiters never observe an idle gap before `dirty.mark`.
-    async fn handoff(&self) {
-        self.state.feeds.purge_done(&self.state, &self.feed);
-        #[cfg(feature = "testkit")]
-        if let Some(pause) = self.state.feeds.take_purge_handoff_pause() {
-            pause.await;
-        }
-        // The bundles naming the id read it at the purge from now on (its store closed): they
-        // build again (bundles.md §2; `compiler::spec::snapshot`).
-        if let Ok(model) = self.state.config.model().await {
-            let bundles: Vec<String> = model
-                .bundles
-                .values()
-                .filter(|b| b.feeds.iter().any(|f| f.feed == self.feed))
-                .map(|b| b.id.clone())
-                .collect();
-            if !bundles.is_empty() {
-                self.state.feeds.dirty().mark(&bundles, &self.feed);
-            }
-        }
     }
 }
 
@@ -222,10 +203,21 @@ impl HeavyJob for PurgeJob {
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
-            self.finish().await?;
+            let bundles = self.finish().await?;
             self.done = true;
             tracing::info!(feed = %self.feed, run = self.run, "retired a deleted feed's data");
-            self.handoff().await;
+            // Complete the successful hand-off while the heavy job is still running so waiters
+            // never observe the lane idle before `purge_done` and `dirty().mark(...)` run.
+            self.state.feeds.purge_done(&self.state, &self.feed);
+            #[cfg(feature = "testkit")]
+            if let Some(pause) = self.state.feeds.take_purge_handoff_pause() {
+                pause.await;
+            }
+            // The bundles naming the id read it at the purge from now on (its store closed): they
+            // build again (bundles.md §2; `compiler::spec::snapshot`).
+            if !bundles.is_empty() {
+                self.state.feeds.dirty().mark(&bundles, &self.feed);
+            }
             Ok(Step::Done)
         })
     }

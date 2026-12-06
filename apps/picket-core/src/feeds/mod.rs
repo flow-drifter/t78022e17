@@ -480,6 +480,43 @@ struct Inner {
     next_retry_claim: u64,
 }
 
+/// Tracks in-flight asynchronous work submissions (such as spawned `manual::run`,
+/// `resume_import`, `JobGuard` release, or post-release `reingest`/`regate` follow-ups) from
+/// before `tokio::spawn` until the task has either admitted its job to the heavy lane or finished
+/// (no-work, error, or drop). Waiters observe this alongside the heavy lane so neither `idle` nor
+/// `settled` returns in the gap between a subscriber acknowledging a config change (or a job
+/// finishing) and the spawned task admitting follow-up work.
+#[derive(Default)]
+struct PendingSubmissions {
+    count: std::sync::atomic::AtomicUsize,
+    activity: tokio::sync::watch::Sender<u64>,
+}
+
+impl PendingSubmissions {
+    fn begin(self: &Arc<Self>) -> SubmissionGuard {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+        SubmissionGuard(Arc::clone(self))
+    }
+
+    fn idle(&self) -> bool {
+        self.count.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    fn activity(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.activity.subscribe()
+    }
+}
+
+struct SubmissionGuard(Arc<PendingSubmissions>);
+
+impl Drop for SubmissionGuard {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
 /// The feeds runtime, one per running core.
 pub struct Feeds {
     clock: Arc<crate::clock::Clock>,
@@ -492,6 +529,8 @@ pub struct Feeds {
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
     dirty: dirty::Dirty,
+    /// In-flight spawned tasks preparing to submit work to the heavy lane.
+    submissions: Arc<PendingSubmissions>,
     /// The configuration generation the feed set was last reloaded from ([`spawn_config_watch`]).
     config_seen: crate::config::Seen,
     save_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -507,10 +546,14 @@ pub struct Feeds {
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
-    /// Awaited by the next successful [`purge::PurgeJob`] after `purge_done` and before reading
-    /// the model / marking dependent bundles dirty (tests).
+    /// Awaited by the next successful [`purge::PurgeJob`] after `purge_done` and before marking
+    /// dependent bundles dirty (tests).
     #[cfg(feature = "testkit")]
     purge_handoff_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    /// Awaited by the next [`manual::run`] before reading `core.db` and submitting `feed_ingest`
+    /// (tests).
+    #[cfg(feature = "testkit")]
+    manual_run_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
 }
 
 /// The bundled catalogue, for unit tests; a running core uses the catalogue it was started
@@ -562,6 +605,7 @@ impl Feeds {
             claims: Default::default(),
             checked: Notify::new(),
             dirty: dirty::Dirty::default(),
+            submissions: Arc::default(),
             config_seen: crate::config::Seen::default(),
             save_locks: Mutex::new(HashMap::new()),
             learners: Mutex::new(HashMap::new()),
@@ -572,6 +616,8 @@ impl Feeds {
             reloading: Arc::default(),
             #[cfg(feature = "testkit")]
             purge_handoff_pause: Mutex::new(None),
+            #[cfg(feature = "testkit")]
+            manual_run_pause: Mutex::new(None),
         }
     }
 
@@ -767,8 +813,42 @@ impl Feeds {
         self.sqs.pause_once(point)
     }
 
+    /// True when no spawned manual-run or post-release submission task is pending admission to
+    /// the heavy lane.
+    pub fn submissions_idle(&self) -> bool {
+        self.submissions.idle()
+    }
+
+    /// Changes whenever what [`Feeds::submissions_idle`] reports may have changed.
+    pub fn submissions_activity(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.submissions.activity()
+    }
+
+    /// Spawns `manual::run` while holding a [`SubmissionGuard`] acquired before `tokio::spawn`
+    /// so waiters observe the pending submission until admission, no-work, error, or drop.
+    fn spawn_manual(&self, state: &SharedState, feed: String) {
+        let guard = self.submissions.begin();
+        let s = state.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            manual::run(s, feed).await;
+        });
+    }
+
+    /// Spawns [`Feeds::resume_import`] while holding a [`SubmissionGuard`] acquired before
+    /// `tokio::spawn` so waiters observe the pending submission until admission, no-work, error,
+    /// or drop.
+    fn spawn_resume_import(&self, state: &SharedState, feed: String, retry: bool) {
+        let guard = self.submissions.begin();
+        let s = state.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            s.feeds.resume_import(&s, &feed, retry).await;
+        });
+    }
+
     /// Awaits `pause` in the next successful [`purge::PurgeJob`] after `purge_done` and before
-    /// reading the configuration model and marking dependent bundles dirty (tests).
+    /// marking dependent bundles dirty (tests).
     #[doc(hidden)]
     #[cfg(feature = "testkit")]
     pub fn pause_next_purge_handoff(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
@@ -781,6 +861,25 @@ impl Feeds {
     #[cfg(feature = "testkit")]
     pub(crate) fn take_purge_handoff_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
         self.purge_handoff_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Awaits `pause` in the next [`manual::run`] before reading `core.db` and submitting
+    /// `feed_ingest` (tests).
+    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_manual_run(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self
+            .manual_run_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_manual_run_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.manual_run_pause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
@@ -1402,15 +1501,16 @@ impl Feeds {
             })
             .unwrap_or(false);
         if imports {
-            let (s, f) = (state.clone(), feed.to_string());
-            tokio::spawn(async move { s.feeds.resume_import(&s, &f, false).await });
+            self.spawn_resume_import(state, feed.to_string(), false);
         }
         if let Some(a) = accept {
             self.start_accept(state, feed, a.run, a.blob);
         }
         if reingest || regate {
+            let guard = self.submissions.begin();
             let (s, f) = (state.clone(), feed.to_string());
             tokio::spawn(async move {
+                let _guard = guard;
                 if reingest {
                     s.feeds.maybe_reingest(&s, &f).await;
                 }
@@ -1605,8 +1705,7 @@ impl Feeds {
         });
         match decision {
             Some(Triggered::Started) => {
-                let (s, f) = (state.clone(), feed.to_string());
-                tokio::spawn(async move { manual::run(s, f).await });
+                self.spawn_manual(state, feed.to_string());
                 Triggered::Started
             }
             Some(other) => other,
@@ -2951,7 +3050,9 @@ impl Drop for JobGuard {
         let forget = if self.done { None } else { self.run };
         // Without a runtime the process is shutting down: the next start forgets an open run.
         if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let guard = state.feeds.submissions.begin();
             h.spawn(async move {
+                let _guard = guard;
                 if let Some(run) = forget
                     && let Err(e) = store::forget_run(&state.db, run).await
                 {
@@ -3091,8 +3192,7 @@ async fn resume_imports(state: &SharedState) {
                 f.import_retry = None;
             }
         });
-        let s = state.clone();
-        tokio::spawn(async move { s.feeds.resume_import(&s, &feed, false).await });
+        state.feeds.spawn_resume_import(state, feed, false);
     }
 }
 
@@ -3127,15 +3227,13 @@ pub fn check_turn(state: &SharedState) -> Duration {
         tokio::spawn(async move { s.feeds.retry_schedule_persist(&s, &provider, claim_id).await });
     }
     for feed in work.imports {
-        let s = state.clone();
-        tokio::spawn(async move { s.feeds.resume_import(&s, &feed, true).await });
+        state.feeds.spawn_resume_import(state, feed, true);
     }
     for (provider, cause) in work.providers {
         spawn_check(state, &provider, cause);
     }
     for feed in work.manual {
-        let s = state.clone();
-        tokio::spawn(async move { manual::run(s, feed).await });
+        state.feeds.spawn_manual(state, feed);
     }
     work.next
         .map(|n| std::time::Duration::try_from(n - state.clock.now()).unwrap_or(Duration::ZERO))

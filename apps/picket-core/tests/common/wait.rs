@@ -53,6 +53,7 @@ pub struct Signals {
     publisher: watch::Receiver<u64>,
     config: watch::Receiver<u64>,
     feeds_seen: watch::Receiver<u64>,
+    feeds_submissions: watch::Receiver<u64>,
     edges_seen: watch::Receiver<u64>,
     dirty: watch::Receiver<u64>,
 }
@@ -66,6 +67,7 @@ impl Signals {
             publisher: state.edges.publisher.activity(),
             config: state.config.subscribe(),
             feeds_seen: state.feeds.config_seen().subscribe(),
+            feeds_submissions: state.feeds.submissions_activity(),
             edges_seen: state.edges.config_seen.subscribe(),
             dirty: state.feeds.dirty().activity(),
         }
@@ -86,6 +88,7 @@ impl Signals {
                 self.publisher.borrow_and_update();
                 self.config.borrow_and_update();
                 self.feeds_seen.borrow_and_update();
+                self.feeds_submissions.borrow_and_update();
                 self.edges_seen.borrow_and_update();
                 self.dirty.borrow_and_update();
                 if check().await {
@@ -97,6 +100,7 @@ impl Signals {
                     r = self.publisher.changed() => gone(r),
                     r = self.config.changed() => gone(r),
                     r = self.feeds_seen.changed() => gone(r),
+                    r = self.feeds_submissions.changed() => gone(r),
                     r = self.edges_seen.changed() => gone(r),
                     r = self.dirty.changed() => gone(r),
                 }
@@ -124,7 +128,7 @@ fn gone(r: Result<(), watch::error::RecvError>) {
 pub fn pending(s: &SharedState) -> String {
     let h = s.scheduler.heavy.stats();
     format!(
-        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; dirty bundles {:?} (idle: {}); edge publisher idle: {}",
+        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; feeds submissions idle: {}; dirty bundles {:?} (idle: {}); edge publisher idle: {}",
         s.compiler.pending(),
         h.running,
         s.scheduler.heavy.depth(),
@@ -132,6 +136,7 @@ pub fn pending(s: &SharedState) -> String {
         s.compiler.config_seen(),
         s.feeds.config_seen().get(),
         s.edges.config_seen.get(),
+        s.feeds.submissions_idle(),
         s.feeds.dirty().pending().keys().collect::<Vec<_>>(),
         s.feeds.dirty().idle(),
         s.edges.publisher.idle(),
@@ -144,6 +149,7 @@ struct IdleEpoch {
     compiler: u64,
     heavy: u64,
     feeds_seen: u64,
+    feeds_submissions: u64,
     edges_seen: u64,
 }
 
@@ -153,6 +159,7 @@ fn idle_epoch(s: &SharedState) -> IdleEpoch {
         compiler: *s.compiler.activity().borrow(),
         heavy: *s.scheduler.heavy.activity().borrow(),
         feeds_seen: s.feeds.config_seen().get(),
+        feeds_submissions: *s.feeds.submissions_activity().borrow(),
         edges_seen: s.edges.config_seen.get(),
     }
 }
@@ -172,11 +179,12 @@ fn settled_epoch(s: &SharedState) -> SettledEpoch {
     }
 }
 
-/// True when no build is requested, queued or running, the heavy lane is empty and idle, and the
-/// compiler, the feeds and the edges have acted on the current configuration. Each subscriber
-/// queues the work a commit sets off before marking that generation seen, so acknowledgments are
-/// checked before the queues and the signal epoch is verified unchanged afterwards so a torn
-/// sample across a commit, acknowledgment or hand-off never passes as idle.
+/// True when no build is requested, queued or running, the heavy lane is empty and idle, no
+/// spawned feed submission awaits admission, and the compiler, the feeds and the edges have acted
+/// on the current configuration. Each subscriber queues or tracks the work a commit sets off
+/// before marking that generation seen, so acknowledgments are checked before the queues and the
+/// signal epoch is verified unchanged afterwards so a torn sample across a commit, acknowledgment
+/// or hand-off never passes as idle.
 pub fn is_idle(s: &SharedState) -> bool {
     let before = idle_epoch(s);
     if s.compiler.config_seen() < before.config
@@ -185,7 +193,7 @@ pub fn is_idle(s: &SharedState) -> bool {
     {
         return false;
     }
-    if !s.compiler.idle() || !s.scheduler.heavy.idle() {
+    if !s.feeds.submissions_idle() || !s.compiler.idle() || !s.scheduler.heavy.idle() {
         return false;
     }
     idle_epoch(s) == before
@@ -201,7 +209,11 @@ pub fn is_settled(s: &SharedState) -> bool {
     {
         return false;
     }
-    if !s.feeds.dirty().idle() || !s.compiler.idle() || !s.scheduler.heavy.idle() || !s.edges.publisher.idle()
+    if !s.feeds.submissions_idle()
+        || !s.feeds.dirty().idle()
+        || !s.compiler.idle()
+        || !s.scheduler.heavy.idle()
+        || !s.edges.publisher.idle()
     {
         return false;
     }
@@ -260,7 +272,8 @@ pub async fn settled(c: &Core) {
                     dirty.flush();
                     return false;
                 }
-                if !dirty.idle()
+                if !s.feeds.submissions_idle()
+                    || !dirty.idle()
                     || !s.compiler.idle()
                     || !s.scheduler.heavy.idle()
                     || !s.edges.publisher.idle()

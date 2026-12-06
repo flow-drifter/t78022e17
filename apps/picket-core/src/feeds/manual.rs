@@ -164,6 +164,10 @@ async fn run_inner(state: &SharedState, feed: &str) -> anyhow::Result<bool> {
     if !def.is_manual() || !def.enabled {
         return Ok(false);
     }
+    #[cfg(feature = "testkit")]
+    if let Some(pause) = state.feeds.take_manual_run_pause() {
+        pause.await;
+    }
     let f = feed.to_string();
     let (file, newest, sgen) = state
         .db
