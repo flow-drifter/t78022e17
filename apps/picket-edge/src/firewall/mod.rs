@@ -1920,6 +1920,11 @@ impl FwClient {
         if let (Some(mac), _) = self.observe(flights, ip, true) {
             return (Some(mac), false);
         }
+        // The owner it left the table with is newer than anything a flight saw while it was
+        // in it.
+        if let Some(mac) = self.neighbours.departed(&ip) {
+            return (Some(mac), false);
+        }
         let last = self
             .last_seen
             .lock()
@@ -1945,10 +1950,15 @@ impl FwClient {
         map.by_ip.get(&ip).copied().or_else(|| self.last_owner(&ip))
     }
 
-    /// The device an address out of the table was last seen with (`last_seen`), else the one
-    /// the neighbour watch last recorded for it (`addr_owner`: what is left once `last_seen`
-    /// was cleared at its bound). Takes the two locks one after the other, never together.
+    /// The device an address out of the table belongs to: the one it had when it left the
+    /// table ([`Neighbours::departed`], however late the watch hears of it), else the one it
+    /// was last seen with (`last_seen`, past the bound of departures), else the one the
+    /// neighbour watch last recorded for it (`addr_owner`). Takes the locks one after the
+    /// other, never together.
     fn last_owner(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+        if let Some(mac) = self.neighbours.departed(ip) {
+            return Some(mac);
+        }
         let seen = self
             .last_seen
             .lock()
@@ -5622,6 +5632,31 @@ mod tests {
         assert!(
             !dns_granted(&c, &k, &b),
             "b's grant on the address m was seen with since"
+        );
+    }
+
+    /// A move the watch hears of only after the address has left the table (its event delayed)
+    /// doesn't leave the device it moved from authorized: the owner the address left the table
+    /// with goes ahead of that device's older sighting, so its grant there is refused.
+    #[tokio::test]
+    async fn a_move_heard_of_after_the_address_left_does_not_reauthorize_the_previous_owner() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        assert_eq!(c.owner_mac(&x), Some(a));
+        // x moves to b and then leaves the table; the watch hears of the move only now.
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbours.replace(&[]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        assert_eq!(c.owner_mac(&x), Some(b));
+        let a_text = crate::neighbours::format_mac(&a);
+        assert!(
+            c.grant_allow(&a_text, &[x], dst, 600).await.is_err(),
+            "a's grant on the address b held last"
         );
     }
 
