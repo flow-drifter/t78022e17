@@ -3047,7 +3047,9 @@ mod tests {
                 tokio::time::advance(SEND_DEADLINE - std::time::Duration::from_secs(1)).await;
                 assert!(futures_util::poll!(pump.as_mut()).is_pending());
                 tokio::time::advance(std::time::Duration::from_secs(2)).await;
-                assert!(futures_util::poll!(pump.as_mut()).is_ready());
+                tokio::time::timeout(std::time::Duration::from_millis(100), pump.as_mut())
+                    .await
+                    .expect("the blocked write must stop at the send deadline");
             }
             assert!(ctl.written.lock().unwrap().is_empty());
         }
