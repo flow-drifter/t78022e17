@@ -10,10 +10,10 @@ use std::time::Duration;
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
 use rustix::net::sockopt::{Timeout, set_socket_timeout};
 
-use super::IpsetError;
 use super::proto::{
     self, CreateSpec, Elem, Member, Reply, Request, SetFamily, SetHeader, SetMember, SetType,
 };
+use super::{AgedAddResult, IpsetError};
 
 /// `MSG_TRUNC` (linux/socket.h): `recv` returns the datagram's real length, so a truncated read
 /// is detected instead of silently losing messages.
@@ -108,6 +108,64 @@ fn next_seq(seq: &mut u32) -> u32 {
     *seq
 }
 
+/// Sends one datagram of up to [`BATCH`] requests and collects per-request outcomes.
+///
+/// On a `send` or `recv` transport error, every unresolved slot carries that error and the fatal
+/// transport error is returned so callers stop immediately without submitting further chunks on
+/// the broken socket.
+fn send_and_recv_chunk<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    chunk: &[Request],
+) -> (Vec<Result<(), IpsetError>>, Option<IpsetError>) {
+    let mut dgram = Vec::with_capacity(chunk.len() * 96);
+    let mut seqs = Vec::with_capacity(chunk.len());
+    for r in chunk {
+        let s = next_seq(seq);
+        seqs.push(s);
+        dgram.extend_from_slice(&r.encode(s));
+    }
+    if let Err(e) = io.send(&dgram) {
+        return (vec![Err(e.clone()); chunk.len()], Some(e));
+    }
+    let mut results: Vec<Option<Result<(), IpsetError>>> = vec![None; chunk.len()];
+    let mut pending = chunk.len();
+    let mut fatal: Option<IpsetError> = None;
+    while pending > 0 {
+        match io.recv() {
+            Ok(replies) => {
+                for r in replies {
+                    let Some(idx) = seqs.iter().position(|&s| s == r.seq()) else {
+                        continue;
+                    };
+                    if results[idx].is_some() {
+                        continue;
+                    }
+                    let res = match r {
+                        Reply::Ack { .. } => Ok(()),
+                        Reply::Error { errno, .. } => Err(IpsetError::Kernel(errno)),
+                        _ => continue,
+                    };
+                    results[idx] = Some(res);
+                    pending -= 1;
+                }
+            }
+            Err(e) => {
+                for r in results.iter_mut().filter(|r| r.is_none()) {
+                    *r = Some(Err(e.clone()));
+                }
+                fatal = Some(e);
+                break;
+            }
+        }
+    }
+    let done = results
+        .into_iter()
+        .map(|r| r.unwrap_or(Err(IpsetError::Timeout)))
+        .collect();
+    (done, fatal)
+}
+
 /// Requests answered by an ack each, batched into datagrams of up to [`BATCH`].
 ///
 /// Stops after any transport failure (`send` or `recv` error) and reports that error for all
@@ -116,51 +174,64 @@ fn next_seq(seq: &mut u32) -> u32 {
 fn acked_batch<T: Transport>(io: &mut T, seq: &mut u32, reqs: &[Request]) -> Vec<Result<(), IpsetError>> {
     let mut out = Vec::with_capacity(reqs.len());
     for chunk in reqs.chunks(BATCH) {
-        let mut dgram = Vec::with_capacity(chunk.len() * 96);
-        let mut seqs = Vec::with_capacity(chunk.len());
-        for r in chunk {
-            let s = next_seq(seq);
-            seqs.push(s);
-            dgram.extend_from_slice(&r.encode(s));
-        }
-        if let Err(e) = io.send(&dgram) {
+        let (res, fatal) = send_and_recv_chunk(io, seq, chunk);
+        out.extend(res);
+        if let Some(e) = fatal {
             out.extend(std::iter::repeat_n(Err(e), reqs.len().saturating_sub(out.len())));
             break;
         }
-        let mut results: Vec<Option<Result<(), IpsetError>>> = vec![None; chunk.len()];
-        let mut pending = chunk.len();
-        let mut fatal: Option<IpsetError> = None;
-        while pending > 0 {
-            match io.recv() {
-                Ok(replies) => {
-                    for r in replies {
-                        let Some(idx) = seqs.iter().position(|&s| s == r.seq()) else {
-                            continue;
-                        };
-                        if results[idx].is_some() {
-                            continue;
-                        }
-                        let res = match r {
-                            Reply::Ack { .. } => Ok(()),
-                            Reply::Error { errno, .. } => Err(IpsetError::Kernel(errno)),
-                            _ => continue,
-                        };
-                        results[idx] = Some(res);
-                        pending -= 1;
-                    }
-                }
-                Err(e) => {
-                    for r in results.iter_mut().filter(|r| r.is_none()) {
-                        *r = Some(Err(e.clone()));
-                    }
-                    fatal = Some(e);
-                    break;
-                }
+    }
+    out
+}
+
+/// Adds timed entries in outgoing datagram chunks of up to [`BATCH`], sampling `now()` right
+/// before encoding each chunk (after socket setup/negotiation and after prior chunk ACK waits).
+/// Entries whose `timeout_at` returns `None` are skipped without being sent to the kernel.
+///
+/// Stops immediately after any transport error (never submitting further chunks on the failed
+/// socket) and reports that error for unresolved entries in the failing chunk and all remaining
+/// unsent entries.
+fn add_aged_batch<T: Transport>(
+    io: &mut T,
+    seq: &mut u32,
+    protocol: u8,
+    entries: &[(&str, Elem)],
+    now: &mut dyn FnMut() -> Duration,
+    mut timeout_at: impl FnMut(usize, Duration) -> Option<u32>,
+) -> Vec<AgedAddResult> {
+    let mut out = vec![AgedAddResult::Skipped; entries.len()];
+    let mut reqs: Vec<Request> = Vec::with_capacity(BATCH);
+    let mut idxs: Vec<usize> = Vec::with_capacity(BATCH);
+    let mut i = 0usize;
+
+    while i < entries.len() {
+        reqs.clear();
+        idxs.clear();
+        let send_at = now();
+        while i < entries.len() && reqs.len() < BATCH {
+            if let Some(timeout_s) = timeout_at(i, send_at) {
+                let (set, elem) = entries[i];
+                reqs.push(proto::req_add(protocol, set, &elem, Some(timeout_s)));
+                idxs.push(i);
+            } else {
+                out[i] = AgedAddResult::Skipped;
             }
+            i += 1;
         }
-        out.extend(results.into_iter().map(|r| r.unwrap_or(Err(IpsetError::Timeout))));
+        if reqs.is_empty() {
+            break;
+        }
+        let (res, fatal) = send_and_recv_chunk(io, seq, &reqs);
+        for (&idx, r) in idxs.iter().zip(res) {
+            out[idx] = match r {
+                Ok(()) => AgedAddResult::Added,
+                Err(e) => AgedAddResult::Err(e),
+            };
+        }
         if let Some(e) = fatal {
-            out.extend(std::iter::repeat_n(Err(e), reqs.len().saturating_sub(out.len())));
+            for slot in &mut out[i..] {
+                *slot = AgedAddResult::Err(e.clone());
+            }
             break;
         }
     }
@@ -359,6 +430,17 @@ impl NetlinkIpset {
             .map(|(s, e, t)| proto::req_add(self.protocol, s, e, *t))
             .collect();
         self.acked(&reqs)
+    }
+
+    /// Adds timed entries in outgoing chunks of up to [`BATCH`], computing each chunk's timeouts
+    /// via `timeout_at(index, now())` right before that chunk is encoded and sent.
+    pub fn add_aged(
+        &mut self,
+        ops: &[(&str, Elem)],
+        now: &mut dyn FnMut() -> Duration,
+        timeout_at: impl FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
+        add_aged_batch(&mut self.io, &mut self.seq, self.protocol, ops, now, timeout_at)
     }
 
     pub fn del(&mut self, ops: &[(&str, Elem)]) -> Vec<Result<(), IpsetError>> {
@@ -757,5 +839,153 @@ mod tests {
             ]
         );
         assert_eq!(clock.get(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn add_aged_reages_per_chunk_skips_expired_and_aborts_on_transport_error() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Decode IPSET_ATTR_TIMEOUT (u32 BE inside nested IPSET_ATTR_DATA) from each outgoing
+        // netlink request in a datagram so we verify the exact on-wire TTL sent per chunk.
+        fn wire_timeouts(dgram: &[u8]) -> Vec<(u32, u32)> {
+            let mut out = Vec::new();
+            let mut off = 0usize;
+            while off + 20 <= dgram.len() {
+                let len = u32::from_ne_bytes(dgram[off..off + 4].try_into().unwrap()) as usize;
+                let seq = u32::from_ne_bytes(dgram[off + 8..off + 12].try_into().unwrap());
+                let attrs = &dgram[off + 20..off + len];
+                let mut aoff = 0usize;
+                let mut timeout = None;
+                while aoff + 4 <= attrs.len() {
+                    let alen = u16::from_ne_bytes(attrs[aoff..aoff + 2].try_into().unwrap()) as usize;
+                    let kind = u16::from_ne_bytes(attrs[aoff + 2..aoff + 4].try_into().unwrap())
+                        & proto::NLA_TYPE_MASK;
+                    if kind == proto::IPSET_ATTR_DATA {
+                        let inner = &attrs[aoff + 4..aoff + alen];
+                        let mut ioff = 0usize;
+                        while ioff + 4 <= inner.len() {
+                            let ilen = u16::from_ne_bytes(inner[ioff..ioff + 2].try_into().unwrap()) as usize;
+                            let ikind = u16::from_ne_bytes(inner[ioff + 2..ioff + 4].try_into().unwrap())
+                                & proto::NLA_TYPE_MASK;
+                            if ikind == proto::IPSET_ATTR_TIMEOUT {
+                                timeout =
+                                    Some(u32::from_be_bytes(inner[ioff + 4..ioff + 8].try_into().unwrap()));
+                            }
+                            ioff += (ilen + 3) & !3;
+                        }
+                    }
+                    aoff += (alen + 3) & !3;
+                }
+                out.push((seq, timeout.expect("timeout attr")));
+                off += (len + 3) & !3;
+            }
+            out
+        }
+
+        struct AgedTransport {
+            clock: Rc<Cell<Duration>>,
+            sent_chunks: Vec<Vec<(u32, u32)>>,
+            recv_plan: VecDeque<(Duration, Result<Vec<Reply>, IpsetError>)>,
+        }
+
+        impl Transport for AgedTransport {
+            fn send(&mut self, bytes: &[u8]) -> Result<(), IpsetError> {
+                self.sent_chunks.push(wire_timeouts(bytes));
+                Ok(())
+            }
+            fn recv(&mut self) -> Result<Vec<Reply>, IpsetError> {
+                let (dt, res) = self.recv_plan.pop_front().expect("planned recv");
+                self.clock.set(self.clock.get() + dt);
+                res
+            }
+        }
+
+        let clock = Rc::new(Cell::new(Duration::from_secs(10)));
+        // 2 * BATCH + 10 entries:
+        // - entries 0..64: expiry at t=20 s (10 s left at t=10 s) -> chunk 0 sent with TTL 10
+        // - entries 64..68: expiry at t=12 s -> expired after chunk 0's 3 s ACK wait (t=13 s) -> skipped
+        // - entries 68..132 (64 entries): expiry at t=20 s -> chunk 1 sent at t=13 s with TTL 7;
+        //   first 2 ACKed, then Timeout stops before chunk 2!
+        // - entries 132..138 (6 entries): never sent because chunk 1 aborted on transport error.
+        let entries: Vec<(&str, Elem)> = (0..2 * BATCH + 10)
+            .map(|i| {
+                (
+                    "picket-g4",
+                    Elem::ip(Ipv4Addr::from(0x0a00_0000 + i as u32).into()),
+                )
+            })
+            .collect();
+        let expiries: Vec<Duration> = (0..entries.len())
+            .map(|i| {
+                if (BATCH..BATCH + 4).contains(&i) {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_secs(20)
+                }
+            })
+            .collect();
+
+        // Start seq at u32::MAX - 1 so chunk 0 also exercises u32 wrap skipping 0.
+        let mut seq = u32::MAX - 1;
+        let c0_seqs: Vec<u32> = std::iter::once(u32::MAX).chain(1..=(BATCH as u32 - 1)).collect();
+        let c1_first_seq = BATCH as u32;
+        let mut io = AgedTransport {
+            clock: clock.clone(),
+            sent_chunks: Vec::new(),
+            recv_plan: VecDeque::from([
+                (
+                    Duration::from_secs(3), // chunk 0 ACK wait: clock 10 s -> 13 s
+                    Ok(c0_seqs.iter().map(|&s| Reply::Ack { seq: s }).collect()),
+                ),
+                (
+                    Duration::ZERO,
+                    Ok(vec![
+                        Reply::Ack { seq: c1_first_seq },
+                        Reply::Ack {
+                            seq: c1_first_seq + 1,
+                        },
+                    ]),
+                ),
+                (Duration::from_secs(5), Err(IpsetError::Timeout)),
+            ]),
+        };
+
+        let clock_now = clock.clone();
+        let out = add_aged_batch(
+            &mut io,
+            &mut seq,
+            proto::IPSET_PROTOCOL,
+            &entries,
+            &mut || clock_now.get(),
+            |idx, now| {
+                let left = expiries[idx].checked_sub(now)?;
+                let secs = u32::try_from(left.as_secs()).unwrap_or(u32::MAX);
+                (secs >= 1).then_some(secs)
+            },
+        );
+
+        assert_eq!(out.len(), entries.len());
+        assert_eq!(
+            io.sent_chunks.len(),
+            2,
+            "chunk 2 must never be sent after chunk 1 transport error"
+        );
+        // Chunk 0: 64 entries encoded at t=10 s => TTL 10, wrapping u32::MAX -> 1 (no seq 0).
+        assert_eq!(io.sent_chunks[0].len(), BATCH);
+        assert!(io.sent_chunks[0].iter().all(|&(s, ttl)| s != 0 && ttl == 10));
+        // Chunk 1: 64 live entries (after skipping 4 expired) encoded at t=13 s => TTL 7.
+        assert_eq!(io.sent_chunks[1].len(), BATCH);
+        assert!(io.sent_chunks[1].iter().all(|&(_, ttl)| ttl == 7));
+
+        assert!(out[..BATCH].iter().all(|r| *r == AgedAddResult::Added));
+        assert!(out[BATCH..BATCH + 4].iter().all(|r| *r == AgedAddResult::Skipped));
+        assert_eq!(out[BATCH + 4], AgedAddResult::Added);
+        assert_eq!(out[BATCH + 5], AgedAddResult::Added);
+        assert!(
+            out[BATCH + 6..]
+                .iter()
+                .all(|r| *r == AgedAddResult::Err(IpsetError::Timeout))
+        );
     }
 }

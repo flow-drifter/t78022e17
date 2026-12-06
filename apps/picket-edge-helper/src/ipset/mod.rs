@@ -49,3 +49,15 @@ impl IpsetError {
         )
     }
 }
+
+/// Per-entry outcome of an aged batch add whose TTL is computed right before each outgoing
+/// datagram chunk is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgedAddResult {
+    /// Entry was added to the kernel set.
+    Added,
+    /// Entry had `< 1 s` left when its outgoing chunk was encoded and was skipped without sending.
+    Skipped,
+    /// Entry failed with a kernel, protocol, or transport error.
+    Err(IpsetError),
+}

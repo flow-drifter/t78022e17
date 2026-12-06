@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::backend::{Backend, SetOp};
+use crate::backend::{AgedAddOp, Backend, SetOp};
 use crate::ipset::proto::{IPSET_ERR_HASH_FULL, IPSET_ERR_INVALID_FAMILY, IPSET_ERR_REFERENCED};
-use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetFamily, SetHeader, SetMember, SetType};
+use crate::ipset::{
+    AgedAddResult, CreateSpec, Elem, IpsetError, Member, SetFamily, SetHeader, SetMember, SetType,
+};
 use crate::iptables::model::{Table, join_toks, norm_text, tokenize};
 use crate::iptables::nat::IfAddr;
 use crate::iptables::{ExecError, Family, TableName};
@@ -293,6 +295,17 @@ pub struct FakeState {
     /// Time each control-path add batch takes: the clocks move on by this after it is applied
     /// (a slow restore).
     pub add_ctl_delay: Duration,
+    /// Simulated socket reopen and protocol-negotiation delay charged when the control socket is
+    /// closed (initial call or after a transport error), before encoding chunk 0.
+    pub add_ctl_open_delay: Duration,
+    /// Simulated per-64-entry-chunk ACK wait charged after each outgoing chunk in
+    /// `ipset_add_ctl_aged`, before the next chunk re-ages its entries.
+    pub add_ctl_chunk_delay: Duration,
+    /// Whether the simulated control netlink socket is currently open (dropped on transport error
+    /// and reopened on the next call, mirroring `RealBackend`).
+    pub ctl_socket_open: bool,
+    /// Number of times `ipset_add_ctl_aged` opened/reopened the control socket.
+    pub ctl_socket_opens: usize,
     /// Time each control-path delete batch takes after it is applied.
     pub del_ctl_delay: Duration,
     /// Time each `ipset_header` read takes (before returning).
@@ -373,6 +386,10 @@ impl FakeBackend {
                 write_fail: false,
                 addr_reads: 0,
                 add_ctl_delay: Duration::ZERO,
+                add_ctl_open_delay: Duration::ZERO,
+                add_ctl_chunk_delay: Duration::ZERO,
+                ctl_socket_open: false,
+                ctl_socket_opens: 0,
                 del_ctl_delay: Duration::ZERO,
                 header_delay: Duration::ZERO,
                 list_before_delay: Duration::ZERO,
@@ -811,11 +828,149 @@ impl Backend for FakeBackend {
             }
             None => self.do_add(ops),
         };
+        if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
+            self.st().ctl_socket_open = false;
+        }
         let delay = self.st().add_ctl_delay;
         if !delay.is_zero() && !ops.is_empty() {
             self.advance(delay);
         }
         r
+    }
+
+    fn ipset_add_ctl_aged(
+        &self,
+        ops: &[AgedAddOp],
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
+        const CHUNK: usize = 64;
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        // Mirror RealBackend: open/negotiate the control socket BEFORE chunk 0 samples mono().
+        let (need_open, open_delay, chunk_delay, batch_delay, write_refused) = {
+            let st = self.st();
+            let refused = ops.iter().any(|op| st.ctl_write_fail.iter().any(|s| s == op.set));
+            (
+                !st.ctl_socket_open,
+                st.add_ctl_open_delay,
+                st.add_ctl_chunk_delay,
+                st.add_ctl_delay,
+                refused,
+            )
+        };
+        if need_open {
+            if !open_delay.is_zero() {
+                self.advance(open_delay);
+            }
+            let mut st = self.st();
+            st.ctl_socket_open = true;
+            st.ctl_socket_opens += 1;
+        }
+        if write_refused {
+            let mut st = self.st();
+            st.ctl_socket_open = false;
+            if let Some(log) = st.ctl_log.as_mut() {
+                log.push(CtlLog::Add {
+                    set: ops[0].set,
+                    elems: ops.iter().map(|o| o.elem).collect(),
+                });
+            }
+            return vec![AgedAddResult::Err(IpsetError::Timeout); ops.len()];
+        }
+
+        let mut fault: Option<(usize, IpsetError)> = None;
+        let mut fault_loaded = false;
+        let mut out = vec![AgedAddResult::Skipped; ops.len()];
+        let mut logged_elems: Vec<Elem> = Vec::new();
+        let mut logged_set: Option<&'static str> = None;
+        let mut sent_total = 0usize;
+        let mut i = 0usize;
+        let mut saw_transport = false;
+
+        while i < ops.len() {
+            let send_at = self.mono();
+            let mut chunk_ops: Vec<SetOp> = Vec::with_capacity(CHUNK);
+            let mut chunk_idxs: Vec<usize> = Vec::with_capacity(CHUNK);
+            while i < ops.len() && chunk_ops.len() < CHUNK {
+                if let Some(t) = timeout_at(i, send_at) {
+                    let op = ops[i];
+                    if logged_set.is_none() {
+                        logged_set = Some(op.set);
+                    }
+                    logged_elems.push(op.elem);
+                    chunk_ops.push(SetOp {
+                        set: op.set,
+                        elem: op.elem,
+                        timeout: Some(t),
+                    });
+                    chunk_idxs.push(i);
+                } else {
+                    out[i] = AgedAddResult::Skipped;
+                }
+                i += 1;
+            }
+            if chunk_ops.is_empty() {
+                break;
+            }
+            if !fault_loaded {
+                fault = self.st().add_ctl_faults.pop_front();
+                fault_loaded = true;
+            }
+
+            let fault_in_chunk = fault.as_ref().and_then(|(at, err)| {
+                let end = sent_total + chunk_ops.len();
+                (*at < end).then(|| (at.saturating_sub(sent_total), err.clone()))
+            });
+            let chunk_res = match fault_in_chunk {
+                Some((split, err)) => {
+                    let mut r = self.do_add(&chunk_ops[..split]);
+                    r.extend(std::iter::repeat_n(Err(err), chunk_ops.len() - split));
+                    r
+                }
+                None => self.do_add(&chunk_ops),
+            };
+            sent_total += chunk_ops.len();
+
+            let mut fatal: Option<IpsetError> = None;
+            for (&idx, r) in chunk_idxs.iter().zip(chunk_res) {
+                out[idx] = match r {
+                    Ok(()) => AgedAddResult::Added,
+                    Err(e) => {
+                        if e.is_transport() && fatal.is_none() {
+                            fatal = Some(e.clone());
+                        }
+                        AgedAddResult::Err(e)
+                    }
+                };
+            }
+            if !chunk_delay.is_zero() {
+                self.advance(chunk_delay);
+            }
+            if let Some(e) = fatal {
+                saw_transport = true;
+                for slot in &mut out[i..] {
+                    *slot = AgedAddResult::Err(e.clone());
+                }
+                break;
+            }
+        }
+
+        if let Some(set) = logged_set
+            && let Some(log) = self.st().ctl_log.as_mut()
+        {
+            log.push(CtlLog::Add {
+                set,
+                elems: logged_elems,
+            });
+        }
+        if saw_transport {
+            self.st().ctl_socket_open = false;
+        }
+        if !batch_delay.is_zero() && sent_total > 0 {
+            self.advance(batch_delay);
+        }
+        out
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         if let Some(first) = ops.first()

@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ipset::client::NetlinkIpset;
-use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
+use crate::ipset::{AgedAddResult, CreateSpec, Elem, IpsetError, Member, SetHeader, SetMember};
 use crate::iptables::exec;
 use crate::iptables::nat::IfAddr;
 use crate::iptables::{ExecError, Family, TableName};
@@ -23,6 +23,14 @@ pub struct SetOp {
     pub elem: Elem,
     /// Timeout for an add to a timed set; `None` for the static and exempt sets.
     pub timeout: Option<u32>,
+}
+
+/// One timed control-path add whose remaining TTL is computed right before its outgoing netlink
+/// datagram chunk is sent (after socket open/negotiation and after any prior chunk ACK waits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgedAddOp {
+    pub set: &'static str,
+    pub elem: Elem,
 }
 
 pub trait Backend: Send + Sync + 'static {
@@ -43,6 +51,14 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<SetHeader, IpsetError>;
     fn ipset_list_sets(&self, name: &str, sink: &mut dyn FnMut(SetMember)) -> Result<SetHeader, IpsetError>;
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
+    /// Adds timed entries on the control socket, computing each entry's TTL via
+    /// `timeout_at(index, mono())` right before its outgoing datagram chunk is sent (after socket
+    /// setup/negotiation and earlier chunk ACK waits). Entries returning `None` are skipped.
+    fn ipset_add_ctl_aged(
+        &self,
+        ops: &[AgedAddOp],
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult>;
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>>;
 
     // ipset, fast path (`ensure`, `delete`, the watchdog probe; its own netlink socket)
@@ -180,6 +196,33 @@ impl Backend for RealBackend {
     }
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.ctl, ops, true)
+    }
+    fn ipset_add_ctl_aged(
+        &self,
+        ops: &[AgedAddOp],
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+    ) -> Vec<AgedAddResult> {
+        if ops.is_empty() {
+            return Vec::new();
+        }
+        let origin = self.origin;
+        let mut g = self.ctl.lock().unwrap_or_else(|p| p.into_inner());
+        let sock = match g.take() {
+            Some(s) => s,
+            None => match NetlinkIpset::open() {
+                Ok(s) => s,
+                Err(e) => return vec![AgedAddResult::Err(e); ops.len()],
+            },
+        };
+        let sock = g.insert(sock);
+        let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
+        let r = sock.add_aged(&v, &mut || origin.elapsed(), timeout_at);
+        if r.iter()
+            .any(|x| matches!(x, AgedAddResult::Err(e) if e.is_transport()))
+        {
+            *g = None;
+        }
+        r
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         Self::batch(&self.ctl, ops, false)
