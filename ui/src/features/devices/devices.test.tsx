@@ -67,6 +67,31 @@ function core(extra: Route[] = []) {
 const row = (table: HTMLElement, device: string) => within(table).getByRole("link", { name: device }).closest("tr")!;
 
 describe("seen devices", () => {
+  it("shows the previous range profile when an edit might start naming a device by MAC", async () => {
+    const user = userEvent.setup();
+    const edited = { name: "edited", macs: ["02:00:01:00:00:01"], source_ips: [], profile: "default", tags: [], position: 0 };
+    const lan = { name: "lan", macs: [], source_ips: ["10.1.2.0/24"], profile: "p1", tags: [], position: 1 };
+    const seen = {
+      key: "lan", name: "lan", client: "lan", mac: null, macs: [], addresses: ["10.1.2.3"], dhcp_name: null,
+      edge: EDGE, queries: 1, blocked: 0, last_seen: "2026-11-25T01:18:20Z",
+      configured: { profile: "p1", reason: "client_range", client: "lan" },
+    };
+    core([
+      { method: "GET", path: "/clients", pure: true, body: { items: [edited, lan], next_cursor: null } },
+      { method: "GET", path: "/clients/edited", body: edited },
+      { method: "GET", path: "/devices", body: { items: [seen], total: 1, complete: true, next_cursor: null } },
+    ]);
+    renderApp("/clients/edited");
+    const macs = await screen.findByLabelText("MAC addresses", undefined, T);
+    const form = macs.closest("form")!;
+    await user.type(macs, "02:00:01:00:00:00{Enter}");
+    await user.click(within(form).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact = form.querySelector("[data-slot=impact]");
+    await waitFor(() => expect(impact).toHaveTextContent("lan gets profile p1 either way"), T);
+    expect(impact).toHaveTextContent("Before this change: p1 (from lan)");
+  });
+
   it("lists each device with the profile it gets and how: a client entry, or the default", async () => {
     core();
     renderApp("/devices");

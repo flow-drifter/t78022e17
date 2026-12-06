@@ -364,7 +364,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     if (!profileChanged) return "";
     // Derive previous assignment from actual before-edit effective outcomes of affected slots,
     // rather than blindly repeating `saved.profile` or collapsing heterogeneous dual-stack outcomes.
-    const beforeSource = impact.named.length > 0 ? impact.named : impact.profileOnly;
+    const beforeSource = [...impact.named, ...impact.profileOnly, ...impact.unknown];
     const beforeEntries: { label: string; text: string }[] = [];
     for (const item of beforeSource) {
       const valid = item.addresses.filter((a): a is typeof a & { before: SelectionOutcome } => a.before !== null);

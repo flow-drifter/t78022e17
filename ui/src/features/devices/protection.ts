@@ -313,6 +313,7 @@ export interface DraftIndirectDevice {
 export interface DraftUnknownSlot {
   address: string | null;
   outcome: SelectionOutcome;
+  before: SelectionOutcome | null;
   /** True when the entry claims a formerly unconfigured MAC that may name this range-named device. */
   namingUncertainByMac?: boolean;
   /** True when both MAC and range paths are guaranteed to give the same profile through this draft entry itself. */
@@ -1634,7 +1635,7 @@ export function evaluateClientDraft(
       if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively && !possibleFallthroughUnknown && !hiddenMacReach) continue;
 
       if (possibleFallthroughUnknown) {
-        unknownSlots.push({ address, outcome: after.source === "unknown" ? after : before });
+        unknownSlots.push({ address, outcome: after.source === "unknown" ? after : before, before });
         continue;
       }
 
@@ -1666,6 +1667,7 @@ export function evaluateClientDraft(
           address,
           outcome: after,
           namingUncertainByMac: true,
+          before: saved !== undefined ? before : null,
           alwaysProfiledByDraft: newMacAlt.alwaysProfiledByDraft,
         });
         continue;
@@ -1720,7 +1722,7 @@ export function evaluateClientDraft(
             defaultProfile,
           );
         if (draftReachableAfterUnknown || editChangesAfterUnknown) {
-          unknownSlots.push({ address, outcome: after });
+          unknownSlots.push({ address, outcome: after, before: saved !== undefined ? before : null });
           continue;
         }
       }
