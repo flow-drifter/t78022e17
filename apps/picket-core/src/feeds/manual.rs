@@ -451,6 +451,18 @@ pub(crate) struct Upload {
     pub(crate) budget: SpoolBudget,
 }
 
+impl Upload {
+    /// Keep the upload slot and spool reservation while the blocking worker owns the file.
+    pub(super) async fn compress(self, mut file: StagedFile) -> Result<(StagedFile, Self), SaveError> {
+        tokio::task::spawn_blocking(move || {
+            file.compress().map_err(anyhow::Error::from)?;
+            Ok((file, self))
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+    }
+}
+
 /// Admits one upload ([`MAX_UPLOADS`]), or `503`.
 pub(crate) fn admit(state: &SharedState, body_max: u64) -> Result<Upload, SaveError> {
     let slot = state
@@ -906,6 +918,55 @@ pub(crate) async fn store_and_check(
 mod publish_tests {
     use super::{Base, Needs, SaveError, still_current};
     use crate::config::model::FeedFormat;
+
+    #[test]
+    fn cancelled_import_keeps_its_upload_until_compression_finishes() {
+        use super::{SpoolBudget, Upload, stage_sync_in};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        use tokio::sync::Semaphore;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let staging = tempfile::tempdir().unwrap();
+            let mut staged = stage_sync_in(staging.path(), "feed", 32).unwrap();
+            staged.write(b"example.org\n").unwrap();
+            let file = staged.finish().unwrap();
+            let size = file.size();
+            let slots = Arc::new(Semaphore::new(1));
+            let used = Arc::new(AtomicU64::new(0));
+            let mut upload = Upload {
+                _slot: slots.clone().try_acquire_owned().unwrap(),
+                budget: SpoolBudget {
+                    used: used.clone(),
+                    limit: 32,
+                    mine: 0,
+                },
+            };
+            assert!(upload.budget.take(size));
+
+            // Queue compression behind a gate so we can drop its caller before the worker exits.
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || gate.recv());
+            let mut request = Box::pin(upload.compress(file));
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            drop(request);
+            assert_eq!(slots.available_permits(), 0);
+            assert_eq!(used.load(Ordering::Acquire), size);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(used.load(Ordering::Acquire), 0);
+            assert!(std::fs::read_dir(staging.path()).unwrap().next().is_none());
+        });
+    }
 
     /// #136: the transaction that publishes a manual feed's file (or reports it unchanged)
     /// checks the feed is still the manual feed of the generation the write was accepted for,

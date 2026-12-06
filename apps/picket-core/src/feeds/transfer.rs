@@ -1401,7 +1401,7 @@ pub async fn import(
                 misp_type: target_type,
             };
             if !def.is_manual() {
-                return merge_provider(state, &def, source_gen, binding, made).await;
+                return merge_provider(state, &def, source_gen, binding, made, upload).await;
             }
             let lock = state.feeds.save_lock(&feed);
             let _g = lock.lock().await;
@@ -1513,10 +1513,11 @@ async fn merge_provider(
     source_gen: Option<i64>,
     binding: super::store::ImportBinding,
     made: Made,
+    upload: manual::Upload,
 ) -> Result<Imported, SaveError> {
     // The file's gzip form first, on a blocking thread, holding neither the feed nor the core
     // database writer: the transaction below only renames it into the blob store.
-    let mut file = made.file.compressed().await.map_err(anyhow::Error::from)?;
+    let (mut file, _upload) = upload.compress(made.file).await?;
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
     loop {
         if state.feeds.acquire_for_import(&def.id) {
