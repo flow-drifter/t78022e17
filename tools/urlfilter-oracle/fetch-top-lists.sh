@@ -117,16 +117,17 @@ stream_sha_and_bytes() { # path
 is_valid_utf8() { iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1; }
 
 # Returns 0 on valid UTF-8, 1 on confirmed invalid UTF-8, or 2 on iconv operational failure.
-check_valid_utf8() {
-	cvu_rc=0
-	iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1 || cvu_rc=$?
-	if [ "$cvu_rc" -eq 0 ]; then
-		return 0
-	elif [ "$cvu_rc" -eq 1 ]; then
-		return 1
-	else
-		return 2
-	fi
+check_valid_utf8() { # captured manifest
+	# GNU iconv uses status 1 for both malformed input and read errors. Only its
+	# encoding diagnostics in the C locale establish that the manifest is invalid.
+	cvu_error=$(iconv -f UTF-8 -t UTF-16LE 2>&1 >/dev/null < "$1") && return 0
+	[ "$?" -eq 1 ] || return 2
+	case "$cvu_error" in
+	"iconv: incomplete character or shift sequence at end of buffer") return 1 ;;
+	"iconv: illegal input sequence at position "*)
+		if is_canonical_uint "${cvu_error#"iconv: illegal input sequence at position "}"; then return 1; fi ;;
+	esac
+	return 2
 }
 
 # Returns 0 if `path` is a readable regular non-symlink file, 1 if structurally invalid
@@ -203,7 +204,7 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 	rm -f -- "$vms_nonul"
 	[ "$vms_raw_bytes" = "$vms_clean_bytes" ] || { err "NUL byte in manifest: $vms_display"; return 1; }
 	vms_utf8_rc=0
-	check_valid_utf8 < "$vms_copy" || vms_utf8_rc=$?
+	check_valid_utf8 "$vms_copy" || vms_utf8_rc=$?
 	if [ "$vms_utf8_rc" -eq 1 ]; then
 		err "manifest is not valid UTF-8: $vms_display"
 		return 1

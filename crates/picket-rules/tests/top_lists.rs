@@ -7217,6 +7217,21 @@ mod manifest_tests {
             "symlinked .hold was not pruned"
         );
 
+        let iconv = rig.bin.join("iconv");
+        ShellRig::write_exec(
+            &iconv,
+            concat!(
+                "#!/bin/sh\n",
+                "case \"$(pwd -P)\" in */.replacing.*.complete/old | */.hold.*.saved)\n",
+                "  echo 'iconv: error while reading the input: Input/output error' >&2; exit 1 ;;\n",
+                "esac\nexec /usr/bin/iconv \"$@\"\n",
+            ),
+        );
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        assert!(rep_complete.exists(), "iconv read error lost the complete backup");
+        assert!(hold_saved.exists(), "iconv read error lost the hold");
+        std::fs::remove_file(iconv).unwrap();
+
         // Once the transient error clears, republishing B prefers the complete backup and prunes
         // the newer manifest-only backup; offline recovery from `.replacing.<A>.complete/old` works.
         assert!(rig.repro(&c1, &manifests[1]).status.success());
