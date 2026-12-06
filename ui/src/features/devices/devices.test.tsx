@@ -1712,6 +1712,8 @@ describe("clients and the default profile", () => {
         expect(impact7d2).not.toHaveTextContent("an unknown profile");
       } else {
         expect(impact7d2).toHaveTextContent("an unknown profile (the device's MAC address is not known yet; could get p1)");
+        expect(impact7d2).not.toHaveTextContent("Their queries get the profile p1.");
+        expect(impact7d2).toHaveTextContent("Devices this entry reaches get the profile p1.");
       }
       v7d2.unmount();
     }

@@ -649,6 +649,9 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         if (impact.shadowed.length > 0) {
           return `Other devices this entry reaches get the profile ${draft.profile}.${beforeLabel}`;
         }
+        if (impact.unknown.some((device) => device.addresses.some((a) => a.outcome.source === "unknown"))) {
+          return `Devices this entry reaches get the profile ${draft.profile}.${beforeLabel}`;
+        }
         return `Their queries get the profile ${draft.profile}.${beforeLabel}`;
       }
       const unknownNamed = namedSlots.filter((x) => x.outcome.source === "unknown" && x.outcome.unknownClientIndex === impact.draftIndex);
