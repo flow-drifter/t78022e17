@@ -1055,15 +1055,41 @@ async fn queued_misp_merge_uses_list_type_even_with_an_unreadable_download_versi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_plain_import_is_refused_before_decoding_an_unrelated_misp_summary() {
-    queued_import_with_unreadable_evidence(false).await;
+    let edit = "UPDATE feed_runs SET parse_json = '[]', version = CAST(x'81' AS TEXT)
+                WHERE feed_id = 'agg' AND status = 'accepted';
+                UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'";
+    queued_import_with_unreadable_evidence(false, edit).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queued_misp_import_rejects_unreadable_type_evidence_and_releases_the_slot() {
-    queued_import_with_unreadable_evidence(true).await;
+    queued_import_with_unreadable_evidence(
+        true,
+        "UPDATE feed_runs SET parse_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
+    )
+    .await;
 }
 
-async fn queued_import_with_unreadable_evidence(misp: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_import_ignores_a_discarded_downloads_resolution() {
+    let edit = r#"UPDATE feed_runs SET status = 'rejected', gate = 'discarded',
+                      resolution_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg';
+                  UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"#;
+    queued_import_with_unreadable_evidence(false, edit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_import_ignores_the_hold_clock_for_a_rejected_download() {
+    queued_import_with_unreadable_evidence(
+        false,
+        r#"UPDATE feed_runs SET status = 'rejected', gate = 'entries' WHERE feed_id = 'agg';
+        UPDATE feed_state SET held_since = CAST(x'80' AS TEXT) WHERE feed_id = 'agg';
+        UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'"#,
+    )
+    .await;
+}
+
+async fn queued_import_with_unreadable_evidence(misp: bool, edit: &'static str) {
     let srv = TestServer::start(&[HOST], move |_s: &Seen| {
         if misp {
             Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
@@ -1092,18 +1118,7 @@ async fn queued_import_with_unreadable_evidence(misp: bool) {
     c.state
         .db
         .write(move |db| {
-            if misp {
-                db.execute(
-                    "UPDATE feed_runs SET parse_json = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
-                    [],
-                )?;
-            } else {
-                db.execute(
-                    "UPDATE feed_runs SET parse_json = '[]', version = CAST(x'81' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'",
-                    [],
-                )?;
-                db.execute("UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'", [])?;
-            }
+            db.execute_batch(edit)?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -1125,6 +1140,9 @@ async fn queued_import_with_unreadable_evidence(misp: bool) {
         .await,
         1
     );
+    let alert = "SELECT count(*) FROM alerts WHERE feed_id = ?1 AND dedupe_key = 'feed_held:agg'
+                 AND json_extract(details_json, '$.gate') = 'import_stale'";
+    assert_eq!(count(&c, alert, "agg").await, 1);
     assert_eq!(pending_imports(&c).await, 0);
 }
 

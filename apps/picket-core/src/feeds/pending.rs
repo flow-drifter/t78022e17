@@ -106,15 +106,16 @@ pub struct PendingUpdate {
     pub last_judged: Option<Resolution>,
 }
 
-fn waiting(status: Option<RunStatus>, gate: Option<&str>, resolution: Option<&Resolution>) -> bool {
+fn waiting_gate(status: Option<RunStatus>, gate: Option<&str>) -> bool {
     match status {
         Some(RunStatus::Held) => true,
-        Some(RunStatus::Rejected) => {
-            gate.is_some_and(|g| store::gate_kind(g) == "gate")
-                && resolution.is_none_or(|x| x.how == "rejected")
-        }
+        Some(RunStatus::Rejected) => gate.is_some_and(|g| store::gate_kind(g) == "gate"),
         _ => false,
     }
+}
+
+fn rejection_resolved(status: Option<RunStatus>, resolution: Option<&Resolution>) -> bool {
+    status == Some(RunStatus::Rejected) && resolution.is_some_and(|r| r.how != "rejected")
 }
 
 struct WaitingDownload {
@@ -134,7 +135,7 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
     c.query_row(
         &format!(
             "SELECT id, status, gate, error, downloaded_at, blob, added_json, removed_json, resolution_json,
-                         (SELECT held_since FROM feed_state WHERE feed_id = ?1)
+                         CASE WHEN status = 'held' THEN (SELECT held_since FROM feed_state WHERE feed_id = ?1) END
                   FROM feed_runs WHERE feed_id = ?1 AND {} ORDER BY id DESC LIMIT 1",
             store::DOWNLOAD_KINDS_SQL
         ),
@@ -145,8 +146,11 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
                 return Ok(None);
             }
             let gate: Option<String> = r.get(2)?;
+            if !waiting_gate(status, gate.as_deref()) {
+                return Ok(None);
+            }
             let resolution: Option<Resolution> = store::json_or_default(r.get(8)?);
-            if !waiting(status, gate.as_deref(), resolution.as_ref()) {
+            if rejection_resolved(status, resolution.as_ref()) {
                 return Ok(None);
             }
             Ok(Some(WaitingDownload {
@@ -494,7 +498,9 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
                 // A retried discard: the row as it is.
                 return Ok(Ok((row, None)));
             }
-            if !waiting(row.status, row.gate.as_deref(), row.resolution.as_ref()) {
+            if !waiting_gate(row.status, row.gate.as_deref())
+                || rejection_resolved(row.status, row.resolution.as_ref())
+            {
                 return Ok(Err(if row.gate.as_deref() == Some("superseded") {
                     superseded(run, row.resolution.as_ref().map(|r| r.run))
                 } else {
