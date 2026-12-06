@@ -458,6 +458,144 @@ describe("clients and the default profile", () => {
     expect(screen.queryByText("private MAC")).toBeNull();
   });
 
+  it("reports unknown settings/networks without false refusal or admission, and treats empty admitted_sources as denies-all", async () => {
+    const user = userEvent.setup();
+    const seen = [
+      { key: "192.168.1.20", mac: null, macs: [], addresses: ["192.168.1.20"], name: null, ptr: null, dhcp_name: "desk", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    const restricted = { ...DEFAULT, id: "restricted", name: "Restricted", admitted_sources: [{ network: "office" }] };
+    const denyAll = { ...DEFAULT, id: "deny-all", name: "DenyAll", admitted_sources: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, restricted, denyAll], next_cursor: null } },
+      { method: "GET", path: "/settings", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    renderApp("/new/client");
+    const form = await screen.findByRole("form", { name: "New client" }, T);
+    const impact = () => form.querySelector("[data-slot=impact]") as HTMLElement;
+    await user.type(within(form).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    // Unread settings: must report unknown fallback rather than falsely claiming queries are refused.
+    await waitFor(() => expect(impact()).toHaveTextContent(/fallback protection is not known yet/i), T);
+    expect(impact()).not.toHaveTextContent(/no default profile is set/);
+
+    // Restricted profile with unread networks: must report unknown rather than claiming profile applies.
+    await user.click(within(form).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Restricted (restricted)" }));
+    await waitFor(() => expect(impact()).toHaveTextContent(/Whether profile restricted applies is not known yet/), T);
+    expect(impact()).not.toHaveTextContent("Their queries get the profile restricted.");
+
+    // Empty admitted_sources: [] denies all even while networks are unread, falling through to unknown default (settings failed).
+    await user.click(within(form).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "DenyAll (deny-all)" }));
+    await waitFor(
+      () =>
+        expect(impact()).toHaveTextContent(
+          "Profile deny-all does not apply to desk, so it falls through: desk gets an unknown fallback profile (the default profile is not known yet).",
+        ),
+      T,
+    );
+    expect(impact()).not.toHaveTextContent("Their queries get the profile deny-all.");
+  });
+
+  it("reports per-address dual-stack fallthrough identically regardless of address order", async () => {
+    const user = userEvent.setup();
+    const broad = { name: "broad", macs: [], source_ips: ["192.168.0.0/16"], profile: "p1", tags: [], position: 0 };
+    const lan6 = { name: "lan6", macs: [], source_ips: ["fd00::/64"], profile: "default", tags: [], position: 1 };
+    const runWithOrder = async (addresses: string[]) => {
+      const seen = [
+        { key: "dual", mac: "02:aa:bb:cc:dd:09", macs: ["02:aa:bb:cc:dd:09"], addresses, name: null, ptr: null, dhcp_name: "dual-box", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "client_range", client: "lan6" } },
+      ];
+      core([
+        { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+        { method: "GET", path: "/clients", pure: true, body: { items: [broad, lan6], next_cursor: null } },
+      ]);
+      const { unmount } = renderApp("/new/client");
+      const form = await screen.findByRole("form", { name: "New client" }, T);
+      await user.type(within(form).getByLabelText("MAC addresses"), "02:aa:bb:cc:dd:09{Enter}");
+      const expected = "It assigns no profile, so their queries fall through: dual-box (192.168.1.20) gets profile p1 (from broad); dual-box (fd00::1) gets profile default (from lan6).";
+      await waitFor(() => expect(form.querySelector("[data-slot=impact]")).toHaveTextContent(expected), T);
+      const text = (form.querySelector("[data-slot=impact]") as HTMLElement).textContent;
+      unmount();
+      return text;
+    };
+    const v6First = await runWithOrder(["fd00::1", "192.168.1.20"]);
+    const v4First = await runWithOrder(["192.168.1.20", "fd00::1"]);
+    expect(v6First).toBe(v4First);
+  });
+
+  it("shows narrowing loss on edit and lazy delete-impact in the confirmation dialog", async () => {
+    const user = userEvent.setup();
+    const broad = { name: "broad", macs: [], source_ips: ["192.168.0.0/16"], profile: "p1", tags: [], position: 0 };
+    const namedMac = { name: "named-mac", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 1 };
+    const seen = [
+      { key: "192.168.2.20", mac: null, macs: [], addresses: ["192.168.2.20"], name: null, ptr: null, dhcp_name: "desk", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 3, blocked: 0, configured: { profile: "p1", reason: "client_range", client: "broad" } },
+      { key: "named-mac", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["192.168.2.30"], name: "named-mac", ptr: null, dhcp_name: null, client: "named-mac", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0, configured: { profile: "p1", reason: "client_range", client: "broad" } },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [broad, namedMac], next_cursor: null } },
+      { method: "GET", path: "/clients/broad", body: broad },
+    ]);
+    renderApp("/clients/broad");
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(form).getByRole("button", { name: "Remove 192.168.0.0/16" }));
+    await user.type(within(form).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    await waitFor(
+      () =>
+        expect(form.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "2 seen devices leave this entry: desk, named-mac go from profile p1 to the default profile (default).",
+        ),
+      T,
+    );
+
+    // Opening the delete confirmation evaluates affected devices (including fallthrough consumers).
+    await user.click(within(form).getByRole("button", { name: "Delete client" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete the client entry broad?" }, T);
+    expect(dialog).toHaveTextContent("desk");
+    expect(dialog).toHaveTextContent("named-mac");
+    expect(dialog).toHaveTextContent("goes from profile p1 to the default profile (default)");
+  });
+
+  it("keeps valid colon client names on Add as client and preserves naming entry when configured.client is null", async () => {
+    const namedOnly = { name: "named-only", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 0 };
+    const seen = [
+      { key: "dead:beef:cafe", mac: null, macs: [], addresses: ["192.0.2.55"], name: null, ptr: null, dhcp_name: null, client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 1, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+      { key: "named-only", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["192.0.2.66"], name: "named-only", ptr: null, dhcp_name: null, client: "named-only", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [namedOnly], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/named-only/protection",
+        body: {
+          device: "named-only",
+          client: "named-only",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const { router } = renderApp("/new/client?device=dead:beef:cafe");
+    const form = await screen.findByRole("form", { name: "New client" }, T);
+    await waitFor(() => expect(within(form).getByLabelText("Name")).toHaveValue("dead:beef:cafe"), T);
+    expect(within(form).getAllByText("192.0.2.55").length).toBeGreaterThan(0);
+
+    // Core sends configured: { profile: "default", reason: "default", client: null } alongside Protection.client = "named-only".
+    await act(() => router.navigate({ to: "/devices/$deviceKey", params: { deviceKey: "named-only" } }));
+    expect(await screen.findByRole("heading", { level: 1, name: "named-only" }, T)).toBeInTheDocument();
+    const protection = screen.getByRole("heading", { name: "Protection" }).closest("section") as HTMLElement;
+    expect(protection).toHaveTextContent(
+      "By the current configuration it gets the profile default because it is the default profile: the client entry named-only names this device but assigns no profile.",
+    );
+    expect(within(protection).getByRole("link", { name: "named-only" })).toHaveAttribute("href", "/clients/named-only");
+    expect(within(protection).getByLabelText("Profile assigned by the client entry named-only")).toBeInTheDocument();
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();

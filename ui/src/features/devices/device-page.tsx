@@ -24,8 +24,8 @@ import { endFollow } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { Activity } from "./activity";
 import { useSeenDevices } from "./devices-page";
-import { DeviceMacs, MacBadges, deviceLabel, normalizeMacKey } from "./mac";
-import { evaluateEntryChange, protectionOf, type Protection } from "./protection";
+import { DeviceMacs, MacBadges, deviceLabel, normalizeMac, normalizeMacKey } from "./mac";
+import { clientEntryFor, deviceMac, evaluateEntryChange, protectionOf, type Protection, type SelectionOutcome } from "./protection";
 
 /**
  * What a profile does, in the terms an operator chose it for. `device`: the device whose page
@@ -174,7 +174,7 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const action = useOutcome();
   const settings = useSettings();
   const networks = useEntities("networks");
-  const defaultProfile = settings.data?.settings.default_profile ?? null;
+  const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const options = profiles.map((x) => ({ value: x.id ?? "", label: x.name ? `${x.name} (${x.id})` : x.id }));
   if (!p.entry) {
     return (
@@ -202,17 +202,57 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const changes = changed ? evaluateEntryChange(entry, { ...entry, profile: next }, clients, devices, defaultProfile, ctx) : [];
   const otherChanges = changes.filter((c) => c.device.key !== device.key);
   const others = otherChanges.map((c) => c.device);
-  const allOthersNamedByEntry = otherChanges.every((c) => c.before.naming?.entry.name === entry.name);
+  const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entry.name));
+  const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
   const ownChange = changed
     ? (changes.find((c) => c.device.key === device.key) ?? evaluateEntryChange(entry, { ...entry, profile: next }, clients, [device], defaultProfile, ctx)[0])
     : undefined;
-  const result = ownChange ? ownChange.after.profileId : (next ?? defaultProfile);
-  const resultLabel =
-    ownChange && ownChange.after.source === "client" && ownChange.after.profileClient && ownChange.after.profileClient.entry.name !== entry.name
-      ? `profile ${ownChange.after.profileId} (from ${ownChange.after.profileClient.entry.name})`
-      : result
-        ? `profile ${result}`
-        : "no profile: its queries will be refused";
+
+  const describeDeviceAfter = (o: SelectionOutcome): string => {
+    if (o.source === "client" && o.profileClient) {
+      return o.profileClient.entry.name !== entry.name ? `profile ${o.profileId} (from ${o.profileClient.entry.name})` : `profile ${o.profileId}`;
+    }
+    if (o.source === "default" && o.profileId) return `profile ${o.profileId}`;
+    if (o.source === "unknown") {
+      return o.unknownProfile
+        ? `an unknown outcome (whether ${o.unknownProfile} admits this device is not known yet)`
+        : "an unknown fallback profile (not known yet)";
+    }
+    return "no profile: its queries will be refused";
+  };
+
+  const resultLabel = (() => {
+    if (!ownChange || ownChange.addresses.length === 0) {
+      if (next !== null) return `profile ${next}`;
+      if (defaultProfile === undefined) return "an unknown fallback profile (default profile is not known yet)";
+      return defaultProfile ? `profile ${defaultProfile}` : "no profile: its queries will be refused";
+    }
+    const perAddr = ownChange.addresses.map((a) => ({ address: a.address, text: describeDeviceAfter(a.after) }));
+    const distinct = new Set(perAddr.map((x) => x.text));
+    if (distinct.size === 1) return perAddr[0]?.text ?? "no profile: its queries will be refused";
+    return perAddr.map((x) => (x.address ? `${x.address} → ${x.text}` : x.text)).join("; ");
+  })();
+  const fromLabel = (() => {
+    if (!ownChange || ownChange.addresses.length === 0) {
+      return current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : defaultProfile === undefined ? "an unknown default profile" : "no profile";
+    }
+    const perAddr = ownChange.addresses.map((a) => ({
+      address: a.address,
+      text:
+        a.before.source === "client" && a.before.profileClient
+          ? a.before.profileClient.entry.name !== entry.name
+            ? `profile ${a.before.profileId} (from ${a.before.profileClient.entry.name})`
+            : `profile ${a.before.profileId}`
+          : a.before.source === "default" && a.before.profileId
+            ? `the default profile (${a.before.profileId})`
+            : a.before.source === "unknown"
+              ? "an unknown profile"
+              : "no profile",
+    }));
+    const distinct = new Set(perAddr.map((x) => x.text));
+    if (distinct.size === 1) return perAddr[0]?.text ?? "no profile";
+    return perAddr.map((x) => (x.address ? `${x.address} (${x.text})` : x.text)).join("; ");
+  })();
   const submit = () => {
     const key = followKey(entry.name ?? "");
     followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
@@ -230,7 +270,13 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
             {...control}
             value={next}
             nullable
-            noneLabel={defaultProfile ? `None: use the default profile (${defaultProfile})` : "None: no default profile is set, queries are refused"}
+            noneLabel={
+              defaultProfile === undefined
+                ? "None: use the default profile"
+                : defaultProfile
+                  ? `None: use the default profile (${defaultProfile})`
+                  : "None: no default profile is set, queries are refused"
+            }
             options={options}
             onChange={(v) => {
               setChoice(v);
@@ -245,10 +291,10 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
           <ImpactNote
             title="What this change does"
             lines={[
-              `This device goes from ${current ? `profile ${current}` : defaultProfile ? `the default profile (${defaultProfile})` : "no profile"} to ${resultLabel}.`,
+              `This device goes from ${fromLabel} to ${resultLabel}.`,
               others.length === 0
                 ? `The entry ${entry.name} names no other seen device.`
-                : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${others.length} other seen ${others.length === 1 ? "device" : "devices"}, which change with it: ${others
+                : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${others.length} other seen ${others.length === 1 ? "device" : "devices"}, ${anyOtherUnknown ? "whose admission is not fully known yet" : "which change with it"}: ${others
                     .slice(0, 5)
                     .map(deviceLabel)
                     .join(", ")}${others.length > 5 ? ` and ${others.length - 5} more` : ""}.`,
@@ -284,7 +330,19 @@ export function DevicePage() {
   const device: SeenDevice = seen ?? { key: deviceKey, addresses: [], macs: [], queries: 0, blocked: 0, mac: normalizeMacKey(deviceKey), configured: prot.data?.configured ?? { reason: "none" } };
   const ready = clients.data !== undefined && profiles.data !== undefined && settings.data !== undefined && devices.data !== undefined;
   const failed = clients.error ?? profiles.error ?? settings.error ?? devices.error ?? prot.error;
-  const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data) : null;
+  const namingEntry = ((): { entry: ClientDef; matchedBy: "mac" | "source_range" } | null => {
+    if (!clients.data || prot.data?.configured.client) return null;
+    if (prot.data?.client) {
+      const found = clients.data.find((x) => x.name === prot.data.client);
+      if (found) {
+        const ownMac = deviceMac(device);
+        const byMac = ownMac !== null && (found.macs ?? []).some((m) => normalizeMac(m) === ownMac);
+        return { entry: found, matchedBy: byMac ? "mac" : "source_range" };
+      }
+    }
+    return clientEntryFor(device, clients.data);
+  })();
+  const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data, namingEntry) : null;
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">

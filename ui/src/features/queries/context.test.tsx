@@ -114,6 +114,24 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     });
     // List order decides between ranges of the same length only.
     expect(chooseProfile({ device: null, address: "192.168.1.130" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "kids", through: { kind: "range_entry", entry: "kids-network" } });
+    // First owner keeps each canonical prefix even when names-only, including mapped IPv6 duplicates.
+    const dupCanonical = [
+      client("first-names-only", [], ["192.168.1.99/24"], null),
+      client("dup-mapped", [], ["::ffff:192.168.1.0/120"], "kids"),
+      client("broad", [], ["192.168.0.0/16"], "lan-profile"),
+    ];
+    expect(chooseProfile({ device: null, address: "192.168.1.50" }, dupCanonical, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "lan-profile",
+      through: { kind: "range_entry", entry: "broad", range: "192.168.0.0/16" },
+      passedOver: [{ entry: "first-names-only", why: "no_profile" }],
+    });
+    // Explicitly empty admitted_sources denies all and falls through.
+    const emptyAdmitted: ProfileDef[] = [{ id: "empty", admitted_sources: [] }, ...profiles];
+    expect(chooseProfile({ device: null, address: "192.168.1.50" }, [client("narrow", [], ["192.168.1.0/24"], "empty"), client("broad", [], ["192.168.0.0/16"], "lan-profile")], emptyAdmitted, "fallback", NETS)).toMatchObject({
+      profileId: "lan-profile",
+      through: { kind: "range_entry", entry: "broad" },
+      passedOver: [{ entry: "narrow", why: "not_admitted", profile: "empty" }],
+    });
     expect(chooseProfile({ device: "named-only", address: "10.0.0.1" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "fallback", through: { kind: "default" }, passedOver: [{ entry: "named-only", why: "no_profile" }] });
     expect(chooseProfile({ device: null, address: "10.0.0.1" }, clients, profiles, null, NETS)).toMatchObject({ profileId: null, through: { kind: "none" }, passedOver: [] });
   });

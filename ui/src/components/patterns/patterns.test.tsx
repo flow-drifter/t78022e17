@@ -515,10 +515,40 @@ describe("change impact and action outcomes", () => {
 
 describe("typed inputs", () => {
   it("tells addresses and ranges from other text", () => {
-    for (const ok of ["192.0.2.1", "192.0.2.0/24", "2001:db8::1", "2001:db8::/32", "::1", "fe80::1/64"]) expect(isAddressOrRange(ok), ok).toBe(true);
-    for (const bad of ["", "192.0.2", "192.0.2.256", "192.0.2.0/33", "host.example", "2001:db8::/129", "1::2::3", "192.0.2.1/2/3"]) expect(isAddressOrRange(bad), bad).toBe(false);
+    for (const ok of [
+      "192.0.2.1",
+      "192.0.2.0/24",
+      "2001:db8::1",
+      "2001:db8::/32",
+      "::1",
+      "fe80::1/64",
+      "::ffff:192.168.1.0/120",
+      "::ffff:10.0.0.0/104",
+      "::ffff:192.168.1.1",
+    ]) {
+      expect(isAddressOrRange(ok), ok).toBe(true);
+    }
+    for (const bad of [
+      "",
+      "192.0.2",
+      "192.0.2.256",
+      "192.0.2.0/33",
+      "192.0.2.0/000",
+      "192.0.2.0/024",
+      "192.0.2.0/",
+      "192.168.01.1",
+      "host.example",
+      "2001:db8::/129",
+      "2001:db8::/000",
+      "1::2::3",
+      "192.0.2.1/2/3",
+    ]) {
+      expect(isAddressOrRange(bad), bad).toBe(false);
+    }
     expect(normalizeMac("AA-BB-CC-DD-EE-FF")).toBe("aa:bb:cc:dd:ee:ff");
+    expect(normalizeMac("aa:bb-cc:dd:ee:ff")).toBe("aa:bb:cc:dd:ee:ff");
     expect(normalizeMac("aabb.ccdd.eeff")).toBe("aa:bb:cc:dd:ee:ff");
+    expect(normalizeMac("AABBCCDDEEFF")).toBe("aa:bb:cc:dd:ee:ff");
     expect(normalizeMac("  02:AA:BB:CC:DD:01  ")).toBe("02:aa:bb:cc:dd:01");
     expect(normalizeMac("aa:bb")).toBeNull();
     // Complete MAC format is required: 12-hex IPv6 addresses, client names and malformed shapes are rejected.
@@ -527,8 +557,7 @@ describe("typed inputs", () => {
       "fe80::1234:5678",
       "::ffff:192.168.1.1",
       "office-beef-1234",
-      "deadbeefcafe",
-      "aa:bb-cc:dd:ee:ff",
+      "dead:beef:cafe",
       "aaa:b:cc:dd:ee:ff",
       "aa:bb:cc:dd:ee:f",
       "aa:bb:cc:dd:ee:ff:00",
@@ -537,10 +566,11 @@ describe("typed inputs", () => {
     ]) {
       expect(normalizeMac(bad), bad).toBeNull();
     }
-    // Device keys additionally reject Cisco dot notation (which core allows as a client name) and surrounding whitespace.
+    // Device keys accept core's colon/hyphen pair MACs and reject compact 12-hex, Cisco dot notation and client names.
     expect(normalizeMacKey("02:AA:BB:CC:DD:01")).toBe("02:aa:bb:cc:dd:01");
     expect(normalizeMacKey("AA-BB-CC-DD-EE-FF")).toBe("aa:bb:cc:dd:ee:ff");
-    for (const badKey of ["aabb.ccdd.eeff", "2001:db8::ab:cd:e", "office-beef-1234", "deadbeefcafe", " 02:aa:bb:cc:dd:01 "]) {
+    expect(normalizeMacKey("aa:bb-cc:dd:ee:ff")).toBe("aa:bb:cc:dd:ee:ff");
+    for (const badKey of ["aabb.ccdd.eeff", "deadbeefcafe", "dead:beef:cafe", "2001:db8::ab:cd:e", "office-beef-1234", " 02:aa:bb:cc:dd:01 "]) {
       expect(normalizeMacKey(badKey), badKey).toBeNull();
     }
   });

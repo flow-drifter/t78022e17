@@ -1,4 +1,5 @@
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
+import { parseIpExact } from "@/lib/net";
 import { SafeText } from "@/components/patterns/text";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -102,8 +103,8 @@ export function DeviceMacs({ device }: { device: Pick<SeenDevice, "mac" | "macs"
   );
 }
 
-/** An IP address as a device key (logs/query.rs: a device the edges key by its address). A MAC address has the same letters: ask `sourceAddressOf` which of the two a key is. */
-export const isAddressKey = (key: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(key) || (key.includes(":") && /^[0-9a-f:.]+$/i.test(key));
+/** An IP address as a device key (logs/query.rs: a device the edges key by its address), validated strictly so valid client names such as `dead:beef:cafe` keep their identity. */
+export const isAddressKey = (key: string) => parseIpExact(key) !== null;
 
 /**
  * The source address a device key is, or null for a device the edges identified. Core keys a

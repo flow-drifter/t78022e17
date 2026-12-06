@@ -3,8 +3,8 @@
 // printers), created, replaced and deleted with the refusals core makes: a built-in network is
 // read-only and its id taken, an entry must be an address, a range or a MAC address, and a
 // network something still names can't be deleted. It wraps the rest of the demo's API (`inner`).
-import { isIPv6 } from "node:net";
 import type { EdgeView, NetworkDef, ProfileDef, Settings } from "../src/api/types";
+import { normalizeMacKey, parseRange } from "../src/lib/net";
 import type { DemoState } from "./seed";
 
 interface Answer {
@@ -17,21 +17,8 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 const refuse = (status: number, code: string, message: string, issues?: unknown[]): Answer => ({ status, body: { error: { code, message, ...(issues ? { issues } : {}) } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
-const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(\/(\d{1,2}))?$/;
-const mac = /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/i;
-/** An IPv6 address, or a range of one (a prefix of 0 to 128); no zone. */
-function isV6Entry(e: string) {
-  const [address = "", prefix, ...more] = e.split("/");
-  if (more.length > 0 || address.includes("%") || !isIPv6(address)) return false;
-  return prefix === undefined || (/^\d{1,3}$/.test(prefix) && Number(prefix) <= 128);
-}
-
-/** What core takes as an entry, roughly: an IPv4 address or range, an IPv6 one, or a MAC address. */
-const isEntry = (e: string) => {
-  const m = v4.exec(e);
-  if (m) return m.slice(1, 5).every((p) => Number(p) <= 255) && (m[6] === undefined || Number(m[6]) <= 32);
-  return mac.test(e) || isV6Entry(e);
-};
+/** What core takes as a network entry: a valid IPv4/IPv6 address or CIDR range, or a core MAC address. */
+const isEntry = (e: string) => parseRange(e) !== null || normalizeMacKey(e.trim()) !== null;
 
 /** The networks core builds in: from its captured answer. */
 const builtIns = (s: DemoState) => (s.fixtures["/networks"] as { items: NetworkDef[] }).items;

@@ -10,7 +10,8 @@
 // does not hold the MAC of a device an entry named. So the MAC entry is found by that name.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
-import { inRange, parseRange } from "@/features/devices/protection";
+import { inRange, parseIp, parseRange } from "@/lib/net";
+import { compileClients, rangeMatchesForIp } from "@/features/devices/selection";
 import { EVERYONE, expandSources } from "@/features/networks/model";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
@@ -52,11 +53,19 @@ export function chooseProfile(
   networks: NetworkDef[],
 ): ProfileChoice {
   const { address } = source;
+  const compiled = compileClients(clients);
+  const parsedIp = parseIp(address);
   const loggedMac = source.device ? normalizeMacKey(source.device) : null;
-  const named = source.device && !loggedMac ? clients.find((c) => c.name === source.device) : undefined;
-  // The entry that lists the device's MAC: by the MAC the edge logged, or the entry the edge named
-  // the device by when that entry lists MACs and none of its ranges holds the address.
-  const macEntry = loggedMac ? clients.find((c) => (c.macs ?? []).some((m) => normalizeMac(m) === loggedMac)) : named && (named.macs ?? []).length > 0 && holding(named, address) === null ? named : undefined;
+  const namedIdx = source.device && !loggedMac ? clients.findIndex((c) => c.name === source.device) : -1;
+  const named = namedIdx >= 0 ? clients[namedIdx] : undefined;
+  // The entry that lists the device's MAC: by the MAC the edge logged (first owner), or the entry
+  // the edge named the device by when that entry lists MACs and none of its ranges holds the address.
+  const macIdx = loggedMac
+    ? compiled.macOwner.get(loggedMac)
+    : named && (named.macs ?? []).length > 0 && holding(named, address) === null
+      ? namedIdx
+      : undefined;
+  const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
   // The device's MAC: known when the edge logged it, or when the entry that named it lists one.
   const macs = loggedMac ? [loggedMac] : (macEntry?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
 
@@ -101,12 +110,12 @@ export function chooseProfile(
     if (t && "profile" in t) return { profileId: t.profile, through: { kind: "mac_entry", entry: macEntry.name ?? "" }, passedOver };
     if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: macEntry.name ?? "" } };
   }
-  // The entries whose ranges hold the address: the most specific range first, then the list's order.
-  const byRange = clients
-    .map((entry, index) => ({ entry, index, range: holding(entry, address) }))
-    .filter((x): x is { entry: ClientDef; index: number; range: string } => x.range !== null && x.entry !== macEntry)
-    .sort((a, b) => prefixLength(b.range) - prefixLength(a.range) || a.index - b.index);
-  for (const { entry, range } of byRange) {
+  // The entries whose owned canonical ranges hold the address: most specific first, first owner on
+  // duplicate canonical prefixes (even when names-only or written as an IPv4-mapped IPv6 prefix).
+  const byRange = parsedIp ? rangeMatchesForIp(compiled, parsedIp).filter((x) => x.index !== macIdx) : [];
+  for (const { index, range } of byRange) {
+    const entry = clients[index];
+    if (!entry) continue;
     const t = tryEntry(entry);
     if (t && "profile" in t) return { profileId: t.profile, through: { kind: "range_entry", entry: entry.name ?? "", range }, passedOver };
     if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: entry.name ?? "" } };

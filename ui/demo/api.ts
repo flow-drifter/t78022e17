@@ -2,7 +2,7 @@
 // state, applies the changes the validated journeys make (clients, the default profile, profiles, a
 // bundle's feeds) and lets them travel to the edges over a few seconds, the way a real save is
 // built, published and applied. Everything else is answered from core's captured fixtures.
-import type { BundleDef, ClientDef, LogRecord } from "../src/api/types";
+import type { BundleDef, ClientDef, LogRecord, NetworkDef } from "../src/api/types";
 import { withInvestigate } from "./investigate";
 import { withNetwork } from "./network";
 import { withNetworks } from "./networks";
@@ -12,25 +12,11 @@ import { withSession } from "./session";
 import { withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
-import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
+import { deviceAnswers } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
+import { clientEntryFor, configuredSelection } from "../src/features/devices/selection";
 
-/** The demo's client matcher: a MAC, else an IPv4 address in an entry's range (the app's own matcher has IPv6 too). */
-const demoEntryFor: EntryFor = (d, clients) => {
-  const mac = (d.mac ?? "").toLowerCase();
-  const byMac = mac ? clients.find((c) => (c.macs ?? []).some((m) => m.toLowerCase() === mac)) : undefined;
-  if (byMac) return { entry: byMac, matchedBy: "mac" };
-  const v4 = (a: string) => a.split(".").reduce((n, x) => n * 256 + Number(x), 0);
-  const inRange = (a: string, r: string) => {
-    const [net, bits = "32"] = r.split("/");
-    if (!/^\d+\.\d+\.\d+\.\d+$/.test(a) || !/^\d+\.\d+\.\d+\.\d+$/.test(net)) return a === net;
-    const size = 2 ** (32 - Number(bits));
-    return Math.floor(v4(a) / size) === Math.floor(v4(net) / size);
-  };
-  const byRange = clients.find((c) => (c.source_ips ?? []).some((r) => d.addresses.some((a) => inRange(a, r))));
-  return byRange ? { entry: byRange, matchedBy: "source_range" } : null;
-};
-const { configuredFor, protectionAnswer, reachAnswer } = deviceAnswers(demoEntryFor);
+const { configuredFor, protectionAnswer, reachAnswer } = deviceAnswers(clientEntryFor, configuredSelection);
 
 export interface Answer {
   status: number;
@@ -374,9 +360,21 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return c ? ok(c) : notFound("client");
     }
     // What each device gets is core's (`configured`, a device's protection, a profile's reach: A-4).
-    const lookup = (p: string): unknown => (p === "/clients" ? { items: s.clients } : p === "/settings" ? { settings: { default_profile: s.defaultProfile } } : p === "/devices" ? { items: s.devices } : undefined);
+    const builtInNets = (s.fixtures["/networks"] as { items?: NetworkDef[] } | undefined)?.items ?? [];
+    const baseLookup = (p: string): unknown =>
+      p === "/clients"
+        ? { items: s.clients }
+        : p === "/settings"
+          ? { settings: { default_profile: s.defaultProfile } }
+          : p === "/profiles"
+            ? { items: s.profiles }
+            : p === "/networks"
+              ? { items: [...builtInNets, ...s.networks] }
+              : undefined;
+    const devicesWithConfigured = () => s.devices.map((d) => ({ ...d, configured: configuredFor(d, baseLookup) }));
+    const lookup = (p: string): unknown => (p === "/devices" ? { items: devicesWithConfigured() } : baseLookup(p));
     if (path === "/devices") {
-      const items = s.devices.map((d) => ({ ...d, configured: configuredFor(d, lookup) }));
+      const items = devicesWithConfigured();
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
     const protection = protectionAnswer(path, lookup) ?? reachAnswer(path, lookup);

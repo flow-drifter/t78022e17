@@ -4,6 +4,7 @@
 // MAC, else by range, else the default). A test that states its own answer keeps it. The matcher
 // is passed in: the demo (tsconfig.node.json, no path aliases or JSX) brings a simpler one.
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "../api/types";
+import { parseIpExact } from "../lib/net";
 
 /** How a client entry is found for a device. */
 export type EntryFor = (d: Pick<SeenDevice, "key" | "mac" | "addresses">, clients: ClientDef[]) => { entry: ClientDef; matchedBy: "mac" | "source_range" } | null;
@@ -33,7 +34,7 @@ export function deviceAnswers(entryFor: EntryFor, matchConfigured?: ConfiguredMa
     const found = entryFor(d, clients);
     const reason = found?.matchedBy === "mac" ? "client_mac" : "client_range";
     if (found?.entry.profile) return { profile: found.entry.profile, reason, client: found.entry.name ?? null };
-    return def ? { profile: def, reason: "default", client: found?.entry.name ?? null } : { profile: null, reason: "none", client: found?.entry.name ?? null };
+    return def ? { profile: def, reason: "default", client: null } : { profile: null, reason: "none", client: null };
   }
 
   /** A `/devices` answer whose rows carry `configured` and `blocked`. */
@@ -51,12 +52,14 @@ export function deviceAnswers(entryFor: EntryFor, matchConfigured?: ConfiguredMa
     const key = decodeURIComponent(m[1]!);
     const list = (withConfigured("/devices", lookup("/devices"), lookup) as { items?: SeenDevice[] } | undefined)?.items ?? [];
     const d = list.find((x) => x.key === key);
-    const configured = d?.configured ?? configuredFor({ key, mac: null, addresses: /^[0-9.:a-f]+$/i.test(key) && !key.includes("-") ? [key] : [] }, lookup);
+    const subject = d ?? { key, mac: null, addresses: parseIpExact(key) ? [key] : [] };
+    const configured = d?.configured ?? configuredFor(subject, lookup);
+    const namingClient = entryFor(subject, config(lookup).clients)?.entry.name ?? null;
     const to = new Date().toISOString();
     const from = new Date(Date.now() - 86_400_000).toISOString();
     return {
       device: key,
-      client: configured.client ?? null,
+      client: namingClient ?? configured.client ?? null,
       configured,
       observed: d && d.queries > 0 ? [{ profile: configured.profile ?? null, selected: configured.reason === "none" ? null : configured.reason, edge: d.edge ?? "", listener: "plain-53", queries: d.queries, last_seen: d.last_seen ?? to }] : [],
       complete: true,

@@ -55,8 +55,39 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     const request = demo();
     const create = (id: string, entry: string) => request("POST", "/networks", { id, name: id, entries: [entry] }).status;
     expect(create("a", "2001:db8::/64")).toBe(201);
+    expect(create("mapped", "::ffff:192.168.1.0/120")).toBe(201);
     expect(create("b", "2001:db8::/129")).toBe(422);
     expect(create("c", ":")).toBe(422);
+    expect(create("zeros-v4", "192.168.1.0/000")).toBe(422);
+    expect(create("zeros-v6", "2001:db8::/000")).toBe(422);
+    expect(create("empty-prefix", "192.168.1.0/")).toBe(422);
+    expect(create("octal-v4", "192.168.01.0/24")).toBe(422);
+  });
+
+  it("matches demo device configured answers to core precedence, admission fallthrough and null client on default", () => {
+    const state = seed({ ...wave5, ...core });
+    // Put a broader subnet before a narrower one, a names-only MAC entry, and a profile with network admission (`guests` only admits `guest-wifi` = 192.168.50.0/24).
+    state.clients = [
+      { name: "broad", macs: [], source_ips: ["192.168.0.0/16"], profile: "guests", tags: [], position: 0 },
+      { name: "narrow", macs: [], source_ips: ["192.168.50.0/24"], profile: "kids", tags: [], position: 1 },
+      { name: "lan-kids", macs: [], source_ips: ["192.168.1.0/24"], profile: "kids", tags: [], position: 2 },
+      { name: "named-only", macs: ["3c:22:fb:10:20:30"], source_ips: [], profile: null, tags: [], position: 3 },
+      { name: "printers", macs: [], source_ips: ["10.0.20.0/28"], profile: null, tags: [], position: 4 },
+    ];
+    const request = (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body);
+    const devices = (request("GET", "/devices").body as { items: { key: string; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
+    // 192.168.50.23 gets narrow (/24) over earlier broad (/16).
+    expect(devices.find((d) => d.key === "192.168.50.23")?.configured).toEqual({ profile: "kids", reason: "client_range", client: "narrow" });
+    // emma-tablet (MAC in named-only, IP 192.168.1.140) falls through to more specific lan-kids (/24) over broad (/16).
+    expect(devices.find((d) => d.key === "emma-tablet")?.configured).toEqual({ profile: "kids", reason: "client_range", client: "lan-kids" });
+    // 192.168.7.12 matches broad (guests), but guests only admits guest-wifi (192.168.50.0/24), so it falls through to default with client: null.
+    expect(devices.find((d) => d.key === "192.168.7.12")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
+    // 10.0.20.5 is named by names-only printers with no broader range -> default with client: null (matching core).
+    expect(devices.find((d) => d.key === "10.0.20.5")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
+    // Device protection endpoint still reports the naming client beside configured.client: null.
+    const prot = request("GET", "/devices/10.0.20.5/protection").body as { client: string | null; configured: { profile?: string | null; reason: string; client?: string | null } };
+    expect(prot.client).toBe("printers");
+    expect(prot.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
   });
 
   it("renames the seeded trust store with its own certificates", () => {
