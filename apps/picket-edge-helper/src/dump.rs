@@ -525,6 +525,18 @@ mod tests {
     }
 
     #[test]
+    fn fake_list_accounts_for_time_spent_in_a_previous_callback() {
+        let b = setup(2);
+        let mut timeouts = Vec::new();
+        b.ipset_list("picket4", &mut |member| {
+            timeouts.push(member.timeout);
+            b.advance(Duration::from_secs(2));
+        })
+        .unwrap();
+        assert_eq!(timeouts, [Some(10), Some(9)]);
+    }
+
+    #[test]
     fn pages_age_timeouts_and_drop_expired() {
         let b = setup(100);
         let store = Mutex::new(DumpStore::default());

@@ -669,14 +669,13 @@ impl Backend for FakeBackend {
         if !before_delay.is_zero() {
             self.advance(before_delay);
         }
-        let (h, now, members) = {
+        let (h, members) = {
             let mut st = self.st();
             let mut h = if let Some(ov) = st.list_header_override.get(name).cloned() {
                 ov
             } else {
                 Self::header_of(&mut st, name).ok_or(IpsetError::Kernel(2))?
             };
-            let now = st.mono;
             let members: Option<Vec<(Elem, Option<Duration>, bool)>> = st.sets.get(name).map(|s| {
                 s.members
                     .iter()
@@ -688,7 +687,7 @@ impl Backend for FakeBackend {
             {
                 h.undecoded = ls.members.len() as u32 + ls.undecoded;
             }
-            (h, now, members)
+            (h, members)
         };
         if let Some(members) = members {
             let timed = h.timeout.is_some();
@@ -696,11 +695,7 @@ impl Backend for FakeBackend {
                 if idx > 0 && !per_row_delay.is_zero() {
                     self.advance(per_row_delay);
                 }
-                let row_now = if per_row_delay.is_zero() {
-                    now
-                } else {
-                    self.st().mono
-                };
+                let row_now = self.mono();
                 let timeout = match (timed, exp) {
                     (false, _) => None,
                     (true, None) => Some(0),
