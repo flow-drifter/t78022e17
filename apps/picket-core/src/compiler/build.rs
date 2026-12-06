@@ -527,10 +527,16 @@ impl BuildJob {
         self.started = Some(std::time::Instant::now());
         let mut request = self.cx.compiler.take_request(&self.bundle);
         let b_inc = self.bundle.clone();
+        #[cfg(feature = "testkit")]
+        let inject_setup_read_err = self.cx.compiler.take_injected_setup_read_failure(&self.bundle);
         let (live_inc, cur_state) = self
             .cx
             .db
             .read(move |c| {
+                #[cfg(feature = "testkit")]
+                if let Some(err) = inject_setup_read_err {
+                    anyhow::bail!(err);
+                }
                 let inc = store::incarnation(c, &b_inc)?;
                 let st = if inc.is_some() {
                     store::build_state(c, &b_inc)?
@@ -2062,6 +2068,36 @@ impl HeavyJob for BuildJob {
                     // final busy state.
                     self.guard = None;
                     Ok(Step::Done)
+                }
+                // A step that failed before identifying the bundle's incarnation (e.g. transient
+                // initial setup DB read error): never attribute a terminal failure or alert to an
+                // unknown or freshly recreated owner; release work and retry cleanly.
+                Err(e) if self.attempt_incarnation.is_none() => {
+                    let msg = format!("{e:#}");
+                    tracing::warn!(
+                        bundle = %self.bundle,
+                        error = %msg,
+                        "bundle build failed before identifying bundle incarnation; scheduling retry"
+                    );
+                    self.cx.keys.end_build(&self.bundle);
+                    self.ctx = None;
+                    self.attempt_def_hash = None;
+                    self.attempt_saved_def_hash = None;
+                    self.attempt_target_seq = None;
+                    self.phase = Phase::Done;
+                    self.cx
+                        .compiler
+                        .schedule_retry(&self.bundle, self.cx.clock.instant());
+                    self.cx.compiler.announce(super::BuildEvent::Failed {
+                        bundle: self.bundle.clone(),
+                        error: msg.clone(),
+                    });
+                    self.guard = None;
+                    if panicked {
+                        Err(anyhow!(msg))
+                    } else {
+                        Ok(Step::Done)
+                    }
                 }
                 // A step that failed because the bundle was deleted meanwhile, or created again
                 // (its retirement took the work rows): retire only our old incarnation, raising

@@ -37,7 +37,7 @@ export interface BuildAsk {
   requestId?: string | null;
   baseline?: BundleBuildBaseline | null;
   /** Latched terminal outcome once this request finishes, so later retries or events cannot rewrite it. */
-  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" }> | null;
+  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" | "evicted" }> | null;
 }
 
 /** Parses core's `<incarnation>:<seq>` request identity without losing 64-bit incarnation precision. */
@@ -52,13 +52,15 @@ export function parseBuildRequestId(id: string | null | undefined): { inc: strin
 
 export type BuildRequestResult =
   | { kind: "ok" | "failed"; attempt: number; durationMs: number | null }
-  | { kind: "superseded" };
+  | { kind: "superseded" }
+  | { kind: "evicted" };
 
 /**
  * Resolves the exact completed attempt/outcome for `askId` (`<incarnation>:<seq>`) from core's
- * durable `request_outcomes` list. Returns `{ kind: "superseded" }` only from a post-acceptance
- * status read (`readOrder(status) > answeredAt`) when the bundle's live incarnation changed
- * (deleted & recreated) or the sequence aged out of the bounded retention window while idle.
+ * durable `request_outcomes` list. From a post-acceptance status read (`readOrder(status) > answeredAt`):
+ * - returns `{ kind: "superseded" }` when the bundle's live incarnation changed (deleted & recreated);
+ * - returns `{ kind: "evicted" }` when the sequence completed earlier and aged out of the bounded
+ *   64-attempt retention window (`want.seq < minFromSeq` for the same incarnation).
  */
 export function buildRequestResult(
   askId: string | null | undefined,
@@ -83,14 +85,14 @@ export function buildRequestResult(
   if (status.incarnation && status.incarnation !== want.inc) {
     return { kind: "superseded" };
   }
-  if (!status.building && outcomes.length > 0) {
+  if (outcomes.length > 0) {
     let minFromSeq = Infinity;
     for (const o of outcomes) {
       if (o.incarnation !== want.inc) continue;
       if (o.from_seq < minFromSeq) minFromSeq = o.from_seq;
     }
     if (Number.isFinite(minFromSeq) && want.seq < minFromSeq) {
-      return { kind: "superseded" };
+      return { kind: "evicted" };
     }
   }
   return null;
@@ -129,7 +131,13 @@ export function buildOver(ask: BuildAsk, report: JobReport | undefined, status: 
 }
 
 /** What became of the build asked for: waiting, running, or how it ended. */
-export type BuildProgress = { state: "queued" } | { state: "running" } | { state: "done"; ms: number | null } | { state: "failed"; ms: number | null } | { state: "superseded" };
+export type BuildProgress =
+  | { state: "queued" }
+  | { state: "running" }
+  | { state: "done"; ms: number | null }
+  | { state: "failed"; ms: number | null }
+  | { state: "superseded" }
+  | { state: "evicted" };
 
 export function buildProgress(ask: BuildAsk, report: JobReport | undefined, status: BundleDetail | undefined): BuildProgress {
   if (ask.settled) return ask.settled;
@@ -139,6 +147,7 @@ export function buildProgress(ask: BuildAsk, report: JobReport | undefined, stat
     const result = buildRequestResult(ask.requestId, status, ask.answered);
     if (result !== null) {
       if (result.kind === "superseded") return { state: "superseded" };
+      if (result.kind === "evicted") return { state: "evicted" };
       // Attribute elapsed time strictly from core's outcome record (`duration_ms`), never from
       // WebSocket `job end` reports which carry no request/attempt identity and may belong to a
       // delayed unrelated build.
@@ -217,7 +226,15 @@ export function useBundleBuild(bundleId: string) {
       : buildProgress(ask, report, detail.data)
     : null;
   // Latch the terminal result once this request settles so later automatic retries or events never rewrite it.
-  if (ask && !ask.settled && progress && (progress.state === "done" || progress.state === "failed" || progress.state === "superseded")) {
+  if (
+    ask &&
+    !ask.settled &&
+    progress &&
+    (progress.state === "done" ||
+      progress.state === "failed" ||
+      progress.state === "superseded" ||
+      progress.state === "evicted")
+  ) {
     setAsk({ ...ask, settled: progress });
   }
   return {

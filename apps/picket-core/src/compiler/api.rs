@@ -389,14 +389,7 @@ async fn versions(
     let b = id.clone();
     let (rows, current) =
         s.db.read(move |c| {
-            let current: Option<String> = c
-                .query_row(
-                    "SELECT head_id FROM bundle_builds WHERE bundle_id = ?1",
-                    [&b],
-                    |r| r.get(0),
-                )
-                .ok()
-                .flatten();
+            let current = super::store::current_head(c, &b)?;
             let mut st = c.prepare(
                 "SELECT head_id, published_at, feed_runs_json, definition_hash, stats_json, last_used_at
                  FROM bundle_versions WHERE bundle_id = ?1 AND (?2 IS NULL OR (published_at || head_id) < ?2)

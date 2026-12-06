@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 
 use picket_api::logs::{MatchKind, Stage};
 use picket_rules::matcher::{MatchHow, Outcome, Role};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde::Serialize;
 
 use super::attribution::{Env, Match, Status, matches_of, stage_str, value_qtype};
@@ -262,14 +262,9 @@ pub fn eligible(r: &Rec) -> bool {
     }
 }
 
-/// The bundle's current head (`bundle_builds.head_id`).
+/// The bundle's current head (`bundle_builds.head_id`), scoped to its live `bundles.incarnation`.
 pub fn current_head(c: &rusqlite::Connection, bundle: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        "SELECT head_id FROM bundle_builds WHERE bundle_id = ?1 AND head_id IS NOT NULL",
-        [bundle],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
+    crate::compiler::store::current_head(c, bundle)
 }
 
 /// The key a decisive rule shows: a keyed rule's name, a pattern's source, an IP rule's text.
@@ -472,8 +467,12 @@ pub fn pend_in(
 /// round where no waiting bundle has a head reads no waiting row), leaving out the hours that back
 /// off after failing as a whole (`?2`, a JSON array of hour keys), so they never take a round's
 /// rows from the other hours (README §2: a bad item never stalls the receiver).
-pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_builds b CROSS JOIN trial_pending p
-     ON p.bundle = b.bundle_id WHERE b.head_id IS NOT NULL AND p.hour NOT IN (SELECT value FROM json_each(?2))
+pub const READY_SQL: &str = "SELECT DISTINCT p.hour, p.rowid_ FROM bundle_builds b
+     JOIN bundles bn ON bn.id = b.bundle_id
+     CROSS JOIN trial_pending p ON p.bundle = b.bundle_id
+     WHERE b.head_id IS NOT NULL
+       AND json_extract(b.state_json, '$.incarnation') = bn.incarnation
+       AND p.hour NOT IN (SELECT value FROM json_each(?2))
      LIMIT ?1";
 
 /// Checks the records waiting for trial bundles that have a head now (see the module docs),

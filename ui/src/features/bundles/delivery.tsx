@@ -119,15 +119,12 @@ export function followBuildState(opts: {
         return { waiting: true };
       case "failed": {
         const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
-        const hasAttemptHash =
-          d.attempt_definition_hash != null || d.attempt_saved_definition_hash != null;
-        const wrongFollowFailure =
-          targetDefHash !== null &&
-          hasAttemptHash &&
-          d.attempt_definition_hash !== targetDefHash &&
-          d.attempt_saved_definition_hash !== targetDefHash;
+        const matchedFollowFailure =
+          targetDefHash === null ||
+          d.attempt_definition_hash === targetDefHash ||
+          d.attempt_saved_definition_hash === targetDefHash;
         if (
-          wrongFollowFailure ||
+          !matchedFollowFailure ||
           (d.status === "ok" &&
             build.ask.requestId &&
             buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed")
@@ -138,6 +135,7 @@ export function followBuildState(opts: {
       }
       case "done":
       case "superseded":
+      case "evicted":
         break;
     }
   }
@@ -166,24 +164,35 @@ export function followBuildState(opts: {
   const attemptHash = d.attempt_definition_hash ?? null;
   const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
   const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
-  const wrongBuiltDef = targetDefHash !== null && builtHash !== null && builtHash !== targetDefHash;
+  const wrongBuiltDef = targetDefHash !== null && builtHash !== targetDefHash;
   const matchedAttemptDef =
     targetDefHash !== null && (attemptHash === targetDefHash || attemptSavedHash === targetDefHash);
-  const wrongFailureAttemptDef =
-    targetDefHash !== null && (attemptHash !== null || attemptSavedHash !== null) && !matchedAttemptDef;
 
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
   } else if (report?.phase === "end") {
     if (report.outcome === "superseded") return { waiting: true };
-    // Core's BuildJob catches compiler errors and still returns Ok(Step::Done) to the scheduler,
-    // so an `end` event waits for a status refetch sent after it arrived before judging the outcome.
+    // Use WebSocket `end` notifications to trigger and await a post-event status read; judge the
+    // actual outcome from refreshed status so a late unrelated `end`/`failed` never overrides a
+    // fresh success for our saved hash (or misattributes another build's failure).
     if (read > 0 && read <= report.seen) return { waiting: true };
-    if (report.outcome === "failed") {
-      return wrongFailureAttemptDef ? { waiting: true } : { waiting: false, failed: true };
+    if (report.outcome === "failed" && targetDefHash === null) {
+      // Legacy mocks without `effects.build_definitions`: keep WS `end`/`failed` support unless
+      // refreshed status already shows a fresh successful build.
+      const freshLegacyOk =
+        d.status === "ok" &&
+        !unbuilt &&
+        d.built_at != null &&
+        !(
+          fromPreSave &&
+          baseline !== null &&
+          baseline.status === "ok" &&
+          (d.head ?? null) === baseline.head &&
+          (d.built_at ?? null) === baseline.builtAt &&
+          sameFeedRuns(d.feed_runs, baseline.feedRuns)
+        );
+      if (!freshLegacyOk) return { waiting: false, failed: true };
     }
-    // Scheduler `end`/`ok`: fall through to determine the actual outcome from `d`, so neither a
-    // compiler failure nor a delayed prior `end`/`ok` settles this save falsely.
   }
 
   const attemptAdvanced = d.attempt !== undefined && baseline?.attempt != null && d.attempt > baseline.attempt;
@@ -197,14 +206,23 @@ export function followBuildState(opts: {
     (report?.phase === "start" && reportOver(report, read, d.building));
 
   if (d.status === "failed") {
-    if (wrongFailureAttemptDef) return { waiting: true };
-    if (targetDefHash !== null && attemptHash === null && attemptSavedHash === null && !attemptAdvanced && !failedAtChanged) {
-      return { waiting: true };
+    if (targetDefHash !== null) {
+      // With a write-bound definition hash, require positive hash attribution (`attempt_definition_hash`
+      // or `attempt_saved_definition_hash`); missing or mismatched hashes must not settle this follow.
+      if (!matchedAttemptDef) return { waiting: true };
+      const isNewFailure =
+        attemptAdvanced ||
+        failedAtChanged ||
+        baseline === null ||
+        baseline.attemptDefinitionHash !== targetDefHash ||
+        (!sameAttempt && endedFromRunning) ||
+        (!sameAttempt && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
+      return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
     }
     const isNewFailure =
       attemptAdvanced ||
       failedAtChanged ||
-      (baseline === null && (matchedAttemptDef || (!d.built_at && !d.head))) ||
+      (baseline === null && !d.built_at && !d.head) ||
       (!sameAttempt && endedFromRunning) ||
       (!sameAttempt && baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
     return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
@@ -277,8 +295,7 @@ export function BundleDelivery({
   const isOwnOutcomeWithoutBaseline =
     targetDefHash !== null
       ? d.attempt_definition_hash === targetDefHash ||
-        (d.status === "failed" && d.attempt_saved_definition_hash === targetDefHash) ||
-        (d.attempt_definition_hash == null && d.attempt_saved_definition_hash == null && d.status === "failed" && !d.built_at && !d.head)
+        (d.status === "failed" && d.attempt_saved_definition_hash === targetDefHash)
       : d.status === "failed" && !d.built_at && !d.head;
   const fallbackBaseline = reset
     ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline

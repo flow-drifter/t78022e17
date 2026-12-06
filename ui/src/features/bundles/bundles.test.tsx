@@ -1296,4 +1296,101 @@ describe("adding feeds to a bundle", () => {
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 300, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
+
+  it("does not let a late WebSocket end/failed override fresh success for the saved hash or misattribute a missing-hash failure", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+      built_definition_hash: "def-1",
+      attempt_definition_hash: "def-1",
+      attempt_saved_definition_hash: "def-1",
+      head: "h-def-1",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "def-2" }, edges: [], none: false },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    // Save change bound to `def-2`.
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads v2");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // 1. A failure missing attempt hashes (`attempt_definition_hash: null`, `attempt_saved_definition_hash: null`)
+    //    even with advanced `attempt`/`failed_at` + WS `end`/`failed` MUST NOT be attributed to `def-2`.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "failed",
+      error: "unattributed error",
+      failed_at: "2026-11-23T10:01:00Z",
+      attempt: 2,
+      attempt_definition_hash: null,
+      attempt_saved_definition_hash: null,
+    };
+    const beforeMissingHash = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "failed" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeMissingHash),
+      T,
+    );
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // 2. Fresh success commits `def-2`: Built settles to `done`, and a late WS `end`/`failed`
+    //    must NOT override that fresh success back to `failed`.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 3,
+      head: "h-def-2",
+      built_at: "2026-11-23T10:05:00Z",
+      built_definition_hash: "def-2",
+      attempt_definition_hash: "def-2",
+      attempt_saved_definition_hash: "def-2",
+    };
+    const beforeLateFail = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 500, outcome: "failed" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeLateFail),
+      T,
+    );
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
 });

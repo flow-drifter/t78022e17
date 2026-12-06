@@ -41,6 +41,8 @@ export function buildWords(p: BuildProgress): string {
       return `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}. Edges keep the previous version; the reason is under Delivery to edges`;
     case "superseded":
       return "Replaced by a newer build before it finished";
+    case "evicted":
+      return "Completed earlier; its outcome is no longer retained";
   }
 }
 
@@ -57,7 +59,7 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
     );
   if (!build.ask || !build.progress) return null;
   const p = build.progress;
-  const tone = p.state === "failed" ? "critical" : p.state === "done" ? "ok" : "info";
+  const tone = p.state === "failed" ? "critical" : p.state === "done" ? "ok" : p.state === "evicted" ? "neutral" : "info";
   return (
     <div role="status" aria-label="Build progress" className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 p-3 text-body">
       <span>
@@ -65,7 +67,7 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
         {build.already ? " (one was already waiting)" : ""}:
       </span>
       <StatusText tone={tone}>{buildWords(p)}</StatusText>
-      {(p.state === "done" || p.state === "failed" || p.state === "superseded") && (
+      {(p.state === "done" || p.state === "failed" || p.state === "superseded" || p.state === "evicted") && (
         <Button type="button" variant="ghost" size="sm" className="ml-auto" onClick={build.dismiss}>
           Dismiss
         </Button>

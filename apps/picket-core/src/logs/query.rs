@@ -806,9 +806,8 @@ pub fn context(
                 .collect();
             uses.sort();
             uses.dedup();
-            let mut st = core.prepare_cached("SELECT head_id FROM bundle_builds WHERE bundle_id = ?1")?;
             for b in uses {
-                let now: Option<String> = st.query_row([b], |r| r.get(0)).optional()?.flatten();
+                let now = crate::compiler::store::current_head(core, b)?;
                 let held = policy.bundles.get(b);
                 let same = match (held, &now) {
                     (Some(h), Some(n)) => match &h.head {

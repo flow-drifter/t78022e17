@@ -52,20 +52,6 @@ impl Handler for Bundle {
         write_bundle(tx, &m.bundles[id])
     }
 
-    fn persist(
-        tx: &Transaction<'_>,
-        before: &Model,
-        after: &Model,
-        id: &str,
-        _set_off: &mut Vec<super::SetOff>,
-    ) -> Result<()> {
-        Self::write(tx, after, id)?;
-        if !before.bundles.contains_key(id) {
-            crate::compiler::store::mark_unowned_row_stale_for_new_bundle(tx, id)?;
-        }
-        Ok(())
-    }
-
     fn delete_rows(tx: &Transaction<'_>, id: &str) -> Result<()> {
         crate::compiler::store::seal_incarnation_before_delete(tx, id)?;
         tx.execute("DELETE FROM bundles WHERE id = ?1", [id])?;

@@ -611,4 +611,95 @@ describe("Build now follows a build whose events come before its request's answe
     openSocket();
     expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
   }, 20000);
+
+  it("distinguishes an outcome evicted outside the 64-attempt retention window from a superseded incarnation, latches it, and allows dismissal", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const inc = "9007199254740993";
+    const incOther = "9007199254740994";
+
+    // Unit-level distinction: same incarnation with minFromSeq > want.seq is "evicted",
+    // whereas changed incarnation is "superseded".
+    const evictedStatus = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      incarnation: inc,
+      building: true,
+      request_outcomes: Array.from({ length: 64 }, (_, i) => ({
+        incarnation: inc,
+        from_seq: i + 2,
+        to_seq: i + 2,
+        attempt: i + 2,
+        outcome: "ok",
+        duration_ms: 100,
+      })),
+    } as never;
+    expect(buildRequestResult(`${inc}:1`, evictedStatus)).toEqual({ kind: "evicted" });
+    expect(
+      buildRequestResult(`${inc}:1`, { ...(evictedStatus as object), incarnation: incOther, request_outcomes: [] } as never),
+    ).toEqual({ kind: "superseded" });
+
+    // Routed UI test: click Build now (seq 1), then 64 newer attempts age seq 1 out of retention.
+    let deletedLater = false;
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: true,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      request_outcomes: [],
+    };
+    mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc}:1` }),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/status",
+        body: () => (deletedLater ? reply(404, { error: { code: "not_found", message: "no such bundle" } }) : { ...st }),
+      },
+    ]);
+    const view = renderApp("/bundles/block-common");
+    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    openSocket();
+    await user.click(buildNow);
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    await waitFor(() => expect(within(progress).getByText("Building now")).toBeInTheDocument(), T);
+
+    // 64 newer attempts push seq 1 outside core's bounded retention window (even while build #66 runs).
+    st.attempt = 65;
+    st.building = true;
+    st.request_outcomes = Array.from({ length: 64 }, (_, i) => ({
+      incarnation: inc,
+      from_seq: i + 2,
+      to_seq: i + 2,
+      attempt: i + 2,
+      outcome: "ok",
+      duration_ms: 120,
+    }));
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 120, outcome: "ok" })));
+    expect(
+      await within(progress).findByText("Completed earlier; its outcome is no longer retained", undefined, T),
+    ).toBeInTheDocument();
+    expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
+    const dismiss = within(progress).getByRole("button", { name: "Dismiss" });
+    expect(dismiss).toBeInTheDocument();
+
+    // Latched: a later 404 deletion does not rewrite the retained-window message to "superseded".
+    deletedLater = true;
+    const key = ["bundles", "block-common", "status"];
+    await act(async () => {
+      await view.queryClient.refetchQueries({ queryKey: key, exact: true });
+      await sleep(0);
+    });
+    expect(within(progress).getByText("Completed earlier; its outcome is no longer retained")).toBeInTheDocument();
+
+    // Dismissing clears the banner cleanly.
+    await user.click(dismiss);
+    expect(screen.queryByLabelText("Build progress")).toBeNull();
+  }, 20000);
 });

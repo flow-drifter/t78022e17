@@ -257,6 +257,11 @@ pub struct Compiler {
     /// (tests: panic recovery and durable outcome recording).
     #[cfg(feature = "testkit")]
     inject_panic: Mutex<HashMap<String, String>>,
+    /// Per bundle, an error its next initial setup DB read fails with before identifying the
+    /// bundle's incarnation (tests: unidentified setup failure must retry without writing against
+    /// an unknown owner).
+    #[cfg(feature = "testkit")]
+    inject_setup_read_failure: Mutex<HashMap<String, String>>,
     signals: Signals,
 }
 
@@ -306,6 +311,25 @@ impl Compiler {
     #[cfg(feature = "testkit")]
     pub(crate) fn take_injected_panic(&self, bundle: &str) -> Option<String> {
         self.inject_panic
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle)
+    }
+
+    /// Makes the next initial `setup()` DB read for `bundle` fail before reading
+    /// `bundles.incarnation` (tests: unidentified setup failure retry without owner attribution).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn fail_next_setup_read(&self, bundle: &str, error: &str) {
+        self.inject_setup_read_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bundle.to_string(), error.to_string());
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_injected_setup_read_failure(&self, bundle: &str) -> Option<String> {
+        self.inject_setup_read_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(bundle)
@@ -1002,15 +1026,23 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
 /// the work tables (scratch of builds that will start over) and requests a build of every bundle
 /// behind its feeds or definition. Returns how many were requested.
 pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
+    let model = cx.config.model().await?;
+    let edge_bundles: HashSet<String> = model
+        .bundles
+        .values()
+        .filter(|d| spec::Spec::of(d, &model).has_edge_bundle())
+        .map(|d| d.id.clone())
+        .collect();
     cx.db
-        .write(|c| {
+        .write(move |c| {
             let tx = c.transaction()?;
             for t in store::WORK_TABLES {
                 tx.execute(&format!("DELETE FROM {t}"), [])?;
             }
             // Bind valid pre-upgrade base rows lacking `state.incarnation` to their live
-            // `bundles.incarnation` before serving requests or retiring deleted bundles.
-            let _ = store::backfill_missing_incarnations(&tx)?;
+            // `bundles.incarnation` only when lifecycle evidence and compiler edge-bundle
+            // semantics prove ownership; ambiguous legacy rows stay unowned and rebuild cleanly.
+            let _ = store::backfill_missing_incarnations(&tx, &edge_bundles)?;
             tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })

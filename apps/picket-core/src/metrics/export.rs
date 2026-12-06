@@ -106,13 +106,15 @@ pub struct BundleRow {
 /// Bundles read at most per export (README §2 Bounded; the configuration's bundle cap is lower).
 const MAX_BUNDLES: i64 = 10_000;
 
-/// Each bundle's current version and its statistics, from core.db.
+/// Each bundle's current version and its statistics, from core.db (scoped to its live incarnation).
 pub async fn bundle_rows(state: &AppState) -> anyhow::Result<Vec<BundleRow>> {
     state
         .db
         .read(|c| {
             let mut st = c.prepare_cached(&format!(
-                "SELECT v.bundle_id, v.published_at, v.stats_json FROM bundle_builds b
+                "SELECT v.bundle_id, v.published_at, v.stats_json, b.state_json, bn.incarnation
+                 FROM bundle_builds b
+                 JOIN bundles bn ON bn.id = b.bundle_id
                  JOIN bundle_versions v ON v.bundle_id = b.bundle_id AND v.head_id = b.head_id
                  ORDER BY v.bundle_id LIMIT {MAX_BUNDLES}"
             ))?;
@@ -122,12 +124,21 @@ pub async fn bundle_rows(state: &AppState) -> anyhow::Result<Vec<BundleRow>> {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok::<_, anyhow::Error>(
                 rows.into_iter()
-                    .map(|(bundle, published, stats)| BundleRow {
+                    .filter(|(_, _, _, state_json, live_inc)| {
+                        let st: crate::compiler::store::BuildState = state_json
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_default();
+                        crate::compiler::store::row_matches_incarnation(&st, Some(*live_inc))
+                    })
+                    .map(|(bundle, published, stats, _, _)| BundleRow {
                         bundle,
                         published_s: crate::util::parse_ts(&published).map(|t| t.as_second()),
                         stats: stats
