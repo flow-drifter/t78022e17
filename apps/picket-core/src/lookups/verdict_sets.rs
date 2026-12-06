@@ -1422,10 +1422,10 @@ impl crate::retention::RetentionHook for SetRetention {
         Box::pin(async move {
             let window = cx.settings.retention.bundle_versions.as_duration();
             let log_window = cx.settings.retention.query_logs.as_duration();
-            let now = Timestamp::now();
+            let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
-            let grace = crate::util::ts(&(now - BLOB_GRACE));
+            let grace = crate::util::ts(&picket_api::time::saturating_sub(now, BLOB_GRACE));
             let now_s = crate::util::ts(&now);
             // Heads in manifests core serves now, and those online edges report keeping.
             let mut used: Vec<(String, String)> = Vec::new();
@@ -1477,17 +1477,37 @@ impl crate::retention::RetentionHook for SetRetention {
                         }
                     }
                     let mut gone: Vec<(String, String)> = {
-                        let mut st = tx.prepare(
-                            "SELECT provider_id, head_id FROM verdict_sets
-                             WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
-                               AND NOT EXISTS (SELECT 1 FROM verdict_set_state s WHERE s.provider_id = verdict_sets.provider_id
-                                                 AND s.head_id = verdict_sets.head_id)
-                               AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'verdict_set'
-                                                 AND p.target = verdict_sets.provider_id AND p.id = verdict_sets.head_id)
-                             LIMIT ?2",
-                        )?;
-                        st.query_map(params![cutoff, crate::retention::CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        const TS_EXPR: &str = "coalesce(last_used_at, superseded_at, published_at)";
+                        if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
+                            let mut st = tx.prepare_cached(&format!(
+                                "SELECT provider_id, head_id FROM verdict_sets
+                                 WHERE {}
+                                   AND NOT EXISTS (SELECT 1 FROM verdict_set_state s WHERE s.provider_id = verdict_sets.provider_id
+                                                     AND s.head_id = verdict_sets.head_id)
+                                   AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'verdict_set'
+                                                     AND p.target = verdict_sets.provider_id AND p.id = verdict_sets.head_id)
+                                 LIMIT ?3",
+                                crate::blobs::negative_year_before_sql(TS_EXPR, "?1", "?2")
+                            ))?;
+                            st.query_map(params![year, rest, crate::retention::CHUNK], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })?
                             .collect::<rusqlite::Result<_>>()?
+                        } else {
+                            let mut st = tx.prepare_cached(
+                                "SELECT provider_id, head_id FROM verdict_sets
+                                 WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
+                                   AND NOT EXISTS (SELECT 1 FROM verdict_set_state s WHERE s.provider_id = verdict_sets.provider_id
+                                                     AND s.head_id = verdict_sets.head_id)
+                                   AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'verdict_set'
+                                                     AND p.target = verdict_sets.provider_id AND p.id = verdict_sets.head_id)
+                                 LIMIT ?2",
+                            )?;
+                            st.query_map(params![cutoff, crate::retention::CHUNK], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })?
+                            .collect::<rusqlite::Result<_>>()?
+                        }
                     };
                     gone.retain(|ph| !pinned.verdict_sets.contains(ph));
                     for (p, h) in &gone {

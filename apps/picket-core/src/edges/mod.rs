@@ -342,24 +342,35 @@ impl crate::retention::RetentionHook for EdgesRetention {
                             crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
-                            crate::blobs::negative_year_reversed_at_or_after_year_sql(
-                                "first_query_at",
-                                "last_query_at",
-                                "?1",
-                            ),
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
                         tx.prepare_cached(&win_sql)?.execute(params![year, rest])?;
                         let bounds_sql = format!(
                             "DELETE FROM activation_query_bounds WHERE {} AND {} AND NOT {}",
                             crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
-                            crate::blobs::negative_year_reversed_at_or_after_year_sql(
-                                "first_query_at",
-                                "last_query_at",
-                                "?1",
-                            ),
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
                         );
                         tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
+                    } else if cutoff_at < jiff::Timestamp::UNIX_EPOCH {
+                        // Pre-epoch non-negative cutoffs (including year `0000`): keep every
+                        // unresolved reversed negative-year candidate intact while repair batches
+                        // remain, so later batches can still recover live year-0 evidence.
+                        let win_sql = format!(
+                            "DELETE FROM activation_windows
+                             WHERE coalesce(closed_at, started_at) < ?1
+                               AND coalesce(last_query_at, started_at) < ?1
+                               AND (first_query_at IS NULL OR first_query_at < ?1)
+                               AND NOT {}",
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                        );
+                        tx.prepare_cached(&win_sql)?.execute([&cutoff])?;
+                        let bounds_sql = format!(
+                            "DELETE FROM activation_query_bounds
+                             WHERE last_query_at < ?1 AND first_query_at < ?1 AND NOT {}",
+                            crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                        );
+                        tx.prepare_cached(&bounds_sql)?.execute([&cutoff])?;
                     } else {
                         tx.execute(
                             "DELETE FROM activation_windows

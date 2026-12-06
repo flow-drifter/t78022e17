@@ -208,13 +208,24 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
                 crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
                 crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
                 crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
-                crate::blobs::negative_year_reversed_at_or_after_year_sql(
-                    "first_query_at",
-                    "last_query_at",
-                    "?1",
-                ),
+                crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
             ))?;
             st.query_map(params![year, rest], map_row)?
+                .collect::<rusqlite::Result<_>>()?
+        } else if crate::util::parse_stored_ts(log_cutoff).is_some_and(|t| t < Timestamp::UNIX_EPOCH) {
+            // Pre-epoch non-negative cutoffs (including year `0000`): conservatively protect
+            // every unresolved reversed negative-year candidate until all repair batches finish.
+            let mut st = c.prepare_cached(&format!(
+                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
+                 FROM activation_windows
+                 WHERE status IN ('open', 'pending')
+                   AND (coalesce(closed_at, started_at) >= ?1
+                        OR coalesce(last_query_at, started_at) >= ?1
+                        OR (first_query_at IS NOT NULL AND first_query_at >= ?1)
+                        OR {})",
+                crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+            ))?;
+            st.query_map([log_cutoff], map_row)?
                 .collect::<rusqlite::Result<_>>()?
         } else {
             let mut st = c.prepare_cached(
@@ -508,7 +519,7 @@ async fn repair_legacy_candidates(
                             && part
                                 .conn
                                 .prepare_cached(
-                                    "SELECT 1 FROM transition_only_seen
+                                    "SELECT 1 FROM transition_only_seen INDEXED BY transition_only_seen_attempt
                                      WHERE edge_id = ?1 AND attempt_id = ?2
                                      LIMIT 1",
                                 )?
@@ -949,6 +960,57 @@ pub fn transition_only_counts<'a>(
     for aid in attempts {
         let n: i64 = st.query_row(params![edge, aid], |r| r.get(0))?;
         out.insert(aid.to_string(), n);
+    }
+    Ok(out)
+}
+
+/// Persisted kept total and per-hour `(kept, not_kept)` map for one attempt.
+pub(crate) type AttemptTransitionHours = (i64, BTreeMap<String, (i64, i64)>);
+
+/// Like [`transition_only_counts`], also returning each attempt's persisted per-hour
+/// `transition_counts_json` map so pre-epoch ingest can reconcile durable counts from legacy
+/// neighbour partitions without double-counting hours `core.db` already recorded.
+pub(crate) fn transition_only_hour_counts<'a>(
+    c: &Connection,
+    edge: &str,
+    attempts: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<BTreeMap<String, AttemptTransitionHours>> {
+    let mut st_win = c.prepare_cached(
+        "SELECT transition_only_count, transition_counts_json
+         FROM activation_windows WHERE edge_id = ?1 AND attempt_id = ?2",
+    )?;
+    let mut st_bounds = c.prepare_cached(
+        "SELECT transition_only_count, transition_counts_json
+         FROM activation_query_bounds WHERE edge_id = ?1 AND attempt_id = ?2",
+    )?;
+    let mut out = BTreeMap::new();
+    for aid in attempts {
+        let mut total = 0i64;
+        let mut hours: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for row in [
+            st_win
+                .query_row(params![edge, aid], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?,
+            st_bounds
+                .query_row(params![edge, aid], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            total = total.saturating_add(row.0);
+            if let Ok(parsed) = serde_json::from_str::<BTreeMap<String, (i64, i64)>>(&row.1) {
+                for (hk, (kept, not_kept)) in parsed {
+                    let e = hours.entry(hk).or_insert((0, 0));
+                    *e = (e.0.max(kept), e.1.max(not_kept));
+                }
+            }
+        }
+        out.insert(aid.to_string(), (total, hours));
     }
     Ok(out)
 }

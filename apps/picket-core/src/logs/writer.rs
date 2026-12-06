@@ -123,6 +123,10 @@ pub struct StoreOutcome {
     /// counts are these per hour, so a batch sent again after core.db failed to count it still
     /// counts once (decision record 0043). A partition without the table: this job's rows.
     pub totals: std::collections::BTreeMap<String, (i64, i64)>,
+    /// Durable `transition_only_totals` recovered from a pre-epoch job's legacy neighbour
+    /// partition (`hour_end(job.hour)`), keyed by `(legacy_hour_key, attempt_id)`. Empty for
+    /// post-epoch jobs.
+    pub legacy_totals: std::collections::BTreeMap<(String, String), (i64, i64)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -723,11 +727,82 @@ fn transition_totals(
     Ok(totals)
 }
 
+/// Reads durable `transition_only_totals` for `(edge, attempts)` from `part` without creating
+/// rows or attributing current-batch counts on older schemas without the table.
+pub(crate) fn transition_only_totals_for_attempts(
+    part: &Partition,
+    edge: &str,
+    attempts: &[String],
+) -> rusqlite::Result<std::collections::BTreeMap<String, (i64, i64)>> {
+    let mut totals = std::collections::BTreeMap::new();
+    if attempts.is_empty() || !part.has_table("transition_only_totals") {
+        return Ok(totals);
+    }
+    let mut st = part.conn.prepare_cached(
+        "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+    )?;
+    for aid in attempts {
+        if let Some((kept, not_kept)) = st
+            .query_row(rusqlite::params![edge, aid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?
+            && (kept > 0 || not_kept > 0)
+        {
+            totals.insert(aid.clone(), (kept, not_kept));
+        }
+    }
+    Ok(totals)
+}
+
 fn store_job(store: &LogStore, open: &mut VecDeque<Open>, job: StoreJob) -> Result<StoreOutcome, StoreError> {
     let hour = job.hour;
     let mut out = store_rows(store, open, &job)?;
     if let Some(o) = open.iter().find(|o| o.hour == hour) {
         out.totals = transition_totals(&o.part, &job.rows, &out).map_err(sys)?;
+    }
+    if hour < Timestamp::UNIX_EPOCH {
+        let attempts: std::collections::BTreeSet<(&str, &str)> = job
+            .rows
+            .iter()
+            .filter(|r| r.transition_only)
+            .filter_map(|r| Some((r.edge_id.as_str(), r.attempt_id.as_deref()?)))
+            .collect();
+        if !attempts.is_empty() {
+            let legacy = super::partition::hour_end(&hour);
+            let cached = open.iter().find(|o| o.hour == legacy).map(|o| &o.part);
+            let opened = if cached.is_none() {
+                store
+                    .open(&legacy, false)
+                    .map_err(|e| StoreError::System(e.to_string()))?
+            } else {
+                None
+            };
+            if let Some(part) = cached.or(opened.as_ref())
+                && part.has_table("transition_only_totals")
+            {
+                let legacy_key = super::partition::hour_key(&legacy);
+                let mut st = part
+                    .conn
+                    .prepare_cached(
+                        "SELECT kept, not_kept FROM transition_only_totals WHERE edge_id = ?1 AND attempt_id = ?2",
+                    )
+                    .map_err(sys)?;
+                for (edge, aid) in attempts {
+                    if let Some((kept, not_kept)) = st
+                        .query_row(rusqlite::params![edge, aid], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })
+                        .optional()
+                        .map_err(sys)?
+                        && (kept > 0 || not_kept > 0)
+                    {
+                        out.legacy_totals
+                            .insert((legacy_key.clone(), aid.to_string()), (kept, not_kept));
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }

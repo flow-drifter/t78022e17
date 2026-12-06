@@ -538,10 +538,10 @@ impl Ingest {
             .filter_map(|r| r.attempt_id.clone())
             .collect();
         let edge_s = edge.to_string();
-        let kept = state
+        let mut db_counts = state
             .db
             .read(move |c| {
-                Ok::<_, anyhow::Error>(super::transition_check::transition_only_counts(
+                Ok::<_, anyhow::Error>(super::transition_check::transition_only_hour_counts(
                     c,
                     &edge_s,
                     wanted.iter().map(String::as_str),
@@ -549,9 +549,60 @@ impl Ingest {
             })
             .await
             .map_err(|e| unavailable(&e))?;
-        let mut room: HashMap<String, i64> = kept
+        // On pre-epoch hours, also reconcile durable `transition_only_totals` from existing
+        // target/legacy neighbour partitions before calculating remaining cap room, so a prior
+        // partition commit whose core.db update was lost enforces the cap on both retries and
+        // subsequent ingests without creating empty partition files or touching ordinary clocks.
+        let mut check_hours: BTreeSet<Timestamp> = BTreeSet::new();
+        for &hour in t_by_hour.keys() {
+            if hour <= Timestamp::UNIX_EPOCH {
+                check_hours.insert(hour);
+                if hour < Timestamp::UNIX_EPOCH {
+                    check_hours.insert(super::partition::hour_end(&hour));
+                }
+            }
+        }
+        let mut recovered_hours: BTreeMap<String, BTreeMap<String, (i64, i64)>> = BTreeMap::new();
+        if !check_hours.is_empty() && !db_counts.is_empty() {
+            let attempts_list: Vec<String> = db_counts.keys().cloned().collect();
+            for ch in check_hours {
+                let edge_q = edge.to_string();
+                let attempts_q = attempts_list.clone();
+                if let Some(found) = self
+                    .writer
+                    .with_partition(ch, move |p| {
+                        Ok(super::writer::transition_only_totals_for_attempts(
+                            p,
+                            &edge_q,
+                            &attempts_q,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| unavailable(&e))?
+                {
+                    let hk = super::partition::hour_key(&ch);
+                    for (aid, counts) in found {
+                        let rec = recovered_hours
+                            .entry(aid.clone())
+                            .or_default()
+                            .entry(hk.clone())
+                            .or_insert((0, 0));
+                        *rec = (rec.0.max(counts.0), rec.1.max(counts.1));
+                        if let Some((_, hours)) = db_counts.get_mut(&aid) {
+                            let e = hours.entry(hk.clone()).or_insert((0, 0));
+                            *e = (e.0.max(counts.0), e.1.max(counts.1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut room: HashMap<String, i64> = db_counts
             .into_iter()
-            .map(|(aid, n)| (aid, cap.saturating_sub(n).max(0)))
+            .map(|(aid, (db_total, hours))| {
+                let from_hours: i64 = hours.values().map(|v| v.0).sum();
+                let effective_kept = db_total.max(from_hours);
+                (aid, cap.saturating_sub(effective_kept).max(0))
+            })
             .collect();
         for (hour, rows) in t_by_hour {
             let of_row: Vec<(Option<String>, String)> = rows
@@ -574,6 +625,14 @@ impl Ingest {
                 *dropped.entry(DropReason::StoreFailed).or_insert(0) += out.failed as u64;
             }
             note_transition_only(edge, &hour, out, &of_row, &mut room, stored_attempts);
+        }
+        for (aid, hours) in recovered_hours {
+            if let Some(aq) = stored_attempts.get_mut(&aid) {
+                for (hk, counts) in hours {
+                    let e = aq.hours.entry(hk).or_insert((0, 0));
+                    *e = (e.0.max(counts.0), e.1.max(counts.1));
+                }
+            }
         }
         Ok(())
     }
@@ -1087,11 +1146,19 @@ fn note_transition_only(
         }
     }
     for (aid, counts) in out.totals {
-        stored_attempts
+        let e = stored_attempts
             .entry(aid)
             .or_default()
             .hours
-            .insert(hour_key.clone(), counts);
+            .entry(hour_key.clone())
+            .or_insert((0, 0));
+        *e = (e.0.max(counts.0), e.1.max(counts.1));
+    }
+    for ((legacy_hour_key, aid), counts) in out.legacy_totals {
+        if let Some(aq) = stored_attempts.get_mut(&aid) {
+            let e = aq.hours.entry(legacy_hour_key).or_insert((0, 0));
+            *e = (e.0.max(counts.0), e.1.max(counts.1));
+        }
     }
     if !out.not_kept.is_empty() {
         tracing::warn!(
