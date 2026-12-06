@@ -996,6 +996,13 @@ impl FwClient {
                     if !stale {
                         known.insert(ip, mac);
                     }
+                    drop(known);
+                    // The answer's owner is the address's as last seen too ([`Self::owner_mac`]),
+                    // or a move the watch missed would leave the device the address left as its
+                    // owner once it ages out.
+                    if !stale {
+                        self.saw(ip, mac);
+                    }
                 }
                 // An unreserved flight relied on the map's charge for the key. If that entry went
                 // away (or lapsed under another owner) while the ensure was out, recording it
@@ -4613,6 +4620,35 @@ mod tests {
             Some(&a),
             "the move is still a move"
         );
+    }
+
+    /// A DNS answer's entry, acked while the table shows the address as its device's, records
+    /// the address as last seen with that device: with the watch's event for a move lost, the
+    /// device's later answers still count as its own once the address ages out.
+    #[tokio::test]
+    async fn a_dns_answer_on_an_address_whose_move_the_watch_missed_keeps_the_new_owner() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        // x moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(x, b)]);
+        let (d1, d2): (IpAddr, IpAddr) = (
+            "100.100.100.100".parse().unwrap(),
+            "100.100.100.101".parse().unwrap(),
+        );
+        ensure_mac(&c, x, b, d1, 300).await;
+        c.neighbours.replace(&[]);
+        ensure_mac(&c, x, b, d2, 300).await;
+        let k2 = FwKey {
+            set: SetId::pair(true),
+            src: Some(x),
+            dst: d2,
+        };
+        assert!(c.live_exp(&k2).is_some(), "b's answer is b's");
     }
 
     /// edge.md §12 (allows are per device): ending a device's allow on a key leaves the allow

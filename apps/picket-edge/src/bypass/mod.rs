@@ -1370,7 +1370,7 @@ impl Bypass {
                         && expand
                         && let Some(m) = mac
                     {
-                        n.addresses.retain(|x| owned_by_or_unknown_in(edge, &snap, x, &m));
+                        drop_others_addresses(edge, &mut n, &m, &snap);
                         if let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) {
                             let added: Vec<IpAddr> = current
                                 .iter()
@@ -1429,7 +1429,7 @@ impl Bypass {
             if let Some(m) = crate::neighbours::parse_mac(&n.device)
                 && n.kind == AllowKind::Ip
             {
-                n.addresses.retain(|x| owned_by_or_unknown(edge, x, &m));
+                drop_others_addresses(edge, n, &m, &edge.neighbours.snapshot());
             }
         }
         // By device too: in a catch-up, another device's allow can list the same key.
@@ -1523,6 +1523,32 @@ impl Bypass {
             };
         }
     }
+}
+
+/// Drops from the IP allow `n` (of the device `m`) the addresses another device owns, and ends
+/// `n`'s device's allow on them: the move's own cleanup may not have run (its event lost), and a
+/// later revoke of the allow, which no longer lists them, would not find their entries. The
+/// revoke touches only that device's own allow (edge.md §12).
+fn drop_others_addresses(
+    edge: &Edge,
+    n: &mut StoredAllow,
+    m: &crate::neighbours::Mac,
+    map: &crate::neighbours::NeighbourMap,
+) {
+    let (kept, gone): (Vec<String>, Vec<String>) = n
+        .addresses
+        .iter()
+        .cloned()
+        .partition(|x| owned_by_or_unknown_in(edge, map, x, m));
+    if gone.is_empty() {
+        return;
+    }
+    let dropped = StoredAllow {
+        addresses: gone,
+        ..n.clone()
+    };
+    edge.fw.revoke_allow(&n.device, &allow_keys(&dropped));
+    n.addresses = kept;
 }
 
 /// Keys, each with the device (its allow's `device`) it was granted to.
