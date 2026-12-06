@@ -308,6 +308,76 @@ fn rule_6_from_head_fields_alone() {
         "{:?}",
         p.tainted
     );
+    // `status.activations` counts it as an attempt does (#153 §7 item 7).
+    let mut c = crate::bundles::counts::Counts::default();
+    c.planned(&p);
+    assert_eq!(c.taints.get("pattern_budget"), Some(&1), "{c:?}");
+}
+
+/// Rules 5 and 7 from head fields, counted as an attempt counts them (#153 §7 item 7). `feed`
+/// drops an exception (an allow change) and `safe` answers, so the answer rule taints `home`,
+/// which stages `feed`. `work` lists `feed` too, so the closure taints it, and it stages its own
+/// changing bundle, `extra`; `still` doesn't change and doesn't stage. `home` isn't tainted back
+/// through `feed`: `work` staged it only because `feed` tainted `work`.
+#[test]
+fn the_answer_rule_and_the_closure_from_heads() {
+    let mut w = World::default();
+    let safe = w.run(&block("safe", &["||r.test^$dnsrewrite=192.0.2.9"]));
+    w.run(&block("feed", &["||a.test^", "@@||b.a.test^"]));
+    w.run(&block("extra", &["||x.test^"]));
+    let still = w.run(&block("still", &["||s.test^"]));
+    let cfg = policy(
+        &[
+            ("home", profile(&[], &["safe", "feed"])),
+            ("work", profile(&[], &["feed", "extra", "still"])),
+        ],
+        384,
+    );
+    w.config(&cfg);
+    let mut ids = vec![("safe".to_owned(), safe), ("still".to_owned(), still)];
+    for t in [
+        block("feed", &["||a.test^"]),
+        block("extra", &["||x.test^", "||y.test^"]),
+    ] {
+        let id = t.head.to_blob().1;
+        w.know(&t, &id);
+        ids.push((t.head.bundle.clone(), id));
+    }
+    let bundles: Vec<(&str, &str)> = ids.iter().map(|(b, h)| (b.as_str(), h.as_str())).collect();
+    let p = w.plan(&target(&cfg, &bundles));
+    let answer_rule = Taint::AnswerRule {
+        allow: "feed".into(),
+        answers: "safe".into(),
+    };
+    assert_eq!(
+        p.tainted.profiles.get("home"),
+        Some(&vec![answer_rule]),
+        "{:?}",
+        p.tainted
+    );
+    assert_eq!(
+        p.tainted.profiles.get("work"),
+        Some(&vec![Taint::Closure("feed".into())]),
+        "{:?}",
+        p.tainted
+    );
+    assert_eq!(
+        p.tainted.bundles.get("feed"),
+        Some(&vec![StageReason::Profile("home".into())]),
+        "{:?}",
+        p.tainted
+    );
+    assert_eq!(
+        p.tainted.bundles.get("extra"),
+        Some(&vec![StageReason::Profile("work".into())]),
+        "{:?}",
+        p.tainted
+    );
+    assert!(!p.tainted.bundles.contains_key("still"), "{:?}", p.tainted);
+    let mut c = crate::bundles::counts::Counts::default();
+    c.planned(&p);
+    assert_eq!(c.taints.get("answer_rule"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.get("closure"), Some(&1), "{c:?}");
 }
 
 /// Placement purity (§3.2): a target shard map the parts can't reach stages the bundle.

@@ -767,12 +767,9 @@ async fn a_start_from_disk_serves_the_records_head_or_leaves_the_bundle_out() {
     let e = &unstaged("start_from_disk")[0];
     assert_eq!(e["bundles"]["b"]["head"], picket_api::ids::short_id(&id1));
     assert!(e["bundles"]["b"]["serves"].is_null(), "{e}");
-    // `status` counts this boot's under its reason (#153 §7).
+    // `status` counts this boot's under its reason, once (#153 §7).
     let counts = r.edge.bundles.counts();
-    assert!(
-        counts.unstaged.get("start_from_disk").is_some_and(|n| *n >= 1),
-        "{counts:?}"
-    );
+    assert_eq!(counts.unstaged.get("start_from_disk"), Some(&1), "{counts:?}");
     let rec = r.edge.bundles.record();
     assert_eq!(rec.bundles.get("b"), Some(&id1));
     assert_eq!(rec.heads["b"].active, id2);

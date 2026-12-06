@@ -127,5 +127,5 @@ a read. Pages a third the size are worth that, so front-coded pages stand.
 #29 stays open for physical writes with the journal and fixed partitions, and for batch counts,
 per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
 reverted from a warm one). The `status.activations` counters the campaign's boots never fired are
-covered by tests instead (section 7, item 7). Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
+covered by tests instead ([§7 item 7](../../tools/plan153/section7.md)). Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
 also grew with the query traffic). #67 holds the rich-rule memory and parse cost; #68 has landed.

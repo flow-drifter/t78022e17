@@ -132,7 +132,59 @@ fn taint_reason(t: &Taint) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::batch::Batch;
+    use super::super::plan::object::{ObjectStep, Phase, Undo};
     use super::*;
+
+    fn commit_step(builds: u64, frees: u64) -> ObjectStep {
+        ObjectStep {
+            phase: Phase::Staged,
+            bundle: None,
+            kind: None,
+            builds,
+            scratch: 0,
+            margin: 0,
+            frees,
+            retains: 0,
+            undo: Undo::default(),
+            replaced: Vec::new(),
+            built: Vec::new(),
+            attaches: Vec::new(),
+            drops: Vec::new(),
+        }
+    }
+
+    fn batch(steps: std::ops::Range<usize>) -> Batch {
+        Batch {
+            steps,
+            start: 0,
+            peak: 0,
+            revert_peak: None,
+            end: 0,
+            revert_headroom: None,
+        }
+    }
+
+    /// A two-batch plan with one commit step and nothing tainted.
+    fn base_plan(outcome: Outcome, all_at_once: bool) -> ObjectPlan {
+        ObjectPlan {
+            modes: BTreeMap::new(),
+            tainted: Default::default(),
+            steps: vec![commit_step(0, 4096)],
+            batches: vec![batch(0..1), batch(1..2)],
+            outcome,
+            start: 0,
+            budget: 0,
+            reserve: 0,
+            steady: 0,
+            overlays: 0,
+            overlay_budget: 0,
+            detach: Vec::new(),
+            staged_sets: false,
+            all_at_once,
+            step_by_step: false,
+        }
+    }
 
     #[test]
     fn publications_fall_in_buckets_and_unknown_reasons_in_one() {
@@ -165,35 +217,47 @@ mod tests {
     #[test]
     fn every_taint_and_unstaged_reason_counts_under_its_own_key() {
         // The keys `status.activations` documents (#153 §7), one per reason: a reason no scripted
-        // run or gate reaches still lands under its own name.
+        // run or gate reaches still lands under its own name, counted from the plan as an
+        // attempt counts it.
+        use super::super::plan::object::At;
         use super::super::plan::taint::Taint;
         let s = || "b".to_owned();
         let taints = [
-            Taint::Global(s()),
-            Taint::Field(s()),
-            Taint::Upstream(s()),
-            Taint::BundleClass(s()),
-            Taint::AnswerRule {
-                allow: s(),
-                answers: s(),
-            },
-            Taint::PatternBudget(s()),
-            Taint::Closure(s()),
-        ];
-        let got: Vec<&str> = taints.iter().map(taint_reason).collect();
-        assert_eq!(
-            got,
-            [
-                "global_field",
-                "profile_field",
-                "upstream",
-                "bundle_class",
+            ("global_field", Taint::Global(s())),
+            ("profile_field", Taint::Field(s())),
+            ("upstream", Taint::Upstream(s())),
+            ("bundle_class", Taint::BundleClass(s())),
+            (
                 "answer_rule",
-                "pattern_budget",
-                "closure"
-            ]
-        );
+                Taint::AnswerRule {
+                    allow: s(),
+                    answers: s(),
+                },
+            ),
+            ("pattern_budget", Taint::PatternBudget(s())),
+            ("closure", Taint::Closure(s())),
+        ];
+        let mut plan = base_plan(Outcome::Normal, false);
+        for (key, t) in &taints {
+            plan.tainted.profiles.insert(format!("p-{key}"), vec![t.clone()]);
+        }
         let mut c = Counts::default();
+        let mut waiting = plan.clone();
+        waiting.outcome = Outcome::Wait {
+            reason: "readers".into(),
+            at: At::Config,
+        };
+        c.planned(&waiting);
+        assert!(
+            c.taints.is_empty(),
+            "a plan waiting for readers counts nothing: {c:?}"
+        );
+        c.planned(&plan);
+        for (key, _) in &taints {
+            assert_eq!(c.taints.get(key), Some(&1), "{key}: {c:?}");
+        }
+        assert_eq!(c.taints.len(), taints.len(), "{c:?}");
+
         let reasons = ["headroom", "revert_headroom", "after_degraded", "start_from_disk"];
         for r in reasons {
             c.unstaged(r);
@@ -205,65 +269,26 @@ mod tests {
         c.recovery_unavailable();
         c.revert_completed();
         c.revert_failed();
-        assert_eq!(
-            (
-                c.resumes,
-                c.recovery_unavailable,
-                c.reverts.completed,
-                c.reverts.failed
-            ),
-            (1, 1, 1, 1)
-        );
+
+        // What `picket-edge status` prints (`activations`): the same keys on the wire.
+        let v = serde_json::to_value(&c).unwrap();
+        for (key, _) in &taints {
+            assert_eq!(v["taints"][key], 1, "{key}: {v}");
+        }
+        for r in reasons {
+            assert_eq!(v["unstaged"][r], 1, "{r}: {v}");
+        }
+        assert_eq!(v["by_mode"]["several"], 1, "{v}");
+        assert_eq!(v["resumes"], 1, "{v}");
+        assert_eq!(v["recovery_unavailable"], 1, "{v}");
+        assert_eq!(v["reverts"]["completed"], 1, "{v}");
+        assert_eq!(v["reverts"]["failed"], 1, "{v}");
     }
 
     #[test]
     fn planned_distinguishes_several_from_staged() {
-        use super::super::plan::batch::Batch;
-        use super::super::plan::object::{
-            At, Degraded, DegradedReason, Mode, ObjectStep, Phase, Refusal, Undo,
-        };
-        use super::super::plan::taint::{StageReason, Tainted};
-
-        let commit_step = |builds: u64, frees: u64| ObjectStep {
-            phase: Phase::Staged,
-            bundle: None,
-            kind: None,
-            builds,
-            scratch: 0,
-            margin: 0,
-            frees,
-            retains: 0,
-            undo: Undo::default(),
-            replaced: Vec::new(),
-            built: Vec::new(),
-            attaches: Vec::new(),
-            drops: Vec::new(),
-        };
-        let batch = |steps: std::ops::Range<usize>| Batch {
-            steps,
-            start: 0,
-            peak: 0,
-            revert_peak: None,
-            end: 0,
-            revert_headroom: None,
-        };
-        let base_plan = |outcome: Outcome, all_at_once: bool| ObjectPlan {
-            modes: BTreeMap::new(),
-            tainted: Tainted::default(),
-            steps: vec![commit_step(0, 4096)],
-            batches: vec![batch(0..1), batch(1..2)],
-            outcome,
-            start: 0,
-            budget: 0,
-            reserve: 0,
-            steady: 0,
-            overlays: 0,
-            overlay_budget: 0,
-            detach: Vec::new(),
-            staged_sets: false,
-            all_at_once,
-            step_by_step: false,
-        };
+        use super::super::plan::object::{At, Degraded, DegradedReason, Mode, Refusal};
+        use super::super::plan::taint::StageReason;
 
         let mut c = Counts::default();
 

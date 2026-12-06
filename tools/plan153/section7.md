@@ -15,7 +15,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
-| 7. `status.activations` | the counts §9 item 3 reads | **Settled**: the counters that fired work, and tests cover the plumbing of the ones that didn't, so the scripted boot isn't needed. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
+| 7. `status.activations` | the counts §9 item 3 reads | **Plumbing covered; narrowing closed**: the counters that fired work, and tests cover the plumbing of the ones that didn't, so the scripted boot isn't needed. Which taints to narrow would need deployed edges, and Picket won't have any: closed without a measurement. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
@@ -353,14 +353,17 @@ reverts, resumes, `recovery_unavailable` and `activation_unstaged` other than `h
 fired in these boots. Tests cover their plumbing instead, so the scripted boot that would fire
 them isn't needed:
 
-- the edge suite (`apps/picket-edge/tests/activation.rs`) counts a staged plan, failed and
-  completed reverts, resumes, `recovery_unavailable`, and the `revert_headroom`,
-  `after_degraded` and `start_from_disk` reasons where they happen;
-- the planner's tests (`plan/taint.rs`) produce the `answer_rule`, `pattern_budget` and
-  `closure` taints;
-- a unit test (`bundles/counts.rs`) counts every taint and unstaged reason under its own key.
- Both boots are scripts that set off one taint of each
-kind they show, so the counts say the plumbing works, not which taints a real fleet hits. §9 item
+- the edge suite (`apps/picket-edge/tests/activation.rs`) counts a staged plan, failed reverts,
+  resumes, `recovery_unavailable`, and the `revert_headroom`, `after_degraded` and
+  `start_from_disk` reasons where they happen;
+- the planner's tests (`apps/picket-edge/src/bundles/plan/object/tests.rs`) plan the
+  `answer_rule`, `pattern_budget` and `closure` taints from heads and count them as an attempt
+  does. Writing them turned up a double count: a profile the closure tainted staged the bundle
+  back, which tainted the profile that staged it with `closure` too. The planner no longer does;
+- a unit test (`apps/picket-edge/src/bundles/counts.rs`) counts every taint and unstaged reason
+  under its own key, as `picket-edge status` prints them.
+
+Both boots are scripts that set off one taint of each kind they show, so the counts say the plumbing works, not which taints a real fleet hits. §9 item
 3's question — which to narrow — would need deployed edges, and Picket won't have any, so it is
 closed. (The script's step meant for `answer_rule` lands as `bundle_class`: an answer rule needs an
 allow change beside it.)
