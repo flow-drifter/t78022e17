@@ -800,7 +800,7 @@ lock_and_resolve_dir() { # dir-arg
 	lrd_lock=$(find_snapshots_lock_dir "$lrd_arg")
 	if [ -n "$lrd_lock" ]; then
 		exec 8<"$lrd_lock"
-		flock -s 8
+		flock -s 8 || return 1
 		locked_snapshots_dir="$lrd_lock"
 	fi
 	locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
@@ -823,7 +823,7 @@ lock_and_resolve_dir() { # dir-arg
 			locked_snapshots_dir=""
 		fi
 		exec 8<"$lrd_needed"
-		flock -s 8
+		flock -s 8 || return 1
 		locked_snapshots_dir="$lrd_needed"
 		locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
 		lrd_round=$((lrd_round + 1))
