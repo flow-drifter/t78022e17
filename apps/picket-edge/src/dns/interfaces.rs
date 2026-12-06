@@ -232,6 +232,9 @@ fn parse_address_for_family(
         (None, Some(_)) if expected_family == AddressFamily::Inet => {
             anyhow::bail!("IPv4 address record has no IFA_LOCAL");
         }
+        (Some(_), None) if expected_family == AddressFamily::Inet6 => {
+            anyhow::bail!("IPv6 address record has no IFA_ADDRESS");
+        }
         (Some(ip), _) | (None, Some(ip)) => {
             let net = ipnet::IpNet::new(ip, msg.header.prefix_len)
                 .ok()
@@ -1593,6 +1596,9 @@ impl LinkCollector<'_> {
             .filter(|n| !n.is_empty())
             .ok_or_else(|| anyhow::anyhow!("link record has no interface name"))?;
         let index = l.header.index;
+        if index == 0 {
+            anyhow::bail!("link record has interface index zero");
+        }
         if self.table.names.contains_key(&index) || self.table.names.len() < MAX_ENTRIES {
             self.table.names.insert(index, name.as_str().into());
         }
@@ -2980,6 +2986,14 @@ mod tests {
         assert!(collect_dump_streams(clean_links(), clean_addrs()).await.is_ok());
 
         let bad_cases: Vec<(&str, Vec<_>, Vec<_>)> = vec![
+            (
+                "named link with interface index zero",
+                vec![
+                    link_nlmsg(0, "br0", NLM_F_MULTIPART),
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                ],
+                clean_addrs(),
+            ),
             (
                 "link without IFLA_IFNAME",
                 vec![
@@ -4445,6 +4459,10 @@ mod tests {
 
         let other6: IpAddr = "fd00::2".parse().unwrap();
         let incomplete_ordinary_v6: Vec<(&str, AddressMessage)> = vec![
+            (
+                "AF_INET6 record with IFA_LOCAL but no IFA_ADDRESS",
+                addr_msg(2, 64, vec![AddressAttribute::Local(lan6)]),
+            ),
             ("AF_INET6 metadata-only record with no IFA_LOCAL/IFA_ADDRESS", {
                 let mut m = addr_msg(2, 64, vec![]);
                 m.header.family = AddressFamily::Inet6;
