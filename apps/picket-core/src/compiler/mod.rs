@@ -690,12 +690,12 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     cx.keys.end_build(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
-    // Its warnings resolve (bundles.md §3: no block bundle holds the feed any more), and edges
-    // get configs without it.
-    warn::bundle_retired(cx, bundle).await;
+    // Edges get configs without it at once, then its warnings resolve (bundles.md §3: no block
+    // bundle holds the feed any more).
     if let Some(p) = cx.compiler.publication() {
         p.retired(bundle).await;
     }
+    warn::bundle_retired(cx, bundle).await;
     cx.compiler.announce(BuildEvent::Retired {
         bundle: bundle.to_string(),
     });
