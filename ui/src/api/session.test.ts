@@ -3,7 +3,7 @@
 // sent and applied in (api/session.ts). The page's state only:
 // core's cookie handling (a `session_expired` sets no cookie) is core's tests/sessions.rs.
 import { describe, expect, it, vi } from "vitest";
-import { noteUnauthenticated, session } from "./session";
+import { noteSessionView, noteUnauthenticated, session, SKIPPED } from "./session";
 
 /** A renewal the test settles: `ok()` as core's 204 with the new cookie, `fail()` as a refusal. */
 function renewal() {
@@ -132,5 +132,44 @@ describe("the page's session across a renewal", () => {
     await session.changeCookie(() => Promise.resolve(), () => session.set("signed_out"));
     noteUnauthenticated("session_expired", before);
     expect(session.get()).toBe("signed_out");
+  });
+
+  it("a change whose condition no longer holds at its turn is skipped: nothing sent, the cookie's epoch and held answers untouched", async () => {
+    const before = session.mark();
+    const generation = session.generation();
+    let sent = false;
+    const skipped = session.changeCookie(
+      () => ((sent = true), Promise.resolve("sent")),
+      () => session.set("signed_out"),
+      () => false,
+    );
+    noteUnauthenticated("session_expired", session.mark());
+    await expect(skipped).resolves.toBe(SKIPPED);
+    expect(sent).toBe(false);
+    expect(session.mark()).toEqual(before);
+    // The answer held while it waited speaks for the cookie the browser still holds: the page
+    // signs out, which alone moves the generation on.
+    expect(session.get()).toBe("expired");
+    expect(session.generation()).toBe(generation + 1);
+  });
+
+  it("core telling of another session moves the generation on; the same one, or none, doesn't", () => {
+    const view = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "x", idle_timeout_s: 3600 };
+    noteSessionView(view);
+    const g = session.generation();
+    // The same account, provider and start: the same session, as far as the page can tell.
+    noteSessionView({ ...view, expires_at: "y" });
+    expect(session.generation()).toBe(g);
+    // Another tab's password change: a session that began later.
+    noteSessionView({ ...view, created_at: "2026-11-24T01:00:00.000001Z" });
+    expect(session.generation()).toBe(g + 1);
+    noteSessionView({ ...view, created_at: "2026-11-24T01:00:00.000001Z", user: "someone" });
+    expect(session.generation()).toBe(g + 2);
+    // An answer that can't be read can't show the same session.
+    noteSessionView(null);
+    expect(session.generation()).toBe(g + 3);
+    // Nothing to compare with: no move.
+    noteSessionView(view);
+    expect(session.generation()).toBe(g + 3);
   });
 });

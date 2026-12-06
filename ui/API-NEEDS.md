@@ -1112,9 +1112,13 @@ end.
   is anything else (a `200` page from a proxy), the page stays as it is and says the sign-out
   wasn't confirmed (this browser may still hold the session), with *Try again* (#131). A `401`
   answering the DELETE is the sign-out's own failure, not news about the page's session (other
-  answers keep telling that). The warning belongs to the cookie it was sent with: once the
-  session ended or the cookie changed (a sign-in, a password change), it is no longer shown and
-  its *Try again* acts on nothing.
+  answers keep telling that). The warning belongs to the session it was sent for: once the
+  session ended, the cookie changed here (a sign-in, a password change), or core tells of another
+  session (another tab replaced the shared cookie: another account, provider or `created_at` in a
+  `GET /session` answer, the socket's checks included), it is no longer shown. *Try again* is
+  bound to that session: clicked after it (a closing popover) or queued behind a change that
+  replaced it, nothing is sent. A fresh *Sign out* goes with whatever cookie the browser holds
+  when its turn comes. An unanswered check (offline) is no evidence of another session.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

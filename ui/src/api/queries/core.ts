@@ -2,6 +2,7 @@
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
+import { noteSessionView } from "../session";
 import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
 import type { Issue, Page, SecretView, SettingsView } from "../types";
@@ -27,7 +28,12 @@ export function useIdentity() {
 export function useSession() {
   return useQuery({
     queryKey: qk.session,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/session", { signal })),
+    queryFn: async ({ signal }) => {
+      const view = await unwrap(client.GET("/api/ui/v1/session", { signal }));
+      // Another session than before: another tab replaced the cookie (api/session.ts).
+      noteSessionView(view);
+      return view;
+    },
     staleTime: Infinity,
     retry: false,
   });

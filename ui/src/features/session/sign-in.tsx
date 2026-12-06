@@ -8,8 +8,8 @@ import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
-import { useSession } from "@/api/queries";
-import { session, type SessionState, type SessionView } from "@/api/session";
+import { qk, useSession } from "@/api/queries";
+import { noteSessionView, session, SKIPPED, type SessionState, type SessionView } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -57,7 +57,11 @@ export function SignInDialog() {
       // the page is signed in before any later cookie change is sent (api/session.ts).
       await session.changeCookie(
         () => request<SessionView>("POST", "/session", { body: { user: "admin", password } }),
-        () => {
+        (view) => {
+          // The successful response supersedes any startup read sent with the old cookie.
+          void queryClient.cancelQueries({ queryKey: qk.session, exact: true });
+          queryClient.setQueryData(qk.session, view);
+          noteSessionView(view);
           setPassword("");
           session.set("ok");
         },
@@ -166,11 +170,20 @@ export function SignOutButton() {
   if (state !== "ok" || !current.data) return null;
   // Of an earlier generation (the session it was about ended, or the cookie changed): over.
   const signOut: SignOut = stored.state !== "idle" && stored.generation === generation ? stored : { state: "idle" };
-  const send = () => {
+  /**
+   * Sends a sign-out. A fresh one (the button) goes with whatever cookie the browser holds when
+   * its turn comes, after any change queued before it. A retry (Try again) is about the session
+   * its warning was about (`retryOf`, that warning's generation): when the generation moved on
+   * since (the cookie changed here or in another tab, the session ended), a click that still
+   * reaches the button (its exit animation) does nothing, and a retry queued behind a change that
+   * moved it is skipped when its turn comes: nothing is sent and nothing it showed changes.
+   */
+  const send = (retryOf?: number) => {
+    if (retryOf !== undefined && retryOf !== session.generation()) return;
     const attempt = ++attempts.current;
     const latest = () => attempt === attempts.current;
     // The generation the DELETE goes in: read again when it is sent, after any change queued before it.
-    let sentIn = session.generation();
+    let sentIn = retryOf ?? session.generation();
     setSignOut({ state: "pending", generation: sentIn });
     session
       .changeCookie(
@@ -184,10 +197,11 @@ export function SignOutButton() {
           queryClient.clear();
           session.set("signed_out");
         },
+        retryOf === undefined ? undefined : () => session.generation() === retryOf,
       )
       .then(
-        () => {
-          if (latest()) setSignOut({ state: "idle" });
+        (out) => {
+          if (out !== SKIPPED && latest()) setSignOut({ state: "idle" });
         },
         (e: unknown) => {
           if (latest()) setSignOut({ state: "unconfirmed", generation: sentIn, reason: errorMessage(e) });
@@ -206,7 +220,7 @@ export function SignOutButton() {
       )}
       <Popover open={signOut.state === "unconfirmed"} onOpenChange={(open) => !open && setSignOut({ state: "idle" })}>
         <PopoverAnchor asChild>
-          <Button variant="ghost" size="icon-sm" aria-label={pending ? "Signing out…" : "Sign out"} title="Sign out" disabled={pending} aria-busy={pending || undefined} onClick={send}>
+          <Button variant="ghost" size="icon-sm" aria-label={pending ? "Signing out…" : "Sign out"} title="Sign out" disabled={pending} aria-busy={pending || undefined} onClick={() => send()}>
             <LogOutIcon />
           </Button>
         </PopoverAnchor>
@@ -222,7 +236,8 @@ export function SignOutButton() {
             <Button size="sm" variant="ghost" onClick={() => setSignOut({ state: "idle" })}>
               Close
             </Button>
-            <Button size="sm" onClick={send}>
+            {/* Bound to the warning's own generation: a click after it went stale (its exit animation) does nothing. */}
+            <Button size="sm" onClick={() => stored.state === "unconfirmed" && send(stored.generation)}>
               Try again
             </Button>
           </div>

@@ -41,6 +41,17 @@ let settledWaiters: (() => void)[] = [];
 
 /** Times the page stopped being signed in (`ok` to another state). */
 let ends = 0;
+/** What identifies the session core last told about: who and since when (`SessionView`). */
+let seen: { user: string; provider: string; created_at: string } | null = null;
+/** Times core told about another session than the one before: its cookie was replaced. */
+let replaced = 0;
+
+function notify() {
+  for (const fn of listeners) fn();
+}
+
+/** Returned by `changeCookie` for a change whose `when` no longer held when its turn came: nothing was sent. */
+export const SKIPPED: unique symbol = Symbol("skipped");
 
 function setState(next: SessionState) {
   if (next === state) return;
@@ -75,11 +86,12 @@ export const session = {
   /** Taken as a request is sent (api/http.ts): the cookie it carries is the one of this epoch. */
   mark: (): SessionMark => ({ epoch }),
   /**
-   * Moves on whenever this browser's cookie changes (`changeCookie`) or the page stops being
-   * signed in; listeners hear it as they hear the state. What a view showed about the session of
+   * Moves on whenever this browser's cookie changes (`changeCookie`), core tells about another
+   * session than before (`noteSessionView`: another tab replaced the shared cookie) or the page
+   * stops being signed in; listeners hear it as they hear the state. What a view showed about the session of
    * an earlier generation (a sign-out's warning) is over in a later one.
    */
-  generation: (): number => epoch + ends,
+  generation: (): number => epoch + ends + replaced,
   /**
    * Runs a request that changes this browser's session cookie when it succeeds: a sign-in or a
    * password change (a new cookie), a sign-out (none). Such requests run one at a time in this
@@ -87,17 +99,20 @@ export const session = {
    * the success means for the page, e.g. its state) runs before the next one is sent, so a late
    * answer never overrides a later change. Until the queue is empty, a 401 for the cookie before
    * is held (`noteUnauthenticated`); once a change succeeded, such answers are about a cookie the
-   * browser no longer holds. `send` throwing (refused, no answer) changes nothing.
+   * browser no longer holds. `send` throwing (refused, no answer) changes nothing. With `when`,
+   * the change is sent only if that still holds when its turn comes (a retry of something about
+   * one session); otherwise nothing is sent or changed and it resolves `SKIPPED`.
    */
-  changeCookie<T>(send: () => Promise<T>, changed?: (out: T) => void): Promise<T> {
+  changeCookie<T>(send: () => Promise<T>, changed?: (out: T) => void, when?: () => boolean): Promise<T | typeof SKIPPED> {
     changing++;
     const run = queue.then(async () => {
       try {
+        if (when && !when()) return SKIPPED;
         const out = await send();
         epoch++;
         held = null;
         // Views of the cookie before (a sign-out's warning about it) are over.
-        for (const fn of listeners) fn();
+        notify();
         changed?.(out);
         return out;
       } finally {
@@ -116,6 +131,7 @@ export const session = {
   },
   /** Tests: signed in, no cookie change queued, nothing held. */
   reset() {
+    seen = null;
     changing = 0;
     queue = Promise.resolve();
     held = null;
@@ -140,4 +156,29 @@ export function noteUnauthenticated(code: string, mark?: SessionMark) {
     return;
   }
   apply(code);
+}
+
+/**
+ * Called with each session view core answers for this browser (`GET session`, a sign-in). The
+ * browser's cookie is shared by its tabs, so another tab's sign-in or password change replaces
+ * this one's session without a change here: core then tells of a session with another account,
+ * provider or `created_at`, and the generation moves on (what this page showed about the session
+ * before, such as a sign-out's warning, is over). The same three mean the same session as far as
+ * the page can tell: core gives `created_at` to the microsecond, so two sessions that share them
+ * began in the same microsecond. A view that can't be read is taken as another session: it can't
+ * show the same one. Only an answer counts: a request that got none (offline) says nothing.
+ */
+export function noteSessionView(view: unknown) {
+  const v = (view && typeof view === "object" ? view : {}) as Partial<SessionView>;
+  const next =
+    typeof v.user === "string" && typeof v.provider === "string" && typeof v.created_at === "string"
+      ? { user: v.user, provider: v.provider, created_at: v.created_at }
+      : null;
+  const same = seen !== null && next !== null && seen.user === next.user && seen.provider === next.provider && seen.created_at === next.created_at;
+  const before = seen;
+  seen = next;
+  if (before !== null && !same) {
+    replaced++;
+    notify();
+  }
 }
