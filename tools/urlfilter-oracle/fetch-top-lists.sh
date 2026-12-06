@@ -31,6 +31,8 @@ export LC_ALL
 dir="${PICKET_TOP_LISTS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/picket/top-lists}"
 keep=3
 MANIFEST_NAME='MANIFEST.tsv'
+SNAPSHOTS_DIR='snapshots'
+MAX_MANIFEST_BYTES=1048576
 tab=$(printf '\t')
 cr=$(printf '\r')
 nl='
@@ -45,449 +47,742 @@ firehol-level1.netset github:firehol/blocklist-ipsets/master/firehol_level1.nets
 
 err() { printf 'fetch-top-lists: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
-get() { curl -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$2" "$1"; }
-sha() { out=$(sha256sum < "$1") || return 1; printf '%s\n' "${out%% *}"; }
-file_bytes() { out=$(wc -c < "$1") || return 1; printf '%s\n' "$(printf '%s' "$out" | tr -d ' \t')"; }
+
+get() {
+	get_url="$1"; get_out="$2"
+	curl -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$get_out" "$get_url"
+}
+
+file_bytes() {
+	fb_file="$1"
+	fb_out=$(wc -c < "$fb_file") || return 1
+	printf '%s\n' "$(printf '%s' "$fb_out" | tr -d ' \t')"
+}
+
+# Streams a file once with O(1) memory to compute both its SHA-256 digest and exact byte count,
+# propagating open/read/tee/sha256sum/wc failures cleanly without relying on pipefail.
+# Sets stream_sha and stream_bytes on success.
+stream_sha_and_bytes() { # path
+	sab_file="$1"
+	stream_sha=""; stream_bytes=""
+	sab_out=$(
+		exec 2>/dev/null 6<"$sab_file" || exit 1
+		sab_dir=$(mktemp -d "${TMPDIR:-/tmp}/fetch-top-lists-stream.XXXXXX") || exit 1
+		if ! mkfifo "$sab_dir/sum.fifo" "$sab_dir/len.fifo"; then
+			rm -rf -- "$sab_dir"
+			exit 1
+		fi
+		sha256sum < "$sab_dir/sum.fifo" > "$sab_dir/sum.out" 2>/dev/null &
+		sab_sha_pid=$!
+		wc -c < "$sab_dir/len.fifo" > "$sab_dir/len.out" 2>/dev/null &
+		sab_wc_pid=$!
+
+		sab_tee_rc=0
+		tee "$sab_dir/sum.fifo" <&6 > "$sab_dir/len.fifo" 2>/dev/null || sab_tee_rc=$?
+		exec 6<&-
+		if [ "$sab_tee_rc" -ne 0 ]; then
+			kill "$sab_sha_pid" "$sab_wc_pid" 2>/dev/null || true
+		fi
+		sab_sha_rc=0; wait "$sab_sha_pid" || sab_sha_rc=$?
+		sab_wc_rc=0; wait "$sab_wc_pid" || sab_wc_rc=$?
+
+		if [ "$sab_tee_rc" -ne 0 ] || [ "$sab_sha_rc" -ne 0 ] || [ "$sab_wc_rc" -ne 0 ]; then
+			rm -rf -- "$sab_dir"
+			exit 1
+		fi
+		sab_sha_raw=$(cat "$sab_dir/sum.out") || { rm -rf -- "$sab_dir"; exit 1; }
+		sab_len_raw=$(cat "$sab_dir/len.out") || { rm -rf -- "$sab_dir"; exit 1; }
+		rm -rf -- "$sab_dir"
+		printf '%s %s\n' "${sab_sha_raw%% *}" "$(printf '%s' "$sab_len_raw" | tr -d ' \t\n')"
+	) || return 1
+	stream_sha="${sab_out%% *}"
+	stream_bytes="${sab_out#* }"
+	is_hex_len "$stream_sha" 64 && is_canonical_uint "$stream_bytes"
+}
 
 is_valid_utf8() { iconv -f UTF-8 -t UTF-16LE >/dev/null 2>&1; }
 
 check_regular_file() { # path label
-	[ ! -L "$1" ] || { err "$2 must be a regular file, not a symlink: $1"; return 1; }
-	[ -f "$1" ] || { err "$2 is missing or not a regular file: $1"; return 1; }
-	[ -r "$1" ] || { err "$2 is unreadable: $1"; return 1; }
+	crf_path="$1"; crf_label="$2"
+	[ ! -L "$crf_path" ] || { err "$crf_label must be a regular file, not a symlink: $crf_path"; return 1; }
+	[ -f "$crf_path" ] || { err "$crf_label is missing or not a regular file: $crf_path"; return 1; }
+	[ -r "$crf_path" ] || { err "$crf_label is unreadable: $crf_path"; return 1; }
 }
 
 # Plain filename only, and never the manifest filename itself.
 safe_name() {
-	case "$1" in "" | "$MANIFEST_NAME" | .* | */* | *[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac
+	sn_name="$1"
+	case "$sn_name" in "" | "$MANIFEST_NAME" | .* | */* | *[!A-Za-z0-9._-]*) return 1 ;; *) return 0 ;; esac
 }
 
 is_expected_name() {
-	while IFS= read -r entry || [ -n "$entry" ]; do
-		[ -n "$entry" ] && [ "${entry%% *}" = "$1" ] && return 0
+	ien_name="$1"
+	while IFS= read -r ien_entry || [ -n "$ien_entry" ]; do
+		[ -n "$ien_entry" ] && [ "${ien_entry%% *}" = "$ien_name" ] && return 0
 	done <<-EOF
 		$LISTS
 	EOF
 	return 1
 }
 
-is_canonical_uint() { case "$1" in 0) return 0 ;; "" | 0* | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
-is_hex_len() { [ "${#1}" -eq "$2" ] || return 1; case "$1" in *[!0-9a-f]*) return 1 ;; *) return 0 ;; esac; }
-
-split_manifest_row() { # line -> sets row_name, row_bytes, row_sum, row_url, row_rev
-	rest="$1"
-	case "$rest" in *"$tab"*) row_name=${rest%%"$tab"*}; rest=${rest#*"$tab"} ;; *) return 1 ;; esac
-	case "$rest" in *"$tab"*) row_bytes=${rest%%"$tab"*}; rest=${rest#*"$tab"} ;; *) return 1 ;; esac
-	case "$rest" in *"$tab"*) row_sum=${rest%%"$tab"*}; rest=${rest#*"$tab"} ;; *) return 1 ;; esac
-	case "$rest" in *"$tab"*) row_url=${rest%%"$tab"*}; rest=${rest#*"$tab"} ;; *) return 1 ;; esac
-	case "$rest" in *"$tab"*) return 1 ;; esac
-	row_rev="$rest"
+is_canonical_uint() {
+	icu_val="$1"
+	case "$icu_val" in 0) return 0 ;; "" | 0* | *[!0-9]*) return 1 ;; *) return 0 ;; esac
 }
 
-# Validates a regular UTF-8 MANIFEST.tsv without opening or downloading any list file.
-# Sets validated_manifest_id, validated_rows, and validated_comments on success.
-validate_manifest() { # manifest require-https [expected-id]
-	manifest="$1"; require_https="$2"; want_id="${3:-}"
-	validated_manifest_id=""; validated_rows=""; validated_comments=""
+is_hex_len() {
+	ihl_val="$1"; ihl_len="$2"
+	[ "${#ihl_val}" -eq "$ihl_len" ] || return 1
+	case "$ihl_val" in *[!0-9a-f]*) return 1 ;; *) return 0 ;; esac
+}
 
-	check_regular_file "$manifest" "manifest" || return 1
-	raw_bytes=$(file_bytes "$manifest") || { err "cannot read manifest $manifest"; return 1; }
-	clean_bytes=$(tr -d '\000' < "$manifest" | wc -c | tr -d ' \t') || { err "cannot read manifest $manifest"; return 1; }
-	[ "$raw_bytes" = "$clean_bytes" ] || { err "NUL byte in manifest: $manifest"; return 1; }
-	is_valid_utf8 < "$manifest" || { err "manifest is not valid UTF-8: $manifest"; return 1; }
+split_manifest_row() { # line -> sets row_name, row_bytes, row_sum, row_url, row_rev
+	smr_rest="$1"
+	case "$smr_rest" in *"$tab"*) row_name=${smr_rest%%"$tab"*}; smr_rest=${smr_rest#*"$tab"} ;; *) return 1 ;; esac
+	case "$smr_rest" in *"$tab"*) row_bytes=${smr_rest%%"$tab"*}; smr_rest=${smr_rest#*"$tab"} ;; *) return 1 ;; esac
+	case "$smr_rest" in *"$tab"*) row_sum=${smr_rest%%"$tab"*}; smr_rest=${smr_rest#*"$tab"} ;; *) return 1 ;; esac
+	case "$smr_rest" in *"$tab"*) row_url=${smr_rest%%"$tab"*}; smr_rest=${smr_rest#*"$tab"} ;; *) return 1 ;; esac
+	case "$smr_rest" in *"$tab"*) return 1 ;; *) ;; esac
+	row_rev="$smr_rest"
+}
 
-	col_header=$(printf '# name\tbytes\tsha256\turl\trevision')
-	line_no=0; header=""; seen=" "; id_input=""
-	while IFS= read -r line || [ -n "$line" ]; do
-		line_no=$((line_no + 1))
-		case "$line" in *"$cr"*) err "carriage return in manifest: $manifest"; return 1 ;; esac
-		if [ "$line_no" -eq 1 ]; then
-			header="$line"
-			case "$header" in '# picket top-lists snapshot '*) continue ;; *) err "bad manifest header in $manifest: $header"; return 1 ;; esac
+validate_manifest_snapshot() { # captured-file display-path require-https [expected-id]
+	vms_copy="$1"; vms_display="$2"; vms_require_https="$3"; vms_want_id="${4:-}"
+	vms_raw_bytes=$(file_bytes "$vms_copy") || { err "cannot read manifest $vms_display"; return 1; }
+	[ "$vms_raw_bytes" -le "$MAX_MANIFEST_BYTES" ] || { err "manifest exceeds byte limit: $vms_display"; return 1; }
+	vms_clean_bytes=$(tr -d '\000' < "$vms_copy" | wc -c | tr -d ' \t') || { err "cannot read manifest $vms_display"; return 1; }
+	[ "$vms_raw_bytes" = "$vms_clean_bytes" ] || { err "NUL byte in manifest: $vms_display"; return 1; }
+	is_valid_utf8 < "$vms_copy" || { err "manifest is not valid UTF-8: $vms_display"; return 1; }
+
+	vms_col_header=$(printf '# name\tbytes\tsha256\turl\trevision')
+	vms_line_no=0; vms_header=""; vms_seen=" "; vms_id_input=""
+	while IFS= read -r vms_line || [ -n "$vms_line" ]; do
+		vms_line_no=$((vms_line_no + 1))
+		case "$vms_line" in *"$cr"*) err "carriage return in manifest: $vms_display"; return 1 ;; *) ;; esac
+		if [ "$vms_line_no" -eq 1 ]; then
+			vms_header="$vms_line"
+			case "$vms_header" in '# picket top-lists snapshot '*) continue ;; *) err "bad manifest header in $vms_display: $vms_header"; return 1 ;; esac
 		fi
-		case "$line" in
-		"$col_header") continue ;;
-		'#'*) validated_comments="${validated_comments}${line}${nl}"; continue ;;
-		"") err "blank line in manifest: $manifest"; return 1 ;;
+		case "$vms_line" in
+		"$vms_col_header") continue ;;
+		'#'*) validated_comments="${validated_comments}${vms_line}${nl}"; continue ;;
+		"") err "blank line in manifest: $vms_display"; return 1 ;;
+		*) ;;
 		esac
-		split_manifest_row "$line" || { err "bad manifest row in $manifest: $line"; return 1; }
+		split_manifest_row "$vms_line" || { err "bad manifest row in $vms_display: $vms_line"; return 1; }
 		safe_name "$row_name" || { err "bad list name in the manifest: $row_name"; return 1; }
 		is_expected_name "$row_name" || { err "unexpected list name in the manifest: $row_name"; return 1; }
-		case "$seen" in *" $row_name "*) err "duplicate list name in the manifest: $row_name"; return 1 ;; esac
-		seen="${seen}${row_name} "
+		case "$vms_seen" in *" $row_name "*) err "duplicate list name in the manifest: $row_name"; return 1 ;; *) ;; esac
+		vms_seen="${vms_seen}${row_name} "
 		is_canonical_uint "$row_bytes" || { err "bad byte count for $row_name in the manifest: $row_bytes"; return 1; }
 		is_hex_len "$row_sum" 64 || { err "bad sha256 for $row_name in the manifest: $row_sum"; return 1; }
-		case "$row_url" in "" | *[[:space:]]* | *[[:cntrl:]]*) err "bad URL for $row_name in the manifest: $row_url"; return 1 ;; esac
-		if [ "$require_https" -eq 1 ]; then
+		case "$row_url" in "" | *[[:space:]]* | *[[:cntrl:]]*) err "bad URL for $row_name in the manifest: $row_url"; return 1 ;; *) ;; esac
+		if [ "$vms_require_https" -eq 1 ]; then
 			case "$row_url" in https://?*) ;; *) err "$row_name: not an https URL: $row_url"; return 1 ;; esac
 		fi
 		[ -n "$row_rev" ] || { err "missing revision for $row_name in the manifest"; return 1; }
-		id_input="${id_input}${row_sum}  ${row_name}${nl}"
-		validated_rows="${validated_rows}${line}${nl}"
-	done < "$manifest"
+		vms_id_input="${vms_id_input}${row_sum}  ${row_name}${nl}"
+		validated_rows="${validated_rows}${vms_line}${nl}"
+	done < "$vms_copy"
 
-	[ "$line_no" -gt 0 ] || { err "empty manifest: $manifest"; return 1; }
-	missing=""
-	while IFS= read -r entry || [ -n "$entry" ]; do
-		[ -n "$entry" ] || continue
-		expected="${entry%% *}"
-		case "$seen" in *" $expected "*) ;; *) missing="${missing:+$missing, }$expected" ;; esac
+	[ "$vms_line_no" -gt 0 ] || { err "empty manifest: $vms_display"; return 1; }
+	vms_missing=""
+	while IFS= read -r vms_entry || [ -n "$vms_entry" ]; do
+		[ -n "$vms_entry" ] || continue
+		vms_expected="${vms_entry%% *}"
+		case "$vms_seen" in *" $vms_expected "*) ;; *) vms_missing="${vms_missing:+$vms_missing, }$vms_expected" ;; esac
 	done <<-EOF
 		$LISTS
 	EOF
-	[ -z "$missing" ] || { err "incomplete manifest $manifest: missing $missing"; return 1; }
-	id=$(printf '%s' "$id_input" | sha256sum | cut -c1-16)
-	[ "$header" = "# picket top-lists snapshot $id" ] || { err "the manifest's id isn't $id"; return 1; }
-	[ -z "$want_id" ] || [ "$id" = "$want_id" ] || { err "snapshot id mismatch: expected $want_id, got $id"; return 1; }
-	validated_manifest_id="$id"
+	[ -z "$vms_missing" ] || { err "incomplete manifest $vms_display: missing $vms_missing"; return 1; }
+	vms_id=$(printf '%s' "$vms_id_input" | sha256sum | cut -c1-16)
+	[ "$vms_header" = "# picket top-lists snapshot $vms_id" ] || { err "the manifest's id isn't $vms_id"; return 1; }
+	[ -z "$vms_want_id" ] || [ "$vms_id" = "$vms_want_id" ] || { err "snapshot id mismatch: expected $vms_want_id, got $vms_id"; return 1; }
+	validated_manifest_id="$vms_id"
+}
+
+# Captures a regular UTF-8 MANIFEST.tsv once (bounded) and validates that immutable snapshot
+# without opening or downloading any list file. Sets validated_manifest_id, validated_rows,
+# and validated_comments on success.
+validate_manifest() { # manifest require-https [expected-id]
+	vm_manifest="$1"; vm_require_https="$2"; vm_want_id="${3:-}"
+	validated_manifest_id=""; validated_rows=""; validated_comments=""
+
+	check_regular_file "$vm_manifest" "manifest" || return 1
+	vm_copy=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || { err "cannot create temp file for manifest"; return 1; }
+	if ! head -c "$((MAX_MANIFEST_BYTES + 1))" < "$vm_manifest" > "$vm_copy" 2>/dev/null; then
+		rm -f -- "$vm_copy"
+		err "cannot read manifest $vm_manifest"
+		return 1
+	fi
+	vm_rc=0
+	validate_manifest_snapshot "$vm_copy" "$vm_manifest" "$vm_require_https" "$vm_want_id" || vm_rc=$?
+	rm -f -- "$vm_copy"
+	return "$vm_rc"
 }
 
 pin() { # github:owner/repo/branch/path -> "url<TAB>revision"
-	rest="${1#github:}"
-	owner="${rest%%/*}"; rest="${rest#*/}"
-	repo="${rest%%/*}"; rest="${rest#*/}"
-	branch="${rest%%/*}"; path="${rest#*/}"
-	commit=$(git ls-remote "https://github.com/$owner/$repo" "refs/heads/$branch" | cut -f1) ||
-		die "could not resolve $owner/$repo@$branch to a commit"
-	is_hex_len "$commit" 40 || die "unexpected commit id for $owner/$repo: $commit"
-	printf 'https://raw.githubusercontent.com/%s/%s/%s/%s\tgit %s\n' "$owner" "$repo" "$commit" "$path" "$commit"
+	pin_src="$1"
+	pin_rest="${pin_src#github:}"
+	pin_owner="${pin_rest%%/*}"; pin_rest="${pin_rest#*/}"
+	pin_repo="${pin_rest%%/*}"; pin_rest="${pin_rest#*/}"
+	pin_branch="${pin_rest%%/*}"; pin_path="${pin_rest#*/}"
+	pin_commit=$(git ls-remote "https://github.com/$pin_owner/$pin_repo" "refs/heads/$pin_branch" | cut -f1) ||
+		die "could not resolve $pin_owner/$pin_repo@$pin_branch to a commit"
+	is_hex_len "$pin_commit" 40 || die "unexpected commit id for $pin_owner/$pin_repo: $pin_commit"
+	printf 'https://raw.githubusercontent.com/%s/%s/%s/%s\tgit %s\n' "$pin_owner" "$pin_repo" "$pin_commit" "$pin_path" "$pin_commit"
 }
 
 header_version() { # file
-	v=$(head -n 40 "$1" | sed -n 's/^! *Version: *//p' | head -n 1 | tr -d '\000\r\t')
-	m=$(head -n 40 "$1" | sed -n 's/^! *Last modified: *//p' | head -n 1 | tr -d '\000\r\t')
-	if [ -n "$v" ] && printf '%s' "$v" | is_valid_utf8; then
-		printf 'version %s' "$v"
-	elif [ -n "$m" ] && printf '%s' "$m" | is_valid_utf8; then
-		printf 'modified %s' "$m"
+	hv_file="$1"
+	hv_v=$(head -n 40 "$hv_file" | sed -n 's/^! *Version: *//p' | head -n 1 | tr -d '\000\r\t')
+	hv_m=$(head -n 40 "$hv_file" | sed -n 's/^! *Last modified: *//p' | head -n 1 | tr -d '\000\r\t')
+	if [ -n "$hv_v" ] && printf '%s' "$hv_v" | is_valid_utf8; then
+		printf 'version %s' "$hv_v"
+	elif [ -n "$hv_m" ] && printf '%s' "$hv_m" | is_valid_utf8; then
+		printf 'modified %s' "$hv_m"
 	else
 		printf -- '-'
 	fi
 }
 
-# Pins the snapshot directory once so symlink updates cannot switch snapshots mid-verification,
-# reads MANIFEST.tsv once, and verifies every regular list file against it.
+# Pins the snapshot directory once, captures MANIFEST.tsv once, and streams each regular list
+# file once to verify both its SHA-256 digest and byte count.
 verify_dir() { # snapshot-dir [expected-id]
-	want_id="${2:-}"
-	snap_dir=$(cd -P -- "$1" 2>/dev/null && pwd -P) || { err "snapshot directory not found: $1"; return 1; }
-	validate_manifest "$snap_dir/$MANIFEST_NAME" 0 "$want_id" || return 1
-	id="$validated_manifest_id"; rows="$validated_rows"; bad=0
-	while IFS= read -r line || [ -n "$line" ]; do
-		[ -n "$line" ] || continue
-		split_manifest_row "$line" || return 1
-		target="$snap_dir/$row_name"
-		if [ -L "$target" ]; then
-			echo "$row_name: symlink not allowed"; bad=1
-		elif [ ! -f "$target" ]; then
-			echo "$row_name: missing"; bad=1
-		elif [ ! -r "$target" ]; then
-			echo "$row_name: unreadable"; bad=1
+	vd_arg="$1"; vd_want_id="${2:-}"
+	vd_snap_dir=$(cd -P -- "$vd_arg" 2>/dev/null && pwd -P) || { err "snapshot directory not found: $vd_arg"; return 1; }
+	validate_manifest "$vd_snap_dir/$MANIFEST_NAME" 0 "$vd_want_id" || return 1
+	vd_id="$validated_manifest_id"; vd_rows="$validated_rows"; vd_bad=0
+	while IFS= read -r vd_line || [ -n "$vd_line" ]; do
+		[ -n "$vd_line" ] || continue
+		split_manifest_row "$vd_line" || return 1
+		vd_target="$vd_snap_dir/$row_name"
+		if [ -L "$vd_target" ]; then
+			echo "$row_name: symlink not allowed"; vd_bad=1
+		elif [ ! -f "$vd_target" ]; then
+			echo "$row_name: missing"; vd_bad=1
+		elif [ ! -r "$vd_target" ]; then
+			echo "$row_name: unreadable"; vd_bad=1
+		elif ! stream_sha_and_bytes "$vd_target"; then
+			echo "$row_name: failed to read"; vd_bad=1
+		elif [ "$stream_sha" != "$row_sum" ] || [ "$stream_bytes" != "$row_bytes" ]; then
+			echo "$row_name: differs from the manifest"; vd_bad=1
 		else
-			actual_sum=$(sha "$target") || actual_sum=""
-			actual_bytes=$(file_bytes "$target") || actual_bytes=""
-			if [ "$actual_sum" != "$row_sum" ] || [ "$actual_bytes" != "$row_bytes" ]; then
-				echo "$row_name: differs from the manifest"; bad=1
-			else
-				echo "$row_name: ok"
-			fi
+			echo "$row_name: ok"
 		fi
 	done <<-EOF
-		$rows
+		$vd_rows
 	EOF
-	[ "$bad" -eq 0 ] || { err "snapshot $snap_dir doesn't match its manifest"; return 1; }
-	echo "snapshot $id verified"
+	[ "$vd_bad" -eq 0 ] || { err "snapshot $vd_snap_dir doesn't match its manifest"; return 1; }
+	echo "snapshot $vd_id verified"
 }
 
 switch_current() { # cache-dir rel-target
-	tmp_link="$1/.current.new.$$"
-	ln -sfn -- "$2" "$tmp_link"
-	mv -T -- "$tmp_link" "$1/current"
+	sc_root="$1"; sc_rel="$2"
+	sc_tmp_link="$sc_root/.current.new.$$"
+	ln -sfn -- "$sc_rel" "$sc_tmp_link"
+	mv -T -- "$sc_tmp_link" "$sc_root/current"
 }
 
-# Recovers an interrupted repair where `current` dangles at `snapshots/<id>` while `.hold.<id>.*`
-# or `.replacing.*/old` remains. Caller must hold the exclusive publish lock.
-recover_dangling_current_locked() { # cache-dir
-	cache_root="$1"
-	[ -L "$cache_root/current" ] && [ ! -e "$cache_root/current" ] || return 0
-	cur_target=$(readlink -- "$cache_root/current" 2>/dev/null || true)
-	case "$cur_target" in snapshots/*) target_id="${cur_target#snapshots/}" ;; *) return 0 ;; esac
-	is_hex_len "$target_id" 16 || return 0
-	dest_path="$cache_root/snapshots/$target_id"
-	[ ! -e "$dest_path" ] && [ ! -L "$dest_path" ] || return 0
+is_real_dir() {
+	ird_path="$1"
+	[ ! -L "$ird_path" ] && [ -d "$ird_path" ] && [ -r "$ird_path" ]
+}
 
-	for cand in "$cache_root/snapshots/.hold.$target_id".*; do
-		[ -d "$cand" ] && [ ! -L "$cand" ] || continue
-		if ( verify_dir "$cand" "$target_id" ) >/dev/null 2>&1; then
-			mv -- "$cand" "$dest_path" && return 0
+# Restores directory permissions only (never regular or hard-linked files) before removing a tree.
+remove_tree() { # path
+	rt_path="$1"
+	if [ -d "$rt_path" ] && [ ! -L "$rt_path" ]; then
+		find "$rt_path" -type d -exec chmod u+rwx -- {} ';' 2>/dev/null || true
+	fi
+	rm -rf -- "$rt_path"
+}
+
+# Recovers an interrupted repair where `current` dangles at `snapshots/<id>` while a verified
+# `.hold.<id>.*` or verified `.replacing.*/old` backup remains. Unverified/damaged backups are
+# left in place rather than promoted to `current`. Caller must hold the exclusive publish lock.
+recover_dangling_current_locked() { # cache-dir
+	rdcl_root="$1"
+	[ -L "$rdcl_root/current" ] && [ ! -e "$rdcl_root/current" ] || return 0
+	rdcl_cur_target=$(readlink -- "$rdcl_root/current" 2>/dev/null || true)
+	case "$rdcl_cur_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${rdcl_cur_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
+	is_hex_len "$rdcl_target_id" 16 || return 0
+	rdcl_dest="$rdcl_root/$SNAPSHOTS_DIR/$rdcl_target_id"
+	[ ! -e "$rdcl_dest" ] && [ ! -L "$rdcl_dest" ] || return 0
+
+	for rdcl_cand in "$rdcl_root/$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
+		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
+		if ( verify_dir "$rdcl_cand" "$rdcl_target_id" ) >/dev/null 2>&1; then
+			chmod u+rwx -- "$rdcl_cand" 2>/dev/null || true
+			mv -- "$rdcl_cand" "$rdcl_dest" && return 0
 		fi
 	done
-	for cand in "$cache_root/snapshots/.replacing.$target_id".* "$cache_root/snapshots/.replacing".*; do
-		[ -d "$cand" ] && [ -e "$cand/old" ] || continue
-		case "$cand" in
-		"$cache_root/snapshots/.replacing.$target_id".*) ;;
-		*)
-			[ -d "$cand/old" ] && [ ! -L "$cand/old/$MANIFEST_NAME" ] && [ -f "$cand/old/$MANIFEST_NAME" ] || continue
-			IFS= read -r first_line < "$cand/old/$MANIFEST_NAME" || true
-			[ "$first_line" = "# picket top-lists snapshot $target_id" ] || continue
-			;;
-		esac
-		mv -- "$cand/old" "$dest_path" && { rm -rf -- "$cand"; return 0; }
+	for rdcl_cand in "$rdcl_root/$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "$rdcl_root/$SNAPSHOTS_DIR/.replacing".*; do
+		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
+		if ( verify_dir "$rdcl_cand/old" "$rdcl_target_id" ) >/dev/null 2>&1; then
+			chmod u+rwx -- "$rdcl_cand/old" 2>/dev/null || true
+			mv -- "$rdcl_cand/old" "$rdcl_dest" && { remove_tree "$rdcl_cand"; return 0; }
+		fi
 	done
+	return 0
 }
 
-is_real_dir() { [ ! -L "$1" ] && [ -d "$1" ] && [ -r "$1" ]; }
-
 recover_dangling_current() { # cache-dir
-	is_real_dir "$1/snapshots" && [ -L "$1/current" ] && [ ! -e "$1/current" ] || return 0
-	exec 9<"$1/snapshots"
+	rdc_root="$1"
+	is_real_dir "$rdc_root/$SNAPSHOTS_DIR" && [ -L "$rdc_root/current" ] && [ ! -e "$rdc_root/current" ] || return 0
+	exec 9<"$rdc_root/$SNAPSHOTS_DIR"
 	flock -x 9
-	recover_dangling_current_locked "$1"
+	recover_dangling_current_locked "$rdc_root"
 	exec 9>&-
 }
 
+# When `reproduce` is pointed at a missing snapshot manifest (through a dangling `current` symlink
+# or a missing `snapshots/<id>`) whose recovery material sits in `.hold.<id>.*` or `.replacing.*/old`,
+# locates a valid HTTPS MANIFEST.tsv for that snapshot id as a read-only refetch source without
+# moving or exposing any damaged directory. Caller must hold a lock on `snapshots/`.
+find_recovery_backup_manifest() { # manifest-arg snapshots-dir
+	fbm_arg="$1"; fbm_snaps_dir="$2"
+	[ "$(basename -- "$fbm_arg")" = "$MANIFEST_NAME" ] || return 0
+	fbm_dir=$(dirname -- "$fbm_arg")
+	while [ "$fbm_dir" != "/" ]; do
+		case "$fbm_dir" in
+		*/) fbm_dir="${fbm_dir%/}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
+		*/.) fbm_dir="${fbm_dir%/.}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
+		*) break ;;
+		esac
+	done
+	fbm_leaf=$(basename -- "$fbm_dir")
+	fbm_parent=$(cd -P -- "$(dirname -- "$fbm_dir")" 2>/dev/null && pwd -P) || return 0
+	fbm_target_id=""
+	if [ "$fbm_leaf" = "current" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
+		[ -L "$fbm_parent/current" ] && [ ! -e "$fbm_parent/current" ] || return 0
+		fbm_link=$(readlink -- "$fbm_parent/current" 2>/dev/null || true)
+		case "$fbm_link" in "$SNAPSHOTS_DIR"/*) fbm_target_id="${fbm_link#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
+	elif [ "$fbm_parent" = "$fbm_snaps_dir" ] && [ ! -e "$fbm_parent/$fbm_leaf" ] && [ ! -L "$fbm_parent/$fbm_leaf" ]; then
+		fbm_target_id="$fbm_leaf"
+	else
+		return 0
+	fi
+	is_hex_len "$fbm_target_id" 16 || return 0
+	[ ! -e "$fbm_snaps_dir/$fbm_target_id" ] && [ ! -L "$fbm_snaps_dir/$fbm_target_id" ] || return 0
+
+	for fbm_cand in "$fbm_snaps_dir/.hold.$fbm_target_id".*; do
+		[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] || continue
+		fbm_man="$fbm_cand/$MANIFEST_NAME"
+		if ( validate_manifest "$fbm_man" 1 "$fbm_target_id" ) >/dev/null 2>&1; then
+			printf '%s\n' "$fbm_man"
+			return 0
+		fi
+	done
+	for fbm_cand in "$fbm_snaps_dir/.replacing.$fbm_target_id".* "$fbm_snaps_dir/.replacing".*; do
+		[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] && [ -d "$fbm_cand/old" ] && [ ! -L "$fbm_cand/old" ] || continue
+		fbm_man="$fbm_cand/old/$MANIFEST_NAME"
+		if ( validate_manifest "$fbm_man" 1 "$fbm_target_id" ) >/dev/null 2>&1; then
+			printf '%s\n' "$fbm_man"
+			return 0
+		fi
+	done
+	return 0
+}
+
 make_hold_copy() { # src-dir hold-dir
-	ln -- "$1/$MANIFEST_NAME" "$2/$MANIFEST_NAME" 2>/dev/null || cp -p -- "$1/$MANIFEST_NAME" "$2/$MANIFEST_NAME"
-	while IFS= read -r entry || [ -n "$entry" ]; do
-		[ -n "$entry" ] || continue
-		name="${entry%% *}"
-		ln -- "$1/$name" "$2/$name" 2>/dev/null || cp -p -- "$1/$name" "$2/$name"
+	mhc_src="$1"; mhc_hold="$2"
+	ln -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME" 2>/dev/null || cp -p -- "$mhc_src/$MANIFEST_NAME" "$mhc_hold/$MANIFEST_NAME"
+	while IFS= read -r mhc_entry || [ -n "$mhc_entry" ]; do
+		[ -n "$mhc_entry" ] || continue
+		mhc_name="${mhc_entry%% *}"
+		ln -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name" 2>/dev/null || cp -p -- "$mhc_src/$mhc_name" "$mhc_hold/$mhc_name"
 	done <<-EOF
 		$LISTS
 	EOF
 }
 
-# Restores directory permissions only (never regular or hard-linked files) before removing a tree.
-remove_tree() { # path
-	if [ -d "$1" ] && [ ! -L "$1" ]; then
-		find "$1" -type d -exec chmod u+rwx -- {} ';' 2>/dev/null || true
-	fi
-	rm -rf -- "$1"
+# Classifies an entry directly inside `snapshots/` into `entry_id` (16 hex) and `entry_kind`
+# ("live", "hold", "replacing", "debris", or "" for ignored entries like in-flight `.staging.*`).
+classify_snapshot_entry() { # snapshots-dir basename
+	cse_snaps="$1"; cse_name="$2"
+	entry_id=""; entry_kind=""
+	case "$cse_name" in
+	.staging.*) return 0 ;;
+	.hold.*)
+		cse_rest="${cse_name#.hold.}"
+		cse_cand_id="${cse_rest%%.*}"
+		if is_hex_len "$cse_cand_id" 16; then
+			entry_id="$cse_cand_id"; entry_kind="hold"
+		else
+			entry_kind="debris"
+		fi
+		;;
+	.replacing.*)
+		cse_rest="${cse_name#.replacing.}"
+		cse_cand_id="${cse_rest%%.*}"
+		if is_hex_len "$cse_cand_id" 16; then
+			entry_id="$cse_cand_id"; entry_kind="replacing"
+		elif [ -d "$cse_snaps/$cse_name/old" ] && [ ! -L "$cse_snaps/$cse_name/old" ] &&
+			validate_manifest "$cse_snaps/$cse_name/old/$MANIFEST_NAME" 0 >/dev/null 2>&1; then
+			entry_id="$validated_manifest_id"; entry_kind="replacing"
+		else
+			entry_kind="debris"
+		fi
+		;;
+	*)
+		if is_hex_len "$cse_name" 16; then
+			entry_id="$cse_name"; entry_kind="live"
+		fi
+		;;
+	esac
+	return 0
+}
+
+has_word() {
+	hw_set="$1"; hw_word="$2"
+	case "$hw_set" in *" $hw_word "*) return 0 ;; *) return 1 ;; esac
+}
+
+is_live_verified_snapshot() { # snaps-dir id current-id
+	ilv_snaps="$1"; ilv_id="$2"; ilv_cur="$3"
+	[ "$ilv_id" = "$ilv_cur" ] && return 0
+	[ -d "$ilv_snaps/$ilv_id" ] && [ ! -L "$ilv_snaps/$ilv_id" ] &&
+		( verify_dir "$ilv_snaps/$ilv_id" "$ilv_id" ) >/dev/null 2>&1
+}
+
+prune_recovery_entry() { # snaps-dir entry-name current-id
+	pre_snaps="$1"; pre_name="$2"; pre_current_id="$3"
+	classify_snapshot_entry "$pre_snaps" "$pre_name"
+	pre_path="$pre_snaps/$pre_name"
+	case "$entry_kind" in
+	debris) remove_tree "$pre_path" ;;
+	hold)
+		if is_live_verified_snapshot "$pre_snaps" "$entry_id" "$pre_current_id" ||
+			has_word "$psl_kept_holds" "$entry_id"; then
+			remove_tree "$pre_path"
+		elif [ -d "$pre_path" ] && [ ! -L "$pre_path" ] &&
+			( verify_dir "$pre_path" "$entry_id" ) >/dev/null 2>&1; then
+			psl_kept_holds="${psl_kept_holds}${entry_id} "
+		else
+			remove_tree "$pre_path"
+		fi
+		;;
+	replacing)
+		if is_live_verified_snapshot "$pre_snaps" "$entry_id" "$pre_current_id" ||
+			has_word "$psl_kept_backups" "$entry_id"; then
+			remove_tree "$pre_path"
+		elif [ -d "$pre_path/old" ] && [ ! -L "$pre_path/old" ] && {
+			( verify_dir "$pre_path/old" "$entry_id" ) >/dev/null 2>&1 ||
+			( validate_manifest "$pre_path/old/$MANIFEST_NAME" 1 "$entry_id" ) >/dev/null 2>&1
+		}; then
+			psl_kept_backups="${psl_kept_backups}${entry_id} "
+		else
+			remove_tree "$pre_path"
+		fi
+		;;
+	*) ;;
+	esac
+}
+
+# Bounds retained recovery debris (at most one newest valid hold and one newest usable backup per
+# non-verified snapshot id; none once that id is live and verified) and applies `keep` retention
+# to distinct snapshot IDs (always retaining the newly published current id). Caller holds flock -x.
+prune_snapshots_locked() { # cache-dir current-id
+	psl_root="$1"; psl_current_id="$2"
+	psl_snaps="$psl_root/$SNAPSHOTS_DIR"
+
+	for psl_tmp in "$psl_root/.current.new".*; do
+		[ -e "$psl_tmp" ] || [ -L "$psl_tmp" ] || continue
+		remove_tree "$psl_tmp"
+	done
+
+	psl_kept_holds=" "; psl_kept_backups=" "
+	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
+	psl_entries=$(ls -1At "$psl_snaps")
+	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
+		[ -n "$psl_name" ] || continue
+		prune_recovery_entry "$psl_snaps" "$psl_name" "$psl_current_id"
+	done <<-EOF
+		$psl_entries
+	EOF
+
+	psl_kept_ids=" $psl_current_id "; psl_kept_count=1
+	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
+	psl_entries=$(ls -1At "$psl_snaps")
+	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
+		[ -n "$psl_name" ] || continue
+		classify_snapshot_entry "$psl_snaps" "$psl_name"
+		[ -n "$entry_id" ] || continue
+		if has_word "$psl_kept_ids" "$entry_id"; then
+			continue
+		elif [ "$psl_kept_count" -lt "$keep" ]; then
+			psl_kept_ids="${psl_kept_ids}${entry_id} "
+			psl_kept_count=$((psl_kept_count + 1))
+		else
+			remove_tree "$psl_snaps/$psl_name"
+		fi
+	done <<-EOF
+		$psl_entries
+	EOF
 }
 
 # Serializes destination verification, interruption-safe installation/repair, `current` selection,
-# stale swap cleanup, and pruning under an exclusive lock on the persistent `snapshots` directory.
+# bounded recovery cleanup, and distinct-id pruning under an exclusive lock on `snapshots/`.
 publish() { # staging-dir [expected-id]
-	staging_dir="$1"; want_id="${2:-}"
-	mkdir -p "$dir/snapshots"
-	[ ! -L "$dir/snapshots" ] || die "$dir/snapshots must be a directory, not a symlink"
-	exec 9<"$dir/snapshots"
+	pub_staging="$1"; pub_want_id="${2:-}"
+	mkdir -p "$dir/$SNAPSHOTS_DIR"
+	[ ! -L "$dir/$SNAPSHOTS_DIR" ] || die "$dir/$SNAPSHOTS_DIR must be a directory, not a symlink"
+	exec 9<"$dir/$SNAPSHOTS_DIR"
 	flock -x 9
 	recover_dangling_current_locked "$dir"
 
-	verify_dir "$staging_dir" "$want_id" >/dev/null || { exec 9>&-; die "staged snapshot failed verification"; }
-	id="$validated_manifest_id"
-	dest="$dir/snapshots/$id"
+	verify_dir "$pub_staging" "$pub_want_id" >/dev/null || { exec 9>&-; die "staged snapshot failed verification"; }
+	pub_id="$validated_manifest_id"
+	pub_dest="$dir/$SNAPSHOTS_DIR/$pub_id"
 
-	if [ -d "$dest" ] && [ ! -L "$dest" ] && ( verify_dir "$dest" "$id" ) >/dev/null 2>&1; then
-		touch -- "$dest"
-		rm -rf -- "$staging_dir"
+	if [ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && ( verify_dir "$pub_dest" "$pub_id" ) >/dev/null 2>&1; then
+		touch -- "$pub_dest"
+		rm -rf -- "$pub_staging"
 		staging=""
-		echo "same bytes as snapshot $id"
-	elif [ -e "$dest" ] || [ -L "$dest" ]; then
-		cur_target=""; [ -L "$dir/current" ] && cur_target=$(readlink -- "$dir/current" 2>/dev/null || true)
-		cur_resolved=$(cd -P -- "$dir/current" 2>/dev/null && pwd -P || true)
-		dest_resolved=$(cd -P -- "$dest" 2>/dev/null && pwd -P || true)
-		if [ "$cur_target" = "snapshots/$id" ] || { [ -n "$cur_resolved" ] && [ "$cur_resolved" = "$dest_resolved" ]; }; then
-			hold_dir=$(mktemp -d "$dir/snapshots/.hold.$id.XXXXXX")
-			make_hold_copy "$staging_dir" "$hold_dir"
-			switch_current "$dir" "snapshots/$(basename -- "$hold_dir")"
+		echo "same bytes as snapshot $pub_id"
+	elif [ -e "$pub_dest" ] || [ -L "$pub_dest" ]; then
+		pub_cur_target=""; [ -L "$dir/current" ] && pub_cur_target=$(readlink -- "$dir/current" 2>/dev/null || true)
+		pub_cur_resolved=$(cd -P -- "$dir/current" 2>/dev/null && pwd -P || true)
+		pub_dest_resolved=$(cd -P -- "$pub_dest" 2>/dev/null && pwd -P || true)
+		if [ "$pub_cur_target" = "$SNAPSHOTS_DIR/$pub_id" ] || { [ -n "$pub_cur_resolved" ] && [ "$pub_cur_resolved" = "$pub_dest_resolved" ]; }; then
+			pub_hold_dir=$(mktemp -d "$dir/$SNAPSHOTS_DIR/.hold.$pub_id.XXXXXX")
+			make_hold_copy "$pub_staging" "$pub_hold_dir"
+			switch_current "$dir" "$SNAPSHOTS_DIR/$(basename -- "$pub_hold_dir")"
 		fi
-		replace_dir=$(mktemp -d "$dir/snapshots/.replacing.$id.XXXXXX")
-		[ -d "$dest" ] && [ ! -L "$dest" ] && chmod u+rwx -- "$dest" 2>/dev/null || true
-		if ! mv -- "$dest" "$replace_dir/old"; then
-			rm -rf -- "$replace_dir"; exec 9>&-; die "could not replace damaged snapshot $id"
+		pub_replace_dir=$(mktemp -d "$dir/$SNAPSHOTS_DIR/.replacing.$pub_id.XXXXXX")
+		[ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && chmod u+rwx -- "$pub_dest" 2>/dev/null || true
+		if ! mv -- "$pub_dest" "$pub_replace_dir/old"; then
+			remove_tree "$pub_replace_dir"; exec 9>&-; die "could not replace damaged snapshot $pub_id"
 		fi
-		if mv -- "$staging_dir" "$dest"; then
-			staging=""; echo "replaced damaged snapshot $id"
+		if mv -- "$pub_staging" "$pub_dest"; then
+			staging=""; echo "replaced damaged snapshot $pub_id"
+		elif mv -- "$pub_replace_dir/old" "$pub_dest" 2>/dev/null; then
+			remove_tree "$pub_replace_dir"; exec 9>&-; die "could not publish snapshot $pub_id (restored previous snapshot)"
 		else
-			mv -- "$replace_dir/old" "$dest" 2>/dev/null || true
-			rm -rf -- "$replace_dir"; exec 9>&-; die "could not publish snapshot $id"
+			exec 9>&-; die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_replace_dir/old"
 		fi
 	else
-		mv -- "$staging_dir" "$dest"
+		mv -- "$pub_staging" "$pub_dest"
 		staging=""
 	fi
 
-	switch_current "$dir" "snapshots/$id"
-	for stale in "$dir/snapshots/.hold".* "$dir/snapshots/.replacing".* "$dir/.current.new".*; do
-		[ -e "$stale" ] || [ -L "$stale" ] || continue
-		remove_tree "$stale"
-	done
-	# Keep the newest snapshots; the current one always stays.
-	# shellcheck disable=SC2012 # snapshot names are hex ids
-	ls -1t "$dir/snapshots" | tail -n "+$((keep + 1))" | while IFS= read -r old; do
-		[ "$old" = "$id" ] || rm -rf -- "${dir:?}/snapshots/$old"
-	done
+	switch_current "$dir" "$SNAPSHOTS_DIR/$pub_id"
+	prune_snapshots_locked "$dir" "$pub_id"
 	exec 9>&-
-	echo "snapshot $id is current: $dir/snapshots/$id"
+	echo "snapshot $pub_id is current: $dir/$SNAPSHOTS_DIR/$pub_id"
 }
 
 stage() {
-	mkdir -p "$dir/snapshots"
-	staging=$(mktemp -d "$dir/snapshots/.staging.XXXXXX")
+	mkdir -p "$dir/$SNAPSHOTS_DIR"
+	staging=$(mktemp -d "$dir/$SNAPSHOTS_DIR/.staging.XXXXXX")
 	trap '[ -n "${staging:-}" ] && rm -rf -- "$staging"' EXIT
 }
 
 fetch_all() {
 	stage
-	fetched=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	rows=""; id_input=""
-	while read -r name src || [ -n "${name:-}" ]; do
-		[ -n "$name" ] || continue
-		case "$src" in
+	fa_fetched=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	fa_rows=""; fa_id_input=""
+	while read -r fa_name fa_src || [ -n "${fa_name:-}" ]; do
+		[ -n "$fa_name" ] || continue
+		case "$fa_src" in
 		github:*)
-			pinned=$(pin "$src"); url="${pinned%%	*}"; rev="${pinned#*	}"
-			get "$url" "$staging/$name"
+			fa_pinned=$(pin "$fa_src"); fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
+			get "$fa_url" "$staging/$fa_name"
 			;;
 		*)
-			url="$src"; get "$url" "$staging/$name"
-			rev=$(header_version "$staging/$name")
+			fa_url="$fa_src"; get "$fa_url" "$staging/$fa_name"
+			fa_rev=$(header_version "$staging/$fa_name")
 			;;
 		esac
-		[ -s "$staging/$name" ] || die "$name is empty"
-		bytes=$(file_bytes "$staging/$name")
-		sum=$(sha "$staging/$name")
-		rows="${rows}${name}${tab}${bytes}${tab}${sum}${tab}${url}${tab}${rev}${nl}"
-		id_input="${id_input}${sum}  ${name}${nl}"
-		printf '%s\t%s lines\t%s\n' "$name" "$(wc -l < "$staging/$name" | tr -d ' ')" "$rev"
+		[ -s "$staging/$fa_name" ] || die "$fa_name is empty"
+		stream_sha_and_bytes "$staging/$fa_name" || die "could not hash $fa_name"
+		fa_bytes="$stream_bytes"
+		fa_sum="$stream_sha"
+		fa_rows="${fa_rows}${fa_name}${tab}${fa_bytes}${tab}${fa_sum}${tab}${fa_url}${tab}${fa_rev}${nl}"
+		fa_id_input="${fa_id_input}${fa_sum}  ${fa_name}${nl}"
+		printf '%s\t%s lines\t%s\n' "$fa_name" "$(wc -l < "$staging/$fa_name" | tr -d ' ')" "$fa_rev"
 	done <<-EOF
 		$LISTS
 	EOF
-	id=$(printf '%s' "$id_input" | sha256sum | cut -c1-16)
+	fa_id=$(printf '%s' "$fa_id_input" | sha256sum | cut -c1-16)
 	{
-		printf '# picket top-lists snapshot %s\n' "$id"
-		printf '# fetched %s\n' "$fetched"
+		printf '# picket top-lists snapshot %s\n' "$fa_id"
+		printf '# fetched %s\n' "$fa_fetched"
 		printf '# name\tbytes\tsha256\turl\trevision\n'
-		printf '%s' "$rows"
+		printf '%s' "$fa_rows"
 	} > "$staging/$MANIFEST_NAME"
-	publish "$staging" "$id"
+	publish "$staging" "$fa_id"
 	trap - EXIT
 }
 
+snapshots_lock_dir_for_canonical() { # canonical-abs-dir
+	sldc_abs="$1"
+	if is_real_dir "$sldc_abs/$SNAPSHOTS_DIR"; then
+		printf '%s\n' "$sldc_abs/$SNAPSHOTS_DIR"
+	elif [ "$(basename -- "$sldc_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$sldc_abs"; then
+		printf '%s\n' "$sldc_abs"
+	else
+		sldc_parent=$(dirname -- "$sldc_abs")
+		if [ "$(basename -- "$sldc_parent")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$sldc_parent"; then
+			printf '%s\n' "$sldc_parent"
+		fi
+	fi
+	return 0
+}
+
 # Resolves a managed cache's persistent `snapshots` directory for any managed path spelling
-# (cache root, `current`, `snapshots/<id>`, relative `.` / `current` / `../<id>`, trailing `/`
-# or `/.`) without resolving a `current` symlink before acquiring the lock. Returns empty for
-# standalone or flat legacy directories.
+# (cache root, including a cache root named `snapshots`, `current`, `snapshots/<id>`, relative
+# `.` / `current` / `../<id>`, trailing `/` or `/.`) without resolving a `current` symlink before
+# acquiring the lock. Returns empty for standalone or flat legacy directories.
 find_snapshots_lock_dir() { # dir-path
-	p="$1"
-	while [ "$p" != "/" ]; do
-		case "$p" in
-		*/) p="${p%/}"; [ -n "$p" ] || p="/" ;;
-		*/.) p="${p%/.}"; [ -n "$p" ] || p="/" ;;
+	fsd_p="$1"
+	while [ "$fsd_p" != "/" ]; do
+		case "$fsd_p" in
+		*/) fsd_p="${fsd_p%/}"; [ -n "$fsd_p" ] || fsd_p="/" ;;
+		*/.) fsd_p="${fsd_p%/.}"; [ -n "$fsd_p" ] || fsd_p="/" ;;
 		*) break ;;
 		esac
 	done
-	case "$p" in
+	case "$fsd_p" in
 	"" | "." | ".." | "/" | */..)
-		abs=$(cd -P -- "${p:-.}" 2>/dev/null && pwd -P) || return 0
-		if is_real_dir "$abs/snapshots"; then
-			printf '%s\n' "$abs/snapshots"
-		elif [ "$(basename -- "$abs")" = "snapshots" ] && is_real_dir "$abs"; then
-			printf '%s\n' "$abs"
-		else
-			parent=$(dirname -- "$abs")
-			if [ "$(basename -- "$parent")" = "snapshots" ] && is_real_dir "$parent"; then
-				printf '%s\n' "$parent"
-			fi
-		fi
+		fsd_abs=$(cd -P -- "${fsd_p:-.}" 2>/dev/null && pwd -P) || return 0
+		snapshots_lock_dir_for_canonical "$fsd_abs"
 		;;
 	*)
-		leaf=$(basename -- "$p")
-		parent_abs=$(cd -P -- "$(dirname -- "$p")" 2>/dev/null && pwd -P) || return 0
-		if [ "$leaf" = "current" ]; then
-			if is_real_dir "$parent_abs/snapshots"; then
-				printf '%s\n' "$parent_abs/snapshots"
+		fsd_leaf=$(basename -- "$fsd_p")
+		fsd_parent_abs=$(cd -P -- "$(dirname -- "$fsd_p")" 2>/dev/null && pwd -P) || return 0
+		if [ "$fsd_leaf" = "current" ]; then
+			if is_real_dir "$fsd_parent_abs/$SNAPSHOTS_DIR"; then
+				printf '%s\n' "$fsd_parent_abs/$SNAPSHOTS_DIR"
 			fi
-		elif [ "$(basename -- "$parent_abs")" = "snapshots" ] && is_real_dir "$parent_abs"; then
-			printf '%s\n' "$parent_abs"
-		elif [ "$leaf" = "snapshots" ] && is_real_dir "$parent_abs/snapshots"; then
-			printf '%s\n' "$parent_abs/snapshots"
 		else
-			cand="$parent_abs/$leaf"
-			[ "$parent_abs" = "/" ] && cand="/$leaf"
-			if [ -d "$cand" ] && cand_abs=$(cd -P -- "$cand" 2>/dev/null && pwd -P); then
-				if is_real_dir "$cand_abs/snapshots"; then
-					printf '%s\n' "$cand_abs/snapshots"
-				elif [ "$(basename -- "$cand_abs")" = "snapshots" ] && is_real_dir "$cand_abs"; then
-					printf '%s\n' "$cand_abs"
-				else
-					cand_parent=$(dirname -- "$cand_abs")
-					if [ "$(basename -- "$cand_parent")" = "snapshots" ] && is_real_dir "$cand_parent"; then
-						printf '%s\n' "$cand_parent"
-					fi
+			fsd_cand="$fsd_parent_abs/$fsd_leaf"
+			[ "$fsd_parent_abs" = "/" ] && fsd_cand="/$fsd_leaf"
+			if [ -d "$fsd_cand" ] && fsd_cand_abs=$(cd -P -- "$fsd_cand" 2>/dev/null && pwd -P); then
+				fsd_found=$(snapshots_lock_dir_for_canonical "$fsd_cand_abs")
+				if [ -n "$fsd_found" ]; then
+					printf '%s\n' "$fsd_found"
+					return 0
 				fi
+			fi
+			if [ "$fsd_leaf" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_cand"; then
+				printf '%s\n' "$fsd_cand"
+			elif [ "$(basename -- "$fsd_parent_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
+				printf '%s\n' "$fsd_parent_abs"
 			fi
 		fi
 		;;
 	esac
+	return 0
 }
 
 verify() { # snapshot-dir
-	lock_dir=$(find_snapshots_lock_dir "$1")
-	if [ -n "$lock_dir" ]; then
-		exec 8<"$lock_dir"; flock -s 8
-		status=0; verify_dir "$1" || status=$?
-		exec 8>&-; exit "$status"
+	ver_arg="$1"
+	ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
+	if [ -z "$ver_lock_dir" ]; then
+		ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
+		if [ -n "$ver_resolved" ]; then
+			ver_lock_dir=$(find_snapshots_lock_dir "$ver_resolved")
+		fi
+		if [ -z "$ver_lock_dir" ]; then
+			ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
+		fi
+		if [ -z "$ver_lock_dir" ]; then
+			[ -n "$ver_resolved" ] || { err "snapshot directory not found: $ver_arg"; exit 1; }
+			verify_dir "$ver_resolved" || exit 1
+			return 0
+		fi
 	fi
-	verify_dir "$1" || exit 1
+	exec 8<"$ver_lock_dir"; flock -s 8
+	ver_status=0; verify_dir "$ver_arg" || ver_status=$?
+	exec 8>&-; exit "$ver_status"
 }
 
 reproduce() { # manifest
-	if [ ! -e "$1" ]; then
-		recover_lock=$(find_snapshots_lock_dir "$(dirname -- "$1")")
-		if [ -n "$recover_lock" ]; then
-			recover_dangling_current "$(dirname -- "$recover_lock")"
+	rep_arg="$1"
+	rep_dir_arg=$(dirname -- "$rep_arg")
+	if [ ! -e "$rep_arg" ]; then
+		rep_recover_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
+		if [ -n "$rep_recover_lock" ]; then
+			recover_dangling_current "$(dirname -- "$rep_recover_lock")"
 		fi
 		recover_dangling_current "$dir"
 	fi
 	# Acquire shared lock on persistent `snapshots/` before resolving `current` so concurrent
 	# publication cannot remove a `.hold` dir or prune the snapshot while the manifest is read;
 	# release it before downloading and publishing to avoid upgrade deadlocks.
-	lock_dir=$(find_snapshots_lock_dir "$(dirname -- "$1")")
-	if [ -n "$lock_dir" ]; then
-		exec 8<"$lock_dir"
+	rep_lock_dir=$(find_snapshots_lock_dir "$rep_dir_arg")
+	if [ -n "$rep_lock_dir" ]; then
+		exec 8<"$rep_lock_dir"
 		flock -s 8
 	fi
-	if man_dir=$(cd -P -- "$(dirname -- "$1")" 2>/dev/null && pwd -P); then
-		manifest_in="$man_dir/$(basename -- "$1")"
-	else
-		manifest_in="$1"
+	rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
+	if [ -z "$rep_lock_dir" ]; then
+		if [ -n "$rep_man_dir" ]; then
+			rep_late_lock=$(find_snapshots_lock_dir "$rep_man_dir")
+		else
+			rep_late_lock=""
+		fi
+		if [ -z "$rep_late_lock" ]; then
+			rep_late_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
+		fi
+		if [ -n "$rep_late_lock" ]; then
+			rep_lock_dir="$rep_late_lock"
+			exec 8<"$rep_lock_dir"
+			flock -s 8
+			rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
+		fi
 	fi
-	status=0
-	validate_manifest "$manifest_in" 1 || status=$?
-	if [ -n "$lock_dir" ]; then
+	if [ -n "$rep_man_dir" ]; then
+		rep_manifest_in="$rep_man_dir/$(basename -- "$rep_arg")"
+	elif [ -n "$rep_lock_dir" ]; then
+		rep_backup_man=$(find_recovery_backup_manifest "$rep_arg" "$rep_lock_dir")
+		if [ -n "$rep_backup_man" ]; then
+			rep_manifest_in="$rep_backup_man"
+		else
+			exec 8>&-
+			die "manifest is missing or not a regular file: $rep_arg"
+		fi
+	else
+		die "manifest directory not found: $rep_dir_arg"
+	fi
+	rep_status=0
+	validate_manifest "$rep_manifest_in" 1 || rep_status=$?
+	if [ -n "$rep_lock_dir" ]; then
 		exec 8>&-
 	fi
-	[ "$status" -eq 0 ] || exit "$status"
-	expected_id="$validated_manifest_id"
-	manifest_rows="$validated_rows"
-	manifest_comments="$validated_comments"
+	[ "$rep_status" -eq 0 ] || exit "$rep_status"
+	rep_expected_id="$validated_manifest_id"
+	rep_manifest_rows="$validated_rows"
+	rep_manifest_comments="$validated_comments"
 	stage
 	{
-		printf '# picket top-lists snapshot %s\n' "$expected_id"
-		printf '%s' "$manifest_comments"
+		printf '# picket top-lists snapshot %s\n' "$rep_expected_id"
+		printf '%s' "$rep_manifest_comments"
 		printf '# name\tbytes\tsha256\turl\trevision\n'
 	} > "$staging/$MANIFEST_NAME"
-	moved=0
-	while IFS= read -r line || [ -n "$line" ]; do
-		[ -n "$line" ] || continue
-		split_manifest_row "$line" || die "bad manifest row in $1: $line"
+	rep_moved=0
+	while IFS= read -r rep_line || [ -n "$rep_line" ]; do
+		[ -n "$rep_line" ] || continue
+		split_manifest_row "$rep_line" || die "bad manifest row in $rep_arg: $rep_line"
 		get "$row_url" "$staging/$row_name"
-		actual_sum=$(sha "$staging/$row_name")
-		actual_bytes=$(file_bytes "$staging/$row_name")
-		if [ "$actual_sum" = "$row_sum" ] && [ "$actual_bytes" = "$row_bytes" ]; then
+		stream_sha_and_bytes "$staging/$row_name" || die "could not hash $row_name"
+		rep_actual_sum="$stream_sha"
+		rep_actual_bytes="$stream_bytes"
+		if [ "$rep_actual_sum" = "$row_sum" ] && [ "$rep_actual_bytes" = "$row_bytes" ]; then
 			echo "$row_name: same bytes ($row_rev)"
-		elif [ "$actual_sum" = "$row_sum" ]; then
-			echo "$row_name: size differs from the manifest (expected $row_bytes, got $actual_bytes)"; moved=1
+		elif [ "$rep_actual_sum" = "$row_sum" ]; then
+			echo "$row_name: size differs from the manifest (expected $row_bytes, got $rep_actual_bytes)"; rep_moved=1
 		else
-			echo "$row_name: upstream changed since the manifest ($row_rev, $row_url)"; moved=1
+			echo "$row_name: upstream changed since the manifest ($row_rev, $row_url)"; rep_moved=1
 		fi
-		printf '%s\t%s\t%s\t%s\t%s\n' "$row_name" "$actual_bytes" "$actual_sum" "$row_url" "$row_rev" >> "$staging/$MANIFEST_NAME"
+		printf '%s\t%s\t%s\t%s\t%s\n' "$row_name" "$rep_actual_bytes" "$rep_actual_sum" "$row_url" "$row_rev" >> "$staging/$MANIFEST_NAME"
 	done <<-EOF
-		$manifest_rows
+		$rep_manifest_rows
 	EOF
-	[ "$moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
-	publish "$staging" "$expected_id"
+	[ "$rep_moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
+	publish "$staging" "$rep_expected_id"
 	trap - EXIT
 }
 
