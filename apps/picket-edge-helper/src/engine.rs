@@ -1494,6 +1494,7 @@ impl<B: Backend> Engine<B> {
         let d = Desired::from_request(req).map_err(|message| HelperError {
             code: error_code::INVALID.into(),
             message,
+            set_incarnation: None,
         })?;
         Ok(self.apply_desired(d))
     }

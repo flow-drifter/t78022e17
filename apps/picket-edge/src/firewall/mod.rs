@@ -3107,6 +3107,26 @@ impl FwClient {
         }
     }
 
+    fn validate_dump_incarnation(
+        &self,
+        set: SetId,
+        page_inc: &mut Option<u64>,
+        seen: Option<u64>,
+        can_retry: bool,
+    ) -> Result<bool, ConnError> {
+        if self.check_dump_page_incarnation(set, page_inc, seen) {
+            return Ok(true);
+        }
+        if can_retry {
+            return Ok(false);
+        }
+        Err(ConnError::Helper {
+            code: error_code::CURSOR_EXPIRED.into(),
+            message: "set incarnation changed during dump".into(),
+            set_incarnation: None,
+        })
+    }
+
     async fn dump_set_once(
         &self,
         c: &mut Conn,
@@ -3131,22 +3151,22 @@ impl FwClient {
                 Err(ConnError::Helper { code, .. }) if code == error_code::CURSOR_EXPIRED && can_retry => {
                     return Ok(None);
                 }
-                Err(ConnError::Helper { code, .. }) if code == error_code::NO_SET => {
-                    return Ok(Some(SetDump {
-                        entries: vec![],
-                        incarnation: None,
-                    }));
+                Err(ConnError::Helper {
+                    code,
+                    set_incarnation,
+                    ..
+                }) if code == error_code::NO_SET => {
+                    return Ok(self
+                        .validate_dump_incarnation(set, &mut page_inc, set_incarnation, can_retry)?
+                        .then_some(SetDump {
+                            entries: vec![],
+                            incarnation: page_inc,
+                        }));
                 }
                 Err(e) => return Err(e),
             };
-            if !self.check_dump_page_incarnation(set, &mut page_inc, r.set_incarnation) {
-                if can_retry {
-                    return Ok(None);
-                }
-                return Err(ConnError::Helper {
-                    code: error_code::CURSOR_EXPIRED.into(),
-                    message: "set incarnation changed during dump".into(),
-                });
+            if !self.validate_dump_incarnation(set, &mut page_inc, r.set_incarnation, can_retry)? {
+                return Ok(None);
             }
             let elapsed = self.mono_elapsed();
             let recv_edge_ms = 1000u64.saturating_add(picket_api::duration::as_millis_u64(elapsed));
@@ -3183,6 +3203,7 @@ impl FwClient {
         Err(ConnError::Helper {
             code: error_code::CURSOR_EXPIRED.into(),
             message: "dump exhausted retries".into(),
+            set_incarnation: None,
         })
     }
 
@@ -3480,7 +3501,7 @@ impl FwClient {
                 Ok(dump) => {
                     self.seed_entries(s, &dump, repairs_before);
                 }
-                Err(ConnError::Helper { code, message }) => {
+                Err(ConnError::Helper { code, message, .. }) => {
                     tracing::warn!(
                         set = s.name(),
                         code = %code,
@@ -3544,7 +3565,7 @@ impl FwClient {
                     out.repairs_before[s.index()] = repairs_before;
                     out.kernel.push((s, dump.entries));
                 }
-                Err(ConnError::Helper { code, message }) => {
+                Err(ConnError::Helper { code, message, .. }) => {
                     tracing::warn!(
                         set = s.name(),
                         code = %code,
@@ -4585,6 +4606,8 @@ mod tests {
         fail_dump: HashMap<String, (String, String)>,
         /// One-shot per-set `dump` helper error `(code, message)` (consumed on first hit).
         fail_dump_once: HashMap<String, (String, String)>,
+        /// Optional `set_incarnation` attached to `fail_dump`/`fail_dump_once` error frames.
+        fail_dump_incarnations: HashMap<String, u64>,
         /// Close the control connection once when `dump` asks for this set name (simulates `ConnError::Io`).
         drop_dump_once: Option<String>,
         /// Per-set `dump` request counts.
@@ -4777,10 +4800,18 @@ mod tests {
                                 }
                                 if let Some((code, message)) = g.fail_dump_once.remove(&r.set) {
                                     reply_kind = kind::ERROR.into();
-                                    serde_json::json!({"code": code, "message": message})
+                                    let mut err = serde_json::json!({"code": code, "message": message});
+                                    if let Some(inc) = g.fail_dump_incarnations.remove(&r.set) {
+                                        err["set_incarnation"] = serde_json::json!(inc);
+                                    }
+                                    err
                                 } else if let Some((code, message)) = g.fail_dump.get(&r.set).cloned() {
                                     reply_kind = kind::ERROR.into();
-                                    serde_json::json!({"code": code, "message": message})
+                                    let mut err = serde_json::json!({"code": code, "message": message});
+                                    if let Some(&inc) = g.fail_dump_incarnations.get(&r.set) {
+                                        err["set_incarnation"] = serde_json::json!(inc);
+                                    }
+                                    err
                                 } else {
                                     let all = g.dump.get(&r.set).cloned().unwrap_or_default();
                                     let from: usize = r.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
@@ -10940,5 +10971,426 @@ mod tests {
             "resent entry must confirm cleanly in recreated incarnation"
         );
         stop_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_helper_no_set_incarnation_recreation_and_legitimate_absence() {
+        use std::net::Ipv4Addr;
+        use std::sync::mpsc::sync_channel;
+        use std::sync::{Condvar, Mutex as StdMutex};
+
+        use picket_edge_helper::backend::{Backend, SetOp};
+        use picket_edge_helper::engine::{self, Cmd, Engine};
+        use picket_edge_helper::fake::FakeBackend;
+        use picket_edge_helper::fast;
+        use picket_edge_helper::ipset::Elem;
+        use picket_edge_helper::iptables::{Family, Platform, TableName};
+        use picket_edge_helper::server::{self, Server, ServerConfig};
+        use picket_edge_helper::shared::Shared;
+
+        let spawn_real_helper = || {
+            let fx = |name: &str| {
+                let p = format!("{}/../../fixtures/unifi/{name}", env!("CARGO_MANIFEST_DIR"));
+                std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let sock_path = dir.path().join("helper.sock");
+            let b = Arc::new(FakeBackend::with_host_mono());
+            b.set_table(
+                Family::V4,
+                TableName::Filter,
+                &fx("filter-block-all-reject.rules"),
+            );
+            b.set_table(
+                Family::V6,
+                TableName::Filter,
+                &fx("filter6-block-all-reject.rules"),
+            );
+            let shared = Shared::new();
+            let mut eng = Engine::new(b.clone(), shared.clone(), Platform::Unifi);
+            eng.startup();
+            let (etx, erx) = sync_channel::<Cmd>(16);
+            std::thread::spawn(move || engine::run(eng, erx));
+            let fast_h = fast::spawn(b.clone(), shared.clone(), etx.clone()).unwrap();
+            let listener = server::bind(&sock_path, None).unwrap();
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let me = rustix::process::getuid().as_raw();
+            let srv = Server::new(
+                b.clone(),
+                shared.clone(),
+                etx.clone(),
+                fast_h,
+                ServerConfig {
+                    edge_uid: Some(me),
+                    admin_uid: me,
+                    edge_conns: 8,
+                    admin_conns: 8,
+                    ..ServerConfig::default()
+                },
+            );
+            tokio::spawn(srv.serve(listener, stop_rx));
+            (dir, sock_path, b, shared, etx, stop_tx)
+        };
+
+        // Order 1: Helper observes `no_set` for `picket4` at `inc0`, pauses before returning;
+        // real Engine recreates `picket4` (`inc1 > inc0`) and the replacement holds an unowned
+        // entry `k_unowned`. Helper must replace stale `no_set` with `rules_repaired` +
+        // `cursor_expired`; real FwClient retries, reconciles (evicting `k_unowned` instead of
+        // marking replacement ready from stale absence), adopts healthy `picket-g4`, and converges.
+        let (_dir1, sock1, b1, shared1, etx1, stop1) = spawn_real_helper();
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.14.1".parse().unwrap(),
+        };
+        assert!(
+            b1.ipset_add(&[SetOp {
+                set: sets::PICKET_G4,
+                elem: Elem::ip(Ipv4Addr::new(8, 8, 14, 1).into()),
+                timeout: Some(240),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        b1.destroy_behind_back(sets::PICKET4);
+        let inc0 = shared1.set_incarnation(sets::PICKET4);
+
+        let gate = Arc::new((StdMutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        b1.st().on_list_no_set = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "no_set pause gate released in time");
+        }));
+
+        let (c1, _ctl1) = client_t(&sock1, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c1.prepare(&cfg(1000)).await.unwrap();
+        c1.config_active(&cfg(1000));
+
+        let wait_gate = Arc::clone(&gate);
+        tokio::task::spawn_blocking(move || {
+            let (m, cv) = &*wait_gate;
+            let mut g = m.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        etx1.send(Cmd::Trigger).unwrap();
+        assert!(
+            until(Duration::from_secs(5), || {
+                shared1.set_incarnation(sets::PICKET4) > inc0
+                    && b1.ipset_header(sets::PICKET4).unwrap().is_some()
+            })
+            .await
+        );
+        let inc1 = shared1.set_incarnation(sets::PICKET4);
+        assert!(
+            b1.ipset_add(&[SetOp {
+                set: sets::PICKET4,
+                elem: Elem::host_pair(
+                    Ipv4Addr::new(192, 168, 1, 91).into(),
+                    Ipv4Addr::new(4, 4, 14, 1).into(),
+                ),
+                timeout: Some(300),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        assert!(until(Duration::from_secs(5), || c1.seeded.load(Relaxed)).await);
+        assert_eq!(c1.set_seed_state(SetId::P4), SEED_READY);
+        assert_eq!(c1.known_incarnation(SetId::P4), inc1);
+        assert!(
+            until(Duration::from_secs(5), || b1.members(sets::PICKET4).is_empty()).await,
+            "replacement set must be reconciled rather than marked ready from stale no_set"
+        );
+        assert!(c1.live_exp(&k_g4).is_some());
+        assert!(
+            until(Duration::from_secs(5), || !c1
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await
+        );
+        stop1.send(true).unwrap();
+
+        // Order 2: Legitimate absence (`no_set` with `set_incarnation: inc_a` arrives BEFORE any
+        // recreation) seeds cleanly as empty, then subsequent recreation (`inc_b > inc_a`)
+        // advances `known_incarnation` and recovers cleanly.
+        let (_dir2, sock2, b2, shared2, etx2, stop2) = spawn_real_helper();
+        assert!(
+            b2.ipset_add(&[SetOp {
+                set: sets::PICKET_G4,
+                elem: Elem::ip(Ipv4Addr::new(8, 8, 14, 2).into()),
+                timeout: Some(240),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        b2.destroy_behind_back(sets::PICKET4);
+        let inc_a = shared2.set_incarnation(sets::PICKET4);
+
+        let (c2, _ctl2) = client_t(&sock2, |t| {
+            t.seed_wait = Duration::from_secs(3);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c2.prepare(&cfg(1000)).await.unwrap();
+        assert!(until(Duration::from_secs(5), || c2.seeded.load(Relaxed)).await);
+        assert_eq!(c2.set_seed_state(SetId::P4), SEED_READY);
+        assert_eq!(c2.known_incarnation(SetId::P4), inc_a);
+        assert!(!c2.conditions.is_set(condition_kind::FW_DRIFT, None));
+        assert!(
+            c2.live_exp(&FwKey {
+                set: SetId::G4,
+                src: None,
+                dst: "8.8.14.2".parse().unwrap(),
+            })
+            .is_some()
+        );
+
+        // Now recreate `picket4` and verify edge updates incarnation and grants into the new set.
+        etx2.send(Cmd::Trigger).unwrap();
+        assert!(
+            until(Duration::from_secs(5), || {
+                shared2.set_incarnation(sets::PICKET4) > inc_a
+                    && b2.ipset_header(sets::PICKET4).unwrap().is_some()
+            })
+            .await
+        );
+        let inc_b = shared2.set_incarnation(sets::PICKET4);
+        assert!(
+            until(Duration::from_secs(5), || c2.known_incarnation(SetId::P4)
+                == inc_b)
+            .await
+        );
+        let src: IpAddr = "192.168.1.92".parse().unwrap();
+        let dst: IpAddr = "4.4.14.2".parse().unwrap();
+        c2.grant_allow("dev-recover", &[src], dst, 300).await.unwrap();
+        assert_eq!(b2.members(sets::PICKET4).len(), 1);
+        stop2.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn edge_rejects_stale_no_set_incarnation_and_keeps_mixed_version_compat() {
+        // Part A: `RULES_REPAIRED(picket4, inc=3)` arrives before a stale `no_set(inc=1)` reply ->
+        // `dump_set_once` detects `1 < 3`, retries `dump(picket4)`, and reconciles the replacement
+        // set at `inc=3` instead of marking it ready from stale absence.
+        let f_a = fake(Duration::ZERO);
+        let entered_a = Arc::new(Notify::new());
+        let release_a = Arc::new(Notify::new());
+        let k_repl = pkey("192.168.1.93", "4.4.15.1");
+        {
+            let mut st = f_a.st();
+            st.hello_incarnations.insert(sets::PICKET4.into(), 1);
+            st.pause_dump_set = Some((
+                sets::PICKET4.into(),
+                Arc::clone(&entered_a),
+                Arc::clone(&release_a),
+            ));
+            st.fail_dump_once.insert(
+                sets::PICKET4.into(),
+                (error_code::NO_SET.into(), "no set picket4".into()),
+            );
+            st.fail_dump_incarnations.insert(sets::PICKET4.into(), 1);
+            st.dump_incarnations.insert(sets::PICKET4.into(), 3);
+            st.dump.insert(
+                sets::PICKET4.into(),
+                vec![picket_api::helper::SetEntry {
+                    set: sets::PICKET4.into(),
+                    src: k_repl.src,
+                    dst: k_repl.dst,
+                    timeout_s: 200,
+                }],
+            );
+        }
+        let (c_a, _ctl_a) = client_t(&f_a.path, |t| {
+            t.seed_wait = Duration::from_millis(80);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c_a.prepare(&cfg(1000)).await.unwrap();
+        entered_a.notified().await;
+        f_a.event(
+            kind::RULES_REPAIRED,
+            serde_json::json!({
+                "missing": ["set:picket4"],
+                "gap_ms": 5,
+                "recreated_sets": [sets::PICKET4],
+                "set_incarnations": { sets::PICKET4: 3 }
+            }),
+        );
+        assert!(
+            until(Duration::from_secs(3), || c_a.known_incarnation(SetId::P4) == 3).await,
+            "edge must receive rules_repaired(inc=3) before stale no_set(inc=1) is released"
+        );
+        release_a.notify_one();
+        assert!(
+            until(Duration::from_secs(3), || {
+                f_a.st()
+                    .dump_sets
+                    .iter()
+                    .filter(|s| s.as_str() == sets::PICKET4)
+                    .count()
+                    >= 2
+            })
+            .await,
+            "stale no_set(inc=1) must trigger dump retry against inc=3"
+        );
+        assert!(
+            until(Duration::from_secs(3), || {
+                f_a.st().deleted.iter().any(|e| e.dst == k_repl.dst)
+            })
+            .await,
+            "replacement set entry must be reconciled rather than skipped by stale no_set"
+        );
+        f_a.st().dump.remove(sets::PICKET4);
+        c_a.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(3), || c_a.set_seed_state(SetId::P4)
+                == SEED_READY)
+            .await
+        );
+        assert_eq!(c_a.known_incarnation(SetId::P4), 3);
+
+        // Part B: Persistent stale `no_set(inc=1)` when `known_inc == 3` exhausts retries with
+        // `cursor_expired`, isolates `picket4` into `failed_sets`/`FW_DRIFT`, and NEVER marks
+        // `picket4` ready while healthy siblings still seed cleanly.
+        let f_b = fake(Duration::ZERO);
+        {
+            let mut st = f_b.st();
+            st.hello_incarnations.insert(sets::PICKET4.into(), 3);
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::NO_SET.into(), "no set picket4".into()),
+            );
+            st.fail_dump_incarnations.insert(sets::PICKET4.into(), 1);
+        }
+        let (c_b, _ctl_b) = client_t(&f_b.path, |t| {
+            t.seed_wait = Duration::from_millis(80);
+            t.reconnect = (Duration::from_secs(60), Duration::from_secs(60));
+        });
+        c_b.prepare(&cfg(1000)).await.unwrap();
+        assert!(
+            until(Duration::from_secs(3), || {
+                c_b.set_seed_state(SetId::P6) == SEED_READY
+                    && c_b.set_seed_state(SetId::G4) == SEED_READY
+                    && c_b.set_seed_state(SetId::G6) == SEED_READY
+                    && c_b.conditions.is_set(condition_kind::FW_DRIFT, None)
+            })
+            .await
+        );
+        assert_eq!(
+            c_b.set_seed_state(SetId::P4),
+            SEED_UNSEEDED,
+            "stale no_set(inc=1) must NEVER mark inc=3 set ready"
+        );
+
+        // Part C: Reconcile path — `P4` is `SEED_REVOKED_UNSEEDED` at `inc=1` and receives
+        // `no_set(inc=1)`; while sibling `P6` is dumped in the same pass, `RULES_REPAIRED(P4, 3)`
+        // arrives -> `check_reconcile_incarnations` rejects settling `P4` ready from stale `no_set`.
+        let f_c = fake(Duration::ZERO);
+        let entered_c = Arc::new(Notify::new());
+        let release_c = Arc::new(Notify::new());
+        {
+            let mut st = f_c.st();
+            st.hello_incarnations.insert(sets::PICKET4.into(), 1);
+            st.fail_dump_once.insert(
+                sets::PICKET4.into(),
+                (error_code::NO_SET.into(), "no set picket4".into()),
+            );
+            st.fail_dump_incarnations.insert(sets::PICKET4.into(), 1);
+            st.pause_dump_set = Some((
+                sets::PICKET6.into(),
+                Arc::clone(&entered_c),
+                Arc::clone(&release_c),
+            ));
+        }
+        let (c_c, _ctl_c) = client_t(&f_c.path, |t| {
+            t.seed_wait = Duration::from_millis(80);
+            t.reconnect = (Duration::from_secs(60), Duration::from_secs(60));
+        });
+        c_c.note_unseeded_revocation(SetId::P4);
+        assert_eq!(c_c.set_seed_state(SetId::P4), SEED_REVOKED_UNSEEDED);
+        let mut conn_c = Conn::connect(&f_c.path, Duration::from_secs(2)).await.unwrap();
+        let mut ignore = |_: Frame| {};
+        let hello_c: HelloResponse = conn_c
+            .request(
+                kind::HELLO,
+                &HelloRequest {
+                    proto_version: PROTO_VERSION,
+                    events: true,
+                },
+                Duration::from_secs(2),
+                &mut ignore,
+            )
+            .await
+            .unwrap();
+        c_c.reset_incarnations(&hello_c.set_incarnations);
+        let rec_task = {
+            let c_c = Arc::clone(&c_c);
+            tokio::spawn(async move {
+                c_c.reconcile_sets(&mut conn_c, &[SetId::P4, SetId::P6], true)
+                    .await
+            })
+        };
+        entered_c.notified().await;
+        f_c.event(
+            kind::RULES_REPAIRED,
+            serde_json::json!({
+                "missing": ["set:picket4"],
+                "gap_ms": 5,
+                "recreated_sets": [sets::PICKET4],
+                "set_incarnations": { sets::PICKET4: 3 }
+            }),
+        );
+        assert!(
+            until(Duration::from_secs(3), || c_c.known_incarnation(SetId::P4) == 3).await,
+            "edge must receive rules_repaired(inc=3) while sibling dump is paused"
+        );
+        release_c.notify_one();
+        let retry_sets = rec_task.await.unwrap().unwrap();
+        assert!(
+            retry_sets.contains(&SetId::P4),
+            "reconcile must schedule P4 retry after stale no_set(inc=1) < inc=3: {retry_sets:?}"
+        );
+        assert_eq!(
+            c_c.set_seed_state(SetId::P4),
+            SEED_REVOKED_UNSEEDED,
+            "reconcile must NOT mark P4 ready from stale no_set(inc=1)"
+        );
+
+        // Part D: Mixed-version compatibility — older helper omits `set_incarnation` on `hello`
+        // and `no_set` (`None`), and legitimate absence still seeds cleanly.
+        let f_d = fake(Duration::ZERO);
+        f_d.st().fail_dump.insert(
+            sets::PICKET4.into(),
+            (error_code::NO_SET.into(), "no set picket4".into()),
+        );
+        let (c_d, _ctl_d) = client_t(&f_d.path, |t| {
+            t.seed_wait = Duration::from_secs(3);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c_d.prepare(&cfg(1000)).await.unwrap();
+        assert!(until(Duration::from_secs(3), || c_d.seeded.load(Relaxed)).await);
+        assert_eq!(c_d.set_seed_state(SetId::P4), SEED_READY);
+        assert_eq!(c_d.known_incarnation(SetId::P4), 0);
+        assert!(!c_d.conditions.is_set(condition_kind::FW_DRIFT, None));
     }
 }

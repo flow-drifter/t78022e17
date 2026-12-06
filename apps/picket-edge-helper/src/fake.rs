@@ -342,6 +342,10 @@ pub struct FakeState {
     pub list_after_delay: Duration,
     /// Optional one-shot hook run at the end of `ipset_list` (after all rows are emitted).
     pub on_list_after: Option<ListHook>,
+    /// Optional one-shot hook run when `ipset_list` observes `no_set` (before returning `Err`).
+    pub on_list_no_set: Option<ListHook>,
+    /// Optional one-shot hook run when `ipset_header_before` observes absence (`Ok(None)`).
+    pub on_header_missing: Option<ListHook>,
     /// Optional per-call hooks popped inside `ipset_del_ctl_guarded` right before acquiring the
     /// control-path lock (models a set recreation winning the ctl lock before initial send or retry).
     pub del_ctl_before_acquire_hooks: VecDeque<ListHook>,
@@ -451,6 +455,8 @@ impl FakeBackend {
                 list_dgram_rows: 1,
                 list_after_delay: Duration::ZERO,
                 on_list_after: None,
+                on_list_no_set: None,
+                on_header_missing: None,
                 del_ctl_before_acquire_hooks: VecDeque::new(),
                 on_del_ctl_chunk: None,
                 create_fail: Vec::new(),
@@ -1149,8 +1155,20 @@ impl Backend for FakeBackend {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
-        let mut st = self.st();
-        Ok(Self::header_of(&mut st, name))
+        let (hdr, hook) = {
+            let mut st = self.st();
+            let hdr = Self::header_of(&mut st, name);
+            let hook = if hdr.is_none() {
+                st.on_header_missing.take()
+            } else {
+                None
+            };
+            (hdr, hook)
+        };
+        if let Some(f) = hook {
+            f(self);
+        }
+        Ok(hdr)
     }
 
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
@@ -1217,7 +1235,17 @@ impl Backend for FakeBackend {
             self.st().ctl_socket_open = false;
             return Err(e);
         }
-        let (h, members) = self.load_list_snapshot(name)?;
+        let (h, members) = match self.load_list_snapshot(name) {
+            Ok(v) => v,
+            Err(e) if e.is_no_set() => {
+                let hook = self.st().on_list_no_set.take();
+                if let Some(f) = hook {
+                    f(self);
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(members) = members
             && let Err(e) =
                 self.emit_list_members(&members, h.timeout.is_some(), &cfg, deadline, cancelled, sink)

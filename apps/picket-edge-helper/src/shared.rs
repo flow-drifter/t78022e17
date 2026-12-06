@@ -81,32 +81,15 @@ impl Mailbox {
         self.notify.notify_one();
     }
 
-    fn push_repaired(&self, r: &RulesRepaired) {
-        {
-            let mut p = lock(&self.pending);
-            match &mut p.repaired {
-                None => p.repaired = Some(r.clone()),
-                Some(m) => {
-                    for x in &r.missing {
-                        if !m.missing.contains(x) && m.missing.len() < MAX_MISSING {
-                            m.missing.push(x.clone());
-                        }
-                    }
-                    for s in &r.recreated_sets {
-                        if !m.recreated_sets.contains(s) {
-                            m.recreated_sets.push(s.clone());
-                        }
-                    }
-                    for (s, &inc) in &r.set_incarnations {
-                        m.set_incarnations
-                            .entry(s.clone())
-                            .and_modify(|cur| *cur = (*cur).max(inc))
-                            .or_insert(inc);
-                    }
-                    m.gap_ms = m.gap_ms.max(r.gap_ms);
-                }
-            }
+    fn push_repaired_pending(&self, r: &RulesRepaired) {
+        let mut p = lock(&self.pending);
+        match &mut p.repaired {
+            None => p.repaired = Some(r.clone()),
+            Some(m) => merge_repaired(m, r),
         }
+    }
+
+    fn notify_repaired(&self) {
         self.repaired_notify.notify_one();
         self.notify.notify_one();
     }
@@ -115,6 +98,26 @@ impl Mailbox {
         lock(&self.pending).set_full.insert(set.to_string());
         self.notify.notify_one();
     }
+}
+
+fn merge_repaired(m: &mut RulesRepaired, r: &RulesRepaired) {
+    for x in &r.missing {
+        if !m.missing.contains(x) && m.missing.len() < MAX_MISSING {
+            m.missing.push(x.clone());
+        }
+    }
+    for s in &r.recreated_sets {
+        if !m.recreated_sets.contains(s) {
+            m.recreated_sets.push(s.clone());
+        }
+    }
+    for (s, &inc) in &r.set_incarnations {
+        m.set_incarnations
+            .entry(s.clone())
+            .and_modify(|cur| *cur = (*cur).max(inc))
+            .or_insert(inc);
+    }
+    m.gap_ms = m.gap_ms.max(r.gap_ms);
 }
 
 /// Reject counter totals since the helper started, and each client's baseline.
@@ -165,6 +168,9 @@ pub struct Shared {
     /// Wakes dump writers blocked on a nonwritable socket as soon as any timed-set incarnation
     /// advances so zero-byte and partial stale dump frames fail closed immediately.
     incarnation_notify: Notify,
+    /// Single ordering point between timed-set incarnation bumps / `rules_repaired` publication
+    /// and each nonblocking dump socket write step. Lock order: `write_order -> Mailbox::pending`.
+    write_order: Mutex<()>,
 }
 
 impl Default for Shared {
@@ -177,6 +183,7 @@ impl Default for Shared {
             pending_apply: Mutex::default(),
             set_incarnations: std::array::from_fn(|_| AtomicU64::new(1)),
             incarnation_notify: Notify::new(),
+            write_order: Mutex::new(()),
         }
     }
 }
@@ -258,8 +265,15 @@ impl Shared {
     }
 
     pub fn publish_repaired(&self, r: &RulesRepaired) {
-        for m in lock(&self.subscribers).iter() {
-            m.push_repaired(r);
+        let subs = lock(&self.subscribers).clone();
+        {
+            let _order = self.lock_write_order();
+            for m in &subs {
+                m.push_repaired_pending(r);
+            }
+        }
+        for m in &subs {
+            m.notify_repaired();
         }
     }
 
@@ -273,6 +287,13 @@ impl Shared {
         self.engine_beat.store(mono_secs, Ordering::Relaxed);
     }
 
+    /// Serializes a nonblocking dump socket write step with incarnation bumps and
+    /// `rules_repaired` mailbox publication. Hold only across in-memory checks and nonblocking
+    /// `try_write`; release before awaiting, repair-frame I/O, or touching `DumpStore`.
+    pub(crate) fn lock_write_order(&self) -> MutexGuard<'_, ()> {
+        lock(&self.write_order)
+    }
+
     /// Current monotonic incarnation for timed set `set` (`>= 1`; `0` for non-timed sets).
     pub fn set_incarnation(&self, set: &str) -> u64 {
         timed_index(set).map_or(0, |i| self.set_incarnations[i].load(Ordering::SeqCst))
@@ -280,8 +301,10 @@ impl Shared {
 
     /// Advances and returns the monotonic incarnation for timed set `set`.
     pub fn bump_set_incarnation(&self, set: &str) -> u64 {
-        let next =
-            timed_index(set).map_or(0, |i| self.set_incarnations[i].fetch_add(1, Ordering::SeqCst) + 1);
+        let next = {
+            let _order = self.lock_write_order();
+            timed_index(set).map_or(0, |i| self.set_incarnations[i].fetch_add(1, Ordering::SeqCst) + 1)
+        };
         if next != 0 {
             self.incarnation_notify.notify_waiters();
         }

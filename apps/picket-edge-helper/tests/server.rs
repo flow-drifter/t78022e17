@@ -2045,3 +2045,87 @@ fn blocking_job_cap_bounds_cancelled_peers_reclaims_queued_work_and_preserves_re
         assert_eq!(ok["data"]["entries"].as_array().unwrap().len(), 1);
     });
 }
+
+#[tokio::test]
+async fn dump_no_set_preserves_incarnation_and_intervening_recreation_returns_cursor_expired() {
+    use std::sync::{Condvar, Mutex};
+
+    use picket_api::helper::{error_code, sets};
+    use picket_edge_helper::backend::Backend;
+
+    let h = harness(admin_cfg());
+    h.b.destroy_behind_back(sets::PICKET4);
+
+    let mut c = Client::connect(&h).await;
+    let hello = c.call("hello", json!({"proto_version": 1, "events": true})).await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    let inc0 = hello["data"]["set_incarnations"][sets::PICKET4]
+        .as_u64()
+        .expect("hello reports picket4 incarnation");
+
+    // 1. Legitimate absence over real Unix socket carries observed `set_incarnation`.
+    let no_set = c.call("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
+    assert_eq!(no_set["type"], "error", "{no_set}");
+    assert_eq!(no_set["data"]["code"], error_code::NO_SET, "{no_set}");
+    assert_eq!(no_set["data"]["set_incarnation"].as_u64(), Some(inc0), "{no_set}");
+
+    // 2. Intervening recreation while `dump` observed `no_set` at `inc0`: helper must flush
+    //    `rules_repaired(inc1)` FIRST and answer `cursor_expired` instead of stale `no_set`.
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_hook = Arc::clone(&gate);
+    h.b.st().on_list_no_set = Some(Box::new(move |_| {
+        let (m, cv) = &*gate_hook;
+        let mut g = m.lock().unwrap();
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, Duration::from_secs(3), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "no_set pause gate released in time");
+    }));
+
+    let req_id = c.send("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
+    let wait_gate = Arc::clone(&gate);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_gate;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    h.engine.send(Cmd::Trigger).unwrap();
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if h.shared.set_incarnation(sets::PICKET4) > inc0
+            && h.b.ipset_header(sets::PICKET4).unwrap().is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let inc1 = h.shared.set_incarnation(sets::PICKET4);
+    assert!(inc1 > inc0, "engine must recreate picket4");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    {
+        let (m, cv) = &*gate;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    let f1 = c.recv().await.expect("rules_repaired before cursor_expired");
+    let f2 = c.recv().await.expect("cursor_expired reply");
+    assert_eq!(f1["type"], "rules_repaired", "{f1}");
+    assert_eq!(f1["data"]["set_incarnations"][sets::PICKET4].as_u64(), Some(inc1));
+    assert_eq!(f2["type"], "error", "{f2}");
+    assert_eq!(f2["id"], req_id);
+    assert_eq!(f2["data"]["code"], error_code::CURSOR_EXPIRED, "{f2}");
+
+    // 3. Subsequent dump reads the recreated replacement set cleanly at `inc1`.
+    let fresh = c.call("dump", json!({"set": sets::PICKET4, "limit": 10})).await;
+    assert_eq!(fresh["type"], "dump", "{fresh}");
+    assert_eq!(fresh["data"]["set_incarnation"].as_u64(), Some(inc1));
+}

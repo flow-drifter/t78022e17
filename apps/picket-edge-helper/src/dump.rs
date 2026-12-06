@@ -307,6 +307,7 @@ fn reserve<'a, B: Backend + ?Sized>(
         return Err(HelperError {
             code: error_code::BUSY.into(),
             message: "every dump slot is busy; retry".into(),
+            set_incarnation: None,
         });
     }
     st.listing += 1;
@@ -317,6 +318,7 @@ fn invalid(m: impl Into<String>) -> HelperError {
     HelperError {
         code: error_code::INVALID.into(),
         message: m.into(),
+        set_incarnation: None,
     }
 }
 
@@ -419,6 +421,7 @@ pub(crate) fn deadline_exceeded_error() -> HelperError {
     HelperError {
         code: error_code::INTERNAL.into(),
         message: "dump request deadline exceeded".into(),
+        set_incarnation: None,
     }
 }
 
@@ -426,6 +429,7 @@ fn set_recreated_error() -> HelperError {
     HelperError {
         code: error_code::CURSOR_EXPIRED.into(),
         message: "set recreated during dump; restart the dump".into(),
+        set_incarnation: None,
     }
 }
 
@@ -563,14 +567,17 @@ fn cleanup_foreign<B: Backend + ?Sized>(
             "dump: failed to delete members with a wider prefix than Picket adds"
         );
         // A deletion can race with set replacement. Only a fresh header within the request
-        // deadline can confirm absence.
-        let code = if cleanup.only_missing_set
+        // deadline can confirm absence, and an intervening recreation still yields cursor_expired.
+        let missing = cleanup.only_missing_set
             && !ctl.stopped(b)
-            && matches!(b.ipset_header_before(set, ctl.deadline, ctl.cancelled), Ok(None))
-        {
-            error_code::NO_SET
+            && matches!(b.ipset_header_before(set, ctl.deadline, ctl.cancelled), Ok(None));
+        if ctl.recreated(set, inc_before) {
+            return Err(set_recreated_error());
+        }
+        let (code, set_incarnation) = if missing {
+            (error_code::NO_SET, Some(inc_before))
         } else {
-            error_code::INTERNAL
+            (error_code::INTERNAL, None)
         };
         return Err(HelperError {
             code: code.into(),
@@ -578,6 +585,7 @@ fn cleanup_foreign<B: Backend + ?Sized>(
                 "failed to delete {} wide-prefix members from {set}: {reason}",
                 cleanup.failed
             ),
+            set_incarnation,
         });
     }
     if foreign_over > 0 {
@@ -593,6 +601,7 @@ fn cleanup_foreign<B: Backend + ?Sized>(
                 "deleted {} wide-prefix members from {set}; {foreign_over} more remain, retry dump",
                 cleanup.deleted
             ),
+            set_incarnation: None,
         });
     }
     tracing::warn!(
@@ -683,6 +692,7 @@ fn take_with_deadline<B: Backend + ?Sized>(
             return Err(HelperError {
                 code: error_code::INTERNAL.into(),
                 message: e.to_string(),
+                set_incarnation: None,
             });
         }
         _ => 0,
@@ -711,15 +721,20 @@ fn take_with_deadline<B: Backend + ?Sized>(
     match res {
         Ok(_) => {}
         Err(e) if e.is_no_set() => {
+            if ctl.recreated(set, inc_before) {
+                return Err(set_recreated_error());
+            }
             return Err(HelperError {
                 code: error_code::NO_SET.into(),
                 message: format!("no set {set}"),
+                set_incarnation: Some(inc_before),
             });
         }
         Err(e) => {
             return Err(HelperError {
                 code: error_code::INTERNAL.into(),
                 message: e.to_string(),
+                set_incarnation: None,
             });
         }
     }
@@ -969,12 +984,14 @@ fn page_cursor_inner<B: Backend + ?Sized>(
         return Err(HelperError {
             code: error_code::CURSOR_EXPIRED.into(),
             message: "cursor expired; restart the dump".into(),
+            set_incarnation: None,
         });
     };
     if st.snaps[pos].pinned {
         return Err(HelperError {
             code: error_code::BUSY.into(),
             message: "dump cursor response still in flight; retry".into(),
+            set_incarnation: None,
         });
     }
     let snap_inc = st.snaps[pos].incarnation;
@@ -3084,5 +3101,106 @@ mod tests {
         );
         assert_eq!(store.lock().unwrap().listing, 0);
         assert!(store.lock().unwrap().snaps.is_empty());
+    }
+
+    #[test]
+    fn no_set_preserves_observed_incarnation_and_intervening_recreation_returns_cursor_expired() {
+        let wide = Elem {
+            ip: Ipv4Addr::new(10, 99, 0, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+            cidr2: Some(24),
+        };
+        let req = DumpRequest {
+            set: sets::PICKET4.into(),
+            cursor: None,
+            limit: 10,
+        };
+
+        // 1. Legitimate absence during list preserves `set_incarnation: Some(inc_before)`.
+        let b = FakeBackend::new();
+        let shared = Shared::new();
+        let inc_a = shared.bump_set_incarnation(sets::PICKET4);
+        let inc_b = shared.bump_set_incarnation(sets::PICKET4);
+        assert!(inc_b > inc_a);
+        let store = Mutex::new(DumpStore::default());
+        let gate = DumpGate::new();
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err = page_before_gated_shared(&store, &b, &shared, &req, Some(deadline), &gate).unwrap_err();
+        assert_eq!(err.code, error_code::NO_SET);
+        assert_eq!(err.set_incarnation, Some(inc_b));
+
+        // 2. Intervening recreation during list `no_set` lookup returns `cursor_expired` instead of
+        //    stale `no_set`.
+        let shared_hook = Arc::clone(&shared);
+        b.st().on_list_no_set = Some(Box::new(move |_| {
+            shared_hook.bump_set_incarnation(sets::PICKET4);
+        }));
+        let err_rec = page_before_gated_shared(&store, &b, &shared, &req, Some(deadline), &gate).unwrap_err();
+        assert_eq!(err_rec.code, error_code::CURSOR_EXPIRED);
+        assert_eq!(err_rec.set_incarnation, None);
+
+        // 3. Legitimate absence confirmed in `cleanup_foreign` preserves `set_incarnation: Some(inc)`.
+        let b2 = setup(1);
+        assert!(
+            b2.ipset_add(&[SetOp {
+                set: sets::PICKET4,
+                elem: wide,
+                timeout: Some(300),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let inc_c = shared.set_incarnation(sets::PICKET4);
+        b2.st()
+            .del_ctl_before_acquire_hooks
+            .push_back(Box::new(|backend| {
+                backend.destroy_behind_back(sets::PICKET4);
+            }));
+        let err_cleanup = page_before_gated_shared(
+            &store,
+            &b2,
+            &shared,
+            &req,
+            Some(b2.mono() + DUMP_REQUEST_BUDGET),
+            &gate,
+        )
+        .unwrap_err();
+        assert_eq!(err_cleanup.code, error_code::NO_SET);
+        assert_eq!(err_cleanup.set_incarnation, Some(inc_c));
+
+        // 4. Intervening recreation during `cleanup_foreign` header confirmation returns
+        //    `cursor_expired` instead of stale `no_set`.
+        let b3 = setup(1);
+        assert!(
+            b3.ipset_add(&[SetOp {
+                set: sets::PICKET4,
+                elem: wide,
+                timeout: Some(300),
+            }])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let shared_hdr = Arc::clone(&shared);
+        {
+            let mut st = b3.st();
+            st.del_ctl_before_acquire_hooks.push_back(Box::new(|backend| {
+                backend.destroy_behind_back(sets::PICKET4);
+            }));
+            st.on_header_missing = Some(Box::new(move |_| {
+                shared_hdr.bump_set_incarnation(sets::PICKET4);
+            }));
+        }
+        let err_hdr_rec = page_before_gated_shared(
+            &store,
+            &b3,
+            &shared,
+            &req,
+            Some(b3.mono() + DUMP_REQUEST_BUDGET),
+            &gate,
+        )
+        .unwrap_err();
+        assert_eq!(err_hdr_rec.code, error_code::CURSOR_EXPIRED);
+        assert_eq!(err_hdr_rec.set_incarnation, None);
     }
 }

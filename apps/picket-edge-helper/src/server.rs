@@ -202,14 +202,20 @@ impl Reply {
     }
 
     fn dump_error(payload: Vec<u8>, write_deadline: Instant, req_id: Option<u64>) -> Self {
+        Self::dump_error_ordered(payload, write_deadline, req_id, None)
+    }
+
+    fn dump_error_ordered(
+        payload: Vec<u8>,
+        write_deadline: Instant,
+        req_id: Option<u64>,
+        set_inc: Option<(&'static str, u64)>,
+    ) -> Self {
         Self {
             payload,
             write_deadline: Some(write_deadline),
             dump_guard: None,
-            dump_order: Some(DumpReplyOrder {
-                req_id,
-                set_inc: None,
-            }),
+            dump_order: Some(DumpReplyOrder { req_id, set_inc }),
             peer_closed: false,
         }
     }
@@ -393,6 +399,7 @@ fn err_frame(id: Option<u64>, code: &str, message: &str) -> Vec<u8> {
     let e = HelperError {
         code: code.into(),
         message: message.chars().take(1024).collect(),
+        set_incarnation: None,
     };
     serde_json::to_vec(&Out {
         kind: kind::ERROR,
@@ -431,12 +438,34 @@ async fn repaired_events(m: Option<&Mailbox>) {
     }
 }
 
+fn is_shutdown(shutdown: Option<&watch::Receiver<bool>>) -> bool {
+    shutdown.is_some_and(|s| *s.borrow())
+}
+
+async fn shutdown_signal(shutdown: Option<&mut watch::Receiver<bool>>) {
+    let Some(s) = shutdown else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *s.borrow() {
+        return;
+    }
+    drop(s.changed().await);
+}
+
 fn encode_frame(payload: Vec<u8>) -> Result<BytesMut, String> {
     let mut out = BytesMut::with_capacity(payload.len() + 4);
     codec()
         .encode(Bytes::from(payload), &mut out)
         .map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+enum DumpWriteStep {
+    Progressed,
+    WouldBlock,
+    Recreated,
+    FlushRepaired(picket_api::helper::RulesRepaired),
 }
 
 struct DumpWriteState {
@@ -581,7 +610,8 @@ impl<B: Backend> Server<B> {
                             drop(reply.dump_guard);
                             return Ok(());
                         }
-                        self.write_reply(&mut wr, mailbox.as_deref(), reply).await?;
+                        self.write_reply(&mut wr, mailbox.as_deref(), Some(&mut shutdown), reply)
+                            .await?;
                         if buf.capacity() > BIG_FRAME && buf.len() < 4096 {
                             buf = BytesMut::from(&buf[..]);
                         }
@@ -672,13 +702,24 @@ impl<B: Backend> Server<B> {
         }
     }
 
-    fn handle_dump_recreation(&self, state: &mut DumpWriteState) -> Result<bool, String> {
-        let Some((set, inc)) = state.set_inc else {
-            return Ok(false);
-        };
-        if self.shared.set_incarnation(set) == inc {
-            return Ok(false);
+    async fn write_bounded_with_shutdown(
+        &self,
+        wr: &mut OwnedWriteHalf,
+        payload: Vec<u8>,
+        deadline: Option<Instant>,
+        allow_nonblocking: bool,
+        shutdown: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(), String> {
+        if is_shutdown(shutdown.as_deref()) {
+            return Err("server shutting down during write".into());
         }
+        tokio::select! {
+            r = self.write_bounded(wr, payload, deadline, allow_nonblocking) => r,
+            () = shutdown_signal(shutdown) => Err("server shutting down during write".into()),
+        }
+    }
+
+    fn handle_dump_recreation(state: &mut DumpWriteState) -> Result<(), String> {
         drop(state.dump_guard.take());
         if state.written > 0 {
             // Partial frame already started on the wire before recreation: close the stream so the
@@ -691,56 +732,85 @@ impl<B: Backend> Server<B> {
             error_code::CURSOR_EXPIRED,
             "set recreated during dump; restart the dump",
         ))?;
-        Ok(true)
+        Ok(())
     }
 
-    fn try_dump_write_step(
+    fn try_expired_dump_write(
+        wr: &OwnedWriteHalf,
+        state: &mut DumpWriteState,
+    ) -> Result<DumpWriteStep, String> {
+        match wr.try_write(&state.out) {
+            Ok(n) if n == state.out.len() => {
+                state.written = n;
+                Ok(DumpWriteStep::Progressed)
+            }
+            Ok(_) => Err("dump response write deadline exceeded".into()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err("dump response write deadline exceeded".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Single ordering point with `Shared::bump_set_incarnation` and `Shared::publish_repaired`:
+    /// verifies the dumped set's incarnation, checks for pending `rules_repaired` at 0 bytes
+    /// written, and performs the nonblocking `try_write` under one short `Shared::write_order`
+    /// critical section. Releases `write_order` before any `DumpStore` rollback, repair-frame I/O,
+    /// or `.await`.
+    fn try_ordered_dump_write_step(
         &self,
         wr: &OwnedWriteHalf,
+        mailbox: Option<&Mailbox>,
         deadline: Instant,
         state: &mut DumpWriteState,
-    ) -> Result<bool, String> {
+    ) -> Result<DumpWriteStep, String> {
         let expired = deadline
             .checked_duration_since(Instant::now())
             .is_none_or(|d| d.is_zero());
-        if expired {
-            if state.written == 0 && state.dump_guard.is_none() {
-                return match wr.try_write(&state.out) {
-                    Ok(n) if n == state.out.len() => {
-                        state.written = n;
-                        Ok(true)
-                    }
-                    Ok(_) => Err("dump response write deadline exceeded".into()),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        Err("dump response write deadline exceeded".into())
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-            }
+        let _order = self.shared.lock_write_order();
+        if let Some((set, inc)) = state.set_inc
+            && self.shared.set_incarnation(set) != inc
+        {
+            return Ok(DumpWriteStep::Recreated);
+        }
+        if expired && (state.written > 0 || state.dump_guard.is_some()) {
             return Err("dump response write deadline exceeded".into());
+        }
+        if state.written == 0
+            && let Some(repaired) = mailbox.and_then(Mailbox::take_repaired)
+        {
+            return Ok(DumpWriteStep::FlushRepaired(repaired));
+        }
+        if expired {
+            return Self::try_expired_dump_write(wr, state);
         }
         match wr.try_write(&state.out[state.written..]) {
             Ok(0) => Err("peer closed during dump write".into()),
             Ok(n) => {
                 state.written += n;
-                Ok(true)
+                Ok(DumpWriteStep::Progressed)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(DumpWriteStep::WouldBlock),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    /// Writes a `dump` reply while strictly ordering frame acceptance with incarnation and
-    /// `rules_repaired` checks across nonwritable sockets:
+    /// Writes a `dump` reply while strictly ordering every nonblocking `try_write` step with
+    /// incarnation transitions and `rules_repaired` publication under `Shared::write_order`:
     /// - At 0 bytes transmitted, pending `rules_repaired` always flushes first and any recreation
     ///   of the dumped set switches the frame to `cursor_expired` before any stale byte enters the
     ///   socket (preserving healthy sibling replies on the same connection).
     /// - Once partial bytes (`written > 0`) are on the wire, a recreation of the same set aborts
-    ///   the connection mid-frame so stale pre-recreation rows can never finish after drain.
+    ///   the connection mid-frame before any further bytes enter the socket so stale pre-recreation
+    ///   rows can never finish.
+    /// - When a nonblocking whole-frame or final-chunk `try_write` wins `write_order`, set
+    ///   recreation (`bump_set_incarnation` -> `ipset_create`) and `publish_repaired` have not yet
+    ///   started at the instant those completing bytes enter the kernel socket.
     async fn write_dump_reply(
         &self,
         wr: &mut OwnedWriteHalf,
         mailbox: Option<&Mailbox>,
+        mut shutdown: Option<&mut watch::Receiver<bool>>,
         deadline: Instant,
         state: &mut DumpWriteState,
     ) -> Result<(), String> {
@@ -750,31 +820,38 @@ impl<B: Backend> Server<B> {
                 .unwrap_or(deadline),
         );
         while state.written < state.out.len() {
+            if is_shutdown(shutdown.as_deref()) {
+                return Err("server shutting down during dump write".into());
+            }
             let inc_changed = self.shared.incarnation_notified();
             tokio::pin!(inc_changed);
             inc_changed.as_mut().enable();
-            if self.handle_dump_recreation(state)? {
-                continue;
-            }
-            if state.written == 0
-                && let Some(repaired) = mailbox.and_then(Mailbox::take_repaired)
-            {
-                self.write_bounded(
-                    wr,
-                    frame(kind::RULES_REPAIRED, None, &repaired),
-                    Some(deadline),
-                    state.dump_guard.is_none(),
-                )
-                .await?;
-                continue;
-            }
-            if self.try_dump_write_step(wr, deadline, state)? {
-                continue;
+            match self.try_ordered_dump_write_step(wr, mailbox, deadline, state)? {
+                DumpWriteStep::Progressed => continue,
+                DumpWriteStep::Recreated => {
+                    Self::handle_dump_recreation(state)?;
+                    continue;
+                }
+                DumpWriteStep::FlushRepaired(repaired) => {
+                    self.write_bounded_with_shutdown(
+                        wr,
+                        frame(kind::RULES_REPAIRED, None, &repaired),
+                        Some(deadline),
+                        state.dump_guard.is_none(),
+                        shutdown.as_deref_mut(),
+                    )
+                    .await?;
+                    continue;
+                }
+                DumpWriteStep::WouldBlock => {}
             }
             tokio::select! {
                 r = wr.writable() => r.map_err(|e| e.to_string())?,
                 () = &mut inc_changed, if state.set_inc.is_some() => {}
                 () = repaired_events(mailbox), if state.written == 0 => {}
+                () = shutdown_signal(shutdown.as_deref_mut()) => {
+                    return Err("server shutting down during dump write".into());
+                }
                 () = tokio::time::sleep(PEER_HANGUP_PROBE_INTERVAL) => {
                     if is_peer_hangup(wr.as_ref().as_fd()) {
                         return Err("peer closed during dump write".into());
@@ -788,10 +865,25 @@ impl<B: Backend> Server<B> {
         Ok(())
     }
 
+    fn finish_dump_guard(&self, state: &mut DumpWriteState, ok: bool) {
+        if !ok {
+            drop(state.dump_guard.take());
+            return;
+        }
+        if let Some((set, inc)) = state.set_inc
+            && self.shared.set_incarnation(set) != inc
+        {
+            drop(state.dump_guard.take());
+        } else if let Some(g) = state.dump_guard.take() {
+            g.commit();
+        }
+    }
+
     async fn write_reply(
         &self,
         wr: &mut OwnedWriteHalf,
         mailbox: Option<&Mailbox>,
+        shutdown: Option<&mut watch::Receiver<bool>>,
         reply: Reply,
     ) -> Result<(), String> {
         let Reply {
@@ -813,22 +905,14 @@ impl<B: Backend> Server<B> {
                 req_id: order.req_id,
                 set_inc: order.set_inc,
             };
-            let res = self.write_dump_reply(wr, mailbox, deadline, &mut state).await;
-            if res.is_ok() {
-                if let Some((set, inc)) = state.set_inc
-                    && self.shared.set_incarnation(set) != inc
-                {
-                    drop(state.dump_guard.take());
-                } else if let Some(g) = state.dump_guard.take() {
-                    g.commit();
-                }
-            } else {
-                drop(state.dump_guard.take());
-            }
+            let res = self
+                .write_dump_reply(wr, mailbox, shutdown, deadline, &mut state)
+                .await;
+            self.finish_dump_guard(&mut state, res.is_ok());
             return res;
         }
         let res = self
-            .write_bounded(wr, payload, write_deadline, dump_guard.is_none())
+            .write_bounded_with_shutdown(wr, payload, write_deadline, dump_guard.is_none(), shutdown)
             .await;
         match res {
             Ok(()) => {
@@ -931,7 +1015,11 @@ impl<B: Backend> Server<B> {
             }
             Ok(Ok(Err(e))) => {
                 drop(guard);
-                Reply::dump_error(frame(kind::ERROR, id, &e), wall_deadline, id)
+                let set_inc = (e.code == error_code::NO_SET)
+                    .then_some(e.set_incarnation)
+                    .flatten()
+                    .map(|inc| (timed_set, inc));
+                Reply::dump_error_ordered(frame(kind::ERROR, id, &e), wall_deadline, id, set_inc)
             }
             Ok(Err(_)) => {
                 drop(guard);
@@ -1208,6 +1296,7 @@ fn invalid(id: Option<u64>, m: impl Into<String>) -> (Option<u64>, HelperError) 
         HelperError {
             code: error_code::INVALID.into(),
             message: m.into(),
+            set_incarnation: None,
         },
     )
 }
@@ -1251,6 +1340,7 @@ pub fn parse_request(f: &[u8]) -> Result<(Option<u64>, Request), (Option<u64>, H
                 HelperError {
                     code: error_code::UNKNOWN_TYPE.into(),
                     message: format!("unknown type {name:?}"),
+                    set_incarnation: None,
                 },
             ));
         }
@@ -1814,7 +1904,7 @@ mod apply_tests {
         let srv_a = Arc::clone(&srv);
         let mb_a = Arc::clone(&mailbox);
         let writer_a = tokio::spawn(async move {
-            let res = srv_a.write_reply(&mut wr, Some(&mb_a), reply_a).await;
+            let res = srv_a.write_reply(&mut wr, Some(&mb_a), None, reply_a).await;
             (res, wr)
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1859,7 +1949,7 @@ mod apply_tests {
         let srv_b = Arc::clone(&srv);
         let mb_b = Arc::clone(&mailbox);
         let writer_b = tokio::spawn(async move {
-            let res = srv_b.write_reply(&mut wr, Some(&mb_b), reply_b).await;
+            let res = srv_b.write_reply(&mut wr, Some(&mb_b), None, reply_b).await;
             (res, wr)
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1893,7 +1983,8 @@ mod apply_tests {
         let reply_c = make_pinned_reply(&srv, 13, inc1, true);
         let srv_c = Arc::clone(&srv);
         let mb_c = Arc::clone(&mailbox);
-        let writer_c = tokio::spawn(async move { srv_c.write_reply(&mut wr2, Some(&mb_c), reply_c).await });
+        let writer_c =
+            tokio::spawn(async move { srv_c.write_reply(&mut wr2, Some(&mb_c), None, reply_c).await });
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
             !writer_c.is_finished(),
@@ -1919,7 +2010,8 @@ mod apply_tests {
         let reply_d = make_pinned_reply(&srv, 14, inc2, true);
         let srv_d = Arc::clone(&srv);
         let mb_d = Arc::clone(&mailbox);
-        let writer_d = tokio::spawn(async move { srv_d.write_reply(&mut wr3, Some(&mb_d), reply_d).await });
+        let writer_d =
+            tokio::spawn(async move { srv_d.write_reply(&mut wr3, Some(&mb_d), None, reply_d).await });
         tokio::time::sleep(Duration::from_millis(40)).await;
         let p6_inc2 = shared.bump_set_incarnation(sets::PICKET6);
         shared.publish_repaired(&RulesRepaired {
@@ -1944,7 +2036,7 @@ mod apply_tests {
         let _ = fill_send_buf(&wr4);
         let mut reply_e = make_pinned_reply(&srv, 15, inc2, false);
         reply_e.write_deadline = Some(Instant::now() + Duration::from_millis(40));
-        let res_e = srv.write_reply(&mut wr4, Some(&mailbox), reply_e).await;
+        let res_e = srv.write_reply(&mut wr4, Some(&mailbox), None, reply_e).await;
         assert!(res_e.is_err());
 
         // 1F. Terminal error (`SHUT_RD`) on nonwritable socket aborts promptly without waiting for
@@ -1955,7 +2047,8 @@ mod apply_tests {
         let reply_f = make_pinned_reply(&srv, 16, inc2, false);
         let srv_f = Arc::clone(&srv);
         let mb_f = Arc::clone(&mailbox);
-        let writer_f = tokio::spawn(async move { srv_f.write_reply(&mut wr5, Some(&mb_f), reply_f).await });
+        let writer_f =
+            tokio::spawn(async move { srv_f.write_reply(&mut wr5, Some(&mb_f), None, reply_f).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         rustix::net::shutdown(&sock_c5, rustix::net::Shutdown::Read).unwrap();
         let res_f = timeout(Duration::from_millis(300), writer_f)
@@ -1971,11 +2064,503 @@ mod apply_tests {
         let blocked = make_pinned_reply(&srv, 17, inc2, false);
         let result = timeout(
             Duration::from_secs(1),
-            srv.write_reply(&mut wr4, Some(&mailbox), blocked),
+            srv.write_reply(&mut wr4, Some(&mailbox), None, blocked),
         )
         .await
         .expect("peer probes extended the dump write timeout");
         assert_eq!(result.unwrap_err(), "dump response write deadline exceeded");
+        shared.unsubscribe(&mailbox);
+    }
+
+    async fn recv_test_frame(cli: &mut UnixStream, buf: &mut BytesMut) -> Option<serde_json::Value> {
+        let mut dec = codec();
+        loop {
+            if let Some(f) = dec.decode(buf).unwrap() {
+                return Some(serde_json::from_slice::<serde_json::Value>(&f).unwrap());
+            }
+            let n = timeout(Duration::from_secs(3), cli.read_buf(buf))
+                .await
+                .expect("frame read timed out")
+                .unwrap();
+            if n == 0 {
+                return None;
+            }
+        }
+    }
+
+    fn fill_test_send_buf(sock: &OwnedWriteHalf) {
+        let chunk = [0x42u8; 8192];
+        let mut total = 0usize;
+        while total < 16 << 20 {
+            match sock.try_write(&chunk) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected write error filling SO_SNDBUF: {e}"),
+            }
+        }
+        assert!(total > 0, "must saturate server send buffer");
+    }
+
+    fn setup_dump_test_server() -> (Arc<FakeBackend>, Arc<Shared>, Arc<Server<FakeBackend>>) {
+        use std::net::Ipv4Addr;
+
+        use crate::backend::SetOp;
+        use crate::ipset::{CreateSpec, Elem, SetFamily, SetType};
+
+        let b = Arc::new(FakeBackend::new());
+        b.ipset_create(&CreateSpec {
+            name: sets::PICKET4.into(),
+            set_type: SetType::HashNetNet,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: sets::MAXELEM,
+        })
+        .unwrap();
+        assert!(
+            b.ipset_add(&[
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: Elem::host_pair(
+                        Ipv4Addr::new(192, 168, 2, 1).into(),
+                        Ipv4Addr::new(1, 1, 1, 1).into(),
+                    ),
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: sets::PICKET4,
+                    elem: Elem::host_pair(
+                        Ipv4Addr::new(192, 168, 2, 2).into(),
+                        Ipv4Addr::new(1, 1, 1, 2).into(),
+                    ),
+                    timeout: Some(300),
+                },
+            ])
+            .iter()
+            .all(Result::is_ok)
+        );
+        let shared = Shared::new();
+        let (tx, _rx) = sync_channel(engine::CMD_QUEUE);
+        let fast = fast::spawn(b.clone(), shared.clone(), tx.clone()).unwrap();
+        let srv = Server::new(
+            b.clone(),
+            shared.clone(),
+            tx,
+            fast,
+            ServerConfig {
+                dump_timeout: Duration::from_secs(3),
+                write_timeout: Duration::from_secs(3),
+                ..ServerConfig::default()
+            },
+        );
+        (b, shared, srv)
+    }
+
+    fn make_test_pinned_reply(s: &Arc<Server<FakeBackend>>, req_id: u64, inc: u64, big: bool) -> Reply {
+        use std::net::Ipv4Addr;
+
+        use picket_api::helper::{DumpEntry, DumpResponse};
+
+        let gate = Arc::new(DumpGate::new());
+        let page = dump::page_before_gated_shared(
+            &s.dumps,
+            &*s.b,
+            &s.shared,
+            &DumpRequest {
+                set: sets::PICKET4.into(),
+                cursor: None,
+                limit: 1,
+            },
+            None,
+            &gate,
+        )
+        .unwrap();
+        assert!(page.next_cursor.is_some());
+        let guard = DumpReplyGuard::new(gate, Arc::clone(&s.dumps));
+        let entries = if big {
+            (0..9_000u32)
+                .map(|i| DumpEntry {
+                    src: Some(Ipv4Addr::new(192, 168, (i / 256) as u8, (i % 256) as u8).into()),
+                    dst: Ipv4Addr::new(198, 51, 100, (i % 250) as u8).into(),
+                    timeout_s: 300,
+                })
+                .collect()
+        } else {
+            page.entries
+        };
+        let payload = frame(
+            kind::DUMP,
+            Some(req_id),
+            &DumpResponse {
+                entries,
+                next_cursor: page.next_cursor,
+                sampled_at_ms: page.sampled_at_ms,
+                set_incarnation: Some(inc),
+            },
+        );
+        Reply {
+            payload,
+            write_deadline: Some(Instant::now() + Duration::from_secs(3)),
+            dump_guard: Some(guard),
+            dump_order: Some(DumpReplyOrder {
+                req_id: Some(req_id),
+                set_inc: Some((sets::PICKET4, inc)),
+            }),
+            peer_closed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn write_order_serializes_whole_and_last_partial_dump_writes_with_incarnation_and_repair() {
+        use std::collections::BTreeMap;
+
+        use picket_api::helper::RulesRepaired;
+
+        let (b, shared, srv) = setup_dump_test_server();
+        let mailbox = shared.subscribe();
+
+        // 1. Holding `Shared::write_order` serializes both `bump_set_incarnation` and
+        //    `publish_repaired` against nonblocking `try_write` steps.
+        let inc0 = shared.set_incarnation(sets::PICKET4);
+        let sh_check = Arc::clone(&shared);
+        let mb_check = Arc::clone(&mailbox);
+        let inc1 = tokio::task::spawn_blocking(move || {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let order = sh_check.lock_write_order();
+            let sh_bump = Arc::clone(&sh_check);
+            let bump_thread = std::thread::spawn(move || {
+                let next = sh_bump.bump_set_incarnation(sets::PICKET4);
+                done_tx.send(next).unwrap();
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+                "bump_set_incarnation must wait on write_order"
+            );
+            assert_eq!(sh_check.set_incarnation(sets::PICKET4), inc0);
+            drop(order);
+            let bumped = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            bump_thread.join().unwrap();
+            assert_eq!(bumped, inc0 + 1);
+
+            let (pub_tx, pub_rx) = std::sync::mpsc::channel();
+            let order = sh_check.lock_write_order();
+            let sh_pub = Arc::clone(&sh_check);
+            let pub_thread = std::thread::spawn(move || {
+                sh_pub.publish_repaired(&RulesRepaired {
+                    missing: vec!["set:picket4".into()],
+                    gap_ms: 4,
+                    recreated_sets: vec![sets::PICKET4.into()],
+                    set_incarnations: BTreeMap::from([(sets::PICKET4.into(), bumped)]),
+                });
+                pub_tx.send(()).unwrap();
+            });
+            assert!(
+                pub_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+                "publish_repaired must wait on write_order"
+            );
+            assert!(mb_check.take_repaired().is_none());
+            drop(order);
+            pub_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            pub_thread.join().unwrap();
+            assert!(mb_check.take_repaired().is_some());
+            bumped
+        })
+        .await
+        .unwrap();
+
+        // 2A. Whole-frame write on WRITABLE socket — repair wins `write_order` before `try_write`:
+        //     0 stale rows written, pinned cursor evicted, `rules_repaired` then `cursor_expired`.
+        let (sock_s, mut cli) = UnixStream::pair().unwrap();
+        let (_rd, mut wr) = sock_s.into_split();
+        let reply_2a = make_test_pinned_reply(&srv, 21, inc1, false);
+        assert!(srv.dumps.lock().unwrap().bytes() > 0);
+        let inc2 = shared.bump_set_incarnation(sets::PICKET4);
+        shared.publish_repaired(&RulesRepaired {
+            missing: vec!["set:picket4".into()],
+            gap_ms: 7,
+            recreated_sets: vec![sets::PICKET4.into()],
+            set_incarnations: BTreeMap::from([(sets::PICKET4.into(), inc2)]),
+        });
+        srv.write_reply(&mut wr, Some(&mailbox), None, reply_2a)
+            .await
+            .expect("zero-byte replacement keeps writable connection healthy");
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
+        let mut rbuf = BytesMut::new();
+        let f1 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("rules_repaired");
+        let f2 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("cursor_expired");
+        assert_eq!(f1["type"], kind::RULES_REPAIRED);
+        assert_eq!(f1["data"]["set_incarnations"][sets::PICKET4], inc2);
+        assert_eq!(f2["type"], kind::ERROR);
+        assert_eq!(f2["id"], 21);
+        assert_eq!(f2["data"]["code"], error_code::CURSOR_EXPIRED);
+
+        // 2B. Whole-frame write on WRITABLE socket — `try_write` wins `write_order` before repair:
+        //     genuine pre-recreation dump enters socket first; subsequent recreation happens-after
+        //     and immediately evicts the cursor if observed in `finish_dump_guard`.
+        let reply_2b = make_test_pinned_reply(&srv, 22, inc2, false);
+        let mut state_2b = DumpWriteState {
+            out: encode_frame(reply_2b.payload).unwrap(),
+            written: 0,
+            dump_guard: reply_2b.dump_guard,
+            req_id: Some(22),
+            set_inc: Some((sets::PICKET4, inc2)),
+        };
+        srv.write_dump_reply(
+            &mut wr,
+            Some(&mailbox),
+            None,
+            Instant::now() + Duration::from_secs(3),
+            &mut state_2b,
+        )
+        .await
+        .expect("whole-frame write winning write_order succeeds");
+        let inc3 = shared.bump_set_incarnation(sets::PICKET4);
+        shared.publish_repaired(&RulesRepaired {
+            missing: vec!["set:picket4".into()],
+            gap_ms: 8,
+            recreated_sets: vec![sets::PICKET4.into()],
+            set_incarnations: BTreeMap::from([(sets::PICKET4.into(), inc3)]),
+        });
+        srv.finish_dump_guard(&mut state_2b, true);
+        assert_eq!(
+            srv.dumps.lock().unwrap().bytes(),
+            0,
+            "post-write incarnation check must evict cursor immediately"
+        );
+        srv.write_events(&mut wr, &mailbox).await.unwrap();
+        let g1 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("pre-recreation dump");
+        let g2 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("subsequent repair");
+        assert_eq!(g1["type"], kind::DUMP);
+        assert_eq!(g1["id"], 22);
+        assert_eq!(g1["data"]["set_incarnation"], inc2);
+        assert_eq!(g2["type"], kind::RULES_REPAIRED);
+        assert_eq!(g2["data"]["set_incarnations"][sets::PICKET4], inc3);
+
+        // 3A. Last-partial-frame write on WRITABLE socket — recreation wins `write_order` right
+        //     before the final 16 bytes: stream aborts mid-frame, cursor evicted, peer gets EOF.
+        let (sock_s3a, mut cli3a) = UnixStream::pair().unwrap();
+        let (_rd3a, mut wr3a) = sock_s3a.into_split();
+        let reply_3a = make_test_pinned_reply(&srv, 23, inc3, false);
+        let out_3a = encode_frame(reply_3a.payload).unwrap();
+        let split_3a = out_3a.len() - 16;
+        wr3a.write_all(&out_3a[..split_3a]).await.unwrap();
+        let mut state_3a = DumpWriteState {
+            out: out_3a,
+            written: split_3a,
+            dump_guard: reply_3a.dump_guard,
+            req_id: Some(23),
+            set_inc: Some((sets::PICKET4, inc3)),
+        };
+        let inc4 = shared.bump_set_incarnation(sets::PICKET4);
+        let res_3a = srv
+            .write_dump_reply(
+                &mut wr3a,
+                Some(&mailbox),
+                None,
+                Instant::now() + Duration::from_secs(3),
+                &mut state_3a,
+            )
+            .await;
+        assert_eq!(res_3a.unwrap_err(), "set recreated during partial dump write");
+        assert_eq!(
+            state_3a.written, split_3a,
+            "final 16 bytes must never enter socket"
+        );
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
+        drop(wr3a);
+        let mut rbuf3a = BytesMut::new();
+        assert!(recv_test_frame(&mut cli3a, &mut rbuf3a).await.is_none());
+
+        // 3B. Last-partial-frame write on WRITABLE socket — final 16 bytes win `write_order`
+        //     before recreation: frame completes cleanly and subsequent recreation evicts cursor.
+        let (sock_s3b, mut cli3b) = UnixStream::pair().unwrap();
+        let (_rd3b, mut wr3b) = sock_s3b.into_split();
+        let reply_3b = make_test_pinned_reply(&srv, 24, inc4, false);
+        let out_3b = encode_frame(reply_3b.payload).unwrap();
+        let split_3b = out_3b.len() - 16;
+        wr3b.write_all(&out_3b[..split_3b]).await.unwrap();
+        let mut state_3b = DumpWriteState {
+            out: out_3b,
+            written: split_3b,
+            dump_guard: reply_3b.dump_guard,
+            req_id: Some(24),
+            set_inc: Some((sets::PICKET4, inc4)),
+        };
+        srv.write_dump_reply(
+            &mut wr3b,
+            Some(&mailbox),
+            None,
+            Instant::now() + Duration::from_secs(3),
+            &mut state_3b,
+        )
+        .await
+        .expect("final partial chunk winning write_order completes cleanly");
+        let inc5 = shared.bump_set_incarnation(sets::PICKET4);
+        srv.finish_dump_guard(&mut state_3b, true);
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
+        let mut rbuf3b = BytesMut::new();
+        let h1 = recv_test_frame(&mut cli3b, &mut rbuf3b)
+            .await
+            .expect("completed frame");
+        assert_eq!(h1["type"], kind::DUMP);
+        assert_eq!(h1["id"], 24);
+        assert_eq!(h1["data"]["set_incarnation"], inc4);
+
+        // 4. `no_set` reply from `handle` preserves `set_incarnation` on `DumpReplyOrder` and wire:
+        //    Order A (recreation wins) replaces `no_set` with `rules_repaired` + `cursor_expired`;
+        //    Order B (`no_set` wins) delivers `no_set` carrying observed `set_incarnation`.
+        b.destroy_behind_back(sets::PICKET4);
+        let mut mb_opt = Some(Arc::clone(&mailbox));
+        let noset_a = srv
+            .handle(
+                0,
+                br#"{"type":"dump","id":25,"data":{"set":"picket4","limit":10}}"#,
+                &mut mb_opt,
+            )
+            .await;
+        assert_eq!(
+            noset_a.dump_order.as_ref().and_then(|o| o.set_inc),
+            Some((sets::PICKET4, inc5))
+        );
+        let inc6 = shared.bump_set_incarnation(sets::PICKET4);
+        shared.publish_repaired(&RulesRepaired {
+            missing: vec!["set:picket4".into()],
+            gap_ms: 9,
+            recreated_sets: vec![sets::PICKET4.into()],
+            set_incarnations: BTreeMap::from([(sets::PICKET4.into(), inc6)]),
+        });
+        srv.write_reply(&mut wr, Some(&mailbox), None, noset_a)
+            .await
+            .unwrap();
+        let n1 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("repair before expired");
+        let n2 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("cursor_expired");
+        assert_eq!(n1["type"], kind::RULES_REPAIRED);
+        assert_eq!(n1["data"]["set_incarnations"][sets::PICKET4], inc6);
+        assert_eq!(n2["type"], kind::ERROR);
+        assert_eq!(n2["id"], 25);
+        assert_eq!(n2["data"]["code"], error_code::CURSOR_EXPIRED);
+
+        let noset_b = srv
+            .handle(
+                0,
+                br#"{"type":"dump","id":26,"data":{"set":"picket4","limit":10}}"#,
+                &mut mb_opt,
+            )
+            .await;
+        srv.write_reply(&mut wr, Some(&mailbox), None, noset_b)
+            .await
+            .unwrap();
+        let n3 = recv_test_frame(&mut cli, &mut rbuf)
+            .await
+            .expect("no_set with incarnation");
+        assert_eq!(n3["type"], kind::ERROR);
+        assert_eq!(n3["id"], 26);
+        assert_eq!(n3["data"]["code"], error_code::NO_SET);
+        assert_eq!(n3["data"]["set_incarnation"], inc6);
+        shared.unsubscribe(&mailbox);
+    }
+
+    #[tokio::test]
+    async fn write_dump_reply_aborts_immediately_on_shutdown_across_zero_partial_and_repair_flush() {
+        use std::collections::BTreeMap;
+
+        use picket_api::helper::RulesRepaired;
+
+        let (_b, shared, srv) = setup_dump_test_server();
+        let inc = shared.set_incarnation(sets::PICKET4);
+        let mailbox = shared.subscribe();
+
+        // 1. Shutdown while blocked at 0 bytes written on nonwritable socket aborts immediately
+        //    and evicts the pinned cursor.
+        let (sock_s1, _cli1) = UnixStream::pair().unwrap();
+        let (_rd1, mut wr1) = sock_s1.into_split();
+        fill_test_send_buf(&wr1);
+        let reply1 = make_test_pinned_reply(&srv, 31, inc, false);
+        assert!(srv.dumps.lock().unwrap().bytes() > 0);
+        let (stop_tx1, mut stop_rx1) = watch::channel(false);
+        let srv1 = Arc::clone(&srv);
+        let mb1 = Arc::clone(&mailbox);
+        let task1 = tokio::spawn(async move {
+            srv1.write_reply(&mut wr1, Some(&mb1), Some(&mut stop_rx1), reply1)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task1.is_finished());
+        stop_tx1.send(true).unwrap();
+        let res1 = timeout(Duration::from_millis(250), task1)
+            .await
+            .expect("shutdown must abort 0-byte dump write promptly")
+            .unwrap();
+        assert!(res1.is_err());
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
+
+        // 2. Shutdown while blocked mid-partial-write aborts promptly, evicts pinned cursor,
+        //    and closes stream before stale frame can complete.
+        let (sock_s2, mut cli2) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&sock_s2, 16_384).unwrap();
+        let (_rd2, mut wr2) = sock_s2.into_split();
+        let reply2 = make_test_pinned_reply(&srv, 32, inc, true);
+        let (stop_tx2, mut stop_rx2) = watch::channel(false);
+        let srv2 = Arc::clone(&srv);
+        let mb2 = Arc::clone(&mailbox);
+        let task2 = tokio::spawn(async move {
+            srv2.write_reply(&mut wr2, Some(&mb2), Some(&mut stop_rx2), reply2)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task2.is_finished());
+        stop_tx2.send(true).unwrap();
+        let res2 = timeout(Duration::from_millis(250), task2)
+            .await
+            .expect("shutdown must abort partial dump write promptly")
+            .unwrap();
+        assert!(res2.is_err());
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
+        let mut rbuf2 = BytesMut::new();
+        assert!(recv_test_frame(&mut cli2, &mut rbuf2).await.is_none());
+
+        // 3. Shutdown while blocked flushing a pending `rules_repaired` ahead of a dump frame
+        //    aborts promptly and evicts the pinned cursor.
+        let (sock_s3, _cli3) = UnixStream::pair().unwrap();
+        let (_rd3, mut wr3) = sock_s3.into_split();
+        fill_test_send_buf(&wr3);
+        let reply3 = make_test_pinned_reply(&srv, 33, inc, false);
+        let p6_inc = shared.bump_set_incarnation(sets::PICKET6);
+        shared.publish_repaired(&RulesRepaired {
+            missing: vec!["set:picket6".into()],
+            gap_ms: 5,
+            recreated_sets: vec![sets::PICKET6.into()],
+            set_incarnations: BTreeMap::from([(sets::PICKET6.into(), p6_inc)]),
+        });
+        let (stop_tx3, mut stop_rx3) = watch::channel(false);
+        let srv3 = Arc::clone(&srv);
+        let mb3 = Arc::clone(&mailbox);
+        let task3 = tokio::spawn(async move {
+            srv3.write_reply(&mut wr3, Some(&mb3), Some(&mut stop_rx3), reply3)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!task3.is_finished());
+        stop_tx3.send(true).unwrap();
+        let res3 = timeout(Duration::from_millis(250), task3)
+            .await
+            .expect("shutdown must abort blocked repair flush promptly")
+            .unwrap();
+        assert!(res3.is_err());
+        assert_eq!(srv.dumps.lock().unwrap().bytes(), 0);
         shared.unsubscribe(&mailbox);
     }
 }

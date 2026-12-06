@@ -345,6 +345,10 @@ pub struct SetFull {
 pub struct HelperError {
     pub code: String,
     pub message: String,
+    /// Timed-set incarnation observed when a `dump` returned `no_set` (`None` for other errors or
+    /// older helpers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_incarnation: Option<u64>,
 }
 
 impl Frame {
@@ -389,5 +393,18 @@ mod tests {
         assert_eq!(s.rejects, 3);
         let a: ApplyResponse = serde_json::from_str(r#"{"ok":true,"unknown_field":1}"#).unwrap();
         assert!(a.ok && !a.rules_ok && a.pending.is_empty());
+        // Older helpers omit `set_incarnation` on `HelperError`; newer helpers emit it only when set.
+        let old_err: HelperError = serde_json::from_str(r#"{"code":"no_set","message":"missing"}"#).unwrap();
+        assert_eq!(old_err.set_incarnation, None);
+        let serialized_none = serde_json::to_string(&old_err).unwrap();
+        assert!(!serialized_none.contains("set_incarnation"));
+        let new_err = HelperError {
+            code: error_code::NO_SET.into(),
+            message: "no set picket4".into(),
+            set_incarnation: Some(5),
+        };
+        let round_trip: HelperError =
+            serde_json::from_str(&serde_json::to_string(&new_err).unwrap()).unwrap();
+        assert_eq!(round_trip, new_err);
     }
 }

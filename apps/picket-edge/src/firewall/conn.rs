@@ -23,7 +23,11 @@ pub enum ConnError {
     /// The socket failed or closed, or no response came in time: reconnect.
     Io(String),
     /// The helper answered with an error.
-    Helper { code: String, message: String },
+    Helper {
+        code: String,
+        message: String,
+        set_incarnation: Option<u64>,
+    },
     /// The response doesn't decode.
     Invalid(String),
 }
@@ -32,7 +36,7 @@ impl std::fmt::Display for ConnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConnError::Io(m) => write!(f, "helper connection: {m}"),
-            ConnError::Helper { code, message } => write!(f, "helper refused ({code}): {message}"),
+            ConnError::Helper { code, message, .. } => write!(f, "helper refused ({code}): {message}"),
             ConnError::Invalid(m) => write!(f, "helper response: {m}"),
         }
     }
@@ -115,6 +119,7 @@ impl Conn {
             return Err(ConnError::Helper {
                 code: crate::diag::truncate(&e.code, 64),
                 message: crate::diag::truncate(&e.message, 256),
+                set_incarnation: e.set_incarnation,
             });
         }
         f.parse_data::<Resp>()
