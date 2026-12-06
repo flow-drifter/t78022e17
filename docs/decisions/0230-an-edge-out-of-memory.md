@@ -1,7 +1,8 @@
 # 0230: An edge out of memory
 
 Issue: #56 (split out of #23). Related: the activation plan §3.7 (`docs/plans/153-activation-plan.md`),
-#29 (whether `BATCH_RESERVE` covers accounted memory against RSS).
+#29 and #88 (whether `BATCH_RESERVE` covers accounted memory against RSS: it isn't meant to;
+`docs/edge-activation.md`, "What the budget counts").
 
 ## Context
 
@@ -157,8 +158,10 @@ What this leaves out:
   lookup tiers would send a burst of calls to providers that may meter them. An admin can still
   drop both (`picket-edge flush-cache`).
 - **The allocator.** glibc can keep freed heap in its arenas, so RSS can stay above what is
-  accounted. Trimming it between the steps of a cautious attempt (`malloc_trim`) is worth
-  measuring with #29's figures before adding it.
+  accounted. Trimming it between the steps of a cautious attempt (`malloc_trim`) would need
+  `unsafe`, which the workspace forbids, and the glibc tunables that return memory sooner without
+  code didn't lower RSS over the plan's peak across #88's cases, so neither is added (the unit keeps
+  only its existing `MALLOC_ARENA_MAX=4`).
 - **The kernel.** On UniFi, `MemoryHigh` (640 MiB) already makes the kernel reclaim page cache
   (the cold pages are file-backed) before `MemoryMax`.
 
@@ -184,5 +187,5 @@ the series `bundle_mem` and charts it beside the edge process's RSS on the edge 
 - the cgroup's `events` and `pressure`;
 - `killed` and `oom_kill`.
 
-#29's measurement of `BATCH_RESERVE` against RSS can read these. The cgroup's events and pressure
+They show how far RSS sits above the accounted bundle memory. The cgroup's events and pressure
 stay in the local status. Core gets what it alerts on: the kill, and the activation it cut short.

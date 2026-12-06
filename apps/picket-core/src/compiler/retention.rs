@@ -36,14 +36,44 @@ use crate::scheduler::{BoxFuture, Step};
 use crate::state::AppState;
 
 /// The retention hook for bundle versions.
-pub struct BundleRetention;
+pub struct BundleRetention(crate::retention::Versions);
+
+impl BundleRetention {
+    /// Over the bundle versions and blobs `v` names.
+    pub fn new(v: crate::retention::Versions) -> Self {
+        Self(v)
+    }
+
+    /// With core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(crate::retention::Versions::of(state))
+    }
+}
 
 /// The retention hook for `bundle_key_hits` (module docs).
-#[derive(Default)]
 pub struct KeyHitRetention {
+    db: crate::db::Db,
+    /// The key sets a hit's key is looked up in.
+    keys: super::keyset::Keys,
     /// The last hit a step checked; the next step starts after it. A run cut short resumes there,
     /// and a finished run starts the next from the beginning.
     after: std::sync::Mutex<Option<(String, Vec<u8>)>>,
+}
+
+impl KeyHitRetention {
+    /// Over `core.db` (`db`) and the key sets `keys`.
+    pub fn new(db: crate::db::Db, keys: super::keyset::Keys) -> Self {
+        Self {
+            db,
+            keys,
+            after: std::sync::Mutex::default(),
+        }
+    }
+
+    /// With core's own key sets.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(state.db.clone(), state.keys.clone())
+    }
 }
 
 impl RetentionHook for KeyHitRetention {
@@ -51,11 +81,11 @@ impl RetentionHook for KeyHitRetention {
         "bundle_key_hits"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, Result<Step>> {
+    fn step<'a>(&'a self, _cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
             let after = self.after.lock().map(|g| g.clone()).unwrap_or_default();
-            let keys = state.keys.clone();
-            let next = state
+            let keys = self.keys.clone();
+            let next = self
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;
@@ -160,76 +190,25 @@ impl RetentionHook for BundleRetention {
         "bundles"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
-            let window = state.settings().retention.bundle_versions.as_duration();
-            let log_window = state.settings().retention.query_logs.as_duration();
+            let window = cx.settings.retention.bundle_versions.as_duration();
+            let log_window = cx.settings.retention.query_logs.as_duration();
             let now = Timestamp::now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));
             let grace = crate::util::ts(&(now - BLOB_GRACE));
             let now_s = crate::util::ts(&now);
-            // Heads named in the configs core serves now.
-            let mut named: Vec<(String, String)> = Vec::new();
-            for e in state.edges.hub.edge_ids() {
-                if let Some(p) = state.edges.publisher.current(&e) {
-                    named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
-                }
-            }
-            let data_dir = state.data_dir.clone();
-            let more = state
-                .db
+            let named = self.named_heads();
+            let data_dir = self.0.data_dir.clone();
+            let more = self
+                .0.db
                 .write(move |c| {
                     let tx = c.transaction()?;
-                    // Short ids edges report active or previous.
-                    let mut reported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                    {
-                        let mut st =
-                            tx.prepare("SELECT versions_json, previous_versions_json FROM edge_status")?;
-                        let mut rows = st.query([])?;
-                        while let Some(r) = rows.next()? {
-                            for i in 0..2 {
-                                if let Some(s) = r.get::<_, Option<String>>(i)?
-                                    && let Ok(v) = serde_json::from_str::<picket_api::logs::Versions>(&s)
-                                {
-                                    versions_heads(&v, &mut reported);
-                                }
-                            }
-                        }
-                    }
-                    let mut stamp = tx.prepare_cached(
-                        "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
-                    )?;
-                    let mut stamp_short = tx.prepare_cached(
-                        "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND substr(head_id, 1, length(?2)) = ?2",
-                    )?;
-                    tx.execute(
-                        "UPDATE bundle_versions SET last_used_at = ?1 WHERE EXISTS (SELECT 1 FROM bundle_builds b
-                           WHERE b.bundle_id = bundle_versions.bundle_id AND b.head_id = bundle_versions.head_id)",
-                        [&now_s],
-                    )?;
-                    tx.execute(
-                        "UPDATE bundle_versions SET last_used_at = ?1 WHERE EXISTS (SELECT 1 FROM edge_pins p
-                           WHERE p.kind = 'bundle' AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)",
-                        [&now_s],
-                    )?;
-                    for (b, h) in &named {
-                        stamp.execute(params![b, h, now_s])?;
-                    }
-                    for (b, hs) in &reported {
-                        for h in hs {
-                            if h.len() >= 8 {
-                                stamp_short.execute(params![b, h, now_s])?;
-                            }
-                        }
-                    }
+                    let reported = reported_heads(&tx)?;
                     // Bundle heads referenced by open/pending activation windows (#153 §4).
                     let pinned = crate::logs::transition_check::pinned_revisions(&tx, &log_cutoff)?;
-                    for (b, h) in &pinned.bundles {
-                        stamp.execute(params![b, h, now_s])?;
-                    }
-                    drop(stamp);
-                    drop(stamp_short);
+                    stamp_in_use(&tx, &now_s, &named, &reported, &pinned.bundles)?;
                     // Versions out of use past the window.
                     let mut gone: Vec<(String, String)> = {
                         let mut st = tx.prepare(
@@ -245,21 +224,7 @@ impl RetentionHook for BundleRetention {
                             .collect::<rusqlite::Result<_>>()?
                     };
                     gone.retain(|bh| !pinned.bundles.contains(bh));
-                    for (b, h) in &gone {
-                        tx.execute(
-                            "UPDATE blobs SET refcount = max(refcount - 1, 0) WHERE blake3 IN
-                               (SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2)",
-                            params![b, h],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2",
-                            params![b, h],
-                        )?;
-                        tx.execute(
-                            "DELETE FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
-                            params![b, h],
-                        )?;
-                    }
+                    drop_versions(&tx, &gone)?;
                     // Bundle blobs nothing names: no retained version or build in progress, nor
                     // a row of another kind naming the same bytes (`crate::blobs` Collection).
                     let blobs = crate::blobs::unreferenced(
@@ -282,6 +247,95 @@ impl RetentionHook for BundleRetention {
             Ok(if more { Step::More } else { Step::Done })
         })
     }
+}
+
+impl BundleRetention {
+    /// Heads named in the configs core serves now.
+    fn named_heads(&self) -> Vec<(String, String)> {
+        let mut named = Vec::new();
+        for e in self.0.edges.hub.edge_ids() {
+            if let Some(p) = self.0.edges.publisher.current(&e) {
+                named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
+            }
+        }
+        named
+    }
+}
+
+/// Short ids edges report active or previous, per bundle.
+fn reported_heads(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut reported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut st = tx.prepare("SELECT versions_json, previous_versions_json FROM edge_status")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        for i in 0..2 {
+            if let Some(s) = r.get::<_, Option<String>>(i)?
+                && let Ok(v) = serde_json::from_str::<picket_api::logs::Versions>(&s)
+            {
+                versions_heads(&v, &mut reported);
+            }
+        }
+    }
+    Ok(reported)
+}
+
+/// Marks `now` as the last use of every version a build, a pin, a served config (`named`), an
+/// edge's report (`reported`, by short id) or an open activation window (`pinned`) holds.
+fn stamp_in_use(
+    tx: &rusqlite::Transaction<'_>,
+    now: &str,
+    named: &[(String, String)],
+    reported: &BTreeMap<String, BTreeSet<String>>,
+    pinned: &BTreeSet<(String, String)>,
+) -> Result<()> {
+    let mut stamp = tx.prepare_cached(
+        "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND head_id = ?2",
+    )?;
+    let mut stamp_short = tx.prepare_cached(
+        "UPDATE bundle_versions SET last_used_at = ?3 WHERE bundle_id = ?1 AND substr(head_id, 1, length(?2)) = ?2",
+    )?;
+    tx.execute(
+        "UPDATE bundle_versions SET last_used_at = ?1 WHERE EXISTS (SELECT 1 FROM bundle_builds b
+           WHERE b.bundle_id = bundle_versions.bundle_id AND b.head_id = bundle_versions.head_id)",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE bundle_versions SET last_used_at = ?1 WHERE EXISTS (SELECT 1 FROM edge_pins p
+           WHERE p.kind = 'bundle' AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)",
+        [now],
+    )?;
+    for (b, h) in named {
+        stamp.execute(params![b, h, now])?;
+    }
+    for (b, hs) in reported {
+        for h in hs.iter().filter(|h| h.len() >= 8) {
+            stamp_short.execute(params![b, h, now])?;
+        }
+    }
+    for (b, h) in pinned {
+        stamp.execute(params![b, h, now])?;
+    }
+    Ok(())
+}
+
+/// Deletes versions `gone`, releasing their blobs' references.
+fn drop_versions(tx: &rusqlite::Transaction<'_>, gone: &[(String, String)]) -> Result<()> {
+    for (b, h) in gone {
+        tx.execute(
+            "UPDATE blobs SET refcount = max(refcount - 1, 0) WHERE blake3 IN
+               (SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2)",
+            params![b, h],
+        )?;
+        tx.execute(
+            "DELETE FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2",
+            params![b, h],
+        )?;
+        tx.execute(
+            "DELETE FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
+            params![b, h],
+        )?;
+    }
+    Ok(())
 }
 
 fn remove_unreferenced_blobs(data_dir: &std::path::Path, blobs: &[String]) {

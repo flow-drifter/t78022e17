@@ -50,8 +50,30 @@ use crate::scheduler::{BoxFuture, Step};
 use crate::state::AppState;
 use crate::store::feed::FeedView;
 
-/// The feed retention hook (stateless: each step finds its own work).
-pub struct FeedRetention;
+/// The feed retention hook (each step finds its own work), with the stores' maintenance it runs.
+pub struct FeedRetention {
+    db: crate::db::Db,
+    /// Where raw downloads and stores are.
+    data_dir: std::path::PathBuf,
+    /// The stores it maintains when no merge or fold runs.
+    stores: super::maintain::Stores,
+}
+
+impl FeedRetention {
+    /// Over `core.db` (`db`), the files under `data_dir`, and the `stores`.
+    pub fn new(db: crate::db::Db, data_dir: std::path::PathBuf, stores: super::maintain::Stores) -> Self {
+        Self { db, data_dir, stores }
+    }
+
+    /// With core's own stores.
+    pub fn of(state: &AppState) -> Self {
+        Self::new(
+            state.db.clone(),
+            state.data_dir.clone(),
+            super::maintain::Stores::of(state),
+        )
+    }
+}
 
 /// Takes the download from the runs that no longer keep theirs (module docs): `?1` the start of
 /// `retention.raw_downloads`, `?2` the recorded run ids as a JSON array, `?3`
@@ -151,17 +173,17 @@ impl RetentionHook for FeedRetention {
         "feeds"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, Result<Step>> {
+    fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, Result<Step>> {
         Box::pin(async move {
-            let s = state.settings();
-            let now = state.clock.now();
+            let s = &cx.settings;
+            let now = cx.clock.now();
             let cut = |d: std::time::Duration| crate::util::ts(&crate::util::window_start(now, d));
             let runs_cut = cut(s.retention.feed_runs.as_duration());
             let blobs_cut = cut(s.retention.raw_downloads.as_duration());
             let blobs_previous = s.retention.raw_downloads_previous;
             let drops_cut = cut(s.retention.safety_findings.as_duration());
-            let data_dir = state.data_dir.clone();
-            let more = state
+            let data_dir = self.data_dir.clone();
+            let more = self
                 .db
                 .write(move |c| {
                     let recorded_json = serde_json::to_string(&Recorded::read(c)?.ids())?;
@@ -255,16 +277,16 @@ impl RetentionHook for FeedRetention {
             // A step that fails (a full disk, a file that cannot be read) is logged here and
             // ends the stores' part of this pass. It never ends the pass: the retention of
             // runs, downloads and blobs above is what frees disk, and goes on to its end.
-            let now = state.clock.now().as_second();
-            let stores = if state.feeds.maintain.resting(now) {
+            let now = cx.clock.now().as_second();
+            let stores = if self.stores.slot.resting(now) {
                 false
             } else {
-                match super::maintain::step(state).await {
+                match super::maintain::step(&self.stores.cx(&self.db, cx)).await {
                     Ok(more) => more,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"),
                             "a step of the feed stores' maintenance failed; the next pass tries again");
-                        state.feeds.maintain.rest(now);
+                        self.stores.slot.rest(now);
                         false
                     }
                 }

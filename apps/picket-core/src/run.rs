@@ -102,9 +102,9 @@ pub async fn start(
 /// no periodic watches, no listeners.
 ///
 /// Nothing closes the heavy lane of such a state when its work stops, as the worker does in a
-/// running core. A job queued there can hold the state (the stores' maintenance a publish past
-/// [`crate::store::maintain::MAX_DELTAS`] queues does), and the state holds the lane: a cycle
-/// that would keep the state, and the data directory's lock with it, until the process exits.
+/// running core. A job queued there can hold the state (a bundle build does), and the state holds
+/// the lane: a cycle that would keep the state, and the data directory's lock with it, until the
+/// process exits.
 /// Dropping a `Headless` closes the lane first ([`crate::scheduler::HeavyLane::close`]), on every
 /// path: a finished run, an error, a cancellation. Its queued jobs are dropped, and the state
 /// and the lock go with the last other reference.
@@ -430,13 +430,15 @@ async fn start_opened(
     state.scheduler.start(shutdown.clone());
     headless.worker_started();
     state.clock.clone().spawn(shutdown.clone());
-    state.retention.register(Arc::new(crate::logs::LogRetention));
     state
         .retention
-        .register(Arc::new(crate::metrics::MetricsRetention));
+        .register(Arc::new(crate::logs::LogRetention::of(&state)));
     state
         .retention
-        .register(Arc::new(crate::feeds::retention::FeedRetention));
+        .register(Arc::new(crate::metrics::MetricsRetention::of(&state)));
+    state
+        .retention
+        .register(Arc::new(crate::feeds::retention::FeedRetention::of(&state)));
     crate::retention::schedule(state.clone());
     crate::logs::cold_share::schedule(state.clone());
     spawn_ip_refresh(state.clone());

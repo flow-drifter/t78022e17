@@ -613,19 +613,17 @@ pub fn progress_set(c: &Connection, hour_key: &str, kind: &str, value: i64) -> r
 const PROGRESS_TABLES: [&str; 4] = ["log_progress", "retro_progress", "retro_values", "trial_pending"];
 
 /// Drops the progress rows of partition `hour`, deleted just now (retention, storage.md §4).
-pub async fn forget_hour(state: &AppState, hour: Timestamp) -> anyhow::Result<()> {
+pub async fn forget_hour(db: &crate::db::Db, hour: Timestamp) -> anyhow::Result<()> {
     let hk = hour_key(&hour);
-    state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            for t in PROGRESS_TABLES {
-                tx.execute(&format!("DELETE FROM {t} WHERE hour = ?1"), [&hk])?;
-            }
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
+    db.write(move |c| {
+        let tx = c.transaction()?;
+        for t in PROGRESS_TABLES {
+            tx.execute(&format!("DELETE FROM {t} WHERE hour = ?1"), [&hk])?;
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
 }
 
 /// Drops the progress rows of hours that ended before the retention window and have no partition
@@ -636,37 +634,39 @@ pub async fn forget_hour(state: &AppState, hour: Timestamp) -> anyhow::Result<()
 /// first batch committed before this write, is never taken (README §2 Restarts: nothing analysed
 /// twice). The file is looked for inside the write, so a progress commit (always after its file
 /// exists) can't fall between the look and the delete.
-pub async fn prune_progress(state: &AppState) -> anyhow::Result<()> {
-    let window = state.settings().retention.query_logs.as_duration();
+/// `settings` give the window, `store` the partitions.
+pub async fn prune_progress(
+    db: &crate::db::Db,
+    settings: &crate::settings::Settings,
+    store: &super::LogStore,
+) -> anyhow::Result<()> {
+    let window = settings.retention.query_logs.as_duration();
     let cutoff = crate::util::window_start(Timestamp::now(), window);
-    let store = state.logs.writer().store().clone();
-    state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            for t in PROGRESS_TABLES {
-                let hours: Vec<String> = {
-                    let mut st = tx.prepare(&format!("SELECT DISTINCT hour FROM {t}"))?;
-                    st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-                };
-                for h in hours {
-                    let gone = match super::partition::parse_hour_key(&h) {
-                        Some(hour) => {
-                            picket_api::time::saturating_add(hour, jiff::SignedDuration::from_hours(1))
-                                <= cutoff
-                                && matches!(store.path_for(&hour).try_exists(), Ok(false))
-                        }
-                        None => true,
-                    };
-                    if gone {
-                        tx.execute(&format!("DELETE FROM {t} WHERE hour = ?1"), [&h])?;
+    let store = store.clone();
+    db.write(move |c| {
+        let tx = c.transaction()?;
+        for t in PROGRESS_TABLES {
+            let hours: Vec<String> = {
+                let mut st = tx.prepare(&format!("SELECT DISTINCT hour FROM {t}"))?;
+                st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for h in hours {
+                let gone = match super::partition::parse_hour_key(&h) {
+                    Some(hour) => {
+                        picket_api::time::saturating_add(hour, jiff::SignedDuration::from_hours(1)) <= cutoff
+                            && matches!(store.path_for(&hour).try_exists(), Ok(false))
                     }
+                    None => true,
+                };
+                if gone {
+                    tx.execute(&format!("DELETE FROM {t} WHERE hour = ?1"), [&h])?;
                 }
             }
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
 }
 
 /// Starts the analysis loop.
@@ -687,7 +687,7 @@ pub fn start(state: &SharedState) {
         if let Err(e) = outbox::flush(&st).await {
             tracing::warn!(error = %format!("{e:#}"), "cannot move queued metrics");
         }
-        if let Err(e) = prune_progress(&st).await {
+        if let Err(e) = prune_progress(&st.db, &st.settings(), st.logs.writer().store()).await {
             tracing::warn!(error = %format!("{e:#}"), "cannot prune log progress");
         }
         // A turn that left work ready (a partition with more records, or more pending hours than

@@ -302,17 +302,42 @@ fn unregistered(c: &rusqlite::Connection, candidate: &[String]) -> rusqlite::Res
 }
 
 /// The retention hook for edge releases (module docs).
-pub struct ReleaseRetention;
+pub struct ReleaseRetention {
+    db: crate::db::Db,
+    /// Where the release files are.
+    data_dir: std::path::PathBuf,
+    releases: std::sync::Arc<Releases>,
+}
+
+impl ReleaseRetention {
+    /// Over `core.db` (`db`), the release files under `data_dir`, and the `releases` registered.
+    pub fn new(db: crate::db::Db, data_dir: std::path::PathBuf, releases: std::sync::Arc<Releases>) -> Self {
+        Self {
+            db,
+            data_dir,
+            releases,
+        }
+    }
+
+    /// With core's own releases.
+    pub fn of(state: &crate::state::AppState) -> Self {
+        Self::new(
+            state.db.clone(),
+            state.data_dir.clone(),
+            std::sync::Arc::clone(&state.edges.releases),
+        )
+    }
+}
 
 impl RetentionHook for ReleaseRetention {
     fn name(&self) -> &str {
         "edge_releases"
     }
 
-    fn step<'a>(&'a self, state: &'a AppState) -> BoxFuture<'a, anyhow::Result<Step>> {
+    fn step<'a>(&'a self, _cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
             // A registration running now goes first; this run leaves releases alone.
-            let Ok(registered) = state.edges.releases.registered.try_lock() else {
+            let Ok(registered) = self.releases.registered.try_lock() else {
                 return Ok(Step::Done);
             };
             let Some(current) = registered.clone() else {
@@ -322,8 +347,8 @@ impl RetentionHook for ReleaseRetention {
             let keep = jiff::SignedDuration::try_from(OTHER_VERSION_KEEP)
                 .unwrap_or(jiff::SignedDuration::from_hours(72));
             let (cutoff, now) = (crate::util::ts(&(now - keep)), crate::util::ts(&now));
-            let data_dir = state.data_dir.clone();
-            let more = state
+            let data_dir = self.data_dir.clone();
+            let more = self
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;

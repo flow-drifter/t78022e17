@@ -159,7 +159,7 @@ async fn evidence_of(s: &Setup, alert_id: i64) -> Value {
 }
 
 async fn run_hook<H: RetentionHook>(s: &Setup, hook: &H) {
-    while hook.step(&s.c.state).await.unwrap() == Step::More {}
+    while hook.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == Step::More {}
 }
 
 /// Inserts a live lookup verdict for `provider` and publishes a new verdict-set head, returning
@@ -981,9 +981,9 @@ async fn failed_revert_keeps_open_after_degraded_classifies_mixed_state_and_pins
         .unwrap();
 
     // Run all three retention hooks while aid1 is still open (pinning T1).
-    run_hook(&s, &EdgesRetention::default()).await;
-    run_hook(&s, &BundleRetention).await;
-    run_hook(&s, &verdict_sets::SetRetention).await;
+    run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
+    run_hook(&s, &BundleRetention::of(&s.c.state)).await;
+    run_hook(&s, &verdict_sets::SetRetention::of(&s.c.state)).await;
 
     let t1_present: (i64, i64, i64, i64, i64) = {
         let (mo, co, bh, ah, vh) = (
@@ -2044,8 +2044,8 @@ async fn open_window_past_log_retention_stays_pinned_and_accepts_fresh_queries()
         .await
         .unwrap();
 
-    run_hook(&s, &EdgesRetention::default()).await;
-    run_hook(&s, &BundleRetention).await;
+    run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
+    run_hook(&s, &BundleRetention::of(&s.c.state)).await;
 
     // Open window and T1's revisions must still exist!
     let w = window_row(&s, aid_open).await;
@@ -3059,8 +3059,8 @@ async fn after_degraded_failed_before_publish_stays_open_pins_leftovers_and_pass
         })
         .await
         .unwrap();
-    run_hook(&s, &EdgesRetention::default()).await;
-    run_hook(&s, &BundleRetention).await;
+    run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
+    run_hook(&s, &BundleRetention::of(&s.c.state)).await;
 
     let t1_present: (i64, i64, i64) = {
         let (mo, co, bh) = (obj_t1.clone(), cfg_t1.clone(), b1_t1.clone());
@@ -5813,7 +5813,7 @@ async fn reclassify_unavailable_leftover_head_exact_count_and_stale_open_timeout
     );
     assert!(pinned.manifests.contains(&obj_t2));
 
-    run_hook(&s, &EdgesRetention::default()).await;
+    run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
     let remaining: Vec<String> = s
         .c
         .state
@@ -6076,7 +6076,7 @@ async fn pre_boundary_query_bounds_and_bounded_partition_scan_pagination() {
         })
         .await
         .unwrap();
-    run_hook(&s, &EdgesRetention::default()).await;
+    run_hook(&s, &EdgesRetention::of(&s.c.state)).await;
     let stale_left: i64 = s
         .c
         .state

@@ -1320,8 +1320,8 @@ async fn retention_collects_old_versions_and_tombstones() {
         .await
         .unwrap();
     let blobs_before: i64 = q(&s.c, "SELECT count(*) FROM blobs WHERE kind = 'verdict_set'").await;
-    let hook = picket_core::lookups::verdict_sets::SetRetention;
-    while hook.step(&s.c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let hook = picket_core::lookups::verdict_sets::SetRetention::of(&s.c.state);
+    while hook.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     let left: Vec<String> =
         s.c.state
             .db
@@ -1344,8 +1344,8 @@ async fn retention_collects_old_versions_and_tombstones() {
         VerdictKind::Block
     );
     // Verdict retention: the tombstone goes, the live Block stays.
-    let vr = picket_core::lookups::VerdictRetention;
-    while vr.step(&s.c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let vr = picket_core::lookups::VerdictRetention::of(&s.c.state);
+    while vr.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     assert_eq!(
         q::<i64>(
             &s.c,
@@ -2205,8 +2205,8 @@ async fn verdict_set_change_numbers_survive_retention() {
         .await
         .unwrap();
     let published: i64 = q(&s.c, "SELECT published_seq FROM verdict_set_state").await;
-    let vr = picket_core::lookups::VerdictRetention;
-    while vr.step(&s.c.state).await.unwrap() == picket_core::scheduler::Step::More {}
+    let vr = picket_core::lookups::VerdictRetention::of(&s.c.state);
+    while vr.step(&picket_core::retention::RetentionCx::of(&s.c.state)).await.unwrap() == picket_core::scheduler::Step::More {}
     assert_eq!(
         q::<i64>(
             &s.c,
@@ -3603,8 +3603,8 @@ async fn retention_keeps_the_rows_of_a_generation_it_has_not_reloaded() {
         .await
         .unwrap();
     assert_eq!(s.generation("q9"), old, "the snapshot is the old generation");
-    picket_core::lookups::VerdictRetention
-        .step(&s.c.state)
+    picket_core::lookups::VerdictRetention::of(&s.c.state)
+        .step(&picket_core::retention::RetentionCx::of(&s.c.state))
         .await
         .unwrap();
     assert_eq!(

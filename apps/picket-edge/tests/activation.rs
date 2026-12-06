@@ -6594,6 +6594,7 @@ fn an_edge_at_60_percent_of_its_overlay_budget_plans_a_routine_delta_as_normal()
         cold_ok: false,
         outside: 0,
         waitable: 0,
+        pinned: &std::collections::HashMap::new(),
         leftover: false,
         step_by_step: false,
         split_staged: false,
