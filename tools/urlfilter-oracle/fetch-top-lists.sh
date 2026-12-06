@@ -768,13 +768,20 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 }
 
 reclaim_interrupted_recovery_staging_locked() {
-	for rirs_cand in "./$SNAPSHOTS_DIR"/.staging.recover.*; do
+	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" '.staging.recover.*'; then
+		err "could not list ./$SNAPSHOTS_DIR"
+		return 1
+	fi
+	while IFS= read -r rirs_name || [ -n "$rirs_name" ]; do
+		[ -n "$rirs_name" ] || continue
+		rirs_cand="./$SNAPSHOTS_DIR/$rirs_name"
 		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
-		rirs_name="${rirs_cand#"./$SNAPSHOTS_DIR"/}"
 		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
-			remove_tree "./$SNAPSHOTS_DIR/$rirs_name"
+			remove_tree "$rirs_cand"
 		fi
-	done
+	done <<-EOF
+		$listed_entries
+	EOF
 }
 
 # Recovers an interrupted repair where `./current` dangles at `snapshots/<id>` while a verified
@@ -793,36 +800,62 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 	rdcl_dest="./$SNAPSHOTS_DIR/$rdcl_target_id"
 	[ ! -e "$rdcl_dest" ] && [ ! -L "$rdcl_dest" ] || return 0
 
-	for rdcl_cand in "./$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
+	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" ".hold.$rdcl_target_id.*"; then
+		err "could not list $rdcl_display"
+		return 1
+	fi
+	rdcl_hold_entries="$listed_entries"
+	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
+		[ -n "$rdcl_name" ] || continue
+		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
-		is_safe_managed_name "${rdcl_cand#"./$SNAPSHOTS_DIR"/}" || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
-			reclaim_interrupted_recovery_staging_locked
+			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
 		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
 			return 1
 		fi
-	done
-	for rdcl_cand in "./$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "./$SNAPSHOTS_DIR/.replacing".*; do
+	done <<-EOF
+		$rdcl_hold_entries
+	EOF
+	if ! list_safe_dir_entries "./$SNAPSHOTS_DIR" '.replacing.*'; then
+		err "could not list $rdcl_display"
+		return 1
+	fi
+	rdcl_rep_exact=""; rdcl_rep_other=""
+	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
+		[ -n "$rdcl_name" ] || continue
+		case "$rdcl_name" in
+		".replacing.$rdcl_target_id."*) rdcl_rep_exact="${rdcl_rep_exact}${rdcl_name}${nl}" ;;
+		*) rdcl_rep_other="${rdcl_rep_other}${rdcl_name}${nl}" ;;
+		esac
+	done <<-EOF
+		$listed_entries
+	EOF
+	rdcl_rep_entries="${rdcl_rep_exact}${rdcl_rep_other}"
+	while IFS= read -r rdcl_name || [ -n "$rdcl_name" ]; do
+		[ -n "$rdcl_name" ] || continue
+		rdcl_cand="./$SNAPSHOTS_DIR/$rdcl_name"
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
-		is_safe_managed_name "${rdcl_cand#"./$SNAPSHOTS_DIR"/}" || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
-			reclaim_interrupted_recovery_staging_locked
+			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
 		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
 			return 1
 		fi
-	done
+	done <<-EOF
+		$rdcl_rep_entries
+	EOF
 	check_root_snapshots_coherent "$rdcl_display"
 }
 
@@ -911,20 +944,46 @@ explicit_missing_snapshot_id() { # manifest-arg snapshots-lock-dir
 capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg
 	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"
 	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
-		for fbi_cand in "$fbi_snaps_dir/.hold.$fbi_target_id".*; do
+		if ! list_safe_dir_entries "$fbi_snaps_dir" ".hold.$fbi_target_id.*"; then
+			err "could not list $fbi_snaps_dir"
+			return 1
+		fi
+		fbi_hold_entries="$listed_entries"
+		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+			[ -n "$fbi_name" ] || continue
+			fbi_cand="$fbi_snaps_dir/$fbi_name"
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
-			is_safe_managed_name "${fbi_cand#"$fbi_snaps_dir"/}" || continue
 			if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
 				return 0
 			fi
-		done
-		for fbi_cand in "$fbi_snaps_dir/.replacing.$fbi_target_id".* "$fbi_snaps_dir/.replacing".*; do
+		done <<-EOF
+			$fbi_hold_entries
+		EOF
+		if ! list_safe_dir_entries "$fbi_snaps_dir" '.replacing.*'; then
+			err "could not list $fbi_snaps_dir"
+			return 1
+		fi
+		fbi_rep_exact=""; fbi_rep_other=""
+		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+			[ -n "$fbi_name" ] || continue
+			case "$fbi_name" in
+			".replacing.$fbi_target_id."*) fbi_rep_exact="${fbi_rep_exact}${fbi_name}${nl}" ;;
+			*) fbi_rep_other="${fbi_rep_other}${fbi_name}${nl}" ;;
+			esac
+		done <<-EOF
+			$listed_entries
+		EOF
+		fbi_rep_entries="${fbi_rep_exact}${fbi_rep_other}"
+		while IFS= read -r fbi_name || [ -n "$fbi_name" ]; do
+			[ -n "$fbi_name" ] || continue
+			fbi_cand="$fbi_snaps_dir/$fbi_name"
 			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
-			is_safe_managed_name "${fbi_cand#"$fbi_snaps_dir"/}" || continue
 			if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" "$fbi_display" 2>/dev/null; then
 				return 0
 			fi
-		done
+		done <<-EOF
+			$fbi_rep_entries
+		EOF
 	fi
 	err "manifest is missing or not a regular file: $fbi_display"
 	return 1
@@ -987,26 +1046,64 @@ is_prune_candidate_name() { # basename
 	esac
 }
 
+# Enumerates intact direct children of `dir` whose basenames contain no control bytes
+# (newlines, tabs, carriage returns) and match `name-glob`. Requires `find -P` to verify `dir`
+# is a real directory and complete `opendir`/`readdir` with exit status 0 so denied `readdir`
+# never silently appears as an empty directory. Sets `listed_entries` (newline-separated basenames).
+list_safe_dir_entries() { # dir name-glob
+	lsde_dir="$1"; lsde_glob="$2"
+	listed_entries=""
+	[ -x "$lsde_dir" ] || return 1
+	lsde_rc=0
+	lsde_found=$(find -P "$lsde_dir" -maxdepth 1 \
+		'(' -path "$lsde_dir" -type d -exec printf 'dir\n' ';' ')' -o \
+		'(' ! -path "$lsde_dir" \
+			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
+			-name "$lsde_glob" \
+			-exec printf 'ent\t%s\n' {} + ')' 2>/dev/null) || lsde_rc=$?
+	[ "$lsde_rc" -eq 0 ] || return 1
+	lsde_saw_dir=0
+	lsde_prefix="$lsde_dir/"
+	[ "$lsde_dir" = "/" ] && lsde_prefix="/"
+	while IFS= read -r lsde_line || [ -n "$lsde_line" ]; do
+		[ -n "$lsde_line" ] || continue
+		if [ "$lsde_line" = "dir" ]; then
+			lsde_saw_dir=1
+			continue
+		fi
+		case "$lsde_line" in
+		"ent${tab}"*)
+			lsde_path="${lsde_line#*"$tab"}"
+			lsde_name="${lsde_path#"$lsde_prefix"}"
+			is_safe_managed_name "$lsde_name" || continue
+			listed_entries="${listed_entries}${lsde_name}${nl}"
+			;;
+		*) return 1 ;;
+		esac
+	done <<-EOF
+		$lsde_found
+	EOF
+	[ "$lsde_saw_dir" -eq 1 ]
+}
+
 # Enumerates intact direct prune-candidate entries under `snaps-dir` without splitting basenames
 # on newlines or tabs, ordered newest-to-oldest by mtime (nanosecond UTC ISO timestamp, tie-broken
-# lexicographically by basename). Non-managed entries and arbitrary names containing control bytes
-# are skipped before stat/sort so nested caches and arbitrary children stay untouched.
-# Sets `enumerated_entries` (newline-separated intact managed basenames).
+# lexicographically by basename). Requires `opendir`/`readdir` to succeed under lock and skips
+# non-managed entries and arbitrary control-byte names before stat/sort so nested caches stay
+# untouched while denied `readdir` fails closed. Sets `enumerated_entries`.
 enumerate_managed_snapshot_entries() { # snaps-dir
 	emse_snaps="$1"
 	enumerated_entries=""
 	emse_rows=""
-	for emse_path in "$emse_snaps"/* "$emse_snaps"/.[!.]* "$emse_snaps"/..?*; do
-		[ -e "$emse_path" ] || [ -L "$emse_path" ] || continue
-		emse_name="${emse_path#"$emse_snaps"/}"
+	if ! list_safe_dir_entries "$emse_snaps" '*'; then
+		err "could not list $emse_snaps"
+		return 1
+	fi
+	while IFS= read -r emse_name || [ -n "$emse_name" ]; do
+		[ -n "$emse_name" ] || continue
 		is_prune_candidate_name "$emse_name" || continue
-		emse_mtime=""
-		if ! emse_mtime=$(TZ=UTC0 stat -c '%y' -- "$emse_path" 2>/dev/null); then
-			if [ ! -e "$emse_path" ] && [ ! -L "$emse_path" ]; then
-				continue
-			fi
-			emse_mtime=""
-		fi
+		emse_path="$emse_snaps/$emse_name"
+		emse_mtime=$(TZ=UTC0 stat -c '%y' -- "$emse_path" 2>/dev/null) || emse_mtime=""
 		case "$emse_mtime" in
 		*" "*" "*) emse_mtime="${emse_mtime% *}" ;;
 		*) ;;
@@ -1020,7 +1117,9 @@ enumerate_managed_snapshot_entries() { # snaps-dir
 		*) emse_mtime="${emse_mtime}.000000000" ;;
 		esac
 		emse_rows="${emse_rows}${emse_mtime}${tab}${emse_name}${nl}"
-	done
+	done <<-EOF
+		$listed_entries
+	EOF
 	[ -n "$emse_rows" ] || return 0
 	emse_sorted=$(printf '%s' "$emse_rows" | sort -t "$tab" -k1,1r -k2,2) || {
 		err "could not sort snapshot entries in $emse_snaps"
@@ -1036,8 +1135,9 @@ enumerate_managed_snapshot_entries() { # snaps-dir
 }
 
 # Returns 0 iff `name` inside `snaps` is a protocol-created `.staging.recover.XXXXXX` scratch
-# directory containing only regular non-symlink snapshot files (or empty from an immediate crash).
-# Never matches ordinary fetch `.staging.XXXXXX` or caller-owned paths with unexpected entries.
+# directory containing only regular non-symlink snapshot files (or empty from an immediate crash),
+# 1 if proved non-owned, or 2 on operational/permission/enumeration errors. Uses `find -P` so a
+# denied `readdir` (including mode changes after readability checks) never masquerades as empty.
 is_owned_recovery_staging_dir() { # snaps-dir basename
 	iors_snaps="$1"; iors_name="$2"
 	is_safe_managed_name "$iors_name" || return 1
@@ -1047,15 +1147,38 @@ is_owned_recovery_staging_dir() { # snaps-dir basename
 	esac
 	[ "$iors_name" != "${recovery_staging_name:-}" ] || return 1
 	iors_dir="$iors_snaps/$iors_name"
-	[ -d "$iors_dir" ] && [ ! -L "$iors_dir" ] && [ -r "$iors_dir" ] && [ -x "$iors_dir" ] || return 1
-	for iors_path in "$iors_dir"/* "$iors_dir"/.[!.]* "$iors_dir"/..?*; do
-		[ -e "$iors_path" ] || [ -L "$iors_path" ] || continue
-		iors_item="${iors_path#"$iors_dir"/}"
-		if [ "$iors_item" != "$MANIFEST_NAME" ] && ! is_expected_name "$iors_item"; then
-			return 1
+	is_real_dir "$iors_dir" || return 1
+	[ -r "$iors_dir" ] && [ -x "$iors_dir" ] || return 2
+	iors_rc=0
+	iors_out=$(find -P "$iors_dir" -maxdepth 1 \
+		'(' -path "$iors_dir" -type d -exec printf 'dir\n' ';' ')' -o \
+		'(' ! -path "$iors_dir" -type f \
+			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
+			-exec printf 'file\t%s\n' {} + ')' -o \
+		-exec printf 'bad\n' ';' 2>/dev/null) || iors_rc=$?
+	[ "$iors_rc" -eq 0 ] || return 2
+	iors_saw_dir=0
+	while IFS= read -r iors_line || [ -n "$iors_line" ]; do
+		[ -n "$iors_line" ] || continue
+		if [ "$iors_line" = "dir" ]; then
+			iors_saw_dir=1
+			continue
 		fi
-		[ -f "$iors_path" ] && [ ! -L "$iors_path" ] || return 1
-	done
+		case "$iors_line" in
+		"file${tab}"*)
+			iors_path="${iors_line#*"$tab"}"
+			iors_item="${iors_path#"$iors_dir"/}"
+			if [ "$iors_item" != "$MANIFEST_NAME" ] && ! is_expected_name "$iors_item"; then
+				return 1
+			fi
+			[ -f "$iors_path" ] && [ ! -L "$iors_path" ] || return 2
+			;;
+		*) return 1 ;;
+		esac
+	done <<-EOF
+		$iors_out
+	EOF
+	[ "$iors_saw_dir" -eq 1 ] && [ -x "$iors_dir" ] || return 2
 	return 0
 }
 
@@ -1230,18 +1353,25 @@ prune_snapshots_locked() { # current-id display-snaps
 	psl_current_id="$1"; psl_display="$2"
 	check_root_snapshots_coherent "$psl_display" || return 1
 
-	for psl_tmp in ./.current.new.*; do
-		[ -e "$psl_tmp" ] || [ -L "$psl_tmp" ] || continue
-		is_safe_managed_name "${psl_tmp#./}" || continue
-		remove_tree "$psl_tmp"
-	done
+	if ! list_safe_dir_entries "." '.current.new.*'; then
+		err "could not list cache root for $psl_display"
+		return 1
+	fi
+	while IFS= read -r psl_tmp || [ -n "$psl_tmp" ]; do
+		[ -n "$psl_tmp" ] || continue
+		remove_tree "./$psl_tmp"
+	done <<-EOF
+		$listed_entries
+	EOF
 
 	psl_snaps="./$SNAPSHOTS_DIR"
 	psl_kept_holds=" "; psl_kept_backups=" "
 	psl_full_backup_ids=" "; psl_full_backup_names="$nl"
 	psl_uncertain_names="$nl"; psl_removed_names="$nl"
+	psl_rank_preserved_names="$nl"
 	psl_live_verified_ids=" $psl_current_id "
 	psl_live_checked_ids=" $psl_current_id "
+	psl_seen_ranked_ids=" $psl_current_id "
 	psl_classified=""
 	enumerate_managed_snapshot_entries "$psl_snaps" || return 1
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
@@ -1253,19 +1383,52 @@ prune_snapshots_locked() { # current-id display-snaps
 			psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
 			continue
 		fi
+		if [ "$entry_kind" = "live" ]; then
+			psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+			continue
+		fi
+		if [ "$entry_kind" = "hold" ]; then
+			if ! has_word "$psl_seen_ranked_ids" "$entry_id" &&
+				is_live_verified_snapshot_cached "$psl_snaps" "$entry_id" &&
+				is_real_dir "$psl_snaps/$psl_name"; then
+				psl_vd_rc=0
+				( verify_dir "$psl_snaps/$psl_name" "$entry_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
+				if [ "$psl_vd_rc" -eq 0 ] || [ "$psl_vd_rc" -eq 2 ]; then
+					psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+					psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+					if [ "$psl_vd_rc" -eq 2 ]; then
+						psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
+					fi
+				fi
+			fi
+			continue
+		fi
 		[ "$entry_kind" = "$KIND_REPLACING" ] || continue
-		if is_live_verified_snapshot_cached "$psl_snaps" "$entry_id" ||
-			has_word "$psl_full_backup_ids" "$entry_id"; then
+		psl_is_live=0
+		if is_live_verified_snapshot_cached "$psl_snaps" "$entry_id"; then
+			psl_is_live=1
+		fi
+		if [ "$psl_is_live" -eq 1 ]; then
+			if has_word "$psl_seen_ranked_ids" "$entry_id"; then
+				continue
+			fi
+		elif has_word "$psl_full_backup_ids" "$entry_id"; then
 			continue
 		fi
 		if is_real_dir "$psl_snaps/$psl_name/old"; then
 			psl_vd_rc=0
 			( verify_dir "$psl_snaps/$psl_name/old" "$entry_id" ) >/dev/null 2>&1 || psl_vd_rc=$?
 			if [ "$psl_vd_rc" -eq 0 ]; then
-				psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
-				psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
+				psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+				psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
+				if [ "$psl_is_live" -eq 0 ]; then
+					psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
+					psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
+				fi
 			elif [ "$psl_vd_rc" -eq 2 ]; then
 				psl_uncertain_names="${psl_uncertain_names}${psl_name}${nl}"
+				psl_rank_preserved_names="${psl_rank_preserved_names}${psl_name}${nl}"
+				psl_seen_ranked_ids="${psl_seen_ranked_ids}${entry_id} "
 			fi
 		fi
 	done <<-EOF
@@ -1287,9 +1450,9 @@ prune_snapshots_locked() { # current-id display-snaps
 		[ -n "$psl_rec" ] || continue
 		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
 		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
-		# A verified sibling can replace a backup whose manifest identified it but
-		# whose lists could not be read. Keep that ID's place in modification order.
-		if has_line "$psl_removed_names" "$psl_name" && ! has_line "$psl_uncertain_names" "$psl_name"; then
+		# A verified sibling (live or full backup) can replace a newer complete or
+		# unreadable backup/hold for the same ID. Keep that ID's logical rank.
+		if has_line "$psl_removed_names" "$psl_name" && ! has_line "$psl_rank_preserved_names" "$psl_name"; then
 			continue
 		fi
 		if [ "$psl_kind" = "$KIND_UNCERTAIN" ]; then
@@ -1302,6 +1465,8 @@ prune_snapshots_locked() { # current-id display-snaps
 		elif [ "$psl_kept_count" -lt "$keep" ]; then
 			psl_kept_ids="${psl_kept_ids}${psl_id} "
 			psl_kept_count=$((psl_kept_count + 1))
+		elif has_line "$psl_removed_names" "$psl_name"; then
+			continue
 		elif has_line "$psl_uncertain_names" "$psl_name" || [ "$psl_uncertain_slot" -eq 1 ]; then
 			continue
 		else

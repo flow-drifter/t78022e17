@@ -8597,4 +8597,505 @@ mod manifest_tests {
             assert_delimiter_children_intact(&rig, shell_bin, &fixture);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn denied_readdir_fails_closed_for_recovery_staging_and_outer_pruning() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = ShellRig::new("denied-readdir");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+
+        let race_find_bin = rig.tmp.path().join("race-find-bin");
+        std::fs::create_dir_all(&race_find_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), race_find_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &race_find_bin.join("find"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    */.staging.recover.race01)\n",
+                "      if [ ! -f \"$RACE_FIRED\" ]; then\n",
+                "        : > \"$RACE_FIRED\"\n",
+                "        /usr/bin/chmod 0100 \"$RACE_DIR\"\n",
+                "      fi\n",
+                "      ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/find \"$@\"\n",
+            ),
+        );
+
+        let deny_snaps_bin = rig.tmp.path().join("deny-snaps-bin");
+        std::fs::create_dir_all(&deny_snaps_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), deny_snaps_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &deny_snaps_bin.join("find"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$a\" = \"./snapshots\" ] && [ ! -f \"$SNAPS_DENIED\" ]; then\n",
+                "    : > \"$SNAPS_DENIED\"\n",
+                "    /usr/bin/chmod 0300 \"$TARGET_SNAPS\"\n",
+                "  fi\n",
+                "done\n",
+                "exec /usr/bin/find \"$@\"\n",
+            ),
+        );
+
+        // Verify kernel enforces permissions for this UID (skip mode-denied assertions only if root).
+        let probe_dir = rig.tmp.path().join("perm-probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        std::fs::set_permissions(&probe_dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let _probe_guard = ModeGuard(vec![probe_dir.clone()]);
+        if std::fs::read_dir(&probe_dir).is_ok() {
+            return;
+        }
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            // 1) Mode change on `.staging.recover.race01` to 0100 AFTER preliminary `[ -r ] && [ -x ]`
+            //    check, plus pre-existing 000/100/300/400 staging dirs: none may be mistaken for
+            //    empty owned recovery scratch or deleted, while genuine owned scratch & debris are.
+            let c_stg = rig.tmp.path().join(format!("stg-{label}"));
+            let snaps_stg = c_stg.join("snapshots");
+            for m in &manifests[0..2] {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c_stg,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+            }
+            let race_dir = snaps_stg.join(".staging.recover.race01");
+            std::fs::create_dir_all(&race_dir).unwrap();
+            std::fs::copy(&manifests[0], race_dir.join(MANIFEST_NAME)).unwrap();
+            std::fs::write(race_dir.join("keep.txt"), b"do-not-delete\n").unwrap();
+
+            let mut guarded = vec![race_dir.clone()];
+            let static_modes = [
+                (".staging.recover.mod000", 0o000u32, "keep.txt"),
+                (".staging.recover.mod100", 0o100u32, "keep.txt"),
+                (".staging.recover.mod300", 0o300u32, "keep.txt"),
+                (".staging.recover.mod400", 0o400u32, "easylist.txt"),
+            ];
+            for (name, mode, file) in static_modes {
+                let d = snaps_stg.join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join(file), b"do-not-delete\n").unwrap();
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+                guarded.push(d);
+            }
+            let _stg_guard = ModeGuard(guarded);
+
+            let own_empty = snaps_stg.join(".staging.recover.own001");
+            std::fs::create_dir_all(&own_empty).unwrap();
+            let corrupt_rep = snaps_stg.join(format!(".replacing.{}.corrupt", ids[0]));
+            std::fs::create_dir_all(corrupt_rep.join("old")).unwrap();
+            std::fs::write(corrupt_rep.join("old").join(MANIFEST_NAME), b"corrupt\n").unwrap();
+
+            let fired = rig.tmp.path().join(format!("race-fired-{label}"));
+            let out_stg = rig.run_with_shell(
+                shell_bin,
+                &c_stg,
+                Some(&race_find_bin),
+                &[
+                    ("RACE_FIRED", fired.to_str().unwrap()),
+                    ("RACE_DIR", race_dir.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[1].to_str().unwrap()],
+            );
+            assert!(
+                out_stg.status.success(),
+                "[{label}] staging race publish failed: {}",
+                String::from_utf8_lossy(&out_stg.stderr)
+            );
+            assert!(fired.exists(), "[{label}] post-precheck chmod hook did not fire");
+            assert!(
+                !own_empty.exists(),
+                "[{label}] genuine empty recovery staging not reclaimed"
+            );
+            assert!(
+                !corrupt_rep.exists(),
+                "[{label}] genuine corrupt debris not pruned"
+            );
+
+            std::fs::set_permissions(&race_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(race_dir.join("keep.txt")).unwrap(),
+                "do-not-delete\n",
+                "[{label}] race-denied .staging.recover.race01 caller file was deleted"
+            );
+            for (name, _, file) in static_modes {
+                let d = snaps_stg.join(name);
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(d.join(file)).unwrap(),
+                    "do-not-delete\n",
+                    "[{label}] restricted {name} caller file was modified or deleted"
+                );
+            }
+
+            // 2) Outer `snapshots/` becoming write/search-only (0300, denied readdir) under lock
+            //    before pruning must fail closed rather than falsely claiming completed pruning.
+            let c_out = rig.tmp.path().join(format!("outer-deny-{label}"));
+            let snaps_out = c_out.join("snapshots");
+            for (idx, m) in manifests[0..3].iter().enumerate() {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c_out,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+                set_mtime(&snaps_out.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+            }
+            let _out_guard = ModeGuard(vec![snaps_out.clone()]);
+            let denied = rig.tmp.path().join(format!("snaps-denied-{label}"));
+            let out_fail = rig.run_with_shell(
+                shell_bin,
+                &c_out,
+                Some(&deny_snaps_bin),
+                &[
+                    ("SNAPS_DENIED", denied.to_str().unwrap()),
+                    ("TARGET_SNAPS", snaps_out.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                denied.exists(),
+                "[{label}] outer snaps chmod 0300 hook did not fire"
+            );
+            assert!(
+                !out_fail.status.success(),
+                "[{label}] publish falsely claimed completed pruning when snapshots/ readdir was denied"
+            );
+            assert!(
+                String::from_utf8_lossy(&out_fail.stderr).contains("could not list"),
+                "[{label}] unexpected stderr on denied outer readdir: {}",
+                String::from_utf8_lossy(&out_fail.stderr)
+            );
+            std::fs::set_permissions(&snaps_out, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for id in &ids[0..4] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_out.join(id)),
+                    Ok(Some(id.clone())),
+                    "[{label}] snapshot {id} damaged after failed prune"
+                );
+            }
+            // Retry once readable: succeeds cleanly and expires oldest A while keeping B, C, D.
+            let retry = rig.run_with_shell(
+                shell_bin,
+                &c_out,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                retry.status.success(),
+                "[{label}] retry publish after restoring snapshots/ permissions failed: {}",
+                String::from_utf8_lossy(&retry.stderr)
+            );
+            assert!(
+                !snaps_out.join(&ids[0]).exists(),
+                "[{label}] oldest A should expire on retry"
+            );
+            for id in &ids[1..4] {
+                assert_eq!(verify_snapshot_checked(&snaps_out.join(id)), Ok(Some(id.clone())));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_ordered_live_a_rank_cache(
+        rig: &ShellRig,
+        shell_bin: &str,
+        cache: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+        damage_newer_list: bool,
+    ) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+        let snaps = cache.join("snapshots");
+        for m in &manifests[0..3] {
+            let out = rig.run_with_shell(
+                shell_bin,
+                cache,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", m.to_str().unwrap()],
+            );
+            assert!(
+                out.status.success(),
+                "[{shell_bin}] seed failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let newer_backup = snaps.join(format!(".replacing.{}.newer", ids[0]));
+        let _ = write_fixture_files(&newer_backup.join("old"), "s1");
+        std::fs::copy(&manifests[0], newer_backup.join("old").join(MANIFEST_NAME)).unwrap();
+        if damage_newer_list {
+            std::fs::write(newer_backup.join("old").join("easylist.txt"), b"damaged\n").unwrap();
+        }
+
+        let nested = snaps.join("nested_cache\n0123456789abcdef");
+        let n_out = rig.run_with_shell(
+            shell_bin,
+            &nested,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            n_out.status.success(),
+            "[{shell_bin}] nested seed failed: {}",
+            String::from_utf8_lossy(&n_out.stderr)
+        );
+        set_mtime_spec(&nested, "@1700000500.000000000");
+
+        let bad_rep = snaps.join(format!(".replacing.{}.corrupt", ids[0]));
+        std::fs::create_dir_all(bad_rep.join("old")).unwrap();
+        std::fs::write(bad_rep.join("old").join(MANIFEST_NAME), b"corrupt\n").unwrap();
+        let sym_rep = snaps.join(format!(".replacing.{}.sym", ids[0]));
+        std::os::unix::fs::symlink("nonexistent-target", &sym_rep).unwrap();
+        let junk_hold = snaps.join(".hold.nothex.junk");
+        std::fs::create_dir_all(&junk_hold).unwrap();
+        let own_rec = snaps.join(".staging.recover.dead02");
+        std::fs::create_dir_all(&own_rec).unwrap();
+
+        // Nanosecond order across the `.999999999` / `1.000000000` boundary:
+        // older live A < B (1ns older) < newer backup A < C.
+        set_mtime_spec(&snaps.join(&ids[0]), "@1700000000.000000042");
+        set_mtime_spec(&snaps.join(&ids[1]), "@1700000000.999999999");
+        set_mtime_spec(&newer_backup, "@1700000001.000000000");
+        set_mtime_spec(&snaps.join(&ids[2]), "@1700000001.500000000");
+
+        (newer_backup, nested, vec![bad_rep, sym_rep, junk_hold, own_rec])
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn newer_unreadable_backup_carries_rank_when_redundant_with_older_live_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = ShellRig::new("live-redundant-rank");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+        let unreadable_bin = rig.tmp.path().join("unreadable-newer-bin");
+        std::fs::create_dir_all(&unreadable_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), unreadable_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &unreadable_bin.join("sha256sum"),
+            "#!/bin/sh\ncase \"$(pwd -P)\" in */.replacing.*.newer/old) exit 1 ;; esac\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+
+        let offline_bin = rig.tmp.path().join("offline-curl-bin");
+        std::fs::create_dir_all(&offline_bin).unwrap();
+        ShellRig::write_exec(&offline_bin.join("curl"), "#!/bin/sh\nexit 1\n");
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            // 1) Witness: ordered C, newer unreadable backup A, B, older verified LIVE A.
+            //    Publishing D cleans the redundant newer backup while preserving A's logical rank
+            //    ahead of B, retaining live A, C, D, expiring B, pruning debris, and preserving
+            //    delimiter-named nested caches.
+            let c_live = rig.tmp.path().join(format!("live-witness-{label}"));
+            let snaps_live = c_live.join("snapshots");
+            let (newer_bk, nested, debris) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_live, &ids, &manifests, false);
+            let pub_d = rig.run_with_shell(
+                shell_bin,
+                &c_live,
+                Some(&unreadable_bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                pub_d.status.success(),
+                "[{label}] witness publish D failed: {}",
+                String::from_utf8_lossy(&pub_d.stderr)
+            );
+            assert!(
+                !newer_bk.exists(),
+                "[{label}] redundant newer backup A was not cleaned"
+            );
+            assert!(
+                !snaps_live.join(id_b).exists(),
+                "[{label}] older B should expire behind A"
+            );
+            for keep_id in [id_a, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_live.join(keep_id)),
+                    Ok(Some(keep_id.clone())),
+                    "[{label}] snapshot {keep_id} must be retained"
+                );
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c_live,
+                        None,
+                        &[],
+                        &["verify", snaps_live.join(keep_id).to_str().unwrap()]
+                    )
+                    .status
+                    .success(),
+                    "[{label}] shell verify failed for retained {keep_id}"
+                );
+            }
+            for junk in &debris {
+                assert!(
+                    std::fs::symlink_metadata(junk).is_err(),
+                    "[{label}] genuine debris {:?} was not pruned",
+                    junk
+                );
+            }
+            assert_eq!(
+                verify_snapshot_checked(&nested.join("current")),
+                Ok(Some(id_a.clone())),
+                "[{label}] nested delimiter cache damaged"
+            );
+
+            // 2) Same witness with real kernel EACCES (`chmod 000`) on newer backup's list file.
+            let c_perm = rig.tmp.path().join(format!("live-perm-{label}"));
+            let snaps_perm = c_perm.join("snapshots");
+            let (perm_bk, perm_nested, _) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_perm, &ids, &manifests, false);
+            let perm_list = perm_bk.join("old").join("easylist.txt");
+            std::fs::set_permissions(&perm_list, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let _list_guard = ModeGuard(vec![perm_list.clone()]);
+            if std::fs::File::open(&perm_list).is_err() {
+                let out_perm = rig.run_with_shell(
+                    shell_bin,
+                    &c_perm,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[3].to_str().unwrap()],
+                );
+                assert!(
+                    out_perm.status.success(),
+                    "[{label}] kernel-EACCES witness failed: {}",
+                    String::from_utf8_lossy(&out_perm.stderr)
+                );
+                assert!(!perm_bk.exists());
+                assert!(!snaps_perm.join(id_b).exists(), "[{label}] B should expire");
+                for keep_id in [id_a, id_c, id_d] {
+                    assert_eq!(
+                        verify_snapshot_checked(&snaps_perm.join(keep_id)),
+                        Ok(Some(keep_id.clone()))
+                    );
+                }
+                assert_eq!(
+                    verify_snapshot_checked(&perm_nested.join("current")),
+                    Ok(Some(id_a.clone()))
+                );
+            }
+
+            // 3) Control: complete backup `.replacing.<A>.complete` instead of live A, plus
+            //    offline dangling-current recovery and online retry.
+            let c_comp = rig.tmp.path().join(format!("complete-ctrl-{label}"));
+            let snaps_comp = c_comp.join("snapshots");
+            let (comp_newer, comp_nested, _) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_comp, &ids, &manifests, false);
+            let comp_older = snaps_comp.join(format!(".replacing.{id_a}.complete"));
+            std::fs::create_dir_all(&comp_older).unwrap();
+            std::fs::rename(snaps_comp.join(id_a), comp_older.join("old")).unwrap();
+            set_mtime_spec(&comp_older, "@1700000000.000000042");
+            let out_comp = rig.run_with_shell(
+                shell_bin,
+                &c_comp,
+                Some(&unreadable_bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                out_comp.status.success(),
+                "[{label}] complete-backup control failed: {}",
+                String::from_utf8_lossy(&out_comp.stderr)
+            );
+            assert!(!comp_newer.exists());
+            assert!(
+                !snaps_comp.join(id_b).exists(),
+                "[{label}] B should expire behind A"
+            );
+            assert_eq!(
+                verify_snapshot_checked(&comp_older.join("old")),
+                Ok(Some(id_a.clone()))
+            );
+            assert_eq!(
+                verify_snapshot_checked(&comp_nested.join("current")),
+                Ok(Some(id_a.clone()))
+            );
+            let cur_comp = c_comp.join("current");
+            std::fs::remove_file(&cur_comp).unwrap();
+            std::os::unix::fs::symlink(format!("snapshots/{id_a}"), &cur_comp).unwrap();
+            let rec_off = rig.run_with_shell(
+                shell_bin,
+                &c_comp,
+                Some(&offline_bin),
+                &[],
+                &["reproduce", cur_comp.join(MANIFEST_NAME).to_str().unwrap()],
+            );
+            assert!(
+                !rec_off.status.success(),
+                "[{label}] offline curl should fail after promote"
+            );
+            assert_eq!(verify_snapshot_checked(&cur_comp), Ok(Some(id_a.clone())));
+            assert!(!comp_older.exists());
+            let rec_retry = rig.run_with_shell(
+                shell_bin,
+                &c_comp,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", cur_comp.join(MANIFEST_NAME).to_str().unwrap()],
+            );
+            assert!(
+                rec_retry.status.success(),
+                "[{label}] online retry after recovery failed: {}",
+                String::from_utf8_lossy(&rec_retry.stderr)
+            );
+            assert_eq!(verify_snapshot_checked(&cur_comp), Ok(Some(id_a.clone())));
+
+            // 4) Control: confirmed-damaged (readable) newer partial backup A with older live A
+            //    does NOT preserve A's rank ahead of B; D, C, B survive and older live A expires.
+            let c_dmg = rig.tmp.path().join(format!("damaged-ctrl-{label}"));
+            let snaps_dmg = c_dmg.join("snapshots");
+            let (dmg_newer, dmg_nested, _) =
+                seed_ordered_live_a_rank_cache(&rig, shell_bin, &c_dmg, &ids, &manifests, true);
+            let out_dmg = rig.run_with_shell(
+                shell_bin,
+                &c_dmg,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                out_dmg.status.success(),
+                "[{label}] damaged-backup control failed: {}",
+                String::from_utf8_lossy(&out_dmg.stderr)
+            );
+            assert!(!dmg_newer.exists());
+            assert!(
+                !snaps_dmg.join(id_a).exists(),
+                "[{label}] older live A should expire when newer backup is proved damaged"
+            );
+            for keep_id in [id_b, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps_dmg.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+            assert_eq!(
+                verify_snapshot_checked(&dmg_nested.join("current")),
+                Ok(Some(id_a.clone()))
+            );
+        }
+    }
 }
