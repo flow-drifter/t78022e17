@@ -240,11 +240,13 @@ pub fn parse_hour_key(key: &str) -> Option<Timestamp> {
 /// The hour a partition file name stands for, if it is one.
 pub fn parse_partition_name(name: &str) -> Option<Timestamp> {
     let stem = name.strip_suffix(".db")?;
-    if stem.len() != 13 {
+    if !(13..=14).contains(&stem.len()) {
         return None;
     }
     let dt = civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", format!("{stem}:00:00")).ok()?;
-    Offset::UTC.to_timestamp(dt).ok()
+    // The first representable hour starts partway through the hour named on disk.
+    let hour = Offset::UTC.to_timestamp(dt).unwrap_or(Timestamp::MIN);
+    (hour_key(&hour) == stem).then_some(hour)
 }
 
 /// The start of `t`'s hour.
@@ -463,6 +465,29 @@ mod tests {
         assert_eq!(parse_partition_name("2026-11-13T10.db").unwrap(), hour_start(&t));
         assert!(parse_partition_name("2026-11-13T10.db-wal").is_none());
         assert!(parse_partition_name("core.db").is_none());
+    }
+
+    #[test]
+    fn signed_year_partitions_reopen_in_chronological_order() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hours = [
+            Timestamp::MIN,
+            "-001000-06-01T03:00:00Z".parse().unwrap(),
+            "-000999-06-01T03:00:00Z".parse().unwrap(),
+            "-000001-12-31T23:00:00Z".parse().unwrap(),
+            "0000-01-01T00:00:00Z".parse().unwrap(),
+        ];
+        for hour in hours.iter().rev() {
+            store.open(hour, true).unwrap().unwrap();
+            assert_eq!(parse_hour_key(&hour_key(hour)), Some(*hour));
+        }
+        let expected: Vec<_> = hours.iter().map(|t| (*t, store.path_for(t))).collect();
+        assert_eq!(store.list().unwrap(), expected);
+        for (hour, _) in expected {
+            assert!(store.open(&hour, false).unwrap().is_some());
+        }
+        assert!(parse_partition_name("-0001-12-31T23.db").is_none());
     }
 
     /// Golden (F5: partition file names and `log_progress.hour` keys; plan §5 step 1, unchanged
