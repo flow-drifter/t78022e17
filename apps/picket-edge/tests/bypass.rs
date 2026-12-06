@@ -1506,10 +1506,11 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
 /// edge.md §12: a device re-check grants again an address its IP allow lists, and the device
 /// holds, whose entry the device has lost: what an extension leaves when it takes the entry off
 /// an address another device holds and then can't write the allow that stops listing it, once
-/// the address is the device's again. It stays listed once. The device gaining a second address
-/// first is the barrier for the event re-checks: they handle events in order, so once it is
-/// listed none is left to restore the entry before the explicit re-check does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// the address is the device's again. It stays listed once. On this single-threaded runtime no
+/// other task runs between the revoke and the explicit re-check, so the entry is gone when that
+/// re-check starts, whatever the event re-checks still have queued; one of those running too
+/// waits for the same lock, and can only find the entry back.
+#[tokio::test(flavor = "current_thread")]
 async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() {
     use picket_edge::neighbours::{Change, format_mac};
     let h = helperkit::start();
@@ -1534,36 +1535,21 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     let id = v[0]["allow_id"].as_str().unwrap().to_owned();
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     let device = format_mac(&a);
-    let y: IpAddr = "127.0.0.2".parse().unwrap();
-    edge.neighbours.apply(&[Change::Upsert { ip: y, mac: a }]);
-    assert!(
-        wait_until(T, || h.has("picket4", Some("127.0.0.2"), "1.2.3.4")
-            && stored().addresses.contains(&"127.0.0.2".to_owned()))
-        .await,
-        "{:?} {:?}",
-        h.members("picket4"),
-        stored().addresses
-    );
-    let on_x: Vec<_> = picket_edge::bypass::allow_keys(&stored())
-        .into_iter()
-        .filter(|k| k.src == Some(x))
-        .collect();
-    edge.fw.revoke_allow(&device, &on_x);
-    assert!(
-        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
-        "{:?}",
-        h.members("picket4")
-    );
+    let keys = picket_edge::bypass::allow_keys(&stored());
+    assert!(edge.fw.holds_allow(&device, &keys[0]));
+    edge.fw.revoke_allow(&device, &keys);
+    assert!(!edge.fw.holds_allow(&device, &keys[0]), "the entry is taken");
     edge.bypass.recheck_device(&edge, &device).await;
     assert!(
-        h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        edge.fw.holds_allow(&device, &keys[0]),
+        "the re-check grants it again"
+    );
+    assert!(
+        wait_until(T, || h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
         "{:?}",
         h.members("picket4")
     );
-    assert_eq!(
-        stored().addresses,
-        vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()]
-    );
+    assert_eq!(stored().addresses, vec!["127.0.0.1".to_owned()]);
     e.r.shutdown().await;
 }
 

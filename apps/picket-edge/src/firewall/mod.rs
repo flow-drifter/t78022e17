@@ -455,6 +455,9 @@ impl Flight {
     }
 }
 
+/// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::note_sighting`]).
+const SIGHTING_ROOM: usize = 256;
+
 /// Ops queued while the shadow map's lock is held, so their order in the fast queue follows the
 /// map's changes (edge-firewall.md §3 "only ever extend": an older expiry never lands after a
 /// newer one), and each `ensure` the queue takes leaves its tag on the key's entry
@@ -706,7 +709,7 @@ impl FwClient {
             down_since: AtomicU64::new(0),
             full_event: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(HashMap::new()),
-            last_seen: Mutex::new(HashMap::new()),
+            last_seen: Mutex::new(HashMap::with_capacity(SIGHTING_ROOM)),
             sightings: AtomicU64::new(0),
             neighbours,
             interfaces,
@@ -1357,7 +1360,9 @@ impl FwClient {
             // The table has the address as this answer's device's: the flight keeps that owner,
             // so a move the watch missed doesn't leave the device it left as the owner the ack
             // is checked against should the address age out before it.
-            seen = Some((current, self.next_sighting()));
+            let at = self.next_sighting();
+            seen = Some((current, at));
+            self.note_sighting(src, current, at);
             // The neighbour table can learn a MAC before maintenance handles its
             // `Gained`: an unowned (seeded) entry is adopted on first discovery here
             // too, as [`Self::neighbour_event`] would, but never after a known move.
@@ -1937,7 +1942,8 @@ impl FwClient {
         self.put_sighting(g, ip, mac, at);
     }
 
-    /// Records `mac` as seen with `ip` in the observation `at`.
+    /// Records `mac` as seen with `ip` in the observation `at`, off the query path: the map
+    /// keeps [`SIGHTING_ROOM`] spare for [`Self::note_sighting`].
     fn put_sighting(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, mac: Mac, at: u64) {
         if let Some(e) = g.get_mut(&ip) {
             *e = (mac, at);
@@ -1947,6 +1953,25 @@ impl FwClient {
             self.evict_sightings(g);
         }
         g.insert(ip, (mac, at));
+        if g.capacity() - g.len() < SIGHTING_ROOM {
+            g.reserve(SIGHTING_ROOM);
+        }
+    }
+
+    /// Records on the query path that an answer saw `ip` with `mac` in the observation `at`, so
+    /// the ack of another answer's key on the same address, to another destination, finds it
+    /// ([`Self::ack_owner`]). Never over a later observation, and without allocating: a recorded
+    /// address is updated in place, and a new one takes the room the map keeps spare (none left
+    /// only after more new addresses than that between two records off the query path).
+    fn note_sighting(&self, ip: IpAddr, mac: Mac, at: u64) {
+        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = g.get_mut(&ip) {
+            if e.1 < at {
+                *e = (mac, at);
+            }
+        } else if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
+            g.insert(ip, (mac, at));
+        }
     }
 
     /// Makes room in `last_seen` at its bound: keeps the newer half of the sightings, and every
@@ -5054,7 +5079,7 @@ mod tests {
         );
         fix.notify_one();
         let out = answer.await.unwrap();
-        assert!(!out.servfail(), "{out:?}");
+        assert!(!out.servfail() && !out.late, "{out:?}");
         assert!(c.live_exp(&k).is_some());
     }
 
@@ -5242,11 +5267,12 @@ mod tests {
     }
 
     /// Two answers for one address, to two destinations, each checked against the table while
-    /// it had a different owner (a move the watch missed in between): the earlier answer's ack,
-    /// coming first, records its owner with its own observation's order, so the later answer's
-    /// ack, once the address has left the table, still finds its own observation the newer.
+    /// it had a different owner (a move the watch missed in between): once the address has left
+    /// the table, the earlier answer's ack, coming first, finds the later observation and is
+    /// refused (the helper matches addresses, so its grant would be the new owner's), and the
+    /// later answer's ack still finds its own observation the newest.
     #[tokio::test]
-    async fn an_earlier_answers_ack_does_not_outrank_a_later_answers_owner() {
+    async fn a_later_answers_observation_of_a_move_refuses_an_earlier_answers_ack() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
@@ -5277,7 +5303,10 @@ mod tests {
         pause.notify_one();
         first.await.unwrap();
         second.await.unwrap();
-        assert!(dns_granted(&c, &k1, &b), "b's answer, checked while ip was b's");
+        assert!(
+            !dns_granted(&c, &k1, &b),
+            "b's grant on the address m was seen with since"
+        );
         assert!(
             dns_granted(&c, &k2, &m),
             "m's answer, checked later while ip was m's"
