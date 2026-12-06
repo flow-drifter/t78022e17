@@ -1527,6 +1527,7 @@ impl BundleManager {
             if start.elapsed() >= self.tuning.wait_freed {
                 let still_held: Vec<Held> = parts.into_iter().filter(Held::is_held).collect();
                 let mut base = self.active_allocations(edge);
+                let _ = self.entities.allocations(&mut base);
                 let base_bytes = alloc_sum(&base);
                 for h in &still_held {
                     (h.collect)(&mut base);
@@ -1612,9 +1613,12 @@ impl BundleManager {
         alloc_sum(&all).saturating_sub(alloc_sum(base))
     }
 
-    /// Bytes of replaced parts still held past their deadline beyond the currently active bundles.
+    /// Bytes of replaced parts still held past their deadline beyond the currently active bundles
+    /// and entity cache allocations (matching [`Self::resident`] so cache-owned prefixes never
+    /// inflate reader-releasable lingering bytes).
     fn lingering_bytes(&self, edge: &Edge) -> usize {
-        let base = self.active_allocations(edge);
+        let mut base = self.active_allocations(edge);
+        let _ = self.entities.allocations(&mut base);
         self.lingering_bytes_beyond(&base)
     }
 

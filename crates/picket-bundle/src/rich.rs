@@ -1484,31 +1484,35 @@ mod tests {
         let held = RichSegment::from_bytes_within_cached(seg1_json.as_bytes(), MAX_RICH_MEMORY, Some(&cache))
             .unwrap();
 
-        // Second segment has the same raw entities section (triggering the warm path), omits
-        // `"beta"` from its rules, and includes a large escaped string in an unknown field.
+        // Second segment has the same raw entities section followed immediately by `"rules"` (so
+        // it hits `lookup_raw_section`), omits `"beta"`, and carries a large escaped string in an
+        // unknown top-level field `"ignored"` that `IgnoredAny` skips without allocating scratch.
         let escaped = r#"\""#.repeat(4096);
         let seg2_json = format!(
-            r#"{{"format":1,"entities":{ent},"ignored":"{escaped}","rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]]}}"#
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]],"ignored":"{escaped}"}}"#
         );
         let plain_json = format!(
             r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}]}}],"sets":[[0]]}}"#
         );
 
-        let (ram_escaped, peak_escaped) = RichSegment::measure_cost(seg2_json.as_bytes()).unwrap();
-        let (_ram_plain, peak_plain) = RichSegment::measure_cost(plain_json.as_bytes()).unwrap();
-        // Cold load must account for `serde_json`'s unescape scratch buffer.
         assert!(
-            peak_escaped >= peak_plain + 8192,
-            "cold peak {peak_escaped} did not include escaped scratch over plain peak {peak_plain}"
+            cache.has_raw_section_hit(seg2_json.as_bytes()),
+            "seg2 must hit the warm raw-section cache"
+        );
+        let (ram_ignored, peak_ignored) = RichSegment::measure_cost(seg2_json.as_bytes()).unwrap();
+        let (_ram_plain, peak_plain) = RichSegment::measure_cost(plain_json.as_bytes()).unwrap();
+        // Unknown top-level fields skipped by `IgnoredAny` must not inflate unescape scratch.
+        assert_eq!(
+            peak_ignored, peak_plain,
+            "ignored top-level escaped string must not charge decoder scratch"
         );
 
-        // Warm cached load at the exact uncached `peak` budget must succeed (either directly or via
-        // clean fallback to uncached parsing), never failing an activation that uncached load fits.
-        let warm = RichSegment::from_bytes_within_cached(seg2_json.as_bytes(), peak_escaped, Some(&cache))
+        // Warm cached load at the exact uncached `peak` budget must succeed.
+        let warm = RichSegment::from_bytes_within_cached(seg2_json.as_bytes(), peak_ignored, Some(&cache))
             .expect("warm load at exact uncached peak budget must succeed");
-        assert_eq!(warm.memory_usage(), ram_escaped);
+        assert_eq!(warm.memory_usage(), ram_ignored);
 
-        // Also test an escaped string in a recognized field (`dnsrewrite.value.Text`) with a large
+        // Also test an escaped string in a recognized field (`dnsrewrite.value.text`) with a large
         // plain prefix followed by an escape, which actually drives `serde_json`'s internal
         // unescape `scratch` buffer through an initial `extend_from_slice` + doubling `push`.
         let plain_prefix = "a".repeat(8192);
@@ -1517,6 +1521,10 @@ mod tests {
         );
         let rec_plain = format!(
             r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}a"}}}}}}],"sets":[[0]]}}"#
+        );
+        assert!(
+            cache.has_raw_section_hit(rec_escaped.as_bytes()),
+            "rec_escaped must hit the warm raw-section cache"
         );
         let (rec_ram, rec_peak_esc) = RichSegment::measure_cost(rec_escaped.as_bytes()).unwrap();
         let (_rec_ram_p, rec_peak_plain) = RichSegment::measure_cost(rec_plain.as_bytes()).unwrap();

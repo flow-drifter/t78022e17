@@ -177,6 +177,11 @@ impl EntityCache {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn has_raw_section_hit(&self, data: &[u8]) -> bool {
+        self.lookup_raw_section(data).is_some()
+    }
+
     /// Checks whether `data` starts with `{"format":1,"entities":[...]` whose raw `[...]` slice
     /// was already fully validated and whose live tries are still resident.
     ///
@@ -489,19 +494,118 @@ fn max_escaped_string_in_value(s: &[u8]) -> usize {
     max_escaped
 }
 
+/// Advances past one JSON value starting at `s[0]`, returning its byte length in `s`.
+fn skip_json_value(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while let Some(&b) = s.get(i) {
+        match b {
+            b'"' => {
+                i = i.saturating_add(1);
+                let mut escaped = false;
+                while let Some(&c) = s.get(i) {
+                    i = i.saturating_add(1);
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                }
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                i = i.saturating_add(1);
+            }
+            b'}' | b']' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth = depth.saturating_sub(1);
+                i = i.saturating_add(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b',' | b':' if depth == 0 => return i,
+            _ if depth == 0 && b.is_ascii_whitespace() => return i,
+            _ => i = i.saturating_add(1),
+        }
+    }
+    i
+}
+
+/// Scans a top-level `rich.json` object without allocating and returns the maximum raw length of
+/// any backslash-escaped JSON string that `serde_json::Deserializer::from_slice` may unescape into
+/// its internal scratch buffer (top-level keys, `"entities"`, `"rules"`, or any escaped key's
+/// value). Escaped strings inside ignored unknown top-level fields (skipped by `IgnoredAny` via
+/// `SliceRead::ignore_str` with zero scratch allocation) are excluded.
+fn max_escaped_string_in_rich_object(data: &[u8]) -> usize {
+    if !data.contains(&b'\\') {
+        return 0;
+    }
+    let mut rest = skip_json_ws(data);
+    if rest.first().copied() != Some(b'{') {
+        return max_escaped_string_in_value(rest);
+    }
+    rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+    let mut max_escaped = 0usize;
+    while let Some(&b) = rest.first() {
+        if b == b'}' {
+            break;
+        }
+        if b != b'"' {
+            return max_escaped;
+        }
+        let key_len = skip_json_value(rest);
+        let key_raw = rest.get(..key_len).unwrap_or(&[]);
+        let key_has_escape = key_raw.contains(&b'\\');
+        if key_has_escape {
+            max_escaped = max_escaped.max(key_len);
+        }
+        let recognized = key_has_escape || key_raw == b"\"entities\"" || key_raw == b"\"rules\"";
+        rest = skip_json_ws(rest.get(key_len..).unwrap_or(&[]));
+        if rest.first().copied() != Some(b':') {
+            return max_escaped;
+        }
+        rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+        if recognized {
+            max_escaped = max_escaped.max(max_escaped_string_in_value(rest));
+        }
+        let val_len = skip_json_value(rest);
+        if val_len == 0 {
+            break;
+        }
+        rest = skip_json_ws(rest.get(val_len..).unwrap_or(&[]));
+        if rest.first().copied() == Some(b',') {
+            rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+        } else {
+            break;
+        }
+    }
+    max_escaped
+}
+
 /// Upper bound on `serde_json::Deserializer::from_slice`'s internal unescape `Vec<u8>` scratch
-/// buffer for the JSON value at the start of `s` (0 when unescaped).
+/// buffer for a maximum raw escaped string length `raw` (0 when unescaped).
 ///
 /// Covers worst-case `Vec` growth plus reallocation overlap: an initial plain prefix can reserve
 /// `raw` bytes and a subsequent escape push can double capacity to `2 * raw`, with old (`<= raw`)
 /// and new (`<= 2 * raw`) buffers briefly coexisting during `realloc`.
-fn escaped_scratch_bytes(s: &[u8]) -> usize {
-    let raw = max_escaped_string_in_value(s);
+fn scratch_bytes_for_raw(raw: usize) -> usize {
     if raw == 0 {
         return 0;
     }
     let cap = raw.saturating_mul(2).max(8);
     vec_bytes::<u8>(cap).saturating_add(vec_bytes::<u8>(raw))
+}
+
+fn escaped_scratch_bytes(s: &[u8]) -> usize {
+    scratch_bytes_for_raw(max_escaped_string_in_value(s))
 }
 
 fn deserialize_warm_key<'a>(rest: &'a [u8], budget: &Budget) -> Result<(FileField, &'a [u8]), RichError> {
@@ -537,7 +641,12 @@ fn deserialize_warm_value<'a>(
     sets: &mut Option<(usize, Vec<u32>, Vec<u32>)>,
     budget: &Budget,
 ) -> Result<&'a [u8], RichError> {
-    let scratch = escaped_scratch_bytes(rest);
+    // `IgnoredAny` skips unknown values via `SliceRead::ignore_str` without using `scratch`.
+    let scratch = if matches!(field, FileField::Other) {
+        0
+    } else {
+        escaped_scratch_bytes(rest)
+    };
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)
@@ -758,11 +867,7 @@ fn parse_cold_slice(
     keep_rules: bool,
     budget: &Budget,
 ) -> Result<ParsedFile, RichError> {
-    let scratch = if data.contains(&b'\\') {
-        escaped_scratch_bytes(data)
-    } else {
-        0
-    };
+    let scratch = scratch_bytes_for_raw(max_escaped_string_in_rich_object(data));
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)
