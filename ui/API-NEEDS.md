@@ -1135,7 +1135,8 @@ end.
   signed out is signed in again when a request sent after the newest such `401` shows another
   session than the one it concerned (another tab's replacement). The same session, or a sign-out
   made here, keeps it signed out. When the event socket connects and no read of the session has
-  answered yet (core was out of reach at startup), the page checks the session then.
+  answered yet (core was out of reach at startup), the page checks the session then. If that read
+  is still out, the page waits for it, and runs one check only if it settles without an answer.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

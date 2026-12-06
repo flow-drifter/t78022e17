@@ -573,12 +573,7 @@ export function useEventStream(enabled = true): ConnectionState {
         opened = true;
         setState("open");
         backoff = MIN_BACKOFF;
-        // Core is reachable again and took the session: when no read of it has answered yet (the
-        // startup read and the checks got none, offline) and none is out, ask, without counting as
-        // activity. Its view becomes what the page shows (the sign-out). A page that read its
-        // session asks nothing more.
-        const read = qc.getQueryState(qk.session);
-        if (read?.data === undefined && read?.fetchStatus !== "fetching") void session.confirm();
+        recoverSessionView();
         if (wasOpen) resync(qc);
         else invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
         wasOpen = true;
@@ -592,6 +587,7 @@ export function useEventStream(enabled = true): ConnectionState {
       // The tests' fake socket closes without an event: a plain close.
       ws.onclose = (e: CloseEvent | undefined) => {
         setState("closed");
+        stopFollowUp();
         // The session may be gone: core closed the socket because it ended (4401), or refused
         // the upgrade, which a browser shows only as an abnormal close (1006) of a socket that
         // never opened. A connection that broke reads the same way, so core is asked.
@@ -614,6 +610,30 @@ export function useEventStream(enabled = true): ConnectionState {
         schedule();
       });
     };
+    // Core is reachable again and took the session: when no read of it has answered (the startup
+    // read and the checks got none, offline), ask once, without counting as activity; its view
+    // becomes what the page shows (the sign-out). A read still out is waited for: if it settles
+    // without an answer, that one check follows. The wait is this connection's: it ends with it.
+    // A page that read its session asks nothing more.
+    let stopFollowUp = () => {};
+    const recoverSessionView = () => {
+      stopFollowUp();
+      const read = qc.getQueryCache().find({ queryKey: qk.session, exact: true });
+      if (read?.state.data !== undefined) return;
+      if (read?.state.fetchStatus !== "fetching") {
+        void session.confirm();
+        return;
+      }
+      const off = qc.getQueryCache().subscribe((event) => {
+        if (event.query !== read || read.state.fetchStatus === "fetching") return;
+        stopFollowUp();
+        if (read.state.data === undefined && !stopped) void session.confirm();
+      });
+      stopFollowUp = () => {
+        off();
+        stopFollowUp = () => {};
+      };
+    };
     const schedule = () => {
       if (stopped) return;
       clearTimeout(timer);
@@ -623,6 +643,7 @@ export function useEventStream(enabled = true): ConnectionState {
     connect();
     return () => {
       stopped = true;
+      stopFollowUp();
       clearTimeout(timer);
       setConnection("closed");
       if (ws) {

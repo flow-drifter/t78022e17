@@ -68,7 +68,8 @@ let changing = 0;
 let lifetime = 0;
 /** The end of the queue of cookie changes: each is sent once the one before it settled. */
 let queue: Promise<unknown> = Promise.resolve();
-let settledWaiters: (() => void)[] = [];
+/** Who waits for the cookie changes to settle; each removes itself once it no longer waits. */
+const settledWaiters = new Set<() => void>();
 
 /**
  * Who asks core about the session without counting as activity, and who hears the views it gets:
@@ -83,28 +84,80 @@ interface Owner {
   /** This owner's pacing (`paced`): another owner's checks never delay its own. */
   recheckWait: number;
   lastCheck: number;
-  /** Resolves once this owner is replaced, detached or reset: whatever its checks wait for ends then. */
-  readonly retired: Promise<void>;
-  readonly retire: () => void;
+  /** Set once this owner is replaced, detached or reset. */
+  retired: boolean;
+  /**
+   * What its checks wait for now, each ended at once on retirement. Each wait removes its own
+   * entry as soon as it settles, so the set holds only waits still out.
+   */
+  readonly onRetire: Set<() => void>;
 }
 let owner: Owner | null = null;
 
 function newOwner(ask: () => Promise<Confirmation>): Owner {
-  let retire!: () => void;
-  const retired = new Promise<void>((resolve) => (retire = resolve));
-  return { ask, views: new Set(), recheckWait: 0, lastCheck: -Infinity, retired, retire };
+  return { ask, views: new Set(), recheckWait: 0, lastCheck: -Infinity, retired: false, onRetire: new Set() };
+}
+
+function retire(o: Owner) {
+  if (o.retired) return;
+  o.retired = true;
+  const waits = [...o.onRetire];
+  o.onRetire.clear();
+  for (const end of waits) end();
 }
 
 /** Another owner (or none) from now on: the one before is retired. */
 function replaceOwner(next: Owner | null) {
   const before = owner;
   owner = next;
-  before?.retire();
+  if (before) retire(before);
+}
+
+/**
+ * `p`'s outcome, or `RETIRED` as soon as `o` is retired, whichever comes first. The retirement
+ * subscription ends when `p` settles; what `p` settles to after a retirement is dropped.
+ */
+function unlessRetired<T>(o: Owner, p: Promise<T>): Promise<T | typeof RETIRED> {
+  if (o.retired) return Promise.resolve(RETIRED);
+  return new Promise((resolve, reject) => {
+    const end = () => resolve(RETIRED);
+    o.onRetire.add(end);
+    p.then(
+      (v) => {
+        o.onRetire.delete(end);
+        resolve(v);
+      },
+      (e: unknown) => {
+        o.onRetire.delete(end);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+  });
+}
+
+/** Resolves once no cookie change is out (false), or once `o` is retired (true), unsubscribing from the other. */
+function settledUnlessRetired(o: Owner): Promise<boolean> {
+  if (o.retired) return Promise.resolve(true);
+  if (changing === 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const settled = () => {
+      o.onRetire.delete(retired);
+      resolve(false);
+    };
+    const retired = () => {
+      settledWaiters.delete(settled);
+      resolve(true);
+    };
+    settledWaiters.add(settled);
+    o.onRetire.add(retired);
+  });
 }
 
 /** A confirmation running, its owner, and whether another was asked for since its check went out. */
 let confirming: Promise<Confirmed> | null = null;
 let confirmingFor: Owner | null = null;
+/** Identifies the run `confirming` is. */
+let confirmingTicket: object | null = null;
 let confirmAgain = false;
 /** Read through a call: another `confirm` sets it while one awaits core. */
 const askedAgain = () => confirmAgain;
@@ -118,18 +171,25 @@ const RECHECK_MIN_MS = 250;
 const RECHECK_MAX_MS = 8000;
 const RECHECK_QUIET_MS = 2 * RECHECK_MAX_MS;
 
-/** Waits until `o`'s next check may go, or until `o` is retired (its timer cleared then). */
+/**
+ * Waits until `o`'s next check may go, or until `o` is retired: its timer is cleared then, and a
+ * timer that fired unsubscribes, so nothing of a finished wait is left behind.
+ */
 function paced(o: Owner): Promise<void> {
   const since = Date.now() - o.lastCheck;
   if (since > RECHECK_QUIET_MS) o.recheckWait = 0;
   const wait = o.recheckWait - since;
-  if (wait <= 0) return Promise.resolve();
+  if (wait <= 0 || o.retired) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, wait);
-    void o.retired.then(() => {
+    const retired = () => {
       clearTimeout(timer);
       resolve();
-    });
+    };
+    const timer = setTimeout(() => {
+      o.onRetire.delete(retired);
+      resolve();
+    }, wait);
+    o.onRetire.add(retired);
   });
 }
 
@@ -190,8 +250,8 @@ function decisive(mark: SessionMark): boolean {
 }
 
 function settle() {
-  const waiters = settledWaiters;
-  settledWaiters = [];
+  const waiters = [...settledWaiters];
+  settledWaiters.clear();
   for (const w of waiters) w();
 }
 
@@ -260,7 +320,7 @@ export const session = {
   /** Resolves once no cookie change is queued or in flight (at once when none is). */
   settled(): Promise<void> {
     if (changing === 0) return Promise.resolve();
-    return new Promise((resolve) => settledWaiters.push(resolve));
+    return new Promise((resolve) => settledWaiters.add(resolve));
   },
   /**
    * Sets how the page asks core about its session without counting as activity (`confirm`), as a
@@ -287,7 +347,9 @@ export const session = {
    * (by the same owner) after its check went out, one more round runs after it; asks while it
    * waits to send are covered by that check. Checks in close succession wait for each other,
    * longer while asks keep coming (`paced`): none is lost, and many coalesce. Once its owner is
-   * retired, a run ends at once, whatever it waits for (its pacing timer, a cookie change, core). A round's own answer never asks for another
+   * retired, a run ends at once, whatever it waits for (its pacing timer, a cookie change, core),
+   * and each wait unsubscribes as it ends. A run stops being the one asks join synchronously with
+   * its decision to end. A round's own answer never asks for another
    * unless a change made it unclear. It stops once the page isn't signed in (nothing left to
    * decide), on reset, or when its owner was replaced.
    */
@@ -300,50 +362,77 @@ export const session = {
     }
     const started = lifetime;
     const stale = () => started !== lifetime || owner !== mine;
-    const run = async (): Promise<Confirmed> => {
-      let outcome: Confirmed = "unknown";
-      for (;;) {
-        // Each wait ends early once the owner is retired (its timer cleared).
-        await paced(mine);
-        if (stale()) return "unknown";
-        await Promise.race([session.settled(), mine.retired]);
-        if (stale()) return "unknown";
-        if (state !== "ok") return outcome;
-        // This check covers every ask so far; one that comes after it is sent needs another round.
-        confirmAgain = false;
-        const mark = session.mark();
-        const answer = await Promise.race([mine.ask().catch((): Confirmation => null), mine.retired.then((): typeof RETIRED => RETIRED)]);
-        // A retired owner's answer changes nothing, its pacing included.
-        if (answer === RETIRED || stale()) return "unknown";
-        checked(mine);
-        if (answer === null) {
-          outcome = "unknown";
-        } else if ("ended" in answer) {
-          if (decisive(mark)) {
-            apply(answer.ended, mark.seq);
-            outcome = "ended";
-          } else {
-            // A change made meanwhile: what it ended is unclear; ask again after it.
-            confirmAgain = askedAgain() || mark.seq >= cookieFrom;
-            outcome = "unknown";
-          }
-        } else if (noteSessionView(answer.view, mark)) {
-          const view = current;
-          if (view) for (const fn of mine.views) fn(view);
-          outcome = "ok";
-        }
-        if (!askedAgain()) return outcome;
-      }
-    };
-    const promise: Promise<Confirmed> = run().finally(() => {
-      if (confirming === promise) {
+    const ticket = {};
+    // The run gives up being the one asks join the moment it decides to end (not later, when its
+    // promise settles): an ask after that decision starts a run of its own.
+    const finish = (outcome: Confirmed): Confirmed => {
+      if (confirmingTicket === ticket) {
         confirming = null;
         confirmingFor = null;
+        confirmingTicket = null;
       }
-    });
-    confirming = promise;
+      return outcome;
+    };
+    const run = async (): Promise<Confirmed> => {
+      let outcome: Confirmed = "unknown";
+      try {
+        for (;;) {
+          // Each wait ends at once if the owner is retired, and unsubscribes when it ends.
+          await paced(mine);
+          if (stale()) return finish("unknown");
+          if (await settledUnlessRetired(mine)) return finish("unknown");
+          if (stale()) return finish("unknown");
+          if (state !== "ok") return finish(outcome);
+          // This check covers every ask so far; one that comes after it is sent needs another round.
+          confirmAgain = false;
+          const mark = session.mark();
+          const asked = (async () => mine.ask())().catch((): Confirmation => null);
+          const answer = await unlessRetired(mine, asked);
+          // A retired owner's answer changes nothing, its pacing included.
+          if (answer === RETIRED || stale()) return finish("unknown");
+          checked(mine);
+          if (answer === null) {
+            outcome = "unknown";
+          } else if ("ended" in answer) {
+            if (decisive(mark)) {
+              apply(answer.ended, mark.seq);
+              outcome = "ended";
+            } else {
+              // A change made meanwhile: what it ended is unclear; ask again after it.
+              confirmAgain = askedAgain() || mark.seq >= cookieFrom;
+              outcome = "unknown";
+            }
+          } else if (noteSessionView(answer.view, mark)) {
+            const view = current;
+            // A listener that asks again (re-entering `confirm`) gets another round; one that
+            // fails doesn't stop the others or the run.
+            if (view)
+              for (const fn of [...mine.views]) {
+                try {
+                  fn(view);
+                } catch (e) {
+                  console.error(e);
+                }
+              }
+            outcome = "ok";
+          }
+          if (!askedAgain()) return finish(outcome);
+        }
+      } finally {
+        finish(outcome);
+      }
+    };
+    confirming = null;
     confirmingFor = mine;
+    confirmingTicket = ticket;
+    const promise = run();
+    // `run` ran up to its first wait: still this run's turn unless it already finished.
+    if (confirmingTicket === ticket) confirming = promise;
     return promise;
+  },
+  /** What checks wait for now: retirement subscriptions and cookie-change waiters (tests). */
+  pendingWaits(): { retire: number; settled: number } {
+    return { retire: owner?.onRetire.size ?? 0, settled: settledWaiters.size };
   },
   /** Resolves once no cookie change and no check of the session is out (tests). */
   async idle(): Promise<void> {
@@ -364,6 +453,7 @@ export const session = {
     lock = null;
     confirming = null;
     confirmingFor = null;
+    confirmingTicket = null;
     confirmAgain = false;
     settle();
     setState("ok");
@@ -410,6 +500,8 @@ export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   if (before !== null && !same) newCookie(sentAt);
   current = readable ? (v as SessionView) : null;
   currentSeq = sentAt;
+  // A late view from before the locking request identifies the session that request covered.
+  if (lock && sentAt <= lock.seq) lock.about = current;
   // Signed out by a 401 about one session, and a request sent after it shows another: the browser
   // holds a replacement (another tab's sign-in or password change). The same session, or one the
   // page didn't know, keeps it signed out: that 401 may be the session's end.

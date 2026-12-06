@@ -516,6 +516,10 @@ describe("the newest 401 that signed the page out", () => {
     noteSessionView(B, read);
     expect(session.get()).toBe("expired");
 
+    // The delayed read identified the cookie already in use at the second 401.
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("expired");
+
     // The read lands first: the page is signed in again, then the second 401 signs it out again.
     session.reset();
     session.setConfirmer(() => Promise.resolve(core()));
@@ -625,5 +629,115 @@ describe("asks while a check waits to be sent", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("a check that has decided to end", () => {
+  it("an unclear 401 in the microtask after its view was told starts a check of its own", async () => {
+    const early = session.mark();
+    noteSessionView(A, session.mark());
+    // The listener's work leads to a 401 answered right after it (a microtask later).
+    let once = false;
+    session.onConfirmedView(() => {
+      if (once) return;
+      once = true;
+      queueMicrotask(() => noteUnauthenticated("session_expired", early));
+    });
+    core = () => ({ view: A });
+    await session.confirm();
+    await idle();
+    expect(checks).toBe(2);
+  });
+
+  it("a listener that asks again while being told gets another round", async () => {
+    let asked = false;
+    session.onConfirmedView(() => {
+      if (asked) return;
+      asked = true;
+      void session.confirm();
+    });
+    await session.confirm();
+    await idle();
+    expect(checks).toBe(2);
+  });
+
+  it("a listener that fails doesn't stop the others, the run, or the next check", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const told: unknown[] = [];
+      session.onConfirmedView(() => {
+        throw new Error("listener failed");
+      });
+      session.onConfirmedView((v) => told.push(v));
+      await expect(session.confirm()).resolves.toBe("ok");
+      expect(told).toEqual([A]);
+      expect(error).toHaveBeenCalledOnce();
+      await expect(session.confirm()).resolves.toBe("ok");
+      expect(checks).toBe(2);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("an asker that throws at once is no answer, and the next check still goes", async () => {
+    session.setConfirmer(() => {
+      throw new Error("no fetch");
+    });
+    await expect(session.confirm()).resolves.toBe("unknown");
+    session.setConfirmer(() => Promise.resolve({ view: A }));
+    await expect(session.confirm()).resolves.toBe("ok");
+  });
+});
+
+describe("what checks leave behind", () => {
+  it("nothing, once each wait ended: no retirement subscription, no cookie-change waiter, no timer to clear", async () => {
+    vi.useFakeTimers();
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      const detach = session.setConfirmer(() => Promise.resolve({ view: A }));
+      for (let i = 0; i < 6; i++) {
+        const c = session.confirm();
+        await vi.advanceTimersByTimeAsync(20_000);
+        await c;
+      }
+      // A check that waited for a cookie change.
+      const change = renewal();
+      const c = session.confirm();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(session.pendingWaits()).toEqual({ retire: 1, settled: 1 });
+      change.ok();
+      await change.done;
+      await c;
+      expect(session.pendingWaits()).toEqual({ retire: 0, settled: 0 });
+      clear.mockClear();
+      detach();
+      expect(clear).not.toHaveBeenCalled();
+    } finally {
+      clear.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("while core answers, one subscription; none once it answered", async () => {
+    let answer!: (c: Confirmation) => void;
+    session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
+    const c = session.confirm();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    expect(session.pendingWaits().retire).toBe(1);
+    answer({ view: A });
+    await c;
+    expect(session.pendingWaits().retire).toBe(0);
+  });
+
+  it("a retirement while waiting for a cookie change ends that wait and leaves no waiter", async () => {
+    const change = renewal();
+    const c = session.confirm();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(session.pendingWaits().settled).toBe(1);
+    session.setConfirmer(null);
+    await expect(c).resolves.toBe("unknown");
+    expect(session.pendingWaits().settled).toBe(0);
+    change.ok();
+    await change.done;
   });
 });
