@@ -201,6 +201,7 @@ enum ReadyOutcome {
     Ready,
     SessionEnded,
     Closed,
+    TimedOut,
 }
 
 /// Result of authorizing, enqueuing, and flushing one outbound WebSocket frame.
@@ -209,6 +210,7 @@ enum SendOutcome {
     Sent,
     SessionEnded,
     Closed,
+    TimedOut,
 }
 
 /// Drains any pending socket output (such as an automatic pong) and waits for `socket` to be
@@ -253,7 +255,7 @@ where
                     return ReadyOutcome::SessionEnded;
                 }
             }
-            () = &mut deadline => return ReadyOutcome::Closed,
+            () = &mut deadline => return ReadyOutcome::TimedOut,
             res = ready => {
                 return match res {
                     Ok(()) => ReadyOutcome::Ready,
@@ -285,6 +287,7 @@ where
     match wait_ready_to_enqueue(ctx, socket, key, ended, ping, deadline.as_mut()).await {
         ReadyOutcome::Ready => {}
         ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
+        ReadyOutcome::TimedOut => return SendOutcome::TimedOut,
         ReadyOutcome::Closed => return SendOutcome::Closed,
     }
     let Some(enqueued) = ctx
@@ -301,7 +304,7 @@ where
     tokio::select! {
         biased;
         _ = ctx.shutdown.cancelled() => SendOutcome::Closed,
-        () = &mut deadline => SendOutcome::Closed,
+        () = &mut deadline => SendOutcome::TimedOut,
         res = flush => match res {
             Ok(()) => SendOutcome::Sent,
             Err(_) => SendOutcome::Closed,
@@ -400,6 +403,7 @@ async fn pump_stream<S, E, F>(
                     {
                         SendOutcome::Sent => ping.mark_sent(ctx.clock),
                         SendOutcome::SessionEnded => break true,
+                        SendOutcome::TimedOut => return,
                         SendOutcome::Closed => break false,
                     }
                 }
@@ -429,6 +433,7 @@ async fn pump_stream<S, E, F>(
                                 {
                                     SendOutcome::Sent => {}
                                     SendOutcome::SessionEnded => break true,
+                                    SendOutcome::TimedOut => return,
                                     SendOutcome::Closed => break false,
                                 }
                             }
@@ -446,6 +451,7 @@ async fn pump_stream<S, E, F>(
                                 .await
                                 {
                                     SendOutcome::SessionEnded => break true,
+                                    SendOutcome::TimedOut => return,
                                     SendOutcome::Sent | SendOutcome::Closed => break false,
                                 }
                             }
@@ -455,6 +461,7 @@ async fn pump_stream<S, E, F>(
                 },
             }
         };
+    // A send timeout returns directly above: closing the sink would flush the frame again.
     if session_ended {
         let frame = CloseFrame {
             code: session::WS_SESSION_ENDED,
@@ -1735,7 +1742,7 @@ mod tests {
             } else {
                 if self.post_flush_open.load(Ordering::Acquire) {
                     self.flushed_len.store(enqueued_len, Ordering::Release);
-                    self.flushed_notify.notify_waiters();
+                    self.flushed_notify.notify_one();
                     return std::task::Poll::Ready(Ok(()));
                 }
                 *self.waker.lock().unwrap() = Some(cx.waker().clone());
@@ -1746,9 +1753,9 @@ mod tests {
 
         fn poll_close(
             self: Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
+            cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
+            self.poll_flush(cx)
         }
     }
 
@@ -1981,8 +1988,7 @@ mod tests {
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
     }
 
-    /// Readiness backpressure plus post-enqueue flushing must share one absolute send deadline
-    /// rather than each getting a fresh `SEND_DEADLINE`.
+    /// The whole pump drops a stalled frame when the shared send deadline expires.
     #[tokio::test(start_paused = true)]
     async fn send_authorized_shares_one_absolute_deadline_across_readiness_and_flush() {
         let clock = std::sync::Arc::new(crate::clock::Clock::new());
@@ -1999,14 +2005,15 @@ mod tests {
                 limits,
             )
             .unwrap();
-        let (mut sink, ctl) = GateSink::new(false, false);
+        let (sink, ctl) = GateSink::new(false, false);
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        events.send("alert", serde_json::json!({"seq": 1}));
         let s_clone = sessions.clone();
         let c_clone = clock.clone();
         let sh_clone = shutdown.clone();
         let key = auth.key;
         let task = tokio::spawn(async move {
-            let mut ended = s_clone.ended();
-            let mut ping = PingSchedule::new(&c_clone);
             let ctx = AuthCtx {
                 sessions: &s_clone,
                 clock: &c_clone,
@@ -2014,15 +2021,7 @@ mod tests {
                 limits: || limits,
                 send_deadline: SEND_DEADLINE,
             };
-            send_authorized_to(
-                &ctx,
-                &mut sink,
-                &key,
-                &mut ended,
-                &mut ping,
-                Message::Text("bounded-send".into()),
-            )
-            .await
+            pump_stream(&ctx, sink, key, rx).await;
         });
 
         // Spend 6 s in pre-enqueue readiness wait, then allow enqueue into a blocked flush.
@@ -2038,7 +2037,11 @@ mod tests {
 
         // At 10.1 s total (> 10 s), the shared deadline expires without waiting another 10 s.
         tokio::time::advance(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(task.await.unwrap(), SendOutcome::Closed);
+        tokio::time::timeout(std::time::Duration::from_millis(100), task)
+            .await
+            .expect("pump must drop the transport at the frame deadline")
+            .unwrap();
+        assert_eq!(ctl.flushed_len.load(Ordering::Acquire), 0);
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
     }
 
