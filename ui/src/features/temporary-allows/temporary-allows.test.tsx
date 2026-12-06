@@ -174,6 +174,36 @@ describe("temporary allows past their first page: only the first page is read ag
       }
     });
 
+    it("refetches all loaded pages on stale remount so removed older allows disappear", async () => {
+      const user = userEvent.setup();
+      let secondActive = true;
+      mockApi([
+        {
+          method: "GET",
+          path: "/temp-allows",
+          body: (c: Call) => {
+            if (c.query.get("state") === "recent") return { items: [], next_cursor: null };
+            if (c.query.get("cursor")) return { items: secondActive ? [second] : [], next_cursor: null };
+            return { items: [allow], next_cursor: secondActive ? cursor : null };
+          },
+        },
+      ]);
+      const firstView = renderApp("/temporary-allows");
+      const firstTable = await screen.findByRole("table", { name: "Active temporary allows" }, T);
+      await within(firstTable).findByText("ads.example", undefined, T);
+      await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
+      await within(firstTable).findByText("second.example", undefined, T);
+      const { queryClient } = firstView;
+      firstView.unmount();
+
+      secondActive = false;
+      act(() => void queryClient.invalidateQueries({ queryKey: qk.tempAllows, refetchType: "none" }));
+      renderApp("/temporary-allows", { queryClient });
+      const remountedTable = await screen.findByRole("table", { name: "Active temporary allows" }, T);
+      await within(remountedTable).findByText("ads.example", undefined, T);
+      await waitFor(() => expect(within(remountedTable).queryByText("second.example")).toBeNull(), T);
+    });
+
     it("sends no first-page read while Load more is out, and drops one that Load more overtakes (its pages replace the data)", async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       try {

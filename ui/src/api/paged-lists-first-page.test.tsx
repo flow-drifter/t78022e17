@@ -1006,4 +1006,171 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("keeps replacement fence and pending resync across pagination/no-op Load older and cancel-revert remounts (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const base = Array.from({ length: 10 }, (_, i) => [String(10 - i), 10 - i] as [string, number]);
+
+    // 1. Completing fetchNextPage() while authoritative resync is held must not clear pending resync.
+    const p1 = makeScoredPager(scored(...base), 0, 2);
+    const m1 = await mountTwoPages(wrapper, p1.opts(["resync-vs-next"]));
+    p1.setStore(scored(...[["11", 11], ...base.slice(0, 2), ["8.5", 8.5], ...base.slice(2)] as [string, number][]));
+    p1.hold("HEAD");
+    act(() => resync(qc));
+    await waitFor(() => expect(p1.signal()).toBeDefined());
+    await act(() => m1.result.current.fetchNextPage());
+    await act(async () => p1.release());
+    await act(() => m1.result.current.refetch());
+    await waitFor(() => expect(scoredIds(m1.result.current.data!)).toContain("8.5"));
+    m1.unmount();
+
+    // 2. Unmounting after cancel({revert}) of active pagination and immediately remounting still recovers 8.5.
+    const p2 = makeScoredPager(scored(...base), 0, 2);
+    const m2 = await mountTwoPages(wrapper, p2.opts(["cancel-revert-remount"]));
+    p2.hold("7");
+    act(() => {
+      void m2.result.current.fetchNextPage();
+    });
+    await waitFor(() => expect(p2.signal()).toBeDefined());
+    const pageSig = p2.signal()!;
+    const releasePage = p2.release;
+    p2.setStore(scored(...[["11", 11], ...base.slice(0, 2), ["8.5", 8.5], ...base.slice(2)] as [string, number][]));
+    p2.hold("HEAD");
+    act(() => resync(qc));
+    await waitFor(() => expect(p2.signal()).toBeDefined());
+    expect(pageSig.aborted).toBe(true);
+    const headSig = p2.signal()!;
+    m2.unmount();
+    expect(headSig.aborted).toBe(true);
+    await act(async () => {
+      p2.release();
+      releasePage();
+    });
+    const m2b = renderHook(() => usePagedList(p2.opts(["cancel-revert-remount"])), { wrapper });
+    await waitFor(() => expect(scoredIds(m2b.result.current.data!)).toContain("8.5"));
+    m2b.unmount();
+
+    // 3. A pre-captured Load older invoked during resync(qc, true) cancels head without lifting the fence.
+    const p3 = makeScoredPager(scored(...base), 0, 2);
+    const m3 = await mountTwoPages(wrapper, p3.opts(["stale-load-fence"]));
+    const preCapturedLoad = m3.result.current.fetchNextPage;
+    p3.setStore(scored(["10", 10], ["9", 9], ["3", 3], ["2", 2], ["1", 1]));
+    p3.hold("HEAD");
+    await act(async () => {
+      resync(qc, true);
+      await preCapturedLoad();
+    });
+    expect(p3.signal()?.aborted).toBe(true);
+    await act(async () => p3.release());
+    await act(() => m3.result.current.refetch());
+    await waitFor(() => expect(scoredIds(m3.result.current.data!)).toEqual(["10", "9"]));
+    m3.unmount();
+    qc.clear();
+  });
+
+  it("isolates per-query resync guards, freezes shared-read callbacks on filter change, and carries authoritative bursts (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const baseA = Array.from({ length: 10 }, (_, i) => [String(10 - i), 10 - i] as [string, number]);
+    const baseB = Array.from({ length: 10 }, (_, i) => [String(30 - i), 30 - i] as [string, number]);
+
+    // 1. A second mounted list does not suppress the first list's delayed post-cancel resync.
+    const pa = makeScoredPager(scored(...baseA), 0, 2);
+    const pb = makeScoredPager(scored(...baseB), 0, 2);
+    const ma = await mountTwoPages(wrapper, pa.opts(["iso-a"]));
+    const mb = await mountTwoPages(wrapper, pb.opts(["iso-b"]));
+    pa.hold("7");
+    act(() => {
+      void ma.result.current.fetchNextPage();
+    });
+    await waitFor(() => expect(pa.signal()).toBeDefined());
+    pa.setStore(scored(...[["11", 11], ...baseA.slice(0, 2), ["8.5", 8.5], ...baseA.slice(2)] as [string, number][]));
+    act(() => resync(qc));
+    await act(async () => pa.release());
+    await waitFor(() => expect(scoredIds(ma.result.current.data!)).toContain("8.5"));
+    ma.unmount();
+    mb.unmount();
+
+    // 2. Re-keying the initiating observer mid-resync keeps the surviving sibling's boundary reads on key "a".
+    const pfa = makeScoredPager(scored(...baseA), 0, 2);
+    const pfb = makeScoredPager(scored(...baseB), 0, 2);
+    const optsFor = (k: "a" | "b") => (k === "a" ? pfa.opts(["filter-a"]) : pfb.opts(["filter-b"]));
+    const first = renderHook(({ k }: { k: "a" | "b" }) => usePagedList(optsFor(k)), { initialProps: { k: "a" }, wrapper });
+    await waitFor(() => expect(first.result.current.data?.pages).toHaveLength(1));
+    await act(() => first.result.current.fetchNextPage());
+    await waitFor(() => expect(first.result.current.data?.pages).toHaveLength(2));
+    const surviving = renderHook(() => usePagedList(optsFor("a")), { wrapper });
+    expect(scoredIds(surviving.result.current.data!)).toEqual(["10", "9", "8", "7"]);
+    pfa.setStore(scored(...[["11", 11], ...baseA.slice(0, 2), ["8.5", 8.5], ...baseA.slice(2)] as [string, number][]));
+    pfa.hold("HEAD");
+    act(() => resync(qc));
+    await waitFor(() => expect(pfa.signal()).toBeDefined());
+    first.rerender({ k: "b" });
+    await waitFor(() => expect(scoredIds(first.result.current.data!)).toEqual(["30", "29"]));
+    await act(async () => pfa.release());
+    await waitFor(() => expect(scoredIds(surviving.result.current.data!)).toEqual(["11", "10", "9", "8.5", "8", "7"]));
+    first.unmount();
+    surviving.unmount();
+
+    // 3. Two capped bursts in succession carry authoritative interior recovery to completion within <= 9 calls/pass.
+    const deep = Array.from({ length: 100 }, (_, i) => [String(100 - i), 100 - i] as [string, number]);
+    const pDeep = makeScoredPager(scored(...deep), 0, 2);
+    const mDeep = renderHook(() => usePagedList(pDeep.opts(["two-bursts"])), { wrapper });
+    await waitFor(() => expect(mDeep.result.current.data?.pages).toHaveLength(1));
+    for (let i = 1; i < 10; i++) {
+      await act(() => mDeep.result.current.fetchNextPage());
+      await waitFor(() => expect(mDeep.result.current.data?.pages).toHaveLength(i + 1));
+    }
+    const withMissed = [...deep];
+    withMissed.splice(4, 0, ["96.5", 96.5]);
+    withMissed.splice(19, 0, ["82.5", 82.5]);
+    pDeep.setStore(scored(...withMissed));
+    act(() => resync(qc));
+    await waitFor(() => expect(scoredIds(mDeep.result.current.data!)).toContain("96.5"));
+    expect(scoredIds(mDeep.result.current.data!)).not.toContain("82.5");
+    const burst2 = Array.from({ length: 19 }, (_, i) => [String(119 - i), 119 - i] as [string, number]);
+    pDeep.setStore(scored(...burst2, ...withMissed));
+    for (let i = 0; i < 4; i++) {
+      const n = pDeep.cursors.length;
+      await act(() => mDeep.result.current.refetch());
+      expect(pDeep.cursors.length - n).toBeLessThanOrEqual(9);
+    }
+    await waitFor(() => expect(scoredIds(mDeep.result.current.data!)).toContain("82.5"));
+    expect(scoredIds(mDeep.result.current.data!)).toContain("81");
+    mDeep.unmount();
+    qc.clear();
+  });
+
+  it("rejects repeated server cursors/pages on ordinary fetchNextPage and drops removed older rows on unbounded remount (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+
+    // 1. Ordinary Load older rejects a repeated page/cursor before duplicate rows enter the cache.
+    const dupHook = renderHook(
+      () =>
+        usePagedList({
+          queryKey: ["dup-fetch-next"],
+          rowKey: byId,
+          keep: () => () => true,
+          fetchPage: () => Promise.resolve(page(["10", "9"], "same")),
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(dupHook.result.current.hasNextPage).toBe(true));
+    await act(() => dupHook.result.current.fetchNextPage());
+    await waitFor(() => expect(dupHook.result.current.isFetchNextPageError).toBe(true));
+    expect(rows(dupHook.result.current.data!)).toEqual(["10", "9"]);
+    dupHook.unmount();
+
+    // 2. Unbounded mutable list drops removed older rows on stale remount via authoritative TanStack refetch.
+    const base = Array.from({ length: 10 }, (_, i) => [String(10 - i), 10 - i] as [string, number]);
+    const pUnbounded = makeScoredPager(scored(...base), 0, 2);
+    const unboundedOpts = { queryKey: ["unbounded-remount"], fetchPage: pUnbounded.opts(["unbounded-remount"]).fetchPage, rowKey: (r: ScoredItem) => r.id };
+    const m1 = await mountTwoPages(wrapper, unboundedOpts);
+    m1.unmount();
+    pUnbounded.setStore(scored(["10", 10], ["9", 9], ["7", 7], ["6", 6], ["5", 5]));
+    act(() => void qc.invalidateQueries({ queryKey: ["unbounded-remount"], refetchType: "none" }));
+    const m2 = renderHook(() => usePagedList(unboundedOpts), { wrapper });
+    await waitFor(() => expect(scoredIds(m2.result.current.data!)).toEqual(["10", "9", "7", "6"]));
+    m2.unmount();
+    qc.clear();
+  });
+
 });
