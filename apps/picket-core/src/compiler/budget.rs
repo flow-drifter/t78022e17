@@ -355,11 +355,12 @@ pub async fn overlay_edges(cx: &BuildCx, bundle: &str) -> Result<Vec<OverlayEdge
     let (sizes, current, parts, sets) = cx
         .db
         .read(move |c| {
-            let sizes = super::store::head_sizes(c, &all)?;
-            let current = super::store::current_heads(c)?;
+            let tx = c.unchecked_transaction()?;
+            let sizes = super::store::head_sizes(&tx, &all)?;
+            let current = super::store::current_heads(&tx)?;
             let bundles: BTreeSet<&String> = all.iter().map(|(b, _)| b).collect();
-            let parts = super::store::overlay_parts(c, bundles.into_iter())?;
-            let sets: Vec<(String, u64)> = crate::lookups::verdict_sets::overlay_bytes(c)?
+            let parts = super::store::overlay_parts(&tx, bundles.into_iter())?;
+            let sets: Vec<(String, u64)> = crate::lookups::verdict_sets::overlay_bytes(&tx)?
                 .into_iter()
                 .filter(|(_, b)| *b > 0)
                 .collect();

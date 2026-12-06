@@ -37,7 +37,7 @@ export interface BuildAsk {
   requestId?: string | null;
   baseline?: BundleBuildBaseline | null;
   /** Latched terminal outcome once this request finishes, so later retries or events cannot rewrite it. */
-  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" | "evicted" | "removed" }> | null;
+  settled?: Extract<BuildProgress, { state: "done" | "failed" | "superseded" | "replaced" | "evicted" | "removed" }> | null;
 }
 
 /** Parses core's `<incarnation>:<seq>` request identity without losing 64-bit incarnation precision. */
@@ -52,13 +52,14 @@ export function parseBuildRequestId(id: string | null | undefined): { inc: strin
 
 export type BuildRequestResult =
   | { kind: "ok" | "failed"; attempt: number; durationMs: number | null }
-  | { kind: "superseded" }
+  | { kind: "replaced" }
   | { kind: "evicted" };
 
 /**
  * Resolves the exact completed attempt/outcome for `askId` (`<incarnation>:<seq>`) from core's
  * durable `request_outcomes` list. From a post-acceptance status read (`readOrder(status) > answeredAt`):
- * - returns `{ kind: "superseded" }` when the bundle's live incarnation changed (deleted & recreated);
+ * - returns `{ kind: "replaced" }` when the bundle's live incarnation changed (deleted & recreated;
+ *   observing a different incarnation does not prove a newer build interrupted the prior request);
  * - returns `{ kind: "evicted" }` when the sequence completed earlier and aged out of the bounded
  *   64-attempt retention window (`want.seq < minFromSeq` for the same incarnation).
  */
@@ -83,7 +84,7 @@ export function buildRequestResult(
   const postAnswer = answeredAt == null || readOrder(status) > answeredAt;
   if (!postAnswer) return null;
   if (status.incarnation && status.incarnation !== want.inc) {
-    return { kind: "superseded" };
+    return { kind: "replaced" };
   }
   if (outcomes.length > 0) {
     let minFromSeq = Infinity;
@@ -137,6 +138,7 @@ export type BuildProgress =
   | { state: "done"; ms: number | null }
   | { state: "failed"; ms: number | null }
   | { state: "superseded" }
+  | { state: "replaced" }
   | { state: "evicted" }
   | { state: "removed" };
 
@@ -147,7 +149,7 @@ export function buildProgress(ask: BuildAsk, report: JobReport | undefined, stat
   if (ask.requestId) {
     const result = buildRequestResult(ask.requestId, status, ask.answered);
     if (result !== null) {
-      if (result.kind === "superseded") return { state: "superseded" };
+      if (result.kind === "replaced") return { state: "replaced" };
       if (result.kind === "evicted") return { state: "evicted" };
       // Attribute elapsed time strictly from core's outcome record (`duration_ms`), never from
       // WebSocket `job end` reports which carry no request/attempt identity and may belong to a
@@ -234,6 +236,7 @@ export function useBundleBuild(bundleId: string) {
     (progress.state === "done" ||
       progress.state === "failed" ||
       progress.state === "superseded" ||
+      progress.state === "replaced" ||
       progress.state === "evicted" ||
       progress.state === "removed")
   ) {

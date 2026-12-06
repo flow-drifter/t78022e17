@@ -17,6 +17,7 @@ export interface BundleBuildBaseline {
   attempt?: number | null;
   builtDefinitionHash?: string | null;
   attemptDefinitionHash?: string | null;
+  attemptSavedDefinitionHash?: string | null;
   feedRuns: Record<string, number>;
   readAt: number;
 }

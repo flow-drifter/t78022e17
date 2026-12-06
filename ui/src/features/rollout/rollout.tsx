@@ -101,6 +101,7 @@ export function bundleBaseline(d: BundleDetail | undefined): BundleBuildBaseline
     attempt: d.attempt ?? null,
     builtDefinitionHash: d.built_definition_hash ?? null,
     attemptDefinitionHash: d.attempt_definition_hash ?? null,
+    attemptSavedDefinitionHash: d.attempt_saved_definition_hash ?? null,
     feedRuns: { ...d.feed_runs },
     readAt: readOrder(d),
   };

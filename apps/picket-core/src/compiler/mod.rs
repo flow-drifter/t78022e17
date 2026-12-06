@@ -91,9 +91,50 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// The compaction backstop and the re-rank run this often (bundles.md §2, §5).
 const DAILY: Duration = Duration::from_secs(86_400);
 
-struct RetryRequest {
-    incarnation: Option<i64>,
-    request: Request,
+/// Maintenance work carried across a bundle's retry backoff without losing ownership boundaries.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetryWork {
+    /// Maintenance work known to belong to one specific bundle incarnation (`compact`, `rerank`).
+    pub(crate) owned: Option<(i64, Request)>,
+    /// Maintenance work from an early setup read failure before `bundles.incarnation` could be
+    /// read (`compact`, `rerank`, `force`); applied only when the live incarnation already has
+    /// committed state so it never contaminates a freshly recreated replacement.
+    pub(crate) unidentified: Option<Request>,
+}
+
+impl RetryWork {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.owned.is_none() && self.unidentified.is_none()
+    }
+
+    pub(crate) fn merge_owned(&mut self, inc: i64, req: Request) {
+        if req.compact.is_empty() && !req.rerank && !req.force {
+            return;
+        }
+        match &mut self.owned {
+            Some((cur_inc, cur_req)) if *cur_inc == inc => cur_req.merge(req),
+            slot => *slot = Some((inc, req)),
+        }
+    }
+
+    pub(crate) fn merge_unidentified(&mut self, req: Request) {
+        if req.compact.is_empty() && !req.rerank && !req.force {
+            return;
+        }
+        match &mut self.unidentified {
+            Some(cur_req) => cur_req.merge(req),
+            slot => *slot = Some(req),
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, other: RetryWork) {
+        if let Some((inc, req)) = other.owned {
+            self.merge_owned(inc, req);
+        }
+        if let Some(req) = other.unidentified {
+            self.merge_unidentified(req);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -103,7 +144,7 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
-    retry_requests: HashMap<String, RetryRequest>,
+    retry_work: HashMap<String, RetryWork>,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -268,6 +309,11 @@ pub struct Compiler {
     /// an unknown owner).
     #[cfg(feature = "testkit")]
     inject_setup_read_failure: Mutex<HashMap<String, String>>,
+    /// One-shot blocking barrier run inside `bundle_status` / `statuses` right after reading
+    /// `bundles.incarnation` and before reading `bundle_builds` (tests: proves single SQLite read
+    /// snapshot prevents tearing across a concurrent delete that seals an unowned row).
+    #[cfg(feature = "testkit")]
+    status_read_pause: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     signals: Signals,
 }
 
@@ -339,6 +385,22 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(bundle)
+    }
+
+    /// Runs `pause` once inside the next `bundle_status` or `statuses` SQLite read snapshot right
+    /// after reading `bundles.incarnation` and before reading `bundle_builds` (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn pause_next_status_read<F: FnOnce() + Send + 'static>(&self, pause: F) {
+        *self.status_read_pause.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(pause));
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_status_read_pause(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.status_read_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Sets the `Phase::Keys` ancestor-cache entry cap (tests of cache eviction parity).
@@ -618,17 +680,14 @@ impl Compiler {
 
     /// Takes the merged request for `bundle` together with any maintenance work carried across a
     /// prior failed attempt's retry backoff.
-    pub(crate) fn take_request_with_retry(&self, bundle: &str) -> (Request, Option<(Option<i64>, Request)>) {
+    pub(crate) fn take_request_with_retry(&self, bundle: &str) -> (Request, RetryWork) {
         self.inner
             .lock()
             .ok()
             .map(|mut g| {
                 g.priorities.remove(bundle);
                 let req = g.requests.remove(bundle).unwrap_or_default();
-                let retry = g
-                    .retry_requests
-                    .remove(bundle)
-                    .map(|r| (r.incarnation, r.request));
+                let retry = g.retry_work.remove(bundle).unwrap_or_default();
                 (req, retry)
             })
             .unwrap_or_default()
@@ -646,30 +705,14 @@ impl Compiler {
         None
     }
 
-    pub(crate) fn schedule_retry_with(
-        &self,
-        bundle: &str,
-        now: tokio::time::Instant,
-        incarnation: Option<i64>,
-        req: Request,
-    ) {
+    pub(crate) fn schedule_retry_work(&self, bundle: &str, now: tokio::time::Instant, work: RetryWork) {
         if let Ok(mut g) = self.inner.lock() {
             g.retry_at.insert(bundle.to_string(), now + RETRY_AFTER);
-            if !req.compact.is_empty() || req.rerank || req.force {
-                match g.retry_requests.get_mut(bundle) {
-                    Some(existing) if existing.incarnation == incarnation => {
-                        existing.request.merge(req);
-                    }
-                    _ => {
-                        g.retry_requests.insert(
-                            bundle.to_string(),
-                            RetryRequest {
-                                incarnation,
-                                request: req,
-                            },
-                        );
-                    }
-                }
+            if !work.is_empty() {
+                g.retry_work
+                    .entry(bundle.to_string())
+                    .or_default()
+                    .merge_from(work);
             }
         }
         self.touch();
@@ -679,13 +722,30 @@ impl Compiler {
     /// discarding queued requests or retries owned by a newly recreated bundle with the same id.
     fn clear_retired(&self, bundle: &str, retiring_inc: Option<i64>) {
         if let Ok(mut g) = self.inner.lock() {
-            let owned_by_other = retiring_inc.is_some()
-                && g.retry_requests
-                    .get(bundle)
-                    .is_some_and(|r| r.incarnation.is_some() && r.incarnation != retiring_inc);
-            if !owned_by_other {
+            let keep_other = match retiring_inc {
+                None => {
+                    g.retry_work.remove(bundle);
+                    false
+                }
+                Some(old_inc) => {
+                    if let Some(w) = g.retry_work.get_mut(bundle) {
+                        if w.owned.as_ref().is_some_and(|(id, _)| *id == old_inc) {
+                            w.owned = None;
+                        }
+                        w.unidentified = None;
+                        if w.is_empty() {
+                            g.retry_work.remove(bundle);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !keep_other {
                 g.retry_at.remove(bundle);
-                g.retry_requests.remove(bundle);
             }
         }
     }
@@ -753,7 +813,18 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
-    fail_attempt(cx, bundle, error, None, None, None, None, None, None).await;
+    fail_attempt(
+        cx,
+        bundle,
+        error,
+        None,
+        None,
+        None,
+        None,
+        None,
+        RetryWork::default(),
+    )
+    .await;
 }
 
 #[expect(
@@ -769,7 +840,7 @@ pub(crate) async fn fail_attempt(
     saved_definition_hash: Option<String>,
     target_request_seq: Option<u64>,
     duration_ms: Option<u64>,
-    retry_request: Option<Request>,
+    retry_work: RetryWork,
 ) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
@@ -868,12 +939,8 @@ pub(crate) async fn fail_attempt(
             Priority::P0,
         );
     }
-    cx.compiler.schedule_retry_with(
-        bundle,
-        cx.clock.instant(),
-        expected_incarnation,
-        retry_request.unwrap_or_default(),
-    );
+    cx.compiler
+        .schedule_retry_work(bundle, cx.clock.instant(), retry_work);
     cx.compiler.announce(BuildEvent::Failed {
         bundle: bundle.to_string(),
         error: error.to_string(),
@@ -1011,12 +1078,13 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
     let (due, gone) = cx
         .db
         .read(move |c| {
-            let rows = store::build_rows(c)?;
-            let incs = store::incarnations(c)?;
+            let tx = c.unchecked_transaction()?;
+            let rows = store::build_rows(&tx)?;
+            let incs = store::incarnations(&tx)?;
             let mut due: Vec<(String, bool)> = Vec::new();
             for s in &specs2 {
                 // The split a build would apply now: a proposed one waits for its dry run.
-                let (s, _) = tier::effective_in(c, s, now)?;
+                let (s, _) = tier::effective_in(&tx, s, now)?;
                 let s = &s;
                 let runs = spec::snapshot(&entries, s).runs;
                 let Some(live_inc) = incs.get(&s.id).copied() else {
@@ -1429,35 +1497,43 @@ pub(crate) fn status_from_row(
 /// Every bundle's status.
 pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     // Snapshot busy marks before reading `core.db` so a cleared busy mark always pairs with its
-    // committed `bundle_builds` row.
+    // committed `bundle_builds` row, then read definitions, incarnations, builds, and alerts from
+    // one consistent SQLite snapshot so a concurrent delete/seal cannot tear across reads.
     let busy = cx.compiler.busy_bundles();
-    let model = cx.config.model().await?;
-    let (rows, incs, open) = cx
-        .db
-        .read(|c| {
-            let rows = store::build_rows(c)?;
-            let incs = store::incarnations(c)?;
-            let mut st = c.prepare(
+    #[cfg(feature = "testkit")]
+    let pause = cx.compiler.take_status_read_pause();
+    cx.db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let incs = store::incarnations(&tx)?;
+            #[cfg(feature = "testkit")]
+            if let Some(pause) = pause {
+                pause();
+            }
+            let model = crate::config::store::load_model(&tx)?;
+            let rows = store::build_rows(&tx)?;
+            let mut st = tx.prepare(
                 "SELECT bundle_id, count(*) FROM alerts WHERE state = 'open' AND bundle_id IS NOT NULL GROUP BY bundle_id",
             )?;
             let open = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>((rows, incs, open))
+            Ok::<_, anyhow::Error>(
+                model
+                    .bundles
+                    .values()
+                    .filter_map(|d| {
+                        let live_inc = incs.get(&d.id).copied()?;
+                        Some(status_from_row(
+                            d,
+                            Some(live_inc),
+                            rows.get(&d.id),
+                            busy.contains(&d.id),
+                            open.get(&d.id).copied().unwrap_or(0),
+                        ))
+                    })
+                    .collect(),
+            )
         })
-        .await?;
-    Ok(model
-        .bundles
-        .values()
-        .filter_map(|d| {
-            let live_inc = incs.get(&d.id).copied()?;
-            Some(status_from_row(
-                d,
-                Some(live_inc),
-                rows.get(&d.id),
-                busy.contains(&d.id),
-                open.get(&d.id).copied().unwrap_or(0),
-            ))
-        })
-        .collect())
+        .await
 }

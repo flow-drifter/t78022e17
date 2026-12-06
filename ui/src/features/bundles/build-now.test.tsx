@@ -306,6 +306,8 @@ describe("Build now follows a build whose events come before its request's answe
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 400, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeRetryEnd), T);
     expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
+    expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     expect(within(progress).queryByText(/Finished/)).toBeNull();
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
@@ -414,7 +416,8 @@ describe("Build now follows a build whose events come before its request's answe
       await user.click(buildNow);
       await waitFor(() => expect(postAcceptStarted).toBe(true), T);
       const progress = await screen.findByLabelText("Build progress", undefined, T);
-      // Stale cached inc1 data MUST NOT supersede the newly accepted inc2:1 request.
+      // Stale cached inc1 data MUST NOT replace or supersede the newly accepted inc2:1 request.
+      expect(within(progress).queryByText("Bundle was recreated; the earlier build outcome is no longer available")).toBeNull();
       expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
       expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
 
@@ -426,6 +429,7 @@ describe("Build now follows a build whose events come before its request's answe
       holdPostAccept = false;
       await act(async () => releasePostAccept());
       expect(await within(progress).findByText("Finished in 3 s", undefined, T)).toBeInTheDocument();
+      expect(within(progress).queryByText("Bundle was recreated; the earlier build outcome is no longer available")).toBeNull();
       expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
       deletedAfterSuccess = true;
       const key = ["bundles", "block-common", "status"];
@@ -489,7 +493,8 @@ describe("Build now follows a build whose events come before its request's answe
       await user.click(buildNow2);
       await waitFor(() => expect(postAcceptStarted).toBe(true), T);
       const progress2 = await screen.findByLabelText("Build progress", undefined, T);
-      // Stale cached 404 MUST NOT supersede newly accepted inc2:1.
+      // Stale cached 404 MUST NOT mark newly accepted inc2:1 removed or superseded.
+      expect(within(progress2).queryByText("Bundle was removed; its build outcome is no longer available")).toBeNull();
       expect(within(progress2).queryByText("Replaced by a newer build before it finished")).toBeNull();
       expect(within(progress2).getByText("Waiting for its turn")).toBeInTheDocument();
 
@@ -504,7 +509,7 @@ describe("Build now follows a build whose events come before its request's answe
     }
   }, 20000);
 
-  it("gives an obsolete Build now ask a terminal superseded result when the bundle incarnation changes or is deleted", async () => {
+  it("distinguishes incarnation replacement, 404 deletion, and actual scheduler supersession in Build now", async () => {
     const user = userEvent.setup();
     const { fixtures } = mockApi();
     const inc1 = "9007199254740993";
@@ -540,17 +545,21 @@ describe("Build now follows a build whose events come before its request's answe
     const progress = await screen.findByLabelText("Build progress", undefined, T);
     await waitFor(() => expect(within(progress).getByText("Building now")).toBeInTheDocument(), T);
 
-    // Bundle is deleted and recreated with a new incarnation: the obsolete ask settles terminally.
+    // Bundle is deleted and recreated with a new incarnation: observing a different incarnation
+    // reports recreation honestly without claiming a newer build interrupted the prior request.
     st.incarnation = inc2;
     st.building = false;
     st.status = "never";
     st.attempt = 0;
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 200, outcome: "ok" })));
-    expect(await within(progress).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
+    expect(
+      await within(progress).findByText("Bundle was recreated; the earlier build outcome is no longer available", undefined, T),
+    ).toBeInTheDocument();
+    expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
     expect(within(progress).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
 
     // Dismiss and verify 404 deletion settles an in-flight ask with neutral removal wording
-    // (NOT "Replaced by a newer build", which requires actual supersession evidence).
+    // (NOT "Replaced by a newer build", which requires actual scheduler supersession evidence).
     await user.click(within(progress).getByRole("button", { name: "Dismiss" }));
     st.incarnation = inc1;
     st.building = true;
@@ -563,6 +572,15 @@ describe("Build now follows a build whose events come before its request's answe
     ).toBeInTheDocument();
     expect(within(progress2).queryByText("Replaced by a newer build before it finished")).toBeNull();
     expect(within(progress2).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+
+    // Actual scheduler supersession (`outcome: "superseded"`) reports supersession directly.
+    expect(
+      buildProgress(
+        { at: 1000, answered: 1, requestId: null, settled: null },
+        { job: "bundle_build:block-common", kind: "bundle_build", target: "block-common", phase: "end", outcome: "superseded", ms: 50, seen: 2 } as never,
+        undefined,
+      ),
+    ).toEqual({ state: "superseded" });
   }, 20000);
 
   it("does not let a late unrelated WebSocket end/failed settle a durable Build now waiting in backoff, and settles once its own outcome arrives", async () => {
@@ -624,7 +642,7 @@ describe("Build now follows a build whose events come before its request's answe
     const incOther = "9007199254740994";
 
     // Unit-level distinction: same incarnation with minFromSeq > want.seq is "evicted",
-    // whereas changed incarnation is "superseded".
+    // whereas changed incarnation is "replaced" (not scheduler "superseded").
     const evictedStatus = {
       ...(fixtures["/bundles/block-common/status"] as object),
       incarnation: inc,
@@ -641,7 +659,7 @@ describe("Build now follows a build whose events come before its request's answe
     expect(buildRequestResult(`${inc}:1`, evictedStatus)).toEqual({ kind: "evicted" });
     expect(
       buildRequestResult(`${inc}:1`, { ...(evictedStatus as object), incarnation: incOther, request_outcomes: [] } as never),
-    ).toEqual({ kind: "superseded" });
+    ).toEqual({ kind: "replaced" });
 
     // Routed UI test: click Build now (seq 1), then 64 newer attempts age seq 1 out of retention.
     let deletedLater = false;
@@ -740,7 +758,8 @@ describe("Build now follows a build whose events come before its request's answe
     await user.click(buildNow);
     const progress = await screen.findByLabelText("Build progress", undefined, T);
 
-    // 1. Build now fails and latches in the banner while Built reflects the failure.
+    // 1. Build now fails and latches in the banner while Built reflects the failure; because
+    //    Delivery currently shows attempt 2's failure, the Delivery hint is present.
     st.building = false;
     st.status = "failed";
     st.error = "feed read failed";
@@ -748,11 +767,12 @@ describe("Build now follows a build whose events come before its request's answe
     st.request_outcomes = [{ incarnation: inc1, from_seq: 1, to_seq: 1, attempt: 2, outcome: "failed", duration_ms: 1900 }];
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1900, outcome: "ok" })));
     expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
+    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/);
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
 
-    // 2. 64 newer successful builds evict seq 1 from retention: banner keeps historical failure,
-    //    while Delivery to edges shows current refreshed status `Built: done`.
+    // 2. 64 newer successful builds evict seq 1 from retention: banner keeps historical failure
+    //    WITHOUT promising details under current Delivery, while Delivery shows `Built: done`.
     st.status = "ok";
     st.error = null;
     st.attempt = 66;
@@ -768,11 +788,13 @@ describe("Build now follows a build whose events come before its request's answe
     const beforeEvict = statusReads();
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeEvict), T);
-    expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    expect(within(progress).getByText("Failed after 2 s")).toBeInTheDocument();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
+    expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
 
-    // 3. Bundle is deleted & recreated (`inc2`) and succeeds: banner STILL keeps the historical
-    //    request failure until dismissed, while Delivery to edges shows `Built: done`.
+    // 3. Bundle is deleted & recreated (`inc2`) and succeeds: banner STILL keeps the factual
+    //    historical request failure until dismissed, while Delivery shows `Built: done`.
     st.incarnation = inc2;
     st.status = "ok";
     st.error = null;
@@ -782,7 +804,8 @@ describe("Build now follows a build whose events come before its request's answe
     const beforeReplace = statusReads();
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 150, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeReplace), T);
-    expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
+    expect(within(progress).getByText("Failed after 2 s")).toBeInTheDocument();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   }, 20000);
 });

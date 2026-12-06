@@ -144,6 +144,7 @@ export function followBuildState(opts: {
       }
       case "done":
       case "superseded":
+      case "replaced":
       case "evicted":
       case "removed":
         break;
@@ -171,8 +172,12 @@ export function followBuildState(opts: {
   // remain distinct from the actual proposed split.
   const builtHash = d.built_definition_hash ?? null;
   const attemptHash = d.attempt_definition_hash ?? null;
+  const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
   const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
   const wrongBuiltDef = targetDefHash !== null && builtHash !== targetDefHash;
+  // When `attempt_saved_definition_hash` is present, a build originating from a different saved
+  // definition (e.g. saved B built on held effective tier A) must never settle a follow for A.
+  const wrongSavedDef = targetDefHash !== null && attemptSavedHash !== null && attemptSavedHash !== targetDefHash;
 
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
@@ -213,14 +218,20 @@ export function followBuildState(opts: {
 
   if (d.status === "failed") {
     if (targetDefHash !== null) {
-      // With a write-bound definition hash, require positive hash attribution (`attempt_definition_hash`
-      // or `attempt_saved_definition_hash`); missing or mismatched hashes must not settle this follow.
+      // With a write-bound definition hash, attribute to `attempt_saved_definition_hash` when
+      // present (falling back to `attempt_definition_hash` for older servers/mocks) and require
+      // fresh-attempt evidence so an unchanged pre-save failure never settles a new follow.
       if (failedSaveHash !== targetDefHash) return { waiting: true };
+      const baselineFailedHashChanged =
+        baseline !== null &&
+        (baseline.attemptSavedDefinitionHash !== undefined
+          ? baseline.attemptSavedDefinitionHash !== targetDefHash
+          : baseline.attemptDefinitionHash !== (attemptHash ?? targetDefHash));
       const isNewFailure =
         attemptAdvanced ||
         failedAtChanged ||
         baseline === null ||
-        baseline.attemptDefinitionHash !== targetDefHash ||
+        baselineFailedHashChanged ||
         (!sameAttempt && endedFromRunning) ||
         (!sameAttempt && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
       return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
@@ -234,7 +245,7 @@ export function followBuildState(opts: {
     return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
   }
   if (d.status === "never" || !d.built_at) return { waiting: true };
-  if (unbuilt || wrongBuiltDef || wrongAttemptDef) return { waiting: true };
+  if (unbuilt || wrongBuiltDef || wrongAttemptDef || wrongSavedDef) return { waiting: true };
 
   const samePreviousOk =
     !attemptAdvanced &&
@@ -302,7 +313,8 @@ export function BundleDelivery({
     targetDefHash !== null
       ? d.status === "failed"
         ? (d.attempt_saved_definition_hash ?? d.attempt_definition_hash) === targetDefHash
-        : d.attempt_definition_hash === targetDefHash
+        : d.attempt_definition_hash === targetDefHash &&
+          (d.attempt_saved_definition_hash == null || d.attempt_saved_definition_hash === targetDefHash)
       : d.status === "failed" && !d.built_at && !d.head;
   const fallbackBaseline = reset
     ? follow && !follow.bundle && !isOwnOutcomeWithoutBaseline

@@ -1270,16 +1270,17 @@ impl SharedInputs {
         ) = state
             .db
             .read(move |c| {
-                let heads = current_bundle_heads(c)?;
+                let tx = c.unchecked_transaction()?;
+                let heads = current_bundle_heads(&tx)?;
                 let mut all = named;
                 all.extend(heads.iter().map(|(b, h)| (b.clone(), h.clone())));
-                let sizes = crate::compiler::store::head_sizes(c, &all)?;
-                let parts = crate::compiler::store::overlay_parts(c, needed2.iter())?;
+                let sizes = crate::compiler::store::head_sizes(&tx, &all)?;
+                let parts = crate::compiler::store::overlay_parts(&tx, needed2.iter())?;
                 let mut sets = BTreeMap::new();
                 let mut overlay = BTreeMap::new();
                 let mut directory_bytes = 0u64;
                 // Select a head and both charges from the same SQLite snapshot.
-                let mut query = c.prepare(
+                let mut query = tx.prepare(
                     "SELECT s.provider_id, s.head_id, s.overlay_bytes, s.index_bytes
                          FROM verdict_set_state s JOIN lookup_providers p
                          ON p.id = s.provider_id AND p.cache_generation = s.generation",
@@ -1293,7 +1294,15 @@ impl SharedInputs {
                         directory_bytes = directory_bytes.saturating_add(row.get(3)?);
                     }
                 }
-                Ok::<_, CoreError>((heads, sets, sizes, parts, overlay, directory_bytes, edge_keys(c)?))
+                Ok::<_, CoreError>((
+                    heads,
+                    sets,
+                    sizes,
+                    parts,
+                    overlay,
+                    directory_bytes,
+                    edge_keys(&tx)?,
+                ))
             })
             .await?;
         Ok(Self {

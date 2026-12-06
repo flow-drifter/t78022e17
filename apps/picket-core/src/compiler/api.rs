@@ -289,24 +289,32 @@ async fn bundle_status(
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<BundleDetail>> {
     let building = s.compiler.busy_bundles();
-    let model = s.config.model().await?;
-    if !model.bundles.contains_key(&id) {
-        return Err(ApiError::not_found("no such bundle"));
-    }
     let b = id.clone();
+    #[cfg(feature = "testkit")]
+    let pause = s.compiler.take_status_read_pause();
     let Some((status, shards, ip_shards, dry_run, safety_checks)) = s
         .db
         .read(move |c| {
-            let def = &model.bundles[&b];
-            let Some(inc) = super::store::incarnation(c, &b)? else {
-                // Deleted between the cached model snapshot and the DB read: never leak a leftover row.
+            // Hold one SQLite read snapshot across `bundles` (definition + incarnation),
+            // `bundle_builds`, `bundle_shards`, `bundle_ip_shards`, `alerts`, and safety checks so
+            // a concurrent delete that seals an unowned row can never tear across reads.
+            let tx = c.unchecked_transaction()?;
+            let Some(inc) = super::store::incarnation(&tx, &b)? else {
                 return Ok::<_, anyhow::Error>(None);
             };
-            let row = super::store::build_row(c, &b)?;
+            #[cfg(feature = "testkit")]
+            if let Some(pause) = pause {
+                pause();
+            }
+            let model = crate::config::store::load_model(&tx)?;
+            let Some(def) = model.bundles.get(&b) else {
+                return Ok(None);
+            };
+            let row = super::store::build_row(&tx, &b)?;
             let stale_row = row
                 .as_ref()
                 .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, Some(inc)));
-            let open_alerts: i64 = c.query_row(
+            let open_alerts: i64 = tx.query_row(
                 "SELECT count(*) FROM alerts WHERE state = 'open' AND bundle_id = ?1",
                 [&b],
                 |r| r.get(0),
@@ -316,7 +324,7 @@ async fn bundle_status(
             let (shards, ips) = if !has_live_shards {
                 (Vec::new(), Vec::new())
             } else {
-                let mut st = c.prepare(
+                let mut st = tx.prepare(
                     "SELECT part, shard, keys, base_blake3, deltas, overlay_entries, mem_bytes, disk_bytes, created_at
                      FROM bundle_shards WHERE bundle_id = ?1 ORDER BY part DESC, shard",
                 )?;
@@ -335,7 +343,7 @@ async fn bundle_status(
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut st = c.prepare(
+                let mut st = tx.prepare(
                     "SELECT ip_shard, runs, base_blake3, deltas, overlay_entries, mem_bytes FROM bundle_ip_shards
                      WHERE bundle_id = ?1 ORDER BY ip_shard",
                 )?;
@@ -353,8 +361,8 @@ async fn bundle_status(
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 (shards, ips)
             };
-            let dry = super::tier::last_dry_run(c, &b)?;
-            let checks = super::warn::safety_checks(c, &model, &b, &building)?;
+            let dry = super::tier::last_dry_run(&tx, &b)?;
+            let checks = super::warn::safety_checks(&tx, &model, &b, &building)?;
             Ok::<_, anyhow::Error>(Some((status, shards, ips, dry, checks)))
         })
         .await?
@@ -395,8 +403,9 @@ async fn versions(
     let b = id.clone();
     let (rows, current) =
         s.db.read(move |c| {
-            let current = super::store::current_head(c, &b)?;
-            let mut st = c.prepare(
+            let tx = c.unchecked_transaction()?;
+            let current = super::store::current_head(&tx, &b)?;
+            let mut st = tx.prepare(
                 "SELECT head_id, published_at, feed_runs_json, definition_hash, stats_json, last_used_at
                  FROM bundle_versions WHERE bundle_id = ?1 AND (?2 IS NULL OR (published_at || head_id) < ?2)
                  ORDER BY published_at DESC, head_id DESC LIMIT ?3",

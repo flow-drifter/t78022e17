@@ -1224,15 +1224,27 @@ impl CoreStore {
             }
             drop(vb);
             tx.execute(
-                "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, stats_json)
-                 VALUES (?1, ?2, '', ?3, ?4, 'ok', ?5)
+                "INSERT OR IGNORE INTO bundles(id, name, \"purpose\", max_shard_keys)
+                 VALUES (?1, ?1, 'block', 1000000)",
+                [bundle_id],
+            )?;
+            let inc: i64 = tx.query_row(
+                "SELECT incarnation FROM bundles WHERE id = ?1",
+                [bundle_id],
+                |r| r.get(0),
+            )?;
+            let state_json = json!({ "incarnation": inc }).to_string();
+            tx.execute(
+                "INSERT INTO bundle_builds(bundle_id, feed_runs_json, definition_hash, head_id, built_at, status, stats_json, state_json)
+                 VALUES (?1, ?2, '', ?3, ?4, 'ok', ?5, ?6)
                  ON CONFLICT(bundle_id) DO UPDATE SET
                     feed_runs_json = excluded.feed_runs_json,
                     head_id = excluded.head_id,
                     built_at = excluded.built_at,
                     status = 'ok',
-                    stats_json = excluded.stats_json",
-                params![bundle_id, feed_runs_json, head_id, issued_at, stats_json],
+                    stats_json = excluded.stats_json,
+                    state_json = excluded.state_json",
+                params![bundle_id, feed_runs_json, head_id, issued_at, stats_json, state_json],
             )?;
             Ok(Decision::Publish(()))
         })?;

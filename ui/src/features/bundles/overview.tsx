@@ -23,13 +23,22 @@ import { CopyValue } from "@/features/profiles/copy";
 import { profileFollowKey } from "@/features/profiles/data";
 import { endFollow, reserveFollow, startFollow, type Follow } from "@/features/rollout/follow";
 import { configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
-import { stat, type BuildProgress, type useBundleBuild } from "./data";
+import { buildRequestResult, stat, type BuildAsk, type BuildProgress, type useBundleBuild } from "./data";
 import { profilesUsing } from "./delivery";
 
 const took = (ms: number | null) => (ms === null ? "" : ` in ${formatSeconds(ms / 1000)}`);
 
+/** True only when the current bundle status still reflects this failed request's own attempt. */
+function failureShownInDelivery(ask: BuildAsk, d: BundleDetail | undefined, hasError: boolean): boolean {
+  if (hasError || !d || d.building || d.status !== "failed") return false;
+  if (!ask.requestId) return true;
+  const res = buildRequestResult(ask.requestId, d, ask.answered);
+  if (res?.kind !== "failed") return false;
+  return d.attempt === undefined || d.attempt === res.attempt;
+}
+
 /** In words, what became of the build asked for. */
-export function buildWords(p: BuildProgress): string {
+export function buildWords(p: BuildProgress, showDeliveryFailureHint = true): string {
   switch (p.state) {
     case "queued":
       return "Waiting for its turn";
@@ -37,10 +46,14 @@ export function buildWords(p: BuildProgress): string {
       return "Building now";
     case "done":
       return `Finished${took(p.ms)}`;
-    case "failed":
-      return `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}. Edges keep the previous version; the reason is under Delivery to edges`;
+    case "failed": {
+      const base = `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}`;
+      return showDeliveryFailureHint ? `${base}. Edges keep the previous version; the reason is under Delivery to edges` : base;
+    }
     case "superseded":
       return "Replaced by a newer build before it finished";
+    case "replaced":
+      return "Bundle was recreated; the earlier build outcome is no longer available";
     case "evicted":
       return "Completed earlier; its outcome is no longer retained";
     case "removed":
@@ -61,12 +74,14 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
     );
   if (!build.ask || !build.progress) return null;
   const p = build.progress;
+  const showDeliveryFailureHint =
+    p.state !== "failed" || failureShownInDelivery(build.ask, build.detail.data, Boolean(build.detail.error));
   const tone =
     p.state === "failed"
       ? "critical"
       : p.state === "done"
         ? "ok"
-        : p.state === "evicted" || p.state === "removed"
+        : p.state === "replaced" || p.state === "evicted" || p.state === "removed"
           ? "neutral"
           : "info";
   return (
@@ -75,10 +90,11 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
         Build asked for at {formatTime(build.ask.at)}
         {build.already ? " (one was already waiting)" : ""}:
       </span>
-      <StatusText tone={tone}>{buildWords(p)}</StatusText>
+      <StatusText tone={tone}>{buildWords(p, showDeliveryFailureHint)}</StatusText>
       {(p.state === "done" ||
         p.state === "failed" ||
         p.state === "superseded" ||
+        p.state === "replaced" ||
         p.state === "evicted" ||
         p.state === "removed") && (
         <Button type="button" variant="ghost" size="sm" className="ml-auto" onClick={build.dismiss}>

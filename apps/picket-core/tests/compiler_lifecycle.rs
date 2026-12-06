@@ -2156,6 +2156,366 @@ async fn pre_upgrade_base_db_migration_publication_and_setup_read_retry() {
     );
 }
 
+/// Regression for Finding (1): `GET /bundles/{id}/status` and `GET /bundles/status` hold one
+/// consistent SQLite read snapshot across `bundles` (definition + incarnation), `bundle_builds`,
+/// `bundle_shards`, and `bundle_ip_shards` so a concurrent `DELETE` that seals an unowned row
+/// before removing `bundles` can never tear across reads and expose the sealed pre-delete build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_detail_and_list_hold_consistent_snapshot_across_delete_seal() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n||198.51.100.1^\n").await;
+    idle(&c).await;
+
+    // Part A: `GET /bundles/b-snap/status` paused between `incarnation` and `build_row`.
+    put_entity(
+        &c,
+        "bundles",
+        "b-snap",
+        json!({"id": "b-snap", "name": "Snap", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let h1 = settle(&c, "b-snap").await.expect("initial head");
+    idle(&c).await;
+    let inc1: i64 = c
+        .state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = 'b-snap'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(
+                picket_core::compiler::store::incarnation(db, "b-snap")?.expect("inc1"),
+            )
+        })
+        .await
+        .unwrap();
+
+    let (at_read_tx, at_read_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    c.state.compiler.pause_next_status_read(move || {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = at_read_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = release_rx.recv();
+    });
+
+    let detail_req = ui(&c, Method::GET, "/bundles/b-snap/status");
+    let detail_fut = tokio::spawn(async move {
+        let r = detail_req.send().await.unwrap();
+        let status = r.status();
+        let body: serde_json::Value = r.json().await.unwrap();
+        (status, body)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), at_read_rx)
+        .await
+        .expect("detail read paused after incarnation")
+        .unwrap();
+
+    // Commit a real HTTP DELETE while `detail_fut` is paused inside its SQLite read transaction:
+    // this runs `seal_incarnation_before_delete` (stamping `inc1` onto `bundle_builds`) and removes `bundles`.
+    let del = ui(&c, Method::DELETE, "/bundles/b-snap")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success());
+    let (live_after_del, sealed_inc) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>((
+                picket_core::compiler::store::incarnation(db, "b-snap")?,
+                picket_core::compiler::store::build_state(db, "b-snap")?.and_then(|s| s.incarnation),
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_after_del, None);
+    // `retire` may already have deleted `bundle_builds`, or if still present it is sealed to `inc1`.
+    assert!(
+        sealed_inc.is_none() || sealed_inc == Some(inc1),
+        "sealed_inc={sealed_inc:?}"
+    );
+
+    release_tx.send(()).unwrap();
+    let (detail_code, detail_body) = detail_fut.await.unwrap();
+    assert_eq!(detail_code, reqwest::StatusCode::OK);
+    assert_eq!(
+        detail_body["status"], "never",
+        "consistent pre-delete snapshot must not match post-delete sealed row (old head {h1}): {detail_body}"
+    );
+    assert_eq!(detail_body["head"], serde_json::Value::Null);
+    assert!(detail_body["shards"].as_array().unwrap().is_empty());
+    assert!(detail_body["ip_shards"].as_array().unwrap().is_empty());
+
+    let (after_code, _) = get(&c, "/bundles/b-snap/status").await;
+    assert_eq!(after_code, reqwest::StatusCode::NOT_FOUND);
+    idle(&c).await;
+
+    // Part B: `GET /bundles/status` list paused between `incarnations` and `build_rows`.
+    put_entity(
+        &c,
+        "bundles",
+        "b-snap",
+        json!({"id": "b-snap", "name": "Snap2", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let h2 = settle(&c, "b-snap").await.expect("second head");
+    idle(&c).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = 'b-snap'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let (at_list_tx, at_list_rx) = tokio::sync::oneshot::channel::<()>();
+    let (rel_list_tx, rel_list_rx) = std::sync::mpsc::channel::<()>();
+    c.state.compiler.pause_next_status_read(move || {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = at_list_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = rel_list_rx.recv();
+    });
+
+    let list_req = ui(&c, Method::GET, "/bundle-status");
+    let list_fut = tokio::spawn(async move {
+        let r = list_req.send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        r.json::<serde_json::Value>().await.unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(15), at_list_rx)
+        .await
+        .expect("status list paused after incarnations")
+        .unwrap();
+
+    let del2 = ui(&c, Method::DELETE, "/bundles/b-snap")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del2.status().is_success());
+    rel_list_tx.send(()).unwrap();
+
+    let list_body = list_fut.await.unwrap();
+    let item = list_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["bundle"] == "b-snap")
+        .expect("pre-delete snapshot includes b-snap");
+    assert_eq!(
+        item["status"], "never",
+        "status list must not tear with post-delete sealed row (old head {h2}): {item}"
+    );
+    assert_eq!(item["head"], serde_json::Value::Null);
+
+    let (_, list_after) = get(&c, "/bundle-status").await;
+    assert!(
+        list_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["bundle"] != "b-snap"),
+        "post-delete status list omits deleted bundle: {list_after}"
+    );
+}
+
+/// Regression for Finding (2): an incarnation-owned compaction retry is NOT lost when a `rerank`
+/// request queues and hits an early setup read failure before identifying the incarnation; both
+/// execute on retry for the same incarnation, and neither contaminates a replacement incarnation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_retains_owned_compaction_across_queued_rerank_setup_failure_and_recreate() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    save(&c, "f", "||a.example^\n||b.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-comp",
+        json!({"id": "b-comp", "name": "Comp", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let _ = settle(&c, "b-comp").await;
+    idle(&c).await;
+
+    // Seed a delta on `hot/0` so we can verify compaction actually rebases it (`base_seq` advances).
+    save(&c, "f", "||a.example^\n||b.example^\n||c.example^\n").await;
+    let _ = settle(&c, "b-comp").await;
+    idle(&c).await;
+    let base_seq_before: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT base_seq FROM bundle_shards WHERE bundle_id = 'b-comp' AND part = 'hot' AND shard = 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+
+    // 1. Fail a compaction attempt AFTER identifying `inc1` -> `RetryWork.owned` stores `(inc1, compact: ["hot/0"])`.
+    let mut events = c.state.compiler.events();
+    c.state
+        .compiler
+        .fail_next_build("b-comp", "transient compaction failure");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-comp",
+        Request {
+            reasons: ["compact hot/0".into()].into(),
+            compact: ["hot/0".to_string()].into(),
+            ..Request::default()
+        },
+        Priority::P0,
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    // 2. While `owned` compaction waits for retry, a `rerank` request queues and hits an EARLY
+    //    setup read failure BEFORE identifying the incarnation. Neither the owned compaction nor
+    //    the queued rerank may be lost.
+    c.state
+        .compiler
+        .fail_next_setup_read("b-comp", "early setup read error on rerank");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-comp",
+        Request {
+            reasons: ["queued rerank".into()].into(),
+            rerank: true,
+            ..Request::default()
+        },
+        Priority::P0,
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    // 3. Advance past RETRY_AFTER: the retry runs for `inc1` and executes the preserved compaction
+    //    (`base_seq` on `hot/0` advances and `deltas == 0`).
+    time.advance(RETRY_AFTER + std::time::Duration::from_secs(65));
+    let built = next_build(&c, &mut events, "b-comp").await;
+    assert!(
+        matches!(built, BuildEvent::Built { head: Some(_), .. }),
+        "expected preserved compaction retry to build: {built:?}"
+    );
+    idle(&c).await;
+    let (base_seq_after, deltas_after): (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT base_seq, deltas FROM bundle_shards WHERE bundle_id = 'b-comp' AND part = 'hot' AND shard = 0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        base_seq_after > base_seq_before && deltas_after == 0,
+        "preserved compaction must rebase hot/0 (before={base_seq_before}, after={base_seq_after}, deltas={deltas_after})"
+    );
+
+    // 4. Repeat owned compaction failure + queued rerank setup failure, then delete & recreate as a
+    //    new incarnation while config watch is paused: the new incarnation must build fresh without
+    //    inheriting the old incarnation's retry work.
+    c.state
+        .compiler
+        .fail_next_build("b-comp", "old inc compaction failure");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-comp",
+        Request {
+            reasons: ["old compact".into()].into(),
+            compact: ["hot/0".to_string()].into(),
+            ..Request::default()
+        },
+        Priority::P0,
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    c.state
+        .compiler
+        .fail_next_setup_read("b-comp", "old inc rerank setup err");
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "b-comp",
+        Request {
+            reasons: ["old rerank".into()].into(),
+            rerank: true,
+            ..Request::default()
+        },
+        Priority::P0,
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+
+    let del = ui(&c, Method::DELETE, "/bundles/b-comp")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success());
+    assert_eq!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Retired {
+            bundle: "b-comp".into()
+        }
+    );
+    idle(&c).await;
+    assert!(
+        c.state
+            .compiler
+            .pending()
+            .retrying
+            .iter()
+            .all(|(b, _)| b != "b-comp"),
+        "retiring old incarnation clears its retry timer and carried work"
+    );
+
+    let recreate = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-comp", "name": "Comp2", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(recreate.status().is_success());
+    assert!(matches!(
+        next_build(&c, &mut events, "b-comp").await,
+        BuildEvent::Built { head: Some(_), .. }
+    ));
+    idle(&c).await;
+    let (_, st_new) = get(&c, "/bundles/b-comp/status").await;
+    assert_eq!(st_new["status"], "ok");
+    assert_eq!(st_new["attempt"].as_u64(), Some(1));
+}
+
 fn request_bundle(c: &Core, bundle: &str, reason: &str, force: bool) {
     c.state.compiler.request(
         &picket_core::compiler::BuildCx::of(&c.state),

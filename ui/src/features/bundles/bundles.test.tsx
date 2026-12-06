@@ -669,6 +669,193 @@ describe("adding feeds to a bundle", () => {
         }),
       ).state,
     ).toBe("done");
+
+    // Finding (3): unchanged pre-save failure under a tier hold MUST NOT settle a new follow
+    // (both when baseline captured `attemptSavedDefinitionHash` and when an older baseline only has
+    // `attemptDefinitionHash` / `attempt`), whereas a fresh re-failure (`attempt` advanced) does.
+    const heldPreSaveFailed: BundleDetail = {
+      ...failedPrev,
+      attempt: 2,
+      attempt_definition_hash: "eff-A",
+      attempt_saved_definition_hash: "saved-B",
+      failed_at: "2026-11-23T10:02:00Z",
+    };
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: heldPreSaveFailed,
+        follow: {
+          id: 10,
+          what: "Bundle saved",
+          since: 10_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
+        },
+        baseline: {
+          status: "failed",
+          head: failedPrev.head ?? null,
+          builtAt: failedPrev.built_at ?? null,
+          error: failedPrev.error ?? null,
+          failedAt: "2026-11-23T10:02:00Z",
+          building: false,
+          attempt: 2,
+          attemptDefinitionHash: "eff-A",
+          attemptSavedDefinitionHash: "saved-B",
+          feedRuns: { "manual-block": 7 },
+          readAt: 0,
+        },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Even if a hand-crafted baseline omitted `attempt` and `attemptSavedDefinitionHash`, an
+    // unchanged pre-save failure under a tier hold (`attempt_definition_hash === "eff-A"`) waits.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: { ...heldPreSaveFailed, attempt: undefined },
+        follow: {
+          id: 11,
+          what: "Bundle saved",
+          since: 11_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
+        },
+        baseline: {
+          status: "failed",
+          head: failedPrev.head ?? null,
+          builtAt: failedPrev.built_at ?? null,
+          error: failedPrev.error ?? null,
+          failedAt: "2026-11-23T10:02:00Z",
+          building: false,
+          attempt: null,
+          attemptDefinitionHash: "eff-A",
+          feedRuns: { "manual-block": 7 },
+          readAt: 0,
+        },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // A fresh attempt (`attempt: 3 > 2`) failing for saved B under held effective A DOES settle failed.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: { ...heldPreSaveFailed, attempt: 3 },
+        follow: {
+          id: 12,
+          what: "Bundle saved",
+          since: 12_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-B" }, edges: [], none: false },
+        },
+        baseline: {
+          status: "failed",
+          head: failedPrev.head ?? null,
+          builtAt: failedPrev.built_at ?? null,
+          error: failedPrev.error ?? null,
+          failedAt: "2026-11-23T10:02:00Z",
+          building: false,
+          attempt: 2,
+          attemptDefinitionHash: "eff-A",
+          attemptSavedDefinitionHash: "saved-B",
+          feedRuns: { "manual-block": 7 },
+          readAt: 0,
+        },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false, failed: true });
+
+    // Finding (3): a successful build from saved B on held effective tier A (`built_definition_hash: "A"`,
+    // `attempt_definition_hash: "A"`, `attempt_saved_definition_hash: "B"`) MUST NOT complete a follow for A.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          attempt: 3,
+          head: "h-from-B",
+          built_at: "2026-11-23T11:20:00Z",
+          built_definition_hash: "saved-def-A",
+          attempt_definition_hash: "saved-def-A",
+          attempt_saved_definition_hash: "saved-def-B",
+        },
+        follow: {
+          id: 13,
+          what: "Bundle saved",
+          since: 13_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "old", attemptDefinitionHash: "old" },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+
+    // Historical fallback (older server omitting `attempt_saved_definition_hash`): stays waiting on
+    // unchanged `sameAttempt`, and completes once a fresh attempt succeeds with matching built hash.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          attempt: 1,
+          built_definition_hash: "saved-def-A",
+          attempt_definition_hash: "saved-def-A",
+          attempt_saved_definition_hash: null,
+        },
+        follow: {
+          id: 14,
+          what: "Bundle saved",
+          since: 14_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "saved-def-A", attemptDefinitionHash: "saved-def-A" },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          attempt: 2,
+          head: "h-fresh-A",
+          built_at: "2026-11-23T11:25:00Z",
+          built_definition_hash: "saved-def-A",
+          attempt_definition_hash: "saved-def-A",
+          attempt_saved_definition_hash: null,
+        },
+        follow: {
+          id: 15,
+          what: "Bundle saved",
+          since: 15_000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "saved-def-A", attemptDefinitionHash: "saved-def-A" },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false });
   });
 
   it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {
