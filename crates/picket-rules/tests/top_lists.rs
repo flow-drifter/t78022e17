@@ -122,7 +122,30 @@ fn find_snapshots_lock_dir(path: &Path) -> Option<PathBuf> {
 struct SharedCacheLock {
     dir: PathBuf,
     #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(unix)]
     _file: std::fs::File,
+}
+
+impl SharedCacheLock {
+    fn matches_dir(&self, needed_dir: &Path) -> bool {
+        if self.dir != needed_dir {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(needed_dir).is_ok_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.file_type().is_dir()
+                    && (meta.dev(), meta.ino()) == self.dev_ino
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -145,12 +168,13 @@ fn acquire_shared_lock_on_dir(lock_dir: &Path) -> Result<Option<SharedCacheLock>
         .metadata()
         .map_err(|e| format!("inspecting {}: {e}", lock_dir.display()))?;
     if !fmeta.file_type().is_dir() || (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino()) {
-        return Err(format!("{} changed while opening", lock_dir.display()));
+        return Ok(None);
     }
     file.lock_shared()
         .map_err(|e| format!("locking {}: {e}", lock_dir.display()))?;
     Ok(Some(SharedCacheLock {
         dir: lock_dir.to_path_buf(),
+        dev_ino: (fmeta.dev(), fmeta.ino()),
         _file: file,
     }))
 }
@@ -564,7 +588,10 @@ fn acquire_converged_snapshot_lock(
             drop(held_lock);
             return Ok((None, resolved?));
         };
-        if held_lock.as_ref().is_some_and(|lock| lock.dir == needed_dir) {
+        if held_lock
+            .as_ref()
+            .is_some_and(|lock| lock.matches_dir(&needed_dir))
+        {
             return Ok((held_lock, resolved?));
         }
         drop(held_lock);
@@ -577,7 +604,10 @@ fn acquire_converged_snapshot_lock(
         drop(held_lock);
         return Ok((None, resolved?));
     };
-    if held_lock.as_ref().is_some_and(|lock| lock.dir == needed_dir) {
+    if held_lock
+        .as_ref()
+        .is_some_and(|lock| lock.matches_dir(&needed_dir))
+    {
         return Ok((held_lock, resolved?));
     }
     Err(format!(
@@ -3965,5 +3995,305 @@ mod manifest_tests {
             b"keep-recovery\n"
         );
         assert_eq!(std::fs::read(&canary_manifest).unwrap(), b"keep-manifest\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reproduce_dangling_fallback_keeps_requested_id_when_another_writer_switches_current() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("dangling-fallback-id");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+        let (id_a, id_b) = (&ids[0], &ids[1]);
+
+        let orig_a = std::fs::read_to_string(&manifests[0]).unwrap();
+        let marked_a = format!("{orig_a}# keep-A-fallback\n");
+        let marked_path_a = rig.tmp.path().join("marked-a.tsv");
+        std::fs::write(&marked_path_a, &marked_a).unwrap();
+
+        // 1) Dangling current -> snapshots/A; another writer restores A AND switches current -> B
+        //    right before `recover_dangling_current` locks. `reproduce` must keep A as the
+        //    required identity throughout fallback, capture A's verified manifest, and publish A.
+        let c1 = rig.tmp.path().join("c1");
+        let s1_a = c1.join("snapshots").join(id_a);
+        let cur1 = c1.join("current");
+        assert!(rig.repro(&c1, &marked_path_a).status.success());
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        std::fs::remove_file(&cur1).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur1).unwrap();
+        let rep1 = c1.join("snapshots").join(format!(".replacing.{id_a}.intact"));
+        std::fs::create_dir_all(&rep1).unwrap();
+        std::fs::rename(&s1_a, rep1.join("old")).unwrap();
+        assert!(!cur1.exists());
+
+        let race_bin = rig.tmp.path().join("writer-switch-bin");
+        std::fs::create_dir_all(&race_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), race_bin.join("curl")).unwrap();
+        let hook1 = rig.tmp.path().join("hook1.flag");
+        ShellRig::write_exec(
+            &race_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ ! -f \"$HOOK_FLAG\" ]; then\n",
+                "  : > \"$HOOK_FLAG\"\n",
+                "  if [ \"${RESTORE_A:-1}\" -eq 1 ]; then\n",
+                "    /usr/bin/mv \"$REP_DIR/old\" \"$CACHE/snapshots/$ID_A\"\n",
+                "  fi\n",
+                "  rm -rf \"$REP_DIR\"\n",
+                "  ln -sfn \"snapshots/$ID_B\" \"$CACHE/.cur.other\"\n",
+                "  /usr/bin/mv -T \"$CACHE/.cur.other\" \"$CACHE/current\"\n",
+                "fi\n",
+                "exec /usr/bin/flock \"$@\"\n",
+            ),
+        );
+        let out1 = rig.run(
+            &c1,
+            Some(&race_bin),
+            &[
+                ("HOOK_FLAG", hook1.to_str().unwrap()),
+                ("RESTORE_A", "1"),
+                ("REP_DIR", rep1.to_str().unwrap()),
+                ("CACHE", c1.to_str().unwrap()),
+                ("ID_A", id_a.as_str()),
+                ("ID_B", id_b.as_str()),
+            ],
+            &["reproduce", cur1.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(hook1.exists(), "writer-switch hook did not fire");
+        assert!(
+            out1.status.success(),
+            "fallback reproduce for A failed: {}",
+            String::from_utf8_lossy(&out1.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out1.stdout).contains(&format!("snapshot {id_a} is current:")),
+            "reproduce did not publish A: {}",
+            String::from_utf8_lossy(&out1.stdout)
+        );
+        assert_eq!(verify_snapshot_checked(&cur1), Ok(Some(id_a.clone())));
+        assert_eq!(
+            std::fs::read(s1_a.join(MANIFEST_NAME)).unwrap(),
+            marked_a.as_bytes()
+        );
+
+        // 2) Same race, except the other writer removes A completely and switches current -> B:
+        //    `reproduce` must fail cleanly without touching or announcing B.
+        let c2 = rig.tmp.path().join("c2");
+        let s2_a = c2.join("snapshots").join(id_a);
+        let cur2 = c2.join("current");
+        assert!(rig.repro(&c2, &marked_path_a).status.success());
+        assert!(rig.repro(&c2, &manifests[1]).status.success());
+        std::fs::remove_file(&cur2).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur2).unwrap();
+        let rep2 = c2.join("snapshots").join(format!(".replacing.{id_a}.gone"));
+        std::fs::create_dir_all(&rep2).unwrap();
+        std::fs::rename(&s2_a, rep2.join("old")).unwrap();
+        let hook2 = rig.tmp.path().join("hook2.flag");
+        std::fs::write(&rig.curl_log, b"").unwrap();
+        let out2 = rig.run(
+            &c2,
+            Some(&race_bin),
+            &[
+                ("HOOK_FLAG", hook2.to_str().unwrap()),
+                ("RESTORE_A", "0"),
+                ("REP_DIR", rep2.to_str().unwrap()),
+                ("CACHE", c2.to_str().unwrap()),
+                ("ID_A", id_a.as_str()),
+                ("ID_B", id_b.as_str()),
+            ],
+            &["reproduce", cur2.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(hook2.exists(), "writer-remove-A hook did not fire");
+        assert!(
+            !out2.status.success(),
+            "reproduce switched from requested A to B when A disappeared"
+        );
+        assert!(std::fs::read_to_string(&rig.curl_log).unwrap().is_empty());
+        assert_eq!(verify_snapshot_checked(&cur2), Ok(Some(id_b.clone())));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renamed_recreated_cache_inode_convergence_and_failing_flock_propagation() {
+        let rig = ShellRig::new("inode-converge-flock-err");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let flock_bin = rig.install_flock_probe("flock-bin");
+
+        // 1) Rust: cache directory is renamed away and recreated at the EXACT SAME pathname
+        //    (new `snapshots/` inode). Convergence must compare `(dev, ino)` of the held FD,
+        //    re-lock the new inode, and visibly contend with a publisher on the new cache.
+        let r_cache = rig.tmp.path().join("rust-recreate");
+        let r_old = rig.tmp.path().join("rust-recreate.old");
+        rig.seed_legacy_cache(&r_cache, &ids, &["s1", "s2", "s3"]);
+        let r_marker = rig.tmp.path().join("rust-recreate-m");
+        let r_state = rig.tmp.path().join("rust-recreate-s");
+        let mut r_pub = None;
+        let mut r_steps = Vec::new();
+        let mut opened = open_snapshot_with_step_hook(
+            &r_cache,
+            true,
+            |step, locked| {
+                r_steps.push(step);
+                if step == 0 {
+                    std::fs::rename(&r_cache, &r_old).unwrap();
+                    rig.seed_legacy_cache(&r_cache, &ids, &["s1", "s2", "s3"]);
+                } else if step == 1 {
+                    assert_eq!(
+                        locked,
+                        Some(
+                            std::fs::canonicalize(r_cache.join("snapshots"))
+                                .unwrap()
+                                .as_path()
+                        )
+                    );
+                    let t = rig.spawn_shell(
+                        &r_cache,
+                        &flock_bin,
+                        None,
+                        &[
+                            ("FLOCK_MARKER", r_marker.to_str().unwrap()),
+                            ("FLOCK_STATE", r_state.to_str().unwrap()),
+                        ],
+                        &["reproduce", manifests[3].to_str().unwrap()],
+                    );
+                    ShellRig::wait_for_path(&r_marker, "publisher after Rust inode re-lock");
+                    assert_eq!(
+                        std::fs::read_to_string(&r_state).unwrap().trim(),
+                        "contended",
+                        "Rust kept old inode lock instead of re-locking recreated snapshots/"
+                    );
+                    assert!(r_cache.join("snapshots").join(&ids[0]).exists());
+                    r_pub = Some(t);
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(r_steps, vec![0, 1]);
+        assert!(r_pub.unwrap().join().unwrap().status.success());
+        assert!(!r_cache.join("snapshots").join(&ids[0]).exists());
+        ShellRig::verify_all_opened_lists(&mut opened, &ids[0]);
+
+        // 2) Rust: continuous rename/recreate across all retry rounds fails cleanly with bounded
+        //    convergence error.
+        let churn = rig.tmp.path().join("rust-churn");
+        rig.seed_legacy_cache(&churn, &ids, &["s1", "s2", "s3"]);
+        let err = open_snapshot_with_step_hook(
+            &churn,
+            true,
+            |step, _| {
+                std::fs::rename(&churn, rig.tmp.path().join(format!("rust-churn.old.{step}"))).unwrap();
+                rig.seed_legacy_cache(&churn, &ids, &["s1", "s2", "s3"]);
+            },
+            || {},
+        )
+        .err()
+        .expect("continuous inode churn must fail convergence");
+        assert!(err.contains("did not converge"), "unexpected error: {err}");
+
+        // 3) Shell `verify`: cache renamed away and recreated at same pathname right after first
+        //    `flock -s 8`; FD 8 inode check detects mismatch, re-locks new inode, and contends
+        //    with a pruning publisher on the recreated cache.
+        let sh_cache = rig.tmp.path().join("shell-recreate");
+        let sh_old = rig.tmp.path().join("shell-recreate.old");
+        let sh_seed = rig.tmp.path().join("shell-recreate.seed");
+        rig.seed_legacy_cache(&sh_cache, &ids, &["s1", "s2", "s3"]);
+        rig.seed_legacy_cache(&sh_seed, &ids, &["s1", "s2", "s3"]);
+        let sh_bin = rig.tmp.path().join("sh-inode-bin");
+        std::fs::create_dir_all(&sh_bin).unwrap();
+        let sh_fl_cnt = rig.tmp.path().join("sh-inode-fl-cnt");
+        let sh_pause = rig.tmp.path().join("sh-inode-pause");
+        let sh_go = rig.tmp.path().join("sh-inode-go");
+        ShellRig::write_exec(
+            &sh_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/flock \"$@\"\n",
+                "n=0; [ -f \"$FL_CNT\" ] && n=$(cat \"$FL_CNT\"); n=$((n + 1)); printf '%s' \"$n\" > \"$FL_CNT\"\n",
+                "if [ \"$n\" -eq 1 ]; then\n",
+                "  /usr/bin/mv \"$SH_CACHE\" \"$SH_OLD\"\n",
+                "  /usr/bin/mv \"$SH_SEED\" \"$SH_CACHE\"\n",
+                "fi\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &sh_bin.join("sha256sum"),
+            "#!/bin/sh\nset -eu\nif [ ! -f \"$SHA_PAUSE\" ]; then : > \"$SHA_PAUSE\"; i=0; while [ ! -f \"$SHA_GO\" ]; do i=$((i + 1)); [ \"$i\" -lt 500 ] || break; sleep 0.01; done; fi\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+        let ver_t = rig.spawn_shell(
+            &sh_cache,
+            &sh_bin,
+            None,
+            &[
+                ("FL_CNT", sh_fl_cnt.to_str().unwrap()),
+                ("SH_CACHE", sh_cache.to_str().unwrap()),
+                ("SH_OLD", sh_old.to_str().unwrap()),
+                ("SH_SEED", sh_seed.to_str().unwrap()),
+                ("SHA_PAUSE", sh_pause.to_str().unwrap()),
+                ("SHA_GO", sh_go.to_str().unwrap()),
+            ],
+            &["verify", sh_cache.join("current").to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&sh_pause, "shell verify after inode re-lock");
+        assert_eq!(
+            std::fs::read_to_string(&sh_fl_cnt).unwrap().trim(),
+            "2",
+            "shell verify did not detect recreated cache inode on FD 8"
+        );
+        let sh_m = rig.tmp.path().join("sh-recreate-m");
+        let sh_s = rig.tmp.path().join("sh-recreate-s");
+        let sh_pub = rig.spawn_shell(
+            &sh_cache,
+            &flock_bin,
+            None,
+            &[
+                ("FLOCK_MARKER", sh_m.to_str().unwrap()),
+                ("FLOCK_STATE", sh_s.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&sh_m, "publisher contending on recreated shell cache");
+        assert_eq!(std::fs::read_to_string(&sh_s).unwrap().trim(), "contended");
+        assert!(sh_cache.join("snapshots").join(&ids[0]).exists());
+        std::fs::write(&sh_go, b"go").unwrap();
+        assert!(ver_t.join().unwrap().status.success());
+        assert!(sh_pub.join().unwrap().status.success());
+        assert!(!sh_cache.join("snapshots").join(&ids[0]).exists());
+
+        // 4) Failing `flock` propagates errors cleanly for BOTH `verify` and `reproduce`.
+        let fail_flock = rig.tmp.path().join("fail-flock-bin");
+        std::fs::create_dir_all(&fail_flock).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_flock.join("curl")).unwrap();
+        ShellRig::write_exec(&fail_flock.join("flock"), "#!/bin/sh\nexit 1\n");
+        std::fs::write(&rig.curl_log, b"").unwrap();
+        assert!(
+            !rig.run(
+                &sh_cache,
+                Some(&fail_flock),
+                &[],
+                &["verify", sh_cache.join("current").to_str().unwrap()],
+            )
+            .status
+            .success(),
+            "verify ignored failing flock"
+        );
+        assert!(
+            !rig.run(
+                &sh_cache,
+                Some(&fail_flock),
+                &[],
+                &[
+                    "reproduce",
+                    sh_cache.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+                ],
+            )
+            .status
+            .success(),
+            "reproduce ignored failing flock"
+        );
+        assert!(
+            std::fs::read_to_string(&rig.curl_log).unwrap().is_empty(),
+            "reproduce downloaded lists after flock failed"
+        );
     }
 }

@@ -33,6 +33,7 @@ keep=3
 MANIFEST_NAME='MANIFEST.tsv'
 SNAPSHOTS_DIR='snapshots'
 CURRENT_LINK='current'
+STAT_ID_FMT='%d:%i'
 tab=$(printf '\t')
 cr=$(printf '\r')
 nl='
@@ -388,7 +389,7 @@ recover_dangling_current() { # cache-dir [out-manifest]
 	recovered_snapshot_id=""
 	is_real_dir "$rdc_root/$SNAPSHOTS_DIR" && [ -L "$rdc_root/current" ] && [ ! -e "$rdc_root/current" ] || return 0
 	exec 9<"$rdc_root/$SNAPSHOTS_DIR"
-	flock -x 9
+	flock -x 9 || { exec 9>&-; err "could not lock $rdc_root/$SNAPSHOTS_DIR"; return 1; }
 	recover_dangling_current_locked "$rdc_root" "$rdc_out_manifest"
 	exec 9>&-
 }
@@ -424,6 +425,26 @@ targets_dangling_current_manifest() { # manifest-arg cache-root
 	return 1
 }
 
+capture_recovery_backup_manifest_for_id() { # target-id snapshots-dir out-copy display-arg
+	fbi_target_id="$1"; fbi_snaps_dir="$2"; fbi_out="$3"; fbi_display="$4"
+	if is_hex_len "$fbi_target_id" 16 && [ ! -e "$fbi_snaps_dir/$fbi_target_id" ] && [ ! -L "$fbi_snaps_dir/$fbi_target_id" ]; then
+		for fbi_cand in "$fbi_snaps_dir/.hold.$fbi_target_id".*; do
+			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] || continue
+			if capture_and_validate_manifest "$fbi_cand/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" 2>/dev/null; then
+				return 0
+			fi
+		done
+		for fbi_cand in "$fbi_snaps_dir/.replacing.$fbi_target_id".* "$fbi_snaps_dir/.replacing".*; do
+			[ -d "$fbi_cand" ] && [ ! -L "$fbi_cand" ] && [ -d "$fbi_cand/old" ] && [ ! -L "$fbi_cand/old" ] || continue
+			if capture_and_validate_manifest "$fbi_cand/old/$MANIFEST_NAME" 1 "$fbi_target_id" "$fbi_out" 2>/dev/null; then
+				return 0
+			fi
+		done
+	fi
+	err "manifest is missing or not a regular file: $fbi_display"
+	return 1
+}
+
 # When `reproduce` is pointed at a missing snapshot manifest (through a dangling `current` symlink
 # or a missing `snapshots/<id>`) whose recovery material sits in `.hold.<id>.*` or `.replacing.*/old`,
 # captures and validates a matching HTTPS MANIFEST.tsv directly into `out-copy` bound to the
@@ -431,6 +452,7 @@ targets_dangling_current_manifest() { # manifest-arg cache-root
 # Caller must hold a lock on `snapshots/`.
 capture_recovery_backup_manifest() { # manifest-arg snapshots-dir out-copy
 	fbm_arg="$1"; fbm_snaps_dir="$2"; fbm_out="$3"
+	fbm_target_id=""
 	if [ "$(basename -- "$fbm_arg")" = "$MANIFEST_NAME" ]; then
 		fbm_dir=$(dirname -- "$fbm_arg")
 		while [ "$fbm_dir" != "/" ]; do
@@ -442,7 +464,6 @@ capture_recovery_backup_manifest() { # manifest-arg snapshots-dir out-copy
 		done
 		fbm_leaf=$(basename -- "$fbm_dir")
 		fbm_parent=$(cd -P -- "$(dirname -- "$fbm_dir")" 2>/dev/null && pwd -P || true)
-		fbm_target_id=""
 		if [ -n "$fbm_parent" ] && [ "$fbm_leaf" = "$CURRENT_LINK" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
 			if [ -L "$fbm_parent/current" ] && [ ! -e "$fbm_parent/current" ]; then
 				fbm_link=$(readlink -- "$fbm_parent/current" 2>/dev/null || true)
@@ -451,23 +472,8 @@ capture_recovery_backup_manifest() { # manifest-arg snapshots-dir out-copy
 		elif [ -n "$fbm_parent" ] && [ "$fbm_parent" = "$fbm_snaps_dir" ] && [ ! -e "$fbm_parent/$fbm_leaf" ] && [ ! -L "$fbm_parent/$fbm_leaf" ]; then
 			fbm_target_id="$fbm_leaf"
 		fi
-		if is_hex_len "$fbm_target_id" 16 && [ ! -e "$fbm_snaps_dir/$fbm_target_id" ] && [ ! -L "$fbm_snaps_dir/$fbm_target_id" ]; then
-			for fbm_cand in "$fbm_snaps_dir/.hold.$fbm_target_id".*; do
-				[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] || continue
-				if capture_and_validate_manifest "$fbm_cand/$MANIFEST_NAME" 1 "$fbm_target_id" "$fbm_out" 2>/dev/null; then
-					return 0
-				fi
-			done
-			for fbm_cand in "$fbm_snaps_dir/.replacing.$fbm_target_id".* "$fbm_snaps_dir/.replacing".*; do
-				[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] && [ -d "$fbm_cand/old" ] && [ ! -L "$fbm_cand/old" ] || continue
-				if capture_and_validate_manifest "$fbm_cand/old/$MANIFEST_NAME" 1 "$fbm_target_id" "$fbm_out" 2>/dev/null; then
-					return 0
-				fi
-			done
-		fi
 	fi
-	err "manifest is missing or not a regular file: $fbm_arg"
-	return 1
+	capture_recovery_backup_manifest_for_id "$fbm_target_id" "$fbm_snaps_dir" "$fbm_out" "$fbm_arg"
 }
 
 make_hold_copy() { # src-dir hold-dir
@@ -614,7 +620,7 @@ publish() { # staging-dir [expected-id]
 	mkdir -p "$dir/$SNAPSHOTS_DIR"
 	[ ! -L "$dir/$SNAPSHOTS_DIR" ] || die "$dir/$SNAPSHOTS_DIR must be a directory, not a symlink"
 	exec 9<"$dir/$SNAPSHOTS_DIR"
-	flock -x 9
+	flock -x 9 || { exec 9>&-; die "could not lock $dir/$SNAPSHOTS_DIR"; }
 	recover_dangling_current_locked "$dir"
 
 	verify_dir "$pub_staging" "$pub_want_id" >/dev/null || { exec 9>&-; die "staged snapshot failed verification"; }
@@ -789,9 +795,44 @@ resolve_required_lock_dir() { # resolved-dir orig-arg
 	find_snapshots_lock_dir "$rrl_orig"
 }
 
+# Opens and locks a real `snapshots/` directory on FD 8, verifying its filesystem identity
+# (dev:ino) across open. Returns 0 on success, 1 on transient disappearance/inode swap (retry),
+# or 2 on hard acquisition error (symlink, unreadable, or flock failure).
+acquire_shared_lock_fd8() { # lock-dir
+	asl_dir="$1"
+	[ ! -L "$asl_dir" ] || { err "$asl_dir must be a directory, not a symlink"; return 2; }
+	[ -e "$asl_dir" ] || return 1
+	is_real_dir "$asl_dir" || { err "$asl_dir is not a readable directory"; return 2; }
+	asl_pre_id=$(stat -c "$STAT_ID_FMT" -- "$asl_dir" 2>/dev/null) || return 1
+	exec 8<"$asl_dir"
+	asl_fd_id=$(stat -c "$STAT_ID_FMT" - <&8 2>/dev/null) || { exec 8>&-; err "could not inspect $asl_dir"; return 2; }
+	if [ "$asl_fd_id" != "$asl_pre_id" ]; then
+		exec 8>&-
+		return 1
+	fi
+	if ! flock -s 8; then
+		exec 8>&-
+		err "could not lock $asl_dir"
+		return 2
+	fi
+	locked_snapshots_dir="$asl_dir"
+	return 0
+}
+
+# Returns 0 iff FD 8 is open and its filesystem identity (dev:ino) matches the live real
+# directory at `needed-dir`, detecting cache renames/recreations at the same pathname.
+held_lock_matches_dir() { # needed-dir
+	hlm_dir="$1"
+	[ -n "$locked_snapshots_dir" ] && [ "$hlm_dir" = "$locked_snapshots_dir" ] || return 1
+	is_real_dir "$hlm_dir" || return 1
+	hlm_fd_id=$(stat -c "$STAT_ID_FMT" - <&8 2>/dev/null) || return 1
+	hlm_path_id=$(stat -c "$STAT_ID_FMT" -- "$hlm_dir" 2>/dev/null) || return 1
+	[ -n "$hlm_fd_id" ] && [ "$hlm_fd_id" = "$hlm_path_id" ]
+}
+
 # Acquires a shared lock on the persistent `snapshots/` directory that actually protects
-# `dir-arg` (if managed) and resolves `dir-arg` under that lock, retrying until the held lock
-# converges to the resolved snapshot's required lock. Leaves FD 8 open iff
+# `dir-arg` (if managed) and resolves `dir-arg` under that lock, retrying until the held FD 8's
+# filesystem identity converges to the resolved snapshot's required lock. Leaves FD 8 open iff
 # `locked_snapshots_dir` is non-empty. Sets `locked_snapshots_dir` and `locked_resolved_dir`.
 lock_and_resolve_dir() { # dir-arg
 	lrd_arg="$1"
@@ -799,9 +840,9 @@ lock_and_resolve_dir() { # dir-arg
 	locked_resolved_dir=""
 	lrd_lock=$(find_snapshots_lock_dir "$lrd_arg")
 	if [ -n "$lrd_lock" ]; then
-		exec 8<"$lrd_lock"
-		flock -s 8 || return 1
-		locked_snapshots_dir="$lrd_lock"
+		lrd_rc=0
+		acquire_shared_lock_fd8 "$lrd_lock" || lrd_rc=$?
+		[ "$lrd_rc" -le 1 ] || return 1
 	fi
 	locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
 
@@ -815,22 +856,22 @@ lock_and_resolve_dir() { # dir-arg
 			fi
 			return 0
 		fi
-		if [ "$lrd_needed" = "$locked_snapshots_dir" ]; then
+		if held_lock_matches_dir "$lrd_needed"; then
 			return 0
 		fi
 		if [ -n "$locked_snapshots_dir" ]; then
 			exec 8>&-
 			locked_snapshots_dir=""
 		fi
-		exec 8<"$lrd_needed"
-		flock -s 8 || return 1
-		locked_snapshots_dir="$lrd_needed"
+		lrd_rc=0
+		acquire_shared_lock_fd8 "$lrd_needed" || lrd_rc=$?
+		[ "$lrd_rc" -le 1 ] || return 1
 		locked_resolved_dir=$(cd -P -- "$lrd_arg" 2>/dev/null && pwd -P || true)
 		lrd_round=$((lrd_round + 1))
 	done
 
 	lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_arg")
-	if [ -n "$lrd_needed" ] && [ "$lrd_needed" != "$locked_snapshots_dir" ]; then
+	if [ -n "$lrd_needed" ] && ! held_lock_matches_dir "$lrd_needed"; then
 		if [ -n "$locked_snapshots_dir" ]; then
 			exec 8>&-
 			locked_snapshots_dir=""
@@ -863,27 +904,28 @@ reproduce() { # manifest
 	rep_arg="$1"
 	rep_dir_arg=$(dirname -- "$rep_arg")
 	rep_promoted_id=""
+	rep_required_id=""
 	if [ ! -e "$rep_arg" ]; then
 		rep_recover_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
 		if [ -n "$rep_recover_lock" ]; then
 			rep_recover_root=$(dirname -- "$rep_recover_lock")
 			if targets_dangling_current_manifest "$rep_arg" "$rep_recover_root"; then
-				rep_req_id="$requested_dangling_id"
+				rep_required_id="$requested_dangling_id"
 				captured_manifest=$(mktemp_manifest) || exit 1
 				trap cleanup_work EXIT
-				recover_dangling_current "$rep_recover_root" "$captured_manifest"
-				if [ "$recovered_snapshot_id" = "$rep_req_id" ]; then
+				recover_dangling_current "$rep_recover_root" "$captured_manifest" || exit 1
+				if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
 					rep_promoted_id="$recovered_snapshot_id"
 				else
 					rm -f -- "$captured_manifest"
 					captured_manifest=""
 				fi
 			else
-				recover_dangling_current "$rep_recover_root"
+				recover_dangling_current "$rep_recover_root" || exit 1
 			fi
 		fi
 		if [ -z "$rep_promoted_id" ]; then
-			recover_dangling_current "$dir"
+			recover_dangling_current "$dir" || exit 1
 		fi
 	fi
 
@@ -891,7 +933,7 @@ reproduce() { # manifest
 		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_promoted_id" || exit 1
 	else
 		# Acquire shared lock on persistent `snapshots/` before resolving `current` and converge
-		# until the held lock protects the resolved snapshot; release before downloading/publishing.
+		# until FD 8 protects the resolved snapshot; release before downloading/publishing.
 		lock_and_resolve_dir "$rep_dir_arg" || exit 1
 		if [ -z "$locked_resolved_dir" ] && [ -z "$locked_snapshots_dir" ]; then
 			die "manifest directory not found: $rep_dir_arg"
@@ -904,7 +946,16 @@ reproduce() { # manifest
 		}
 		trap cleanup_work EXIT
 		rep_status=0
-		if [ -n "$locked_resolved_dir" ]; then
+		if [ -n "$rep_required_id" ]; then
+			if [ -z "$locked_snapshots_dir" ]; then
+				err "manifest is missing or not a regular file: $rep_arg"
+				rep_status=1
+			elif [ -d "$locked_snapshots_dir/$rep_required_id" ] && [ ! -L "$locked_snapshots_dir/$rep_required_id" ]; then
+				capture_and_validate_manifest "$locked_snapshots_dir/$rep_required_id/$MANIFEST_NAME" 1 "$rep_required_id" "$captured_manifest" || rep_status=$?
+			else
+				capture_recovery_backup_manifest_for_id "$rep_required_id" "$locked_snapshots_dir" "$captured_manifest" "$rep_arg" || rep_status=$?
+			fi
+		elif [ -n "$locked_resolved_dir" ]; then
 			rep_want_id=""
 			if [ -n "$locked_snapshots_dir" ] && [ "$(dirname -- "$locked_resolved_dir")" = "$locked_snapshots_dir" ]; then
 				classify_snapshot_entry "$locked_snapshots_dir" "$(basename -- "$locked_resolved_dir")"
