@@ -278,6 +278,11 @@ pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> 
     register(tx, b3, kind, size)
 }
 
+/// [`register_named`] stamping a new blob row's `created_at` with `now` (e.g. from core's clock).
+pub fn register_named_at(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
+    register_at(tx, b3, kind, size, now)
+}
+
 /// Streams the file at `src` into the blob store as `expected` (its BLAKE3), through
 /// `staging/` (emptied at every start), checking the hash and the size bound before the rename,
 /// so the store never holds a partial or different file. Filesystem only: register it with
@@ -396,10 +401,15 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
 
 /// Registers a blob already in the store (from [`copy_in`]) and adds one reference.
 pub fn register(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> Result<()> {
+    register_at(tx, b3, kind, size, &crate::util::now_ts())
+}
+
+/// [`register`] stamping a new blob row's `created_at` with `now`.
+pub fn register_at(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64, now: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO blobs(blake3, kind, size, created_at, refcount) VALUES (?1, ?2, ?3, ?4, 1)
          ON CONFLICT(blake3) DO UPDATE SET refcount = refcount + 1",
-        rusqlite::params![b3, kind, size, crate::util::now_ts()],
+        rusqlite::params![b3, kind, size, now],
     )?;
     Ok(())
 }

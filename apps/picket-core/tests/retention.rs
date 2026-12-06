@@ -1059,3 +1059,218 @@ async fn a_blob_goes_only_once_nothing_names_it() {
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
     assert_eq!(stored().await, vec![(false, false); 4]);
 }
+
+/// #130: `BundleRetention::step` reads `cx.clock.now()` instead of the system clock, so moving
+/// core's manual clock drives `bundle_versions` expiry, `last_used_at` stamping and blob grace
+/// deterministically (both past-clock non-expiry and future-clock expiry).
+#[tokio::test(flavor = "multi_thread")]
+async fn bundle_retention_uses_core_manual_clock() {
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+
+    let run_bundle_retention = |c: &common::Core| {
+        let st = c.state.clone();
+        async move {
+            let hook = BundleRetention::of(&st);
+            while hook.step(&RetentionCx::of(&st)).await.unwrap() == Step::More {}
+        }
+    };
+    let version_last_used = |c: &common::Core, head: String| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(move |conn| {
+                    use rusqlite::OptionalExtension;
+                    Ok::<_, anyhow::Error>(
+                        conn.query_row(
+                            "SELECT last_used_at FROM bundle_versions WHERE bundle_id = 'b' AND head_id = ?1",
+                            [&head],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Part 1: advance a manual clock starting now past `bundle_versions`: the old version and its
+    // unreferenced head blob must be collected even though the host clock has not moved.
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+
+    manual_feed(&c, "f", serde_json::json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        serde_json::json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    save(&c, "f", "||a.example^\n").await;
+    let h1 = build(&c, "b").await.expect("v1 head");
+    save(&c, "f", "||a.example^\n||b.example^\n").await;
+    let h2 = build(&c, "b").await.expect("v2 head");
+    assert_ne!(h1, h2);
+    common::settled(&c).await;
+
+    let window = c.state.settings().retention.bundle_versions.as_duration();
+    let hour = Duration::from_secs(3600);
+    assert!(window > hour);
+
+    // Just inside `bundle_versions`: v1 stays, and v2's `last_used_at` is stamped at core's clock.
+    time.advance(window - hour);
+    run_bundle_retention(&c).await;
+    assert!(
+        version_last_used(&c, h1.clone()).await.is_some(),
+        "v1 stays before bundle_versions elapses"
+    );
+    assert_eq!(
+        version_last_used(&c, h2.clone()).await,
+        Some(Some(c.state.clock.now_ts())),
+        "active version is stamped with core's clock"
+    );
+
+    // Past `bundle_versions` (and blob grace): v1 and its head blob are collected.
+    time.advance(hour * 2);
+    run_bundle_retention(&c).await;
+    assert!(
+        version_last_used(&c, h1.clone()).await.is_none(),
+        "v1 is collected once core's manual clock passes bundle_versions"
+    );
+    assert_eq!(
+        version_last_used(&c, h2.clone()).await,
+        Some(Some(c.state.clock.now_ts())),
+        "v2 stays and its last_used_at advances with core's clock"
+    );
+    let h1_blob = c
+        .state
+        .db
+        .read({
+            let h1 = h1.clone();
+            move |conn| picket_core::blobs::info(conn, &h1)
+        })
+        .await
+        .unwrap();
+    assert!(h1_blob.is_none(), "v1's unreferenced head blob row is collected");
+    assert!(
+        !picket_core::blobs::path(&c.state.data_dir, &h1).unwrap().exists(),
+        "v1's unreferenced head blob file is removed"
+    );
+
+    // Part 2: a manual clock in the past must not let the host clock prematurely collect versions
+    // or blobs stamped in the past, and must collect both expired version rows and unreferenced
+    // blob rows/files once the manual clock advances past the window while preserving live blobs.
+    let past_origin = "2020-01-01T00:00:00Z".parse().unwrap();
+    let past = ManualTime::starting_at(past_origin);
+    let c2 = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &past).await;
+    c2.state.clock.pin(true);
+    common::settled(&c2).await;
+
+    let version_blobs = |c: &common::Core, head: String| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(move |conn| {
+                    let mut st = conn.prepare(
+                        "SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = 'b' AND head_id = ?1",
+                    )?;
+                    let set = st
+                        .query_map([&head], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<std::collections::BTreeSet<String>>>()?;
+                    Ok::<_, anyhow::Error>(set)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let blob_present = |c: &common::Core, id: String| {
+        let st = c.state.clone();
+        async move {
+            let file = picket_core::blobs::path(&st.data_dir, &id).unwrap().exists();
+            let row = st
+                .db
+                .read(move |conn| picket_core::blobs::info(conn, &id))
+                .await
+                .unwrap();
+            (row, file)
+        }
+    };
+
+    manual_feed(&c2, "f", serde_json::json!({})).await;
+    put_entity(
+        &c2,
+        "bundles",
+        "b",
+        serde_json::json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    save(&c2, "f", "||old.example^\n").await;
+    let p1 = build(&c2, "b").await.expect("past v1 head");
+    save(&c2, "f", "||old.example^\n||new.example^\n").await;
+    let p2 = build(&c2, "b").await.expect("past v2 head");
+    assert_ne!(p1, p2);
+    common::settled(&c2).await;
+
+    let p1_blobs = version_blobs(&c2, p1.clone()).await;
+    let p2_blobs = version_blobs(&c2, p2.clone()).await;
+    let p1_only: std::collections::BTreeSet<String> = p1_blobs.difference(&p2_blobs).cloned().collect();
+    let shared: std::collections::BTreeSet<String> = p1_blobs.intersection(&p2_blobs).cloned().collect();
+    assert!(p1_only.contains(&p1), "v1 head is unique to v1");
+    assert!(p2_blobs.contains(&p2), "v2 head is live");
+    assert!(!shared.is_empty(), "incremental v2 shares live blobs with v1");
+
+    // All new bundle blobs are stamped from core's clock (2020), not host time.
+    let expected_created = picket_core::util::ts(&past_origin);
+    for id in p1_blobs.union(&p2_blobs) {
+        let (row, file) = blob_present(&c2, id.clone()).await;
+        let (kind, _, created_at) = row.expect("bundle blob row registered");
+        assert_eq!(kind, picket_core::blobs::kind::BUNDLE);
+        assert_eq!(created_at, expected_created, "blob {id} stamped from core clock");
+        assert!(file, "blob {id} file present");
+    }
+
+    let window2 = c2.state.settings().retention.bundle_versions.as_duration();
+    past.advance(window2 - hour);
+    run_bundle_retention(&c2).await;
+    assert!(
+        version_last_used(&c2, p1.clone()).await.is_some(),
+        "a past-clock version must not be collected early by the host clock"
+    );
+    assert_eq!(
+        version_last_used(&c2, p2.clone()).await,
+        Some(Some(c2.state.clock.now_ts()))
+    );
+    for id in &p1_only {
+        let (row, file) = blob_present(&c2, id.clone()).await;
+        assert!(row.is_some() && file, "v1 blob {id} stays before cutoff");
+    }
+
+    past.advance(hour * 2);
+    run_bundle_retention(&c2).await;
+    assert!(
+        version_last_used(&c2, p1).await.is_none(),
+        "past-clock version is collected once the manual clock passes bundle_versions"
+    );
+    assert_eq!(
+        version_last_used(&c2, p2).await,
+        Some(Some(c2.state.clock.now_ts())),
+        "v2 stays and its last_used_at advances on the past manual clock"
+    );
+    for id in &p1_only {
+        let (row, file) = blob_present(&c2, id.clone()).await;
+        assert!(row.is_none(), "expired v1-only blob row {id} is collected");
+        assert!(!file, "expired v1-only blob file {id} is removed");
+    }
+    for id in &p2_blobs {
+        let (row, file) = blob_present(&c2, id.clone()).await;
+        assert!(row.is_some(), "live v2 blob row {id} is preserved");
+        assert!(file, "live v2 blob file {id} is preserved");
+    }
+}
