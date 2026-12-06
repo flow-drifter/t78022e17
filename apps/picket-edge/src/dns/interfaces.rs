@@ -1871,13 +1871,13 @@ fn strip_cstr_bytes<'a>(
 }
 
 /// Linux kernel `net/core/dev.c:dev_valid_name` character checks for primary interface names
-/// (`IFLA_IFNAME`): rejects `"."`, `".."`, `'/'`, `':'`, and ASCII whitespace.
+/// (`IFLA_IFNAME`), including 0xa0 from the kernel's bytewise `isspace` table.
 fn has_invalid_primary_ifname_bytes(raw: &[u8]) -> bool {
     raw == b"."
         || raw == b".."
         || raw
             .iter()
-            .any(|&b| b == b'/' || b == b':' || matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+            .any(|&b| matches!(b, b'/' | b':' | b' ' | b'\t'..=b'\r' | 0xa0))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1952,8 +1952,11 @@ fn parse_dump_link_payload(payload: &[u8]) -> Result<DumpLink, DecodeError> {
                             return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_ALT_IFNAME"));
                         }
                         // Kernel policy `[IFLA_ALT_IFNAME] = { .type = NLA_STRING, .len = ALTIFNAMSIZ - 1 }`:
-                        // permits spaces, colons, and arbitrary non-NUL bytes up to 127 bytes.
-                        let _ = strip_cstr_bytes(prop.value(), ALTIFNAMSIZ, false, "IFLA_ALT_IFNAME")?;
+                        // The payload needs a byte, but that byte can be the terminating NUL.
+                        if prop.value().is_empty() {
+                            return Err(DecodeError::from("missing IFLA_ALT_IFNAME value"));
+                        }
+                        let _ = strip_cstr_bytes(prop.value(), ALTIFNAMSIZ, true, "IFLA_ALT_IFNAME")?;
                     }
                     prop_tail = prop_rest;
                 }
@@ -9404,6 +9407,15 @@ mod tests {
                 )],
             ),
             (
+                "kernel nonbreaking space in IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"eth\xa00\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
                 "whitespace in IFLA_IFNAME",
                 vec![raw_link_frame(
                     9,
@@ -9479,12 +9491,12 @@ mod tests {
                 )],
             ),
             (
-                "empty IFLA_ALT_IFNAME",
+                "missing IFLA_ALT_IFNAME payload",
                 vec![raw_link_frame(
                     9,
                     &[
                         encode_nla(IFLA_IFNAME, b"br0\0"),
-                        encode_nla(IFLA_PROP_LIST | NLA_F_NESTED, &encode_nla(IFLA_ALT_IFNAME, b"\0")),
+                        encode_nla(IFLA_PROP_LIST | NLA_F_NESTED, &encode_nla(IFLA_ALT_IFNAME, b"")),
                     ]
                     .concat(),
                     NLM_F_MULTIPART,
@@ -10018,7 +10030,7 @@ mod tests {
         // Linux kernel ABI:
         // - `IFLA_IFALIAS` (20): `NLA_STRING` 0..=255 non-NUL bytes (accepts empty, spaces, `:`, `/`, non-UTF-8)
         // - `IFLA_EXT_MASK` (29): 4-byte u32 bitmask (must not collide with alias)
-        // - `IFLA_ALT_IFNAME` (53 inside `IFLA_PROP_LIST`): `NLA_STRING` 1..=127 non-NUL bytes
+        // - `IFLA_ALT_IFNAME` (53 inside `IFLA_PROP_LIST`): `NLA_STRING` 0..=127 non-NUL bytes
         //   (accepts spaces, colons, slashes, non-UTF-8; never enters `table.names` or report)
         // - `IFA_LABEL` (3 on IPv4 `RTM_NEWADDR`): `nla_strscpy(..., IFNAMSIZ)` 1..=15 non-NUL bytes
         //   (accepts IPv4 alias colons like `br0:0`, spaces like `br0:lan 1`, and non-UTF-8 bytes)
@@ -10033,6 +10045,7 @@ mod tests {
         br0_nlas.extend_from_slice(&encode_nla(alias, &max_alias));
         br0_nlas.extend_from_slice(&encode_nla(mask, &7u32.to_ne_bytes()));
         let prop_inner = [
+            encode_nla(IFLA_ALT_IFNAME, b"\0"),
             encode_nla(IFLA_ALT_IFNAME, b"lan uplink:1\0"),
             encode_nla(IFLA_ALT_IFNAME, b"alt \xfe:0/1\0"),
             encode_nla(IFLA_ALT_IFNAME, &max_altname),
