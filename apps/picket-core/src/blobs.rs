@@ -619,6 +619,7 @@ pub fn open_verified_text(
 
 /// Removes both forms of blob `b3` (its row is gone).
 pub fn remove(data_dir: &Path, b3: &str) {
+    clear_unsynced_rename(data_dir, b3);
     for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(p);
@@ -634,6 +635,38 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Tracks `(data_dir, b3)` pairs where [`place`] renamed repaired/new bytes into place on disk
+/// and the subsequent [`make_durable`] failed (e.g., EIO on `prefix/`, `blobs/`, or `data_dir`).
+/// Until a retry finishes syncing the full directory chain, callers taking a reuse/unchanged fast
+/// path learn that they just completed durability for that repair so damaged-store rebuilds wake
+/// accurately without waking on untouched logical no-ops.
+fn pending_unsynced_renames() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
+    static PENDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>> =
+        std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn note_unsynced_rename(data_dir: &Path, b3: &str) {
+    let mut set = pending_unsynced_renames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.insert((data_dir.to_path_buf(), b3.to_string()));
+}
+
+fn clear_unsynced_rename(data_dir: &Path, b3: &str) {
+    let mut set = pending_unsynced_renames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.remove(&(data_dir.to_path_buf(), b3.to_string()));
+}
+
+fn take_unsynced_rename(data_dir: &Path, b3: &str) -> bool {
+    let mut set = pending_unsynced_renames()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.remove(&(data_dir.to_path_buf(), b3.to_string()))
+}
+
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
 /// blob `b3`'s paths, and makes it durable ([`make_durable`]).
 fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
@@ -644,7 +677,12 @@ fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
-    make_durable(data_dir, b3)
+    if let Err(e) = make_durable(data_dir, b3) {
+        note_unsynced_rename(data_dir, b3);
+        return Err(e);
+    }
+    clear_unsynced_rename(data_dir, b3);
+    Ok(())
 }
 
 /// Makes blob `b3`'s entry durable through the data root: its prefix directory (the file's
@@ -652,7 +690,7 @@ fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
 /// Every path that hands back a blob file a row may then name calls it, the one that renamed the
 /// file in and one that found it there alike: a file another writer renamed in and has not
 /// synced yet, or one whose sync failed after the rename, is made durable by whoever reuses it.
-fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
+pub(crate) fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
     let file = path(data_dir, b3)?;
     let root = data_dir.join(BLOBS_DIR);
     for dir in [file.parent().context("blob dir")?, root.as_path(), data_dir] {
@@ -661,33 +699,70 @@ fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs [`make_durable`] for `b3` and returns `Ok(true)` if this sync completed a previously
+/// renamed-but-unsynced placement (from an earlier failed `fsync`), or `Ok(false)` otherwise.
+pub(crate) fn make_durable_checked(data_dir: &Path, b3: &str) -> Result<bool> {
+    make_durable(data_dir, b3)?;
+    Ok(take_unsynced_rename(data_dir, b3))
+}
+
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(test)]
     fsync_hook::observe(dir)?;
     crate::util::fsync_dir(dir)
 }
 
-/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next one asked to.
+/// Records the directories [`sync_dir`] fsyncs and injects test fsync failures (both per-thread
+/// single-shot hooks matching `#140` and path-scoped cross-thread persistent EIO guards for
+/// multi-threaded `Db::write` / `spawn_blocking` tests).
 #[cfg(test)]
 pub(crate) mod fsync_hook {
     use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
 
     thread_local! {
         static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     }
 
+    fn persistent_fails() -> &'static Mutex<HashSet<PathBuf>> {
+        static SET: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        SET.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn root_logs() -> &'static Mutex<HashMap<PathBuf, Vec<PathBuf>>> {
+        static LOGS: OnceLock<Mutex<HashMap<PathBuf, Vec<PathBuf>>>> = OnceLock::new();
+        LOGS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
     pub(crate) fn observe(dir: &Path) -> anyhow::Result<()> {
+        let persistent = persistent_fails()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(dir);
+        if persistent {
+            return Err(anyhow::Error::new(std::io::Error::from_raw_os_error(5))
+                .context(format!("injected persistent fsync EIO for {}", dir.display())));
+        }
         if FAIL.with(|f| f.borrow().as_deref() == Some(dir)) {
             FAIL.with(|f| f.borrow_mut().take());
             anyhow::bail!("injected fsync failure for {}", dir.display());
         }
         SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        let mut logs = root_logs()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (root, entries) in logs.iter_mut() {
+            if dir.starts_with(root) {
+                entries.push(dir.to_path_buf());
+            }
+        }
         Ok(())
     }
 
-    /// The directories synced since the last call.
+    /// The directories synced on this thread since the last call.
     pub(crate) fn take() -> Vec<PathBuf> {
         SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
     }
@@ -695,6 +770,57 @@ pub(crate) mod fsync_hook {
     /// The next fsync of `dir` on this thread fails.
     pub(crate) fn fail_next(dir: &Path) {
         FAIL.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    }
+
+    /// Fails every fsync of `dir` across all threads with `EIO` until dropped.
+    pub(crate) struct ScopedFail(PathBuf);
+
+    impl ScopedFail {
+        pub(crate) fn new(dir: PathBuf) -> Self {
+            persistent_fails()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(dir.clone());
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedFail {
+        fn drop(&mut self) {
+            persistent_fails()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Records every successful fsync under `root` across all threads until dropped.
+    pub(crate) struct ScopedRootLog(PathBuf);
+
+    impl ScopedRootLog {
+        pub(crate) fn new(root: PathBuf) -> Self {
+            root_logs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(root.clone(), Vec::new());
+            Self(root)
+        }
+
+        pub(crate) fn take(&self) -> Vec<PathBuf> {
+            let mut logs = root_logs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            logs.get_mut(&self.0).map(std::mem::take).unwrap_or_default()
+        }
+    }
+
+    impl Drop for ScopedRootLog {
+        fn drop(&mut self) {
+            root_logs()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.0);
+        }
     }
 }
 
@@ -1357,18 +1483,41 @@ mod tests {
     }
 }
 
+/// Verifies that the on-disk representations inspected in `plan` (when `!plan.needs_write()`)
+/// have not changed concurrently, then makes the full directory chain durable through `data_dir`.
+/// Returns `Ok(true)` when syncing completed durability for an earlier placement whose `fsync`
+/// failed after rename, `Ok(false)` on a healthy no-op, `Err(AdoptError::Changed)` if either
+/// representation changed concurrently, or `Err(AdoptError::Other)` on I/O failure.
+pub(crate) fn ensure_durable_unchanged(
+    data_dir: &Path,
+    b3: &str,
+    plan: TextPlan,
+) -> std::result::Result<bool, AdoptError> {
+    let gz = gz_path(data_dir, b3).map_err(AdoptError::Other)?;
+    let plain = path(data_dir, b3).map_err(AdoptError::Other)?;
+    let gz_ok = identity_matches(&gz, plan.gz).map_err(AdoptError::Other)?;
+    let plain_ok = identity_matches(&plain, plan.plain).map_err(AdoptError::Other)?;
+    if !(gz_ok && plain_ok) {
+        return Err(AdoptError::Changed);
+    }
+    make_durable_checked(data_dir, b3).map_err(AdoptError::Other)
+}
+
 /// Adopts a previously inspected and pre-compressed staged file inside the SQLite writer turn
 /// without performing any decode or hash scan on the writer thread. Validates the filesystem
 /// identities of both `<b3>.gz` and `<b3>` before placing or reusing; returns
 /// [`AdoptError::Changed`] (preserving `file` intact) if either representation changed
 /// concurrently so the caller can re-prepare off the writer thread and retry.
+///
+/// Returns `Ok(true)` when reusing intact bytes completed durability for an earlier placement
+/// whose `fsync` failed after rename; `Ok(false)` otherwise.
 pub(crate) fn adopt_prepared_staged(
     data_dir: &Path,
     file: &mut picket_download::StagedFile,
     plan: TextPlan,
-) -> std::result::Result<(), AdoptError> {
+) -> std::result::Result<bool, AdoptError> {
     if !file.is_staged() {
-        return Ok(());
+        return Ok(false);
     }
     let b3 = file.blake3().to_string();
     let gz = gz_path(data_dir, &b3).map_err(AdoptError::Other)?;
@@ -1379,22 +1528,28 @@ pub(crate) fn adopt_prepared_staged(
         return Err(AdoptError::Changed);
     }
     match (plan.needs_gz(), plan.needs_plain()) {
-        (true, true) => file
-            .publish_both(
+        (true, true) => {
+            file.publish_both(
                 |id, p| place_text(data_dir, id, p),
                 |p| place(data_dir, &b3, p, &plain),
             )
-            .map_err(AdoptError::Other),
-        (true, false) => file
-            .publish(|id, p| place_text(data_dir, id, p))
-            .map_err(AdoptError::Other),
-        (false, true) => file
-            .publish_plain(|p| place(data_dir, &b3, p, &plain))
-            .map_err(AdoptError::Other),
+            .map_err(AdoptError::Other)?;
+            Ok(false)
+        }
+        (true, false) => {
+            file.publish(|id, p| place_text(data_dir, id, p))
+                .map_err(AdoptError::Other)?;
+            Ok(false)
+        }
+        (false, true) => {
+            file.publish_plain(|p| place(data_dir, &b3, p, &plain))
+                .map_err(AdoptError::Other)?;
+            Ok(false)
+        }
         (false, false) => {
-            make_durable(data_dir, &b3).map_err(AdoptError::Other)?;
+            let completed_pending = make_durable_checked(data_dir, &b3).map_err(AdoptError::Other)?;
             file.discard();
-            Ok(())
+            Ok(completed_pending)
         }
     }
 }
@@ -1410,7 +1565,7 @@ pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> 
     for _ in 0..MAX_ADOPT_RETRIES {
         let plan = prepare_staged_text(data_dir, file)?;
         match adopt_prepared_staged(data_dir, file, plan) {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(AdoptError::Changed) => continue,
             Err(AdoptError::Other(e)) => return Err(e),
         }
@@ -2136,7 +2291,10 @@ mod staging_tests {
         super::fsync_hook::take();
         {
             let tx = conn.transaction().unwrap();
-            super::adopt_prepared_staged(d.path(), &mut file3, plan3).unwrap();
+            assert!(
+                super::adopt_prepared_staged(d.path(), &mut file3, plan3).unwrap(),
+                "reuse after failed fsync must report completed pending rename"
+            );
             assert_eq!(super::fsync_hook::take(), chain);
             super::register(&tx, &b3, super::kind::DOWNLOAD, file3.size()).unwrap();
             tx.commit().unwrap();
