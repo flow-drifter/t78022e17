@@ -74,23 +74,25 @@ fn is_real_dir(path: &Path) -> bool {
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
 }
 
+fn find_snapshots_ancestor(abs: &Path) -> Option<PathBuf> {
+    abs.ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "snapshots") && is_real_dir(p))
+        .map(Path::to_path_buf)
+}
+
 fn snapshots_lock_dir_for_canonical(abs: &Path) -> Option<PathBuf> {
     let child = abs.join("snapshots");
     if is_real_dir(&child) {
         return Some(child);
     }
-    if abs.file_name().is_some_and(|n| n == "snapshots") && is_real_dir(abs) {
-        return Some(abs.to_path_buf());
-    }
-    abs.parent()
-        .filter(|p| p.file_name().is_some_and(|n| n == "snapshots") && is_real_dir(p))
-        .map(Path::to_path_buf)
+    find_snapshots_ancestor(abs)
 }
 
 /// Locates a managed cache's persistent `snapshots` directory for any managed path spelling
-/// (cache root, including a cache root named `snapshots`, `current`, `snapshots/<id>`, relative
-/// `.` / `current` / `../<id>`, trailing `/` or `/.`) without resolving a `current` symlink before
-/// acquiring the lock. Returns `None` for standalone or flat legacy directories.
+/// (cache root, including a cache root named `snapshots`, `current`, direct or nested
+/// `snapshots/.../<id>`, relative `.` / `current` / `../<id>`, trailing `/` or `/.`) without
+/// resolving a `current` symlink before acquiring the lock. Returns `None` for standalone or flat
+/// legacy directories.
 fn find_snapshots_lock_dir_in(path: &Path, cwd: &Path) -> Option<PathBuf> {
     let joined = cwd.join(path);
     // Canonicalize the parent on disk: an intermediate ".." can follow a symlink
@@ -99,7 +101,10 @@ fn find_snapshots_lock_dir_in(path: &Path, cwd: &Path) -> Option<PathBuf> {
         let parent = std::fs::canonicalize(parent).ok()?;
         if leaf == "current" {
             let snaps = parent.join("snapshots");
-            return is_real_dir(&snaps).then_some(snaps);
+            if is_real_dir(&snaps) {
+                return Some(snaps);
+            }
+            return find_snapshots_ancestor(&parent);
         }
         let cand = parent.join(leaf);
         if let Ok(cand_abs) = std::fs::canonicalize(&cand)
@@ -107,10 +112,7 @@ fn find_snapshots_lock_dir_in(path: &Path, cwd: &Path) -> Option<PathBuf> {
         {
             return Some(found);
         }
-        if parent.file_name().is_some_and(|name| name == "snapshots") && is_real_dir(&parent) {
-            return Some(parent);
-        }
-        return None;
+        return find_snapshots_ancestor(&parent);
     }
     let self_abs = std::fs::canonicalize(&joined).ok()?;
     snapshots_lock_dir_for_canonical(&self_abs)
@@ -1671,8 +1673,9 @@ mod manifest_tests {
             );
         }
 
-        fn run(
+        fn run_with_shell(
             &self,
+            shell: &str,
             cache: &Path,
             bin: Option<&Path>,
             env: &[(&str, &str)],
@@ -1680,7 +1683,7 @@ mod manifest_tests {
         ) -> std::process::Output {
             let script =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/urlfilter-oracle/fetch-top-lists.sh");
-            let mut cmd = std::process::Command::new("sh");
+            let mut cmd = std::process::Command::new(shell);
             cmd.arg(script).args(args).env("PICKET_TOP_LISTS_DIR", cache);
             if let Some(b) = bin {
                 let mut path = std::ffi::OsString::from(b.as_os_str());
@@ -1694,6 +1697,16 @@ mod manifest_tests {
                 cmd.env(k, v);
             }
             cmd.output().unwrap()
+        }
+
+        fn run(
+            &self,
+            cache: &Path,
+            bin: Option<&Path>,
+            env: &[(&str, &str)],
+            args: &[&str],
+        ) -> std::process::Output {
+            self.run_with_shell("sh", cache, bin, env, args)
         }
 
         fn repro(&self, cache: &Path, manifest: &Path) -> std::process::Output {
@@ -6142,5 +6155,611 @@ mod manifest_tests {
             .status
             .success()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_contending_publisher(
+        rig: &ShellRig,
+        flock_bin: &Path,
+        cache: &Path,
+        manifest: &Path,
+        s1_dir: &Path,
+        label: &str,
+    ) -> std::thread::JoinHandle<std::process::Output> {
+        let marker = rig.tmp.path().join(format!("contend-marker-{label}"));
+        let state = rig.tmp.path().join(format!("contend-state-{label}"));
+        let t = rig.spawn_shell(
+            cache,
+            flock_bin,
+            None,
+            &[
+                ("FLOCK_MARKER", marker.to_str().unwrap()),
+                ("FLOCK_STATE", state.to_str().unwrap()),
+            ],
+            &["reproduce", manifest.to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&marker, label);
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap().trim(),
+            "contended",
+            "[{label}] publisher did not contend on snapshots/ lock"
+        );
+        assert!(
+            s1_dir.exists(),
+            "[{label}] publisher pruned s1 while reader held shared lock"
+        );
+        t
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_nested_snapshot(cache: &Path, id: &str, tag: &str, manifest_text: &str) -> PathBuf {
+        let nested = cache.join("snapshots").join("nested").join(id);
+        let _ = write_fixture_files(&nested, tag);
+        std::fs::write(nested.join(MANIFEST_NAME), manifest_text).unwrap();
+        nested
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ModeGuard(Vec<PathBuf>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for p in self.0.iter().rev() {
+                drop(std::fs::set_permissions(
+                    p,
+                    std::fs::Permissions::from_mode(0o755),
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_nested_snapshot_paths_acquire_shared_lock_and_contend_with_publisher() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = ShellRig::new("direct-nested-lock");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let orig_s1 = std::fs::read_to_string(&manifests[0]).unwrap();
+        let flock_bin = rig.install_flock_probe("nested-flock-bin");
+
+        // 1) Discovery unit assertions across direct nested, missing nested, backup, nested-cache,
+        //    standalone, and 0555 read-only standalone paths.
+        let disc = rig.tmp.path().join("disc-cache");
+        rig.seed_legacy_cache(&disc, &ids, &["s1", "s2", "s3"]);
+        let disc_snaps = std::fs::canonicalize(disc.join("snapshots")).unwrap();
+        let disc_nested = create_nested_snapshot(&disc, &ids[0], "s1", &orig_s1);
+        let disc_rep = disc
+            .join("snapshots")
+            .join(format!(".replacing.{}.prior", ids[0]))
+            .join("old");
+        std::fs::create_dir_all(&disc_rep).unwrap();
+        assert_eq!(
+            find_snapshots_lock_dir_in(&disc_nested, rig.tmp.path()),
+            Some(disc_snaps.clone())
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(Path::new("."), &disc_nested),
+            Some(disc_snaps.clone())
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(
+                &disc.join("snapshots").join("nested").join("missing"),
+                rig.tmp.path()
+            ),
+            Some(disc_snaps.clone())
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(
+                &disc.join("snapshots").join("nested").join("current"),
+                rig.tmp.path()
+            ),
+            Some(disc_snaps.clone())
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(&disc_rep, rig.tmp.path()),
+            Some(disc_snaps)
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(&disc.join("not-a-snapshot"), rig.tmp.path()),
+            None
+        );
+
+        let inner_cache = rig.tmp.path().join("outer").join("snapshots").join("nested");
+        rig.seed_legacy_cache(&inner_cache, &ids, &["s1", "s2", "s3"]);
+        let inner_lock = std::fs::canonicalize(inner_cache.join("snapshots")).unwrap();
+        let inner_deep = inner_cache.join("snapshots").join("deep").join(&ids[0]);
+        std::fs::create_dir_all(&inner_deep).unwrap();
+        assert_eq!(
+            find_snapshots_lock_dir_in(&inner_cache, rig.tmp.path()),
+            Some(inner_lock.clone())
+        );
+        assert_eq!(
+            find_snapshots_lock_dir_in(&inner_deep, rig.tmp.path()),
+            Some(inner_lock)
+        );
+
+        // 2) Live flock contention on direct `cache/snapshots/nested/<id>` from Rust, Shell verify,
+        //    and Shell reproduce.
+        let r_cache = rig.tmp.path().join("rust-direct-nested");
+        rig.seed_legacy_cache(&r_cache, &ids, &["s1", "s2", "s3"]);
+        let r_nested = create_nested_snapshot(&r_cache, &ids[0], "s1", &orig_s1);
+        let r_s1 = r_cache.join("snapshots").join(&ids[0]);
+        let mut r_pub = None;
+        let mut r_opened = open_snapshot_with_hook(&r_nested, false, || {
+            r_pub = Some(spawn_contending_publisher(
+                &rig,
+                &flock_bin,
+                &r_cache,
+                &manifests[3],
+                &r_s1,
+                "rust-direct-nested",
+            ));
+        })
+        .unwrap();
+        let r_pub_out = r_pub.unwrap().join().unwrap();
+        assert!(
+            r_pub_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&r_pub_out.stderr)
+        );
+        assert!(!r_s1.exists(), "publisher did not prune s1 after Rust unlock");
+        ShellRig::verify_all_opened_lists(&mut r_opened, &ids[0]);
+
+        let pause_bin = rig.tmp.path().join("nested-pause-bin");
+        std::fs::create_dir_all(&pause_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), pause_bin.join("curl")).unwrap();
+        let pause_script = concat!(
+            "#!/bin/sh\nset -eu\n",
+            "if [ -n \"${PAUSE_AT:-}\" ] && [ ! -f \"$PAUSE_AT\" ]; then\n",
+            "  : > \"$PAUSE_AT\"\n",
+            "  while [ ! -f \"$PAUSE_GO\" ]; do sleep 0.01; done\n",
+            "fi\n",
+        );
+        ShellRig::write_exec(
+            &pause_bin.join("sha256sum"),
+            &format!("{pause_script}exec /usr/bin/sha256sum \"$@\"\n"),
+        );
+        ShellRig::write_exec(
+            &pause_bin.join("tr"),
+            &format!("{pause_script}exec /usr/bin/tr \"$@\"\n"),
+        );
+
+        let v_cache = rig.tmp.path().join("ver-direct-nested");
+        rig.seed_legacy_cache(&v_cache, &ids, &["s1", "s2", "s3"]);
+        let v_nested = create_nested_snapshot(&v_cache, &ids[0], "s1", &orig_s1);
+        let v_s1 = v_cache.join("snapshots").join(&ids[0]);
+        let v_pause = rig.tmp.path().join("ver-nested.pause");
+        let v_go = rig.tmp.path().join("ver-nested.go");
+        let v_reader = rig.spawn_shell(
+            &v_cache,
+            &pause_bin,
+            None,
+            &[
+                ("PAUSE_AT", v_pause.to_str().unwrap()),
+                ("PAUSE_GO", v_go.to_str().unwrap()),
+            ],
+            &["verify", v_nested.to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&v_pause, "shell verify paused under lock");
+        let v_pub = spawn_contending_publisher(
+            &rig,
+            &flock_bin,
+            &v_cache,
+            &manifests[3],
+            &v_s1,
+            "shell-verify-direct-nested",
+        );
+        std::fs::write(&v_go, b"go").unwrap();
+        let v_read_out = v_reader.join().unwrap();
+        let v_pub_out = v_pub.join().unwrap();
+        assert!(
+            v_read_out.status.success(),
+            "shell verify failed: {}",
+            String::from_utf8_lossy(&v_read_out.stderr)
+        );
+        assert!(
+            v_pub_out.status.success(),
+            "publisher failed: {}",
+            String::from_utf8_lossy(&v_pub_out.stderr)
+        );
+        assert!(!v_s1.exists());
+
+        let rep_src = rig.tmp.path().join("rep-direct-nested-src");
+        let rep_dst = rig.tmp.path().join("rep-direct-nested-dst");
+        rig.seed_legacy_cache(&rep_src, &ids, &["s1", "s2", "s3"]);
+        let rep_nested = create_nested_snapshot(&rep_src, &ids[0], "s1", &orig_s1);
+        let rep_s1 = rep_src.join("snapshots").join(&ids[0]);
+        let rep_pause = rig.tmp.path().join("rep-nested.pause");
+        let rep_go = rig.tmp.path().join("rep-nested.go");
+        let rep_reader = rig.spawn_shell(
+            &rep_dst,
+            &pause_bin,
+            None,
+            &[
+                ("PAUSE_AT", rep_pause.to_str().unwrap()),
+                ("PAUSE_GO", rep_go.to_str().unwrap()),
+            ],
+            &["reproduce", rep_nested.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&rep_pause, "shell reproduce paused under lock");
+        let rep_pub = spawn_contending_publisher(
+            &rig,
+            &flock_bin,
+            &rep_src,
+            &manifests[3],
+            &rep_s1,
+            "shell-reproduce-direct-nested",
+        );
+        std::fs::write(&rep_go, b"go").unwrap();
+        let rep_read_out = rep_reader.join().unwrap();
+        let rep_pub_out = rep_pub.join().unwrap();
+        assert!(
+            rep_read_out.status.success(),
+            "shell reproduce failed: {}",
+            String::from_utf8_lossy(&rep_read_out.stderr)
+        );
+        assert!(
+            rep_pub_out.status.success(),
+            "publisher failed: {}",
+            String::from_utf8_lossy(&rep_pub_out.stderr)
+        );
+        assert!(!rep_s1.exists());
+        assert_eq!(
+            verify_snapshot_checked(&rep_dst.join("current")),
+            Ok(Some(ids[0].clone()))
+        );
+
+        // 3) Standalone and 0555 read-only modes remain preserved (both standalone and read-only
+        //    managed nested snapshot).
+        let ro_standalone = rig.tmp.path().join("ro-standalone");
+        let _ = write_fixture_files(&ro_standalone, "s1");
+        std::fs::write(ro_standalone.join(MANIFEST_NAME), &orig_s1).unwrap();
+        let ro_managed = rig.tmp.path().join("ro-managed");
+        let ro_nested = create_nested_snapshot(&ro_managed, &ids[0], "s1", &orig_s1);
+        let ro_dirs = vec![
+            ro_standalone.clone(),
+            ro_managed.clone(),
+            ro_managed.join("snapshots"),
+            ro_managed.join("snapshots").join("nested"),
+            ro_nested.clone(),
+        ];
+        let _mode_guard = ModeGuard(ro_dirs.clone());
+        for d in ro_dirs.iter().rev() {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        assert_eq!(find_snapshots_lock_dir_in(&ro_standalone, rig.tmp.path()), None);
+        assert_eq!(
+            find_snapshots_lock_dir_in(&ro_nested, rig.tmp.path()),
+            Some(std::fs::canonicalize(ro_managed.join("snapshots")).unwrap())
+        );
+        assert_eq!(verify_snapshot_checked(&ro_standalone), Ok(Some(ids[0].clone())));
+        assert_eq!(verify_snapshot_checked(&ro_nested), Ok(Some(ids[0].clone())));
+        assert!(
+            rig.run(
+                &ro_standalone,
+                None,
+                &[],
+                &["verify", ro_standalone.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            rig.run(&ro_managed, None, &[], &["verify", ro_nested.to_str().unwrap()])
+                .status
+                .success()
+        );
+        let ro_dst = rig.tmp.path().join("ro-standalone-dst");
+        assert!(
+            rig.repro(&ro_dst, &ro_standalone.join(MANIFEST_NAME))
+                .status
+                .success()
+        );
+        assert_eq!(
+            verify_snapshot_checked(&ro_dst.join("current")),
+            Ok(Some(ids[0].clone()))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pruning_and_recovery_agree_on_verified_manifest_identity_in_mismatched_replacing_dir() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("replacing-manifest-id");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (id_a, id_b) = (&ids[0], &ids[1]);
+
+        // 1) B is current while A's ONLY verified backup lives in `.replacing.<B>.prior/old`.
+        //    Pruning must classify it under actual verified manifest ID `A` (keeping it despite B
+        //    being current, preferring it over a newer manifest-only `.replacing.<A>.partial`,
+        //    discarding corrupt/symlinked debris, retaining it while within keep=3 distinct IDs,
+        //    and expiring it cleanly once a 4th distinct ID arrives).
+        let c1 = rig.tmp.path().join("c1");
+        let snaps1 = c1.join("snapshots");
+        assert!(rig.repro(&c1, &manifests[0]).status.success());
+        assert!(rig.repro(&c1, &manifests[1]).status.success());
+        let rep_b_prior = snaps1.join(format!(".replacing.{id_b}.prior"));
+        std::fs::create_dir_all(&rep_b_prior).unwrap();
+        std::fs::rename(snaps1.join(id_a), rep_b_prior.join("old")).unwrap();
+
+        let rep_a_partial = snaps1.join(format!(".replacing.{id_a}.partial"));
+        let _ = write_fixture_files(&rep_a_partial.join("old"), "s1");
+        std::fs::copy(&manifests[0], rep_a_partial.join("old").join(MANIFEST_NAME)).unwrap();
+        std::fs::write(rep_a_partial.join("old").join("easylist.txt"), b"damaged\n").unwrap();
+
+        let rep_a_garbage = snaps1.join(format!(".replacing.{id_a}.garbage"));
+        std::fs::create_dir_all(rep_a_garbage.join("old")).unwrap();
+        std::fs::write(rep_a_garbage.join("old").join(MANIFEST_NAME), b"not-a-manifest\n").unwrap();
+
+        let rep_a_sym = snaps1.join(format!(".replacing.{id_a}.symlink"));
+        symlink(rep_b_prior.file_name().unwrap(), &rep_a_sym).unwrap();
+
+        set_mtime(&rep_b_prior, 1_700_000_100);
+        set_mtime(&rep_a_partial, 1_700_000_150);
+        set_mtime(&rep_a_garbage, 1_700_000_160);
+        set_mtime(&snaps1.join(id_b), 1_700_000_200);
+
+        let repub_b = rig.repro(&c1, &manifests[1]);
+        assert!(
+            repub_b.status.success(),
+            "{}",
+            String::from_utf8_lossy(&repub_b.stderr)
+        );
+        assert!(
+            rep_b_prior.exists(),
+            ".replacing.<B>.prior/old (verified manifest A) was deleted while B was current"
+        );
+        assert!(
+            !rep_a_partial.exists(),
+            "newer manifest-only backup for A should be pruned in favor of verified .replacing.<B>.prior"
+        );
+        assert!(
+            !rep_a_garbage.exists(),
+            "corrupt .replacing debris was not pruned"
+        );
+        assert!(
+            std::fs::symlink_metadata(&rep_a_sym).is_err(),
+            "symlinked .replacing entry was not pruned"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&rep_b_prior.join("old")),
+            Ok(Some(id_a.clone()))
+        );
+
+        assert!(rig.repro(&c1, &manifests[2]).status.success());
+        set_mtime(&snaps1.join(&ids[2]), 1_700_000_300);
+        assert!(
+            rep_b_prior.exists(),
+            ".replacing.<B>.prior (id A) expired prematurely within keep=3 distinct IDs"
+        );
+
+        assert!(rig.repro(&c1, &manifests[3]).status.success());
+        assert!(
+            !rep_b_prior.exists(),
+            ".replacing.<B>.prior (id A) did not expire once outside keep=3 distinct IDs"
+        );
+
+        // 2) After surviving B's republication, `.replacing.<B>.prior/old` promotes offline when
+        //    `current` dangles at `snapshots/A` (even when upstream curl is unavailable).
+        let c2 = rig.tmp.path().join("c2");
+        let snaps2 = c2.join("snapshots");
+        let cur2 = c2.join("current");
+        assert!(rig.repro(&c2, &manifests[0]).status.success());
+        assert!(rig.repro(&c2, &manifests[1]).status.success());
+        let rep2 = snaps2.join(format!(".replacing.{id_b}.prior"));
+        std::fs::create_dir_all(&rep2).unwrap();
+        std::fs::rename(snaps2.join(id_a), rep2.join("old")).unwrap();
+        assert!(rig.repro(&c2, &manifests[1]).status.success());
+        assert!(rep2.exists());
+        std::fs::remove_file(&cur2).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur2).unwrap();
+        let offline_bin = rig.tmp.path().join("offline-curl-bin");
+        std::fs::create_dir_all(&offline_bin).unwrap();
+        ShellRig::write_exec(&offline_bin.join("curl"), "#!/bin/sh\nexit 1\n");
+        let rec2_offline = rig.run(
+            &c2,
+            Some(&offline_bin),
+            &[],
+            &["reproduce", cur2.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(
+            !rec2_offline.status.success(),
+            "offline reproduce unexpectedly succeeded without curl"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&cur2),
+            Ok(Some(id_a.clone())),
+            "recovery did not promote verified .replacing.<B>.prior/old offline"
+        );
+        assert!(!rep2.exists(), "promoted .replacing.<B>.prior was not cleaned up");
+        let rec2 = rig.repro(&c2, &cur2.join(MANIFEST_NAME));
+        assert!(rec2.status.success(), "{}", String::from_utf8_lossy(&rec2.stderr));
+        assert_eq!(verify_snapshot_checked(&cur2), Ok(Some(id_a.clone())));
+
+        // 3) Manifest-only fallback in `.replacing.<B>.manifestonly/old` (valid HTTPS manifest A,
+        //    damaged list) also survives B's republication and enables recovery re-fetch of A.
+        let c3 = rig.tmp.path().join("c3");
+        let snaps3 = c3.join("snapshots");
+        let cur3 = c3.join("current");
+        assert!(rig.repro(&c3, &manifests[0]).status.success());
+        assert!(rig.repro(&c3, &manifests[1]).status.success());
+        std::fs::write(snaps3.join(id_a).join("easylist.txt"), b"damaged-m\n").unwrap();
+        let rep3 = snaps3.join(format!(".replacing.{id_b}.manifestonly"));
+        std::fs::create_dir_all(&rep3).unwrap();
+        std::fs::rename(snaps3.join(id_a), rep3.join("old")).unwrap();
+        assert!(rig.repro(&c3, &manifests[1]).status.success());
+        assert!(
+            rep3.exists(),
+            "manifest-only .replacing.<B>.manifestonly (id A) was deleted while B was current"
+        );
+        std::fs::remove_file(&cur3).unwrap();
+        symlink(format!("snapshots/{id_a}"), &cur3).unwrap();
+        let rec3 = rig.repro(&c3, &cur3.join(MANIFEST_NAME));
+        assert!(rec3.status.success(), "{}", String::from_utf8_lossy(&rec3.stderr));
+        assert_eq!(verify_snapshot_checked(&cur3), Ok(Some(id_a.clone())));
+        assert!(!rep3.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_promotion_after_snapshots_detach_cleans_only_original_staging_and_stat_symlink_fails_closed() {
+        let rig = ShellRig::new("detach-promo-and-stat");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+        let id_a = &ids[0];
+
+        // 1) Durable E2E for failed promotion cleanup after `snapshots/` detaches right before
+        //    `promote_verified_backup_locked`'s final `check_root_snapshots_coherent`, exercised
+        //    under both `/bin/sh` (dash) and `bash`.
+        let detach_bin = rig.tmp.path().join("detach-stat-bin");
+        std::fs::create_dir_all(&detach_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), detach_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &detach_bin.join("stat"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ ! -f \"$DETACH_FLAG\" ]; then\n",
+                "  for rs in \"$DETACH_CACHE/snapshots\"/.staging.recover.*; do\n",
+                "    if [ -f \"$rs/firehol-level1.netset\" ]; then\n",
+                "      rs_name=${rs##*/}\n",
+                "      : > \"$DETACH_FLAG\"\n",
+                "      printf '%s\\n' \"$rs_name\" > \"$DETACH_NAME\"\n",
+                "      /usr/bin/mv \"$DETACH_CACHE/snapshots\" \"$DETACH_CACHE/snapshots.moved\"\n",
+                "      /usr/bin/mkdir -p \"$DETACH_CACHE/snapshots/$rs_name\"\n",
+                "      printf 'do-not-delete\\n' > \"$DETACH_CACHE/snapshots/$rs_name/keep.txt\"\n",
+                "      break\n",
+                "    fi\n",
+                "  done\n",
+                "fi\n",
+                "exec /usr/bin/stat \"$@\"\n",
+            ),
+        );
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            let cache = rig.tmp.path().join(format!("detach-{label}"));
+            let snaps = cache.join("snapshots");
+            let cur = cache.join("current");
+            assert!(rig.repro(&cache, &manifests[0]).status.success());
+            let rep = snaps.join(format!(".replacing.{id_a}.intact"));
+            std::fs::create_dir_all(&rep).unwrap();
+            std::fs::rename(snaps.join(id_a), rep.join("old")).unwrap();
+            assert!(!cur.exists());
+
+            let flag = rig.tmp.path().join(format!("detach-{label}.flag"));
+            let name_file = rig.tmp.path().join(format!("detach-{label}.name"));
+            let out = rig.run_with_shell(
+                shell_bin,
+                &cache,
+                Some(&detach_bin),
+                &[
+                    ("DETACH_CACHE", cache.to_str().unwrap()),
+                    ("DETACH_FLAG", flag.to_str().unwrap()),
+                    ("DETACH_NAME", name_file.to_str().unwrap()),
+                ],
+                &["reproduce", cur.join(MANIFEST_NAME).to_str().unwrap()],
+            );
+            assert!(flag.exists(), "[{label}] promotion detach hook did not fire");
+            let rs_name = std::fs::read_to_string(&name_file).unwrap().trim().to_string();
+            assert!(!rs_name.is_empty(), "[{label}] missing staged recovery name");
+            assert!(
+                !out.status.success(),
+                "[{label}] reproduce succeeded after snapshots/ detached before promotion"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("snapshots directory detached from original cache root"),
+                "[{label}] unexpected stderr: {stderr}"
+            );
+            assert!(
+                !cache.join("snapshots.moved").join(&rs_name).exists(),
+                "[{label}] original recovery staging leaked inside moved snapshots/"
+            );
+            assert_eq!(
+                std::fs::read_to_string(cache.join("snapshots").join(&rs_name).join("keep.txt")).unwrap(),
+                "do-not-delete\n",
+                "[{label}] same-named replacement staging directory was modified or deleted"
+            );
+            assert_eq!(
+                verify_snapshot_checked(
+                    &cache
+                        .join("snapshots.moved")
+                        .join(format!(".replacing.{id_a}.intact"))
+                        .join("old")
+                ),
+                Ok(Some(id_a.clone()))
+            );
+        }
+
+        // 2) Deterministic fail-closed test for `fd_stat_id`: if `stat ... -` reports a symlink
+        //    identity (e.g., `/dev/stdin`) or any non-directory / malformed dev:ino value, verify,
+        //    managed reproduce, and publish all fail closed with zero curl calls and zero mutation.
+        let bad_stat_bin = rig.tmp.path().join("bad-stat-bin");
+        std::fs::create_dir_all(&bad_stat_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), bad_stat_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &bad_stat_bin.join("stat"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$a\" = \"-\" ]; then\n",
+                "    printf '%s\\n' \"$FAKE_STDIN_STAT\"\n",
+                "    exit 0\n",
+                "  fi\n",
+                "done\n",
+                "exec /usr/bin/stat \"$@\"\n",
+            ),
+        );
+
+        let c_stat = rig.tmp.path().join("stat-fail-closed");
+        assert!(rig.repro(&c_stat, &manifests[0]).status.success());
+        std::fs::write(&rig.curl_log, b"").unwrap();
+
+        for fake in ["symbolic link:5:999", "regular file:5:999", "directory:bad:ino"] {
+            let v_out = rig.run(
+                &c_stat,
+                Some(&bad_stat_bin),
+                &[("FAKE_STDIN_STAT", fake)],
+                &["verify", c_stat.join("current").to_str().unwrap()],
+            );
+            assert!(!v_out.status.success(), "verify accepted fake stdin stat {fake}");
+            assert!(
+                String::from_utf8_lossy(&v_out.stderr).contains("could not inspect"),
+                "unexpected verify stderr for {fake}: {}",
+                String::from_utf8_lossy(&v_out.stderr)
+            );
+        }
+
+        let rep_read = rig.run(
+            &c_stat,
+            Some(&bad_stat_bin),
+            &[("FAKE_STDIN_STAT", "symbolic link:5:999")],
+            &[
+                "reproduce",
+                c_stat.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(!rep_read.status.success());
+        assert!(String::from_utf8_lossy(&rep_read.stderr).contains("could not inspect"));
+
+        let rep_pub = rig.run(
+            &c_stat,
+            Some(&bad_stat_bin),
+            &[("FAKE_STDIN_STAT", "symbolic link:5:999")],
+            &["reproduce", manifests[1].to_str().unwrap()],
+        );
+        assert!(!rep_pub.status.success());
+        assert!(String::from_utf8_lossy(&rep_pub.stderr).contains("could not inspect"));
+        assert!(
+            std::fs::read_to_string(&rig.curl_log).unwrap().is_empty(),
+            "fail-closed stat check still invoked curl"
+        );
+        assert_eq!(
+            verify_snapshot_checked(&c_stat.join("current")),
+            Ok(Some(id_a.clone()))
+        );
+        assert!(matching_entries(&c_stat.join("snapshots"), ".staging.").is_empty());
     }
 }

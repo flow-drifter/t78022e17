@@ -320,20 +320,41 @@ check_not_symlink_dir() { # path [display-path]
 	[ ! -L "$cns_path" ] || { err "$cns_display must be a directory, not a symlink"; return 1; }
 }
 
-stat_id() { # path
-	si_path="$1"
-	stat -c "$STAT_ID_FMT" -- "$si_path" 2>/dev/null
+is_dev_ino() { # value
+	idi_val="$1"
+	case "$idi_val" in
+	"" | *[!0-9:]* | *:*:*) return 1 ;;
+	[0-9]*:[0-9]*) return 0 ;;
+	*) return 1 ;;
+	esac
 }
 
+stat_id() { # path
+	si_path="$1"
+	si_id=$(stat -c "$STAT_ID_FMT" -- "$si_path" 2>/dev/null || true)
+	is_dev_ino "$si_id" || return 1
+	printf '%s\n' "$si_id"
+}
+
+# Reads the filesystem identity (dev:ino) of an open directory descriptor (7, 8, or 9).
+# Uses `-L` so `stat` implementations that inspect `/dev/stdin` dereference to the target
+# directory, and requires `%F == directory` plus canonical `dev:ino` so a symlink identity
+# fails closed rather than spoofing a directory check.
 fd_stat_id() { # fd [display-path]
 	fsi_fd="$1"; fsi_display="${2:-}"
+	fsi_fmt="%F:$STAT_ID_FMT"
 	case "$fsi_fd" in
-	7) fsi_id=$(stat -c "$STAT_ID_FMT" - <&7 2>/dev/null || true) ;;
-	8) fsi_id=$(stat -c "$STAT_ID_FMT" - <&8 2>/dev/null || true) ;;
-	9) fsi_id=$(stat -c "$STAT_ID_FMT" - <&9 2>/dev/null || true) ;;
-	*) fsi_id="" ;;
+	7) fsi_raw=$(stat -L -c "$fsi_fmt" - <&7 2>/dev/null || true) ;;
+	8) fsi_raw=$(stat -L -c "$fsi_fmt" - <&8 2>/dev/null || true) ;;
+	9) fsi_raw=$(stat -L -c "$fsi_fmt" - <&9 2>/dev/null || true) ;;
+	*) fsi_raw="" ;;
 	esac
-	if [ -z "$fsi_id" ]; then
+	fsi_id=""
+	case "$fsi_raw" in
+	directory:*) fsi_id="${fsi_raw#directory:}" ;;
+	*) ;;
+	esac
+	if ! is_dev_ino "$fsi_id"; then
 		[ -n "$fsi_display" ] && err "could not inspect $fsi_display"
 		return 1
 	fi
@@ -485,7 +506,7 @@ discard_recovery_staging() {
 # moves the verified directory to `dest`. Caller holds FD 7 + exclusive FD 9 with CWD at FD 7.
 promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest] [display-snaps]
 	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"; pvb_display="${5:-$SNAPSHOTS_DIR}"
-	check_root_snapshots_coherent "$pvb_display" || return 1
+	check_root_snapshots_coherent "$pvb_display" || return 2
 	recovery_staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.recover.XXXXXX") || return 1
 	recovery_staging_name=$(basename -- "$recovery_staging")
 	recovery_staging_id=$(stat_id "$recovery_staging" || true)
@@ -515,7 +536,11 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 		discard_recovery_staging
 		return 1
 	fi
-	if check_root_snapshots_coherent "$pvb_display" && mv -- "$recovery_staging" "$pvb_dest"; then
+	if ! check_root_snapshots_coherent "$pvb_display"; then
+		discard_recovery_staging
+		return 2
+	fi
+	if mv -- "$recovery_staging" "$pvb_dest"; then
 		clear_recovery_staging_vars
 		return 0
 	fi
@@ -551,20 +576,28 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 
 	for rdcl_cand in "./$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
-		if promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display"; then
+		rdcl_pvb_rc=0
+		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
+		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
+			return 1
 		fi
 	done
 	for rdcl_cand in "./$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "./$SNAPSHOTS_DIR/.replacing".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
-		if promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display"; then
+		rdcl_pvb_rc=0
+		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
+		elif [ "$rdcl_pvb_rc" -eq 2 ]; then
+			return 1
 		fi
 	done
 	return 0
@@ -739,15 +772,9 @@ classify_snapshot_entry() { # snapshots-dir basename
 		fi
 		;;
 	.replacing.*)
-		if ! is_real_dir "$cse_snaps/$cse_name"; then
-			entry_kind="$KIND_DEBRIS"
-			return 0
-		fi
-		cse_rest="${cse_name#.replacing.}"
-		cse_cand_id="${cse_rest%%.*}"
-		if is_hex_len "$cse_cand_id" 16; then
-			entry_id="$cse_cand_id"; entry_kind="$KIND_REPLACING"
-		elif [ -d "$cse_snaps/$cse_name/old" ] && [ ! -L "$cse_snaps/$cse_name/old" ] &&
+		# Classify every real `.replacing.*/old` by its actual verified manifest identity so
+		# pruning and recovery agree even if the directory name carries a different snapshot ID.
+		if is_real_dir "$cse_snaps/$cse_name" && is_real_dir "$cse_snaps/$cse_name/old" &&
 			validate_manifest "$cse_snaps/$cse_name/old/$MANIFEST_NAME" 0 >/dev/null 2>&1; then
 			entry_id="$validated_manifest_id"; entry_kind="$KIND_REPLACING"
 		else
@@ -1086,25 +1113,35 @@ fetch_all() {
 	trap - EXIT
 }
 
+# Walks `canonical-abs-dir` upward (innermost first) and prints the nearest real directory
+# named `snapshots`, or empty if none exists.
+find_snapshots_ancestor() { # canonical-abs-dir
+	fsa_cur="$1"
+	while [ -n "$fsa_cur" ] && [ "$fsa_cur" != "/" ]; do
+		if [ "${fsa_cur##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsa_cur"; then
+			printf '%s\n' "$fsa_cur"
+			return 0
+		fi
+		fsa_cur="${fsa_cur%/*}"
+	done
+	return 0
+}
+
 snapshots_lock_dir_for_canonical() { # canonical-abs-dir
 	sldc_abs="$1"
 	if is_real_dir "$sldc_abs/$SNAPSHOTS_DIR"; then
 		printf '%s\n' "$sldc_abs/$SNAPSHOTS_DIR"
-	elif [ "$(basename -- "$sldc_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$sldc_abs"; then
-		printf '%s\n' "$sldc_abs"
 	else
-		sldc_parent=$(dirname -- "$sldc_abs")
-		if [ "$(basename -- "$sldc_parent")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$sldc_parent"; then
-			printf '%s\n' "$sldc_parent"
-		fi
+		find_snapshots_ancestor "$sldc_abs"
 	fi
 	return 0
 }
 
 # Resolves a managed cache's persistent `snapshots` directory for any managed path spelling
-# (cache root, including a cache root named `snapshots`, `current`, `snapshots/<id>`, relative
-# `.` / `current` / `../<id>`, trailing `/` or `/.`) without resolving a `current` symlink before
-# acquiring the lock. Returns empty for standalone or flat legacy directories.
+# (cache root, including a cache root named `snapshots`, `current`, direct or nested
+# `snapshots/.../<id>`, relative `.` / `current` / `../<id>`, trailing `/` or `/.`) without
+# resolving a `current` symlink before acquiring the lock. Returns empty for standalone or flat
+# legacy directories.
 find_snapshots_lock_dir() { # dir-path
 	fsd_arg="$1"
 	fsd_p=$(strip_path_suffixes "$fsd_arg")
@@ -1119,6 +1156,8 @@ find_snapshots_lock_dir() { # dir-path
 		if [ "$fsd_leaf" = "$CURRENT_LINK" ]; then
 			if is_real_dir "$fsd_parent_abs/$SNAPSHOTS_DIR"; then
 				printf '%s\n' "$fsd_parent_abs/$SNAPSHOTS_DIR"
+			else
+				find_snapshots_ancestor "$fsd_parent_abs"
 			fi
 		else
 			fsd_cand="$fsd_parent_abs/$fsd_leaf"
@@ -1130,9 +1169,7 @@ find_snapshots_lock_dir() { # dir-path
 					return 0
 				fi
 			fi
-			if [ "$(basename -- "$fsd_parent_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
-				printf '%s\n' "$fsd_parent_abs"
-			fi
+			find_snapshots_ancestor "$fsd_parent_abs"
 		fi
 		;;
 	esac
