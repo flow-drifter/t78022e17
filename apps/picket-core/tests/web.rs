@@ -1082,54 +1082,53 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
 
     // 2. Backpressure before frame enqueue: a client Ping triggers a 66-byte automatic Pong that
     //    fills the 16-byte pipe. Stopping after its 2-byte header leaves 48 bytes unflushed in
-    //    tungstenite's out buffer, forcing the next alert to wait on socket readiness. Revoking
-    //    the session in that window must prevent enqueueing the alert and close with 4401 right
+    //    tungstenite's out buffer, forcing the next event to wait on socket readiness. Revoking
+    //    the session in that window must prevent enqueueing the event and close with 4401 right
     //    after the Pong finishes draining.
     let s2 = cookie_for(&new_session(&c.state));
     let (client_end, conn) = start_held_ws_upgrade(&c, &s2).await;
-    let mut client_end = drain_101_headers(client_end, conn).await;
+    let client_end = drain_101_headers(client_end, conn).await;
+    let mut wait_rx = c.state.events.subscribe_readiness_wait();
+    let start_seq = wait_rx.borrow().0;
+    let (mut reader, mut writer) = tokio::io::split(client_end);
     let mut ping_frame = Vec::with_capacity(70);
     ping_frame.extend_from_slice(&[0x89, 0x80 | 64, 0, 0, 0, 0]);
     ping_frame.extend_from_slice(&[b'p'; 64]);
-    tokio::time::timeout(Duration::from_secs(5), client_end.write_all(&ping_frame))
-        .await
-        .expect("timed out writing client ping frame")
-        .unwrap();
-    let pong_hdr = tokio::time::timeout(Duration::from_secs(5), async {
+    // Read existing server frames while sending the Ping: neither end can fit a complete frame
+    // in the pipe if both try to write at once. Stop draining as soon as the Pong header arrives.
+    let read_pong_header = async {
         loop {
             let mut hdr = [0u8; 2];
-            client_end.read_exact(&mut hdr).await.unwrap();
+            reader.read_exact(&mut hdr).await?;
             if hdr[0] == 0x8a {
-                break hdr;
+                return Ok::<_, std::io::Error>(hdr);
             }
             let len = match hdr[1] & 0x7f {
-                126 => {
-                    let mut ext = [0u8; 2];
-                    client_end.read_exact(&mut ext).await.unwrap();
-                    u16::from_be_bytes(ext) as usize
-                }
-                127 => {
-                    let mut ext = [0u8; 8];
-                    client_end.read_exact(&mut ext).await.unwrap();
-                    usize::try_from(u64::from_be_bytes(ext)).unwrap()
-                }
+                126 => usize::from(reader.read_u16().await?),
+                127 => usize::try_from(reader.read_u64().await?).unwrap(),
                 n => usize::from(n),
             };
             let mut discard = vec![0u8; len];
-            client_end.read_exact(&mut discard).await.unwrap();
+            reader.read_exact(&mut discard).await?;
         }
+    };
+    let (_, pong_hdr) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(writer.write_all(&ping_frame), read_pong_header)
     })
     .await
-    .expect("timed out waiting for automatic pong header");
-    let mut wait_rx = c.state.events.subscribe_readiness_wait();
-    let start_seq = wait_rx.borrow().0;
+    .expect("timed out waiting for automatic pong header")
+    .unwrap();
+    let client_end = reader.unsplit(writer);
+    // Queue two event kinds before revocation. Whichever event reaches the blocked writer first
+    // must be discarded, along with the still-queued events.
+    c.state.events.send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
     raise_and_flush_alert(&c, "feed_held:while-backpressured").await;
     tokio::time::timeout(
         Duration::from_secs(5),
-        wait_rx.wait_for(|(seq, kind)| *seq > start_seq && kind == "alert"),
+        wait_rx.wait_for(|(seq, _)| *seq > start_seq),
     )
     .await
-    .expect("alert should enter pre-enqueue readiness wait while pong blocks the pipe")
+    .expect("an outbound event should reach the pre-enqueue wait while the Pong blocks the pipe")
     .unwrap();
     revoke_session(&c, &s2).await;
     let mut ws = tokio_tungstenite::WebSocketStream::from_partially_read(
