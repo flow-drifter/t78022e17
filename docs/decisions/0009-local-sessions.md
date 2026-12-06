@@ -70,7 +70,9 @@ there. The page never holding the token keeps it out of reach of script running 
 - Behind a proxy that ends TLS, core runs with `web.tls = off` and the browser's page is
   `https://`. The `Origin` rule accepts that page, and the cookie keeps the plain name (the one
   core reads on its plain connection) but gets `Secure` whenever the sign-in's or password
-  change's `Origin` is `https://`, so the browser never sends it over plain HTTP.
+  change's `Origin` is `https://`, so the browser never sends it over plain HTTP. Signing out
+  expires it with the same name, path and attributes, `Secure` included when the sign-out's
+  `Origin` is `https://`.
 - The sign-in body is read before there is a session, so it is bounded at 8 KiB instead of the
   API's 1 MiB: stalled sign-ins can't hold much memory until their 30-second body deadline. The
   password change's body is bounded at 16 KiB. Both fit passwords at their 1024-byte limit even
@@ -98,8 +100,14 @@ there. The page never holding the token keeps it out of reach of script running 
   ends every session. The offline `picket-core passwd` takes the data directory lock, so it runs
   only while core is stopped, and its password applies when core starts.
 - A request without a cookie gets `401 unauthenticated`. A cookie that names no current session
-  gets `401 session_expired`, and the response clears the cookie. Neither sends
-  `WWW-Authenticate`, so the browser shows no password prompt of its own.
+  gets `401 session_expired`. Neither sets a cookie: a request the browser sent before a
+  password change or a sign-in replaced its cookie can be answered after that replacement
+  arrives, and clearing the cookie then would end the new session. An ended cookie names
+  nothing, and the next sign-in replaces it. Only `DELETE session` clears the cookie. Neither
+  answer sends `WWW-Authenticate`, so the browser shows no password prompt of its own.
+- Every `/api/ui/v1` response carries `Cache-Control: no-store`, whatever answered it (a handler,
+  the guard's refusals, a `401`): its content belongs to a session, and whether a shared cache
+  sits in front of core depends on the deployment.
 - The UI assets are public. They hold no data, and the page shows its sign-in form when the API
   answers `401`. Health, lists, the LAN CA downloads and the browser extension downloads keep
   their existing access rules.

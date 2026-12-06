@@ -504,6 +504,8 @@ export function useUiEvent(fn: Listener) {
   }, []);
 }
 
+/** A close without a close frame (RFC 6455 §7.1.5): a refused upgrade, a lost connection. */
+const WS_ABNORMAL = 1006;
 const MIN_BACKOFF = 1000;
 const MAX_BACKOFF = 30_000;
 
@@ -511,8 +513,9 @@ const MAX_BACKOFF = 30_000;
  * Keeps one event socket open while mounted and `enabled` (the page holds a session),
  * reconnecting with capped exponential backoff. After a reconnect everything is refetched, since
  * events may have been missed; on the first open, once each, what events keep fresh
- * (`keptByEvents`) and what queries.ts `READ_ON_OPEN` marks. A close with 4401 (the session
- * ended) signs the page out instead of reconnecting.
+ * (`keptByEvents`) and what queries.ts `READ_ON_OPEN` marks. A close that may mean the session
+ * ended (4401; a refused or abnormal close) asks core first: a session that is gone signs the page
+ * out instead of reconnecting.
  */
 export function useEventStream(enabled = true): ConnectionState {
   const qc = useQueryClient();
@@ -538,7 +541,9 @@ export function useEventStream(enabled = true): ConnectionState {
         schedule();
         return;
       }
+      let opened = false;
       ws.onopen = () => {
+        opened = true;
         setState("open");
         backoff = MIN_BACKOFF;
         if (wasOpen) resync(qc);
@@ -554,21 +559,28 @@ export function useEventStream(enabled = true): ConnectionState {
       // The tests' fake socket closes without an event: a plain close.
       ws.onclose = (e: CloseEvent | undefined) => {
         setState("closed");
-        if (e?.code === WS_SESSION_ENDED) {
-          // The session the socket opened with ended, but this browser may hold a newer one (a
-          // password change made here gives it one). Ask core: a 401 signs the page out
-          // (api/errors.ts; `enabled` then turns false until the sign-in, which connects anew);
-          // any other answer reconnects.
-          request("GET", "/session").then(schedule, () => {
-            if (session.get() === "ok") schedule();
-          });
-          return;
-        }
-        schedule();
+        // The session may be gone: core closed the socket because it ended (4401), or refused
+        // the upgrade, which a browser shows only as an abnormal close (1006) of a socket that
+        // never opened. A connection that broke reads the same way, so core is asked.
+        if (e?.code === WS_SESSION_ENDED || e?.code === WS_ABNORMAL || !opened) revalidate();
+        else schedule();
       };
       ws.onerror = () => {
         ws?.close();
       };
+    };
+    // Asks core about the session, once no sign-in or password change made here is in flight
+    // (one ends every session, the socket's included, and gives this browser a new one: asked
+    // before its answer lands, core would see the ended cookie). A 401 signs the page out
+    // (api/errors.ts; `enabled` then turns false until the sign-in, which connects anew); a 200
+    // reconnects; no answer (offline, core down) keeps reconnecting with the backoff.
+    const revalidate = () => {
+      void session
+        .settled()
+        .then(() => (stopped ? undefined : request("GET", "/session")))
+        .then(schedule, () => {
+          if (session.get() === "ok") schedule();
+        });
     };
     const schedule = () => {
       if (stopped) return;

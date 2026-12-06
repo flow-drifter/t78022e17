@@ -111,6 +111,9 @@ for a page without one).
   can be read or saved. There is no `/sign-in` route and no request at startup: a core that
   uses the browser's basic authentication never sends those codes, and nothing changes for it.
   `403` is said as "This sign-in is not allowed to do that." where the action was taken.
+  **Sign out** counts only once core confirms it. When the request fails or its answer is lost,
+  the page stays as it is and says "Sign-out not confirmed", that this browser may still be
+  signed in, with *Try again*.
 
 ## 4. Concepts and how relationships are shown
 

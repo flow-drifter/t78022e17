@@ -26,9 +26,11 @@
 //!
 //! **Answers.** `/api/ui/v1` without a session cookie is `401 unauthenticated`; with a cookie that
 //! names no current session (ended, expired, from before a restart) it is
-//! `401 session_expired`, and the response clears the cookie. Signing in (`POST session`) and out
-//! (`DELETE session`) need no session. The UI's assets are public: they hold no data, and the
-//! page shows its sign-in form when the API answers `401`. A UI WebSocket needs a session to
+//! `401 session_expired`. That answer leaves the cookie alone: it may answer a request the
+//! browser sent before a password change or sign-in in another request replaced its cookie, and
+//! clearing it then would end the replacement. Only signing out clears it. Signing in
+//! (`POST session`) and out (`DELETE session`) need no session. The UI's assets are public: they
+//! hold no data, and the page shows its sign-in form when the API answers `401`. A UI WebSocket needs a session to
 //! upgrade; core re-checks it every 20 s and when sessions end, and closes the socket with code
 //! [`WS_SESSION_ENDED`] once it is gone.
 //!
@@ -359,12 +361,14 @@ pub fn set_cookie(tls: bool, https_page: bool, token: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// `Set-Cookie` that removes the session cookie.
-pub fn clear_cookie(tls: bool) -> HeaderValue {
-    HeaderValue::from_static(if tls {
-        "__Host-picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0"
-    } else {
-        "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+/// `Set-Cookie` that removes the session cookie: the name, path and attributes [`set_cookie`]
+/// gives it, `Secure` included (over TLS, or when the page is `https://` behind a proxy that ends
+/// TLS), and `Max-Age=0`.
+pub fn clear_cookie(tls: bool, https_page: bool) -> HeaderValue {
+    HeaderValue::from_static(match (tls, https_page) {
+        (true, _) => "__Host-picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0",
+        (false, true) => "picket-session=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0",
+        (false, false) => "picket-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
     })
 }
 
@@ -393,18 +397,19 @@ pub fn authenticate(state: &SharedState, headers: &HeaderMap, tls: bool, touch: 
     Auth::Ended
 }
 
-/// The `401` for a request without a current session: `session_expired` (clearing the cookie)
-/// when it presented one, else `unauthenticated`.
-pub fn unauthenticated(tls: bool, ended: bool) -> Response {
+/// The `401` for a request without a current session: `session_expired` when it presented one,
+/// else `unauthenticated`. Neither sets a cookie: the request may have been sent before another
+/// one (a sign-in, a password change) gave the browser a new session, and a `Set-Cookie` here
+/// could land after that one's and end it. A stale cookie names nothing and is replaced at the
+/// next sign-in; signing out ([`logout`]) is what clears it.
+pub fn unauthenticated(ended: bool) -> Response {
     if ended {
-        let mut r = ApiError::new(
+        ApiError::new(
             StatusCode::UNAUTHORIZED,
             "session_expired",
             "the session ended (signed out, expired, the password changed or core restarted); sign in again",
         )
-        .into_response();
-        r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
-        r
+        .into_response()
     } else {
         ApiError::new(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first").into_response()
     }
@@ -554,7 +559,7 @@ pub async fn current(
 }
 
 /// `DELETE session`: signs out. Ends the session the request presents, if any, and clears the
-/// cookie either way.
+/// cookie either way (the only answer that does: [`unauthenticated`]).
 pub async fn logout(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -567,7 +572,8 @@ pub async fn logout(
         tracing::info!(peer = %peer_ip(peer), user = %a.identity.subject, "signed out of the UI");
     }
     let mut r = StatusCode::NO_CONTENT.into_response();
-    r.headers_mut().insert(header::SET_COOKIE, clear_cookie(tls));
+    r.headers_mut()
+        .insert(header::SET_COOKIE, clear_cookie(tls, https_page(&headers)));
     r
 }
 
@@ -739,6 +745,17 @@ mod tests {
         h.append(header::COOKIE, "picket-session=second".parse().unwrap());
         assert_eq!(tokens(&h, true), vec!["tls".to_string()]);
         assert_eq!(tokens(&h, false), vec!["plain".to_string(), "second".to_string()]);
-        assert!(clear_cookie(true).to_str().unwrap().contains("Max-Age=0"));
+        // Clearing mirrors setting, Secure included behind a proxy that ends TLS.
+        for (tls, https) in [(true, false), (true, true), (false, false), (false, true)] {
+            let set = set_cookie(tls, https, "tok");
+            let set = set.to_str().unwrap();
+            let clear = clear_cookie(tls, https);
+            let clear = clear.to_str().unwrap();
+            assert_eq!(
+                clear,
+                format!("{}; Max-Age=0", set.replacen("=tok", "=", 1)),
+                "tls {tls}, https page {https}"
+            );
+        }
     }
 }

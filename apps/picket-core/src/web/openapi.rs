@@ -743,7 +743,7 @@ fn document_of(routes: &Routes) -> Value {
         "info": {
             "title": "Picket core UI API",
             "version": picket_api::release_version(),
-            "description": "The UI API of picket-core (api.md §7). Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415.",
+            "description": "The UI API of picket-core (api.md §7). Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415. Every response carries `Cache-Control: no-store`: what the API answers belongs to a session, and no cache between the browser and core may keep it.",
         },
         "paths": paths,
         "components": {
@@ -758,7 +758,7 @@ fn document_of(routes: &Routes) -> Value {
             },
             "responses": {
                 "Unauthenticated": {
-                    "description": "No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart); the response clears the cookie. Sign in again (`POST session`).",
+                    "description": "No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).",
                     "content": {"application/json": {"schema": error}},
                 },
             },

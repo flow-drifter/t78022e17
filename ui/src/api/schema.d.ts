@@ -10236,7 +10236,7 @@ export interface components {
         ZoneFallback: "none" | "default";
     };
     responses: {
-        /** @description No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart); the response clears the cookie. Sign in again (`POST session`). */
+        /** @description No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`). */
         Unauthenticated: {
             headers: {
                 [name: string]: unknown;

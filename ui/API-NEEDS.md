@@ -1096,19 +1096,30 @@ end.
 
 - Any `401` whose JSON body has `error.code` `unauthenticated` or `session_expired` opens the
   sign-in over the page; once a page saw `session_expired`, a later `unauthenticated` keeps the
-  "Your session ended" wording (core clears the cookie with its first `401`). Any other `401` (a
-  wrong password at `POST /session`: `invalid_credentials`) does not.
+  "Your session ended" wording. Any other `401` (a wrong password at `POST /session`:
+  `invalid_credentials`) does not. Core's `401`s set no cookie (#131): a late `session_expired`
+  for a request sent before a sign-in or password change must not clear the cookie that
+  replaced it. The page likewise ignores a `401` for a cookie it has since replaced, and holds
+  one that arrives while such a renewal is in flight until the renewal's outcome is known
+  (`api/session.ts`).
 - The shell reads `GET /session` once at startup: a `401` asks for the password at once, a `200`
   offers sign-out.
 - Sign-in sends `POST /api/ui/v1/session` with `{"user": "admin", "password": "…"}`; a `401`
   there is shown as "That password was not accepted.", a `429`/`503` with core's message and
   `Retry-After`. After success every query is read again.
-- Sign-out sends `DELETE /api/ui/v1/session`, drops the query cache and shows the sign-in.
+- Sign-out sends `DELETE /api/ui/v1/session`; once core answers `204` the page drops the query
+  cache and shows the sign-in. When the request fails or its answer is lost, the page stays as
+  it is and says the sign-out wasn't confirmed (this browser may still hold the session), with
+  *Try again* (#131).
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
-- The event socket closes with 4401 when its session ends. The shell then asks `GET /session`:
-  a `401` asks for the password; a `200` (the browser that changed the password holds the new
-  session) reconnects.
+- The event socket closes with 4401 when its session ends. The shell then asks `GET /session`
+  (after any sign-in or password change made here has answered): a `401` asks for the
+  password; a `200` (the browser that changed the password holds the new session) reconnects.
+  A browser shows a refused upgrade only as an abnormal close (`1006`) of a socket that never
+  opened, so such closes are checked the same way; with no answer (offline) the socket keeps
+  reconnecting with its backoff (#131).
+- Every `/api/ui/v1` answer carries `Cache-Control: no-store` (#131).
 - `403` is shown where the action was taken as "This sign-in is not allowed to do that."
 - The password change (`POST /account/password`) is on the Settings page's Password tab.
 

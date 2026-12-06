@@ -89,7 +89,8 @@ describe("sign-in", () => {
 
   it("a session that ended stays so when later answers only say there is none", async () => {
     let n = 0;
-    // Core clears the cookie with its first 401, so the answers after it say `unauthenticated`.
+    // Later answers may say only `unauthenticated` (a request sent without a cookie): the page
+    // keeps saying the session ended.
     const refused = (_c: Call) => reply(401, { error: { code: n++ === 0 ? "session_expired" : "unauthenticated", message: "sign in" } });
     mockApi([
       { method: "GET", path: "/session", refuses: true, body: refused },

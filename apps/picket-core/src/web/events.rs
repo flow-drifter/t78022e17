@@ -114,7 +114,7 @@ pub async fn upgrade(
 ) -> Response {
     // The guard has checked the session; without one this route isn't reached.
     let Some(axum::Extension(auth)) = auth else {
-        return session::unauthenticated(session::conn_tls(&state, conn.as_ref().map(|c| &c.0)), false);
+        return session::unauthenticated(false);
     };
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let host = request_authority(&uri, &headers);

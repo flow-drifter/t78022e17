@@ -1,6 +1,7 @@
 import createClient, { type Middleware } from "openapi-fetch";
 import type { paths } from "./schema";
 import { currentPageDataset } from "./dataset";
+import { session } from "./session";
 import { ApiError, networkError, toApiError } from "./errors";
 
 export const API_BASE = "/api/ui/v1";
@@ -83,13 +84,15 @@ client.use(protectionMiddleware);
 export async function unwrap<T>(
   call: Promise<{ data?: T; error?: unknown; response: Response }>,
 ): Promise<T> {
+  // The call has been made (its request is on its way): the cookie it carries is this one's.
+  const mark = session.mark();
   let res: { data?: T; error?: unknown; response: Response };
   try {
     res = await call;
   } catch (e) {
     throw networkError(e);
   }
-  if (!res.response.ok) throw toApiError(res.response, res.error ?? null);
+  if (!res.response.ok) throw toApiError(res.response, res.error ?? null, undefined, mark);
   return res.data as T;
 }
 
@@ -154,6 +157,7 @@ export async function request<T = unknown>(method: string, path: string, opts: R
   }
   let req = new Request(buildUrl(path, opts.query), init);
   req = protectRequest(req);
+  const mark = session.mark();
   let r: Response;
   try {
     r = await globalThis.fetch(req);
@@ -162,7 +166,7 @@ export async function request<T = unknown>(method: string, path: string, opts: R
   }
   if (!r.ok) {
     const body = await readBody(r).catch(() => null);
-    throw toApiError(r, body, path.split("?")[0]);
+    throw toApiError(r, body, path.split("?")[0], mark);
   }
   if (opts.raw) return r as unknown as T;
   // An answer whose body never arrived whole is a lost answer, as a fetch that failed is: what

@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { KeyRoundIcon, LogOutIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
@@ -52,7 +53,8 @@ export function SignInDialog() {
     setError(null);
     try {
       // One account: admin (the hidden field below names it for password managers).
-      await request<SessionView>("POST", "/session", { body: { user: "admin", password } });
+      // A new cookie: 401s for the one this browser held before are about a replaced cookie (api/session.ts).
+      await session.renew(() => request<SessionView>("POST", "/session", { body: { user: "admin", password } }));
       setPassword("");
       session.set("ok");
       void queryClient.invalidateQueries();
@@ -112,16 +114,36 @@ export function SignInDialog() {
   );
 }
 
+/** Where a sign-out stands: none asked, waiting for core, or core's answer said it failed or never arrived. */
+type SignOut = { state: "idle" } | { state: "pending" } | { state: "unconfirmed"; reason: string };
+
 /**
  * This browser's session in the top bar, shown while core says it holds one (GET /session): the
  * way to the password (Settings, Password; only a session checked against Picket's own password
- * has one to change) and the sign-out.
+ * has one to change) and the sign-out. The page counts as signed out only once core confirmed it
+ * (DELETE /session answered 204): core ended the session and cleared the cookie. When the
+ * DELETE fails or its answer is lost, this browser may still hold the session, so the page stays
+ * as it is and says so, with Try again.
  */
 export function SignOutButton() {
   const state = useSessionState();
   const current = useSession();
   const queryClient = useQueryClient();
+  const [signOut, setSignOut] = React.useState<SignOut>({ state: "idle" });
   if (state !== "ok" || !current.data) return null;
+  const send = () => {
+    setSignOut({ state: "pending" });
+    request("DELETE", "/session").then(
+      () => {
+        setSignOut({ state: "idle" });
+        // What was read belongs to the session that ended.
+        queryClient.clear();
+        session.set("signed_out");
+      },
+      (e: unknown) => setSignOut({ state: "unconfirmed", reason: errorMessage(e) }),
+    );
+  };
+  const pending = signOut.state === "pending";
   return (
     <>
       {current.data.provider === "local" && (
@@ -131,23 +153,30 @@ export function SignOutButton() {
           </Link>
         </Button>
       )}
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="Sign out"
-        title="Sign out"
-        onClick={() => {
-          void request("DELETE", "/session")
-            .catch(() => undefined)
-            .finally(() => {
-              // What was read belongs to the session that ended.
-              queryClient.clear();
-              session.set("signed_out");
-            });
-        }}
-      >
-        <LogOutIcon />
-      </Button>
+      <Popover open={signOut.state === "unconfirmed"} onOpenChange={(open) => !open && setSignOut({ state: "idle" })}>
+        <PopoverAnchor asChild>
+          <Button variant="ghost" size="icon-sm" aria-label={pending ? "Signing out…" : "Sign out"} title="Sign out" disabled={pending} aria-busy={pending || undefined} onClick={send}>
+            <LogOutIcon />
+          </Button>
+        </PopoverAnchor>
+        <PopoverContent align="end" data-slot="sign-out-unconfirmed" className="space-y-2">
+          <div role="alert" className="space-y-1">
+            <p className="text-body font-medium">Sign-out not confirmed</p>
+            <p className="text-small text-muted-foreground">
+              {signOut.state === "unconfirmed" ? `${signOut.reason} ` : ""}
+              Core did not confirm that this browser's session ended, so it may still be signed in. Try again, or close this browser before leaving it.
+            </p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => setSignOut({ state: "idle" })}>
+              Close
+            </Button>
+            <Button size="sm" onClick={send}>
+              Try again
+            </Button>
+          </div>
+        </PopoverContent>
+      </Popover>
     </>
   );
 }

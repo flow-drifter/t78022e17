@@ -94,7 +94,10 @@ export function PasswordTab() {
       { doing: "Changing the password…", done: "Password changed. Every other browser was signed out; this one has a new sign-in.", failed: "The password was not changed" },
       async () => {
         try {
-          await unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } }));
+          // Core ends every session, this browser's too, and answers with this browser's new one.
+          // Until that answer lands, a check of the ended one (the event socket's, a read in
+          // flight) waits for it, so the page stays signed in (api/session.ts).
+          await sessionState.renew(() => unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } })));
         } catch (err) {
           refusal = err;
           throw new Error(passwordRefusal(err), { cause: err });

@@ -1,0 +1,172 @@
+// #131: what the page says about its session when core's answers about it are late, lost or
+// refused: a sign-out core didn't confirm, a password change made here racing the event socket's
+// check of the session it ended, and a reconnect core refuses (or that can't reach core).
+import { describe, expect, it } from "vitest";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
+import { FakeWebSocket } from "@/test/setup";
+
+const T = { timeout: 8000 };
+const SESSION = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600 };
+const expired = () => reply(401, { error: { code: "session_expired", message: "the session ended" } });
+const socket = () => FakeWebSocket.instances.at(-1)!;
+const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
+
+describe("sign-out", () => {
+  it("a sign-out whose answer never arrived is said to be unconfirmed, keeps the page, and can be tried again", async () => {
+    const user = userEvent.setup();
+    let answers: (() => unknown)[] = [
+      () => {
+        throw new TypeError("the connection was reset");
+      },
+      () => reply(503, { error: { code: "starting", message: "core is starting" } }),
+      () => reply(204, undefined),
+    ];
+    const { calls } = mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => answers.shift()!() }]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    expect(note).toHaveTextContent("Sign-out not confirmed");
+    expect(note).toHaveTextContent("Core can't be reached.");
+    expect(note).toHaveTextContent("so it may still be signed in");
+    // Not signed out: core may still hold the session, and the page stays usable.
+    expect(screen.queryByRole("dialog", { name: "Sign in to Picket" })).toBeNull();
+    expect(document.querySelector("main")?.closest("[inert]")).toBeNull();
+    // A refusal is unconfirmed too.
+    const popover = note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement;
+    await user.click(within(popover).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("core is starting"), T);
+    expect(screen.queryByRole("dialog", { name: "Sign in to Picket" })).toBeNull();
+    await user.click(within(screen.getByRole("alert").closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session", "DELETE /session"]);
+    answers = [];
+  });
+});
+
+describe("a password change made here", () => {
+  it("stays signed in when the socket's check of the ended session races the change's answer", async () => {
+    const user = userEvent.setup();
+    // Core's side: the change ends every session (the socket closes with 4401) before its answer,
+    // with this browser's new cookie, reaches the page. Until then the browser holds only the
+    // ended cookie, and a check of it is answered session_expired.
+    let cookie: "old" | "ended" | "new" = "old";
+    let answer!: () => void;
+    const order: string[] = [];
+    const { calls } = mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => (order.push("GET /session"), cookie === "ended" ? expired() : SESSION) },
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () =>
+          new Promise((resolve) => {
+            cookie = "ended";
+            answer = () => {
+              cookie = "new";
+              order.push("password changed");
+              resolve(reply(204, undefined));
+            };
+          }),
+      },
+    ]);
+    renderApp("/settings?tab=password");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    const opened = FakeWebSocket.instances.length;
+    await waitFor(() => expect(gets(calls, "/session").length).toBeGreaterThan(0), T);
+    order.length = 0;
+    const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+    await user.type(within(form).getByLabelText("Current password"), "the old password");
+    await user.type(within(form).getByLabelText("New password"), "a new long password");
+    await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+    await user.click(within(form).getByRole("button", { name: "Change password" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    // Core ended the socket's session; the change's answer is still on its way.
+    act(() => socket().onclose?.({ code: 4401 }));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(order).toEqual([]);
+    act(() => answer());
+    expect(await within(form).findByText("Password changed. Every other browser was signed out; this one has a new sign-in.", undefined, T)).toBeInTheDocument();
+    // The socket asked about the session only with the new cookie, and connected again.
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(opened + 1), T);
+    expect(order[0]).toBe("password changed");
+    expect(order).toContain("GET /session");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
+describe("a refused reconnect", () => {
+  it("a reconnect core refuses (an abnormal close of a socket that never opened) asks core, and a session that ended signs the page out", async () => {
+    let signedIn = true;
+    const { calls } = mockApi([{ method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) }]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    // The connection broke (core restarted: every session ended), with no close frame.
+    signedIn = false;
+    const reads = gets(calls, "/session").length;
+    const before = FakeWebSocket.instances.length;
+    act(() => socket().onclose?.({ code: 1006 }));
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    expect(gets(calls, "/session")).toHaveLength(reads + 1);
+    // No reconnect while signed out.
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(FakeWebSocket.instances.length).toBe(before);
+  });
+
+  it("an upgrade refused after a plain close is checked too", async () => {
+    let signedIn = true;
+    const { calls } = mockApi([{ method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) }]);
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    act(() => socket().open());
+    const first = FakeWebSocket.instances.length;
+    const reads = gets(calls, "/session").length;
+    // A close with a frame (core going away): reconnects without asking.
+    act(() => socket().onclose?.({ code: 1001 }));
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    expect(gets(calls, "/session")).toHaveLength(reads);
+    // The session ended meanwhile; core refuses the new socket's upgrade (401), which the browser
+    // shows only as an abnormal close of a socket that never opened.
+    signedIn = false;
+    act(() => socket().onclose?.({ code: 1006 }));
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+  });
+
+  it("offline, reconnecting goes on: no answer about the session is not a sign-out", async () => {
+    let online = false;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (!online) throw new TypeError("Failed to fetch");
+          return SESSION;
+        },
+      },
+    ]);
+    online = true;
+    renderApp("/system");
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), T);
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    act(() => socket().open());
+    online = false;
+    const first = FakeWebSocket.instances.length;
+    const reads = gets(calls, "/session").length;
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 1), T);
+    // The next attempt fails too, never having opened: asked again, still no answer, still retrying.
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(first + 2), T);
+    expect(gets(calls, "/session").length).toBe(reads + 2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Back online, the socket opens.
+    online = true;
+    act(() => socket().open());
+    expect(await screen.findByRole("status", { name: /Connected/ }, T)).toBeInTheDocument();
+  });
+});
