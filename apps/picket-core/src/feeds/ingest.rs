@@ -302,8 +302,8 @@ pub enum Outcome {
 }
 
 enum Msg {
-    /// Bytes of the file read since the last report.
-    Progress(u64),
+    /// Input read and text decoded since the last report.
+    Progress { raw: u64, decoded: u64 },
     /// Boxed: the result is far larger than a progress report.
     Done(Box<std::result::Result<Parsed, ParseFailed>>),
 }
@@ -406,15 +406,11 @@ impl ReadAudit {
     }
 }
 
-/// Tracks both compressed input bytes read beneath any gzip decoder and decoded text bytes
-/// emitted by [`crate::blobs::Text`] within one pass, reporting progress against their maximum so
-/// neither plain files nor high-compression streams double-count while empty gzip members still
-/// advance step accounting, heavy-lane preemption, and cancellation.
+/// Reports both byte counts so each scheduler step can limit its input and decoded text independently.
 #[derive(Default)]
 struct ProgressMeter {
-    raw_total: u64,
-    decoded_total: u64,
-    reported_total: u64,
+    raw: u64,
+    decoded: u64,
     cancelled: bool,
 }
 
@@ -438,11 +434,13 @@ impl ProgressMeter {
         if self.cancelled || tx.is_closed() {
             return Err(self.mark_cancelled(audit));
         }
-        let work = self.raw_total.max(self.decoded_total);
-        let delta = work.saturating_sub(self.reported_total);
-        if delta >= PROGRESS_BYTES || (flush && delta > 0) {
-            self.reported_total = work;
-            if tx.blocking_send(Msg::Progress(delta)).is_err() {
+        let work = self.raw.max(self.decoded);
+        if work >= PROGRESS_BYTES || (flush && work > 0) {
+            let progress = Msg::Progress {
+                raw: std::mem::take(&mut self.raw),
+                decoded: std::mem::take(&mut self.decoded),
+            };
+            if tx.blocking_send(progress).is_err() {
                 return Err(self.mark_cancelled(audit));
             }
         }
@@ -493,7 +491,7 @@ impl<R: std::io::Read> std::io::Read for RawMeter<R> {
                 Ok(n) => {
                     let mut meter = self.meter.borrow_mut();
                     if n > 0 {
-                        meter.raw_total = meter.raw_total.saturating_add(n as u64);
+                        meter.raw += n as u64;
                     }
                     meter.report(&self.tx, &self.audit, false)?;
                     return Ok(n);
@@ -550,7 +548,7 @@ impl<R: std::io::Read> std::io::Read for Progress<R> {
             Ok(n) => {
                 let report = {
                     let mut meter = self.meter.borrow_mut();
-                    meter.decoded_total = meter.decoded_total.saturating_add(n as u64);
+                    meter.decoded += n as u64;
                     meter.report(&self.tx, &self.audit, n == 0)
                 };
                 if let Err(e) = report {
@@ -2188,10 +2186,14 @@ fn expiry_cutoffs(params: &IngestParams, now: Timestamp) -> PerType<Option<i64>>
 
 /// Lets a parser read about [`STEP_BYTES`] more of its file; `Some` when it is done.
 pub(super) async fn parse_step(parser: &mut Parser) -> Result<Option<Parsed>> {
-    let mut read = 0u64;
-    while read < STEP_BYTES {
+    let mut raw_read = 0u64;
+    let mut text_read = 0u64;
+    while raw_read < STEP_BYTES && text_read < STEP_BYTES {
         match parser.rx.recv().await {
-            Some(Msg::Progress(n)) => read = read.saturating_add(n),
+            Some(Msg::Progress { raw, decoded }) => {
+                raw_read += raw;
+                text_read += decoded;
+            }
             Some(Msg::Done(r)) => {
                 return (*r).map(Some).map_err(|e| match e {
                     ParseFailed::File(msg) => anyhow::Error::new(Unreadable(msg)),
@@ -2505,13 +2507,15 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(64);
         // Drain progress messages on a background thread and sum reported progress bytes.
         let drainer = std::thread::spawn(move || {
-            let mut total = 0u64;
+            let mut raw_total = 0u64;
+            let mut decoded_total = 0u64;
             while let Some(msg) = rx.blocking_recv() {
-                if let Msg::Progress(n) = msg {
-                    total = total.saturating_add(n);
+                if let Msg::Progress { raw, decoded } = msg {
+                    raw_total += raw;
+                    decoded_total += decoded;
                 }
             }
-            total
+            raw_total.max(decoded_total)
         });
         let res = parse_with_open(&fs, stage_dir.path(), open_blob, params, Timestamp::now(), &tx);
         drop(tx);
@@ -2997,6 +3001,28 @@ mod tests {
             2,
             "remaining empty gzip members must not be read after mid-drain cancellation"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compressed_input_gets_a_fresh_budget_after_decoding_a_large_prefix() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let worker = std::thread::spawn(move || {
+            let mut meter = ProgressMeter::default();
+            let audit = std::cell::RefCell::new(ReadAudit::default());
+            for _ in 0..(2 * STEP_BYTES / PROGRESS_BYTES) {
+                meter.decoded += PROGRESS_BYTES;
+                meter.report(&tx, &audit, false).unwrap();
+            }
+            for _ in 0..(STEP_BYTES / PROGRESS_BYTES) {
+                meter.raw += PROGRESS_BYTES;
+                meter.report(&tx, &audit, false).unwrap();
+            }
+        });
+        let mut parser = Parser { rx };
+        for _ in 0..3 {
+            assert!(parse_step(&mut parser).await.unwrap().is_none());
+        }
+        worker.join().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
