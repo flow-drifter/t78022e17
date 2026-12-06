@@ -816,9 +816,21 @@ describe("client draft impact preview (edge selection rules)", () => {
       clients: ["mid-half", "broad-vip"],
       hasUnknown: false,
     });
+    // Same unconfigured MAC on both /16 and /8: /16 already consumes that MAC, so /8 cannot supply;
+    // a distinct unconfigured MAC on /8 remains reachable.
+    const unconfMac2 = "02:aa:bb:cc:dd:89";
+    const ctx2 = {
+      profiles: [...profs, { id: "unconf-vip-2", admitted_sources: [{ network: "unconf-only-2" }] }],
+      networks: [...nets, { id: "unconf-only-2", name: "UnconfOnly2", entries: [unconfMac2], system: false }],
+    };
     const midMacOnly = client("mid-mac", { source_ips: ["10.1.0.0/16"], profile: "unconf-vip", position: 0 });
-    expect(evaluateClientDraft(sub24, undefined, [midMacOnly, broadVip], [], null, ctx).possibleRangeFallthrough).toEqual({
-      clients: ["mid-mac", "broad-vip"],
+    expect(evaluateClientDraft(sub24, undefined, [midMacOnly, broadVip], [], null, ctx2).possibleRangeFallthrough).toEqual({
+      clients: ["mid-mac"],
+      hasUnknown: false,
+    });
+    const broadVip2 = client("broad-vip-2", { source_ips: ["10.0.0.0/8"], profile: "unconf-vip-2", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midMacOnly, broadVip2], [], null, ctx2).possibleRangeFallthrough).toEqual({
+      clients: ["mid-mac", "broad-vip-2"],
       hasUnknown: false,
     });
 
@@ -858,5 +870,175 @@ describe("client draft impact preview (edge selection rules)", () => {
     );
     expect(editWide.savedDefaultProfileStatus).toEqual({ kind: "admitted_all" });
     expect(editWide.defaultProfileStatus).toEqual({ kind: "unknown", cause: "networks" });
+  });
+
+  it("models remaining reachable sources after earlier admissions (split halves, duplicate halves, MAC/IP, tied order, sub-range shadowing)", () => {
+    const ownedMac = "02:aa:bb:cc:dd:10";
+    const ownedMac2 = "02:aa:bb:cc:dd:11";
+    const unconf1 = "02:aa:bb:cc:dd:51";
+    const unconf2 = "02:aa:bb:cc:dd:52";
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "both-halves", name: "BothHalves", entries: ["10.1.2.0/25", "10.1.2.128/25"], system: false },
+      { id: "first-half", name: "FirstHalf", entries: ["10.1.2.0/25"], system: false },
+      { id: "second-half", name: "SecondHalf", entries: ["10.1.2.128/25"], system: false },
+      { id: "first-half-u1", name: "FirstHalfU1", entries: ["10.1.2.0/25", unconf1], system: false },
+      { id: "first-half-u2", name: "FirstHalfU2", entries: ["10.1.2.0/25", unconf2], system: false },
+      { id: "v6-halves", name: "V6Halves", entries: ["2001:db8:1::/65", "2001:db8:1:0:8000::/65"], system: false },
+      { id: "only-owned-mac", name: "OnlyOwnedMac", entries: [ownedMac], system: false },
+      { id: "only-10-1", name: "Only10_1", entries: ["10.1.0.0/16"], system: false },
+      { id: "only-10-1-2", name: "Only10_1_2", entries: ["10.1.2.0/24"], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "all", admitted_sources: [{ network: "everyone" }] },
+      { id: "p-halves", admitted_sources: [{ network: "both-halves" }] },
+      { id: "p-first", admitted_sources: [{ network: "first-half" }] },
+      { id: "p-second", admitted_sources: [{ network: "second-half" }] },
+      { id: "p-first-u1", admitted_sources: [{ network: "first-half-u1" }] },
+      { id: "p-first-u2", admitted_sources: [{ network: "first-half-u2" }] },
+      { id: "p-v6-halves", admitted_sources: [{ network: "v6-halves" }] },
+      { id: "p-mac", admitted_sources: [{ network: "only-owned-mac" }] },
+      { id: "p-10-1", admitted_sources: [{ network: "only-10-1" }] },
+      { id: "p-10-1-2", admitted_sources: [{ network: "only-10-1-2" }] },
+    ];
+    const ctx = { profiles: profs, networks: nets };
+    const sub24 = client("sub24", { source_ips: ["10.1.2.0/24"], profile: null });
+
+    // 1) /24 below /16 admitting both /25 halves never reaches /8 (IPv4 and IPv6).
+    const midHalves = client("mid-halves", { source_ips: ["10.1.0.0/16"], profile: "p-halves", position: 0 });
+    const broadAll = client("broad", { source_ips: ["10.0.0.0/8"], profile: "all", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midHalves, broadAll], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-halves"],
+      hasUnknown: false,
+    });
+    const subV6 = client("sub-v6", { source_ips: ["2001:db8:1::/64"], profile: null });
+    const midV6 = client("mid-v6", { source_ips: ["2001:db8:1::/48"], profile: "p-v6-halves", position: 0 });
+    const broadV6 = client("broad-v6", { source_ips: ["2001:db8::/32"], profile: "all", position: 1 });
+    expect(evaluateClientDraft(subV6, undefined, [midV6, broadV6], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-v6"],
+      hasUnknown: false,
+    });
+
+    // 2) When both enclosing profiles admit only the same /25 half, the second cannot supply.
+    const midFirst = client("mid-first", { source_ips: ["10.1.0.0/16"], profile: "p-first", position: 0 });
+    const broadFirst = client("broad-first", { source_ips: ["10.0.0.0/8"], profile: "p-first", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midFirst, broadFirst], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-first"],
+      hasUnknown: false,
+    });
+
+    // 3) Two enclosing entries covering opposite /25 halves together exhaust /24 so /8 is unreachable.
+    const midSecond = client("mid-second", { source_ips: ["10.0.0.0/12"], profile: "p-second", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midFirst, midSecond, broadAll], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-first", "mid-second"],
+      hasUnknown: false,
+    });
+
+    // 4) Combined IP + unconfigured MAC: same half + same MAC excludes /8; same half + distinct MAC keeps /8 reachable.
+    const midFirstU1 = client("mid-u1", { source_ips: ["10.1.0.0/16"], profile: "p-first-u1", position: 0 });
+    const broadFirstU1 = client("broad-u1", { source_ips: ["10.0.0.0/8"], profile: "p-first-u1", position: 1 });
+    const broadFirstU2 = client("broad-u2", { source_ips: ["10.0.0.0/8"], profile: "p-first-u2", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [midFirstU1, broadFirstU1], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-u1"],
+      hasUnknown: false,
+    });
+    expect(evaluateClientDraft(sub24, undefined, [midFirstU1, broadFirstU2], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-u1", "broad-u2"],
+      hasUnknown: false,
+    });
+
+    // 5) Tied canonical prefix order: first owner owns /16 exclusively; second listing same /16 plus /8 cannot supply when /16 already covers /24.
+    const tiedFirst = client("tied-first", { source_ips: ["10.1.0.0/16"], profile: "p-halves", position: 0 });
+    const tiedSecond = client("tied-second", { source_ips: ["10.1.0.0/16", "10.0.0.0/8"], profile: "all", position: 1 });
+    expect(evaluateClientDraft(sub24, undefined, [tiedFirst, tiedSecond], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["tied-first"],
+      hasUnknown: false,
+    });
+
+    // 6) Owned MAC on names-only client: /16 admitting that MAC exhausts 10.1/16 so /8 admitting only 10.1/16 cannot supply;
+    //    adding a second owned MAC not admitted by /16 restores /8 reachability.
+    const macOnly1 = client("mac-only-1", { macs: [ownedMac], profile: null });
+    const macOnly2 = client("mac-only-2", { macs: [ownedMac, ownedMac2], profile: null });
+    const midMac = client("mid-mac", { source_ips: ["10.1.0.0/16"], profile: "p-mac", position: 0 });
+    const broad10_1 = client("broad-10-1", { source_ips: ["10.0.0.0/8"], profile: "p-10-1", position: 1 });
+    expect(evaluateClientDraft(macOnly1, undefined, [midMac, broad10_1], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-mac"],
+      hasUnknown: false,
+    });
+    expect(evaluateClientDraft(macOnly2, undefined, [midMac, broad10_1], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: ["mid-mac", "broad-10-1"],
+      hasUnknown: false,
+    });
+
+    // 7) Sub-range shadowing: queries named by names-only /16 are strictly outside a child /24, so /8 admitting only that /24 cannot supply.
+    const parent16 = client("parent16", { source_ips: ["10.1.0.0/16"], profile: null });
+    const child24 = client("child24", { source_ips: ["10.1.2.0/24"], profile: "all", position: 0 });
+    const broadChildOnly = client("broad-child", { source_ips: ["10.0.0.0/8"], profile: "p-10-1-2", position: 1 });
+    expect(evaluateClientDraft(parent16, undefined, [child24, broadChildOnly], [], null, ctx).possibleRangeFallthrough).toEqual({
+      clients: [],
+      hasUnknown: false,
+    });
+  });
+
+  it("handles bounded 4096-entry benign and adversarial client draft inputs without Cartesian blowups", () => {
+    const N = 4096;
+    const makeMac = (i: number) =>
+      `02:00:00:00:${((i >> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}`;
+    const makeIp = (i: number) => `10.${(i >> 16) & 0xff}.${(i >> 8) & 0xff}.${i & 0xff}`;
+    const makeCidr24 = (i: number) => `10.${(i >> 8) & 0xff}.${i & 0xff}.0/24`;
+
+    const bigNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...Array.from({ length: 16 }, (_, k) => ({
+        id: `bn-${k}`,
+        name: `BN${k}`,
+        entries: Array.from({ length: 256 }, (_, j) => `172.16.${k}.${j}/32`),
+        system: false,
+      })),
+    ];
+    const bigProfs: ProfileDef[] = [
+      { id: "p1", admitted_sources: [{ network: "everyone" }] },
+      { id: "big-net", admitted_sources: Array.from({ length: 16 }, (_, k) => ({ network: `bn-${k}` })) },
+      { id: "deny", admitted_sources: [] },
+    ];
+    const rangeClients = Array.from({ length: N }, (_, i) =>
+      client(`r-${i}`, { source_ips: [makeCidr24(i)], profile: "big-net", position: i }),
+    );
+
+    // 1) 4096 owned /32 ranges vs 4096 enclosing /24 clients admitting 4096 disjoint 172.16/16 ranges.
+    const savedRanges = client("many-ranges", {
+      source_ips: Array.from({ length: N }, (_, i) => `${makeIp(i * 256 + 1)}/32`),
+      profile: null,
+    });
+    const t0 = performance.now();
+    const resRanges = evaluateClientDraft(savedRanges, savedRanges, [savedRanges, ...rangeClients], [], null, {
+      profiles: bigProfs,
+      networks: bigNets,
+    });
+    const elapsedRanges = performance.now() - t0;
+    expect(resRanges.possibleRangeFallthrough).toEqual({ clients: [], hasUnknown: false });
+    expect(elapsedRanges).toBeLessThan(1000);
+
+    // 2) 4096 owned MACs vs 4096 range clients (all denied -> previously O(N^2) Cartesian scan).
+    const denyClients = Array.from({ length: N }, (_, i) =>
+      client(`d-${i}`, { source_ips: [makeCidr24(i)], profile: "deny", position: i }),
+    );
+    const manyMacs = client("many-macs", { macs: Array.from({ length: N }, (_, i) => makeMac(i)), profile: null });
+    const t1 = performance.now();
+    const resMacs = evaluateClientDraft(manyMacs, undefined, denyClients, [], null, {
+      profiles: bigProfs,
+      networks: bigNets,
+    });
+    const elapsedMacs = performance.now() - t1;
+    expect(resMacs.possibleRangeFallthrough).toEqual({ clients: [], hasUnknown: false });
+    expect(elapsedMacs).toBeLessThan(1000);
+
+    // 3) 4096 devices vs 4096 draft /32 ranges.
+    const devs = Array.from({ length: N }, (_, i) => device(makeIp(i * 256 + 1), { addresses: [makeIp(i * 256 + 1)] }));
+    const t2 = performance.now();
+    const resDevs = evaluateClientDraft(savedRanges, undefined, [], devs, "p1", { profiles: bigProfs, networks: bigNets });
+    const elapsedDevs = performance.now() - t2;
+    expect(resDevs.named).toHaveLength(N);
+    expect(elapsedDevs).toBeLessThan(1000);
   });
 });

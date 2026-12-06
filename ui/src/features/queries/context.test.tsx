@@ -90,8 +90,18 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     // The record holds the entry's name, not the MAC: the entry is found by its name.
     const clients = [client("lan", [], ["192.168.1.0/24"], "lan-profile"), client("kids-tablet", ["aa:bb:cc:dd:ee:02"], [], "kids")];
     expect(chooseProfile({ device: "kids-tablet", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" }, passedOver: [] });
-    // Another device at the same address, named by the range entry.
-    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({ profileId: "lan-profile", through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" } });
+    // Another device at the same address, named by the range entry: range matches `lan-profile`,
+    // while `possibleMacOverride` accounts for a hidden MAC now configured on `kids-tablet`.
+    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "lan-profile",
+      through: { kind: "range_entry", entry: "lan", range: "192.168.1.0/24" },
+      possibleMacOverride: { profile: "kids", entry: "kids-tablet", macClient: "kids-tablet" },
+    });
+    // Address-only (`device: null`) has no hidden MAC, so `possibleMacOverride` stays undefined.
+    expect(chooseProfile({ device: null, address: "192.168.1.50" }, clients, profiles, "fallback", NETS).possibleMacOverride).toBeUndefined();
+    // If every configured MAC client yields the same profile (`lan-profile`), no override caveat is needed.
+    const sameProfileMac = [client("lan", [], ["192.168.1.0/24"], "lan-profile"), client("kids-tablet", ["aa:bb:cc:dd:ee:02"], [], "lan-profile")];
+    expect(chooseProfile({ device: "lan", address: "192.168.1.50" }, sameProfileMac, profiles, "fallback", NETS).possibleMacOverride).toBeUndefined();
     // A MAC the edge logged, which an entry lists now.
     expect(chooseProfile({ device: "AA-BB-CC-DD-EE-02", address: "10.9.9.9" }, clients, profiles, null, NETS)).toMatchObject({ profileId: "kids", through: { kind: "mac_entry", entry: "kids-tablet" } });
     // IPv6 addresses and client names with 12 hex characters keep their identity rather than normalizing to a MAC.
@@ -296,6 +306,61 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       defaultPassedOver: "not_admitted",
     });
     expect(chooseProfile({ device: null, address: "10.0.0.1" }, namesOnlyMac, clientAdmittedDefault, "vip", NETS).dependsOnMac).toBeUndefined();
+
+    // Even when the former range still wins by IP, a hidden MAC now listed on a names-only client admitted by
+    // the range's MAC-restricted profile (or a MAC client assigning another profile) attaches `possibleMacOverride`.
+    const rangePlusNamesOnlyMac = [
+      client("lan", [], ["10.0.0.0/8"], "vip"),
+      client("other", [unconfiguredMac], [], null),
+    ];
+    expect(chooseProfile({ device: "lan", address: "10.0.0.1" }, rangePlusNamesOnlyMac, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: "default",
+      through: { kind: "default" },
+      possibleMacOverride: { profile: "vip", entry: "lan", macClient: "other" },
+    });
+  });
+
+  it("handles 4096-entry chooser lookups in bounded time without repeated range scans", () => {
+    const N = 4096;
+    const makeMac = (i: number) =>
+      `02:00:00:00:${((i >> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}`;
+    const makeCidr24 = (i: number) => `10.${(i >> 8) & 0xff}.${i & 0xff}.0/24`;
+    const bigNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      ...Array.from({ length: 16 }, (_, k) => ({
+        id: `cn-${k}`,
+        name: `CN${k}`,
+        entries: Array.from({ length: 256 }, (_, j) => `172.16.${k}.${j}/32`),
+        system: false,
+      })),
+    ];
+    const bigProfs: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "big-net", admitted_sources: Array.from({ length: 16 }, (_, k) => ({ network: `cn-${k}` })) },
+    ];
+    const manyClients = Array.from({ length: N }, (_, i) =>
+      client(`c-${i}`, [makeMac(i)], [makeCidr24(i)], "big-net"),
+    );
+
+    const t0 = performance.now();
+    const resRemoved = chooseProfile({ device: "removed-lan", address: "192.168.1.5" }, manyClients, bigProfs, null, bigNets);
+    const elapsedRemoved = performance.now() - t0;
+    expect(resRemoved).toMatchObject({ profileId: null, through: { kind: "none" } });
+    expect(resRemoved.dependsOnMac).toBeUndefined();
+    expect(elapsedRemoved).toBeLessThan(1000);
+
+    // Same 4096-entry config when a remaining range still wins by IP and one client assigns a different profile.
+    const withOverride = [
+      ...manyClients.slice(0, N - 1),
+      client("lan-still-here", [], ["192.168.1.0/24"], "default"),
+      client("mac-override", [makeMac(N)], [], "default"),
+    ];
+    const t1 = performance.now();
+    const resKeep = chooseProfile({ device: "lan-still-here", address: "192.168.1.5" }, withOverride, bigProfs, null, bigNets);
+    const elapsedKeep = performance.now() - t1;
+    expect(resKeep).toMatchObject({ profileId: "default", through: { kind: "range_entry", entry: "lan-still-here" } });
+    expect(resKeep.possibleMacOverride).toBeUndefined();
+    expect(elapsedKeep).toBeLessThan(1000);
   });
 });
 
@@ -437,6 +502,54 @@ describe("the record's page", () => {
       `Depends on the device's MAC, which the record does not hold: ${record.device} no longer matches this address, and a hidden MAC could match another client entry such as other-tablet (profile ${record.profile}).`,
     );
     expect(now).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
+  });
+
+  it("qualifies the current range result on the record page when the same range still wins by IP but a hidden MAC may match another configured client", async () => {
+    // 1) Range still assigns `record.profile`, while another configured MAC client assigns `default`.
+    mockApi([
+      withProfile,
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: record.profile },
+          { name: "other-tablet", position: 1, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: "default" },
+        ]),
+      },
+    ]);
+    const v1 = renderApp(`/queries/${recordId(2)}`);
+    const why1 = await panel("Why this profile");
+    const now1 = (await within(why1).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now1).toHaveTextContent(
+      `${record.profile}, through the client entry ${record.device} (its source range ${record.source_addr}/32 holds the address) — unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile default)`,
+    );
+    v1.unmount();
+
+    // 2) Range still wins by IP as names-only with no default, while another configured MAC client assigns `record.profile`:
+    //    must not claim definite refusal.
+    mockApi([
+      withProfile,
+      {
+        method: "GET",
+        path: "/settings",
+        body: { ...fixtures["/settings"], settings: { ...fixtures["/settings"].settings, default_profile: null } },
+      },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: null },
+          { name: "other-tablet", position: 1, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why2 = await panel("Why this profile");
+    const now2 = (await within(why2).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now2).toHaveTextContent(
+      `No profile by source range (no client entry that names it gives it a profile, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
+    );
+    expect(now2).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

@@ -1440,6 +1440,109 @@ describe("clients and the default profile", () => {
     expect(f7.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-vip");
     v7.unmount();
 
+    // 7b) Empty-inventory remaining-reachability routed checks:
+    //     - /24 below /16 admitting two /25 halves never reaches /8;
+    //     - /24 below /16 and /8 both admitting only the same /25 half excludes /8;
+    //     - names-only MAC client below /16 admitting its MAC excludes /8 admitting only 10.1.0.0/16.
+    const bothHalvesProf = { ...DEFAULT, id: "both-halves", name: "BothHalves", admitted_sources: [{ network: "halves-net" }] };
+    const firstHalfProf = { ...DEFAULT, id: "first-half", name: "FirstHalf", admitted_sources: [{ network: "first-half-net" }] };
+    const macOnlyProf = { ...DEFAULT, id: "mac-only", name: "MacOnly", admitted_sources: [{ network: "mac-net" }] };
+    const only10_1Prof = { ...DEFAULT, id: "only-10-1", name: "Only10_1", admitted_sources: [{ network: "only-10-1-net" }] };
+    const ownedMac = "02:aa:bb:cc:dd:33";
+    const reachNets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "halves-net", name: "HalvesNet", entries: ["10.1.2.0/25", "10.1.2.128/25"], system: false },
+      { id: "first-half-net", name: "FirstHalfNet", entries: ["10.1.2.0/25"], system: false },
+      { id: "mac-net", name: "MacNet", entries: [ownedMac], system: false },
+      { id: "only-10-1-net", name: "Only10_1Net", entries: ["10.1.0.0/16"], system: false },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "mid-halves", position: 0, macs: [], source_ips: ["10.1.0.0/16"], profile: "both-halves", tags: [] },
+            { name: "broad-all", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "p1", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, bothHalvesProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: reachNets, next_cursor: null } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7b1 = renderApp("/new/client");
+    const f7b1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7b1).getByLabelText(/Name/), "sub24-halves");
+    await user.type(within(f7b1).getByLabelText("Source ranges"), "10.1.2.0/24{Enter}");
+    await waitFor(
+      () => expect(f7b1.querySelector("[data-slot=impact]")).toHaveTextContent("such as mid-halves"),
+      T,
+    );
+    expect(f7b1.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-all");
+    v7b1.unmount();
+
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "mid-half", position: 0, macs: [], source_ips: ["10.1.0.0/16"], profile: "first-half", tags: [] },
+            { name: "broad-same-half", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "first-half", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, firstHalfProf], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: reachNets, next_cursor: null } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7b2 = renderApp("/new/client");
+    const f7b2 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7b2).getByLabelText(/Name/), "sub24-same-half");
+    await user.type(within(f7b2).getByLabelText("Source ranges"), "10.1.2.0/24{Enter}");
+    await waitFor(
+      () => expect(f7b2.querySelector("[data-slot=impact]")).toHaveTextContent("such as mid-half"),
+      T,
+    );
+    expect(f7b2.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-same-half");
+    v7b2.unmount();
+
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "mid-mac", position: 0, macs: [], source_ips: ["10.1.0.0/16"], profile: "mac-only", tags: [] },
+            { name: "broad-10-1", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "only-10-1", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, macOnlyProf, only10_1Prof], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: reachNets, next_cursor: null } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const v7b3 = renderApp("/new/client");
+    const f7b3 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7b3).getByLabelText(/Name/), "mac-only-client");
+    await user.type(within(f7b3).getByLabelText("MAC addresses"), `${ownedMac}{Enter}`);
+    await waitFor(
+      () => expect(f7b3.querySelector("[data-slot=impact]")).toHaveTextContent("such as mid-mac"),
+      T,
+    );
+    expect(f7b3.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-10-1");
+    v7b3.unmount();
+
     // 8) Addressless range-only /devices/lan with no client profile and a default admitting an unconfigured MAC
     //    does not falsely promise refusal.
     const rangeOnlyLan = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };

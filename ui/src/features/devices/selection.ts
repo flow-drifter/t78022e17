@@ -1,7 +1,33 @@
 // Pure edge/core client-selection engine (relative imports only, shared by protection.ts, chooser.ts, tests and demo).
 // Matches edge `dns::profiles::{Clients, Chooser}` and core `logs::protection::{naming_client, configured, range_clients}`.
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice, SourceRef } from "../../api/types";
-import { compareParsedIp, formatIp, normalizeMac, normalizeMacKey, parseIp, parseIpExact, parseRange, rangeContains, type ParsedIp, type ParsedRange } from "../../lib/net";
+import {
+  ALL_V4_INTERVAL,
+  ALL_V6_INTERVAL,
+  MAX_V6_VALUE,
+  compareParsedIp,
+  formatIp,
+  mergeV4Intervals,
+  mergeV6Intervals,
+  normalizeMac,
+  normalizeMacKey,
+  parseIp,
+  parseIpExact,
+  parseRange,
+  rangeContains,
+  v4IntervalOf,
+  v4IntervalsContainPoint,
+  v4IntervalsContainRange,
+  v4IntervalsIntersect,
+  v6IntervalOf,
+  v6IntervalsContainPoint,
+  v6IntervalsContainRange,
+  v6IntervalsIntersect,
+  type ParsedIp,
+  type ParsedRange,
+  type V4Interval,
+  type V6Interval,
+} from "../../lib/net";
 
 export type DeviceIdentity = Pick<SeenDevice, "key" | "mac" | "addresses">;
 
@@ -12,6 +38,43 @@ export interface OwnedRange {
   index: number;
 }
 
+export interface V4PrefixBucket {
+  prefixLen: number;
+  mask: number;
+  map: Map<number, OwnedRange>;
+}
+
+export interface V6PrefixBucket {
+  prefixLen: number;
+  shift: bigint;
+  map: Map<bigint, OwnedRange>;
+}
+
+export interface V4ForestNode {
+  id: number;
+  range: OwnedRange;
+  interval: V4Interval;
+  parent: number;
+  children: number[];
+}
+
+export interface V6ForestNode {
+  id: number;
+  range: OwnedRange;
+  interval: V6Interval;
+  parent: number;
+  children: number[];
+}
+
+export interface CompiledPrefixForest {
+  v4Nodes: V4ForestNode[];
+  v6Nodes: V6ForestNode[];
+  v4Roots: number[];
+  v6Roots: number[];
+  v4NodesByClient: Map<number, number[]>;
+  v6NodesByClient: Map<number, number[]>;
+}
+
 export interface CompiledClients {
   clients: readonly ClientDef[];
   /** Normalized MAC -> index of the first client listing it. */
@@ -20,8 +83,14 @@ export interface CompiledClients {
   ranges: OwnedRange[];
   /** Owned canonical prefixes grouped by owning client index. */
   ownedRangesByClient: Map<number, ParsedRange[]>;
+  /** Owned ranges indexed by IPv4 prefix length (descending) for O(<=33) lookups. */
+  v4Buckets: V4PrefixBucket[];
+  /** Owned ranges indexed by IPv6 prefix length (descending) for O(<=129) lookups. */
+  v6Buckets: V6PrefixBucket[];
   /** Per client name: all its parsed MACs and ranges (for `admitted_sources` `{ client }` refs). */
   membersByName: Map<string, { macs: Set<string>; ranges: ParsedRange[] }>;
+  /** Cached CIDR prefix forest, built lazily on first fallthrough analysis. */
+  prefixForest?: CompiledPrefixForest;
 }
 
 /** The network address of a parsed CIDR range as a discriminated `ParsedIp`. */
@@ -44,6 +113,8 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
   const ranges: OwnedRange[] = [];
   const ownedRangesByClient = new Map<number, ParsedRange[]>();
   const membersByName = new Map<string, { macs: Set<string>; ranges: ParsedRange[] }>();
+  const v4Maps = new Map<number, Map<number, OwnedRange>>();
+  const v6Maps = new Map<number, Map<bigint, OwnedRange>>();
 
   for (let i = 0; i < clients.length; i++) {
     const c = clients[i];
@@ -66,17 +137,179 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
       if (net) {
         if (!seenPrefixes.has(net.key)) {
           seenPrefixes.add(net.key);
-          ranges.push({ net, raw: r, index: i });
+          const ownedEntry: OwnedRange = { net, raw: r, index: i };
+          ranges.push(ownedEntry);
           const owned = ownedRangesByClient.get(i);
           if (owned) owned.push(net);
           else ownedRangesByClient.set(i, [net]);
+          if (net.family === 4) {
+            let bucket = v4Maps.get(net.prefixLen);
+            if (!bucket) {
+              bucket = new Map<number, OwnedRange>();
+              v4Maps.set(net.prefixLen, bucket);
+            }
+            bucket.set(typeof net.network === "number" ? net.network : Number(net.network), ownedEntry);
+          } else {
+            let bucket = v6Maps.get(net.prefixLen);
+            if (!bucket) {
+              bucket = new Map<bigint, OwnedRange>();
+              v6Maps.set(net.prefixLen, bucket);
+            }
+            bucket.set(typeof net.network === "bigint" ? net.network : BigInt(net.network), ownedEntry);
+          }
         }
         member.ranges.push(net);
       }
     }
   }
 
-  return { clients, macOwner, ranges, ownedRangesByClient, membersByName };
+  const v4Buckets: V4PrefixBucket[] = [...v4Maps.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([prefixLen, map]) => ({
+      prefixLen,
+      mask: prefixLen === 0 ? 0 : (0xffffffff << (32 - prefixLen)) >>> 0,
+      map,
+    }));
+  const v6Buckets: V6PrefixBucket[] = [...v6Maps.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([prefixLen, map]) => ({
+      prefixLen,
+      shift: BigInt(128 - prefixLen),
+      map,
+    }));
+
+  return { clients, macOwner, ranges, ownedRangesByClient, v4Buckets, v6Buckets, membersByName };
+}
+
+/** Lightweight prefix-length hash index for matching an IP against an arbitrary range list in O(<=33 / <=129). */
+export interface RangePrefixIndex {
+  bestPrefixLen(ip: ParsedIp): number;
+}
+
+export function buildRangePrefixIndex(ranges: readonly ParsedRange[]): RangePrefixIndex {
+  const v4Maps = new Map<number, Set<number>>();
+  const v6Maps = new Map<number, Set<bigint>>();
+  for (const r of ranges) {
+    if (r.family === 4) {
+      let set = v4Maps.get(r.prefixLen);
+      if (!set) {
+        set = new Set<number>();
+        v4Maps.set(r.prefixLen, set);
+      }
+      set.add(typeof r.network === "number" ? r.network : Number(r.network));
+    } else {
+      let set = v6Maps.get(r.prefixLen);
+      if (!set) {
+        set = new Set<bigint>();
+        v6Maps.set(r.prefixLen, set);
+      }
+      set.add(typeof r.network === "bigint" ? r.network : BigInt(r.network));
+    }
+  }
+  const v4Buckets = [...v4Maps.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([prefixLen, set]) => ({
+      prefixLen,
+      mask: prefixLen === 0 ? 0 : (0xffffffff << (32 - prefixLen)) >>> 0,
+      set,
+    }));
+  const v6Buckets = [...v6Maps.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([prefixLen, set]) => ({
+      prefixLen,
+      shift: BigInt(128 - prefixLen),
+      set,
+    }));
+  return {
+    bestPrefixLen(ip: ParsedIp): number {
+      if (ip.family === 4) {
+        const v = ip.value;
+        for (const b of v4Buckets) {
+          if (b.set.has((v & b.mask) >>> 0)) return b.prefixLen;
+        }
+        return -1;
+      }
+      const v = ip.value;
+      for (const b of v6Buckets) {
+        const key = b.prefixLen === 0 ? 0n : (v >> b.shift) << b.shift;
+        if (b.set.has(key)) return b.prefixLen;
+      }
+      return -1;
+    },
+  };
+}
+
+/** Builds (and caches) the CIDR prefix forest over all owned ranges in `O(R log R)`. */
+export function getPrefixForest(compiled: CompiledClients): CompiledPrefixForest {
+  if (compiled.prefixForest) return compiled.prefixForest;
+
+  const v4Raw: { range: OwnedRange; interval: V4Interval }[] = [];
+  const v6Raw: { range: OwnedRange; interval: V6Interval }[] = [];
+  for (const r of compiled.ranges) {
+    if (r.net.family === 4) v4Raw.push({ range: r, interval: v4IntervalOf(r.net) });
+    else v6Raw.push({ range: r, interval: v6IntervalOf(r.net) });
+  }
+
+  // Sort in preorder: ascending `lo`, then ascending `prefixLen` (strictly enclosing parents precede children).
+  v4Raw.sort((a, b) => a.interval.lo - b.interval.lo || a.range.net.prefixLen - b.range.net.prefixLen);
+  v6Raw.sort((a, b) =>
+    a.interval.lo < b.interval.lo
+      ? -1
+      : a.interval.lo > b.interval.lo
+        ? 1
+        : a.range.net.prefixLen - b.range.net.prefixLen,
+  );
+
+  const v4Nodes: V4ForestNode[] = [];
+  const v4Roots: number[] = [];
+  const v4NodesByClient = new Map<number, number[]>();
+  const v4Stack: number[] = [];
+  for (let i = 0; i < v4Raw.length; i++) {
+    const item = v4Raw[i];
+    if (!item) continue;
+    while (v4Stack.length > 0) {
+      const topIdx = v4Stack[v4Stack.length - 1];
+      const topNode = topIdx !== undefined ? v4Nodes[topIdx] : undefined;
+      if (topNode && topNode.interval.hi < item.interval.hi) v4Stack.pop();
+      else break;
+    }
+    const parent = v4Stack.length > 0 ? (v4Stack[v4Stack.length - 1] ?? -1) : -1;
+    const node: V4ForestNode = { id: i, range: item.range, interval: item.interval, parent, children: [] };
+    v4Nodes.push(node);
+    if (parent >= 0) v4Nodes[parent]?.children.push(i);
+    else v4Roots.push(i);
+    const list = v4NodesByClient.get(item.range.index);
+    if (list) list.push(i);
+    else v4NodesByClient.set(item.range.index, [i]);
+    v4Stack.push(i);
+  }
+
+  const v6Nodes: V6ForestNode[] = [];
+  const v6Roots: number[] = [];
+  const v6NodesByClient = new Map<number, number[]>();
+  const v6Stack: number[] = [];
+  for (let i = 0; i < v6Raw.length; i++) {
+    const item = v6Raw[i];
+    if (!item) continue;
+    while (v6Stack.length > 0) {
+      const topIdx = v6Stack[v6Stack.length - 1];
+      const topNode = topIdx !== undefined ? v6Nodes[topIdx] : undefined;
+      if (topNode && topNode.interval.hi < item.interval.hi) v6Stack.pop();
+      else break;
+    }
+    const parent = v6Stack.length > 0 ? (v6Stack[v6Stack.length - 1] ?? -1) : -1;
+    const node: V6ForestNode = { id: i, range: item.range, interval: item.interval, parent, children: [] };
+    v6Nodes.push(node);
+    if (parent >= 0) v6Nodes[parent]?.children.push(i);
+    else v6Roots.push(i);
+    const list = v6NodesByClient.get(item.range.index);
+    if (list) list.push(i);
+    else v6NodesByClient.set(item.range.index, [i]);
+    v6Stack.push(i);
+  }
+
+  compiled.prefixForest = { v4Nodes, v6Nodes, v4Roots, v6Roots, v4NodesByClient, v6NodesByClient };
+  return compiled.prefixForest;
 }
 
 export interface RangeMatch {
@@ -88,19 +321,32 @@ export interface RangeMatch {
 /**
  * Distinct clients whose owned canonical prefixes contain `ip`, ordered most specific prefix first,
  * ties by list order (matching edge `Clients::range_clients` and core `protection::range_clients`).
+ * Uses prefix-length hash buckets (`O(<=33)` IPv4 / `O(<=129)` IPv6) rather than scanning all ranges.
  */
 export function rangeMatchesForIp(compiled: CompiledClients, ip: ParsedIp): RangeMatch[] {
-  const bestByClient = new Map<number, { prefixLen: number; range: string }>();
-  for (const { net, raw, index } of compiled.ranges) {
-    if (!rangeContains(net, ip)) continue;
-    const prev = bestByClient.get(index);
-    if (prev === undefined || net.prefixLen > prev.prefixLen) {
-      bestByClient.set(index, { prefixLen: net.prefixLen, range: raw });
+  const out: RangeMatch[] = [];
+  const seenClient = new Set<number>();
+  if (ip.family === 4) {
+    const v = ip.value;
+    for (const b of compiled.v4Buckets) {
+      const hit = b.map.get((v & b.mask) >>> 0);
+      if (hit && !seenClient.has(hit.index)) {
+        seenClient.add(hit.index);
+        out.push({ index: hit.index, prefixLen: b.prefixLen, range: hit.raw });
+      }
+    }
+    return out;
+  }
+  const v = ip.value;
+  for (const b of compiled.v6Buckets) {
+    const key = b.prefixLen === 0 ? 0n : (v >> b.shift) << b.shift;
+    const hit = b.map.get(key);
+    if (hit && !seenClient.has(hit.index)) {
+      seenClient.add(hit.index);
+      out.push({ index: hit.index, prefixLen: b.prefixLen, range: hit.raw });
     }
   }
-  return [...bestByClient.entries()]
-    .map(([index, { prefixLen, range }]) => ({ index, prefixLen, range }))
-    .sort((a, b) => b.prefixLen - a.prefixLen || a.index - b.index);
+  return out;
 }
 
 /** The device's own normalized MAC address, never misreading an IPv6 address or client name as one. */
@@ -174,13 +420,32 @@ const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
 const ALL_V4 = parseRange("0.0.0.0/0");
 const ALL_V6 = parseRange("::/0");
 
-interface CompiledProfileAdmission {
+export interface CompiledProfileAdmission {
   kind: "all" | "none" | "rules";
   ranges: ParsedRange[];
+  /** Coalesced, sorted, disjoint IPv4 intervals admitted by this profile. */
+  v4Intervals: V4Interval[];
+  /** Coalesced, sorted, disjoint IPv6 intervals admitted by this profile. */
+  v6Intervals: V6Interval[];
   macs: Set<string>;
   admitsAllV4: boolean;
   admitsAllV6: boolean;
   hasUnknownNetworks: boolean;
+  /** Lazily cached check for at least one MAC in `macs` not owned by any client entry. */
+  hasUnconfiguredMac?: boolean;
+  /** Lazily cached set of MACs in `macs` not owned by any client entry. */
+  unconfiguredMacs?: Set<string>;
+}
+
+interface MissingAddressRangeIndex {
+  /** Up to 2 distinct profiles whose range clients admit at least one IP in their owned ranges. */
+  ipProfiles: string[];
+  /** Up to 2 distinct profiles whose range clients admit an unconfigured MAC. */
+  unconfMacProfiles: string[];
+  /** MAC -> up to 2 distinct profiles whose range clients directly admit that MAC. */
+  macProfiles: Map<string, string[]>;
+  /** Range clients whose admission could not be determined because profiles/networks are unread. */
+  unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[];
 }
 
 /** Precompiled per-profile `admitted_sources` table, parsed once per client-list evaluation. */
@@ -191,6 +456,7 @@ export class CompiledAdmissions {
   private readonly assumeWithoutProfiles: boolean;
   private readonly treatMissingAddressAsDenied: boolean;
   private readonly cache = new Map<string, CompiledProfileAdmission | null>();
+  private missingAddrIndex?: MissingAddressRangeIndex;
 
   constructor(compiled: CompiledClients, ctx?: SelectionContext) {
     this.compiled = compiled;
@@ -198,6 +464,17 @@ export class CompiledAdmissions {
     this.networksById = ctx?.networks ? new Map(ctx.networks.map((n) => [n.id, n])) : null;
     this.assumeWithoutProfiles = ctx?.assumeAdmittedWithoutProfiles === true;
     this.treatMissingAddressAsDenied = ctx?.treatMissingAddressAsDenied === true;
+  }
+
+  /** Whether profile definitions are loaded (or assumed admitted in mock mode). */
+  hasProfiles(): boolean {
+    return this.profilesById !== null || this.assumeWithoutProfiles;
+  }
+
+  /** Returns the compiled admission rule for `profileId`, or `null` when missing/unread. */
+  getRuleInfo(profileId: string): CompiledProfileAdmission | null {
+    if (!profileId || !this.profilesById) return null;
+    return this.getRule(profileId);
   }
 
   /** Whether missing source IP is evaluated as denied (core `configured` semantics) rather than future-query prediction. */
@@ -241,8 +518,12 @@ export class CompiledAdmissions {
     if (mac !== null && rule.macs.has(mac)) return { status: "admitted" };
     if (ip !== null) {
       if (rule.kind === "all") return { status: "admitted" };
-      for (const r of rule.ranges) {
-        if (rangeContains(r, ip)) return { status: "admitted" };
+      if (
+        ip.family === 4
+          ? v4IntervalsContainPoint(rule.v4Intervals, ip.value)
+          : v6IntervalsContainPoint(rule.v6Intervals, ip.value)
+      ) {
+        return { status: "admitted" };
       }
       if (!this.treatMissingAddressAsDenied && mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
         return { status: "unknown", cause: "mac" };
@@ -261,7 +542,7 @@ export class CompiledAdmissions {
       return { status: "denied" };
     }
     if (rule.kind === "all") return { status: "admitted" };
-    if (rule.ranges.length > 0) return { status: "unknown", cause: "address" };
+    if (rule.v4Intervals.length > 0 || rule.v6Intervals.length > 0) return { status: "unknown", cause: "address" };
     if (mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
       return { status: "unknown", cause: "mac" };
     }
@@ -269,30 +550,46 @@ export class CompiledAdmissions {
     return { status: "denied" };
   }
 
-  /** Whether `profileId` is known to unconditionally admit every IP address inside `range`. */
+  /** Whether `profileId` is known to unconditionally admit every IP address inside `range` (including via coalesced halves). */
   admitsEntireRange(profileId: string | null | undefined, range: ParsedRange): boolean {
     if (!profileId || !this.profilesById) return false;
     const rule = this.getRule(profileId);
     if (rule === null || rule.kind === "none") return false;
     if (rule.kind === "all") return true;
-    return rule.ranges.some(
-      (r) => r.family === range.family && r.prefixLen <= range.prefixLen && rangeContains(r, networkIpOf(range)),
-    );
+    return range.family === 4
+      ? v4IntervalsContainRange(rule.v4Intervals, v4IntervalOf(range))
+      : v6IntervalsContainRange(rule.v6Intervals, v6IntervalOf(range));
   }
 
-  /** Whether `rule.macs` contains at least one MAC not owned by any client entry. */
-  private hasUnconfiguredAdmittedMac(rule: CompiledProfileAdmission): boolean {
+  /** Whether `rule.macs` contains at least one MAC not owned by any client entry (cached per rule). */
+  hasUnconfiguredAdmittedMac(rule: CompiledProfileAdmission): boolean {
+    if (rule.hasUnconfiguredMac !== undefined) return rule.hasUnconfiguredMac;
     for (const admittedMac of rule.macs) {
-      if (!this.compiled.macOwner.has(admittedMac)) return true;
+      if (!this.compiled.macOwner.has(admittedMac)) {
+        rule.hasUnconfiguredMac = true;
+        return true;
+      }
     }
+    rule.hasUnconfiguredMac = false;
     return false;
+  }
+
+  /** Lazily caches the subset of `rule.macs` not owned by any client entry. */
+  getUnconfiguredMacs(rule: CompiledProfileAdmission): ReadonlySet<string> {
+    if (rule.unconfiguredMacs) return rule.unconfiguredMacs;
+    const out = new Set<string>();
+    for (const admittedMac of rule.macs) {
+      if (!this.compiled.macOwner.has(admittedMac)) out.add(admittedMac);
+    }
+    rule.unconfiguredMacs = out;
+    rule.hasUnconfiguredMac = out.size > 0;
+    return out;
   }
 
   /**
    * Whether `profileId` could admit `(mac, some ip)` for at least one address in `ownedRanges`
    * (matching core `logs::protection::missing_address_can_change_profile::may_admit`).
-   * When `mac === null` and `opts.allowUnconfiguredMac` is true (e.g. a future query matching a
-   * range-only client entry), an unconfigured admitted MAC can also admit the query.
+   * Uses coalesced interval intersection rather than Cartesian range scans.
    */
   mayAdmitInRanges(
     profileId: string | null | undefined,
@@ -311,13 +608,118 @@ export class CompiledAdmissions {
     if (mac === null && opts.allowUnconfiguredMac && this.hasUnconfiguredAdmittedMac(rule)) {
       return { status: "possible" };
     }
-    for (const r of rule.ranges) {
+    if (rule.v4Intervals.length > 0) {
+      const ownedV4: V4Interval[] = [];
       for (const o of ownedRanges) {
-        if (rangesIntersect(o, r)) return { status: "possible" };
+        if (o.family === 4) ownedV4.push(v4IntervalOf(o));
+      }
+      if (ownedV4.length > 0 && v4IntervalsIntersect(mergeV4Intervals(ownedV4), rule.v4Intervals)) {
+        return { status: "possible" };
+      }
+    }
+    if (rule.v6Intervals.length > 0) {
+      const ownedV6: V6Interval[] = [];
+      for (const o of ownedRanges) {
+        if (o.family === 6) ownedV6.push(v6IntervalOf(o));
+      }
+      if (ownedV6.length > 0 && v6IntervalsIntersect(mergeV6Intervals(ownedV6), rule.v6Intervals)) {
+        return { status: "possible" };
       }
     }
     if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
     return { status: "no" };
+  }
+
+  /**
+   * Lazily indexes range clients for O(1) missing-address fallback checks in `evaluateAt`,
+   * avoiding per-device O(C * R) scans when many devices lack observed addresses.
+   */
+  checkMissingAddressRangeFallback(
+    mac: string | null,
+    allowUnconfiguredMac: boolean,
+    defaultProfileId: string | null,
+    skipOtherUnknown: number | undefined,
+  ): { kind: "possible" } | { kind: "unknown"; cause: "profiles" | "networks"; profile: string; index: number } | null {
+    const idx = this.getMissingAddressRangeIndex();
+    const hasDifferent = (profs: readonly string[] | undefined): boolean =>
+      profs !== undefined && profs.some((p) => defaultProfileId === null || p !== defaultProfileId);
+    if (hasDifferent(idx.ipProfiles)) return { kind: "possible" };
+    if (mac !== null && hasDifferent(idx.macProfiles.get(mac))) return { kind: "possible" };
+    if (allowUnconfiguredMac && hasDifferent(idx.unconfMacProfiles)) return { kind: "possible" };
+    for (const u of idx.unknowns) {
+      if (defaultProfileId !== null && u.profile === defaultProfileId) continue;
+      if (skipOtherUnknown === undefined || u.index === skipOtherUnknown) {
+        return { kind: "unknown", cause: u.cause, profile: u.profile, index: u.index };
+      }
+    }
+    return null;
+  }
+
+  private getMissingAddressRangeIndex(): MissingAddressRangeIndex {
+    if (this.missingAddrIndex) return this.missingAddrIndex;
+    const ipProfiles: string[] = [];
+    const unconfMacProfiles: string[] = [];
+    const macProfiles = new Map<string, string[]>();
+    const unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[] = [];
+    const pushDistinct = (arr: string[], pid: string) => {
+      if (arr.length < 2 && !arr.includes(pid)) arr.push(pid);
+    };
+
+    for (const [idx, ownedRanges] of this.compiled.ownedRangesByClient) {
+      const c = this.compiled.clients[idx];
+      if (!c?.profile || ownedRanges.length === 0) continue;
+      const pid = c.profile;
+      if (!this.profilesById) {
+        if (this.assumeWithoutProfiles) pushDistinct(ipProfiles, pid);
+        else unknowns.push({ index: idx, profile: pid, cause: "profiles" });
+        continue;
+      }
+      const rule = this.getRule(pid);
+      if (rule === null || rule.kind === "none") continue;
+      if (rule.kind === "all") {
+        pushDistinct(ipProfiles, pid);
+        continue;
+      }
+      let ipHit = false;
+      if (rule.v4Intervals.length > 0) {
+        const ownedV4: V4Interval[] = [];
+        for (const o of ownedRanges) {
+          if (o.family === 4) ownedV4.push(v4IntervalOf(o));
+        }
+        if (ownedV4.length > 0 && v4IntervalsIntersect(mergeV4Intervals(ownedV4), rule.v4Intervals)) {
+          ipHit = true;
+        }
+      }
+      if (!ipHit && rule.v6Intervals.length > 0) {
+        const ownedV6: V6Interval[] = [];
+        for (const o of ownedRanges) {
+          if (o.family === 6) ownedV6.push(v6IntervalOf(o));
+        }
+        if (ownedV6.length > 0 && v6IntervalsIntersect(mergeV6Intervals(ownedV6), rule.v6Intervals)) {
+          ipHit = true;
+        }
+      }
+      if (ipHit) {
+        pushDistinct(ipProfiles, pid);
+        continue;
+      }
+      if (this.hasUnconfiguredAdmittedMac(rule)) {
+        pushDistinct(unconfMacProfiles, pid);
+      }
+      if (rule.macs.size > 0) {
+        for (const m of rule.macs) {
+          const list = macProfiles.get(m);
+          if (list) pushDistinct(list, pid);
+          else macProfiles.set(m, [pid]);
+        }
+      }
+      if (rule.hasUnknownNetworks) {
+        unknowns.push({ index: idx, profile: pid, cause: "networks" });
+      }
+    }
+
+    this.missingAddrIndex = { ipProfiles, unconfMacProfiles, macProfiles, unknowns };
+    return this.missingAddrIndex;
   }
 
   /**
@@ -339,8 +741,12 @@ export class CompiledAdmissions {
     if (rule === null || rule.kind === "none") return { status: "denied" };
     if (ip !== null) {
       if (rule.kind === "all") return { status: "admitted" };
-      for (const r of rule.ranges) {
-        if (rangeContains(r, ip)) return { status: "admitted" };
+      if (
+        ip.family === 4
+          ? v4IntervalsContainPoint(rule.v4Intervals, ip.value)
+          : v6IntervalsContainPoint(rule.v6Intervals, ip.value)
+      ) {
+        return { status: "admitted" };
       }
     } else if (!this.treatMissingAddressAsDenied && rule.kind === "all") {
       return { status: "admitted" };
@@ -370,12 +776,24 @@ export class CompiledAdmissions {
     const refs = profile.admitted_sources ?? DEFAULT_SOURCES;
     // Explicitly empty admitted_sources always denies all, even without networks loaded.
     if (refs.length === 0) {
-      const none: CompiledProfileAdmission = { kind: "none", ranges: [], macs: new Set(), admitsAllV4: false, admitsAllV6: false, hasUnknownNetworks: false };
+      const none: CompiledProfileAdmission = {
+        kind: "none",
+        ranges: [],
+        v4Intervals: [],
+        v6Intervals: [],
+        macs: new Set(),
+        admitsAllV4: false,
+        admitsAllV6: false,
+        hasUnknownNetworks: false,
+        hasUnconfiguredMac: false,
+      };
       this.cache.set(profileId, none);
       return none;
     }
 
     const ranges: ParsedRange[] = [];
+    const rawV4: V4Interval[] = [];
+    const rawV6: V6Interval[] = [];
     const seenRangeKeys = new Set<string>();
     const macs = new Set<string>();
     let hasUnknownNetworks = false;
@@ -384,6 +802,8 @@ export class CompiledAdmissions {
       if (!seenRangeKeys.has(net.key)) {
         seenRangeKeys.add(net.key);
         ranges.push(net);
+        if (net.family === 4) rawV4.push(v4IntervalOf(net));
+        else rawV6.push(v6IntervalOf(net));
       }
     };
 
@@ -420,14 +840,28 @@ export class CompiledAdmissions {
       }
     }
 
-    const admitsAllV4 = ranges.some((r) => r.prefixLen === 0 && r.family === 4);
-    const admitsAllV6 = ranges.some((r) => r.prefixLen === 0 && r.family === 6);
+    const v4Intervals = mergeV4Intervals(rawV4);
+    const v6Intervals = mergeV6Intervals(rawV6);
+    const admitsAllV4 =
+      v4Intervals.length === 1 && v4Intervals[0]?.lo === ALL_V4_INTERVAL.lo && v4Intervals[0].hi === ALL_V4_INTERVAL.hi;
+    const admitsAllV6 =
+      v6Intervals.length === 1 && v6Intervals[0]?.lo === ALL_V6_INTERVAL.lo && v6Intervals[0].hi === MAX_V6_VALUE;
     const compiledRule: CompiledProfileAdmission =
       admitsAllV4 && admitsAllV6
-        ? { kind: "all", ranges, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks }
-        : !hasUnknownNetworks && ranges.length === 0 && macs.size === 0
-          ? { kind: "none", ranges, macs, admitsAllV4: false, admitsAllV6: false, hasUnknownNetworks: false }
-          : { kind: "rules", ranges, macs, admitsAllV4, admitsAllV6, hasUnknownNetworks };
+        ? { kind: "all", ranges, v4Intervals, v6Intervals, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks }
+        : !hasUnknownNetworks && v4Intervals.length === 0 && v6Intervals.length === 0 && macs.size === 0
+          ? {
+              kind: "none",
+              ranges,
+              v4Intervals,
+              v6Intervals,
+              macs,
+              admitsAllV4: false,
+              admitsAllV6: false,
+              hasUnknownNetworks: false,
+              hasUnconfiguredMac: false,
+            }
+          : { kind: "rules", ranges, v4Intervals, v6Intervals, macs, admitsAllV4, admitsAllV6, hasUnknownNetworks };
     this.cache.set(profileId, compiledRule);
     return compiledRule;
   }
@@ -579,34 +1013,26 @@ export function evaluateAt(
   // still match an owned source-range client once it sends queries from an IP in that range
   // (mirroring core `logs::protection::missing_address_can_change_profile`).
   if (ip === null && !admissions.isMissingAddressDenied() && defaultOutcome.source !== "unknown") {
-    let firstRangeUnknown: { cause: "profiles" | "networks"; profile: string; index: number } | null = null;
-    for (const [idx, ownedRanges] of compiled.ownedRangesByClient) {
-      const c = compiled.clients[idx];
-      if (!c?.profile) continue;
-      if (defaultOutcome.source === "default" && defaultOutcome.profileId === c.profile) continue;
-      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges, { allowUnconfiguredMac });
-      if (res.status === "possible") {
-        return {
-          naming,
-          profileId: null,
-          source: "unknown",
-          profileClient: null,
-          unknownCause: "address",
-        };
-      }
-      if (res.status === "unknown" && firstRangeUnknown === null && (skipOtherUnknown === undefined || idx === skipOtherUnknown)) {
-        firstRangeUnknown = { cause: res.cause, profile: c.profile, index: idx };
-      }
-    }
-    if (firstRangeUnknown !== null) {
+    const defId = defaultOutcome.source === "default" ? defaultOutcome.profileId : null;
+    const hit = admissions.checkMissingAddressRangeFallback(mac, allowUnconfiguredMac, defId, skipOtherUnknown);
+    if (hit?.kind === "possible") {
       return {
         naming,
         profileId: null,
         source: "unknown",
         profileClient: null,
-        unknownCause: firstRangeUnknown.cause,
-        unknownProfile: firstRangeUnknown.profile,
-        unknownClientIndex: firstRangeUnknown.index,
+        unknownCause: "address",
+      };
+    }
+    if (hit?.kind === "unknown") {
+      return {
+        naming,
+        profileId: null,
+        source: "unknown",
+        profileClient: null,
+        unknownCause: hit.cause,
+        unknownProfile: hit.profile,
+        unknownClientIndex: hit.index,
       };
     }
   }

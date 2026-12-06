@@ -162,6 +162,49 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 ) : (
                   ", the default profile: no client entry names this source"
                 )}
+                {now.possibleMacOverride && (
+                  <>
+                    {" "}— unless the device&apos;s MAC (not held by the record) is now{" "}
+                    {now.possibleMacOverride.entry && now.possibleMacOverride.entry === now.possibleMacOverride.macClient ? (
+                      <>
+                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.entry}</SafeText> (profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>)
+                      </>
+                    ) : now.possibleMacOverride.entry ? (
+                      <>
+                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText>, giving profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText> through <SafeText mono>{now.possibleMacOverride.entry}</SafeText>
+                      </>
+                    ) : (
+                      <>
+                        listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText> and admitted by profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>
+                      </>
+                    )}
+                  </>
+                )}
+              </span>
+            ) : now?.possibleMacOverride ? (
+              <span>
+                No profile by source range (
+                {now.defaultPassedOver === "not_admitted"
+                  ? "the default profile does not admit it"
+                  : now.defaultPassedOver === "profile_missing"
+                    ? "the default profile does not exist"
+                    : now.passedOver.length > 0
+                      ? "no client entry that names it gives it a profile, and no default profile is set"
+                      : "no client entry names it, and no default profile is set"}
+                ), unless the device&apos;s MAC (not held by the record) is now{" "}
+                {now.possibleMacOverride.entry && now.possibleMacOverride.entry === now.possibleMacOverride.macClient ? (
+                  <>
+                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.entry}</SafeText> (profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>).
+                  </>
+                ) : now.possibleMacOverride.entry ? (
+                  <>
+                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText>, giving profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText> through <SafeText mono>{now.possibleMacOverride.entry}</SafeText>.
+                  </>
+                ) : (
+                  <>
+                    listed on another client entry such as <SafeText mono>{now.possibleMacOverride.macClient}</SafeText> and admitted by profile <SafeText mono>{now.possibleMacOverride.profile}</SafeText>.
+                  </>
+                )}
               </span>
             ) : (
               <span>

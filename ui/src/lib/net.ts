@@ -221,3 +221,355 @@ export function compareParsedIp(a: ParsedIp, b: ParsedIp): number {
   const bv = b.value as bigint;
   return a.value < bv ? -1 : a.value > bv ? 1 : 0;
 }
+
+export interface V4Interval {
+  lo: number;
+  hi: number;
+}
+
+export interface V6Interval {
+  lo: bigint;
+  hi: bigint;
+}
+
+export const ALL_V4_INTERVAL: V4Interval = { lo: 0, hi: 0xffffffff };
+export const MAX_V6_VALUE = (1n << 128n) - 1n;
+export const ALL_V6_INTERVAL: V6Interval = { lo: 0n, hi: MAX_V6_VALUE };
+
+/** Closed `[lo, hi]` interval for an IPv4 `ParsedRange`. */
+export function v4IntervalOf(r: ParsedRange): V4Interval {
+  const lo = typeof r.network === "number" ? r.network : Number(r.network);
+  const hostMask = r.prefixLen === 0 ? 0xffffffff : r.prefixLen === 32 ? 0 : 0xffffffff >>> r.prefixLen;
+  return { lo, hi: lo + hostMask };
+}
+
+/** Closed `[lo, hi]` interval for an IPv6 `ParsedRange`. */
+export function v6IntervalOf(r: ParsedRange): V6Interval {
+  const lo = typeof r.network === "bigint" ? r.network : BigInt(r.network);
+  const hostMask = r.prefixLen === 128 ? 0n : (1n << BigInt(128 - r.prefixLen)) - 1n;
+  return { lo, hi: lo + hostMask };
+}
+
+/** Coalesces overlapping and adjacent IPv4 intervals into sorted, disjoint intervals. */
+export function mergeV4Intervals(intervals: readonly V4Interval[]): V4Interval[] {
+  if (intervals.length <= 1) return intervals.map((x) => ({ lo: x.lo, hi: x.hi }));
+  const sorted = intervals.slice().sort((a, b) => a.lo - b.lo || a.hi - b.hi);
+  const first = sorted[0];
+  if (!first) return [];
+  const out: V4Interval[] = [{ lo: first.lo, hi: first.hi }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const last = out[out.length - 1];
+    if (!cur || !last) continue;
+    if (cur.lo <= last.hi + 1) {
+      if (cur.hi > last.hi) last.hi = cur.hi;
+    } else {
+      out.push({ lo: cur.lo, hi: cur.hi });
+    }
+  }
+  return out;
+}
+
+/** Coalesces overlapping and adjacent IPv6 intervals into sorted, disjoint intervals. */
+export function mergeV6Intervals(intervals: readonly V6Interval[]): V6Interval[] {
+  if (intervals.length <= 1) return intervals.map((x) => ({ lo: x.lo, hi: x.hi }));
+  const sorted = intervals.slice().sort((a, b) => (a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : a.hi < b.hi ? -1 : a.hi > b.hi ? 1 : 0));
+  const first = sorted[0];
+  if (!first) return [];
+  const out: V6Interval[] = [{ lo: first.lo, hi: first.hi }];
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i];
+    const last = out[out.length - 1];
+    if (!cur || !last) continue;
+    if (cur.lo <= last.hi + 1n) {
+      if (cur.hi > last.hi) last.hi = cur.hi;
+    } else {
+      out.push({ lo: cur.lo, hi: cur.hi });
+    }
+  }
+  return out;
+}
+
+/** Binary search for the first interval with `hi >= targetLo`. */
+function lowerBoundV4(sorted: readonly V4Interval[], targetLo: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const item = sorted[mid];
+    if (item && item.hi < targetLo) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Binary search for the first IPv6 interval with `hi >= targetLo`. */
+function lowerBoundV6(sorted: readonly V6Interval[], targetLo: bigint): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const item = sorted[mid];
+    if (item && item.hi < targetLo) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export function v4IntervalsContainPoint(sorted: readonly V4Interval[], value: number): boolean {
+  const idx = lowerBoundV4(sorted, value);
+  const item = sorted[idx];
+  return item !== undefined && item.lo <= value && value <= item.hi;
+}
+
+export function v6IntervalsContainPoint(sorted: readonly V6Interval[], value: bigint): boolean {
+  const idx = lowerBoundV6(sorted, value);
+  const item = sorted[idx];
+  return item !== undefined && item.lo <= value && value <= item.hi;
+}
+
+export function v4IntervalsContainRange(sorted: readonly V4Interval[], target: V4Interval): boolean {
+  const idx = lowerBoundV4(sorted, target.lo);
+  const item = sorted[idx];
+  return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
+}
+
+export function v6IntervalsContainRange(sorted: readonly V6Interval[], target: V6Interval): boolean {
+  const idx = lowerBoundV6(sorted, target.lo);
+  const item = sorted[idx];
+  return item !== undefined && item.lo <= target.lo && item.hi >= target.hi;
+}
+
+export function v4IntervalsIntersect(a: readonly V4Interval[], b: readonly V4Interval[]): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  // When one side is much smaller, binary-search each element of the smaller side into the larger.
+  if (a.length * 8 < b.length) {
+    for (const x of a) {
+      const idx = lowerBoundV4(b, x.lo);
+      const y = b[idx];
+      if (y && y.lo <= x.hi) return true;
+    }
+    return false;
+  }
+  if (b.length * 8 < a.length) {
+    for (const y of b) {
+      const idx = lowerBoundV4(a, y.lo);
+      const x = a[idx];
+      if (x && x.lo <= y.hi) return true;
+    }
+    return false;
+  }
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) break;
+    if (x.hi < y.lo) i++;
+    else if (y.hi < x.lo) j++;
+    else return true;
+  }
+  return false;
+}
+
+export function v6IntervalsIntersect(a: readonly V6Interval[], b: readonly V6Interval[]): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  if (a.length * 8 < b.length) {
+    for (const x of a) {
+      const idx = lowerBoundV6(b, x.lo);
+      const y = b[idx];
+      if (y && y.lo <= x.hi) return true;
+    }
+    return false;
+  }
+  if (b.length * 8 < a.length) {
+    for (const y of b) {
+      const idx = lowerBoundV6(a, y.lo);
+      const x = a[idx];
+      if (x && x.lo <= y.hi) return true;
+    }
+    return false;
+  }
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) break;
+    if (x.hi < y.lo) i++;
+    else if (y.hi < x.lo) j++;
+    else return true;
+  }
+  return false;
+}
+
+/**
+ * Splits sorted disjoint `rem` against sorted disjoint `sub` into exact `admitted` (`rem ∩ sub`)
+ * and `remaining` (`rem \ sub`) in `O(|rem| + k_overlap + log |sub|)`.
+ */
+export function v4SplitIntervals(
+  rem: readonly V4Interval[],
+  sub: readonly V4Interval[],
+): { intersected: boolean; admitted: V4Interval[]; remaining: V4Interval[] } {
+  const firstRem = rem[0];
+  if (!firstRem || sub.length === 0) {
+    return { intersected: false, admitted: [], remaining: rem.slice() };
+  }
+  const admitted: V4Interval[] = [];
+  const remaining: V4Interval[] = [];
+  let j = lowerBoundV4(sub, firstRem.lo);
+  for (let i = 0; i < rem.length; i++) {
+    const r = rem[i];
+    if (!r) continue;
+    let curLo = r.lo;
+    const curHi = r.hi;
+    let exhausted = false;
+    while (j < sub.length) {
+      const s = sub[j];
+      if (!s) break;
+      if (s.hi < curLo) {
+        j++;
+        continue;
+      }
+      if (s.lo > curHi) break;
+      if (s.lo > curLo) {
+        remaining.push({ lo: curLo, hi: s.lo - 1 });
+      }
+      const ovLo = s.lo > curLo ? s.lo : curLo;
+      const ovHi = s.hi < curHi ? s.hi : curHi;
+      admitted.push({ lo: ovLo, hi: ovHi });
+      if (s.hi >= curHi) {
+        exhausted = true;
+        break;
+      }
+      curLo = s.hi + 1;
+      j++;
+    }
+    if (!exhausted) {
+      remaining.push({ lo: curLo, hi: curHi });
+    }
+  }
+  return { intersected: admitted.length > 0, admitted, remaining };
+}
+
+/** IPv6 counterpart of `v4SplitIntervals`. */
+export function v6SplitIntervals(
+  rem: readonly V6Interval[],
+  sub: readonly V6Interval[],
+): { intersected: boolean; admitted: V6Interval[]; remaining: V6Interval[] } {
+  const firstRem = rem[0];
+  if (!firstRem || sub.length === 0) {
+    return { intersected: false, admitted: [], remaining: rem.slice() };
+  }
+  const admitted: V6Interval[] = [];
+  const remaining: V6Interval[] = [];
+  let j = lowerBoundV6(sub, firstRem.lo);
+  for (let i = 0; i < rem.length; i++) {
+    const r = rem[i];
+    if (!r) continue;
+    let curLo = r.lo;
+    const curHi = r.hi;
+    let exhausted = false;
+    while (j < sub.length) {
+      const s = sub[j];
+      if (!s) break;
+      if (s.hi < curLo) {
+        j++;
+        continue;
+      }
+      if (s.lo > curHi) break;
+      if (s.lo > curLo) {
+        remaining.push({ lo: curLo, hi: s.lo - 1n });
+      }
+      const ovLo = s.lo > curLo ? s.lo : curLo;
+      const ovHi = s.hi < curHi ? s.hi : curHi;
+      admitted.push({ lo: ovLo, hi: ovHi });
+      if (s.hi >= curHi) {
+        exhausted = true;
+        break;
+      }
+      curLo = s.hi + 1n;
+      j++;
+    }
+    if (!exhausted) {
+      remaining.push({ lo: curLo, hi: curHi });
+    }
+  }
+  return { intersected: admitted.length > 0, admitted, remaining };
+}
+
+/** Merges and coalesces two already-sorted disjoint IPv4 interval lists in `O(|a| + |b|)`. */
+export function v4UnionSorted(a: readonly V4Interval[], b: readonly V4Interval[]): V4Interval[] {
+  if (a.length === 0) return b.slice();
+  if (b.length === 0) return a.slice();
+  const out: V4Interval[] = [];
+  let i = 0;
+  let j = 0;
+  const push = (iv: V4Interval) => {
+    const last = out[out.length - 1];
+    if (last && iv.lo <= last.hi + 1) {
+      if (iv.hi > last.hi) last.hi = iv.hi;
+    } else {
+      out.push({ lo: iv.lo, hi: iv.hi });
+    }
+  };
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) break;
+    if (x.lo <= y.lo) {
+      push(x);
+      i++;
+    } else {
+      push(y);
+      j++;
+    }
+  }
+  while (i < a.length) {
+    const x = a[i++];
+    if (x) push(x);
+  }
+  while (j < b.length) {
+    const y = b[j++];
+    if (y) push(y);
+  }
+  return out;
+}
+
+/** Merges and coalesces two already-sorted disjoint IPv6 interval lists in `O(|a| + |b|)`. */
+export function v6UnionSorted(a: readonly V6Interval[], b: readonly V6Interval[]): V6Interval[] {
+  if (a.length === 0) return b.slice();
+  if (b.length === 0) return a.slice();
+  const out: V6Interval[] = [];
+  let i = 0;
+  let j = 0;
+  const push = (iv: V6Interval) => {
+    const last = out[out.length - 1];
+    if (last && iv.lo <= last.hi + 1n) {
+      if (iv.hi > last.hi) last.hi = iv.hi;
+    } else {
+      out.push({ lo: iv.lo, hi: iv.hi });
+    }
+  };
+  while (i < a.length && j < b.length) {
+    const x = a[i];
+    const y = b[j];
+    if (!x || !y) break;
+    if (x.lo <= y.lo) {
+      push(x);
+      i++;
+    } else {
+      push(y);
+      j++;
+    }
+  }
+  while (i < a.length) {
+    const x = a[i++];
+    if (x) push(x);
+  }
+  while (j < b.length) {
+    const y = b[j++];
+    if (y) push(y);
+  }
+  return out;
+}

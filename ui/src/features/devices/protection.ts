@@ -1,20 +1,35 @@
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types";
-import { inRange, normalizeMac, parseIp, parseRange, rangeContains, type ParsedIp, type ParsedRange } from "@/lib/net";
+import {
+  inRange,
+  normalizeMac,
+  parseIp,
+  parseRange,
+  v4SplitIntervals,
+  v4UnionSorted,
+  v6SplitIntervals,
+  v6UnionSorted,
+  type ParsedIp,
+  type ParsedRange,
+  type V4Interval,
+  type V6Interval,
+} from "@/lib/net";
 import {
   CompiledAdmissions,
+  buildRangePrefixIndex,
   canonicalDeviceIps,
   clientEntryFor,
   compileClients,
   configuredSelection,
   deviceMac,
   evaluateAt,
+  getPrefixForest,
   lastIpOf,
   mayCarryUnconfiguredMac,
   namingForCompiled,
-  networkIpOf,
   rangeMatchesForIp,
   rangesIntersect,
   type CompiledClients,
+  type CompiledProfileAdmission,
   type SelectionContext,
   type SelectionOutcome,
   type UnknownCause,
@@ -350,6 +365,32 @@ export interface ClientDraftImpact {
   savedPossibleRangeFallthrough: PossibleRangeFallthrough;
 }
 
+interface ForestNodeLike<T> {
+  id: number;
+  range: { index: number; net: ParsedRange };
+  interval: T;
+  parent: number;
+  children: number[];
+}
+
+interface FamilyIntervalOps<T> {
+  split(rem: readonly T[], sub: readonly T[]): { intersected: boolean; admitted: T[]; remaining: T[] };
+  union(a: readonly T[], b: readonly T[]): T[];
+  intervalsOf(rule: CompiledProfileAdmission): readonly T[];
+}
+
+const V4_OPS: FamilyIntervalOps<V4Interval> = {
+  split: v4SplitIntervals,
+  union: v4UnionSorted,
+  intervalsOf: (rule) => rule.v4Intervals,
+};
+
+const V6_OPS: FamilyIntervalOps<V6Interval> = {
+  split: v6SplitIntervals,
+  union: v6UnionSorted,
+  intervalsOf: (rule) => rule.v6Intervals,
+};
+
 function findPossibleRangeFallthrough(
   compiled: CompiledClients,
   admissions: CompiledAdmissions,
@@ -357,14 +398,15 @@ function findPossibleRangeFallthrough(
   entry: ClientDef | undefined,
 ): PossibleRangeFallthrough {
   if (entryIndex < 0 || !entry || entry.profile) return { clients: [], hasUnknown: false };
-  const entryOwnedMacs: string[] = [];
+  const entryOwnedMacSet = new Set<string>();
   for (const [m, owner] of compiled.macOwner) {
-    if (owner === entryIndex) entryOwnedMacs.push(m);
+    if (owner === entryIndex) entryOwnedMacSet.add(m);
   }
   const entryOwnedRanges = compiled.ownedRangesByClient.get(entryIndex) ?? [];
-  if (entryOwnedMacs.length === 0 && entryOwnedRanges.length === 0) {
+  if (entryOwnedMacSet.size === 0 && entryOwnedRanges.length === 0) {
     return { clients: [], hasUnknown: false };
   }
+
   const combineStatus = (
     cur: "possible" | "unknown" | "no",
     nextStatus: "possible" | "unknown" | "no",
@@ -381,46 +423,311 @@ function findPossibleRangeFallthrough(
     if (merged !== "no") statusByClient.set(idx, merged);
   };
 
-  // 1) A future query matched by one of `entry`'s owned MACs can come from any IP and fall through
-  //    to any profiled range client whose profile may admit `(mac, some ip in its owned ranges)`.
-  if (entryOwnedMacs.length > 0) {
-    for (const [otherIdx, otherRanges] of compiled.ownedRangesByClient) {
-      if (otherIdx === entryIndex) continue;
-      const other = compiled.clients[otherIdx];
-      if (!other?.profile) continue;
-      let status: "possible" | "unknown" | "no" = "no";
-      for (const m of entryOwnedMacs) {
-        status = combineStatus(status, admissions.mayAdmitInRanges(other.profile, m, otherRanges).status);
-        if (status === "possible") break;
+  // Deduplicate `entry`'s owned MACs by the set of range-client profiles whose `admitted_sources`
+  // directly list each MAC, avoiding repeated scans over identical MACs.
+  let totalMacSignatures = 0;
+  const distinctNonEmptyMacSignatures: Set<string>[] = [];
+  if (entryOwnedMacSet.size > 0) {
+    if (!admissions.hasProfiles()) {
+      totalMacSignatures = 1;
+    } else {
+      const rangeProfileIds = new Set<string>();
+      for (const [otherIdx] of compiled.ownedRangesByClient) {
+        if (otherIdx === entryIndex) continue;
+        const pid = compiled.clients[otherIdx]?.profile;
+        if (pid) rangeProfileIds.add(pid);
       }
-      record(otherIdx, status);
+      const macToProfiles = new Map<string, string[]>();
+      for (const pid of rangeProfileIds) {
+        const rule = admissions.getRuleInfo(pid);
+        if (!rule || rule.kind !== "rules" || rule.macs.size === 0) continue;
+        if (rule.macs.size <= entryOwnedMacSet.size) {
+          for (const m of rule.macs) {
+            if (!entryOwnedMacSet.has(m)) continue;
+            const list = macToProfiles.get(m);
+            if (list) list.push(pid);
+            else macToProfiles.set(m, [pid]);
+          }
+        } else {
+          for (const m of entryOwnedMacSet) {
+            if (!rule.macs.has(m)) continue;
+            const list = macToProfiles.get(m);
+            if (list) list.push(pid);
+            else macToProfiles.set(m, [pid]);
+          }
+        }
+      }
+      const hasEmptySignature = macToProfiles.size < entryOwnedMacSet.size;
+      const seenKeys = new Set<string>();
+      for (const list of macToProfiles.values()) {
+        list.sort();
+        const key = list.join("\0");
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          distinctNonEmptyMacSignatures.push(new Set(list));
+        }
+      }
+      totalMacSignatures = (hasEmptySignature ? 1 : 0) + distinctNonEmptyMacSignatures.length;
     }
   }
 
-  // 2) For each owned range `dr` of `entry`, walk strictly enclosing range clients in exact edge
-  //    order (most specific enclosing prefix first, ties in list order) and stop once an
-  //    intervening client unconditionally admits every address in `dr`.
-  for (const dr of entryOwnedRanges) {
-    const enclosing: { index: number; prefixLen: number }[] = [];
-    for (const [otherIdx, otherRanges] of compiled.ownedRangesByClient) {
-      if (otherIdx === entryIndex) continue;
-      let bestPrefix = -1;
-      for (const or of otherRanges) {
-        if (or.family === dr.family && or.prefixLen < dr.prefixLen && rangeContains(or, networkIpOf(dr))) {
-          if (or.prefixLen > bestPrefix) bestPrefix = or.prefixLen;
+  const unconfMacCoverageCache = new Map<string, boolean>();
+  const hasUncoveredUnconfMac = (prevProfileIds: readonly string[], curProfileId: string, curRule: CompiledProfileAdmission): boolean => {
+    const key = `${prevProfileIds.join("\0")}\x01${curProfileId}`;
+    const cached = unconfMacCoverageCache.get(key);
+    if (cached !== undefined) return cached;
+    const prevSets = prevProfileIds
+      .map((pid) => admissions.getRuleInfo(pid))
+      .filter((r): r is CompiledProfileAdmission => r !== null)
+      .map((r) => admissions.getUnconfiguredMacs(r));
+    let uncovered = false;
+    for (const um of admissions.getUnconfiguredMacs(curRule)) {
+      if (prevSets.every((s) => !s.has(um))) {
+        uncovered = true;
+        break;
+      }
+    }
+    unconfMacCoverageCache.set(key, uncovered);
+    return uncovered;
+  };
+
+  const analyzeFamily = <T,>(
+    nodes: readonly ForestNodeLike<T>[],
+    ownNodeIds: readonly number[],
+    ops: FamilyIntervalOps<T>,
+  ) => {
+    if (nodes.length === 0) return;
+
+    // 1) Owned MACs on `entry`: a query carrying an owned MAC can arrive from any IP and walks
+    //    owned ranges in exact edge order (most specific prefix first; canonical prefixes are owned
+    //    solely by their first client in list order). Compute the base IP-only bottom-up pass once
+    //    in `O(R log R)`, then apply incremental updates only to nodes (and ancestors) matched by
+    //    each distinct MAC-profile signature.
+    if (totalMacSignatures > 0) {
+      const baseAvail: T[][] = Array.from({ length: nodes.length }, () => []);
+      const baseConsumed: T[][] = Array.from({ length: nodes.length }, () => []);
+      const baseUnconsumed: T[][] = Array.from({ length: nodes.length }, () => []);
+      const baseStatus: ("possible" | "unknown" | "no")[] = Array.from({ length: nodes.length }, () => "no");
+
+      // `nodes` is in DFS preorder (`parent < child`), so reverse order is an exact post-order.
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const u = nodes[i];
+        if (!u) continue;
+        let descConsumed: T[] = [];
+        for (const childId of u.children) {
+          const cc = baseConsumed[childId];
+          if (cc && cc.length > 0) {
+            descConsumed = descConsumed.length === 0 ? cc.slice() : ops.union(descConsumed, cc);
+          }
+        }
+        const avail = descConsumed.length > 0 ? ops.split([u.interval], descConsumed).remaining : [u.interval];
+        baseAvail[i] = avail;
+        if (avail.length === 0) {
+          baseConsumed[i] = [u.interval];
+          baseUnconsumed[i] = [];
+          continue;
+        }
+        const other = compiled.clients[u.range.index];
+        if (u.range.index === entryIndex || !other?.profile) {
+          baseConsumed[i] = descConsumed;
+          baseUnconsumed[i] = avail;
+          continue;
+        }
+        if (!admissions.hasProfiles()) {
+          baseStatus[i] = "unknown";
+          baseConsumed[i] = descConsumed;
+          baseUnconsumed[i] = avail;
+          continue;
+        }
+        const rule = admissions.getRuleInfo(other.profile);
+        if (rule === null || rule.kind === "none") {
+          baseConsumed[i] = descConsumed;
+          baseUnconsumed[i] = avail;
+          continue;
+        }
+        if (rule.kind === "all") {
+          baseStatus[i] = "possible";
+          baseConsumed[i] = [u.interval];
+          baseUnconsumed[i] = [];
+          continue;
+        }
+        const sp = ops.split(avail, ops.intervalsOf(rule));
+        if (sp.intersected) {
+          baseStatus[i] = "possible";
+          baseConsumed[i] = sp.remaining.length === 0 ? [u.interval] : ops.union(descConsumed, sp.admitted);
+          baseUnconsumed[i] = sp.remaining;
+        } else {
+          baseStatus[i] = rule.hasUnknownNetworks ? "unknown" : "no";
+          baseConsumed[i] = descConsumed;
+          baseUnconsumed[i] = avail;
         }
       }
-      if (bestPrefix >= 0) enclosing.push({ index: otherIdx, prefixLen: bestPrefix });
+
+      const markedCount = new Int32Array(nodes.length);
+      if (distinctNonEmptyMacSignatures.length > 0) {
+        const nodesByProfile = new Map<string, number[]>();
+        for (let i = 0; i < nodes.length; i++) {
+          const u = nodes[i];
+          if (!u || u.range.index === entryIndex) continue;
+          const pid = compiled.clients[u.range.index]?.profile;
+          if (!pid) continue;
+          const list = nodesByProfile.get(pid);
+          if (list) list.push(i);
+          else nodesByProfile.set(pid, [i]);
+        }
+
+        for (const activeProfiles of distinctNonEmptyMacSignatures) {
+          const markedSet = new Set<number>();
+          const markedChildren = new Map<number, number[]>();
+          for (const pid of activeProfiles) {
+            for (const id of nodesByProfile.get(pid) ?? []) {
+              let cur = id;
+              while (cur >= 0 && !markedSet.has(cur)) {
+                markedSet.add(cur);
+                const parent = nodes[cur]?.parent ?? -1;
+                if (parent >= 0) {
+                  const list = markedChildren.get(parent);
+                  if (list) list.push(cur);
+                  else markedChildren.set(parent, [cur]);
+                }
+                cur = parent;
+              }
+            }
+          }
+          const markedList = [...markedSet].sort((a, b) => b - a);
+          const deltaConsumed = new Map<number, T[]>();
+          for (const id of markedList) {
+            markedCount[id] = (markedCount[id] ?? 0) + 1;
+            const u = nodes[id];
+            if (!u) continue;
+            const mc = markedChildren.get(id);
+            let extraFromChildren: T[] = [];
+            if (mc) {
+              mc.sort((a, b) => a - b);
+              for (const childId of mc) {
+                const dc = deltaConsumed.get(childId);
+                if (dc && dc.length > 0) {
+                  extraFromChildren = extraFromChildren.length === 0 ? dc.slice() : ops.union(extraFromChildren, dc);
+                }
+              }
+            }
+            const bAvail = baseAvail[id] ?? [];
+            const bUnconsumed = baseUnconsumed[id] ?? [];
+            const avail = extraFromChildren.length > 0 ? ops.split(bAvail, extraFromChildren).remaining : bAvail;
+            if (avail.length === 0) {
+              deltaConsumed.set(id, bUnconsumed);
+              continue;
+            }
+            const other = compiled.clients[u.range.index];
+            if (u.range.index === entryIndex || !other?.profile) {
+              deltaConsumed.set(id, extraFromChildren);
+              continue;
+            }
+            if (activeProfiles.has(other.profile)) {
+              record(u.range.index, "possible");
+              deltaConsumed.set(id, bUnconsumed);
+              continue;
+            }
+            if (!admissions.hasProfiles()) {
+              record(u.range.index, "unknown");
+            } else {
+              const rule = admissions.getRuleInfo(other.profile);
+              if (rule && rule.kind !== "none") {
+                if (rule.kind === "all") {
+                  record(u.range.index, "possible");
+                } else {
+                  const sp = ops.split(avail, ops.intervalsOf(rule));
+                  if (sp.intersected) record(u.range.index, "possible");
+                  else if (rule.hasUnknownNetworks) record(u.range.index, "unknown");
+                }
+              }
+            }
+            const delta =
+              extraFromChildren.length > 0 && bUnconsumed.length > 0
+                ? ops.split(extraFromChildren, bUnconsumed).admitted
+                : [];
+            deltaConsumed.set(id, delta);
+          }
+        }
+      }
+
+      for (let i = 0; i < nodes.length; i++) {
+        const st = baseStatus[i] ?? "no";
+        const u = nodes[i];
+        if (u && st !== "no" && (markedCount[i] ?? 0) < totalMacSignatures) {
+          record(u.range.index, st);
+        }
+      }
     }
-    enclosing.sort((a, b) => b.prefixLen - a.prefixLen || a.index - b.index);
-    for (const { index: otherIdx } of enclosing) {
-      const other = compiled.clients[otherIdx];
-      if (!other?.profile) continue;
-      const res = admissions.mayAdmitInRanges(other.profile, null, [dr], { allowUnconfiguredMac: true });
-      record(otherIdx, res.status);
-      if (admissions.admitsEntireRange(other.profile, dr)) break;
+
+    // 2) Owned ranges on `entry`: start with the exact IPs where each owned range is the winning
+    //    (most specific) range — excluding strictly more-specific child ranges — then walk strictly
+    //    enclosing ancestors in exact edge order (most specific prefix first), subtracting every
+    //    IP region and unconfigured MAC already consumed by earlier enclosing admissions.
+    for (const ownId of ownNodeIds) {
+      const u = nodes[ownId];
+      if (!u) continue;
+      const childIntervals: T[] = [];
+      for (const childId of u.children) {
+        const child = nodes[childId];
+        if (child) childIntervals.push(child.interval);
+      }
+      let rem: T[] = childIntervals.length > 0 ? ops.split([u.interval], childIntervals).remaining : [u.interval];
+      if (rem.length === 0) continue;
+
+      const macProfileIds: string[] = [];
+      const macProfileSet = new Set<string>();
+      let ancId = u.parent;
+      while (ancId >= 0 && rem.length > 0) {
+        const anc = nodes[ancId];
+        if (!anc) break;
+        ancId = anc.parent;
+        const otherIdx = anc.range.index;
+        if (otherIdx === entryIndex) continue;
+        const other = compiled.clients[otherIdx];
+        if (!other?.profile) continue;
+        if (!admissions.hasProfiles()) {
+          record(otherIdx, "unknown");
+          continue;
+        }
+        const rule = admissions.getRuleInfo(other.profile);
+        if (rule === null || rule.kind === "none") continue;
+        if (rule.kind === "all") {
+          record(otherIdx, "possible");
+          break;
+        }
+        const sp = ops.split(rem, ops.intervalsOf(rule));
+        let matchedHere = sp.intersected;
+        if (sp.intersected) {
+          record(otherIdx, "possible");
+        }
+        if (admissions.hasUnconfiguredAdmittedMac(rule)) {
+          const uncovered =
+            macProfileIds.length === 0
+              ? true
+              : macProfileSet.has(other.profile)
+                ? false
+                : hasUncoveredUnconfMac(macProfileIds, other.profile, rule);
+          if (uncovered) {
+            matchedHere = true;
+            record(otherIdx, "possible");
+          }
+          if (!macProfileSet.has(other.profile) && sp.remaining.length > 0) {
+            macProfileSet.add(other.profile);
+            macProfileIds.push(other.profile);
+          }
+        }
+        if (!matchedHere && rule.hasUnknownNetworks) {
+          record(otherIdx, "unknown");
+        }
+        rem = sp.remaining;
+      }
     }
-  }
+  };
+
+  const forest = getPrefixForest(compiled);
+  analyzeFamily(forest.v4Nodes, forest.v4NodesByClient.get(entryIndex) ?? [], V4_OPS);
+  analyzeFamily(forest.v6Nodes, forest.v6NodesByClient.get(entryIndex) ?? [], V6_OPS);
 
   const clients: string[] = [];
   let hasUnknown = false;
@@ -547,6 +854,7 @@ export function evaluateClientDraft(
     const net = parseRange(r);
     if (net) draftRanges.push(net);
   }
+  const draftRangeIndex = buildRangePrefixIndex(draftRanges);
   const validMatchers = draftMacs.size + draftRanges.length;
   const ownedMatchers = countOwnedMatchers(afterCompiled, draftIndex);
   const permanentlyShadowed = validMatchers > 0 && ownedMatchers === 0;
@@ -606,7 +914,8 @@ export function evaluateClientDraft(
     for (const slot of evalSlots) {
       const ip = slot?.ip ?? null;
       const address = slot?.label ?? null;
-      const matchesByRange = ip !== null && draftRanges.some((r) => rangeContains(r, ip));
+      const draftBest = ip !== null ? draftRangeIndex.bestPrefixLen(ip) : -1;
+      const matchesByRange = draftBest >= 0;
       const draftMatchesSlot = matchesByMac || matchesByRange;
 
       const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { allowUnconfiguredMac });
@@ -724,7 +1033,6 @@ export function evaluateClientDraft(
       if (winner.matchedBy === "mac") {
         reason = matchesByMac ? "earlier" : "mac";
       } else {
-        const draftBest = ip ? Math.max(...draftRanges.filter((r) => rangeContains(r, ip)).map((r) => r.prefixLen)) : -1;
         const winnerBest = ip ? (rangeMatchesForIp(afterCompiled, ip)[0]?.prefixLen ?? -1) : -1;
         reason = winnerBest > draftBest ? "more_specific_range" : "earlier";
       }

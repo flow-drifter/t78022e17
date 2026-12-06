@@ -12,8 +12,8 @@
 // whenever the logged identity could have matched by MAC or by source range.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef } from "@/api/types";
-import { parseIp, parseIpExact } from "@/lib/net";
-import { CompiledAdmissions, compileClients, evaluateAt, rangeMatchesForIp } from "@/features/devices/selection";
+import { parseIp, parseIpExact, v4IntervalsContainPoint, v6IntervalsContainPoint } from "@/lib/net";
+import { CompiledAdmissions, compileClients, rangeMatchesForIp } from "@/features/devices/selection";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
 
@@ -38,6 +38,12 @@ export interface ProfileChoice {
    * client name whose hidden MAC may now belong to another configured MAC client).
    */
   dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" | "unconfigured_mac" | "hidden_mac" };
+  /**
+   * Set when the named client still owns the winning source range at this address, yet a hidden MAC
+   * from this historical query could now be listed on another client entry whose MAC match (or
+   * MAC-based admission) would yield a different profile today.
+   */
+  possibleMacOverride?: { profile: string; entry: string; macClient: string };
 }
 
 export function chooseProfile(
@@ -128,27 +134,133 @@ export function chooseProfile(
     return null;
   };
 
-  const finish = (choice: ProfileChoice): ProfileChoice => {
-    // When a record was historically logged under a removed or moved range-named client, the client
-    // name hid any MAC at query time. Check whether any MAC currently configured on another client
-    // would produce a different effective profile at this address via shared `evaluateAt`.
-    if (historicalClientName && !choice.dependsOnMac && compiled.macOwner.size > 0) {
-      for (const configuredMac of compiled.macOwner.keys()) {
-        const out = evaluateAt(compiled, admissions, configuredMac, parsedIp, defaultProfile ?? null);
-        if (out.source === "unknown") continue;
-        if (out.profileId !== choice.profileId) {
-          return {
-            profileId: null,
-            through: { kind: "none" },
-            passedOver: choice.passedOver,
-            dependsOnMac: {
-              profile: out.profileId ?? choice.profileId ?? "",
-              entry: out.profileClient?.entry.name ?? "",
-              reason: "hidden_mac",
-            },
-          };
+  // Reuse `byRangeAll` and compiled interval/MAC admission lookup once for `parsedIp` instead of
+  // calling `evaluateAt` per configured MAC (eliminating O(M * R) range scans at 4096-entry limits).
+  const findConflictingConfiguredMac = (
+    choiceProfileId: string | null,
+    skipOwnerIdx: number | undefined,
+  ): { profile: string; entry: string; macClient: string } | null => {
+    const ipAdmittedCache = new Map<string, boolean>();
+    const profileAdmitsIp = (profileId: string): boolean => {
+      const cached = ipAdmittedCache.get(profileId);
+      if (cached !== undefined) return cached;
+      const rule = admissions.getRuleInfo(profileId);
+      const ok =
+        rule !== null &&
+        rule.kind !== "none" &&
+        (rule.kind === "all" ||
+          (parsedIp !== null &&
+            (parsedIp.family === 4
+              ? v4IntervalsContainPoint(rule.v4Intervals, parsedIp.value)
+              : v6IntervalsContainPoint(rule.v6Intervals, parsedIp.value))));
+      ipAdmittedCache.set(profileId, ok);
+      return ok;
+    };
+
+    let ipWinnerPos = byRangeAll.length;
+    let ipFallbackProfile: string | null = null;
+    let ipFallbackEntry = "";
+    for (let k = 0; k < byRangeAll.length; k++) {
+      const match = byRangeAll[k];
+      const c = match ? compiled.clients[match.index] : undefined;
+      if (c?.profile && profileAdmitsIp(c.profile)) {
+        ipWinnerPos = k;
+        ipFallbackProfile = c.profile;
+        ipFallbackEntry = c.name ?? "";
+        break;
+      }
+    }
+    if (ipFallbackProfile === null && defaultProfile && profileAdmitsIp(defaultProfile)) {
+      ipFallbackProfile = defaultProfile;
+    }
+
+    const macFallthroughWinner = new Map<string, { profile: string; entry: string }>();
+    for (let k = 0; k < ipWinnerPos; k++) {
+      const match = byRangeAll[k];
+      const c = match ? compiled.clients[match.index] : undefined;
+      if (!c?.profile) continue;
+      const rule = admissions.getRuleInfo(c.profile);
+      if (!rule || rule.macs.size === 0) continue;
+      for (const m of rule.macs) {
+        if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
+          macFallthroughWinner.set(m, { profile: c.profile, entry: c.name ?? "" });
         }
       }
+    }
+    if (ipWinnerPos === byRangeAll.length && ipFallbackProfile === null && defaultProfile) {
+      const rule = admissions.getRuleInfo(defaultProfile);
+      if (rule && rule.macs.size > 0) {
+        for (const m of rule.macs) {
+          if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
+            macFallthroughWinner.set(m, { profile: defaultProfile, entry: "" });
+          }
+        }
+      }
+    }
+
+    for (const [configuredMac, ownerIdx] of compiled.macOwner) {
+      if (skipOwnerIdx !== undefined && ownerIdx === skipOwnerIdx) continue;
+      const owner = compiled.clients[ownerIdx];
+      if (owner?.profile) {
+        const rule = admissions.getRuleInfo(owner.profile);
+        if (rule !== null && rule.kind !== "none") {
+          const admitted = rule.kind === "all" || rule.macs.has(configuredMac) || (parsedIp !== null && profileAdmitsIp(owner.profile));
+          if (admitted) {
+            if (owner.profile !== choiceProfileId) {
+              return { profile: owner.profile, entry: owner.name ?? "", macClient: owner.name ?? "" };
+            }
+            continue;
+          }
+          if (parsedIp === null && (rule.v4Intervals.length > 0 || rule.v6Intervals.length > 0)) continue;
+        }
+      }
+      const ft = macFallthroughWinner.get(configuredMac);
+      if (ft) {
+        if (ft.profile !== choiceProfileId) {
+          return { profile: ft.profile, entry: ft.entry, macClient: owner?.name ?? "" };
+        }
+        continue;
+      }
+      if (parsedIp === null && defaultProfile) {
+        const defRule = admissions.getRuleInfo(defaultProfile);
+        if (defRule && defRule.kind === "rules" && (defRule.v4Intervals.length > 0 || defRule.v6Intervals.length > 0)) {
+          continue;
+        }
+      }
+      if (ipFallbackProfile !== choiceProfileId) {
+        return { profile: ipFallbackProfile ?? choiceProfileId ?? "", entry: ipFallbackEntry, macClient: owner?.name ?? "" };
+      }
+    }
+    return null;
+  };
+
+  const finish = (choice: ProfileChoice): ProfileChoice => {
+    if (choice.dependsOnMac || !hasClientName || macIdx !== undefined || compiled.macOwner.size === 0) {
+      return choice;
+    }
+    if (historicalClientName) {
+      // Historically logged under a removed or moved range-named client: any configured MAC whose
+      // effective profile differs means the current outcome depends on the hidden MAC.
+      const conflict = findConflictingConfiguredMac(choice.profileId, undefined);
+      if (conflict) {
+        return {
+          profileId: null,
+          through: { kind: "none" },
+          passedOver: choice.passedOver,
+          dependsOnMac: {
+            profile: conflict.profile,
+            entry: conflict.entry,
+            reason: "hidden_mac",
+          },
+        };
+      }
+      return choice;
+    }
+    // The named client still owns the winning source range at this address, yet a MAC hidden behind
+    // that range at query time may now be listed on a different client entry assigning another profile.
+    const conflict = findConflictingConfiguredMac(choice.profileId, namedIdx >= 0 ? namedIdx : undefined);
+    if (conflict) {
+      return { ...choice, possibleMacOverride: conflict };
     }
     return choice;
   };
