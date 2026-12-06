@@ -1366,6 +1366,7 @@ mod manifest_tests {
         );
         for (label, m) in [
             ("valid", base_m.clone()),
+            ("large-comment", format!("{base_m}#{}\n", "x".repeat(1 << 20))),
             (
                 "unterminated-final-row",
                 build_manifest(&rows, None, true, false).1,

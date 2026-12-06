@@ -32,7 +32,6 @@ dir="${PICKET_TOP_LISTS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/picket/top-lists}"
 keep=3
 MANIFEST_NAME='MANIFEST.tsv'
 SNAPSHOTS_DIR='snapshots'
-MAX_MANIFEST_BYTES=1048576
 tab=$(printf '\t')
 cr=$(printf '\r')
 nl='
@@ -149,7 +148,6 @@ split_manifest_row() { # line -> sets row_name, row_bytes, row_sum, row_url, row
 validate_manifest_snapshot() { # captured-file display-path require-https [expected-id]
 	vms_copy="$1"; vms_display="$2"; vms_require_https="$3"; vms_want_id="${4:-}"
 	vms_raw_bytes=$(file_bytes "$vms_copy") || { err "cannot read manifest $vms_display"; return 1; }
-	[ "$vms_raw_bytes" -le "$MAX_MANIFEST_BYTES" ] || { err "manifest exceeds byte limit: $vms_display"; return 1; }
 	vms_clean_bytes=$(tr -d '\000' < "$vms_copy" | wc -c | tr -d ' \t') || { err "cannot read manifest $vms_display"; return 1; }
 	[ "$vms_raw_bytes" = "$vms_clean_bytes" ] || { err "NUL byte in manifest: $vms_display"; return 1; }
 	is_valid_utf8 < "$vms_copy" || { err "manifest is not valid UTF-8: $vms_display"; return 1; }
@@ -201,7 +199,7 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 	validated_manifest_id="$vms_id"
 }
 
-# Captures a regular UTF-8 MANIFEST.tsv once (bounded) and validates that immutable snapshot
+# Captures a regular UTF-8 MANIFEST.tsv once and validates that immutable snapshot
 # without opening or downloading any list file. Sets validated_manifest_id, validated_rows,
 # and validated_comments on success.
 validate_manifest() { # manifest require-https [expected-id]
@@ -210,7 +208,7 @@ validate_manifest() { # manifest require-https [expected-id]
 
 	check_regular_file "$vm_manifest" "manifest" || return 1
 	vm_copy=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || { err "cannot create temp file for manifest"; return 1; }
-	if ! head -c "$((MAX_MANIFEST_BYTES + 1))" < "$vm_manifest" > "$vm_copy" 2>/dev/null; then
+	if ! cat < "$vm_manifest" > "$vm_copy" 2>/dev/null; then
 		rm -f -- "$vm_copy"
 		err "cannot read manifest $vm_manifest"
 		return 1
