@@ -121,45 +121,53 @@ struct Ctx<'a, B: Backend + ?Sized> {
     b: &'a B,
     targets: &'a [&'static str],
     now_ms: i64,
-    uptime_ms: i64,
-    /// Elapsed time from writing to the start of the restore.
-    elapsed_ms: Option<i64>,
+    /// System uptime at the start of the restore (full `Duration` precision).
+    uptime: Duration,
+    /// Elapsed time from writing to the start of the restore (full `Duration` precision).
+    elapsed_start: Option<Duration>,
     /// Monotonic time at the start of the restore.
     mono_start: Duration,
     /// Monotonic time budget for transport-recovery overhead (not healthy initial batches).
     recovery_budget: Duration,
-    /// Monotonic time spent in transport-recovery retries or zero-progress transport failures.
+    /// Monotonic time spent in transport-recovery retries or failing transport chunks.
     recovery_spent: Duration,
     /// Total transport-recovery retries issued across all batches.
     total_retries: usize,
-    /// Set once a fresh-socket retry makes zero progress (or recovery budget runs out on a
-    /// zero-progress failure) so a persistent outage does not pay a timeout on remaining batches.
+    /// Set once a fresh-socket retry makes zero progress or restore-wide transport recovery
+    /// budget runs out while transport is still failing, so persistent or recurring partial
+    /// outages do not pay a timeout on every remaining batch.
     transport_aborted: bool,
-    /// Entries waiting for the next batch, each with what it had left at stop (ms).
-    batch: Vec<(&'static str, Elem, i64)>,
+    /// Entries waiting for the next batch, each with its saved remaining seconds (clamped to
+    /// `MAX_TIMEOUT_S`).
+    batch: Vec<(&'static str, Elem, u32)>,
     per_set: usize,
     report: RestoreReport,
 }
 
 impl<B: Backend + ?Sized> Ctx<'_, B> {
-    /// Elapsed time from writing until `now`: the start's, plus how long the restore has run.
-    fn elapsed_at(mono_start: Duration, start: i64, now: Duration) -> i64 {
-        let ran = now.saturating_sub(mono_start).as_millis();
-        start.saturating_add(i64::try_from(ran).unwrap_or(i64::MAX))
+    /// Whole seconds remaining for a saved `t_s`-second entry at monotonic time `now`, or `None`
+    /// if strictly less than 1 second remains. Preserves full `Duration` precision through the
+    /// subtraction so sub-millisecond elapsed time (e.g. `2 s - 1.0005 s = 999.5 ms`) never
+    /// rounds up into a live 1-second entry.
+    fn remaining_secs(mono_start: Duration, elapsed_start: Duration, t_s: u32, now: Duration) -> Option<u32> {
+        let elapsed = elapsed_start.saturating_add(now.saturating_sub(mono_start));
+        let left = Duration::from_secs(u64::from(t_s)).checked_sub(elapsed)?;
+        let secs = u32::try_from(left.as_secs()).unwrap_or(MAX_TIMEOUT_S);
+        (secs >= 1).then_some(secs)
     }
 
-    /// Elapsed time from writing until now.
-    fn elapsed_now(&self, start: i64) -> i64 {
-        Self::elapsed_at(self.mono_start, start, self.b.mono())
+    fn remaining_now(&self, start: Duration, t_s: u32) -> Option<u32> {
+        Self::remaining_secs(self.mono_start, start, t_s, self.b.mono())
     }
 
     /// Classifies unresolved entries when giving up on a batch: entries whose remaining TTL was
-    /// consumed by the final unsuccessful attempt are counted as `skipped` (expired), and only
-    /// entries still having `>= 1 s` left are counted as `failed`.
-    fn account_unresolved(&mut self, start: i64, pending: &mut Vec<(&'static str, Elem, i64)>) {
-        let elapsed = self.elapsed_now(start);
-        for (_, _, t_ms) in pending.drain(..) {
-            if t_ms - elapsed < 1000 {
+    /// consumed by the final unsuccessful attempt (`< 1 s` left with full `Duration` precision)
+    /// are counted as `skipped` (expired), and only entries still having `>= 1 s` left are
+    /// counted as `failed`.
+    fn account_unresolved(&mut self, start: Duration, pending: &mut Vec<(&'static str, Elem, u32)>) {
+        let now = self.b.mono();
+        for (_, _, t_s) in pending.drain(..) {
+            if Self::remaining_secs(self.mono_start, start, t_s, now).is_none() {
                 self.report.skipped += 1;
             } else {
                 self.report.failed += 1;
@@ -170,32 +178,35 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
     /// Flushes buffered entries with per-chunk re-aging (after socket open/negotiation and prior
     /// chunk ACK waits) and bounded fresh-socket recovery for transport-interrupted/unsent entries.
     ///
-    /// Healthy restores never consume `recovery_budget`. Already-succeeded entries, expired
-    /// entries, and definitive per-entry kernel/protocol failures are never retried.
+    /// Healthy initial batches never consume `recovery_budget`. Transport-interrupted initial
+    /// chunks and recovery retries consume `recovery_budget` and `MAX_TOTAL_RETRIES`; once
+    /// restore-wide recovery budget is exhausted while transport is still failing (or a fresh
+    /// socket makes zero progress), remaining batches abort immediately rather than paying a
+    /// timeout per batch.
     fn flush(&mut self) {
         if self.batch.is_empty() {
             return;
         }
-        let Some(start) = self.elapsed_ms else {
+        let Some(start) = self.elapsed_start else {
             self.batch.clear();
             return;
         };
         let mut pending = std::mem::take(&mut self.batch);
-        let mut live: Vec<(&'static str, Elem, i64)> = Vec::with_capacity(pending.len());
+        let mut live: Vec<(&'static str, Elem, u32)> = Vec::with_capacity(pending.len());
         let mut ops: Vec<AgedAddOp> = Vec::with_capacity(pending.len());
         let mut batch_retries = 0usize;
 
         loop {
-            let elapsed = self.elapsed_now(start);
+            let now = self.b.mono();
             live.clear();
             ops.clear();
-            for (set, elem, t_ms) in pending.drain(..) {
-                if t_ms - elapsed < 1000 {
+            for (set, elem, t_s) in pending.drain(..) {
+                if Self::remaining_secs(self.mono_start, start, t_s, now).is_none() {
                     // Ran out while the restore was reading, adding, or recovering earlier entries.
                     self.report.skipped += 1;
                     continue;
                 }
-                live.push((set, elem, t_ms));
+                live.push((set, elem, t_s));
                 ops.push(AgedAddOp { set, elem });
             }
             if ops.is_empty() {
@@ -208,16 +219,13 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
 
             let mono_start = self.mono_start;
             let attempt_start = self.b.mono();
-            let results = self.b.ipset_add_ctl_aged(&ops, &mut |idx, now| {
-                let cur_elapsed = Self::elapsed_at(mono_start, start, now);
-                let left_ms = live[idx].2 - cur_elapsed;
-                if left_ms < 1000 {
-                    None
-                } else {
-                    Some(u32::try_from(left_ms / 1000).unwrap_or(MAX_TIMEOUT_S))
-                }
+            let mut last_chunk_start: Option<Duration> = None;
+            let results = self.b.ipset_add_ctl_aged(&ops, &mut |idx, chunk_now| {
+                last_chunk_start = Some(chunk_now);
+                Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
             });
-            let attempt_dur = self.b.mono().saturating_sub(attempt_start);
+            let attempt_end = self.b.mono();
+            let attempt_dur = attempt_end.saturating_sub(attempt_start);
 
             let mut results = results.into_iter();
             let mut socket_resolved = 0usize;
@@ -240,27 +248,38 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                     }
                 }
             }
-            // Charge recovery overhead only for recovery retries or zero-progress initial
-            // transport failures, never for healthy restore work.
-            if batch_retries > 0 || (!pending.is_empty() && socket_resolved == 0) {
+            if batch_retries > 0 {
+                // Recovery retries count in full against the transport-recovery budget.
                 self.recovery_spent = self.recovery_spent.saturating_add(attempt_dur);
+            } else if !pending.is_empty() {
+                // Initial attempt hit a transport error: charge the failing chunk's duration (or
+                // full attempt duration if nothing resolved) so recurring partial failures cannot
+                // bypass the recovery budget, without charging earlier healthy chunks.
+                let overhead = if socket_resolved == 0 {
+                    attempt_dur
+                } else {
+                    attempt_end.saturating_sub(last_chunk_start.unwrap_or(attempt_start))
+                };
+                self.recovery_spent = self.recovery_spent.saturating_add(overhead);
             }
             if pending.is_empty() {
                 break;
             }
 
-            let can_retry = batch_retries < MAX_BATCH_RETRIES
-                && self.total_retries < MAX_TOTAL_RETRIES
-                && self.recovery_spent < self.recovery_budget;
-            if (batch_retries > 0 && socket_resolved == 0) || (!can_retry && socket_resolved == 0) {
-                // Fresh socket made zero progress (or recovery budget ran out on a zero-progress
-                // failure): abort further transport calls so a persistent outage does not pay a
-                // timeout per batch.
+            let restore_budget_left =
+                self.total_retries < MAX_TOTAL_RETRIES && self.recovery_spent < self.recovery_budget;
+            let can_retry = batch_retries < MAX_BATCH_RETRIES && restore_budget_left;
+            if (batch_retries > 0 && socket_resolved == 0) || !restore_budget_left {
+                // Fresh socket made zero progress, or restore-wide transport recovery budget ran
+                // out while transport is still failing: abort further transport calls so
+                // persistent or recurring partial outages do not pay a timeout per batch.
                 self.transport_aborted = true;
                 self.account_unresolved(start, &mut pending);
                 break;
             }
             if !can_retry {
+                // Only this batch's retry cap was hit while restore-wide budget remains: leave
+                // `transport_aborted` clear so subsequent healthy batches can still restore.
                 self.account_unresolved(start, &mut pending);
                 break;
             }
@@ -272,14 +291,14 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
     }
 
     fn entry(&mut self, set: &'static str, src: Option<IpAddr>, dst: IpAddr, t: u64) {
-        let Some(start) = self.elapsed_ms else { return };
+        let Some(start) = self.elapsed_start else { return };
         if self.per_set >= sets::MAXELEM as usize {
             self.report.skipped += 1;
             return;
         }
-        let t_ms = i64::from(u32::try_from(t).map_or(MAX_TIMEOUT_S, |t| t.min(MAX_TIMEOUT_S))) * 1000;
+        let t_s = u32::try_from(t).map_or(MAX_TIMEOUT_S, |t| t.min(MAX_TIMEOUT_S));
         // Already out by the elapsed time at the start (aged again when its chunk is sent).
-        if t_ms - start < 1000 {
+        if Self::remaining_secs(self.mono_start, start, t_s, self.mono_start).is_none() {
             self.report.skipped += 1;
             return;
         }
@@ -295,14 +314,14 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         };
         self.per_set += 1;
         if self.transport_aborted {
-            if t_ms - self.elapsed_now(start) < 1000 {
+            if self.remaining_now(start, t_s).is_none() {
                 self.report.skipped += 1;
             } else {
                 self.report.failed += 1;
             }
             return;
         }
-        self.batch.push((set, elem, t_ms));
+        self.batch.push((set, elem, t_s));
         if self.batch.len() >= BATCH {
             self.flush();
         }
@@ -342,8 +361,8 @@ impl<'de, B: Backend + ?Sized> Visitor<'de> for Top<'_, '_, B> {
                         self.0.report.clock_earlier = true;
                         return Err(de::Error::custom(CLOCK_EARLIER));
                     }
-                    let diff = self.0.now_ms.saturating_sub(w);
-                    self.0.elapsed_ms = Some(diff.max(self.0.uptime_ms));
+                    let diff_ms = u64::try_from(self.0.now_ms.saturating_sub(w)).unwrap_or(u64::MAX);
+                    self.0.elapsed_start = Some(Duration::from_millis(diff_ms).max(self.0.uptime));
                 }
                 "sets" => {
                     if version != Some(1) || written_at.is_none() {
@@ -458,16 +477,13 @@ fn restore_with_recovery_budget<B: Backend + ?Sized>(
     if targets.is_empty() {
         return Ok(RestoreReport::default());
     }
-    let uptime_ms = b
-        .uptime()
-        .map(|u| i64::try_from(u.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
+    let uptime = b.uptime().unwrap_or(Duration::ZERO);
     let mut ctx = Ctx {
         b,
         targets,
         now_ms: b.wall_ms(),
-        uptime_ms,
-        elapsed_ms: None,
+        uptime,
+        elapsed_start: None,
         mono_start: b.mono(),
         recovery_budget,
         recovery_spent: Duration::ZERO,
@@ -876,9 +892,10 @@ mod tests {
         );
         assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
 
-        // 4. Exhausting recovery_budget during batch 0 recovery stops further retries on batch 0
-        //    (accurately splitting expired vs live unresolved entries) while still allowing
-        //    subsequent healthy batch 1 to restore cleanly.
+        // 4. Isolated transient failure on batch 0 whose retry succeeds (even if recovery uses the
+        //    entire tight recovery_budget) still allows subsequent healthy batches to restore in
+        //    full; an isolated batch hitting MAX_BATCH_RETRIES within restore-wide budget also
+        //    leaves subsequent healthy batches intact.
         let b = FakeBackend::new();
         make_timed_set(
             &b,
@@ -888,38 +905,34 @@ mod tests {
             sets::MAXELEM,
         );
         b.st().uptime = Some(Duration::ZERO);
-        let mut two_batches = g4_entries_json(0, 64, 120); // batch 0 attempt 0 succeeds
-        two_batches.extend(g4_entries_json(64, 64, 120)); // batch 0 retry 1 succeeds
-        two_batches.extend(g4_entries_json(128, 20, 9)); // batch 0 retry 1 fails -> expired at t=10s
-        two_batches.extend(g4_entries_json(148, 364, 120)); // batch 0 retry 1 fails -> still live
-        two_batches.extend(g4_entries_json(512, 512, 120)); // batch 1 healthy -> all restored!
         let body = format!(
             "{{\"set\":\"picket-g4\",\"entries\":[{}]}}",
-            two_batches.join(",")
+            g4_entries_json(0, 6144, 120).join(",")
         );
         write_snap_json(&b, b.wall_ms(), &body);
         {
             let mut st = b.st();
-            st.add_ctl_faults.push_back((64, IpsetError::Timeout)); // batch 0 attempt 0 (5 s)
-            st.add_ctl_faults.push_back((64, IpsetError::Timeout)); // batch 0 retry 1 (5 s -> spent=5s >= 4s!)
-            st.add_ctl_delay = Duration::from_secs(5);
+            // Batch 0 hits one isolated timeout (5 s -> retry succeeds in 3 s -> spent=8 s >= 6 s),
+            // followed by 11 healthy batches (3 s each = 33 s healthy work > 30 s).
+            st.add_ctl_faults.push_back((64, IpsetError::Timeout));
+            st.add_ctl_delay = Duration::from_secs(3);
             st.ctl_log = Some(Vec::new());
         }
-        let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(4)).unwrap();
+        let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(6)).unwrap();
         assert_eq!(
             rep,
             RestoreReport {
-                restored: 64 + 64 + 512,
-                skipped: 20,
-                failed: 364,
+                restored: 6144,
+                skipped: 0,
+                failed: 0,
                 clock_earlier: false,
             }
         );
-        // 2 calls for batch 0 (attempt 0 + retry 1; retry 2 blocked by recovery_budget) + 1 healthy
-        // call for batch 1.
-        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 3);
+        // 2 calls for batch 0 + 11 healthy calls for batches 1..12 = 13 calls.
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 13);
 
-        // 5. Per-batch retry cap bounds even partial-progress flaky loops.
+        // 5. Per-batch retry cap bounds a single flaky batch while still allowing a subsequent
+        //    healthy batch when restore-wide budget remains.
         let b = FakeBackend::new();
         make_timed_set(
             &b,
@@ -931,26 +944,278 @@ mod tests {
         b.st().uptime = Some(Duration::ZERO);
         let body = format!(
             "{{\"set\":\"picket-g4\",\"entries\":[{}]}}",
-            g4_entries_json(0, 512, 120).join(",")
+            g4_entries_json(0, 1024, 120).join(",")
         );
         write_snap_json(&b, b.wall_ms(), &body);
         {
             let mut st = b.st();
-            for _ in 0..=MAX_BATCH_RETRIES + 1 {
+            for _ in 0..=MAX_BATCH_RETRIES {
                 st.add_ctl_faults.push_back((10, IpsetError::Timeout));
             }
             st.ctl_log = Some(Vec::new());
         }
         let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
-        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1 + MAX_BATCH_RETRIES);
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1 + MAX_BATCH_RETRIES + 1);
         assert_eq!(
             rep,
             RestoreReport {
-                restored: 10 * (1 + MAX_BATCH_RETRIES),
+                restored: 10 * (1 + MAX_BATCH_RETRIES) + 512,
                 skipped: 0,
                 failed: 512 - 10 * (1 + MAX_BATCH_RETRIES),
                 clock_earlier: false,
             }
         );
+    }
+
+    #[test]
+    fn restore_bounds_recurring_partial_ack_timeouts_across_batches() {
+        // 1. Recurring partial transport failures (1 ACK + 5 s Timeout on every call across 6
+        //    batches = 3,072 entries): initial partial failures charge RECOVERY_BUDGET (30 s),
+        //    aborting after 6 timed-out calls (4 on batch 0 + 2 on batch 1) so batches 2..5 make
+        //    ZERO further calls and incur ZERO additional timeouts.
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        b.st().uptime = Some(Duration::ZERO);
+        let body = format!(
+            "{{\"set\":\"picket-g4\",\"entries\":[{}]}}",
+            g4_entries_json(0, 3072, 120).join(",")
+        );
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            for _ in 0..50 {
+                st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+            }
+            st.add_ctl_delay = Duration::from_secs(5);
+            st.ctl_log = Some(Vec::new());
+        }
+        let start = b.mono();
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        assert_eq!(
+            b.st().ctl_log.as_ref().unwrap().len(),
+            6,
+            "30 s RECOVERY_BUDGET must cap recurring 1-ACK+5s-Timeout failures across all batches"
+        );
+        assert_eq!(b.mono() - start, Duration::from_secs(30));
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 6,
+                skipped: 0,
+                failed: 3066,
+                clock_earlier: false,
+            }
+        );
+
+        // 2. Recurring zero-delay partial failures (1 ACK + Io across 10 batches = 5,120 entries):
+        //    MAX_TOTAL_RETRIES (16) caps total retries and aborts remaining batches cleanly.
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        b.st().uptime = Some(Duration::ZERO);
+        let body = format!(
+            "{{\"set\":\"picket-g4\",\"entries\":[{}]}}",
+            g4_entries_json(0, 5120, 120).join(",")
+        );
+        write_snap_json(&b, b.wall_ms(), &body);
+        {
+            let mut st = b.st();
+            for _ in 0..100 {
+                st.add_ctl_faults.push_back((1, IpsetError::Io("enobufs".into())));
+            }
+            st.ctl_log = Some(Vec::new());
+        }
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        // 5 batches × (1 initial + 3 retries) = 20 calls (15 retries), then batch 5 does 1 initial
+        // + 1 retry (reaching 16 retries) and aborts -> 22 calls total; batches 6..9 make 0 calls.
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 22);
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 22,
+                skipped: 0,
+                failed: 5098,
+                clock_earlier: false,
+            }
+        );
+    }
+
+    #[test]
+    fn restore_preserves_submillisecond_duration_precision_at_send_and_accounting() {
+        // 1. Exact boundary matrix on Ctx::remaining_secs with sub-millisecond elapsed time.
+        let m0 = Duration::from_secs(100);
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(m0, Duration::ZERO, 2, m0),
+            Some(2)
+        );
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(m0, Duration::ZERO, 2, m0 + Duration::from_nanos(1)),
+            Some(1)
+        );
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(m0, Duration::ZERO, 2, m0 + Duration::from_nanos(999_999_999)),
+            Some(1)
+        );
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(m0, Duration::ZERO, 2, m0 + Duration::from_secs(1)),
+            Some(1)
+        );
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(
+                m0,
+                Duration::ZERO,
+                2,
+                m0 + Duration::from_nanos(1_000_000_001)
+            ),
+            None
+        );
+        // Exact reported case: saved 2 s, elapsed 1.0005 s => 999.5 ms remaining => expired (None).
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(m0, Duration::ZERO, 2, m0 + Duration::from_micros(1_000_500)),
+            None
+        );
+        // Fractional uptime + fractional mono elapsed crossing the exact 1.0 s boundary.
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(
+                m0,
+                Duration::from_micros(400),
+                2,
+                m0 + Duration::from_micros(999_600)
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            Ctx::<FakeBackend>::remaining_secs(
+                m0,
+                Duration::from_micros(400),
+                2,
+                m0 + Duration::from_nanos(999_600_001)
+            ),
+            None
+        );
+
+        // 2. End-to-end send-time precision across open delay: exact 1.0 s vs 1 s + 1 ns vs 1.0005 s.
+        for (open_delay, expect_2s_live) in [
+            (Duration::from_secs(1), true),
+            (Duration::from_nanos(1_000_000_001), false),
+            (Duration::from_micros(1_000_500), false),
+        ] {
+            let b = FakeBackend::new();
+            make_timed_set(
+                &b,
+                sets::PICKET_G4,
+                SetType::HashIp,
+                SetFamily::Inet,
+                sets::MAXELEM,
+            );
+            b.st().uptime = Some(Duration::ZERO);
+            let body = "{\"set\":\"picket-g4\",\"entries\":[[null,\"10.9.0.1\",2],[null,\"10.9.0.2\",3]]}";
+            write_snap_json(&b, b.wall_ms(), body);
+            b.st().add_ctl_open_delay = open_delay;
+            let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+            let members = b.members(sets::PICKET_G4);
+            if expect_2s_live {
+                assert_eq!(
+                    rep,
+                    RestoreReport {
+                        restored: 2,
+                        skipped: 0,
+                        failed: 0,
+                        clock_earlier: false,
+                    }
+                );
+                assert_eq!(members.len(), 2);
+                assert_eq!(members[0].1, Some(1));
+                assert_eq!(members[1].1, Some(2));
+            } else {
+                assert_eq!(
+                    rep,
+                    RestoreReport {
+                        restored: 1,
+                        skipped: 1,
+                        failed: 0,
+                        clock_earlier: false,
+                    },
+                    "open_delay={open_delay:?}"
+                );
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].0, Elem::ip(Ipv4Addr::new(10, 9, 0, 2).into()));
+                assert_eq!(members[0].1, Some(1));
+            }
+        }
+
+        // 3. Fractional uptime (1.0005 s) skips a saved 2 s entry immediately without sending.
+        let b = FakeBackend::new();
+        make_timed_set(
+            &b,
+            sets::PICKET_G4,
+            SetType::HashIp,
+            SetFamily::Inet,
+            sets::MAXELEM,
+        );
+        b.st().uptime = Some(Duration::from_micros(1_000_500));
+        let body = "{\"set\":\"picket-g4\",\"entries\":[[null,\"10.9.0.1\",2],[null,\"10.9.0.2\",3]]}";
+        write_snap_json(&b, b.wall_ms(), body);
+        let rep = restore(&b, &[sets::PICKET_G4]).unwrap();
+        assert_eq!(
+            rep,
+            RestoreReport {
+                restored: 1,
+                skipped: 1,
+                failed: 0,
+                clock_earlier: false,
+            }
+        );
+        assert_eq!(
+            b.members(sets::PICKET_G4),
+            vec![(Elem::ip(Ipv4Addr::new(10, 9, 0, 2).into()), Some(1))]
+        );
+
+        // 4. Final unsuccessful attempt accounting at exact 1.0 s vs 1 s + 1 ns vs 1.0005 s:
+        //    at 1.0005 s (999.5 ms remaining), saved 2 s must be counted as skipped, NOT failed.
+        for (fail_delay, want_skipped, want_failed) in [
+            (Duration::from_secs(1), 0usize, 2usize),
+            (Duration::from_nanos(1_000_000_001), 1, 1),
+            (Duration::from_micros(1_000_500), 1, 1),
+        ] {
+            let b = FakeBackend::new();
+            make_timed_set(
+                &b,
+                sets::PICKET_G4,
+                SetType::HashIp,
+                SetFamily::Inet,
+                sets::MAXELEM,
+            );
+            b.st().uptime = Some(Duration::ZERO);
+            let body = "{\"set\":\"picket-g4\",\"entries\":[[null,\"10.9.0.1\",2],[null,\"10.9.0.2\",3]]}";
+            write_snap_json(&b, b.wall_ms(), body);
+            {
+                let mut st = b.st();
+                st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+                st.add_ctl_delay = fail_delay;
+            }
+            let rep = restore_with_recovery_budget(&b, &[sets::PICKET_G4], Duration::from_secs(1)).unwrap();
+            assert_eq!(
+                rep,
+                RestoreReport {
+                    restored: 0,
+                    skipped: want_skipped,
+                    failed: want_failed,
+                    clock_earlier: false,
+                },
+                "fail_delay={fail_delay:?}"
+            );
+        }
     }
 }
