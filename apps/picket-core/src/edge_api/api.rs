@@ -178,14 +178,34 @@ fn clock_refusal() -> Response {
     )
 }
 
-/// CSR admission per registration: an edge and the key it is registered with (fixed windows). A
-/// replacement key starts with an allowance of its own, so nothing the replaced key's requests
-/// did, before the change or while it committed, spends it (api.md §1 Key change).
+/// CSR admission per registration: an edge and the key it is registered with (fixed windows).
+/// Each edge has one window, for the key it counts: a request with another key (the registration
+/// that replaced it, or, for the moment a key change commits, the one it replaced) starts a window
+/// of that key's own in its place. A replacement key's allowance is its own, so nothing the
+/// replaced key's requests did spends it, and key changes don't add windows. Ended windows are
+/// dropped at most once a window, so no admission pays for a pass over the others.
 #[derive(Default)]
 pub struct CsrLimiter {
-    windows: Mutex<HashMap<(String, String), (tokio::time::Instant, u32)>>,
+    windows: Mutex<CsrWindows>,
     body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
     signed_pause: Mutex<Option<Arc<crate::logs::analysis::Pause>>>,
+}
+
+/// The edges' CSR windows ([`CsrLimiter`]).
+#[derive(Default)]
+struct CsrWindows {
+    by_edge: HashMap<String, CsrWindow>,
+    /// When ended windows were last dropped.
+    dropped_at: Option<tokio::time::Instant>,
+    /// Passes made to drop them (tests).
+    passes: u64,
+}
+
+/// One edge's CSR window: the key it counts, when it began, and the CSRs taken in it.
+struct CsrWindow {
+    key: String,
+    start: tokio::time::Instant,
+    taken: u32,
 }
 
 impl CsrLimiter {
@@ -193,30 +213,55 @@ impl CsrLimiter {
     /// for this window.
     pub fn admit(&self, edge: &str, key: &str) -> bool {
         let now = tokio::time::Instant::now();
-        let Ok(mut m) = self.windows.lock() else {
+        let Ok(mut g) = self.windows.lock() else {
             return false;
         };
-        if m.len() > 4096 {
-            m.retain(|_, (t, _)| now.duration_since(*t) < CSR_WINDOW);
+        let w = &mut *g;
+        if w.dropped_at.is_none_or(|t| now.duration_since(t) >= CSR_WINDOW) {
+            w.by_edge.retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
+            w.dropped_at = Some(now);
+            w.passes += 1;
         }
-        let e = m.entry((edge.to_string(), key.to_string())).or_insert((now, 0));
-        if now.duration_since(e.0) >= CSR_WINDOW {
-            *e = (now, 0);
+        match w.by_edge.get_mut(edge) {
+            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
+                e.taken = e.taken.saturating_add(1);
+                e.taken <= CSR_PER_WINDOW
+            }
+            _ => {
+                w.by_edge.insert(
+                    edge.to_string(),
+                    CsrWindow {
+                        key: key.to_string(),
+                        start: now,
+                        taken: 1,
+                    },
+                );
+                true
+            }
         }
-        e.1 += 1;
-        e.1 <= CSR_PER_WINDOW
     }
 
     /// The CSRs `edge` registered with `key` may still have signed in the current window.
     pub fn remaining(&self, edge: &str, key: &str) -> u32 {
         let now = tokio::time::Instant::now();
-        let Ok(m) = self.windows.lock() else {
+        let Ok(g) = self.windows.lock() else {
             return 0;
         };
-        match m.get(&(edge.to_string(), key.to_string())) {
-            Some((start, n)) if now.duration_since(*start) < CSR_WINDOW => CSR_PER_WINDOW.saturating_sub(*n),
+        match g.by_edge.get(edge) {
+            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
+                CSR_PER_WINDOW.saturating_sub(e.taken)
+            }
             _ => CSR_PER_WINDOW,
         }
+    }
+
+    /// Tests: the windows held, and the passes made over them to drop ended ones.
+    #[doc(hidden)]
+    pub fn held(&self) -> (usize, u64) {
+        self.windows
+            .lock()
+            .map(|g| (g.by_edge.len(), g.passes))
+            .unwrap_or_default()
     }
 
     /// Tests: the next CSR notifies the returned `Notify` once [`csr`] has read the first bytes

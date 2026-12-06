@@ -234,22 +234,37 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(root).toHaveTextContent(/You have the root: install it/);
   });
 
-  it("asks before leaving until the root is saved or copied", async () => {
+  it("asks before leaving until the root is copied, or saved and the save confirmed: a save not confirmed (it may have been cancelled) still asks", async () => {
+    // #132: a download can be cancelled, and the page can't see it, so a Save alone keeps nothing.
     vi.stubGlobal("crypto", webcrypto);
     const user = userEvent.setup();
-    captureDownloads();
+    const saved = captureDownloads();
     rotatingCore();
     const { router } = renderApp("/lan-ca");
     await rotate(user);
     const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
     await within(root).findByRole("button", { name: /Save the new root/ }, T);
-    await user.click(screen.getByRole("link", { name: "Edges" }));
-    const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
-    expect(ask).toHaveTextContent(/may not open Picket again until it trusts that root/);
-    await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
-    expect(router.state.location.pathname).toBe("/lan-ca");
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+    const leave = async () => {
+      await user.click(screen.getByRole("link", { name: "Edges" }));
+      const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+      expect(ask).toHaveTextContent(/may not open Picket again until it trusts that root/);
+      expect(ask).toHaveTextContent("Copy it on this page, or save it and confirm the save there, first.");
+      await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
+      expect(router.state.location.pathname).toBe("/lan-ca");
+    };
+    await leave();
+    // Saved, not confirmed: the download may have been cancelled.
     await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(saved).toHaveLength(1);
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    expect(within(root).getByTestId("lanca-confirm-save")).toHaveTextContent(/the download can be cancelled/);
+    await leave();
+    // Confirmed: kept.
+    await user.click(within(root).getByRole("button", { name: "I saved the file" }));
+    expect(root).toHaveTextContent(/You have the root: install it/);
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Edges" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -305,6 +320,8 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(saved).toHaveLength(1);
     expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
     expect(root).not.toHaveTextContent(/You have the root/);
+    // Its save can't be confirmed: it isn't the root.
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Edges" }));
     const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
     expect(ask).toHaveTextContent("The certificate this page fetched isn't that root: stay, and fetch it again on this page.");
@@ -319,7 +336,13 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(within(root).queryByRole("alert")).toBeNull();
     expect(within(root).queryByText("Copied.")).toBeNull();
     expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(2);
+    // The save asked for the certificate fetched before isn't this one's: nothing to confirm yet.
+    expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
     await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(saved).toHaveLength(2);
+    expect(await saved[1]!.blob.text()).toBe(PEM);
+    await user.click(within(root).getByRole("button", { name: "I saved the file" }));
     expect(root).toHaveTextContent(/You have the root: install it/);
     await user.click(screen.getByRole("link", { name: "Edges" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
@@ -374,7 +397,12 @@ describe("the new root, fetched and held when the change is made", () => {
     await refetchedTo(PEM, "Its fingerprint is the one core reported.");
     await act(async () => writes.shift()!(true));
     expect(within(root).queryByText("Copied.")).toBeNull();
-    expect(root).toHaveTextContent("Leaving this page asks first until the root is saved or copied.");
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
+    // A Copy of this certificate the browser refuses: said, and nothing is kept.
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    await act(async () => writes.shift()!(false));
+    expect(await within(root).findByText("The browser did not allow copying: save the file instead.", undefined, T)).toBeInTheDocument();
+    expect(root).toHaveTextContent("Leaving this page asks first until the root is copied, or saved and the save confirmed.");
     // A second Copy makes the first one's answer obsolete too.
     await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
     await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
@@ -400,6 +428,7 @@ describe("the new root, fetched and held when the change is made", () => {
       expect(within(root).queryByRole("button", { name: "Fetch it again" })).toBeNull();
       await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
       expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
+      expect(within(root).queryByRole("button", { name: "I saved the file" })).toBeNull();
       await user.click(screen.getByRole("link", { name: "Edges" }));
       const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
       expect(ask).toHaveTextContent("This page can't check the certificate it holds against that root: compare its fingerprint when you install it.");
@@ -412,11 +441,14 @@ describe("the new root, fetched and held when the change is made", () => {
 
   it("with certificate files, the root is offered for the devices and leaving asks nothing", async () => {
     const user = userEvent.setup();
+    captureDownloads();
     rotatingCore({ web: { tls: "file", cert_file: "/etc/picket/web.crt", key_file: "/etc/picket/web.key" } });
     const { router } = renderApp("/lan-ca");
     await rotate(user);
     const done = await screen.findByTestId("lanca-rotated", undefined, T);
-    await within(done).findByRole("button", { name: /Save the new root/ }, T);
+    await user.click(await within(done).findByRole("button", { name: /Save the new root/ }, T));
+    // This browser doesn't need the root to reach core: there is no save to confirm.
+    expect(within(done).queryByRole("button", { name: "I saved the file" })).toBeNull();
     expect(done).not.toHaveTextContent(/on this browser now/);
     expect(within(done).queryByRole("list", { name: "Ways back in after the change" })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Edges" }));

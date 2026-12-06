@@ -374,12 +374,15 @@ type Held = { state: "fetching" } | { state: "held"; pem: string; computed: stri
  * A root that replaced the one this page opened with: its certificate is fetched at once, over
  * the connection the page still has, and kept in memory to save or copy, because with `web.tls`
  * managed core's web certificate already comes from this root and a new connection (a download
- * link, another part of the UI) may fail. Leaving asks first until it is saved or copied, and only
- * a certificate whose fingerprint is the one core reported counts: one that differs (the root may
- * have changed again) or can't be checked here leaves the question in place, and a mismatch offers
- * a new fetch. What Save and Copy give is the certificate checked, byte for byte; an answer with
- * more than one certificate is not taken. Copy's result is shown for the certificate it copied
- * only, and is dropped when another fetch or Copy began before it finished.
+ * link, another part of the UI) may fail. Leaving asks first until the root is kept: copied (the
+ * clipboard took it), or saved and the save confirmed here (a download can be cancelled, and the
+ * page can't see it), each for the certificate held then. Only a certificate whose fingerprint is
+ * the one core reported counts: one that differs (the root may have changed again) or can't be
+ * checked here leaves the question in place, and a mismatch offers a new fetch, after which what
+ * was saved or copied before counts for nothing. What Save and Copy give is the certificate
+ * checked, byte for byte; an answer with more than one certificate is not taken. Copy's result is
+ * shown for the certificate it copied only, until the next Copy or fetch, and is dropped when one
+ * of those began before it finished.
  */
 function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
   const [held, setHeld] = React.useState<Held>({ state: "fetching" });
@@ -389,6 +392,8 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
   const [copy, setCopy] = React.useState<{ of: Held; ok: boolean } | null>(null);
   /** Counts Copy's and fetch's starts: a Copy that finishes after a later one began is not taken. */
   const actions = React.useRef(0);
+  /** The certificate a Save was asked for: kept once the save is confirmed, while it is still held. */
+  const [saved, setSaved] = React.useState<Held | null>(null);
   const affected = browserEffect(web).affected;
   React.useEffect(() => {
     const state = { live: true };
@@ -416,9 +421,12 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
   const isRoot = (h: Held) => h.state === "held" && h.computed === ca.fingerprint;
   const verified = isRoot(held);
   const copied = copy?.of === held ? copy : null;
+  /** A verified certificate whose save waits to be confirmed (only this browser needs it kept). */
+  const confirmSave = affected && !kept && verified && saved === held;
   const refetch = () => {
     actions.current += 1;
     setCopy(null);
+    setSaved(null);
     setHeld({ state: "fetching" });
     setAttempt((n) => n + 1);
   };
@@ -466,7 +474,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   size="sm"
                   onClick={() => {
                     saveBlob(new Blob([held.pem], { type: "application/x-pem-file" }), "picket-lan-ca.pem");
-                    if (verified) setKept(true);
+                    setSaved(held);
                   }}
                 >
                   <DownloadIcon /> Save the new root (PEM)
@@ -478,6 +486,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   onClick={() => {
                     const of = held;
                     const action = ++actions.current;
+                    setCopy(null);
                     void copyText(of.pem).then((ok) => {
                       if (actions.current !== action) return;
                       setCopy({ of, ok });
@@ -491,12 +500,27 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   {copied ? (copied.ok ? "Copied." : "The browser did not allow copying: save the file instead.") : ""}
                 </span>
               </div>
+              {confirmSave && (
+                <div className="flex flex-wrap items-center gap-2" data-testid="lanca-confirm-save">
+                  <span className="text-small">The browser may have asked where to save picket-lan-ca.pem, and the download can be cancelled. Once the file is saved, say so:</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (saved === held && isRoot(held)) setKept(true);
+                    }}
+                  >
+                    I saved the file
+                  </Button>
+                </div>
+              )}
               {affected && (
                 <p className="text-small">
                   {kept
                     ? "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page."
                     : verified
-                      ? "Leaving this page asks first until the root is saved or copied."
+                      ? "Leaving this page asks first until the root is copied, or saved and the save confirmed."
                       : "Leaving this page keeps asking: the certificate held isn't known to be the root core reported."}
                 </p>
               )}
@@ -535,7 +559,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
             <AlertDialogDescription>
               Core&apos;s web certificate comes from the new root now, so this browser may not open Picket again until it trusts that root.{" "}
               {verified
-                ? "Save or copy it on this page first."
+                ? "Copy it on this page, or save it and confirm the save there, first."
                 : mismatch
                   ? "The certificate this page fetched isn't that root: stay, and fetch it again on this page."
                   : held.state === "held"

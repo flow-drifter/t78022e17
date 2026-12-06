@@ -2676,6 +2676,50 @@ async fn a_certificate_is_released_only_on_the_registration_core_db_has_committe
     assert_eq!(v["error"]["message"], "this key is no longer registered");
 }
 
+#[tokio::test(start_paused = true)]
+async fn csr_allowances_stay_bounded_through_key_changes_and_edge_churn() {
+    // README §2 Bounded (#132): an edge has one CSR window, for the key it counts. Key changes
+    // replace it rather than add one, each key with a whole allowance of its own; ended windows
+    // are dropped once a window, not on each admission, over quota or not.
+    use picket_core::edge_api::api::{CSR_PER_WINDOW, CSR_WINDOW, CsrLimiter};
+    let l = CsrLimiter::default();
+    let per = CSR_PER_WINDOW;
+    let key = |i: usize| format!("SHA256:{i:064x}");
+    for i in 0..1000 {
+        for _ in 0..per {
+            assert!(l.admit("edge-a", &key(i)));
+        }
+        assert!(!l.admit("edge-a", &key(i)), "key {i}'s allowance is spent");
+        assert_eq!(l.remaining("edge-a", &key(i)), 0);
+        assert_eq!(l.remaining("edge-a", &key(i + 1)), per, "its replacement's is whole");
+    }
+    assert_eq!(l.held(), (1, 1), "one window, and one pass, for a thousand keys");
+
+    // More edges than the old pass-on-every-admission threshold (4096), each over quota after.
+    for i in 0..5000 {
+        assert!(l.admit(&format!("edge-{i}"), &key(i)));
+    }
+    let admitted = (0..3 * per)
+        .filter(|_| l.admit("edge-0", &key(0)))
+        .count();
+    assert_eq!(admitted, per as usize - 1);
+    assert!(!l.admit("edge-0", &key(0)));
+    assert_eq!(l.held(), (5001, 1), "no pass within the window");
+    tokio::time::advance(CSR_WINDOW / 2).await;
+    assert!(l.admit("edge-new", &key(1)));
+    assert_eq!(l.held(), (5002, 1));
+
+    // A window later, one admission drops every ended window, once.
+    tokio::time::advance(CSR_WINDOW / 2).await;
+    assert!(l.admit("edge-0", &key(0)), "a new window");
+    assert_eq!(l.held(), (2, 2), "edge-new's window and edge-0's new one");
+    for i in 1..100 {
+        assert!(l.admit(&format!("edge-{i}"), &key(i)));
+    }
+    assert_eq!(l.held(), (101, 2));
+    assert_eq!(l.remaining("edge-0", &key(0)), per - 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hellos_from_a_replaced_key_spend_none_of_the_edges_tokens() {
     // README §2 Bounded, api.md §1 (CC6): an edge's hello tokens are taken only by hellos from
