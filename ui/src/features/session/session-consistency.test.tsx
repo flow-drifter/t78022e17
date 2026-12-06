@@ -7,10 +7,12 @@ import userEvent from "@testing-library/user-event";
 import { mockApi, mutations, reply, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { FakeWebSocket } from "@/test/setup";
-import { noteSessionView, session } from "@/api/session";
+import { session } from "@/api/session";
 import { qk } from "@/api/queries";
 import fixtures from "@/test/fixtures/core.json";
 import { formatTime } from "@/lib/format";
+import { sessionCheck } from "@/api/events";
+import { passwordChange } from "@/features/settings/password";
 
 /**
  * A read of the attention summary (sent first) and a read of the session (sent after it), both
@@ -198,11 +200,10 @@ it("ignores a session view returned to a retired event socket", async () => {
   await screen.findByRole("button", { name: "Sign out" }, T);
   act(() => socket().onclose?.({ code: 4401 }));
   await waitFor(() => expect(gets(calls, "/session").some((call) => call.query.has("activity"))).toBe(true), T);
+  expect(session.view()).toEqual(SESSION);
   unmount();
-  noteSessionView({ ...SESSION, created_at: "2026-11-25T01:00:00.000000Z" });
-  const replacement = session.generation();
-  await act(async () => { finish(SESSION); });
-  expect(session.generation()).toBe(replacement);
+  await act(async () => { finish({ ...SESSION, created_at: "2026-11-25T01:00:00.000000Z" }); });
+  expect(session.view()).toEqual(SESSION);
 });
 
 describe("sign-out", () => {
@@ -622,7 +623,7 @@ describe("one replacement, seen once", () => {
     expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 
-  it("a fresh sign-out queued behind a password change made here keeps its warning about the new session when the first read of it lands", async () => {
+  it("a fresh sign-out queued behind a password change: its warning can't be tied to a session once the first read after the change lands, so it is retired; a new Sign out goes", async () => {
     const user = userEvent.setup();
     const jar = { cookie: "A" as "A" | "B" };
     let changed!: () => void;
@@ -657,12 +658,13 @@ describe("one replacement, seen once", () => {
     // The sign-out goes with B, and core doesn't confirm it.
     expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("Sign-out not confirmed");
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session"]);
-    // The page's first read of B lands: the session the warning is about, not another replacement.
+    // The page's first read after the change lands. Which cookie that DELETE carried can't be told
+    // (another tab could have replaced it in between): no Try again is offered for it.
     await waitFor(() => expect(gets(calls, "/session").length).toBeGreaterThan(1), T);
     await act(async () => readOfB.answer(SESSION_B));
-    await new Promise((r) => setTimeout(r, 300));
-    expect(unconfirmed()).not.toBeNull();
-    await user.click(within(unconfirmed()!).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(unconfirmed()).toBeNull(), T);
+    // Signing out again goes with the cookie the page knows now.
+    await user.click(screen.getByRole("button", { name: "Sign out" }));
     expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
     expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session", "DELETE /session"]);
     deletes = [];
@@ -748,21 +750,25 @@ describe("an unclear 401 is checked with core", () => {
     const check = later();
     const forA = later();
     const forB = later();
+    const laterCheck = later();
     let identityReads = 0;
     let attentionHeld = false;
     let attentionReads = 0;
     let checksSent = 0;
-    let bEnded = false;
     const NOTHING = { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: 0, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" };
     const { calls } = mockApi([
       {
         method: "GET",
         path: "/session",
         refuses: true,
-        // The socket's check is answered late; later checks say what core holds then.
-        body: (c: Call) => (c.query.get("activity") === "false" ? (checksSent++ === 0 ? check.promise : bEnded ? expired() : SESSION_B) : jar.cookie === "A" ? SESSION : SESSION_B),
+        body: (c: Call) => {
+          if (c.query.get("activity") !== "false") return jar.cookie === "A" ? SESSION : SESSION_B;
+          checksSent++;
+          if (checksSent === 1) return check.promise;
+          return checksSent === 2 ? SESSION_B : laterCheck.promise;
+        },
       },
-      // Core's identity is read first, with A; the attention summary is read again after the check went out, with B.
+      // Core's identity is read with A. The attention request goes out after both checks of B settle.
       { method: "GET", path: "/identity", refuses: true, body: () => (identityReads++ === 0 ? forA.promise : IDENTITY) },
       { method: "GET", path: "/attention", refuses: true, body: () => (attentionHeld && attentionReads++ === 0 ? forB.promise : NOTHING) },
     ]);
@@ -773,18 +779,19 @@ describe("an unclear 401 is checked with core", () => {
     jar.cookie = "B";
     act(() => socket().onclose?.({ code: 4401 }));
     await waitFor(() => expect(checks(calls)).toHaveLength(1), T);
-    attentionHeld = true;
-    act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
-    await waitFor(() => expect(attentionReads).toBe(1), T);
     // The check shows B; then A's late 401 is older news, checked again with core (B).
     await act(async () => check.answer(SESSION_B));
     await act(async () => forA.answer(expired()));
-    await new Promise((r) => setTimeout(r, 300));
+    await waitFor(() => expect(checks(calls)).toHaveLength(2), T);
+    await act(async () => session.idle());
     expect(signInDialog()).toBeNull();
-    // B ends; its own 401 is about the session held now.
-    bEnded = true;
+    // Send B's request only after the recheck. Any subsequent check stays unanswered.
+    attentionHeld = true;
+    act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
+    await waitFor(() => expect(attentionReads).toBe(1), T);
     await act(async () => forB.answer(expired()));
     expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    await act(async () => laterCheck.answer(SESSION_B));
   });
 
   it.each([
@@ -1481,6 +1488,135 @@ describe("a page that isn't a session view, answering a read of the session", ()
     expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
     expect(document.querySelector("main")?.closest("[inert]")).not.toBeNull();
     expect(gets(r.calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(1);
+  });
+});
+
+describe("answers that don't come", () => {
+  it("a session check that stalls after an abnormal close counts as no answer once its deadline passes: the socket reconnects", async () => {
+    const before = sessionCheck.timeoutMs;
+    sessionCheck.timeoutMs = 300;
+    try {
+      mockApi([{ method: "GET", path: "/session", refuses: true, body: (c: Call) => (c.query.get("activity") === "false" ? new Promise(() => undefined) : SESSION) }]);
+      renderApp("/system");
+      await screen.findByRole("button", { name: "Sign out" }, T);
+      act(() => socket().open());
+      const opened = FakeWebSocket.instances.length;
+      act(() => socket().onclose?.({ code: 1006 }));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(opened + 1), T);
+      expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    } finally {
+      sessionCheck.timeoutMs = before;
+    }
+  });
+
+  it("a password change whose answer stalls: its outcome is unknown at the deadline, the sign-out queued behind it goes, and a late answer claims nothing", async () => {
+    const user = userEvent.setup();
+    const before = passwordChange.timeoutMs;
+    passwordChange.timeoutMs = 300;
+    let lateAnswer!: () => void;
+    try {
+      const { calls } = mockApi([
+        { method: "POST", path: "/account/password", refuses: true, body: () => new Promise((resolve) => (lateAnswer = () => resolve(reply(204, undefined)))) },
+        { method: "DELETE", path: "/session", refuses: true, body: () => reply(204, undefined) },
+      ]);
+      renderApp("/settings?tab=password");
+      const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+      await user.type(within(form).getByLabelText("Current password"), "the old password");
+      await user.type(within(form).getByLabelText("New password"), "a new long password");
+      await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+      await user.click(within(form).getByRole("button", { name: "Change password" }));
+      await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+      await user.click(screen.getByRole("button", { name: "Sign out" }));
+      // Held behind the change until its deadline; then it goes.
+      expect(mutations(calls)).toHaveLength(1);
+      expect(await within(form).findByText(/may or may not have changed/, undefined, T)).toBeInTheDocument();
+      expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+      expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session"]);
+      await act(async () => lateAnswer());
+      await new Promise((r) => setTimeout(r, 200));
+      expect(screen.queryByText(/Password changed\./)).toBeNull();
+    } finally {
+      passwordChange.timeoutMs = before;
+    }
+  });
+
+  it.each([
+    ["the check finds the session ended: the page asks to sign in", expired, true],
+    ["the check finds a session: the page stays, showing it", () => ({ ...SESSION, created_at: "2026-11-24T05:00:00.000000Z" }), false],
+  ])("a password change whose answer stalls, with nothing queued: core is checked; %s", async (_, check, out) => {
+    const user = userEvent.setup();
+    const before = passwordChange.timeoutMs;
+    passwordChange.timeoutMs = 300;
+    let calls: Call[] = [];
+    try {
+      ({ calls } = mockApi([
+        // Once the change was sent, core answers every read of the session as the check does.
+        { method: "GET", path: "/session", refuses: true, body: (c: Call) => (c.query.get("activity") === "false" || mutations(calls).length > 0 ? check() : SESSION) },
+        { method: "POST", path: "/account/password", refuses: true, body: () => new Promise(() => undefined) },
+      ]));
+      renderApp("/settings?tab=password");
+      const form = await screen.findByRole("form", { name: "Change the administrator password" }, T);
+      await user.type(within(form).getByLabelText("Current password"), "the old password");
+      await user.type(within(form).getByLabelText("New password"), "a new long password");
+      await user.type(within(form).getByLabelText("Repeat the new password"), "a new long password");
+      await user.click(within(form).getByRole("button", { name: "Change password" }));
+      expect(await within(form).findByText(/may or may not have changed/, undefined, T)).toBeInTheDocument();
+      await waitFor(() => expect(gets(calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
+      if (out) expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+      else {
+        await new Promise((r) => setTimeout(r, 300));
+        expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+        expect(session.view()).toEqual(expect.objectContaining({ created_at: "2026-11-24T05:00:00.000000Z" }));
+      }
+    } finally {
+      passwordChange.timeoutMs = before;
+    }
+  });
+});
+
+describe("the lock's check and a sign-in attempt", () => {
+  it("the check answers 401 while a sign-in is out; the sign-in fails: the check goes again, finds B, and the page is signed in", async () => {
+    const user = userEvent.setup();
+    const B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+    let refuseSignIn: (() => void) | null = null;
+    let answerCheck: (() => void) | null = null;
+    let checksSent = 0;
+    const wrongPassword = () => reply(401, { error: { code: "invalid_credentials", message: "wrong user or password" } });
+    const signIn = { method: "POST", path: "/session", refuses: true, body: () => new Promise((resolve) => (refuseSignIn = () => resolve(wrongPassword()))) };
+    const check = () => (checksSent++ === 0 ? new Promise((resolve) => (answerCheck = () => resolve(expired()))) : B);
+    const r = await twoReads(B, [signIn], false, check);
+    await act(async () => r.answerAttention());
+    const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+    // A read sent before the 401 arrived shows B: the lock's check goes out, and is held.
+    await act(async () => r.answerSession());
+    await waitFor(() => expect(answerCheck).not.toBeNull(), T);
+    await user.type(within(dialog).getByLabelText("Admin password"), "a guess");
+    await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(refuseSignIn).not.toBeNull(), T);
+    await act(async () => answerCheck!());
+    await act(async () => refuseSignIn!());
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("That password was not accepted.");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
+    expect(checksSent).toBe(2);
+  });
+});
+
+describe("Try again with the session known", () => {
+  it.each([
+    ["400", () => reply(400, { error: { code: "bad_request", message: "the request could not be read" } })],
+    ["503", () => reply(503, { error: { code: "starting", message: "core is starting" } })],
+  ])("after a %s, Try again sends a DELETE with the same session, and signs out", async (_, failure) => {
+    const user = userEvent.setup();
+    let deletes: (() => unknown)[] = [failure, () => reply(204, undefined)];
+    const { calls } = mockApi([{ method: "DELETE", path: "/session", refuses: true, body: () => deletes.shift()!() }]);
+    renderApp("/system");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    const note = await screen.findByRole("alert", undefined, T);
+    expect(note).toHaveTextContent("Sign-out not confirmed");
+    await user.click(within(note.closest("[data-slot=sign-out-unconfirmed]") as HTMLElement).getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /session", "DELETE /session"]);
+    deletes = [];
   });
 });
 

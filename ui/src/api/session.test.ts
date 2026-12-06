@@ -4,7 +4,7 @@
 // handling (a `session_expired` sets no cookie) is core's tests/sessions.rs. Core's answer to the
 // page's own check of its session (`confirm`, an idle-neutral `GET session`) is modelled by `core`.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { noteSessionView, noteUnauthenticated, session, SKIPPED, type Confirmation } from "./session";
+import { noteSessionView, noteUnauthenticated, OutcomeUnknown, session, SKIPPED, withDeadline, type Confirmation } from "./session";
 
 const A = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "x", idle_timeout_s: 3600 };
 const B = { ...A, created_at: "2026-11-24T02:30:00.000000Z" };
@@ -890,5 +890,185 @@ describe("telling listeners and waiting for idle", () => {
     await waiting;
     expect(idleDone).toBe(true);
     expect(session.get()).toBe("ok");
+  });
+});
+
+describe("a check's decision and what happens around it", () => {
+  /** A held; a read sent; a decisive 401 arrived: the page is out. Returns the read's mark. */
+  function locked() {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    expect(session.get()).toBe("expired");
+    return before;
+  }
+  const ticks = async (n: number) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+
+  it.each(Array.from({ length: 12 }, (_, k) => k))(
+    "a view sent before the 401 arrived, landing %i microtasks after a run's cookie change settled, still gets the lock's check",
+    async (k) => {
+      core = () => ({ view: B });
+      const before = locked();
+      const change = renewal();
+      // A run waits for the change to settle, with nothing to decide yet.
+      const run = session.confirm();
+      change.fail();
+      await ticks(k);
+      noteSessionView(B, before);
+      await run;
+      await idle();
+      expect(checks).toBe(1);
+      expect(session.get()).toBe("ok");
+    },
+  );
+
+  it.each([
+    ["its owner retired", () => session.setConfirmer(null)],
+    ["the session reset", () => session.reset()],
+    ["a sign-out made here", () => session.set("signed_out")],
+    ["a newer 401 (the lock wants no check)", () => noteUnauthenticated("session_expired", session.mark())],
+  ])("a run waiting its turn sends nothing once %s", async (_, happen) => {
+    vi.useFakeTimers();
+    try {
+      await session.confirm();
+      const sent = checks;
+      const waiting = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      happen();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await waiting;
+      expect(checks).toBe(sent);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a run whose turn comes while a cookie change was queued meanwhile waits for it, then sends once", async () => {
+    vi.useFakeTimers();
+    try {
+      await session.confirm();
+      const waiting = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      const change = renewal();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(checks).toBe(1);
+      change.ok();
+      await change.done;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await waiting;
+      expect(checks).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the lock's check answered 401 while a sign-in was out is kept: once the sign-in fails, it goes again", async () => {
+    let answer!: (c: Confirmation) => void;
+    const answers: Confirmation[] = [];
+    session.setConfirmer(() => {
+      checks++;
+      return answers.length ? Promise.resolve(answers.shift()!) : new Promise<Confirmation>((resolve) => (answer = resolve));
+    });
+    const before = locked();
+    noteSessionView(B, before);
+    await vi.waitFor(() => expect(checks).toBe(1));
+    // A sign-in goes out; the check's 401 comes while it is out: unclear.
+    const signIn = renewal();
+    answers.push({ view: B });
+    answer({ ended: "session_expired" });
+    await ticks(5);
+    expect(session.get()).toBe("expired");
+    signIn.fail();
+    await signIn.done;
+    await idle();
+    expect(checks).toBe(2);
+    expect(session.get()).toBe("ok");
+  });
+
+  it("the lock's check whose owner detaches before it is answered goes again with the owner now current", async () => {
+    session.setConfirmer(() => (checks++, Promise.resolve({ view: B })));
+    let answerNewer!: (c: Confirmation) => void;
+    const detachNewer = session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answerNewer = resolve)));
+    const before = locked();
+    const sent = checks;
+    noteSessionView(B, before);
+    await vi.waitFor(() => expect(answerNewer).toBeDefined());
+    detachNewer();
+    answerNewer({ ended: "session_expired" });
+    await idle();
+    expect(checks).toBe(sent + 1);
+    expect(session.get()).toBe("ok");
+  });
+
+  it("…but not once a fresh read already freed the page", async () => {
+    session.setConfirmer(() => (checks++, Promise.resolve({ view: B })));
+    let answerNewer!: (c: Confirmation) => void;
+    const detachNewer = session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answerNewer = resolve)));
+    const before = locked();
+    const sent = checks;
+    noteSessionView(B, before);
+    await vi.waitFor(() => expect(answerNewer).toBeDefined());
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+    detachNewer();
+    await idle();
+    expect(checks).toBe(sent);
+  });
+});
+
+describe("a sign-out's Try again after a cookie change made here", () => {
+  it("can't be tied to a session when sent before the first view since the change: retired, whichever session that view shows", async () => {
+    for (const shows of [A, B]) {
+      session.reset();
+      noteSessionView(A, session.mark());
+      await session.changeCookie(() => Promise.resolve());
+      const deleteSent = session.mark();
+      noteSessionView(shows, session.mark());
+      expect(session.isCurrent(deleteSent)).toBe(false);
+    }
+  });
+
+  it("is tied once a view since the change came before it, and retired by another tab's replacement after", async () => {
+    noteSessionView(A, session.mark());
+    await session.changeCookie(() => Promise.resolve());
+    noteSessionView(B, session.mark());
+    const deleteSent = session.mark();
+    expect(session.isCurrent(deleteSent)).toBe(true);
+    noteSessionView({ ...B, created_at: "2026-11-24T04:00:00.000000Z" }, session.mark());
+    expect(session.isCurrent(deleteSent)).toBe(false);
+  });
+});
+
+describe("deadlines", () => {
+  it("a whole answer that doesn't come in time is the deadline's error; a late one is ignored", async () => {
+    vi.useFakeTimers();
+    try {
+      let late!: (v: string) => void;
+      let aborted = false;
+      const waited = withDeadline(new Promise<string>((resolve) => (late = resolve)), 1000, () => new Error("too late"), () => (aborted = true));
+      const caught = waited.catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(caught).resolves.toBe("too late");
+      expect(aborted).toBe(true);
+      late("answer");
+      await expect(caught).resolves.toBe("too late");
+      await expect(withDeadline(Promise.resolve("in time"), 1000, () => new Error("x"))).resolves.toBe("in time");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a cookie change whose outcome is unknown releases the queue, sets aside what was known and asks core", async () => {
+    noteSessionView(A, session.mark());
+    const before = session.mark();
+    const unknown = session.changeCookie(() => Promise.reject(new OutcomeUnknown("no answer in time")));
+    const next = session.changeCookie(() => Promise.resolve("sent"));
+    await expect(unknown).rejects.toBeInstanceOf(OutcomeUnknown);
+    await expect(next).resolves.toBe("sent");
+    expect(session.isCurrent(before)).toBe(false);
+    await idle();
+    expect(checks).toBeGreaterThanOrEqual(1);
   });
 });

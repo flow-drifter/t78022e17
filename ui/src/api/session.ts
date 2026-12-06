@@ -123,6 +123,8 @@ function resumeNewest() {
   const top = registrations.at(-1) ?? null;
   ownerFor = top;
   replaceOwner(top ? newOwner(top) : null);
+  // A lock check still wanted goes with the new owner.
+  if (top && lockCheckWanted && lockedThrough !== null) void session.confirm();
 }
 
 function retire(o: Owner) {
@@ -238,11 +240,22 @@ const RETIRED: unique symbol = Symbol("retired");
  */
 let lockedThrough: number | null = null;
 /**
- * A readable view from a request sent before the lock's 401 arrived came in (another tab may have
- * replaced the cookie): one check of the session, sent after it arrived, is wanted to decide. Set
- * only by such views, cleared when a check goes out: no check asks for another.
+ * One check of the session, sent after the lock's 401 arrived, is wanted to decide whether the page
+ * stays signed out. Set by a readable view from a request sent before that 401 arrived (another tab
+ * may have replaced the cookie); kept while the lock stands by a lock check that couldn't decide (a
+ * cookie change made here was out when it was answered, or its owner was retired before it was:
+ * the next owner sends it); cleared when a check goes out, and when the lock goes. A decisive 401,
+ * or a check that got no readable answer, asks for none.
  */
 let lockCheckWanted = false;
+
+/**
+ * Set by a cookie change made here, until a view of the session is recorded: what the browser's
+ * cookie is was unknown in between (another tab may have replaced it), so the first view recorded
+ * is where the cookie the page knows is carried from (`cookieFrom`). A sign-out sent in between
+ * can't be tied to a session, and its Try again is retired rather than sent with another cookie.
+ */
+let identityUnknown = false;
 
 function notify() {
   version++;
@@ -297,6 +310,65 @@ function viewWhileLocked(sentAt: number) {
   void session.confirm();
 }
 
+/**
+ * Sends a cookie change. No answer in time to one that may have been made (`OutcomeUnknown`): the
+ * cookie may be another now, so what was known of the one before is set aside and core is asked;
+ * the change still fails, and the queue goes on.
+ */
+async function sendChange<T>(send: () => Promise<T>, started: number): Promise<T> {
+  try {
+    return await send();
+  } catch (e) {
+    if (e instanceof OutcomeUnknown && started === lifetime) {
+      cookieReplacedHere();
+      void session.confirm();
+    }
+    throw e;
+  }
+}
+
+/** A cookie change made here (or one that may have been made): requests sent from now on carry it, and which session it names is unknown until a view says. */
+function cookieReplacedHere() {
+  newCookie(seq + 1);
+  localFrom = seq + 1;
+  identityUnknown = true;
+}
+
+/**
+ * A cookie change whose answer didn't come in time (`withDeadline`): core may or may not have made
+ * it. The page claims neither; it sets aside what it knew of the cookie before and asks core.
+ */
+export class OutcomeUnknown extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OutcomeUnknown";
+  }
+}
+
+/**
+ * `p`'s outcome, or `onLate()` thrown if it doesn't settle within `ms` (the whole answer: a body that
+ * stalls after the headers counts). A late outcome is ignored; `abort` (if given) is called on the
+ * deadline so the request stops.
+ */
+export function withDeadline<T>(p: Promise<T>, ms: number, onLate: () => Error, abort?: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      abort?.();
+      reject(onLate());
+    }, ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e: unknown) => {
+        clearTimeout(timer);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      },
+    );
+  });
+}
+
 /** The cookie held now is another, carried from request `from` on: what was known of the one before is over. */
 function newCookie(from: number) {
   cookieFrom = Math.max(cookieFrom, from);
@@ -319,24 +391,54 @@ function settle() {
 export const SKIPPED: unique symbol = Symbol("skipped");
 
 /**
- * Waits for an owner's next check to be due: its paced turn, then no cookie change out. "stale"
- * when its owner was retired or the session reset first (each wait ends at once then, and
- * unsubscribes as it ends); "idle" when nothing is left to decide (signed out, and no lock wants
- * its check); "send" otherwise.
+ * Waits for an owner's next check to be due: its paced turn, then no cookie change out (each wait
+ * ends at once if the owner is retired, and unsubscribes as it ends). It decides nothing: the run
+ * looks at the owner, the cookie changes and the lock on the same continuation as it sends or ends,
+ * so nothing that happens meanwhile (a demand for the lock's check, a retirement) is missed.
  */
-async function turnOf(mine: Owner, stale: () => boolean): Promise<"send" | "stale" | "idle"> {
+async function waitForTurn(mine: Owner): Promise<void> {
   await paced(mine);
-  if (stale() || (await settledUnlessRetired(mine)) || stale()) return "stale";
-  return state !== "ok" && !lockCheckWanted ? "idle" : "send";
+  await settledUnlessRetired(mine);
 }
 
 /** Sends one check for `mine`: it covers every ask so far, and one that comes after it is sent needs another round. */
-async function sendCheck(mine: Owner): Promise<{ mark: SessionMark; answer: Confirmation | typeof RETIRED }> {
+async function sendCheck(mine: Owner): Promise<{ mark: SessionMark; answer: Confirmation | typeof RETIRED; forLock: boolean }> {
+  const forLock = lockCheckWanted;
   confirmAgain = false;
   lockCheckWanted = false;
   const mark = session.mark();
   const asked = (async () => mine.ask())().catch((): Confirmation => null);
-  return { mark, answer: await unlessRetired(mine, asked) };
+  return { mark, answer: await unlessRetired(mine, asked), forLock };
+}
+
+/** Whether the page is still held signed out by a 401 (not by a sign-out made here, nor freed since). */
+const stillLocked = () => lockedThrough !== null && state !== "ok";
+
+/**
+ * What a run does once its turn came: end (its owner retired or the session reset), wait again (a
+ * cookie change was queued meanwhile), stop (signed out, and the lock wants no check), or send.
+ */
+function stepNow(stale: () => boolean): "stale" | "wait" | "idle" | "send" {
+  if (stale()) return "stale";
+  if (changing > 0) return "wait";
+  return state !== "ok" && !lockCheckWanted ? "idle" : "send";
+}
+
+/** A check whose owner was retired (or session reset) before its answer: hands the lock's check over if that was it. */
+function retiredAnswer(forLock: boolean, started: number): Confirmed {
+  if (forLock && started === lifetime) handOverLockCheck();
+  return "unknown";
+}
+
+/**
+ * The lock's check went out under an owner retired before it was answered: while the lock stands,
+ * the check is still wanted, and the owner now current sends it (a run of its own: the retired
+ * run's ticket can't take it).
+ */
+function handOverLockCheck() {
+  if (!stillLocked()) return;
+  lockCheckWanted = true;
+  void session.confirm();
 }
 
 /** Acts on the answer to a check of a current owner, sent with `mark`, and says how it came out. */
@@ -348,8 +450,10 @@ function judge(mine: Owner, mark: SessionMark, answer: Confirmation): Confirmed 
       apply(answer.ended);
       return "ended";
     }
-    // A change made meanwhile: what it ended is unclear; ask again after it.
+    // A change made meanwhile: what it ended is unclear; ask again after it. While a 401 holds the
+    // page out, that is the lock's check, still wanted once the change settled.
     confirmAgain = askedAgain() || mark.seq >= cookieFrom;
+    if (stillLocked()) lockCheckWanted = true;
     return "unknown";
   }
   if (!noteSessionView(answer.view, mark)) return "unknown";
@@ -420,11 +524,10 @@ export const session = {
     const run = queue.then(async () => {
       try {
         if (started !== lifetime || (when && !when())) return SKIPPED;
-        const out = await send();
+        const out = await sendChange(send, started);
         if (started !== lifetime) return SKIPPED;
         // Requests sent from now on carry the new cookie; what was known of 401s before is moot.
-        newCookie(seq + 1);
-        localFrom = seq + 1;
+        cookieReplacedHere();
         changed?.(out);
         return out;
       } finally {
@@ -509,11 +612,14 @@ export const session = {
       let outcome: Confirmed = "unknown";
       try {
         for (;;) {
-          const turn = await turnOf(mine, stale);
-          if (turn !== "send") return finish(turn === "stale" ? "unknown" : outcome);
-          const { mark, answer } = await sendCheck(mine);
+          await waitForTurn(mine);
+          // Decided here, on the continuation that sends or ends: nothing in between is missed.
+          const step = stepNow(stale);
+          if (step === "wait") continue;
+          if (step !== "send") return finish(step === "stale" ? "unknown" : outcome);
+          const { mark, answer, forLock } = await sendCheck(mine);
           // A retired owner's answer changes nothing, its pacing included.
-          if (answer === RETIRED || stale()) return finish("unknown");
+          if (answer === RETIRED || stale()) return finish(retiredAnswer(forLock, started));
           outcome = judge(mine, mark, answer);
           if (!askedAgain()) return finish(outcome);
         }
@@ -556,6 +662,7 @@ export const session = {
     resumeNewest();
     lockedThrough = null;
     lockCheckWanted = false;
+    identityUnknown = false;
     confirming = null;
     confirmingFor = null;
     confirmingTicket = null;
@@ -602,6 +709,15 @@ export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   if (!isSessionView(view)) return false;
   if (sentAt >= currentSeq) {
     if (current !== null && !sameSession(current, view)) newCookie(sentAt);
+    else if (identityUnknown) {
+      // The first view since a cookie change here: the cookie the page knows is carried from this
+      // request on; nothing sent before it can be tied to it (a sign-out's Try again, say).
+      identityUnknown = false;
+      if (sentAt > cookieFrom) {
+        cookieFrom = sentAt;
+        notify();
+      }
+    }
     current = view;
     currentSeq = sentAt;
   }

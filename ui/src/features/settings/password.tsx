@@ -6,7 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { qk, useSession, useSessionDetails } from "@/api/queries";
-import { session as sessionState } from "@/api/session";
+import { OutcomeUnknown, session as sessionState, withDeadline } from "@/api/session";
 import { Field } from "@/components/patterns/field";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Facts, Panel } from "@/components/patterns/page";
@@ -19,8 +19,15 @@ import { formatSeconds, formatTime } from "@/lib/format";
 const MIN_LENGTH = 12;
 const MAX_BYTES = 1024;
 
+/** How long a password change waits for core's whole answer before its outcome counts as unknown (policy). */
+export const passwordChange = { timeoutMs: 30_000 };
+
+const PASSWORD_UNKNOWN =
+  "Core did not answer in time, so the password may or may not have changed. This browser's sign-in is being checked; if it ended, sign in with the password that works.";
+
 /** Core's refusal of a password change in words (POST account/password). */
 export function passwordRefusal(e: unknown): string {
+  if (e instanceof OutcomeUnknown) return e.message;
   if (!(e instanceof ApiError)) return errorMessage(e);
   const wait = e.retryAfter ? ` Try again in ${formatSeconds(e.retryAfter)}.` : " Try again shortly.";
   switch (e.status) {
@@ -97,7 +104,17 @@ export function PasswordTab() {
           // Until that answer lands, a check of the ended one (the event socket's, a read in
           // flight) waits for it, so the page stays signed in; a sign-out asked meanwhile is sent
           // after it (api/session.ts).
-          await sessionState.changeCookie(() => unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next } })));
+          await sessionState.changeCookie(() => {
+            // The whole answer within the deadline: a change answered too late may or may not
+            // have been made (`OutcomeUnknown`), and the sign-ins queued after it go on.
+            const abort = new AbortController();
+            return withDeadline(
+              unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal: abort.signal })),
+              passwordChange.timeoutMs,
+              () => new OutcomeUnknown(PASSWORD_UNKNOWN),
+              () => abort.abort(),
+            );
+          });
         } catch (err) {
           throw new Error(passwordRefusal(err), { cause: err });
         }

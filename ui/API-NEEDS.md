@@ -1149,10 +1149,19 @@ end.
   change whose re-read fails, the old times give way to a retry. A password change also cancels a
   read of the session still out (sent with the cookie before) and reads it again for the new
   cookie. When shell lifetimes overlap in one page (a remount, StrictMode), the newest mounted
-  shell does the checks, and an older one still mounted takes over when it unmounts.
-- Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
-  time, in the order asked, and applies each one's outcome to the page before sending the next,
-  so a late answer never overrides a later change (`api/session.ts` `changeCookie`).
+  shell does the checks, and an older one still mounted takes over when it unmounts. The page's
+  check of its session waits at most 10 s for core's whole answer; past that it counts as no
+  answer, so a broken socket still reconnects. A lock's check that couldn't decide (a sign-in was
+  out when it was answered, or its shell unmounted first) goes again once it can, while the page
+  is still signed out.
+- Sign-in, password change and sign-out change the session cookie. A tab sends them one at a time,
+  in the order asked, and applies each one's outcome to the page before sending the next, so a
+  late answer never overrides a later change (`api/session.ts` `changeCookie`). A password change
+  waits at most 30 s for core's whole answer. Past that its outcome is unknown: the page claims
+  neither outcome, sets aside what it knew of the cookie, checks the session, and lets the changes
+  queued after it go. A late answer is ignored. After a cookie change made here, a sign-out sent
+  before the page's first view of the session since can't be tied to a session, so its Try again
+  is retired rather than sent with what may be another tab's cookie; Sign out sends a new one.
 - While signed out the page stays mounted (drafts kept) but hidden and inert, and cached
   answers no open page shows are dropped.
 - The event socket closes with 4401 when its session ends. The shell then asks `GET /session`

@@ -9,7 +9,7 @@ import { useQueryClient, type Query, type QueryClient, type QueryFilters } from 
 import { API_BASE, ApiError, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists } from "./queries";
 import { nextOrder } from "./order";
-import { WS_SESSION_ENDED, session, type Confirmation, type SessionView } from "./session";
+import { WS_SESSION_ENDED, session, withDeadline, type Confirmation, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 
@@ -510,13 +510,20 @@ export function useUiEvent(fn: Listener) {
  * evidence either way.
  */
 async function confirmSession(): Promise<Confirmation> {
+  const abort = new AbortController();
   try {
-    return { view: await request<SessionView>("GET", "/session", { query: { activity: false }, notesSession: false }) };
+    const read = request<SessionView>("GET", "/session", { query: { activity: false }, notesSession: false, signal: abort.signal });
+    // A whole answer (headers and body) within the deadline, or none: a stalled check must not
+    // hold up the socket's reconnect, which follows the check's outcome.
+    return { view: await withDeadline(read, sessionCheck.timeoutMs, () => new Error("the session check took too long"), () => abort.abort()) };
   } catch (e) {
     if (e instanceof ApiError && e.status === 401 && (e.code === "session_expired" || e.code === "unauthenticated")) return { ended: e.code };
     return null;
   }
 }
+
+/** How long the page waits for core's answer to a check of its session before taking it as none (policy). */
+export const sessionCheck = { timeoutMs: 10_000 };
 
 /** A close without a close frame (RFC 6455 §7.1.5): a refused upgrade, a lost connection. */
 const WS_ABNORMAL = 1006;
