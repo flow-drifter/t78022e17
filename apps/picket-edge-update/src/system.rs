@@ -346,6 +346,31 @@ fn read_pipe(mut r: impl Read, cap: usize, stop_at_cap: bool) -> io::Result<(Vec
     Ok((out, over))
 }
 
+/// Waits for one pipe reader, then collects any other result already queued.
+fn collect_pipe_output(
+    rx: &mpsc::Receiver<Msg>,
+    mut wait: Duration,
+    stdout: &mut Option<Vec<u8>>,
+    stderr: &mut Option<Vec<u8>>,
+) -> Result<(), RunError> {
+    while stdout.is_none() || stderr.is_none() {
+        match rx.recv_timeout(wait) {
+            Ok(Msg::Out(Ok((_, true)))) => return Err(RunError::OutputTooLarge),
+            Ok(Msg::Out(Ok((buf, false)))) => *stdout = Some(buf),
+            Ok(Msg::Err(Ok((buf, _)))) => *stderr = Some(buf),
+            Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => return Err(RunError::Io(e)),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(RunError::Io(io::Error::other(
+                    "output reader terminated before EOF",
+                )));
+            }
+        }
+        wait = Duration::ZERO;
+    }
+    Ok(())
+}
+
 /// Runs a command with stdin closed, a timeout and a stdout cap. On timeout or overflow the child
 /// is killed. std can't signal a process group, so a grandchild the child left behind survives
 /// until the updater's oneshot ends and systemd stops its control group (`KillMode=` default);
@@ -391,7 +416,6 @@ fn run_bounded_with_observer(
     let mut stdout = None;
     let mut stderr = None;
     let mut status = None;
-    let mut readers_disconnected = false;
     let mut exit_backoff = INITIAL_EXIT_BACKOFF;
     let fail = |child: &mut std::process::Child, e: RunError| {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
@@ -403,36 +427,9 @@ fn run_bounded_with_observer(
     loop {
         if stdout.is_none() || stderr.is_none() {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let mut wait = Some(POLL_INTERVAL.min(remaining));
-            while stdout.is_none() || stderr.is_none() {
-                let res = match wait.take() {
-                    Some(d) => {
-                        on_wait(None);
-                        rx.recv_timeout(d)
-                    }
-                    None => match rx.try_recv() {
-                        Ok(msg) => Ok(msg),
-                        Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                        Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
-                    },
-                };
-                match res {
-                    Ok(Msg::Out(Ok((buf, over)))) => {
-                        if over {
-                            return fail(&mut child, RunError::OutputTooLarge);
-                        }
-                        stdout = Some(buf);
-                    }
-                    Ok(Msg::Err(Ok((buf, _)))) => stderr = Some(buf),
-                    Ok(Msg::Out(Err(e)) | Msg::Err(Err(e))) => {
-                        return fail(&mut child, RunError::Io(e));
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        readers_disconnected = true;
-                        break;
-                    }
-                }
+            on_wait(None);
+            if let Err(e) = collect_pipe_output(&rx, POLL_INTERVAL.min(remaining), &mut stdout, &mut stderr) {
+                return fail(&mut child, e);
             }
         }
         if status.is_none() {
@@ -447,12 +444,6 @@ fn run_bounded_with_observer(
                 stdout: stdout.unwrap_or_default(),
                 stderr: stderr.unwrap_or_default(),
             });
-        }
-        if readers_disconnected && (stdout.is_none() || stderr.is_none()) {
-            return fail(
-                &mut child,
-                RunError::Io(io::Error::other("output reader terminated before EOF")),
-            );
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
