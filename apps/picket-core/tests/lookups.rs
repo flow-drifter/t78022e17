@@ -1301,6 +1301,8 @@ async fn verdict_set_publication_uses_the_core_clock() {
     let head = picket_bundle::verdict::VerdictHead::from_bytes(&bytes).unwrap();
     let expected = ts_at(time.now());
     assert_eq!(head.issued_at, expected);
+    let next_for_delta = next.clone();
+    let expected_base = expected.clone();
     s.c.state
         .db
         .read(move |db| {
@@ -1316,6 +1318,89 @@ async fn verdict_set_publication_uses_the_core_clock() {
             for stamp in [published, superseded, blob, base] {
                 assert_eq!(stamp, expected);
             }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // Advance the core clock 5 more minutes (still in 2001), insert a live verdict row, and let
+    // `plan()` select and publish a delta (NOT a base rebuild because `base_at` is only 5 min old
+    // on the core clock, not compared against wall clock).
+    time.step_wall(jiff::SignedDuration::from_mins(5));
+    let delta_expected = ts_at(time.now());
+    let delta_obtained = delta_expected.clone();
+    s.c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            let generation: String = tx.query_row(
+                "SELECT cache_generation FROM lookup_providers WHERE id = 'q9'",
+                [],
+                |r| r.get(0),
+            )?;
+            let seq = picket_core::lookups::store::next_seq(&tx, "q9")?;
+            tx.execute(
+                "INSERT INTO lookup_verdicts(provider_id, name, verdict, reason, obtained_at, generation, source, changed_seq)
+                 VALUES ('q9', 'delta-clock.example.org', 'block', 'clock-test', ?1, ?2, 'core', ?3)",
+                rusqlite::params![delta_obtained, generation, seq],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    wait_for("verdict-set delta published on core clock", 20, || async {
+        q::<i64>(&s.c, "SELECT seq FROM verdict_set_state WHERE provider_id = 'q9'").await == 1
+    })
+    .await;
+    let delta_head_id: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
+    assert_ne!(delta_head_id, next_for_delta);
+    let delta_head_bytes =
+        std::fs::read(picket_core::blobs::path(s.c.dir.path(), &delta_head_id).unwrap()).unwrap();
+    let delta_head = picket_bundle::verdict::VerdictHead::from_bytes(&delta_head_bytes).unwrap();
+    assert_eq!(
+        delta_head.seq, 1,
+        "plan() selected delta rather than rebuilding base"
+    );
+    assert_eq!(delta_head.deltas.len(), 1);
+    assert_eq!(delta_head.issued_at, delta_expected);
+    let delta_blob_id = delta_head.deltas[0].blake3.clone();
+    s.c.state
+        .db
+        .read(move |db| {
+            let (published, superseded, head_blob_at, delta_blob_at, state_pub, state_base): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+            ) = db.query_row(
+                "SELECT v.published_at, old.superseded_at, hb.created_at, db_blob.created_at,
+                        s.published_at, s.base_at
+                 FROM verdict_sets v
+                 JOIN blobs hb ON hb.blake3 = v.head_id
+                 JOIN blobs db_blob ON db_blob.blake3 = ?3
+                 JOIN verdict_set_state s ON s.provider_id = v.provider_id AND s.head_id = v.head_id
+                 JOIN verdict_sets old ON old.provider_id = v.provider_id AND old.head_id = ?1
+                 WHERE v.provider_id = 'q9' AND v.head_id = ?2",
+                [next_for_delta, delta_head_id, delta_blob_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
+            for stamp in [published, superseded, head_blob_at, delta_blob_at, state_pub] {
+                assert_eq!(stamp, delta_expected);
+            }
+            assert_eq!(
+                state_base, expected_base,
+                "delta publication keeps original base_at"
+            );
             Ok::<_, anyhow::Error>(())
         })
         .await

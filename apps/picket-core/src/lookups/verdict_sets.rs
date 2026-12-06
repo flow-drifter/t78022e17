@@ -701,7 +701,7 @@ async fn metric(state: &AppState, name: &str, provider: &str) {
             vec![(
                 name.to_string(),
                 crate::metrics::labels("", &[("provider", provider)]),
-                crate::util::now().as_millisecond(),
+                state.clock.now().as_millisecond(),
                 1.0,
             )],
         )

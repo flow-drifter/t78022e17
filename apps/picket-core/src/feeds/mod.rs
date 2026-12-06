@@ -248,6 +248,8 @@ struct FeedRt {
     ask: Option<Timestamp>,
     /// The feed id is busy with the purge of a deleted feed's data (its run id).
     purging: Option<i64>,
+    /// Cancels an armed failed-purge retry sleep once the purge finishes or shuts down.
+    purge_retry_cancel: Option<tokio_util::sync::CancellationToken>,
     /// A purge waits for the feed id to be free (its run id).
     pending_purge: Option<(i64, SubmissionGuard)>,
     /// The feed is busy with the rebuild of its damaged store ([`rebuild`]), queued or running.
@@ -937,12 +939,39 @@ impl Feeds {
         });
     }
 
+    /// Arms a failed purge's retry wait under `Feeds.inner`, returning a cancellation token and
+    /// [`SubmissionGuard`] so idle waiters stay non-idle across the retry delay while completing
+    /// the purge or shutting down cancels the timer immediately. Returns `None` if this purge run
+    /// is no longer active.
+    fn schedule_purge_retry(
+        &self,
+        feed: &str,
+        run: i64,
+    ) -> Option<(tokio_util::sync::CancellationToken, SubmissionGuard)> {
+        self.with(|i| {
+            let f = i.feeds.get_mut(feed)?;
+            if f.purging != Some(run) {
+                return None;
+            }
+            if let Some(prev) = f.purge_retry_cancel.take() {
+                prev.cancel();
+            }
+            let tok = tokio_util::sync::CancellationToken::new();
+            f.purge_retry_cancel = Some(tok.clone());
+            Some((tok, self.submissions.begin()))
+        })
+        .flatten()
+    }
+
     /// Clears a feed's in-memory busy mark and deferred obligations when a queued or running job
     /// is discarded during shutdown (`heavy.is_closed()`): nothing more will be queued, and the
     /// next startup recovers any durable state (`feed_purges`, `feed_imports`, `manual_files`).
     pub(crate) fn clear_on_shutdown(&self, feed: &str) {
         self.with(|i| {
             if let Some(f) = i.feeds.get_mut(feed) {
+                if let Some(tok) = f.purge_retry_cancel.take() {
+                    tok.cancel();
+                }
                 f.busy = false;
                 f.purging = None;
                 f.rebuilding = false;
@@ -1507,6 +1536,9 @@ impl Feeds {
         let (manual, provider) = self
             .with(|i| {
                 let f = i.feeds.get_mut(feed)?;
+                if let Some(tok) = f.purge_retry_cancel.take() {
+                    tok.cancel();
+                }
                 f.purging = None;
                 // Nothing the deleted feed's checks left in memory carries over.
                 f.floor = None;

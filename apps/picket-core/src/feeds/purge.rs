@@ -179,15 +179,23 @@ impl Drop for PurgeJob {
             state.feeds.clear_on_shutdown(&feed);
             return; // shutting down: the next start resumes the purge
         };
-        if state.scheduler.heavy.is_closed() {
+        if state.scheduler.heavy.is_closed() || state.shutdown.is_cancelled() {
             state.feeds.clear_on_shutdown(&feed);
-            return; // likewise: the lane closed at shutdown
+            return; // likewise: the lane closed or shutdown started
         }
+        // Hold a submission guard across the retry sleep and requeue attempt so idle waiters
+        // observe the pending purge retry until it re-enters the heavy lane, finishes early, or
+        // shutdown clears it.
+        let Some((retry_cancel, guard)) = state.feeds.schedule_purge_retry(&feed, run) else {
+            return;
+        };
         h.spawn(async move {
+            let _guard = guard;
             // Failed (or dropped by a full queue): the feed id stays busy and the purge is tried
             // again, never skipped (a feed created again must not inherit a partial set).
             tokio::select! {
                 _ = state.shutdown.cancelled() => state.feeds.clear_on_shutdown(&feed),
+                _ = retry_cancel.cancelled() => {}
                 _ = tokio::time::sleep(RETRY) => super::queue_purge(&state, &feed, run),
             }
         });

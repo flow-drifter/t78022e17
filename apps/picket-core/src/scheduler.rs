@@ -217,6 +217,19 @@ pub struct HeavyStats {
     pub running: Option<String>,
     #[serde(skip)]
     active: Option<QueueJob>,
+    /// Number of out-of-lock job destructors or close hooks currently executing.
+    #[serde(skip)]
+    dropping: usize,
+}
+
+/// Decrements [`HeavyStats::dropping`] (and wakes activity observers) when out-of-lock job
+/// destructors or close hooks finish, even on unwind.
+struct DropActivityGuard<'a>(&'a HeavyLane);
+
+impl Drop for DropActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0.bump(|s| s.dropping = s.dropping.saturating_sub(1));
+    }
 }
 
 /// Last observed wait and run durations. A queue with no completed work has no sample.
@@ -345,10 +358,17 @@ impl HeavyLane {
             return Err(job);
         }
         let key = (job.kind().to_string(), job.target().to_string());
+        let mut replaced: Option<(Box<dyn HeavyJob>, DropActivityGuard<'_>)> = None;
         let result = if let Some(e) = q.iter_mut().find(|e| !e.started && e.key() == key) {
-            e.job = job;
+            let old = std::mem::replace(&mut e.job, job);
             e.base = e.base.min(priority);
-            self.bump(|s| s.coalesced += 1);
+            let len = q.len();
+            self.bump(|s| {
+                s.coalesced += 1;
+                s.queued = len;
+                s.dropping += 1;
+            });
+            replaced = Some((old, DropActivityGuard(self)));
             Submitted::Coalesced
         } else if q.len() >= cap {
             self.bump(|s| s.dropped += 1);
@@ -375,11 +395,16 @@ impl HeavyLane {
                 seq: self.inner.seq.fetch_add(1, Ordering::Relaxed),
                 job,
             });
+            let len = q.len();
+            self.bump(|s| s.queued = len);
             Submitted::Queued
         };
-        let len = q.len();
         drop(q);
-        self.bump(|s| s.queued = len);
+        // Drop any coalesced job outside `queue` while `dropping` keeps `idle()` false.
+        if let Some((old, guard)) = replaced {
+            drop(old);
+            drop(guard);
+        }
         self.inner.notify.notify_one();
         Ok(result)
     }
@@ -404,7 +429,8 @@ impl HeavyLane {
         let run_now = {
             let _q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             if self.inner.closed.load(Ordering::Acquire) {
-                Some(f)
+                self.bump(|s| s.dropping += 1);
+                Some((f, DropActivityGuard(self)))
             } else {
                 self.inner
                     .on_close
@@ -414,7 +440,7 @@ impl HeavyLane {
                 None
             }
         };
-        if let Some(f) = run_now {
+        if let Some((f, _guard)) = run_now {
             f();
         }
     }
@@ -423,16 +449,24 @@ impl HeavyLane {
     /// still queued, so what they hold (the core's state) is released. The entries leave the
     /// queue under its lock and are dropped after it is released: a job's drop may submit work
     /// (a failed purge's retry), which then finds the lane closed instead of the lock held.
+    /// `dropping` stays non-zero until every dropped job and close hook finishes so [`Self::idle`]
+    /// never reports idle while a destructor or hook is still running.
     /// The worker calls it when it stops; calling it again does nothing more.
     pub fn close(&self) {
-        let (pending, hooks) = {
+        let (pending, hooks, guard) = {
             let mut q = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
             self.inner.closed.store(true, Ordering::Release);
             let pending = std::mem::take(&mut *q);
             let hooks = std::mem::take(&mut *self.inner.on_close.lock().unwrap_or_else(|p| p.into_inner()));
-            (pending, hooks)
+            let has_cleanup = !pending.is_empty() || !hooks.is_empty();
+            self.bump(|s| {
+                s.queued = 0;
+                if has_cleanup {
+                    s.dropping += 1;
+                }
+            });
+            (pending, hooks, has_cleanup.then_some(DropActivityGuard(self)))
         };
-        self.bump(|s| s.queued = 0);
         if !pending.is_empty() {
             tracing::debug!(jobs = pending.len(), "heavy lane closed; queued jobs dropped");
         }
@@ -440,15 +474,17 @@ impl HeavyLane {
         for hook in hooks {
             hook();
         }
+        drop(guard);
     }
 
     pub fn depth(&self) -> usize {
         self.inner.queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
-    /// True when no job is queued or running. Takes the queue lock then the stats lock (the same
-    /// order as [`Self::pick`] and [`Self::queue_view`]) so an observer never pairs an empty
-    /// queue before a requeue or follow-up submission with `running == None` after a step ends.
+    /// True when no job is queued, running, or running out-of-lock close/drop cleanup. Takes the
+    /// queue lock then the stats lock (the same order as [`Self::pick`] and [`Self::queue_view`])
+    /// so an observer never pairs an empty queue before a requeue or follow-up submission with
+    /// `running == None` after a step ends.
     pub fn idle(&self) -> bool {
         let Ok(q) = self.inner.queue.lock() else {
             return true;
@@ -456,7 +492,7 @@ impl HeavyLane {
         let Ok(s) = self.inner.stats.lock() else {
             return q.is_empty();
         };
-        q.is_empty() && s.running.is_none()
+        q.is_empty() && s.running.is_none() && s.dropping == 0
     }
 
     pub fn stats(&self) -> HeavyStats {
@@ -582,48 +618,69 @@ impl HeavyLane {
                 (self.effective(e.base, waited), e.enqueued, e.seq)
             })
             .map(|(i, _)| i)?;
-        // Marked running before it leaves the queue (queue lock, then stats lock: nothing takes
-        // them the other way round): at every instant the job is queued or running, so an
-        // observer reading `depth()` and `stats().running` never sees an idle lane while a job
-        // is picked but not yet started.
+        // Marked running and dequeued atomically under queue -> stats: at every instant the job is
+        // queued or running, never neither and never double-counted in depth.
         let label = format!("{}:{}", q[best].job.kind(), q[best].job.target());
         let active = self.queue_job(&q[best], now);
-        self.bump(|s| {
-            s.running = Some(label);
-            s.active = Some(active);
-        });
         let mut e = q.swap_remove(best);
         e.waited += now.saturating_duration_since(e.wait_start);
         let len = q.len();
+        self.bump(|s| {
+            s.running = Some(label);
+            s.active = Some(active);
+            s.queued = len;
+        });
         drop(q);
-        self.bump(|s| s.queued = len);
         Some(e)
     }
 
-    /// Puts a partly done job back for its next step; its wait starts again now, so the time
-    /// its step ran doesn't age it. A supersedable job is dropped instead when a newer one of
-    /// its kind and target is queued (false).
-    /// A closed lane takes nothing back: the entry is dropped (after the lock, as in
-    /// [`HeavyLane::close`]).
+    /// Puts a partly done job back for its next step and clears `running` atomically under
+    /// `queue -> stats`, so no observer sees the job both queued and running or sees an idle lane
+    /// between steps. Its wait starts again now, so the time its step ran doesn't age it.
+    ///
+    /// A supersedable job whose newer replacement is queued, or any job on a closed lane, is
+    /// dropped after releasing `queue` and before clearing `running` (so any `Drop` follow-up
+    /// finishes without deadlocking and before the lane can report idle).
     fn requeue(&self, mut e: Entry) -> bool {
-        let Ok(mut q) = self.inner.queue.lock() else {
-            return false;
+        let drop_entry = {
+            let Ok(mut q) = self.inner.queue.lock() else {
+                drop(e);
+                self.bump(|s| {
+                    s.steps += 1;
+                    s.running = None;
+                    s.active = None;
+                });
+                return false;
+            };
+            if self.inner.closed.load(Ordering::Acquire)
+                || (e.job.supersedable() && q.iter().any(|x| !x.started && x.key() == e.key()))
+            {
+                Some(e)
+            } else {
+                e.started = true;
+                e.wait_start = Instant::now();
+                q.push(e);
+                let len = q.len();
+                self.bump(|s| {
+                    s.steps += 1;
+                    s.queued = len;
+                    s.running = None;
+                    s.active = None;
+                });
+                None
+            }
         };
-        if self.inner.closed.load(Ordering::Acquire) {
-            drop(q);
+        if let Some(e) = drop_entry {
             drop(e);
-            return false;
+            self.bump(|s| {
+                s.steps += 1;
+                s.running = None;
+                s.active = None;
+            });
+            false
+        } else {
+            true
         }
-        if e.job.supersedable() && q.iter().any(|x| !x.started && x.key() == e.key()) {
-            return false;
-        }
-        e.started = true;
-        e.wait_start = Instant::now();
-        q.push(e);
-        let len = q.len();
-        drop(q);
-        self.bump(|s| s.queued = len);
-        true
     }
 
     /// The lane's worker: runs until `shutdown`, then closes the lane ([`HeavyLane::close`]).
@@ -682,7 +739,6 @@ impl HeavyLane {
                 return;
             };
             entry.completed_steps += 1;
-            self.bump(|s| s.steps += 1);
             let ms = || Some(picket_api::duration::as_millis_u64(since.elapsed()));
             let wait_ms = picket_api::duration::as_millis_u64(entry.waited);
             let ended = match r {
@@ -692,23 +748,27 @@ impl HeavyLane {
                     // as `RunGuard` clearing a build mark and resubmitting merged requests)
                     // finishes before the lane reports idle.
                     drop(entry);
-                    self.bump(|s| s.completed += 1);
+                    self.bump(|s| {
+                        s.steps += 1;
+                        s.completed += 1;
+                        s.running = None;
+                        s.active = None;
+                    });
                     tracing::debug!(job = %label, ms = picket_api::duration::as_millis_u64(started.elapsed()), "heavy job done");
                     Some("ok")
                 }
                 Err(e) => {
                     drop(entry);
-                    self.bump(|s| s.failed += 1);
+                    self.bump(|s| {
+                        s.steps += 1;
+                        s.failed += 1;
+                        s.running = None;
+                        s.active = None;
+                    });
                     tracing::warn!(job = %label, error = %format!("{e:#}"), "heavy job failed");
                     Some("failed")
                 }
             };
-            // Only now: a job between two steps is always counted as queued or running, so the
-            // stats never show an idle lane while a job still has steps left.
-            self.bump(|s| {
-                s.running = None;
-                s.active = None;
-            });
             if let Some(outcome) = ended {
                 let run_ms = ms();
                 self.record_times(
@@ -2109,5 +2169,93 @@ mod tests {
         .expect("lane becomes idle after follow-up ends");
         stop.cancel();
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn heavy_lane_stays_non_idle_while_queued_drop_or_close_hook_blocks() {
+        struct BlockingDrop {
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl HeavyJob for BlockingDrop {
+            fn kind(&self) -> &str {
+                "close_drop"
+            }
+            fn target(&self) -> &str {
+                "x"
+            }
+            fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                Box::pin(async { Ok(Step::Done) })
+            }
+        }
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.entered.take() {
+                    tx.send(()).ok();
+                }
+                self.release.recv().ok();
+            }
+        }
+
+        let lane = HeavyLane::new(10, Duration::from_secs(600));
+        let (drop_in_tx, drop_in_rx) = std::sync::mpsc::channel();
+        let (drop_rel_tx, drop_rel_rx) = std::sync::mpsc::channel();
+        let (hook_in_tx, hook_in_rx) = std::sync::mpsc::channel();
+        let (hook_rel_tx, hook_rel_rx) = std::sync::mpsc::channel();
+
+        lane.on_close(move || {
+            hook_in_tx.send(()).ok();
+            hook_rel_rx.recv().ok();
+        });
+        assert_eq!(
+            lane.submit(
+                Priority::P1,
+                Box::new(BlockingDrop {
+                    entered: Some(drop_in_tx),
+                    release: drop_rel_rx,
+                }),
+            ),
+            Submitted::Queued
+        );
+        assert!(!lane.idle());
+
+        let mut act = lane.activity();
+        act.borrow_and_update();
+        let closer = std::thread::spawn({
+            let lane = lane.clone();
+            move || lane.close()
+        });
+
+        drop_in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queued job enters Drop during close()");
+        assert_eq!(lane.depth(), 0, "queue is emptied before running destructors");
+        assert!(
+            !lane.idle(),
+            "lane must not report idle while a queued job destructor is blocked in close()"
+        );
+
+        drop_rel_tx.send(()).unwrap();
+        hook_in_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("on_close hook runs after pending drops");
+        assert!(
+            !lane.idle(),
+            "lane must not report idle while an on_close hook is blocked in close()"
+        );
+
+        hook_rel_tx.send(()).unwrap();
+        closer.join().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if lane.idle() {
+                    return;
+                }
+                act.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("lane becomes idle once close() drops and hooks finish");
     }
 }

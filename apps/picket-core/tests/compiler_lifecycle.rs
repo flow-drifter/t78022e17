@@ -1254,6 +1254,22 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
         "feed id stays busy while failed purge awaits retry"
     );
     assert!(
+        !c.state.feeds.submissions_idle(),
+        "failed purge 60s retry sleep must keep feed submissions non-idle"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), common::wait::idle(&c))
+            .await
+            .is_err(),
+        "wait::idle must not return idle while a failed purge awaits its 60s retry"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), settled(&c))
+            .await
+            .is_err(),
+        "wait::settled must not return idle while a failed purge awaits its 60s retry"
+    );
+    assert!(
         c.state.feeds.dirty().pending().is_empty(),
         "failed purge must not mark bundles dirty before committing"
     );
@@ -1323,6 +1339,43 @@ async fn failed_purge_bundle_lookup_preserves_retry_state_and_feed_busy() {
     let (bundle, pages, _) = load(&c, &h3);
     assert_eq!(decide(&bundle, &pages, &Q::name("reused.example")), "block");
     assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "none");
+
+    // Also verify shutdown clears an armed 60s purge retry promptly without stranding waiters.
+    let run2: i64 = c
+        .state
+        .db
+        .write(|db| {
+            let tx = db.transaction()?;
+            picket_core::feeds::purge::schedule_in(&tx, "f")?;
+            let r: i64 = tx.query_row("SELECT run_id FROM feed_purges WHERE feed_id = 'f'", [], |row| {
+                row.get(0)
+            })?;
+            tx.commit()?;
+            db.execute_batch("ALTER TABLE bundle_feeds RENAME TO bundle_feeds_hidden")?;
+            Ok::<_, anyhow::Error>(r)
+        })
+        .await
+        .unwrap();
+    let failed_before_shutdown = c.state.scheduler.heavy.stats().failed;
+    c.state.feeds.queue_pending_purge(&c.state, "f", run2);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        common::wait::Signals::of(&c.state).until("second failed purge enters retry wait", || async {
+            c.state.scheduler.heavy.stats().failed > failed_before_shutdown && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("second PurgeJob fails into 60s retry");
+    assert!(!c.state.feeds.submissions_idle());
+    c.state.shutdown.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        common::wait::Signals::of(&c.state).until("shutdown clears purge retry wait", || async {
+            c.state.feeds.submissions_idle() && !c.state.feeds.is_busy("f")
+        }),
+    )
+    .await
+    .expect("shutdown cancels armed 60s purge retry promptly");
 }
 
 /// #144 item 17: a config edit that records `pending_reingest` while a provider check holds the
