@@ -9,7 +9,7 @@ import { useQueryClient, type Query, type QueryClient, type QueryFilters } from 
 import { API_BASE, request } from "./http";
 import { pagesLoaded, qk, refreshPagedLists } from "./queries";
 import { nextOrder } from "./order";
-import { WS_SESSION_ENDED, noteSessionView, session } from "./session";
+import { WS_SESSION_ENDED, noteSessionView, session, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 
@@ -578,11 +578,22 @@ export function useEventStream(enabled = true): ConnectionState {
     const revalidate = () => {
       void session
         .settled()
-        .then(() => (stopped ? undefined : request("GET", "/session", { query: { activity: false } })))
-        .then((view) => {
+        .then(() => {
+          if (stopped) return undefined;
+          const mark = session.mark();
+          return request<SessionView>("GET", "/session", { query: { activity: false } }).then((view) => ({ view, mark }));
+        })
+        .then((answer) => {
+          if (stopped) return;
           // The session core answers for may be another tab's replacement (a password change
-          // there): what this page showed about the one before is over (api/session.ts).
-          if (view !== undefined) noteSessionView(view);
+          // there): what this page showed about the one before is over (api/session.ts). A view of
+          // the cookie held now is what the page shows of its session (`GET session`'s query, e.g.
+          // the sign-out), replacing a read still out with an older cookie or one that got no
+          // answer at startup.
+          if (answer && noteSessionView(answer.view, answer.mark)) {
+            void qc.cancelQueries({ queryKey: qk.session, exact: true });
+            qc.setQueryData(qk.session, answer.view);
+          }
           schedule();
         }, () => {
           if (session.get() === "ok") schedule();

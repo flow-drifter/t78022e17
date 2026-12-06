@@ -1119,6 +1119,12 @@ end.
   bound to that session: clicked after it (a closing popover) or queued behind a change that
   replaced it, nothing is sent. A fresh *Sign out* goes with whatever cookie the browser holds
   when its turn comes. An unanswered check (offline) is no evidence of another session.
+  A replacement core shows moves the page to the new cookie once: what requests sent with the
+  one before answer (a 401, a session view) is set aside, as is an answer to a request sent
+  before the one whose view the page holds. The first view of a new cookie (after a sign-in or
+  password change here) is what it holds, not a replacement. A view of the cookie held now from
+  the socket's check also becomes the page's session view, so a startup read that got no answer
+  doesn't keep the sign-out hidden.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

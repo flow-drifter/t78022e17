@@ -146,7 +146,7 @@ describe("the page's session across a renewal", () => {
     noteUnauthenticated("session_expired", session.mark());
     await expect(skipped).resolves.toBe(SKIPPED);
     expect(sent).toBe(false);
-    expect(session.mark()).toEqual(before);
+    expect(session.mark().epoch).toBe(before.epoch);
     // The answer held while it waited speaks for the cookie the browser still holds: the page
     // signs out, which alone moves the generation on.
     expect(session.get()).toBe("expired");
@@ -172,4 +172,51 @@ describe("the page's session across a renewal", () => {
     noteSessionView(view);
     expect(session.generation()).toBe(g + 3);
   });
+
+  const A = { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "x", idle_timeout_s: 3600 };
+  const B = { ...A, created_at: "2026-11-24T02:30:00.000000Z" };
+
+  it("a replacement core shows sets aside what requests sent with the cookie before say, 401s and views, once", () => {
+    const sentWithA = session.mark();
+    expect(noteSessionView(A, session.mark())).toBe(true);
+    const g = session.generation();
+    const probe = session.mark();
+    // The socket's check, sent after, tells of B: another tab replaced the cookie.
+    expect(noteSessionView(B, probe)).toBe(true);
+    expect(session.generation()).toBe(g + 1);
+    expect(session.view()).toEqual(B);
+    // A read sent with A answers late, with a 401 or with A: older news, nothing changes.
+    noteUnauthenticated("session_expired", sentWithA);
+    expect(session.get()).toBe("ok");
+    expect(noteSessionView(A, sentWithA)).toBe(false);
+    expect(session.generation()).toBe(g + 1);
+    expect(session.view()).toEqual(B);
+    // What is sent now speaks for B.
+    expect(noteSessionView(B, session.mark())).toBe(true);
+    expect(session.generation()).toBe(g + 1);
+    noteUnauthenticated("session_expired", session.mark());
+    expect(session.get()).toBe("expired");
+  });
+
+  it("an answer to a request sent before the one whose view the page holds is older news, a 401 included", () => {
+    const early = session.mark();
+    const later = session.mark();
+    expect(noteSessionView(B, later)).toBe(true);
+    const g = session.generation();
+    // No view of this cookie was known before B: an earlier request's A is no replacement.
+    expect(noteSessionView(A, early)).toBe(false);
+    expect(session.generation()).toBe(g);
+    noteUnauthenticated("session_expired", early);
+    expect(session.get()).toBe("ok");
+  });
+
+  it("the first view after a cookie change made here is what the new cookie holds, not a replacement", async () => {
+    expect(noteSessionView(A, session.mark())).toBe(true);
+    await session.changeCookie(() => Promise.resolve());
+    const g = session.generation();
+    expect(session.view()).toBeNull();
+    expect(noteSessionView(B, session.mark())).toBe(true);
+    expect(session.generation()).toBe(g);
+  });
 });
+
