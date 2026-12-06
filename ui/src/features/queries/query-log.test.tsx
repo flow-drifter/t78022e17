@@ -7,6 +7,7 @@ import userEvent from "@testing-library/user-event";
 import { focusManager, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { makeQueryClient } from "@/lib/query-client";
 import { renderApp } from "@/test/render";
 import { inWindow } from "./query-log";
 import { W5, recordDetail, recordId } from "@/test/core-w5";
@@ -1181,6 +1182,48 @@ describe("live and paused", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears a failed focus refresh when reconnect returns identical cached pages", async () => {
+    const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+    const row = (id: string, age: number) => ({
+      ...template, id, qname: `${id}.example`, ts: new Date(Date.now() - age).toISOString(),
+    });
+    const first = { items: [row("newer", 2000)], next_cursor: "previous" };
+    const last = { items: [row("older", 4000)], next_cursor: null };
+    let fail = false;
+    const { calls } = mockApi([{
+      method: "GET", path: "/logs",
+      body: (c: Call) => {
+        if (fail) return reply(503, { error: { code: "unavailable", message: "head temporarily unavailable" } });
+        return c.query.has("cursor") ? last : first;
+      },
+    }]);
+    const queryClient = makeQueryClient({ retry: false });
+    const key = ["logs", {}, "24h"];
+    queryClient.setQueryData(key, { pages: [first, last], pageParams: [undefined, "previous"] });
+    renderApp("/queries?range=24h", { queryClient });
+    await screen.findByText("older.example", undefined, T);
+    const query = queryClient.getQueryCache().find({ queryKey: key, exact: true })!;
+    await waitFor(() => expect(query.state.fetchStatus).toBe("idle"), T);
+
+    fail = true;
+    act(() => {
+      void queryClient.invalidateQueries({ queryKey: key, refetchType: "none" });
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    expect(await screen.findByTestId("refetch-error", undefined, T)).toHaveTextContent("head temporarily unavailable");
+
+    const previous = query.state.data;
+    const updates = query.state.dataUpdateCount;
+    const before = calls.length;
+    fail = false;
+    act(() => resync(queryClient));
+    await waitFor(() => expect(query.state.dataUpdateCount).toBe(updates + 1), T);
+    expect(gets(calls.slice(before), "/logs").map((c) => c.query.get("cursor"))).toEqual([null, "previous"]);
+    expect(query.state.data).toBe(previous);
+    await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull());
   });
 
   it("keeps terminal-tail boundary tracking across successful changed-head and same-head reconnects", async () => {

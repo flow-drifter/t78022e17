@@ -485,6 +485,13 @@ export function usePagedList<P extends ListPage, S = undefined>({
         : setInterval(() => {
             if (focusManager.isFocused()) void refresh(false);
           }, interval);
+    // A refetch can succeed with identical pages, leaving every observed result field unchanged.
+    // Clear the head-read error on the cache's success notification in that case too.
+    const unsubscribeCache = qc.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success" || event.query.queryHash !== hash) return;
+      const completed = event.query.state.dataUpdateCount;
+      setFailed((previous) => previous?.query === event.query && previous.updateCount < completed ? null : previous);
+    });
     const unsubscribe = focusManager.subscribe((focused) => {
       if (focused) void refresh(true);
     });
@@ -494,6 +501,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
       clearInterval(poll);
       clearTimeout(timer);
       unregister();
+      unsubscribeCache();
       unsubscribe();
     };
   }, [qc, hash, interval]);
