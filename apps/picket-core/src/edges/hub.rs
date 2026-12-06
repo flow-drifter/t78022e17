@@ -259,22 +259,44 @@ impl Hub {
     /// changed (api.md §1 Key change: the old key is refused from now on).
     pub fn refresh_registry(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare("SELECT id, name, key_sha256 FROM edges")?;
-        // A row that can't be read fails the refresh (the registry stays as it was, or stale),
-        // never a map missing that edge, which would read as its deletion.
-        let map: HashMap<String, Registered> = st
-            .query_map([], |r| {
-                Ok(Registered {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    fingerprint: r.get(2)?,
-                })
-            })?
-            .map(|e| e.map(|e| (e.fingerprint.clone(), e)))
-            .collect::<rusqlite::Result<_>>()?;
+        let mut map: HashMap<String, Registered> = HashMap::new();
+        let mut unreadable = None;
+        for row in st.query_map([], |r| {
+            Ok(Registered {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                fingerprint: r.get(2)?,
+            })
+        })? {
+            match row {
+                Ok(e) => {
+                    map.insert(e.fingerprint.clone(), e);
+                }
+                Err(e) => {
+                    unreadable.get_or_insert(e);
+                }
+            }
+        }
         let by_id: HashMap<String, String> = map
             .values()
             .map(|e| (e.id.clone(), e.fingerprint.clone()))
             .collect();
+        // A row that can't be read fails the refresh (the registry stays as it was, marked
+        // stale), never a map missing that edge, which would read as its deletion. The rows that
+        // were read still end the sessions of keys they replaced, as a full refresh would; an
+        // edge whose row wasn't read keeps its session.
+        if let Some(e) = unreadable {
+            if let Ok(mut s) = self.sessions.lock() {
+                s.retain(|edge, slot| {
+                    let keep = by_id.get(edge).is_none_or(|fp| *fp == slot.fingerprint);
+                    if !keep {
+                        slot.close.cancel();
+                    }
+                    keep
+                });
+            }
+            return Err(e);
+        }
         // The new registry first, then the sessions: a session registering meanwhile either sees
         // the new registry (and is refused) or is closed below (it checks under the same lock).
         {
@@ -772,11 +794,21 @@ mod tests {
         let hub = Hub::new();
         hub.refresh_registry(&edges(&[("e1", "SHA256:e1"), ("e2", "SHA256:e2")]))
             .unwrap();
-        let c = edges(&[("e1", "SHA256:e1")]);
+        let rotated = hub.register("e1", "SHA256:e1", None, addr(), "b1").unwrap();
+        let unread = hub.register("e2", "SHA256:e2", None, addr(), "b1").unwrap();
+        let c = edges(&[("e1", "SHA256:e1-new")]);
         c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
             .unwrap();
         assert!(hub.refresh_registry(&c).is_err());
         assert!(hub.pins("e2", "SHA256:e2"), "the registry stays as it was");
+        assert!(
+            rotated.close.is_cancelled(),
+            "a key the rows read replaced still ends its session"
+        );
+        assert!(
+            !unread.close.is_cancelled(),
+            "an edge whose row wasn't read keeps its session"
+        );
         assert_eq!(
             hub.vouched("SHA256:e2").flatten().map(|r| r.id),
             Some("e2".into())

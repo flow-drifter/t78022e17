@@ -115,8 +115,10 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     let hub = rt.hub.clone();
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
+            // Stale while it reads, so admissions ask the database the commit has reached rather
+            // than a registry it may be replacing; a refresh that succeeds clears the mark.
+            hub.mark_registry_stale();
             if let Err(e) = hub.refresh_registry(c) {
-                hub.mark_registry_stale();
                 tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; asking the database until a retry succeeds");
             }
         })),
