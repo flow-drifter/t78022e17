@@ -87,7 +87,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   const setFollowing = React.useCallback(
     (next: boolean) => {
       setWantsFollow(next);
-      refresh();
+      if (next) refresh();
     },
     [refresh],
   );

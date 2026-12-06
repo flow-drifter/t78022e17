@@ -449,10 +449,13 @@ describe("live and paused", () => {
       await screen.findByRole("table", { name: "Queries" }, T);
       const reads = () => gets(calls, "/logs");
 
+      const displayedFrom = reads().at(-1)!.query.get("from");
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
       await user.click(screen.getByRole("button", { name: "Live" }));
       const paused = await screen.findByRole("button", { name: "Paused" }, T);
       await waitFor(() => expect(reads().at(-1)!.query.get("to")).not.toBeNull(), T);
       const frozenFrom = Date.parse(reads().at(-1)!.query.get("from")!);
+      expect(reads().at(-1)!.query.get("from")).toBe(displayedFrom);
       const beforeResume = reads().length;
 
       // Wait five minutes while paused: nothing is fetched.
