@@ -106,6 +106,8 @@ pub enum PausePoint {
     BeforeGithubDiscoveryRoute,
     /// An import into a new manual feed has created the feed and not yet stored its file.
     ImportCreatedFeed,
+    /// A provider import passed its read-side checks and is about to compress its staged file.
+    ImportBeforeCompression,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,

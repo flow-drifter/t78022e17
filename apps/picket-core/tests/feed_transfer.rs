@@ -989,6 +989,40 @@ async fn import_attempts(c: &Core) -> i64 {
         .unwrap()
 }
 
+/// The early import check does not authorize registration after a concurrent format edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_import_rechecks_its_binding_after_preparing_the_file() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    agg_feed(&c).await;
+    let data = b"pending.example\n".to_vec();
+    let digest = blake3::hash(&data).to_hex().to_string();
+    let (checked, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    let change = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), checked)
+            .await
+            .expect("import reached the compression checkpoint")
+            .unwrap();
+        c.state
+            .db
+            .write(|db| {
+                db.execute("UPDATE feeds SET format = 'hosts' WHERE id = 'agg'", [])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(import(&c, "/feeds/agg/import?mode=merge", data), change);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(pending_imports(&c).await, 0);
+    assert_eq!(
+        count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &digest).await,
+        0
+    );
+    assert!(!c.state.feeds.is_busy("agg"));
+}
+
 /// Q7 (README §2 Bounded; feeds.md §4; storage.md §4): a provider feed holds at most one
 /// accepted import waiting for its run: while one waits (here refused by a full heavy lane, its
 /// retry a minute away and the feed free), another is refused (`503`, nothing stored) instead of
@@ -1012,6 +1046,8 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     })
     .await;
     wait_until("the refusal counted", || async { import_attempts(&c).await >= 1 }).await;
+    let (mut compress, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+    drop(resume);
     let (st, v) = import(
         &c,
         "/feeds/agg/import?mode=merge",
@@ -1021,6 +1057,11 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(v["error"]["code"], "busy", "{v}");
     assert_eq!(pending_imports(&c).await, 1, "the second import isn't stored");
+    assert_eq!(
+        compress.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+        "a known-full feed must be refused before compression"
+    );
     let blob: String = c
         .state
         .db

@@ -249,7 +249,7 @@ pub(super) async fn accept(
             let misp_type = if matches!(operation, Operation::Import { .. })
                 && def.format == crate::config::model::FeedFormat::MispWarninglist
             {
-                super::transfer::misp_type_in(&tx, &f).map_err(anyhow::Error::from)?
+                super::store::applied_misp_type(&tx, &f).map_err(anyhow::Error::from)?
             } else {
                 None
             };

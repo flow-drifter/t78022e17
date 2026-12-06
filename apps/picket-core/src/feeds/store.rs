@@ -613,11 +613,6 @@ pub fn import_attempt(
     .optional()
 }
 
-/// The list `type` of the feed's latest applied run (feeds.md §3, §4).
-pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
-    Ok(one_run(c, "status = 'accepted'", feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
-}
-
 /// Deletes the pending import `id` of `feed` accepted at `source_gen`, and nothing else: a job
 /// that outlived its feed never removes another feed's import (ids are never reused either).
 pub fn delete_import(c: &Connection, id: i64, feed: &str, source_gen: Option<i64>) -> rusqlite::Result<()> {
@@ -834,10 +829,7 @@ fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) 
 
 pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
     let summary: Option<String> = r.get("parse_json")?;
-    run_with_summary(r, summary.and_then(|s| serde_json::from_str(&s).ok()))
-}
-
-fn run_with_summary(r: &rusqlite::Row<'_>, parse: Option<ParseSummary>) -> rusqlite::Result<RunRow> {
+    let parse = summary.and_then(|s| serde_json::from_str(&s).ok());
     Ok(RunRow {
         id: r.get(0)?,
         feed_id: r.get(1)?,
@@ -1003,31 +995,37 @@ pub fn confirm_run(c: &Connection, run: i64, at: Timestamp) -> rusqlite::Result<
 /// expiry run), and none while a purge of a deleted feed with the id waits for one of the deleted
 /// feed's.
 pub fn accepted_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    accepted_run_with(c, feed, row_to_run)
+    accepted_run_with(c, feed, RUN_COLUMNS, row_to_run)
 }
 
-/// Import validation needs to distinguish a missing summary from one it cannot decode.
-pub(super) fn accepted_import_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    accepted_run_with(c, feed, |r| {
-        let raw: Option<String> = r.get("parse_json")?;
-        let parse = raw
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(error))
-            })?;
-        run_with_summary(r, parse)
+/// The type evidence in the applied parse summary. Older counters and unrelated run columns
+/// have no bearing on the list type. Malformed evidence must still refuse the import.
+pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Summary {
+        misp_type: Option<String>,
+    }
+    let raw: Option<String> = accepted_run_with(c, feed, "parse_json", |r| r.get(0))?.flatten();
+    let Some(raw) = raw else { return Ok(None) };
+    let parsed = if raw.trim_start().starts_with('{') {
+        serde_json::from_str::<Summary>(&raw)
+    } else {
+        Err(serde::de::Error::custom("expected a MISP parse summary object"))
+    };
+    parsed.map(|summary| summary.misp_type).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
 }
 
-fn accepted_run_with(
+fn accepted_run_with<T>(
     c: &Connection,
     feed: &str,
-    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<RunRow>,
-) -> rusqlite::Result<Option<RunRow>> {
+    columns: &'static str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Option<T>> {
     c.query_row(
         &format!(
-            "SELECT {RUN_COLUMNS} FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'
+            "SELECT {columns} FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'
              AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?1), 0)
              ORDER BY id DESC LIMIT 1"
         ),

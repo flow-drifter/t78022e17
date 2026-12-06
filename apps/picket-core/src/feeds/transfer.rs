@@ -150,12 +150,6 @@ pub fn comment(format: FeedFormat) -> &'static str {
     }
 }
 
-/// The list `type` of the run behind the feed's applied entries (its latest applied run; never a
-/// held, rejected or expiry run), inside the transaction that accepts or publishes the import.
-pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> rusqlite::Result<Option<String>> {
-    Ok(super::store::accepted_import_run(c, feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
-}
-
 /// What an export sends: its content type, file name and body.
 pub struct Export {
     pub content_type: &'static str,
@@ -1489,20 +1483,49 @@ pub const MAX_WAITING_IMPORTS_PER_FEED: i64 = 1;
 /// (`feeds.max_download_mib`; policy choice): four imports at the cap.
 pub const MAX_WAITING_IMPORT_CAPS: u64 = 4;
 
-/// Why an import wasn't accepted.
-enum Refused {
-    /// The feed was deleted, created again or edited while the import was read.
-    Changed,
-    /// The feed already holds [`MAX_WAITING_IMPORTS_PER_FEED`] waiting imports.
-    FeedFull,
-    /// Waiting imports hold [`MAX_WAITING_IMPORT_CAPS`] download caps of blobs.
-    BytesFull,
+/// Check the binding and waiting capacity using the caller's snapshot. Rows of this feed
+/// left behind by a source edit will be removed at publication and consume no capacity here.
+fn provider_import_refusal(
+    c: &rusqlite::Connection,
+    feed: &str,
+    source_gen: Option<i64>,
+    binding: &super::store::ImportBinding,
+    size: u64,
+    max_bytes: u64,
+) -> rusqlite::Result<Option<SaveError>> {
+    if !super::store::source_current(c, feed, source_gen)? || !reads_as(c, feed, binding)? {
+        return Ok(Some(SaveError::Conflict {
+            current:
+                "the feed was deleted, created again or edited while the import was read; import it again"
+                    .into(),
+        }));
+    }
+    let waiting: i64 = c.query_row(
+        "SELECT count(*) FROM feed_imports WHERE feed_id = ?1 AND source_gen IS ?2",
+        rusqlite::params![feed, source_gen],
+        |r| r.get(0),
+    )?;
+    if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
+        return Ok(Some(SaveError::Busy(
+            "an earlier import into this feed is still waiting for its run",
+        )));
+    }
+    let held: i64 = c.query_row(
+        "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob
+         WHERE i.feed_id <> ?1 OR i.source_gen IS ?2",
+        rusqlite::params![feed, source_gen],
+        |r| r.get(0),
+    )?;
+    if crate::util::nonneg(held).saturating_add(size) > max_bytes {
+        return Ok(Some(SaveError::Busy(
+            "imports waiting for their runs already hold the disk space they may use",
+        )));
+    }
+    Ok(None)
 }
 
-/// A merge into a provider feed (feeds.md §4): it compresses the import's file, waits for the
-/// feed's run in progress, then, in one transaction, checks that the feed is still the one the
-/// import was checked against (no deletion, re-creation or source edit: its source generation;
-/// the same format, `format_options` and MISP list type) and that the import fits the waiting
+/// A merge into a provider feed (feeds.md §4) waits for the feed, checks its eligibility, then
+/// compresses the file outside the database writer. Publication rechecks its binding and waiting
 /// imports' bounds (README §2 Bounded: [`MAX_WAITING_IMPORTS_PER_FEED`],
 /// [`MAX_WAITING_IMPORT_CAPS`]; else `503`, nothing stored), stores its file as a blob and
 /// records it as a pending import (`feed_imports`) — so an accepted import survives a full heavy
@@ -1515,9 +1538,6 @@ async fn merge_provider(
     made: Made,
     upload: manual::Upload,
 ) -> Result<Imported, SaveError> {
-    // The file's gzip form first, on a blocking thread, holding neither the feed nor the core
-    // database writer: the transaction below only renames it into the blob store.
-    let (mut file, _upload) = upload.compress(made.file).await?;
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
     loop {
         if state.feeds.acquire_for_import(&def.id) {
@@ -1538,62 +1558,49 @@ async fn merge_provider(
     let b2 = binding.clone();
     let (cap, _) = manual::caps(state);
     let max_bytes = cap.saturating_mul(MAX_WAITING_IMPORT_CAPS);
-    let accepted = state
+    let size = made.file.size();
+    let lookup_feed = feed.clone();
+    let refused = state
+        .db
+        .read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            Ok::<_, anyhow::Error>(provider_import_refusal(
+                &tx,
+                &lookup_feed,
+                source_gen,
+                &b2,
+                size,
+                max_bytes,
+            )?)
+        })
+        .await?;
+    if let Some(why) = refused {
+        return Err(why);
+    }
+    #[cfg(feature = "testkit")]
+    state
+        .feeds
+        .sqs
+        .checkpoint(super::sqs::PausePoint::ImportBeforeCompression)
+        .await;
+    let (mut file, _upload) = upload.compress(made.file).await?;
+    let import = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let same_feed = super::store::source_current(&tx, &feed, source_gen)?;
-            if !(same_feed && reads_as(&tx, &feed, &b2)?) {
-                return Ok::<_, anyhow::Error>(Err(Refused::Changed));
+            if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size, max_bytes)? {
+                return Ok::<_, anyhow::Error>(Err(why));
             }
-            // Imports a source edit left behind can never run (their run drops them): they hold
-            // no place.
             tx.execute(
                 "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
                 rusqlite::params![feed, source_gen],
             )?;
-            let waiting: i64 = tx.query_row(
-                "SELECT count(*) FROM feed_imports WHERE feed_id = ?1",
-                [&feed],
-                |r| r.get(0),
-            )?;
-            if waiting >= MAX_WAITING_IMPORTS_PER_FEED {
-                return Ok(Err(Refused::FeedFull));
-            }
-            let held: i64 = tx.query_row(
-                "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob",
-                [],
-                |r| r.get(0),
-            )?;
-            if crate::util::nonneg(held).saturating_add(file.size()) > max_bytes {
-                return Ok(Err(Refused::BytesFull));
-            }
             let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
-            let id = super::store::add_import(&tx, &feed, &blob, source_gen, &b2)?;
+            let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
             tx.commit()?;
             Ok(Ok(id))
         })
-        .await?;
-    let import = match accepted {
-        Ok(id) => id,
-        Err(Refused::Changed) => {
-            return Err(SaveError::Conflict {
-                current:
-                    "the feed was deleted, created again or edited while the import was read; import it again"
-                        .into(),
-            });
-        }
-        Err(Refused::FeedFull) => {
-            return Err(SaveError::Busy(
-                "an earlier import into this feed is still waiting for its run",
-            ));
-        }
-        Err(Refused::BytesFull) => {
-            return Err(SaveError::Busy(
-                "imports waiting for their runs already hold the disk space they may use",
-            ));
-        }
-    };
+        .await??;
     hold.state = None;
     state.feeds.import_accepted(&def.id, import);
     state
@@ -1635,7 +1642,9 @@ pub(super) fn reads_as(
             _ => false,
         }
     });
-    Ok(same_format && (b.format != FeedFormat::MispWarninglist || misp_type_in(c, feed)? == b.misp_type))
+    Ok(same_format
+        && (b.format != FeedFormat::MispWarninglist
+            || super::store::applied_misp_type(c, feed)? == b.misp_type))
 }
 
 /// Frees a feed an import took busy, unless its run took it over.
@@ -1703,7 +1712,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn misp_import_distinguishes_an_absent_run_from_an_unreadable_run() {
+    fn misp_import_reads_only_type_evidence_from_the_applied_run() {
         let dir = tempfile::tempdir().unwrap();
         let opts = crate::db::DbOptions::core(dir.path());
         crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
@@ -1720,7 +1729,7 @@ mod tests {
         let binding = super::super::store::ImportBinding {
             format: def.format,
             format_options: def.format_options,
-            misp_type: misp_type_in(&tx, feed).unwrap(),
+            misp_type: super::super::store::applied_misp_type(&tx, feed).unwrap(),
         };
         assert!(binding.misp_type.is_none());
         assert!(reads_as(&tx, feed, &binding).unwrap());
@@ -1740,7 +1749,7 @@ mod tests {
             rusqlite::params![feed, r#"{"misp_type":"string","lines":"old-shape"}"#],
         )
         .unwrap();
-        assert!(reads_as(&tx, feed, &binding).is_err());
+        assert!(!reads_as(&tx, feed, &binding).unwrap());
         for empty in [None, Some("{}")] {
             tx.execute(
                 "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
@@ -1754,8 +1763,21 @@ mod tests {
             [feed],
         )
         .unwrap();
-        assert!(misp_type_in(&tx, feed).is_err());
-        assert!(reads_as(&tx, feed, &binding).is_err());
+        assert!(reads_as(&tx, feed, &binding).unwrap());
+        for bad in [
+            "invalid",
+            "[]",
+            "null",
+            r#"{"misp_type":17}"#,
+            r#"{"misp_type":null,"misp_type":"string"}"#,
+        ] {
+            tx.execute(
+                "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+                rusqlite::params![feed, bad],
+            )
+            .unwrap();
+            assert!(reads_as(&tx, feed, &binding).is_err(), "{bad}");
+        }
     }
 
     /// FP4 (feeds.md §4): a MISP merge joins the lists in order (duplicates collapse) and the

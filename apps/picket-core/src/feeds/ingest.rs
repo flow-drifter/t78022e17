@@ -776,11 +776,17 @@ impl IngestJob {
         let mut stale_import: Option<(&'static str, String)> = None;
         if let Work::Import { import, source_gen } = &self.work {
             let (id, f2, sgen) = (*import, feed.clone(), *source_gen);
+            let misp = def.format == crate::config::model::FeedFormat::MispWarninglist;
             let (row, applied_type) = self
                 .state
                 .db
                 .read(move |c| {
-                    Ok::<_, anyhow::Error>((store::import_by_id(c, id)?, store::applied_misp_type(c, &f2)?))
+                    let ty = if misp {
+                        store::applied_misp_type(c, &f2)?
+                    } else {
+                        None
+                    };
+                    Ok::<_, anyhow::Error>((store::import_by_id(c, id)?, ty))
                 })
                 .await?;
             let Some(row) = row.filter(|r| r.feed == self.feed && r.source_gen == sgen) else {
