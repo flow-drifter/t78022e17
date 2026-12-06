@@ -188,13 +188,9 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
     }
     let mut out = PinnedRevisions::default();
     let rows: Vec<PinnedRow> = {
-        let mut st = c.prepare_cached(
-            "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
-             FROM activation_windows
-             WHERE status IN ('open', 'pending')
-               AND max(coalesce(closed_at, started_at), coalesce(last_query_at, started_at)) >= ?1",
-        )?;
-        st.query_map([log_cutoff], |r| {
+        const BOUNDARY_EXPR: &str = "coalesce(closed_at, started_at)";
+        const QUERY_EXPR: &str = "coalesce(last_query_at, started_at)";
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok(PinnedRow {
                 edge_id: r.get(0)?,
                 boot: r.get(1)?,
@@ -202,8 +198,28 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
                 target: r.get(3)?,
                 leftover_json: r.get(4)?,
             })
-        })?
-        .collect::<rusqlite::Result<_>>()?
+        };
+        if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(log_cutoff) {
+            let mut st = c.prepare_cached(&format!(
+                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
+                 FROM activation_windows
+                 WHERE status IN ('open', 'pending')
+                   AND ({} OR {})",
+                crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
+                crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
+            ))?;
+            st.query_map(params![year, rest], map_row)?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            let mut st = c.prepare_cached(
+                "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
+                 FROM activation_windows
+                 WHERE status IN ('open', 'pending')
+                   AND (coalesce(closed_at, started_at) >= ?1 OR coalesce(last_query_at, started_at) >= ?1)",
+            )?;
+            st.query_map([log_cutoff], map_row)?
+                .collect::<rusqlite::Result<_>>()?
+        }
     };
     let mut lookup = c.prepare_cached(
         "SELECT manifest_id, body_json FROM edge_manifests

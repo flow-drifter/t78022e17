@@ -95,11 +95,27 @@ pub(crate) fn parse_negative_year_ts(s: &str) -> Option<(i32, &str)> {
 /// `'.' = 0x2E`, before `'0'..'9'`).
 pub(crate) fn negative_year_before_sql(expr: &str, year_param: &str, rest_param: &str) -> String {
     format!(
-        "({expr} >= '-' AND {expr} < '.' AND (\
+        "({expr} >= '-' AND {expr} < '.' AND instr(substr({expr}, 2), '-') > 1 AND (\
             CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) < {year_param} \
             OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
                 AND substr({expr}, instr(substr({expr}, 2), '-') + 2) < {rest_param})\
         ))"
+    )
+}
+
+/// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) at or
+/// temporally later than a negative-year cutoff `(year_param, rest_param)` where `year_param < 0`
+/// and `rest_param` is `MM-DDTHH:MM:SS.ffffffZ`.
+///
+/// Every non-negative year (`'0'..'9'`) is later than every negative-year cutoff; negative-year
+/// rows compare parsed year `INTEGER` first and month/day/time TEXT within the same year.
+pub(crate) fn negative_year_at_or_after_sql(expr: &str, year_param: &str, rest_param: &str) -> String {
+    format!(
+        "({expr} >= '0' OR ({expr} >= '-' AND {expr} < '.' AND instr(substr({expr}, 2), '-') > 1 AND (\
+            CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) > {year_param} \
+            OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
+                AND substr({expr}, instr(substr({expr}, 2), '-') + 2) >= {rest_param})\
+        )))"
     )
 }
 

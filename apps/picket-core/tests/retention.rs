@@ -1522,3 +1522,266 @@ async fn bundle_retention_orders_negative_year_cutoffs_and_timestamp_min_tempora
     )
     .await;
 }
+
+/// #130: `logs::transition_check::pinned_revisions` compares both `coalesce(closed_at, started_at)`
+/// and `coalesce(last_query_at, started_at)` temporally across negative-year cutoffs (rather than
+/// SQLite lexical `max(...) >= ?1`), so active windows pin their referenced bundle heads through
+/// `BundleRetention` while expired negative-year windows release theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn pinned_revisions_orders_negative_year_windows_and_preserves_bundle_heads() {
+    use picket_api::edge_config::Manifest;
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::logs::transition_check::pinned_revisions;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let c = common::start_core(Some(serde_json::json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+
+    let us = jiff::SignedDuration::from_micros(1);
+    let cutoff_neg5: Timestamp = "-000005-06-15T12:00:00Z".parse().unwrap();
+    let cutoff_neg5_s = picket_core::util::ts(&cutoff_neg5);
+    let cutoff_min_s = picket_core::util::ts(&Timestamp::MIN);
+    let year0: Timestamp = "0000-01-01T00:00:00Z".parse().unwrap();
+    let cutoff_zero_s = picket_core::util::ts(&year0);
+
+    let old_ver_ts = picket_core::util::ts(&"-000008-01-01T00:00:00Z".parse().unwrap());
+    let started_neg6 = picket_core::util::ts(&"-000006-01-01T00:00:00Z".parse().unwrap());
+    let query_neg6 = picket_core::util::ts(&"-000006-06-01T00:00:00Z".parse().unwrap());
+    let closed_before = picket_core::util::ts(&picket_api::time::saturating_sub(cutoff_neg5, us));
+    let query_neg1 = picket_core::util::ts(&"-000001-06-01T00:00:00Z".parse().unwrap());
+    let started_neg1 = picket_core::util::ts(&"-000001-01-01T00:00:00Z".parse().unwrap());
+
+    let labels = [
+        "query_later_neg",
+        "boundary_at",
+        "expired_neg",
+        "pos_year",
+        "open_later_neg",
+        "unpinned",
+    ];
+    let mut head_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut manifest_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut reg_blobs: Vec<(String, u64)> = Vec::new();
+    let mut manifests_to_insert: Vec<(String, i64, String)> = Vec::new();
+    for (idx, label) in labels.iter().enumerate() {
+        let payload = format!("pinned-neg-year-head-{label}");
+        let head = picket_core::blobs::write_file(&c.state.data_dir, payload.as_bytes()).unwrap();
+        head_ids.insert(*label, head.clone());
+        reg_blobs.push((head.clone(), payload.len() as u64));
+        if *label != "unpinned" {
+            let mut m = Manifest::default();
+            m.bundles.insert("pin".into(), head);
+            let body = serde_json::to_string(&m).unwrap();
+            let mid = picket_api::ids::object_id(body.as_bytes());
+            manifest_ids.insert(*label, mid.clone());
+            manifests_to_insert.push((mid, idx as i64 + 1, body));
+        }
+    }
+
+    type WindowSpec = (String, String, String, Option<String>, Option<String>);
+    let win_specs: Vec<WindowSpec> = vec![
+        (
+            "aa00000000000001".into(),
+            manifest_ids["query_later_neg"].clone(),
+            started_neg6.clone(),
+            None,
+            Some(query_neg1),
+        ),
+        (
+            "aa00000000000002".into(),
+            manifest_ids["boundary_at"].clone(),
+            started_neg6.clone(),
+            Some(cutoff_neg5_s.clone()),
+            Some(query_neg6.clone()),
+        ),
+        (
+            "aa00000000000003".into(),
+            manifest_ids["expired_neg"].clone(),
+            started_neg6.clone(),
+            Some(closed_before),
+            Some(query_neg6),
+        ),
+        (
+            "aa00000000000004".into(),
+            manifest_ids["pos_year"].clone(),
+            started_neg6,
+            None,
+            Some(cutoff_zero_s.clone()),
+        ),
+        (
+            "aa00000000000005".into(),
+            manifest_ids["open_later_neg"].clone(),
+            started_neg1,
+            None,
+            None,
+        ),
+    ];
+
+    let all_heads: Vec<String> = head_ids.values().cloned().collect();
+    let old_ts_db = old_ver_ts.clone();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            for (blob, size) in &reg_blobs {
+                picket_core::blobs::register_at(
+                    &tx,
+                    blob,
+                    picket_core::blobs::kind::BUNDLE,
+                    *size,
+                    &old_ts_db,
+                )?;
+            }
+            for head in &all_heads {
+                tx.execute(
+                    "INSERT INTO bundle_versions
+                       (bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, superseded_at)
+                     VALUES ('pin', ?1, '{}', '{}', 'def', ?2, ?2)",
+                    rusqlite::params![head, old_ts_db],
+                )?;
+                tx.execute(
+                    "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('pin', ?1, ?1)",
+                    [head],
+                )?;
+            }
+            for (mid, seq, body) in &manifests_to_insert {
+                tx.execute(
+                    "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+                     VALUES (?1, 'e-pin', ?2, ?3, ?4)",
+                    rusqlite::params![mid, seq, old_ts_db, body],
+                )?;
+            }
+            for (i, (aid, mid, started, closed, last_q)) in win_specs.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind, target_object_id,
+                         start_seq, started_at, closed_at, last_query_at, status, dirty
+                     ) VALUES ('e-pin', ?1, ?2, 'attempt', ?3, ?4, ?5, ?6, ?7, 'open', 0)",
+                    rusqlite::params![aid, format!("boot-{i}"), mid, i as i64 + 1, started, closed, last_q],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let pinned_at = |cutoff: String| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(move |conn| Ok::<_, anyhow::Error>(pinned_revisions(conn, &cutoff)?))
+                .await
+                .unwrap()
+        }
+    };
+    let head_set = |names: &[&str]| -> BTreeSet<(String, String)> {
+        names
+            .iter()
+            .map(|n| ("pin".to_string(), head_ids[n].clone()))
+            .collect()
+    };
+
+    // 1. At Timestamp::MIN every negative and year-0 window is temporally >= cutoff.
+    assert_eq!(
+        pinned_at(cutoff_min_s).await.bundles,
+        head_set(&[
+            "query_later_neg",
+            "boundary_at",
+            "expired_neg",
+            "pos_year",
+            "open_later_neg",
+        ]),
+        "Timestamp::MIN cutoff pins every window at or after Timestamp::MIN"
+    );
+
+    // 2. At -000005-06-15T12:00:00Z, lexical `max` and lexical `>=` fail on both
+    // `query_later_neg` (later negative year in last_query_at) and `expired_neg` (older negative
+    // year in started_at/closed_at); temporal ordering pins the four active windows and drops only
+    // `expired_neg`.
+    assert_eq!(
+        pinned_at(cutoff_neg5_s).await.bundles,
+        head_set(&["query_later_neg", "boundary_at", "pos_year", "open_later_neg"]),
+        "negative-year cutoff pins active boundary/query windows and excludes expired negative window"
+    );
+
+    // 3. At 0000-01-01T00:00:00Z, only the window with a year-0 `last_query_at` remains pinned.
+    assert_eq!(
+        pinned_at(cutoff_zero_s).await.bundles,
+        head_set(&["pos_year"]),
+        "year-0 cutoff excludes all negative-year windows and keeps year-0 query window"
+    );
+
+    // 4. End-to-end `BundleRetention` at `cutoff_neg5 + query_logs`: the four pinned heads stay in
+    // `bundle_versions` (stamped `last_used_at = now`) and keep their blobs on disk, while the
+    // expired-window head and unpinned head are collected along with their blobs.
+    let log_window = c.state.settings().retention.query_logs.as_duration();
+    let run_now = cutoff_neg5.checked_add(log_window).unwrap();
+    let run_now_s = picket_core::util::ts(&run_now);
+    let cx = RetentionCx {
+        clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(run_now))).into(),
+        settings: c.state.settings(),
+    };
+    let hook = BundleRetention::of(&c.state);
+    while hook.step(&cx).await.unwrap() == Step::More {}
+
+    let versions: BTreeMap<String, Option<String>> = c
+        .state
+        .db
+        .read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT head_id, last_used_at FROM bundle_versions WHERE bundle_id = 'pin'")?;
+            let map = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            Ok::<_, anyhow::Error>(map)
+        })
+        .await
+        .unwrap();
+
+    for kept in ["query_later_neg", "boundary_at", "pos_year", "open_later_neg"] {
+        let h = &head_ids[kept];
+        assert_eq!(
+            versions.get(h),
+            Some(&Some(run_now_s.clone())),
+            "pinned head {kept} ({h}) stays and is stamped in use"
+        );
+        let h_q = h.clone();
+        let row = c
+            .state
+            .db
+            .read(move |conn| picket_core::blobs::info(conn, &h_q))
+            .await
+            .unwrap();
+        assert!(row.is_some(), "pinned head blob row {kept} stays");
+        assert!(
+            picket_core::blobs::path(&c.state.data_dir, h).unwrap().exists(),
+            "pinned head blob file {kept} stays"
+        );
+    }
+    for dropped in ["expired_neg", "unpinned"] {
+        let h = &head_ids[dropped];
+        assert!(
+            !versions.contains_key(h),
+            "unpinned/expired head {dropped} ({h}) is collected"
+        );
+        let h_q = h.clone();
+        let row = c
+            .state
+            .db
+            .read(move |conn| picket_core::blobs::info(conn, &h_q))
+            .await
+            .unwrap();
+        assert!(row.is_none(), "collected head blob row {dropped} removed");
+        assert!(
+            !picket_core::blobs::path(&c.state.data_dir, h).unwrap().exists(),
+            "collected head blob file {dropped} removed"
+        );
+    }
+}
