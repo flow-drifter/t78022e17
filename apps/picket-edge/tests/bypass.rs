@@ -1506,10 +1506,11 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
 /// edge.md §12: a device re-check grants again an address its IP allow lists, and the device
 /// holds, whose entry the device has lost: what an extension leaves when it takes the entry off
 /// an address another device holds and then can't write the allow that stops listing it, once
-/// the address is the device's again. It stays listed once. On this single-threaded runtime no
-/// other task runs between the revoke and the explicit re-check, so the entry is gone when that
-/// re-check starts, whatever the event re-checks still have queued; one of those running too
-/// waits for the same lock, and can only find the entry back.
+/// the address is the device's again. It stays listed once. On this single-threaded runtime the
+/// setup's `Gained` has been taken by the event re-checks by the time the PATCH returns (they ran
+/// while it awaited), and a re-check of the test's own queues behind any re-check that event
+/// started (the lock is first come, first served): once it returns, none is left, and no other
+/// task runs between the revoke and the explicit re-check that follows.
 #[tokio::test(flavor = "current_thread")]
 async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() {
     use picket_edge::neighbours::{Change, format_mac};
@@ -1536,6 +1537,7 @@ async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() 
     let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
     let device = format_mac(&a);
     let keys = picket_edge::bypass::allow_keys(&stored());
+    edge.bypass.recheck_device(&edge, &device).await;
     assert!(edge.fw.holds_allow(&device, &keys[0]));
     edge.fw.revoke_allow(&device, &keys);
     assert!(!edge.fw.holds_allow(&device, &keys[0]), "the entry is taken");
