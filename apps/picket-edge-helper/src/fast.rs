@@ -111,8 +111,19 @@ impl<B: Backend> Worker<B> {
             self.b.ipset_del(&ops)
         };
         let mut no_set = false;
-        for ((i, op), r) in idx.iter().zip(&ops).zip(results) {
-            let Err(e) = r else { continue };
+        let mut results = results.into_iter();
+        for (&i, op) in idx.iter().zip(&ops) {
+            let e = match results.next() {
+                Some(Ok(())) => continue,
+                Some(Err(e)) => e,
+                None => {
+                    failed.push(EntryFailure {
+                        index: i,
+                        reason: "short_batch".into(),
+                    });
+                    continue;
+                }
+            };
             if e.is_set_full() {
                 let due = self
                     .last_full
@@ -125,7 +136,7 @@ impl<B: Backend> Worker<B> {
             }
             no_set |= e.is_no_set();
             failed.push(EntryFailure {
-                index: *i,
+                index: i,
                 reason: e.reason(),
             });
         }
@@ -245,5 +256,75 @@ mod tests {
         let g6 = to_op(&entry("picket-g6", None, "2001:db8::1", 5), false).unwrap();
         assert_eq!(g6.timeout, None);
         assert_eq!(g6.elem, Elem::ip("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn multi_datagram_fast_delete_stops_on_transport_error_and_reports_exact_indices() {
+        use std::net::Ipv4Addr;
+
+        use crate::fake::FakeBackend;
+        use crate::ipset::{CreateSpec, SetFamily, SetType};
+
+        let b = Arc::new(FakeBackend::new());
+        b.ipset_create(&CreateSpec {
+            name: sets::PICKET_G4.into(),
+            set_type: SetType::HashIp,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: sets::MAXELEM,
+        })
+        .unwrap();
+
+        let add_ops: Vec<SetOp> = (0..150u32)
+            .map(|i| SetOp {
+                set: sets::PICKET_G4,
+                elem: Elem::ip(Ipv4Addr::new(10, 88, (i / 256) as u8, (i % 256) as u8).into()),
+                timeout: Some(300),
+            })
+            .collect();
+        assert!(b.ipset_add(&add_ops).iter().all(Result::is_ok));
+
+        // Build a 151-entry delete batch with an invalid entry at index 2 and 150 valid entries
+        // spanning > 2 netlink datagrams (64 entries each). Fault at valid op 64 stops the rest.
+        let mut req_entries: Vec<SetEntry> = (0..150u32)
+            .map(|i| SetEntry {
+                set: sets::PICKET_G4.into(),
+                src: None,
+                dst: Ipv4Addr::new(10, 88, (i / 256) as u8, (i % 256) as u8).into(),
+                timeout_s: 1,
+            })
+            .collect();
+        req_entries.insert(2, entry(sets::PICKET_G4, Some("10.0.0.1"), "1.1.1.1", 1));
+        b.st().del_faults.push_back((64, IpsetError::Timeout));
+
+        let (etx, _erx) = sync_channel(4);
+        let mut w = Worker {
+            b: Arc::clone(&b),
+            shared: Shared::new(),
+            engine: etx,
+            last_full: HashMap::new(),
+            last_trigger: None,
+        };
+        let resp = w.run_ops(&req_entries, false);
+        assert!(!resp.ok);
+        // Expected failures: index 2 ("unexpected_src") + indices 65..=150 ("netlink_timeout").
+        assert_eq!(resp.failed.len(), 1 + 86);
+        assert_eq!(resp.failed[0].index, 2);
+        assert_eq!(resp.failed[0].reason, "unexpected_src");
+        for (pos, f) in resp.failed[1..].iter().enumerate() {
+            assert_eq!(f.index, 65 + pos);
+            assert_eq!(f.reason, "netlink_timeout");
+        }
+        assert_eq!(b.members(sets::PICKET_G4).len(), 86);
+
+        // Retrying the failed valid entries on the next delete succeeds cleanly.
+        let retry_entries: Vec<SetEntry> = resp.failed[1..]
+            .iter()
+            .map(|f| req_entries[f.index].clone())
+            .collect();
+        let resp2 = w.run_ops(&retry_entries, false);
+        assert!(resp2.ok && resp2.failed.is_empty(), "{resp2:?}");
+        assert!(b.members(sets::PICKET_G4).is_empty());
     }
 }

@@ -176,6 +176,83 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         true
     }
 
+    fn collect_live_batch(
+        &mut self,
+        pending: &mut Vec<(&'static str, Elem, u32)>,
+        start: Duration,
+        live: &mut Vec<(&'static str, Elem, u32)>,
+        ops: &mut Vec<AgedAddOp>,
+    ) {
+        let now = self.b.mono();
+        live.clear();
+        ops.clear();
+        for (set, elem, t_s) in pending.drain(..) {
+            if Self::remaining_secs(self.mono_start, start, t_s, now).is_none() {
+                // Ran out while the restore was reading, adding, or recovering earlier entries.
+                self.report.skipped += 1;
+                continue;
+            }
+            live.push((set, elem, t_s));
+            ops.push(AgedAddOp { set, elem });
+        }
+    }
+
+    fn apply_aged_results(
+        &mut self,
+        live: &mut Vec<(&'static str, Elem, u32)>,
+        results: Vec<AgedAddResult>,
+        pending: &mut Vec<(&'static str, Elem, u32)>,
+    ) -> usize {
+        let mut results = results.into_iter();
+        let mut socket_resolved = 0usize;
+        for entry in live.drain(..) {
+            match results.next() {
+                Some(AgedAddResult::Added) => {
+                    self.report.restored += 1;
+                    socket_resolved += 1;
+                }
+                Some(AgedAddResult::Skipped) => {
+                    // Expired during socket open/negotiation or prior chunk ACK waits.
+                    self.report.skipped += 1;
+                }
+                Some(AgedAddResult::Err(e)) if !e.is_transport() => {
+                    self.report.failed += 1;
+                    socket_resolved += 1;
+                }
+                Some(AgedAddResult::Err(_)) | None => {
+                    pending.push(entry);
+                }
+            }
+        }
+        socket_resolved
+    }
+
+    fn charge_recovery(
+        &mut self,
+        attempts: usize,
+        has_pending: bool,
+        socket_resolved: usize,
+        attempt_start: Duration,
+        last_chunk_start: Option<Duration>,
+        attempt_end: Duration,
+    ) {
+        let attempt_dur = attempt_end.saturating_sub(attempt_start);
+        if attempts > 0 {
+            // Recovery retries count in full against the transport-recovery budget.
+            self.recovery_spent = self.recovery_spent.saturating_add(attempt_dur);
+        } else if has_pending {
+            // Initial attempt hit a transport error: charge the failing chunk's duration (or
+            // full attempt duration if nothing resolved) so recurring partial failures cannot
+            // bypass the recovery budget, without charging earlier healthy chunks.
+            let overhead = if socket_resolved == 0 {
+                attempt_dur
+            } else {
+                attempt_end.saturating_sub(last_chunk_start.unwrap_or(attempt_start))
+            };
+            self.recovery_spent = self.recovery_spent.saturating_add(overhead);
+        }
+    }
+
     /// Flushes buffered entries with per-chunk re-aging (after socket open/negotiation and prior
     /// chunk ACK waits) and bounded fresh-socket recovery for transport-interrupted/unsent entries.
     ///
@@ -199,18 +276,7 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
         let mut previous_resolved = 0;
 
         loop {
-            let now = self.b.mono();
-            live.clear();
-            ops.clear();
-            for (set, elem, t_s) in pending.drain(..) {
-                if Self::remaining_secs(self.mono_start, start, t_s, now).is_none() {
-                    // Ran out while the restore was reading, adding, or recovering earlier entries.
-                    self.report.skipped += 1;
-                    continue;
-                }
-                live.push((set, elem, t_s));
-                ops.push(AgedAddOp { set, elem });
-            }
+            self.collect_live_batch(&mut pending, start, &mut live, &mut ops);
             if ops.is_empty() {
                 break;
             }
@@ -227,43 +293,15 @@ impl<B: Backend + ?Sized> Ctx<'_, B> {
                 Self::remaining_secs(mono_start, start, live[idx].2, chunk_now)
             });
             let attempt_end = self.b.mono();
-            let attempt_dur = attempt_end.saturating_sub(attempt_start);
-
-            let mut results = results.into_iter();
-            let mut socket_resolved = 0usize;
-            for entry in live.drain(..) {
-                match results.next() {
-                    Some(AgedAddResult::Added) => {
-                        self.report.restored += 1;
-                        socket_resolved += 1;
-                    }
-                    Some(AgedAddResult::Skipped) => {
-                        // Expired during socket open/negotiation or prior chunk ACK waits.
-                        self.report.skipped += 1;
-                    }
-                    Some(AgedAddResult::Err(e)) if !e.is_transport() => {
-                        self.report.failed += 1;
-                        socket_resolved += 1;
-                    }
-                    Some(AgedAddResult::Err(_)) | None => {
-                        pending.push(entry);
-                    }
-                }
-            }
-            if attempts > 0 {
-                // Recovery retries count in full against the transport-recovery budget.
-                self.recovery_spent = self.recovery_spent.saturating_add(attempt_dur);
-            } else if !pending.is_empty() {
-                // Initial attempt hit a transport error: charge the failing chunk's duration (or
-                // full attempt duration if nothing resolved) so recurring partial failures cannot
-                // bypass the recovery budget, without charging earlier healthy chunks.
-                let overhead = if socket_resolved == 0 {
-                    attempt_dur
-                } else {
-                    attempt_end.saturating_sub(last_chunk_start.unwrap_or(attempt_start))
-                };
-                self.recovery_spent = self.recovery_spent.saturating_add(overhead);
-            }
+            let socket_resolved = self.apply_aged_results(&mut live, results, &mut pending);
+            self.charge_recovery(
+                attempts,
+                !pending.is_empty(),
+                socket_resolved,
+                attempt_start,
+                last_chunk_start,
+                attempt_end,
+            );
             if pending.is_empty() {
                 break;
             }

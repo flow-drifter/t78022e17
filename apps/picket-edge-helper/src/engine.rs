@@ -20,7 +20,7 @@ use picket_api::helper::{
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, SetOp};
-use crate::ipset::{CreateSpec, Elem, IpsetError, SetFamily, SetHeader, SetType};
+use crate::ipset::{CreateSpec, Elem, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, DNS6, FWD, Found, MON, Platform};
 use crate::iptables::model::Table;
 use crate::iptables::nat::{IfAddr, redirect_present};
@@ -200,29 +200,42 @@ fn compatible(h: &SetHeader, d: &SetDef) -> bool {
         && h.maxelem.is_none_or(|m| m == d.maxelem)
 }
 
-/// Record the first batch failure and report whether any operation succeeded.
-fn record_static_results(
-    results: Vec<Result<(), IpsetError>>,
-    expected: usize,
-    failed: &mut Option<String>,
-) -> bool {
-    if results.len() != expected {
-        failed.get_or_insert_with(|| "short_batch".into());
-    }
-    let mut succeeded = false;
-    for result in results {
-        match result {
-            Ok(()) => succeeded = true,
-            Err(e) => {
-                failed.get_or_insert_with(|| e.reason());
+/// Returns whether two CIDRs overlap (share at least one address).
+fn cidrs_overlap(a: (IpAddr, u8), b: (IpAddr, u8)) -> bool {
+    match (a, b) {
+        ((IpAddr::V4(ip_a), len_a), (IpAddr::V4(ip_b), len_b)) => {
+            let prefix = len_a.min(len_b).min(32);
+            prefix == 0 || {
+                let mask = u32::MAX << (32 - prefix);
+                (u32::from(ip_a) & mask) == (u32::from(ip_b) & mask)
             }
         }
+        ((IpAddr::V6(ip_a), len_a), (IpAddr::V6(ip_b), len_b)) => {
+            let prefix = len_a.min(len_b).min(128);
+            prefix == 0 || {
+                let mask = u128::MAX << (128 - prefix);
+                (u128::from(ip_a) & mask) == (u128::from(ip_b) & mask)
+            }
+        }
+        _ => false,
     }
-    succeeded
 }
 
-/// Maximum bounded fresh-socket retries for transport-interrupted static/exempt deletions.
+struct StaticSyncState {
+    refill_adds: Vec<SetOp>,
+    blocked_adds: Vec<(IpAddr, u8)>,
+    failed: Option<String>,
+    capacity_error: Option<String>,
+    refill_transport_error: Option<String>,
+    transport_failed: bool,
+}
+
+/// Maximum bounded fresh-socket retries for transport-interrupted static/exempt batches.
 const MAX_STATIC_DEL_RETRIES: usize = 3;
+
+fn should_stop_static_retry(retries: usize, resolved: usize, prior_transport_failure: bool) -> bool {
+    ((retries > 0 || prior_transport_failure) && resolved == 0) || retries >= MAX_STATIC_DEL_RETRIES
+}
 
 impl<B: Backend> Engine<B> {
     pub fn new(b: Arc<B>, shared: Arc<Shared>, platform: Platform) -> Self {
@@ -295,6 +308,13 @@ impl<B: Backend> Engine<B> {
                 .collect();
             if !timed.is_empty() {
                 match snapshot::restore(&*self.b, &timed) {
+                    Ok(r) if r.failed > 0 => tracing::warn!(
+                        restored = r.restored,
+                        skipped = r.skipped,
+                        failed = r.failed,
+                        clock_earlier = r.clock_earlier,
+                        "snapshot restore finished with unresolved entries"
+                    ),
                     Ok(r) if r != snapshot::RestoreReport::default() => tracing::info!(
                         restored = r.restored,
                         skipped = r.skipped,
@@ -592,109 +612,214 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Add before deleting to keep coverage continuous. If a transport error interrupts the
-    /// additions (leaving later replacements unattempted), stop before deleting preexisting
-    /// members so coverage is preserved for the next pass. Retry `set_full` failures only if a
-    /// deletion made space, and preserve the first error that a retry cannot resolve.
+    /// Add before deleting to keep coverage continuous. Any addition that fails for a non-`set_full`
+    /// reason defers only preexisting deletions whose CIDR overlaps that unadded replacement, so
+    /// independent revocations still converge even under repeated add transport failures. Verified
+    /// `set_full`-eligible additions refill immediately after each deletion round that frees slots.
     fn update_static_members(
         &self,
         set: &'static str,
         want: BTreeSet<(IpAddr, u8)>,
         have: BTreeSet<(IpAddr, u8)>,
     ) -> Option<String> {
-        let op = |&(ip, prefix)| SetOp {
-            set,
-            elem: Elem::net(ip, prefix),
-            timeout: None,
-        };
-        let mut adds: Vec<_> = want.difference(&have).map(op).collect();
-        let mut failed = None;
-        let mut capacity_error = None;
-        let mut add_interrupted = false;
-        if !adds.is_empty() {
-            let mut results = self.b.ipset_add_ctl(&adds).into_iter();
-            adds.retain(|_| match results.next() {
-                Some(Ok(())) => false,
-                Some(Err(e)) if e.is_set_full() => {
-                    capacity_error = Some(e.reason());
-                    true
-                }
-                Some(Err(e)) => {
-                    add_interrupted |= e.is_transport();
-                    failed.get_or_insert_with(|| e.reason());
-                    false
-                }
-                None => {
-                    add_interrupted = true;
-                    failed.get_or_insert_with(|| "short_batch".into());
-                    false
-                }
-            });
-            if add_interrupted {
-                return failed;
-            }
-            if adds.is_empty() {
-                adds.shrink_to_fit();
-            }
-        }
+        let add_cidrs: Vec<(IpAddr, u8)> = want.difference(&have).copied().collect();
+        let mut st = self.run_initial_static_adds(set, &add_cidrs);
 
-        let dels: Vec<_> = have.difference(&want).map(op).collect();
+        let dels: Vec<SetOp> = have
+            .difference(&want)
+            .copied()
+            .filter(|&d| !st.blocked_adds.iter().any(|&a| cidrs_overlap(d, a)))
+            .map(|(ip, prefix)| SetOp {
+                set,
+                elem: Elem::net(ip, prefix),
+                timeout: None,
+            })
+            .collect();
         drop(want);
         drop(have);
-        let freed = !dels.is_empty() && self.run_static_dels(dels, &mut failed);
-        if !adds.is_empty() && freed {
-            record_static_results(self.b.ipset_add_ctl(&adds), adds.len(), &mut failed);
-        } else if !adds.is_empty() {
-            return failed.or(capacity_error);
+        drop(add_cidrs);
+
+        if !dels.is_empty() {
+            self.run_static_dels_and_refill(dels, &mut st);
         }
-        failed
+        if !st.refill_adds.is_empty() {
+            return st.failed.or(st.refill_transport_error).or(st.capacity_error);
+        }
+        st.failed
+    }
+
+    fn run_initial_static_adds(&self, set: &'static str, add_cidrs: &[(IpAddr, u8)]) -> StaticSyncState {
+        let mut st = StaticSyncState {
+            refill_adds: Vec::new(),
+            blocked_adds: Vec::new(),
+            failed: None,
+            capacity_error: None,
+            refill_transport_error: None,
+            transport_failed: false,
+        };
+        if add_cidrs.is_empty() {
+            return st;
+        }
+        let ops: Vec<SetOp> = add_cidrs
+            .iter()
+            .map(|&(ip, prefix)| SetOp {
+                set,
+                elem: Elem::net(ip, prefix),
+                timeout: None,
+            })
+            .collect();
+        let mut results = self.b.ipset_add_ctl(&ops).into_iter();
+        for (&cidr, op) in add_cidrs.iter().zip(ops) {
+            match results.next() {
+                Some(Ok(())) => {}
+                Some(Err(e)) if e.is_set_full() => {
+                    st.capacity_error = Some(e.reason());
+                    st.refill_adds.push(op);
+                }
+                Some(Err(e)) => {
+                    st.transport_failed |= e.is_transport();
+                    st.failed.get_or_insert_with(|| e.reason());
+                    st.blocked_adds.push(cidr);
+                }
+                None => {
+                    st.transport_failed = true;
+                    st.failed.get_or_insert_with(|| "short_batch".into());
+                    st.blocked_adds.push(cidr);
+                }
+            }
+        }
+        st
     }
 
     /// Runs static/exempt deletions with bounded fresh-socket recovery for transport-interrupted
-    /// chunks so unfinished revocations finish promptly without retrying a broken socket or
-    /// looping on a persistent outage. Returns whether at least one deletion freed a slot.
-    fn run_static_dels(&self, mut dels: Vec<SetOp>, failed: &mut Option<String>) -> bool {
-        let mut freed = false;
+    /// chunks, refilling verified `set_full`-eligible additions immediately upon capacity freed in
+    /// each deletion round.
+    fn run_static_dels_and_refill(&self, mut dels: Vec<SetOp>, st: &mut StaticSyncState) {
+        let mut available_slots = 0usize;
         let mut retries = 0usize;
 
         while !dels.is_empty() {
-            let mut results = self.b.ipset_del_ctl(&dels).into_iter();
-            let mut resolved = 0usize;
-            let mut unresolved_transport: Option<String> = None;
-            dels.retain(|_| match results.next() {
-                Some(Ok(())) => {
-                    freed = true;
-                    resolved += 1;
-                    false
-                }
-                Some(Err(e)) if !e.is_transport() => {
-                    failed.get_or_insert_with(|| e.reason());
-                    resolved += 1;
-                    false
-                }
-                Some(Err(e)) => {
-                    unresolved_transport.get_or_insert_with(|| e.reason());
-                    true
-                }
-                None => {
-                    unresolved_transport.get_or_insert_with(|| "short_batch".into());
-                    true
-                }
-            });
+            let (round_freed, resolved, unresolved_transport) =
+                self.run_static_del_round(&mut dels, &mut st.failed);
+            available_slots += round_freed;
+
+            if (round_freed > 0 || dels.is_empty()) && available_slots > 0 && !st.refill_adds.is_empty() {
+                self.refill_static_adds(st, &mut available_slots, dels.is_empty());
+            }
             if dels.is_empty() {
                 break;
             }
             // Stop immediately if a fresh-socket retry made zero progress (persistent outage) or
             // once the bounded retry budget is exhausted; unresolved failures stay visibly pending.
-            if (retries > 0 && resolved == 0) || retries >= MAX_STATIC_DEL_RETRIES {
+            if should_stop_static_retry(retries, resolved, st.transport_failed) {
                 if let Some(reason) = unresolved_transport {
-                    failed.get_or_insert(reason);
+                    st.failed.get_or_insert(reason);
                 }
                 break;
             }
             retries += 1;
         }
-        freed
+    }
+
+    fn run_static_del_round(
+        &self,
+        dels: &mut Vec<SetOp>,
+        failed: &mut Option<String>,
+    ) -> (usize, usize, Option<String>) {
+        let mut results = self.b.ipset_del_ctl(dels).into_iter();
+        let mut round_freed = 0usize;
+        let mut resolved = 0usize;
+        let mut unresolved_transport: Option<String> = None;
+        dels.retain(|_| match results.next() {
+            Some(Ok(())) => {
+                round_freed += 1;
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) if !e.is_transport() => {
+                failed.get_or_insert_with(|| e.reason());
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) => {
+                unresolved_transport.get_or_insert_with(|| e.reason());
+                true
+            }
+            None => {
+                unresolved_transport.get_or_insert_with(|| "short_batch".into());
+                true
+            }
+        });
+        (round_freed, resolved, unresolved_transport)
+    }
+
+    fn run_static_refill_round(
+        &self,
+        st: &mut StaticSyncState,
+        send_len: usize,
+        available_slots: &mut usize,
+    ) -> (usize, bool, Option<String>) {
+        let tail = st.refill_adds.split_off(send_len);
+        let mut results = self.b.ipset_add_ctl(&st.refill_adds).into_iter();
+        let mut resolved = 0usize;
+        let mut hit_full = false;
+        let mut round_transport: Option<String> = None;
+        st.refill_adds.retain(|_| match results.next() {
+            Some(Ok(())) => {
+                *available_slots = available_slots.saturating_sub(1);
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) if e.is_set_full() => {
+                st.capacity_error = Some(e.reason());
+                hit_full = true;
+                resolved += 1;
+                true
+            }
+            Some(Err(e)) if !e.is_transport() => {
+                st.failed.get_or_insert_with(|| e.reason());
+                resolved += 1;
+                false
+            }
+            Some(Err(e)) => {
+                round_transport.get_or_insert_with(|| e.reason());
+                true
+            }
+            None => {
+                round_transport.get_or_insert_with(|| "short_batch".into());
+                true
+            }
+        });
+        st.refill_adds.extend(tail);
+        (resolved, hit_full, round_transport)
+    }
+
+    fn refill_static_adds(&self, st: &mut StaticSyncState, available_slots: &mut usize, dels_empty: bool) {
+        let mut refill_retries = 0usize;
+        while *available_slots > 0 && !st.refill_adds.is_empty() {
+            let send_len = if dels_empty {
+                st.refill_adds.len()
+            } else {
+                (*available_slots).min(st.refill_adds.len())
+            };
+            let (resolved, hit_full, round_transport) =
+                self.run_static_refill_round(st, send_len, available_slots);
+            if hit_full {
+                *available_slots = 0;
+                return;
+            }
+            if let Some(reason) = round_transport {
+                st.refill_transport_error = Some(reason);
+                if !dels_empty || should_stop_static_retry(refill_retries, resolved, false) {
+                    return;
+                }
+                refill_retries += 1;
+                continue;
+            }
+            if dels_empty {
+                return;
+            }
+        }
     }
 
     fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
@@ -1433,5 +1558,23 @@ mod tests {
         c.local_dst = v4.into_iter().chain(v6).collect();
         let bytes = serde_json::to_vec(&c).unwrap().len();
         assert!(bytes < picket_api::helper::MAX_FRAME / 2, "{bytes} bytes");
+    }
+
+    #[test]
+    fn cidrs_overlap_checks_v4_v6_zero_and_disjoint_ranges() {
+        let v4 = |s: &str, len: u8| (s.parse::<IpAddr>().unwrap(), len);
+        let v6 = |s: &str, len: u8| (s.parse::<IpAddr>().unwrap(), len);
+
+        assert!(cidrs_overlap(v4("10.0.0.0", 24), v4("10.0.0.0", 16)));
+        assert!(cidrs_overlap(v4("10.0.0.5", 32), v4("10.0.0.0", 24)));
+        assert!(cidrs_overlap(v4("10.0.0.0", 24), v4("0.0.0.0", 0)));
+        assert!(!cidrs_overlap(v4("10.0.0.1", 32), v4("10.0.0.2", 32)));
+        assert!(!cidrs_overlap(v4("10.0.0.0", 24), v4("10.0.1.0", 24)));
+
+        assert!(cidrs_overlap(v6("2001:db8::", 32), v6("2001:db8:1::", 64)));
+        assert!(!cidrs_overlap(v6("2001:db8::", 48), v6("2001:db8:1::", 64)));
+        assert!(cidrs_overlap(v6("2001:db8::1", 128), v6("::", 0)));
+        assert!(!cidrs_overlap(v6("2001:db8::1", 128), v6("2001:db8::2", 128)));
+        assert!(!cidrs_overlap(v4("10.0.0.0", 24), v6("2001:db8::", 48)));
     }
 }

@@ -303,6 +303,12 @@ fn lock(m: &Mutex<DumpStore>) -> std::sync::MutexGuard<'_, DumpStore> {
 const MAX_FOREIGN: usize = 4096;
 /// Maximum bounded fresh-socket retries for transport-interrupted foreign-member cleanup.
 const MAX_FOREIGN_DEL_RETRIES: usize = 3;
+/// End-to-end monotonic budget before starting another foreign-member deletion retry in one
+/// `dump` request. The edge's `dump` request timeout is 10 s and each netlink I/O timeout is
+/// 5 s, so refusing retries once 4 s have elapsed keeps a worst-case 5 s retry under 9 s
+/// (leaving headroom so the edge does not drop its control connection), while fast transport
+/// errors (`Io`/`Decode`) still recover on a fresh socket within one request.
+const CLEANUP_RETRY_BUDGET: Duration = Duration::from_secs(4);
 
 struct ForeignCleanup {
     deleted: usize,
@@ -312,9 +318,11 @@ struct ForeignCleanup {
 }
 
 /// Deletes omitted wider-prefix members with exact result-length accounting and bounded
-/// fresh-socket recovery for transport-interrupted chunks.
+/// fresh-socket recovery for transport-interrupted chunks within [`CLEANUP_RETRY_BUDGET`].
 fn delete_foreign_with(
     mut ops: Vec<SetOp>,
+    started: Duration,
+    mut now: impl FnMut() -> Duration,
     mut del: impl FnMut(&[SetOp]) -> Vec<Result<(), IpsetError>>,
 ) -> ForeignCleanup {
     let mut deleted = 0usize;
@@ -352,7 +360,8 @@ fn delete_foreign_with(
         if ops.is_empty() {
             break;
         }
-        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES {
+        let budget_spent = now().saturating_sub(started) >= CLEANUP_RETRY_BUDGET;
+        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES || budget_spent {
             only_missing_set = false;
             failed += ops.len();
             if let Some(reason) = transport_err {
@@ -370,6 +379,72 @@ fn delete_foreign_with(
     }
 }
 
+fn cleanup_foreign<B: Backend + ?Sized>(
+    b: &B,
+    set: &'static str,
+    foreign: Vec<Elem>,
+    foreign_over: usize,
+    req_start: Duration,
+) -> Result<(), HelperError> {
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    let ops: Vec<SetOp> = foreign
+        .into_iter()
+        .map(|elem| SetOp {
+            set,
+            elem,
+            timeout: None,
+        })
+        .collect();
+    let cleanup = delete_foreign_with(ops, req_start, || b.mono(), |batch| b.ipset_del_ctl(batch));
+    if cleanup.failed > 0 {
+        let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
+        tracing::warn!(
+            set,
+            deleted = cleanup.deleted,
+            failed = cleanup.failed,
+            remaining_capped = foreign_over,
+            error = reason,
+            "dump: failed to delete members with a wider prefix than Picket adds"
+        );
+        // A deletion can race with set replacement. Only a fresh header can confirm absence.
+        let code = if cleanup.only_missing_set && matches!(b.ipset_header(set), Ok(None)) {
+            error_code::NO_SET
+        } else {
+            error_code::INTERNAL
+        };
+        return Err(HelperError {
+            code: code.into(),
+            message: format!(
+                "failed to delete {} wide-prefix members from {set}: {reason}",
+                cleanup.failed
+            ),
+        });
+    }
+    if foreign_over > 0 {
+        tracing::warn!(
+            set,
+            deleted = cleanup.deleted,
+            remaining = foreign_over,
+            "dump: wide-prefix cleanup hit per-dump cap; retry dump"
+        );
+        return Err(HelperError {
+            code: error_code::INTERNAL.into(),
+            message: format!(
+                "deleted {} wide-prefix members from {set}; {foreign_over} more remain, retry dump",
+                cleanup.deleted
+            ),
+        });
+    }
+    tracing::warn!(
+        set,
+        deleted = cleanup.deleted,
+        "dump: deleted members with a wider prefix than Picket adds"
+    );
+    Ok(())
+}
+
 /// Is this a member Picket can have added: host addresses only (`/32` or `/128` members of
 /// `hash:net,net`; `hash:ip` lists no prefix)?
 pub fn is_host_member(e: &Elem) -> bool {
@@ -385,6 +460,7 @@ pub fn is_host_member(e: &Elem) -> bool {
 /// ranges, the edge can't express them in a `delete`, and the reconcile never adopts what it
 /// didn't add (edge-firewall.md §3).
 fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIndex), HelperError> {
+    let req_start = b.mono();
     let cap = sets::MAXELEM as usize;
     // Sized from the header (expired entries not yet collected included), so the copy isn't
     // built by doubling; a failed header read just starts small.
@@ -454,61 +530,7 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
             });
         }
     }
-    if !foreign.is_empty() {
-        let ops: Vec<SetOp> = foreign
-            .into_iter()
-            .map(|elem| SetOp {
-                set,
-                elem,
-                timeout: None,
-            })
-            .collect();
-        let cleanup = delete_foreign_with(ops, |batch| b.ipset_del_ctl(batch));
-        if cleanup.failed > 0 {
-            let reason = cleanup.first_error.as_deref().unwrap_or("unknown");
-            tracing::warn!(
-                set,
-                deleted = cleanup.deleted,
-                failed = cleanup.failed,
-                remaining_capped = foreign_over,
-                error = reason,
-                "dump: failed to delete members with a wider prefix than Picket adds"
-            );
-            // A deletion can race with set replacement. Only a fresh header can confirm absence.
-            let code = if cleanup.only_missing_set && matches!(b.ipset_header(set), Ok(None)) {
-                error_code::NO_SET
-            } else {
-                error_code::INTERNAL
-            };
-            return Err(HelperError {
-                code: code.into(),
-                message: format!(
-                    "failed to delete {} wide-prefix members from {set}: {reason}",
-                    cleanup.failed
-                ),
-            });
-        }
-        if foreign_over > 0 {
-            tracing::warn!(
-                set,
-                deleted = cleanup.deleted,
-                remaining = foreign_over,
-                "dump: wide-prefix cleanup hit per-dump cap; retry dump"
-            );
-            return Err(HelperError {
-                code: error_code::INTERNAL.into(),
-                message: format!(
-                    "deleted {} wide-prefix members from {set}; {foreign_over} more remain, retry dump",
-                    cleanup.deleted
-                ),
-            });
-        }
-        tracing::warn!(
-            set,
-            deleted = cleanup.deleted,
-            "dump: deleted members with a wider prefix than Picket adds"
-        );
-    }
+    cleanup_foreign(b, set, foreign, foreign_over, req_start)?;
     Ok((rows, expiry))
 }
 
@@ -1798,35 +1820,53 @@ mod tests {
                 timeout: None,
             })
             .collect();
-        let short = delete_foreign_with(dummy_ops.clone(), |batch| {
-            if batch.len() == 4 {
-                vec![Ok(()), Ok(())] // 2 missing entries -> short_batch
-            } else {
-                vec![] // fresh-socket retry makes zero progress -> stop
-            }
-        });
+        let short = delete_foreign_with(
+            dummy_ops.clone(),
+            Duration::ZERO,
+            || Duration::ZERO,
+            |batch| {
+                if batch.len() == 4 {
+                    vec![Ok(()), Ok(())] // 2 missing entries -> short_batch
+                } else {
+                    vec![] // fresh-socket retry makes zero progress -> stop
+                }
+            },
+        );
         assert_eq!(short.deleted, 2);
         assert_eq!(short.failed, 2);
         assert_eq!(short.first_error.as_deref(), Some("short_batch"));
         assert!(!short.only_missing_set);
 
-        let mixed = delete_foreign_with(dummy_ops.clone(), |_| {
-            vec![
-                Err(IpsetError::Kernel(1)),
-                Err(IpsetError::Kernel(2)),
-                Ok(()),
-                Ok(()),
-            ]
-        });
+        let mixed = delete_foreign_with(
+            dummy_ops.clone(),
+            Duration::ZERO,
+            || Duration::ZERO,
+            |_| {
+                vec![
+                    Err(IpsetError::Kernel(1)),
+                    Err(IpsetError::Kernel(2)),
+                    Ok(()),
+                    Ok(()),
+                ]
+            },
+        );
         assert_eq!(mixed.failed, 2);
         assert!(!mixed.only_missing_set);
 
-        let missing = delete_foreign_with(dummy_ops.clone(), |ops| {
-            vec![Err(IpsetError::Kernel(2)); ops.len()]
-        });
+        let missing = delete_foreign_with(
+            dummy_ops.clone(),
+            Duration::ZERO,
+            || Duration::ZERO,
+            |ops| vec![Err(IpsetError::Kernel(2)); ops.len()],
+        );
         assert!(missing.only_missing_set);
 
-        let over_err = delete_foreign_with(dummy_ops, |_| vec![Err(IpsetError::Kernel(1)); 10]);
+        let over_err = delete_foreign_with(
+            dummy_ops,
+            Duration::ZERO,
+            || Duration::ZERO,
+            |_| vec![Err(IpsetError::Kernel(1)); 10],
+        );
         assert_eq!(over_err.deleted, 0);
         assert_eq!(over_err.failed, 4);
         assert_eq!(over_err.first_error.as_deref(), Some("permission"));
@@ -1915,6 +1955,100 @@ mod tests {
         let p = page(&store, &b, &req(None, 10)).unwrap();
         assert_eq!(p.entries.len(), 3);
         assert!(p.next_cursor.is_none());
+        assert_eq!(b.members("picket4").len(), 3);
+    }
+
+    #[test]
+    fn foreign_cleanup_respects_end_to_end_request_budget_and_fails_closed() {
+        let make_wide = |i: u32| Elem {
+            ip: Ipv4Addr::new(10, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(1, 1, 1, 1).into()),
+            cidr2: Some(32),
+        };
+        let add_foreign = |b: &FakeBackend, count: u32| {
+            let ops: Vec<SetOp> = (0..count)
+                .map(|i| SetOp {
+                    set: "picket4",
+                    elem: make_wide(i),
+                    timeout: Some(300),
+                })
+                .collect();
+            assert!(b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+        };
+
+        // 1. A 5 s netlink timeout during foreign cleanup exceeds CLEANUP_RETRY_BUDGET (4 s), so
+        //    dump stops after attempt 0 rather than stacking a second 5 s timeout past edge's 10 s
+        //    request deadline; it fails closed without saving a cursor or leaking the listing slot.
+        let b = setup(3);
+        add_foreign(&b, 100);
+        {
+            let mut st = b.st();
+            st.del_ctl_delay = Duration::from_secs(5);
+            st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+            st.ctl_log = Some(Vec::new());
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 2)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, Duration::from_secs(5));
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
+        {
+            let st = store.lock().unwrap();
+            assert_eq!(st.listing, 0);
+            assert!(st.snaps.is_empty());
+        }
+        assert_eq!(b.members("picket4").len(), 3 + 36);
+
+        // Next healthy dump cleans the remaining 36 entries and succeeds.
+        b.st().del_ctl_delay = Duration::ZERO;
+        let p = page(&store, &b, &req(None, 10)).unwrap();
+        assert_eq!(p.entries.len(), 3);
+        assert_eq!(b.members("picket4").len(), 3);
+
+        // 2. Slow list already consuming 4 s + fast Io error on attempt 0 does not launch a retry
+        //    whose 5 s timeout could breach the 10 s edge RPC deadline.
+        let b = setup(3);
+        add_foreign(&b, 10);
+        {
+            let mut st = b.st();
+            st.list_before_delay = Duration::from_secs(4);
+            st.del_ctl_faults
+                .push_back((5, IpsetError::Io("broken pipe".into())));
+            st.ctl_log = Some(Vec::new());
+        }
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 1);
+        assert!(store.lock().unwrap().snaps.is_empty());
+
+        // 3. Healthy slow list (6 s) + healthy one-shot foreign cleanup still succeeds.
+        let b = setup(3);
+        add_foreign(&b, 10);
+        b.st().list_before_delay = Duration::from_secs(6);
+        let store = Mutex::new(DumpStore::default());
+        let p = page(&store, &b, &req(None, 10)).unwrap();
+        assert_eq!(p.entries.len(), 3);
+        assert_eq!(b.members("picket4").len(), 3);
+
+        // 4. Fast transport error (100 ms) well within CLEANUP_RETRY_BUDGET recovers on a fresh
+        //    socket in one dump request.
+        let b = setup(3);
+        add_foreign(&b, 100);
+        {
+            let mut st = b.st();
+            st.del_ctl_delay = Duration::from_millis(100);
+            st.del_ctl_faults
+                .push_back((64, IpsetError::Io("broken pipe".into())));
+            st.ctl_log = Some(Vec::new());
+        }
+        let store = Mutex::new(DumpStore::default());
+        let p = page(&store, &b, &req(None, 2)).unwrap();
+        assert_eq!(p.entries.len(), 2);
+        assert!(p.next_cursor.is_some());
+        assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 2);
         assert_eq!(b.members("picket4").len(), 3);
     }
 }

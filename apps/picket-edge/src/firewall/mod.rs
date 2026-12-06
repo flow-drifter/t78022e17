@@ -653,6 +653,11 @@ pub struct FwClient {
     rejects: AtomicU64,
     mon_rejects: AtomicU64,
     seeded: AtomicBool,
+    /// Per-set seeded state indexed by [`SetId::index`], so one unclean set never blocks seeding
+    /// healthy sets and an unseeded set is seeded before any diff runs on recovery.
+    seeded_sets: [AtomicBool; 4],
+    /// Whether the one-shot post-seed `replay_allows` task has been started.
+    allow_replay_started: AtomicBool,
     /// The fast connection's first `hello` matched: with `seeded`, startup may count the helper
     /// as seeded (a mismatch there must stop startup whichever connection answers first).
     fast_hello: AtomicBool,
@@ -786,6 +791,8 @@ impl FwClient {
             rejects: AtomicU64::new(0),
             mon_rejects: AtomicU64::new(0),
             seeded: AtomicBool::new(false),
+            seeded_sets: Default::default(),
+            allow_replay_started: AtomicBool::new(false),
             fast_hello: AtomicBool::new(false),
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
@@ -2871,52 +2878,158 @@ impl FwClient {
         Err(ConnError::Io("dump cursor kept expiring".into()))
     }
 
-    /// Seeds the shadow map from a dump (edge-firewall.md §3 "Seeding from dump").
-    async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<(), ConnError> {
-        let cap = self.view.load().cap_s.max(1);
-        let mut all = Vec::new();
-        for s in SetId::ALL {
-            all.push((s, self.dump_set(c, s).await?));
-        }
-        let now = self.now_s();
-        let mut sh = self.shadow();
-        for (_, entries) in all {
-            for (k, t) in entries {
-                if t == 0 {
-                    continue; // permanent: not Picket's; the reconcile deletes it
-                }
-                // An answer's `ensure` was acked while the dump was out: the map has what the
-                // kernel was given since, the dump an older state (never a later expiry).
-                if sh.live(&k, now).is_some() {
-                    continue;
-                }
-                let exp = now + u64::from(t).min(cap);
-                let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
-                let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
-                let owner = match mac {
-                    Some(m) => {
-                        sh.grant(m, k.set, k.dst, exp);
-                        owner_of_mac(&m)
-                    }
-                    None => owner_of(&owner_text),
-                };
-                let dns_owner = mac.map(|_| owner);
-                sh.upsert_dns(k, exp, owner, dns_owner, now);
-                // Not changed by the edge: the reconcile right after seeding compares it, so
-                // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
-                sh.mark_seeded(&k);
-            }
-        }
-        Ok(())
+    fn set_seeded(&self, set: SetId) -> bool {
+        self.seeded_sets[set.index()].load(Relaxed)
     }
 
-    /// One reconcile pass over the four timed sets (edge-firewall.md §3 "Reconcile").
-    async fn reconcile(self: &Arc<Self>, c: &mut Conn) -> Result<(), ConnError> {
-        let asked = self.reconcile_asked.load(Relaxed);
+    fn mark_set_seeded(&self, set: SetId) {
+        self.seeded_sets[set.index()].store(true, Relaxed);
+        if SetId::ALL.iter().all(|&s| self.set_seeded(s)) && !self.seeded.swap(true, Relaxed) {
+            self.seed_done.notify_waiters();
+        }
+    }
+
+    fn start_allow_replay(self: &Arc<Self>) {
+        if !self.allow_replay_started.swap(true, Relaxed) {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                while !me.clock.synced() {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                me.replay_allows();
+                me.reconcile_soon();
+            });
+        }
+    }
+
+    /// Seeds one timed set into the shadow map from its dumped entries and marks it seeded.
+    fn seed_entries(&self, set: SetId, entries: &[(FwKey, u32)]) {
+        let cap = self.view.load().cap_s.max(1);
+        let now = self.now_s();
+        let mut sh = self.shadow();
+        for &(k, t) in entries {
+            if t == 0 {
+                continue; // permanent: not Picket's; the reconcile deletes it
+            }
+            // An answer's `ensure` was acked while the dump was out: the map has what the
+            // kernel was given since, the dump an older state (never a later expiry).
+            if sh.live(&k, now).is_some() {
+                continue;
+            }
+            let exp = now + u64::from(t).min(cap);
+            let owner_text = k.src.map(|s| s.to_string()).unwrap_or_default();
+            let mac = k.src.and_then(|s| self.neighbours.mac_of(&s));
+            let owner = match mac {
+                Some(m) => {
+                    sh.grant(m, k.set, k.dst, exp);
+                    owner_of_mac(&m)
+                }
+                None => owner_of(&owner_text),
+            };
+            let dns_owner = mac.map(|_| owner);
+            sh.upsert_dns(k, exp, owner, dns_owner, now);
+            // Not changed by the edge: the reconcile right after seeding compares it, so
+            // kernel entries over the cap are trimmed then (edge-firewall.md §3 Seeding).
+            sh.mark_seeded(&k);
+        }
+        drop(sh);
+        self.mark_set_seeded(set);
+    }
+
+    fn update_drift_condition(&self, d: &Diff, failed_sets: &[SetId], full_pass: bool) {
+        if !failed_sets.is_empty() {
+            let names: Vec<&'static str> = failed_sets.iter().map(|s| s.name()).collect();
+            self.conditions.set(
+                condition_kind::FW_DRIFT,
+                None,
+                Some(serde_json::json!({
+                    "missing": d.missing,
+                    "unknown": d.unknown,
+                    "longer": d.longer,
+                    "failed_sets": names,
+                })),
+            );
+        } else if d.missing + d.unknown + d.longer > 0 {
+            self.conditions.set(
+                condition_kind::FW_DRIFT,
+                None,
+                Some(serde_json::json!({"missing": d.missing, "unknown": d.unknown, "longer": d.longer})),
+            );
+        } else if full_pass {
+            self.conditions.clear(condition_kind::FW_DRIFT, None);
+        }
+    }
+
+    /// Seeds the shadow map from a dump (edge-firewall.md §3 "Seeding from dump").
+    ///
+    /// Isolates per-set helper errors (`ConnError::Helper`) so healthy timed sets seed and stay
+    /// usable without tearing down the control session, while returning the failed sets so they
+    /// remain visibly unseeded/drifted and are retried with bounded backoff.
+    async fn seed(self: &Arc<Self>, c: &mut Conn) -> Result<Vec<SetId>, ConnError> {
+        let mut all = Vec::new();
+        let mut failed_sets = Vec::new();
+        for s in SetId::ALL {
+            if self.set_seeded(s) {
+                continue;
+            }
+            match self.dump_set(c, s).await {
+                Ok(entries) => all.push((s, entries)),
+                Err(ConnError::Helper { code, message }) => {
+                    tracing::warn!(
+                        set = s.name(),
+                        code = %code,
+                        message = %message,
+                        "helper refused dump during seed; isolating set"
+                    );
+                    failed_sets.push(s);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        for (s, entries) in all {
+            self.seed_entries(s, &entries);
+        }
+        if !failed_sets.is_empty() {
+            self.update_drift_condition(&Diff::default(), &failed_sets, false);
+        }
+        Ok(failed_sets)
+    }
+
+    /// One reconcile pass over `sets` (edge-firewall.md §3 "Reconcile").
+    ///
+    /// Isolates per-set helper errors (`ConnError::Helper`) so healthy sets still converge
+    /// without dropping the control connection; any failed set stays visibly reported in
+    /// `FW_DRIFT`. Any previously unseeded set that succeeds is seeded BEFORE `reconcile_diff`
+    /// runs so its legitimate kernel grants are adopted rather than treated as unknown.
+    async fn reconcile_sets(
+        self: &Arc<Self>,
+        c: &mut Conn,
+        sets: &[SetId],
+        full_pass: bool,
+    ) -> Result<Vec<SetId>, ConnError> {
+        let asked = full_pass.then(|| self.reconcile_asked.load(Relaxed));
         let start = self.now_s();
         let mut kernel: Vec<(SetId, Vec<(FwKey, u32)>)> = Vec::new();
-        for s in SetId::ALL {
-            kernel.push((s, self.dump_set(c, s).await?));
+        let mut failed_sets: Vec<SetId> = Vec::new();
+        for &s in sets {
+            match self.dump_set(c, s).await {
+                Ok(entries) => {
+                    if !self.set_seeded(s) {
+                        self.seed_entries(s, &entries);
+                    }
+                    kernel.push((s, entries));
+                }
+                Err(ConnError::Helper { code, message }) => {
+                    tracing::warn!(
+                        set = s.name(),
+                        code = %code,
+                        message = %message,
+                        "helper refused dump during reconcile; isolating set"
+                    );
+                    failed_sets.push(s);
+                }
+                Err(e) => return Err(e),
+            }
         }
         let now = self.now_s();
         // Keys an answer is waiting on right now: the kernel may hold them before the shadow map
@@ -2949,17 +3062,11 @@ impl FwClient {
                 me.send_bulk(ops).await;
             });
         }
-        if d.missing + d.unknown + d.longer > 0 {
-            self.conditions.set(
-                condition_kind::FW_DRIFT,
-                None,
-                Some(serde_json::json!({"missing": d.missing, "unknown": d.unknown, "longer": d.longer})),
-            );
-        } else {
-            self.conditions.clear(condition_kind::FW_DRIFT, None);
+        self.update_drift_condition(&d, &failed_sets, full_pass);
+        if let Some(asked) = asked {
+            self.reconcile_served.fetch_max(asked, Relaxed);
         }
-        self.reconcile_served.fetch_max(asked, Relaxed);
-        Ok(())
+        Ok(failed_sets)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -3074,22 +3181,15 @@ impl FwClient {
         self.note_reachable(true);
         self.apply_conditions(&hello.conditions);
         self.note_fill(&hello.sets);
+        let mut unclean = UncleanRetry::new(self.tuning.reconnect);
         if self.seeded.load(Relaxed) {
             // A reconnect: ops may have failed meanwhile, and a `rules_repaired` sent while
             // disconnected is lost; the reconcile finds and fixes both.
             self.reconcile_soon();
         } else {
-            self.seed(c).await?;
-            self.seeded.store(true, Relaxed);
-            self.seed_done.notify_waiters();
-            let me = Arc::clone(self);
-            tokio::spawn(async move {
-                while !me.clock.synced() {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                me.replay_allows();
-                me.reconcile_soon();
-            });
+            let failed = self.seed(c).await?;
+            self.start_allow_replay();
+            unclean.record(failed);
             self.reconcile_soon();
         }
         let mut applied = false;
@@ -3141,12 +3241,21 @@ impl FwClient {
                 }
                 _ = reconcile.tick() => {
                     self.reconcile_asked.fetch_add(1, Relaxed);
-                    self.reconcile(c).await?;
+                    let failed = self.reconcile_sets(c, &SetId::ALL, true).await?;
+                    unclean.record(failed);
                 }
                 // A pass that began after the request has served it already.
                 _ = self.reconcile_now.notified() => {
                     if self.reconcile_due() {
-                        self.reconcile(c).await?;
+                        let failed = self.reconcile_sets(c, &SetId::ALL, true).await?;
+                        unclean.record(failed);
+                    }
+                }
+                () = unclean.wait() => {
+                    let sets = unclean.sets.clone();
+                    let failed = self.reconcile_sets(c, &sets, false).await?;
+                    if unclean.record(failed) {
+                        self.reconcile_soon();
                     }
                 }
                 _ = self.apply_now.notified() => { applied = false; }
@@ -3302,6 +3411,13 @@ impl FwClient {
                 };
                 match r {
                     Ok(resp) => {
+                        if k == OpKind::Delete && resp.failed.iter().any(|f| f.reason != error_code::NO_SET) {
+                            // A fast delete failed (e.g. netlink transport error or helper refusal)
+                            // so the revoked entry may remain in the kernel; schedule a rate-limited
+                            // reconcile once the fast queue drains rather than waiting for the
+                            // periodic interval.
+                            self.dropped.store(true, Relaxed);
+                        }
                         for (i, op) in batch.into_iter().enumerate() {
                             let res = match resp.failed.iter().find(|f| f.index == i) {
                                 Some(f) => OpResult::Failed(crate::diag::truncate(&f.reason, 64)),
@@ -3311,6 +3427,9 @@ impl FwClient {
                         }
                     }
                     Err(ConnError::Helper { code, .. }) => {
+                        if k == OpKind::Delete && code != error_code::NO_SET {
+                            self.dropped.store(true, Relaxed);
+                        }
                         for op in batch {
                             self.complete(op, &OpResult::Failed(code.clone()));
                         }
@@ -3447,6 +3566,54 @@ struct Diff {
 /// timeouts and the add's latency make the kernel's outlive the shadow map's by up to a second,
 /// and an entry can lapse during the dump), and one the shadow map holds for at most that much
 /// longer isn't missing.
+/// Bounded backoff schedule for retrying timed sets whose `dump` returned a per-set helper error.
+struct UncleanRetry {
+    sets: Vec<SetId>,
+    backoff: Duration,
+    next_at: Option<tokio::time::Instant>,
+    min_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl UncleanRetry {
+    fn new(bounds: (Duration, Duration)) -> Self {
+        Self {
+            sets: Vec::new(),
+            backoff: bounds.0,
+            next_at: None,
+            min_backoff: bounds.0,
+            max_backoff: bounds.1,
+        }
+    }
+
+    /// Updates the failed-set list and backoff schedule. Returns `true` when previously failed
+    /// sets have all cleared.
+    fn record(&mut self, failed: Vec<SetId>) -> bool {
+        if failed.is_empty() {
+            let cleared = !self.sets.is_empty();
+            self.sets.clear();
+            self.backoff = self.min_backoff;
+            self.next_at = None;
+            return cleared;
+        }
+        self.backoff = if self.sets.is_empty() {
+            self.min_backoff
+        } else {
+            (self.backoff * 2).min(self.max_backoff)
+        };
+        self.sets = failed;
+        self.next_at = Some(tokio::time::Instant::now() + self.backoff);
+        false
+    }
+
+    async fn wait(&self) {
+        match self.next_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 fn reconcile_diff(
     sh: &Shadow,
     kernel: &[(SetId, Vec<(FwKey, u32)>)],
@@ -3627,6 +3794,8 @@ mod tests {
         pause_fast_hello: Option<Arc<Notify>>,
         /// `dump` pages per set name.
         dump: HashMap<String, Vec<picket_api::helper::SetEntry>>,
+        /// Per-set `dump` helper error `(code, message)`.
+        fail_dump: HashMap<String, (String, String)>,
         ensured: Vec<picket_api::helper::SetEntry>,
         deleted: Vec<picket_api::helper::SetEntry>,
         /// Every ensure (true) and delete (false) entry, in the order the helper applied them.
@@ -3739,6 +3908,7 @@ mod tests {
                             }
                         };
                         let f: Frame = serde_json::from_slice(&b).unwrap();
+                        let mut reply_kind = f.kind.clone();
                         let data = match f.kind.as_str() {
                             kind::HELLO => {
                                 let r: HelloRequest = f.parse_data().unwrap();
@@ -3768,11 +3938,16 @@ mod tests {
                                 let r: DumpRequest = f.parse_data().unwrap();
                                 let mut g = st.lock().unwrap();
                                 g.dumps += 1;
-                                let all = g.dump.get(&r.set).cloned().unwrap_or_default();
-                                let from: usize = r.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
-                                let to = (from + r.limit as usize).min(all.len());
-                                let next = (to < all.len()).then(|| to.to_string());
-                                serde_json::json!({"entries": all[from..to], "next_cursor": next})
+                                if let Some((code, message)) = g.fail_dump.get(&r.set).cloned() {
+                                    reply_kind = kind::ERROR.into();
+                                    serde_json::json!({"code": code, "message": message})
+                                } else {
+                                    let all = g.dump.get(&r.set).cloned().unwrap_or_default();
+                                    let from: usize = r.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
+                                    let to = (from + r.limit as usize).min(all.len());
+                                    let next = (to < all.len()).then(|| to.to_string());
+                                    serde_json::json!({"entries": all[from..to], "next_cursor": next})
+                                }
                             }
                             kind::APPLY => {
                                 let r: ApplyRequest = f.parse_data().unwrap();
@@ -3833,7 +4008,7 @@ mod tests {
                             _ => serde_json::json!({}),
                         };
                         let out = Frame {
-                            kind: f.kind.clone(),
+                            kind: reply_kind,
                             id: f.id,
                             data,
                         };
@@ -7504,5 +7679,240 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(f.st().deleted.is_empty(), "{:?}", f.st().deleted);
         assert!(!c.conditions.is_set(condition_kind::FW_DRIFT, None));
+    }
+
+    #[tokio::test]
+    async fn unclean_set_during_seed_isolates_healthy_sets_and_seeds_on_recovery() {
+        let f = fake(Duration::ZERO);
+        let k_bad = pkey("192.168.1.10", "5.5.5.1");
+        let k_bad_over = pkey("192.168.1.10", "5.5.5.2");
+        let k_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "8.8.8.8".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (
+                    error_code::INTERNAL.into(),
+                    "failed to delete 1 wide-prefix members from picket4: netlink_timeout".into(),
+                ),
+            );
+            st.dump.insert(
+                sets::PICKET4.into(),
+                vec![k_bad.entry(120), k_bad_over.entry(100_000)],
+            );
+            st.dump.insert(sets::PICKET_G4.into(), vec![k_g4.entry(120)]);
+        }
+
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.seed_wait = Duration::from_millis(100);
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        c.prepare(&cfg(1000)).await.unwrap();
+        c.config_active(&cfg(1000));
+
+        // Healthy sets seed immediately, apply runs, and control stays up with zero disconnects;
+        // meanwhile `seeded` stays false and `FW_DRIFT` visibly reports the unclean set.
+        assert!(
+            until(Duration::from_secs(5), || c.live_exp(&k_g4).is_some()).await,
+            "healthy set picket-g4 must seed despite unclean picket4"
+        );
+        assert!(
+            until(Duration::from_secs(5), || !f.st().applies.is_empty()).await,
+            "active config apply must not be blocked by one unclean set"
+        );
+        assert!(
+            !c.seeded.load(Relaxed),
+            "must not claim full seed while picket4 is unclean"
+        );
+        assert!(c.set_seeded(SetId::G4));
+        assert!(!c.set_seeded(SetId::P4));
+        assert_eq!(f.st().closed, 0, "control connection must stay open");
+        assert!(c.conditions.is_set(condition_kind::FW_DRIFT, None));
+        let snap = c.conditions.snapshot();
+        let drift = snap
+            .iter()
+            .find(|c| c.kind == condition_kind::FW_DRIFT)
+            .expect("FW_DRIFT set");
+        assert_eq!(
+            drift.detail.as_ref().and_then(|d| d.get("failed_sets")),
+            Some(&serde_json::json!(["picket4"]))
+        );
+
+        // Once picket4 becomes clean, bounded retry seeds picket4 BEFORE reconciling (so `k_bad`
+        // is adopted rather than deleted!), trims `k_bad_over` to cap, marks seeded, and clears drift.
+        f.st().fail_dump.remove(sets::PICKET4);
+        assert!(
+            until(Duration::from_secs(5), || c.seeded.load(Relaxed)).await,
+            "picket4 recovery completes seeding"
+        );
+        assert!(
+            c.live_exp(&k_bad).is_some(),
+            "recovered set's grants must be seeded, not deleted"
+        );
+        assert!(
+            !f.st().deleted.iter().any(|e| e.dst == k_bad.dst),
+            "legitimate entry in newly recovered set must never be deleted: {:?}",
+            f.st().deleted
+        );
+        let cap = c.view().cap_s;
+        assert!(
+            until(Duration::from_secs(5), || f.st().ensured.iter().any(|e| e.dst
+                == k_bad_over.dst
+                && u64::from(e.timeout_s) <= cap + 1))
+            .await,
+            "over-cap entry in recovered set is trimmed"
+        );
+        // Align fake dump timeout so the follow-up full reconcile observes clean state.
+        f.st().dump.insert(
+            sets::PICKET4.into(),
+            vec![k_bad.entry(120), k_bad_over.entry(timeout_s(cap))],
+        );
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await,
+            "FW_DRIFT clears once all 4 sets reconcile cleanly"
+        );
+        assert_eq!(f.st().closed, 0, "control connection never dropped");
+    }
+
+    #[tokio::test]
+    async fn unclean_set_during_reconcile_isolates_healthy_sets_without_dropping_control() {
+        let f = fake(Duration::ZERO);
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.reconnect = (Duration::from_millis(40), Duration::from_millis(80));
+        });
+        ready(&c).await;
+        assert!(until(Duration::from_secs(5), || f.st().dumps >= 8).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let rogue_g4 = FwKey {
+            set: SetId::G4,
+            src: None,
+            dst: "9.8.7.6".parse().unwrap(),
+        };
+        {
+            let mut st = f.st();
+            st.fail_dump.insert(
+                sets::PICKET4.into(),
+                (error_code::INTERNAL.into(), "wide-prefix cleanup failed".into()),
+            );
+            st.dump.insert(sets::PICKET_G4.into(), vec![rogue_g4.entry(120)]);
+        }
+        let closed_before = f.st().closed;
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.dst == rogue_g4.dst))
+            .await,
+            "healthy set picket-g4 must still reconcile while picket4 is unclean"
+        );
+        assert_eq!(f.st().closed, closed_before, "control connection must stay open");
+        assert!(c.conditions.is_set(condition_kind::FW_DRIFT, None));
+        let snap = c.conditions.snapshot();
+        let drift = snap
+            .iter()
+            .find(|c| c.kind == condition_kind::FW_DRIFT)
+            .expect("FW_DRIFT set");
+        assert_eq!(
+            drift.detail.as_ref().and_then(|d| d.get("failed_sets")),
+            Some(&serde_json::json!(["picket4"]))
+        );
+
+        // Clear rogue entry and recover picket4 -> FW_DRIFT clears automatically.
+        {
+            let mut st = f.st();
+            st.dump.remove(sets::PICKET_G4);
+            st.fail_dump.remove(sets::PICKET4);
+        }
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await,
+            "FW_DRIFT clears once picket4 recovers"
+        );
+        assert_eq!(f.st().closed, closed_before);
+    }
+
+    #[tokio::test]
+    async fn failed_fast_delete_triggers_reconcile_and_converges_revocation() {
+        let f = fake(Duration::ZERO);
+        let (c, _ctl) = client_t(&f.path, |t| {
+            t.drop_reconcile_every = Duration::from_millis(100);
+        });
+        ready(&c).await;
+        assert!(until(Duration::from_secs(5), || f.st().dumps >= 8).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let k = pkey("192.168.1.10", "4.4.8.8");
+        {
+            let now = c.now_s();
+            let mut sh = c.shadow();
+            sh.upsert(k, 0, Some(now + 300), owner_of("dev-a"), now);
+            sh.map.get_mut(&k).unwrap().changed = 0;
+        }
+        {
+            let mut st = f.st();
+            st.dump.insert(sets::PICKET4.into(), vec![k.entry(300)]);
+            st.fail_dst = vec![(k.dst, "netlink_timeout".into())];
+        }
+        let dumps_before = f.st().dumps;
+
+        // Revoke sends fire-and-forget OpKind::Delete; helper reports netlink_timeout in EnsureResponse.
+        c.revoke_allow("dev-a", &[k]);
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .deleted
+                .iter()
+                .any(|e| e.dst == k.dst))
+            .await,
+            "initial delete sent"
+        );
+        // Failed fast delete must promptly trigger reconcile (not wait 600 s).
+        assert!(
+            until(Duration::from_secs(5), || f.st().dumps >= dumps_before + 4).await,
+            "failed fast delete must schedule a reconcile promptly"
+        );
+        assert!(
+            until(Duration::from_secs(5), || c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await,
+            "surviving revoked entry reported as drift while delete keeps failing"
+        );
+
+        // Once the fast socket recovers, rate-limited retry reconciles and deletes the surviving entry.
+        let dels_before = f.st().deleted.iter().filter(|e| e.dst == k.dst).count();
+        f.st().fail_dst.clear();
+        assert!(
+            until(Duration::from_secs(5), || f
+                .st()
+                .deleted
+                .iter()
+                .filter(|e| e.dst == k.dst)
+                .count()
+                > dels_before)
+            .await,
+            "revocation retried via reconcile once fast transport recovers"
+        );
+        f.st().dump.remove(sets::PICKET4);
+        c.reconcile_soon();
+        assert!(
+            until(Duration::from_secs(5), || !c
+                .conditions
+                .is_set(condition_kind::FW_DRIFT, None))
+            .await
+        );
     }
 }

@@ -338,6 +338,9 @@ pub struct FakeState {
     /// Optional per-call stateful faults on `ipset_del_ctl`: `(completed, err)` applies the first
     /// `completed` ops normally and fails the rest with `err`.
     pub del_ctl_faults: VecDeque<(usize, IpsetError)>,
+    /// Optional per-call stateful faults on fast-path `ipset_del`: `(completed, err)` applies the
+    /// first `completed` ops normally and fails the rest with `err`.
+    pub del_faults: VecDeque<(usize, IpsetError)>,
     /// When `Some`, records each control-path add/delete batch.
     pub ctl_log: Option<Vec<CtlLog>>,
 }
@@ -404,6 +407,7 @@ impl FakeBackend {
                 ctl_write_fail: Vec::new(),
                 add_ctl_faults: VecDeque::new(),
                 del_ctl_faults: VecDeque::new(),
+                del_faults: VecDeque::new(),
                 ctl_log: None,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
@@ -629,6 +633,232 @@ impl FakeBackend {
         }
         None
     }
+
+    fn advance_if_nonzero(&self, delay: Duration) {
+        if !delay.is_zero() {
+            self.advance(delay);
+        }
+    }
+
+    fn list_config(&self, name: &str) -> ListConfig {
+        let st = self.st();
+        ListConfig {
+            fail: st.list_fail.iter().any(|s| s == name),
+            before_delay: st.list_before_delay,
+            per_row_delay: st.list_per_row_delay,
+            decode_delay: st.list_decode_delay,
+            after_delay: st.list_after_delay,
+            dgram_rows: st.list_dgram_rows.max(1),
+        }
+    }
+
+    fn load_list_snapshot(&self, name: &str) -> Result<(SetHeader, Option<ListMembers>), IpsetError> {
+        let mut st = self.st();
+        let mut h = match st.list_header_override.get(name).cloned() {
+            Some(ov) => ov,
+            None => Self::header_of(&mut st, name).ok_or(IpsetError::Kernel(2))?,
+        };
+        let members = st.sets.get(name).map(|s| {
+            s.members
+                .iter()
+                .map(|(e, x)| (*e, *x, s.nomatch.contains(e)))
+                .collect()
+        });
+        if members.is_none()
+            && let Some(ls) = st.list_sets.get(name)
+        {
+            h.undecoded = ls.members.len() as u32 + ls.undecoded;
+        }
+        Ok((h, members))
+    }
+
+    fn list_member_timeout(timed: bool, exp: Option<Duration>, obs: Duration) -> Option<Option<u32>> {
+        match (timed, exp) {
+            (false, _) => Some(None),
+            (true, None) => Some(Some(0)),
+            (true, Some(x)) if x <= obs => None,
+            (true, Some(x)) => Some(Some(((x - obs).as_secs() as u32).max(1))),
+        }
+    }
+
+    fn emit_list_members(
+        &self,
+        members: &[(Elem, Option<Duration>, bool)],
+        timed: bool,
+        cfg: &ListConfig,
+        sink: &mut dyn FnMut(Member, Duration),
+    ) {
+        let mut decoded = Vec::with_capacity(cfg.dgram_rows);
+        for (chunk_idx, chunk) in members.chunks(cfg.dgram_rows).enumerate() {
+            if chunk_idx > 0 {
+                self.advance_if_nonzero(cfg.per_row_delay);
+            }
+            // Kernel snapshots remaining timeouts for every member in this datagram at `obs`,
+            // strictly before user-space decoding and callback fan-out.
+            let obs = self.mono();
+            decoded.clear();
+            for &(elem, exp, nomatch) in chunk {
+                if let Some(timeout) = Self::list_member_timeout(timed, exp, obs) {
+                    decoded.push(Member {
+                        elem,
+                        timeout,
+                        nomatch,
+                    });
+                }
+            }
+            self.advance_if_nonzero(cfg.decode_delay);
+            for m in decoded.drain(..) {
+                sink(m, obs);
+            }
+        }
+    }
+
+    fn open_aged_ctl(&self, ops: &[AgedAddOp]) -> Result<AgedCtlConfig, Vec<AgedAddResult>> {
+        // Mirror RealBackend: open/negotiate the control socket BEFORE chunk 0 samples mono().
+        let (need_open, open_delay, cfg, write_refused) = {
+            let st = self.st();
+            let refused = ops.iter().any(|op| st.ctl_write_fail.iter().any(|s| s == op.set));
+            (
+                !st.ctl_socket_open,
+                st.add_ctl_open_delay,
+                AgedCtlConfig {
+                    chunk_delay: st.add_ctl_chunk_delay,
+                    batch_delay: st.add_ctl_delay,
+                },
+                refused,
+            )
+        };
+        if need_open {
+            self.advance_if_nonzero(open_delay);
+            let mut st = self.st();
+            st.ctl_socket_open = true;
+            st.ctl_socket_opens += 1;
+        }
+        if write_refused {
+            let mut st = self.st();
+            st.ctl_socket_open = false;
+            if let Some(log) = st.ctl_log.as_mut() {
+                log.push(CtlLog::Add {
+                    set: ops[0].set,
+                    elems: ops.iter().map(|o| o.elem).collect(),
+                });
+            }
+            return Err(vec![AgedAddResult::Err(IpsetError::Timeout); ops.len()]);
+        }
+        Ok(cfg)
+    }
+
+    fn collect_aged_chunk(
+        ops: &[AgedAddOp],
+        cursor: &mut usize,
+        send_at: Duration,
+        timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
+        out: &mut [AgedAddResult],
+        logged_set: &mut Option<&'static str>,
+        logged_elems: &mut Vec<Elem>,
+    ) -> (Vec<SetOp>, Vec<usize>) {
+        const CHUNK: usize = 64;
+        let mut chunk_ops: Vec<SetOp> = Vec::with_capacity(CHUNK);
+        let mut chunk_idxs: Vec<usize> = Vec::with_capacity(CHUNK);
+        while *cursor < ops.len() && chunk_ops.len() < CHUNK {
+            let idx = *cursor;
+            *cursor += 1;
+            let Some(t) = timeout_at(idx, send_at) else {
+                out[idx] = AgedAddResult::Skipped;
+                continue;
+            };
+            let op = ops[idx];
+            logged_set.get_or_insert(op.set);
+            logged_elems.push(op.elem);
+            chunk_ops.push(SetOp {
+                set: op.set,
+                elem: op.elem,
+                timeout: Some(t),
+            });
+            chunk_idxs.push(idx);
+        }
+        (chunk_ops, chunk_idxs)
+    }
+
+    fn apply_aged_chunk(
+        &self,
+        chunk_ops: &[SetOp],
+        fault: Option<&(usize, IpsetError)>,
+        sent_total: usize,
+    ) -> Vec<Result<(), IpsetError>> {
+        let fault_in_chunk = fault.and_then(|(at, err)| {
+            let end = sent_total + chunk_ops.len();
+            (*at < end).then(|| (at.saturating_sub(sent_total), err.clone()))
+        });
+        match fault_in_chunk {
+            Some((split, err)) => {
+                let mut r = self.do_add(&chunk_ops[..split]);
+                r.extend(std::iter::repeat_n(Err(err), chunk_ops.len() - split));
+                r
+            }
+            None => self.do_add(chunk_ops),
+        }
+    }
+
+    fn record_aged_results(
+        chunk_idxs: &[usize],
+        chunk_res: Vec<Result<(), IpsetError>>,
+        out: &mut [AgedAddResult],
+    ) -> Option<IpsetError> {
+        let mut fatal: Option<IpsetError> = None;
+        for (&idx, r) in chunk_idxs.iter().zip(chunk_res) {
+            out[idx] = match r {
+                Ok(()) => AgedAddResult::Added,
+                Err(e) => {
+                    if e.is_transport() {
+                        fatal.get_or_insert_with(|| e.clone());
+                    }
+                    AgedAddResult::Err(e)
+                }
+            };
+        }
+        fatal
+    }
+
+    fn finish_aged_ctl(
+        &self,
+        logged_set: Option<&'static str>,
+        logged_elems: Vec<Elem>,
+        saw_transport: bool,
+        sent_total: usize,
+        batch_delay: Duration,
+    ) {
+        if let Some(set) = logged_set
+            && let Some(log) = self.st().ctl_log.as_mut()
+        {
+            log.push(CtlLog::Add {
+                set,
+                elems: logged_elems,
+            });
+        }
+        if saw_transport {
+            self.st().ctl_socket_open = false;
+        }
+        if sent_total > 0 {
+            self.advance_if_nonzero(batch_delay);
+        }
+    }
+}
+
+type ListMembers = Vec<(Elem, Option<Duration>, bool)>;
+
+struct ListConfig {
+    fail: bool,
+    before_delay: Duration,
+    per_row_delay: Duration,
+    decode_delay: Duration,
+    after_delay: Duration,
+    dgram_rows: usize,
+}
+
+struct AgedCtlConfig {
+    chunk_delay: Duration,
+    batch_delay: Duration,
 }
 
 impl Backend for FakeBackend {
@@ -682,82 +912,16 @@ impl Backend for FakeBackend {
         name: &str,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
-        let (list_fail, before_delay, per_row_delay, decode_delay, after_delay, dgram_rows) = {
-            let st = self.st();
-            (
-                st.list_fail.iter().any(|s| s == name),
-                st.list_before_delay,
-                st.list_per_row_delay,
-                st.list_decode_delay,
-                st.list_after_delay,
-                st.list_dgram_rows.max(1),
-            )
-        };
-        if list_fail {
+        let cfg = self.list_config(name);
+        if cfg.fail {
             return Err(IpsetError::Timeout);
         }
-        if !before_delay.is_zero() {
-            self.advance(before_delay);
-        }
-        let (h, members) = {
-            let mut st = self.st();
-            let mut h = if let Some(ov) = st.list_header_override.get(name).cloned() {
-                ov
-            } else {
-                Self::header_of(&mut st, name).ok_or(IpsetError::Kernel(2))?
-            };
-            let members: Option<Vec<(Elem, Option<Duration>, bool)>> = st.sets.get(name).map(|s| {
-                s.members
-                    .iter()
-                    .map(|(e, x)| (*e, *x, s.nomatch.contains(e)))
-                    .collect()
-            });
-            if members.is_none()
-                && let Some(ls) = st.list_sets.get(name)
-            {
-                h.undecoded = ls.members.len() as u32 + ls.undecoded;
-            }
-            (h, members)
-        };
+        self.advance_if_nonzero(cfg.before_delay);
+        let (h, members) = self.load_list_snapshot(name)?;
         if let Some(members) = members {
-            let timed = h.timeout.is_some();
-            let mut decoded = Vec::with_capacity(dgram_rows);
-            for (chunk_idx, chunk) in members.chunks(dgram_rows).enumerate() {
-                if chunk_idx > 0 && !per_row_delay.is_zero() {
-                    self.advance(per_row_delay);
-                }
-                // Kernel snapshots remaining timeouts for every member in this datagram at `obs`,
-                // strictly before user-space decoding and callback fan-out.
-                let obs = self.mono();
-                decoded.clear();
-                for &(e, exp, nomatch) in chunk {
-                    let timeout = match (timed, exp) {
-                        (false, _) => None,
-                        (true, None) => Some(0),
-                        (true, Some(x)) => {
-                            if x <= obs {
-                                continue;
-                            }
-                            Some(((x - obs).as_secs() as u32).max(1))
-                        }
-                    };
-                    decoded.push(Member {
-                        elem: e,
-                        timeout,
-                        nomatch,
-                    });
-                }
-                if !decode_delay.is_zero() {
-                    self.advance(decode_delay);
-                }
-                for m in decoded.drain(..) {
-                    sink(m, obs);
-                }
-            }
+            self.emit_list_members(&members, h.timeout.is_some(), &cfg, sink);
         }
-        if !after_delay.is_zero() {
-            self.advance(after_delay);
-        }
+        self.advance_if_nonzero(cfg.after_delay);
         let hook = self.st().on_list_after.take();
         if let Some(f) = hook {
             f(self);
@@ -843,41 +1007,13 @@ impl Backend for FakeBackend {
         ops: &[AgedAddOp],
         timeout_at: &mut dyn FnMut(usize, Duration) -> Option<u32>,
     ) -> Vec<AgedAddResult> {
-        const CHUNK: usize = 64;
         if ops.is_empty() {
             return Vec::new();
         }
-        // Mirror RealBackend: open/negotiate the control socket BEFORE chunk 0 samples mono().
-        let (need_open, open_delay, chunk_delay, batch_delay, write_refused) = {
-            let st = self.st();
-            let refused = ops.iter().any(|op| st.ctl_write_fail.iter().any(|s| s == op.set));
-            (
-                !st.ctl_socket_open,
-                st.add_ctl_open_delay,
-                st.add_ctl_chunk_delay,
-                st.add_ctl_delay,
-                refused,
-            )
+        let cfg = match self.open_aged_ctl(ops) {
+            Ok(cfg) => cfg,
+            Err(early) => return early,
         };
-        if need_open {
-            if !open_delay.is_zero() {
-                self.advance(open_delay);
-            }
-            let mut st = self.st();
-            st.ctl_socket_open = true;
-            st.ctl_socket_opens += 1;
-        }
-        if write_refused {
-            let mut st = self.st();
-            st.ctl_socket_open = false;
-            if let Some(log) = st.ctl_log.as_mut() {
-                log.push(CtlLog::Add {
-                    set: ops[0].set,
-                    elems: ops.iter().map(|o| o.elem).collect(),
-                });
-            }
-            return vec![AgedAddResult::Err(IpsetError::Timeout); ops.len()];
-        }
 
         let mut fault: Option<(usize, IpsetError)> = None;
         let mut fault_loaded = false;
@@ -885,31 +1021,20 @@ impl Backend for FakeBackend {
         let mut logged_elems: Vec<Elem> = Vec::new();
         let mut logged_set: Option<&'static str> = None;
         let mut sent_total = 0usize;
-        let mut i = 0usize;
+        let mut cursor = 0usize;
         let mut saw_transport = false;
 
-        while i < ops.len() {
+        while cursor < ops.len() {
             let send_at = self.mono();
-            let mut chunk_ops: Vec<SetOp> = Vec::with_capacity(CHUNK);
-            let mut chunk_idxs: Vec<usize> = Vec::with_capacity(CHUNK);
-            while i < ops.len() && chunk_ops.len() < CHUNK {
-                if let Some(t) = timeout_at(i, send_at) {
-                    let op = ops[i];
-                    if logged_set.is_none() {
-                        logged_set = Some(op.set);
-                    }
-                    logged_elems.push(op.elem);
-                    chunk_ops.push(SetOp {
-                        set: op.set,
-                        elem: op.elem,
-                        timeout: Some(t),
-                    });
-                    chunk_idxs.push(i);
-                } else {
-                    out[i] = AgedAddResult::Skipped;
-                }
-                i += 1;
-            }
+            let (chunk_ops, chunk_idxs) = Self::collect_aged_chunk(
+                ops,
+                &mut cursor,
+                send_at,
+                timeout_at,
+                &mut out,
+                &mut logged_set,
+                &mut logged_elems,
+            );
             if chunk_ops.is_empty() {
                 break;
             }
@@ -918,58 +1043,24 @@ impl Backend for FakeBackend {
                 fault_loaded = true;
             }
 
-            let fault_in_chunk = fault.as_ref().and_then(|(at, err)| {
-                let end = sent_total + chunk_ops.len();
-                (*at < end).then(|| (at.saturating_sub(sent_total), err.clone()))
-            });
-            let chunk_res = match fault_in_chunk {
-                Some((split, err)) => {
-                    let mut r = self.do_add(&chunk_ops[..split]);
-                    r.extend(std::iter::repeat_n(Err(err), chunk_ops.len() - split));
-                    r
-                }
-                None => self.do_add(&chunk_ops),
-            };
+            let chunk_res = self.apply_aged_chunk(&chunk_ops, fault.as_ref(), sent_total);
             sent_total += chunk_ops.len();
-
-            let mut fatal: Option<IpsetError> = None;
-            for (&idx, r) in chunk_idxs.iter().zip(chunk_res) {
-                out[idx] = match r {
-                    Ok(()) => AgedAddResult::Added,
-                    Err(e) => {
-                        if e.is_transport() && fatal.is_none() {
-                            fatal = Some(e.clone());
-                        }
-                        AgedAddResult::Err(e)
-                    }
-                };
-            }
-            if !chunk_delay.is_zero() {
-                self.advance(chunk_delay);
-            }
+            let fatal = Self::record_aged_results(&chunk_idxs, chunk_res, &mut out);
+            self.advance_if_nonzero(cfg.chunk_delay);
             if let Some(e) = fatal {
                 saw_transport = true;
-                for slot in &mut out[i..] {
-                    *slot = AgedAddResult::Err(e.clone());
-                }
+                out[cursor..].fill(AgedAddResult::Err(e));
                 break;
             }
         }
 
-        if let Some(set) = logged_set
-            && let Some(log) = self.st().ctl_log.as_mut()
-        {
-            log.push(CtlLog::Add {
-                set,
-                elems: logged_elems,
-            });
-        }
-        if saw_transport {
-            self.st().ctl_socket_open = false;
-        }
-        if !batch_delay.is_zero() && sent_total > 0 {
-            self.advance(batch_delay);
-        }
+        self.finish_aged_ctl(
+            logged_set,
+            logged_elems,
+            saw_transport,
+            sent_total,
+            cfg.batch_delay,
+        );
         out
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
@@ -1012,7 +1103,20 @@ impl Backend for FakeBackend {
         self.do_add(ops)
     }
     fn ipset_del(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
-        self.do_del(ops)
+        let fault = if ops.is_empty() {
+            None
+        } else {
+            self.st().del_faults.pop_front()
+        };
+        match fault {
+            Some((at, err)) => {
+                let split = at.min(ops.len());
+                let mut r = self.do_del(&ops[..split]);
+                r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
+                r
+            }
+            None => self.do_del(ops),
+        }
     }
     fn ipset_probe(&self) -> Result<(), IpsetError> {
         let mut waited = 0;

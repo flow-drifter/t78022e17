@@ -1912,10 +1912,23 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
             .contains(&"entries:picket-static4:netlink_timeout".to_string()),
         "{resp:?}"
     );
+    let calls = take_log(&g.b);
     assert_eq!(
-        take_log(&g.b).len(),
+        calls.len(),
         4,
-        "initial add + initial del + 1 fresh-socket del probe + retry add"
+        "initial add + initial del + immediate refill add + 1 fresh-socket del probe: {calls:?}"
+    );
+    assert_eq!(
+        calls[2],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: vec![net("198.51.100.10/32")],
+        },
+        "freed slot must be refilled immediately before the retry del runs"
+    );
+    assert!(
+        matches!(calls[3], CtlLog::Del { ref elems, .. } if elems == &vec![net(&old_b)]),
+        "retry del runs after immediate refill: {calls:?}"
     );
     assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
     assert!(!has(&g.b, &old_a), "confirmed deletion removed {old_a}");
@@ -2000,13 +2013,16 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     assert!(has(&g.b, "198.51.100.31/32"));
     take_log(&g.b);
 
-    // 5b. Full-set mixed initial add failure with a transport interruption (set_full + Timeout):
-    // must NOT delete preexisting entries while later additions were interrupted; converges cleanly
-    // on the next re-assert pass.
-    let old_h = current[4].clone();
-    let old_i = current[5].clone();
-    current[4] = "198.51.100.35/32".into();
-    current[5] = "198.51.100.36/32".into();
+    // 5b. Full-set mixed initial add failure with a transport interruption (`set_full` + `Timeout`):
+    // an obsolete entry overlapping the transport-failed CIDR is preserved, while a disjoint
+    // obsolete revocation proceeds immediately and frees a slot for the verified `set_full` add.
+    // `current[3]` is in `10.0.0.0/8` (disjoint) and `current[5]` is `198.51.100.31/32`
+    // (overlaps `198.51.100.24/29`). `198.51.100.21/32` sorts before `198.51.100.24/29`, so index
+    // 0 hits real `set_full` and index 1 hits the injected `Timeout`.
+    let old_disjoint = current[3].clone();
+    let old_overlap = current[5].clone();
+    current[3] = "198.51.100.21/32".into();
+    current[5] = "198.51.100.24/29".into();
     g.b.st().add_ctl_faults.push_back((1, IpsetError::Timeout));
     r.always_reachable = current.clone();
     let resp = g.apply(&r);
@@ -2019,14 +2035,43 @@ fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
     let calls = take_log(&g.b);
     assert_eq!(
         calls.len(),
-        1,
-        "must not delete preexisting coverage after transport interruption in adds: {calls:?}"
+        3,
+        "initial add + disjoint del + immediate refill for verified set_full add: {calls:?}"
     );
-    assert!(has(&g.b, &old_h) && has(&g.b, &old_i));
+    match &calls[1] {
+        CtlLog::Del { elems, .. } => assert_eq!(
+            elems,
+            &vec![net(&old_disjoint)],
+            "only disjoint obsolete entry may be deleted while overlapping replacement failed"
+        ),
+        other => panic!("expected Del, got {other:?}"),
+    }
+    assert_eq!(
+        calls[2],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: vec![net("198.51.100.21/32")],
+        }
+    );
+    assert!(
+        !has(&g.b, &old_disjoint),
+        "disjoint revocation converged immediately"
+    );
+    assert!(
+        has(&g.b, "198.51.100.21/32"),
+        "verified set_full entry refilled freed slot"
+    );
+    assert!(
+        has(&g.b, &old_overlap),
+        "overlapping replacement coverage preserved"
+    );
+    assert!(!has(&g.b, "198.51.100.24/29"));
+
     let rep = g.e.pass(Mode::Reassert);
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
-    assert!(!has(&g.b, &old_h) && !has(&g.b, &old_i));
-    assert!(has(&g.b, "198.51.100.35/32") && has(&g.b, "198.51.100.36/32"));
+    assert!(!has(&g.b, &old_overlap));
+    assert!(has(&g.b, "198.51.100.24/29"));
+    assert!(has(&g.b, "198.51.100.21/32"));
     take_log(&g.b);
 
     // 6. When zero deletions succeed (persistent outage), set_full additions are not retried; when
@@ -2076,18 +2121,38 @@ fn static_and_exempt_add_transport_interruption_preserves_coverage_and_converges
     use picket_edge_helper::ipset::IpsetError;
 
     let mut g = unifi("filter-block-all-reject.rules");
-    let old_static: Vec<String> = (0..150u32).map(|i| format!("10.1.0.{i}/32")).collect();
-    let new_static: Vec<String> = (0..150u32).map(|i| format!("198.51.100.{i}/32")).collect();
-    let old_exempt: Vec<String> = (0..100u32).map(|i| format!("100.64.1.{i}/32")).collect();
-    let new_exempt: Vec<String> = (0..100u32).map(|i| format!("203.0.113.{i}/32")).collect();
+    // Build preexisting static/exempt entries containing BOTH:
+    // - overlapping (dependent) CIDRs whose replacements are wider `/24`s (64 in chunk 0 that
+    //   succeed, plus 86/36 in later chunks that hit repeated transport failures), and
+    // - independent (disjoint) obsolete revocations that share NO address with any unadded CIDR.
+    let old_static_ok: Vec<String> = (0..64u32).map(|i| format!("10.1.{i}.1/32")).collect();
+    let old_static_dep: Vec<String> = (64..150u32).map(|i| format!("10.1.{i}.1/32")).collect();
+    let old_static_indep: Vec<String> = (0..10u32).map(|i| format!("192.0.2.{i}/32")).collect();
+    let new_static: Vec<String> = (0..150u32).map(|i| format!("10.1.{i}.0/24")).collect();
+
+    let old_exempt_ok: Vec<String> = (0..64u32).map(|i| format!("100.64.{i}.1/32")).collect();
+    let old_exempt_dep: Vec<String> = (64..100u32).map(|i| format!("100.64.{i}.1/32")).collect();
+    let old_exempt_indep: Vec<String> = (0..10u32).map(|i| format!("198.51.100.{i}/32")).collect();
+    let new_exempt: Vec<String> = (0..100u32).map(|i| format!("100.64.{i}.0/24")).collect();
 
     let mut r = lan();
-    r.always_reachable = old_static.clone();
-    r.exempt = old_exempt.clone();
+    r.always_reachable = old_static_ok
+        .iter()
+        .chain(&old_static_dep)
+        .chain(&old_static_indep)
+        .cloned()
+        .collect();
+    r.exempt = old_exempt_ok
+        .iter()
+        .chain(&old_exempt_dep)
+        .chain(&old_exempt_indep)
+        .cloned()
+        .collect();
     assert!(g.apply(&r).rules_ok);
 
-    // Interrupt multi-chunk additions on both sets (after chunk 0 of 64 entries): neither set may
-    // run ipset_del_ctl while later replacements were never attempted.
+    // Pass 1: interrupt multi-chunk additions after chunk 0 (64 entries) on both sets.
+    // Independent revocations AND old entries whose overlapping replacements ALREADY succeeded
+    // converge immediately, while dependent entries overlapping unadded CIDRs stay active.
     {
         let mut st = g.b.st();
         st.ctl_log = Some(Vec::new());
@@ -2109,33 +2174,79 @@ fn static_and_exempt_add_transport_interruption_preserves_coverage_and_converges
             .contains(&"entries:picket-exempt4:netlink_io".to_string()),
         "{resp:?}"
     );
-    let log = g.b.st().ctl_log.take().unwrap();
-    assert!(
-        log.iter().all(|c| matches!(c, CtlLog::Add { .. })),
-        "no deletions may run after interrupted adds: {log:?}"
-    );
-    assert_eq!(log.len(), 2);
-
-    // Every preexisting entry stays active alongside the 64 additions that already landed.
     let s4_mid: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
-    assert_eq!(s4_mid.len(), 150 + 64);
-    for cidr in &old_static {
-        assert!(s4_mid.contains(&net(cidr)), "lost static coverage for {cidr}");
+    assert_eq!(s4_mid.len(), 64 + 86);
+    for cidr in &old_static_dep {
+        assert!(
+            s4_mid.contains(&net(cidr)),
+            "lost dependent static coverage for {cidr}"
+        );
+    }
+    for cidr in old_static_ok.iter().chain(&old_static_indep) {
+        assert!(
+            !s4_mid.contains(&net(cidr)),
+            "obsolete/independent static {cidr} must be revoked"
+        );
     }
     let e4_mid: Vec<_> = g.b.members(sets::EXEMPT4).into_iter().map(|(e, _)| e).collect();
-    assert_eq!(e4_mid.len(), 100 + 64);
-    for cidr in &old_exempt {
-        assert!(e4_mid.contains(&net(cidr)), "lost exempt coverage for {cidr}");
+    assert_eq!(e4_mid.len(), 64 + 36);
+    for cidr in &old_exempt_dep {
+        assert!(
+            e4_mid.contains(&net(cidr)),
+            "lost dependent exempt coverage for {cidr}"
+        );
+    }
+    for cidr in old_exempt_ok.iter().chain(&old_exempt_indep) {
+        assert!(
+            !e4_mid.contains(&net(cidr)),
+            "obsolete/independent exempt {cidr} must be revoked"
+        );
     }
 
-    // Next pass adds the remaining 86 / 36 replacements first, then deletes preexisting entries.
+    // Pass 2 (repeated add transport failure): also revoke one already-installed independent
+    // entry (`10.1.0.0/24` / `100.64.0.0/24`) while remaining adds fail at index 0 again.
+    // Dependent coverage MUST stay intact while the newly revoked independent entries converge!
+    r.always_reachable = new_static[1..].to_vec();
+    r.exempt = new_exempt[1..].to_vec();
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    let s4_mid2: Vec<_> = g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        !s4_mid2.contains(&net("10.1.0.0/24")),
+        "new independent static revocation must converge"
+    );
+    for cidr in &old_static_dep {
+        assert!(
+            s4_mid2.contains(&net(cidr)),
+            "dependent static coverage preserved across repeated add failure"
+        );
+    }
+    let e4_mid2: Vec<_> = g.b.members(sets::EXEMPT4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        !e4_mid2.contains(&net("100.64.0.0/24")),
+        "new independent exempt revocation must converge"
+    );
+    for cidr in &old_exempt_dep {
+        assert!(
+            e4_mid2.contains(&net(cidr)),
+            "dependent exempt coverage preserved across repeated add failure"
+        );
+    }
+
+    // Pass 3 (healthy): adds remaining 86 / 36 replacements first, then deletes deferred dependent entries.
     g.b.st().ctl_log = Some(Vec::new());
     let rep = g.e.pass(Mode::Reassert);
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
     let log = g.b.st().ctl_log.take().unwrap();
     for (set, expected_add, want_list) in [
-        (sets::STATIC4, 86usize, &new_static),
-        (sets::EXEMPT4, 36usize, &new_exempt),
+        (sets::STATIC4, 86usize, &r.always_reachable),
+        (sets::EXEMPT4, 36usize, &r.exempt),
     ] {
         let calls: Vec<_> = log
             .iter()
@@ -2153,7 +2264,7 @@ fn static_and_exempt_add_transport_interruption_preserves_coverage_and_converges
                 for cidr in want_list {
                     assert!(
                         before.contains(&net(cidr)),
-                        "{set}: replacement {cidr} must be present before deleting old entries"
+                        "{set}: replacement {cidr} must be present before deleting dependent old entries"
                     );
                 }
             }
@@ -2277,4 +2388,172 @@ fn static_and_exempt_interrupted_delete_recovers_promptly_and_reports_persistent
     let rep = g.e.pass(Mode::Reassert);
     assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
     assert!(g.b.members(sets::STATIC4).is_empty());
+}
+
+#[test]
+fn static_and_exempt_full_set_refills_immediately_after_each_delete_round() {
+    use picket_edge_helper::fake::CtlLog;
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut current: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
+        .collect();
+    let mut r = lan();
+    r.always_reachable = current.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // 1. Replace 150 entries in a full set while multi-chunk deletes fail after 64 and 64 again:
+    //    verified set_full replacements refill IMMEDIATELY after each deletion round (64, 64, 22)
+    //    rather than waiting for all delete retries to finish.
+    for (i, slot) in current.iter_mut().enumerate().take(150) {
+        *slot = format!("198.51.100.{i}/32");
+    }
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.del_ctl_delay = Duration::from_secs(1);
+        st.add_ctl_delay = Duration::from_millis(100);
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        st.del_ctl_faults
+            .push_back((64, IpsetError::Io("broken pipe".into())));
+    }
+    let t0 = g.b.mono();
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    assert!(
+        g.b.mono() > t0,
+        "fake clock advanced across interleaved del/refill rounds"
+    );
+    let log = g.b.st().ctl_log.take().unwrap();
+    let summary: Vec<(&'static str, usize)> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Add {
+                set: sets::STATIC4,
+                elems,
+            } => Some(("add", elems.len())),
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(("del", elems.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("add", 150),
+            ("del", 150),
+            ("add", 64),
+            ("del", 86),
+            ("add", 64),
+            ("del", 22),
+            ("add", 22),
+        ],
+        "each deletion round must immediately refill the slots it freed"
+    );
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+
+    // 2. Transient refill transport error after round-0 delete MUST NOT lose those entries:
+    //    once round-1 deletes finish, all 150 refill entries are added and the pass succeeds.
+    for (i, slot) in current.iter_mut().enumerate().take(150) {
+        *slot = format!("203.0.113.{i}/32");
+    }
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.del_ctl_delay = Duration::ZERO;
+        st.add_ctl_delay = Duration::ZERO;
+        // Initial add (150) has no injected fault -> hits real set_full; then round-0 del frees 64
+        // and hits Timeout; then round-0 immediate refill hits Timeout on entry 0 (leaving all 64
+        // slots unfilled and all 150 entries intact); then round-1 del frees 86; final refill adds 150.
+        st.del_ctl_faults.push_back((64, IpsetError::Timeout));
+        // Consume nothing on initial add (pass None? FakeBackend pops front on any non-empty add,
+        // so inject 150 -> let's fail chunk 0 of the refill by letting initial add consume (150, ...)?
+        // Better: inject a 0-offset fault ONLY on the refill via a 2-round test where initial add has
+        // 150 real set_full and refill fails via `add_ctl_faults` only after we set it — actually
+        // `(150, Timeout)` on initial add still processes all 150 as real `set_full`! Check `fake.rs`:
+        // `split = 150.min(150) = 150`, `ops.len() - split = 0`, so initial add gets 150 real `set_full`
+        // and consumes slot 0 of `add_ctl_faults`, leaving slot 1 `(0, Timeout)` for the round-0 refill!
+        st.add_ctl_faults.push_back((150, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let summary: Vec<(&'static str, usize)> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Add {
+                set: sets::STATIC4,
+                elems,
+            } => Some(("add", elems.len())),
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(("del", elems.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("add", 150), ("del", 150), ("add", 64), ("del", 86), ("add", 150)],
+        "transient refill failure must retain unfilled slots and entries for the final refill"
+    );
+    let mut installed = g.b.members(sets::STATIC4);
+    installed.sort_unstable();
+    let mut expected: Vec<_> = current.iter().map(|c| (net(c), None)).collect();
+    expected.sort_unstable();
+    assert_eq!(installed, expected);
+
+    // 3. Persistent total outage (add fails with Timeout AND disjoint del fails with Timeout):
+    //    stops after a single fresh-socket del attempt instead of repeating timeouts, and reports pending.
+    r.always_reachable = vec!["10.9.0.1/32".into()];
+    assert!(g.apply(&r).rules_ok);
+    {
+        let mut st = g.b.st();
+        st.ctl_log = Some(Vec::new());
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = vec!["198.51.100.99/32".into()];
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let log = g.b.st().ctl_log.take().unwrap();
+    let summary: Vec<(&'static str, usize)> = log
+        .iter()
+        .filter_map(|c| match c {
+            CtlLog::Add {
+                set: sets::STATIC4,
+                elems,
+            } => Some(("add", elems.len())),
+            CtlLog::Del {
+                set: sets::STATIC4,
+                elems,
+                ..
+            } => Some(("del", elems.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("add", 1), ("del", 1)],
+        "must not stack a second del timeout after add already failed on transport"
+    );
+    // Remaining unused fault cleaned up before next check.
+    g.b.st().del_ctl_faults.clear();
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert_eq!(nets(&g.b, sets::STATIC4), ["198.51.100.99/32"]);
 }
