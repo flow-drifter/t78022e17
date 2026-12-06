@@ -279,9 +279,9 @@ impl Sessions {
     /// returned by `limits` (without counting as a use), ordering `f` atomically with sign-out,
     /// password changes, eviction and expiry. The clock is sampled before reading `limits` so a
     /// concurrent settings extension cannot pair an older limit with a later age. Both `limits`
-    /// and `f` run under the store lock and must be synchronous, non-blocking, and free of locks
-    /// that could invert with the session store (never await or wait on backpressure inside
-    /// either).
+    /// and `f` run under the store lock and must perform only O(1) synchronous, non-blocking
+    /// in-memory state transitions free of locks that could invert with the session store (never
+    /// await, wait on backpressure, or perform transport I/O or framing inside either).
     pub fn if_current<T>(
         &self,
         key: &Key,
@@ -299,6 +299,12 @@ impl Sessions {
             return None;
         }
         Some(f())
+    }
+
+    /// Reports whether the global session store mutex is currently unlocked (unit tests).
+    #[cfg(test)]
+    pub(crate) fn store_is_free(&self) -> bool {
+        self.store.try_lock().is_ok()
     }
 
     /// Ends one session (sign-out).

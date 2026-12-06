@@ -322,13 +322,74 @@ where
     }
 }
 
-/// Sends `frame.msg` to `socket` only if `key` is still current at the instant the frame is
-/// enqueued. Readiness waiting and post-enqueue flushing share one absolute `ctx.send_deadline`
-/// outside the session store lock; enqueueing (`start_send`) and reading the current clock/limits
-/// happen synchronously and non-blockingly under [`session::Sessions::if_current`].
+/// Pump-owned bounded one-frame handoff slot between session authorization (under
+/// `Sessions.store`) and the outside-lock transport writer (`start_send` + `poll_flush`).
+///
+/// Capacity is strictly one ready frame: a frame enters only after the underlying sink has
+/// drained pending output (including automatic control frames) and reported readiness, and is
+/// taken immediately outside `Sessions.store` so transport writes (including `tokio-tungstenite`
+/// `FrameCodec::buffer_frame` writes above its 128 KiB threshold) never hold the global session
+/// store mutex.
+#[derive(Default)]
+struct FrameHandoff {
+    pending: Option<Message>,
+}
+
+/// Proof token returned by [`FrameHandoff::take`] for a single ready frame committed atomically
+/// under [`session::Sessions::if_current`].
+struct CommittedFrame(Message);
+
+impl FrameHandoff {
+    /// Commits one ready frame while `Sessions.store` is held (O(1) move, no I/O or framing).
+    fn commit(&mut self, msg: Message) {
+        debug_assert!(self.pending.is_none(), "handoff capacity is strictly one frame");
+        self.pending = Some(msg);
+    }
+
+    /// Takes the single committed frame outside `Sessions.store` for the transport writer.
+    fn take(&mut self) -> Option<CommittedFrame> {
+        self.pending.take().map(CommittedFrame)
+    }
+}
+
+/// Writes and flushes one already-committed frame outside `Sessions.store` under the same
+/// absolute `deadline` shared with pre-admission readiness waiting.
+async fn write_committed_frame<S, F>(
+    ctx: &AuthCtx<'_, F>,
+    socket: &mut S,
+    frame: CommittedFrame,
+    mut deadline: Pin<&mut tokio::time::Sleep>,
+) -> SendOutcome
+where
+    S: Sink<Message> + Unpin,
+    F: Fn() -> session::Limits + Sync,
+{
+    if Pin::new(&mut *socket).start_send(frame.0).is_err() {
+        return SendOutcome::Closed;
+    }
+    let flush = futures_util::future::poll_fn(|cx| Pin::new(&mut *socket).poll_flush(cx));
+    tokio::select! {
+        biased;
+        _ = ctx.shutdown.cancelled() => SendOutcome::Aborted,
+        () = &mut deadline => SendOutcome::Aborted,
+        res = flush => match res {
+            Ok(()) => SendOutcome::Sent,
+            Err(_) => SendOutcome::Closed,
+        },
+    }
+}
+
+/// Sends `frame.msg` to `socket` only if `key` is still current once `socket` has actually
+/// drained pending output (including automatic control frames) and become ready.
+///
+/// Readiness waiting, transport `start_send` (which in `tokio-tungstenite` can drive writes above
+/// its 128 KiB buffer threshold), and `poll_flush` all run outside `Sessions.store` under one
+/// shared absolute `ctx.send_deadline`. Only the O(1) commit of the single ready frame into
+/// `handoff` executes inside [`session::Sessions::if_current`].
 async fn send_authorized_to<S, F>(
     ctx: &AuthCtx<'_, F>,
     socket: &mut S,
+    handoff: &mut FrameHandoff,
     key: &session::Key,
     ended: &mut tokio::sync::watch::Receiver<u64>,
     ping: &mut PingSchedule,
@@ -346,26 +407,20 @@ where
         ReadyOutcome::Aborted => return SendOutcome::Aborted,
         ReadyOutcome::Closed => return SendOutcome::Closed,
     }
-    let Some(enqueued) = ctx
+    if ctx.shutdown.is_cancelled() || deadline.as_ref().is_elapsed() {
+        return SendOutcome::Aborted;
+    }
+    if ctx
         .sessions
-        .if_current(key, &ctx.limits, || Pin::new(&mut *socket).start_send(frame.msg))
-    else {
+        .if_current(key, &ctx.limits, || handoff.commit(frame.msg))
+        .is_none()
+    {
         return SendOutcome::SessionEnded;
+    }
+    let Some(committed) = handoff.take() else {
+        return SendOutcome::Sent;
     };
-    if enqueued.is_err() {
-        return SendOutcome::Closed;
-    }
-    // Flush the already-authorized frame outside the session store lock under the same deadline.
-    let flush = futures_util::future::poll_fn(|cx| Pin::new(&mut *socket).poll_flush(cx));
-    tokio::select! {
-        biased;
-        _ = ctx.shutdown.cancelled() => SendOutcome::Aborted,
-        () = &mut deadline => SendOutcome::Aborted,
-        res = flush => match res {
-            Ok(()) => SendOutcome::Sent,
-            Err(_) => SendOutcome::Closed,
-        },
-    }
+    write_committed_frame(ctx, socket, committed, deadline).await
 }
 
 enum DataEvent<E> {
@@ -431,6 +486,7 @@ async fn pump_stream<S, E, F>(
     let mut ended = ctx.sessions.ended();
     // On core's clock, which measures the session's age too (a test drives both).
     let mut ping = PingSchedule::new(ctx.clock);
+    let mut handoff = FrameHandoff::default();
     let mut prefer_rx = false;
     // The upgrade checked the session before the handshake, but `ended` only reports what ends
     // from here on: a sign-out between the two (the browser's 101 arrives first) would leave the
@@ -452,6 +508,7 @@ async fn pump_stream<S, E, F>(
                     match send_authorized_to(
                         ctx,
                         &mut socket,
+                        &mut handoff,
                         &key,
                         &mut ended,
                         &mut ping,
@@ -485,6 +542,7 @@ async fn pump_stream<S, E, F>(
                                 match send_authorized_to(
                                     ctx,
                                     &mut socket,
+                                    &mut handoff,
                                     &key,
                                     &mut ended,
                                     &mut ping,
@@ -507,6 +565,7 @@ async fn pump_stream<S, E, F>(
                                 match send_authorized_to(
                                     ctx,
                                     &mut socket,
+                                    &mut handoff,
                                     &key,
                                     &mut ended,
                                     &mut ping,
@@ -1679,6 +1738,8 @@ mod tests {
         assert_eq!(out.last().unwrap().0, "newer");
     }
 
+    type StartSendHook = Box<dyn FnMut(&Message) + Send>;
+
     struct GateSink {
         pre_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
         post_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1689,6 +1750,7 @@ mod tests {
         entered_post_wait: std::sync::Arc<tokio::sync::Notify>,
         waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
         on_ready: Option<Box<dyn FnMut() + Send>>,
+        on_start_send: Option<StartSendHook>,
     }
 
     impl GateSink {
@@ -1711,6 +1773,7 @@ mod tests {
                 entered_post_wait: entered_post_wait.clone(),
                 waker: waker.clone(),
                 on_ready: None,
+                on_start_send: None,
             };
             let ctl = GateCtl {
                 pre_flush_open,
@@ -1795,7 +1858,10 @@ mod tests {
             std::task::Poll::Ready(Ok(()))
         }
 
-        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            if let Some(cb) = self.on_start_send.as_mut() {
+                cb(&item);
+            }
             self.enqueued.lock().unwrap().push(item);
             Ok(())
         }
@@ -1863,10 +1929,12 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
+            let mut handoff = FrameHandoff::default();
             let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &key,
                 &mut ended,
                 &mut ping,
@@ -1903,10 +1971,12 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
+            let mut handoff = FrameHandoff::default();
             let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &key,
                 &mut ended,
                 &mut ping,
@@ -1927,7 +1997,7 @@ mod tests {
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
         // 3. Revocation occurring right as `poll_ready` completes (before `ended.changed()` is
-        //    polled again): `if_current` rejects before `start_send`.
+        //    polled again): `if_current` rejects before committing to `FrameHandoff` / `start_send`.
         let (_, auth) = sessions
             .create(admin.clone(), sessions.generation(), limits)
             .unwrap();
@@ -1937,11 +2007,13 @@ mod tests {
         sink.on_ready = Some(Box::new(move || revoke_sessions.end(&revoke_key)));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
+        let mut handoff = FrameHandoff::default();
         let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &auth.key,
                 &mut ended,
                 &mut ping,
@@ -1953,10 +2025,11 @@ mod tests {
             .await,
             SendOutcome::SessionEnded
         );
+        assert!(handoff.pending.is_none());
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
         // 4. Shortened duration limits and clock expiry racing with `poll_ready` are both
-        //    observed inside `if_current` before `start_send` (using lock-free AtomicU64 limits).
+        //    observed inside `if_current` before committing to `FrameHandoff` / `start_send`.
         let idle_secs = std::sync::Arc::new(AtomicU64::new(3600));
         let cur_limits = || session::Limits {
             idle: std::time::Duration::from_secs(idle_secs.load(Ordering::Acquire)),
@@ -1971,11 +2044,13 @@ mod tests {
         sink.on_ready = Some(Box::new(move || idle_shorten.store(300, Ordering::Release)));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
+        let mut handoff = FrameHandoff::default();
         let ctx = AuthCtx::new(&sessions, &clock, &shutdown, cur_limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &auth.key,
                 &mut ended,
                 &mut ping,
@@ -1987,6 +2062,7 @@ mod tests {
             .await,
             SendOutcome::SessionEnded
         );
+        assert!(handoff.pending.is_none());
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
         let (_, auth) = sessions
@@ -1999,11 +2075,13 @@ mod tests {
         }));
         let mut ended = sessions.ended();
         let mut ping = PingSchedule::new(&clock);
+        let mut handoff = FrameHandoff::default();
         let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
         assert_eq!(
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &auth.key,
                 &mut ended,
                 &mut ping,
@@ -2015,12 +2093,34 @@ mod tests {
             .await,
             SendOutcome::SessionEnded
         );
+        assert!(handoff.pending.is_none());
         assert!(ctl.enqueued.lock().unwrap().is_empty());
 
-        // 5. Valid session enqueues once ready and releases the session store lock before
-        //    post-enqueue flush backpressure.
-        let (_, auth) = sessions.create(admin, sessions.generation(), limits).unwrap();
+        // 5. Valid session admits into the one-frame handoff, releases `Sessions.store` BEFORE
+        //    `start_send` (so unrelated auth succeeds during `start_send`), and keeps the lock
+        //    free across post-enqueue flush backpressure.
+        let (_, other_auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (_, auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
         let (mut sink, ctl) = GateSink::new(false, false);
+        let check_sessions = sessions.clone();
+        let other_key = other_auth.key;
+        let saw_free_in_start_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_free_flag = saw_free_in_start_send.clone();
+        sink.on_start_send = Some(Box::new(move |_| {
+            assert!(
+                check_sessions.store_is_free(),
+                "global Sessions.store must be unlocked during start_send"
+            );
+            assert!(matches!(
+                check_sessions.check_key(&other_key, limits, false),
+                session::Check::Valid(_)
+            ));
+            saw_free_flag.store(true, Ordering::Release);
+        }));
         let s_clone = sessions.clone();
         let c_clone = clock.clone();
         let sh_clone = shutdown.clone();
@@ -2028,10 +2128,12 @@ mod tests {
         let task = tokio::spawn(async move {
             let mut ended = s_clone.ended();
             let mut ping = PingSchedule::new(&c_clone);
+            let mut handoff = FrameHandoff::default();
             let ctx = AuthCtx::new(&s_clone, &c_clone, &sh_clone, || limits, SEND_DEADLINE);
             send_authorized_to(
                 &ctx,
                 &mut sink,
+                &mut handoff,
                 &key,
                 &mut ended,
                 &mut ping,
@@ -2045,6 +2147,10 @@ mod tests {
         ctl.wait_pre("valid frame pre-enqueue readiness wait").await;
         ctl.open_pre();
         ctl.wait_post("valid frame post-enqueue flush wait").await;
+        assert!(
+            saw_free_in_start_send.load(Ordering::Acquire),
+            "on_start_send hook should have run outside Sessions.store"
+        );
         // Revoking while post-enqueue flush is blocked proves the store lock was released.
         sessions.end(&auth.key);
         ctl.open_post();
@@ -2054,6 +2160,41 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, SendOutcome::Sent);
         assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
+
+        // 6. After-admission ordering: revoking right inside `start_send` (after atomic admission)
+        //    succeeds without blocking `Sessions.store`, lets the one already-admitted frame
+        //    finish flushing, and closes with 4401 without admitting a second queued alert.
+        let (_, auth) = sessions.create(admin, sessions.generation(), limits).unwrap();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        events.send("alert", serde_json::json!({"seq": 1}));
+        events.send("alert", serde_json::json!({"seq": 2}));
+        let (mut sink, ctl) = GateSink::new(true, true);
+        let revoke_sessions = sessions.clone();
+        let revoke_key = auth.key;
+        sink.on_start_send = Some(Box::new(move |msg| {
+            assert!(
+                revoke_sessions.store_is_free(),
+                "Sessions.store must be free during start_send"
+            );
+            if matches!(msg, Message::Text(_)) {
+                revoke_sessions.end(&revoke_key);
+            }
+        }));
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pump_stream(&ctx, sink, auth.key, rx),
+        )
+        .await
+        .expect("pump should finish committed frame and close with 4401");
+        let sent = ctl.enqueued.lock().unwrap();
+        assert_eq!(sent.len(), 2, "expected 1 committed alert + 4401 close: {sent:?}");
+        assert!(matches!(&sent[0], Message::Text(t) if t.contains("\"seq\":1")));
+        assert!(matches!(
+            &sent[1],
+            Message::Close(Some(f)) if f.code == session::WS_SESSION_ENDED
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2503,5 +2644,446 @@ mod tests {
         pump_stream(&ctx, socket, auth.key, rx).await;
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 2, "expected shutdown after 2 texts: {sent:?}");
+    }
+
+    struct ProbeIo {
+        read_buf: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        write_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        write_waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        in_start_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        writes_during_start_send: std::sync::Arc<AtomicUsize>,
+        total_writes: std::sync::Arc<AtomicUsize>,
+        on_write: Option<Box<dyn FnMut(bool) + Send>>,
+    }
+
+    struct ProbeCtl {
+        written: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        write_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        write_waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        writes_during_start_send: std::sync::Arc<AtomicUsize>,
+        total_writes: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl ProbeCtl {
+        fn open_writes(&self) {
+            self.write_open.store(true, Ordering::Release);
+            if let Some(w) = self.write_waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+    }
+
+    impl ProbeIo {
+        fn new(
+            inbound_bytes: Vec<u8>,
+            write_open: bool,
+            on_write: Option<Box<dyn FnMut(bool) + Send>>,
+        ) -> (Self, ProbeCtl, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+            let read_buf = std::sync::Arc::new(std::sync::Mutex::new(inbound_bytes.into()));
+            let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let write_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(write_open));
+            let write_waker = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let in_start_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writes_during_start_send = std::sync::Arc::new(AtomicUsize::new(0));
+            let total_writes = std::sync::Arc::new(AtomicUsize::new(0));
+            let io = Self {
+                read_buf,
+                written: written.clone(),
+                write_open: write_open.clone(),
+                write_waker: write_waker.clone(),
+                in_start_send: in_start_send.clone(),
+                writes_during_start_send: writes_during_start_send.clone(),
+                total_writes: total_writes.clone(),
+                on_write,
+            };
+            let ctl = ProbeCtl {
+                written,
+                write_open,
+                write_waker,
+                writes_during_start_send,
+                total_writes,
+            };
+            (io, ctl, in_start_send)
+        }
+    }
+
+    impl tokio::io::AsyncRead for ProbeIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let mut rb = self.read_buf.lock().unwrap();
+            if rb.is_empty() {
+                return std::task::Poll::Pending;
+            }
+            let n = rb.len().min(buf.remaining());
+            let mut tmp = vec![0u8; n];
+            for slot in &mut tmp {
+                *slot = rb.pop_front().unwrap();
+            }
+            buf.put_slice(&tmp);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for ProbeIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let during_start_send = self.in_start_send.load(Ordering::Acquire);
+            self.total_writes.fetch_add(1, Ordering::AcqRel);
+            if during_start_send {
+                self.writes_during_start_send.fetch_add(1, Ordering::AcqRel);
+            }
+            if let Some(cb) = self.on_write.as_mut() {
+                cb(during_start_send);
+            }
+            if !self.write_open.load(Ordering::Acquire) {
+                *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.write_open.load(Ordering::Acquire) {
+                *self.write_waker.lock().unwrap() = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    struct TungsteniteSocket {
+        inner: tokio_tungstenite::WebSocketStream<ProbeIo>,
+        in_start_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TungsteniteSocket {
+        async fn server(io: ProbeIo, in_start_send: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+            let inner = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                io,
+                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            Self { inner, in_start_send }
+        }
+    }
+
+    impl Stream for TungsteniteSocket {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use tokio_tungstenite::tungstenite::Message as Tm;
+            Pin::new(&mut self.inner).poll_next(cx).map(|opt| {
+                opt.map(|res| {
+                    res.map(|msg| match msg {
+                        Tm::Text(t) => Message::Text(t.as_str().into()),
+                        Tm::Binary(b) => Message::Binary(b),
+                        Tm::Ping(p) => Message::Ping(p),
+                        Tm::Pong(p) => Message::Pong(p),
+                        Tm::Close(c) => Message::Close(c.map(|f| CloseFrame {
+                            code: u16::from(f.code),
+                            reason: f.reason.as_str().into(),
+                        })),
+                        Tm::Frame(_) => Message::Binary(bytes::Bytes::new()),
+                    })
+                })
+            })
+        }
+    }
+
+    impl Sink<Message> for TungsteniteSocket {
+        type Error = tokio_tungstenite::tungstenite::Error;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_ready(cx)
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            use tokio_tungstenite::tungstenite::Message as Tm;
+            use tokio_tungstenite::tungstenite::protocol::{CloseFrame as Tc, frame::coding::CloseCode};
+            let msg = match item {
+                Message::Text(t) => Tm::Text(t.as_str().into()),
+                Message::Binary(b) => Tm::Binary(b),
+                Message::Ping(p) => Tm::Ping(p),
+                Message::Pong(p) => Tm::Pong(p),
+                Message::Close(c) => Tm::Close(c.map(|f| Tc {
+                    code: CloseCode::from(f.code),
+                    reason: f.reason.as_str().into(),
+                })),
+            };
+            self.in_start_send.store(true, Ordering::Release);
+            let res = Pin::new(&mut self.inner).start_send(msg);
+            self.in_start_send.store(false, Ordering::Release);
+            res
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            Pin::new(&mut self.inner).poll_close(cx)
+        }
+    }
+
+    fn decode_server_frames(bytes: Vec<u8>) -> Vec<tokio_tungstenite::tungstenite::Message> {
+        struct ReadOnlySink(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for ReadOnlySink {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl std::io::Write for ReadOnlySink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut client = tokio_tungstenite::tungstenite::WebSocket::from_raw_socket(
+            ReadOnlySink(std::io::Cursor::new(bytes)),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        );
+        let mut frames = Vec::new();
+        while let Ok(msg) = client.read() {
+            frames.push(msg);
+        }
+        frames
+    }
+
+    /// Drives real `tokio-tungstenite` over a local in-memory `ProbeIo` transport to prove that:
+    /// - frames above `FrameCodec`'s 128 KiB threshold synchronously drive `poll_write` inside
+    ///   `start_send` WITHOUT holding the global `Sessions.store` mutex (unrelated auth and
+    ///   revocation succeed immediately inside `poll_write`),
+    /// - after-admission revocation lets the one committed large frame flush, then closes with
+    ///   4401 without admitting a subsequent queued alert,
+    /// - blocked large-frame writes honor both `SEND_DEADLINE` and `shutdown` without holding
+    ///   `Sessions.store`, and
+    /// - a blocked automatic `Pong` control frame keeps `Sessions.store` free while dropping a
+    ///   waiting alert before admission on revocation and flushing `[Pong, Close(4401)]`.
+    #[tokio::test(start_paused = true)]
+    async fn large_frame_and_auto_pong_writes_never_hold_session_store() {
+        use tokio_tungstenite::tungstenite::Message as Tm;
+
+        let clock = std::sync::Arc::new(crate::clock::Clock::new());
+        let sessions = session::Sessions::new(clock.clone());
+        let limits = session::Limits {
+            idle: std::time::Duration::from_secs(3600),
+            lifetime: std::time::Duration::from_secs(7200),
+        };
+        let admin = super::super::auth::Identity::local_admin();
+
+        // 1. Large (> 128 KiB) frame drives synchronous `poll_write` inside `start_send`:
+        //    `Sessions.store` stays free for unrelated auth and revocation right inside
+        //    `poll_write`; the one committed large alert finishes flushing, followed by 4401
+        //    with no second alert admitted.
+        let (_, other_auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (_, ws_auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        let big_payload = "x".repeat(200 * 1024);
+        events.send("alert", serde_json::json!({"seq": 1, "blob": big_payload}));
+        events.send("alert", serde_json::json!({"seq": 2, "blob": "after-revoke"}));
+
+        let probe_sessions = sessions.clone();
+        let other_key = other_auth.key;
+        let ws_key = ws_auth.key;
+        let revoked_in_start_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked_flag = revoked_in_start_send.clone();
+        let (io, ctl, in_start_send) = ProbeIo::new(
+            Vec::new(),
+            true,
+            Some(Box::new(move |during_start_send| {
+                assert!(
+                    probe_sessions.store_is_free(),
+                    "global Sessions.store must be unlocked during transport poll_write"
+                );
+                assert!(
+                    matches!(
+                        probe_sessions.check_key(&other_key, limits, false),
+                        session::Check::Valid(_)
+                    ),
+                    "unrelated session auth must not block during large WebSocket writes"
+                );
+                if during_start_send && !revoked_flag.swap(true, Ordering::AcqRel) {
+                    probe_sessions.end(&ws_key);
+                }
+            })),
+        );
+        let socket = TungsteniteSocket::server(io, in_start_send).await;
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pump_stream(&ctx, socket, ws_auth.key, rx),
+        )
+        .await
+        .expect("large-frame pump should complete after post-admission revocation");
+
+        assert!(
+            ctl.writes_during_start_send.load(Ordering::Acquire) >= 1,
+            "200 KiB frame must exercise FrameCodec::buffer_frame -> poll_write inside start_send"
+        );
+        assert!(
+            revoked_in_start_send.load(Ordering::Acquire),
+            "revocation should have executed inside start_send's transport write"
+        );
+        let frames = decode_server_frames(ctl.written.lock().unwrap().clone());
+        assert_eq!(frames.len(), 2, "expected 1 committed large alert + 4401 close");
+        match &frames[0] {
+            Tm::Text(t) => {
+                assert!(t.len() > 200 * 1024, "expected full 200 KiB alert frame");
+                assert!(t.contains("\"seq\":1"));
+                assert!(!t.contains("after-revoke"));
+            }
+            other => panic!("expected large alert text frame, got {other:?}"),
+        }
+        match &frames[1] {
+            Tm::Close(Some(f)) => assert_eq!(u16::from(f.code), session::WS_SESSION_ENDED),
+            other => panic!("expected 4401 close after committed large alert, got {other:?}"),
+        }
+
+        // 2. Large (> 128 KiB) frame hitting WouldBlock in `start_send` and blocking in
+        //    `poll_flush` keeps `Sessions.store` free and exits promptly on both `SEND_DEADLINE`
+        //    and `shutdown` without hanging.
+        for abort_by_shutdown in [false, true] {
+            let (_, ws_auth) = sessions
+                .create(admin.clone(), sessions.generation(), limits)
+                .unwrap();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let events = crate::state::UiEvents::new();
+            let rx = events.subscribe();
+            events.send("alert", serde_json::json!({"blob": "y".repeat(200 * 1024)}));
+
+            let probe_sessions = sessions.clone();
+            let (mut io, ctl, in_start_send) = ProbeIo::new(Vec::new(), true, None);
+            let gate = ctl.write_open.clone();
+            io.on_write = Some(Box::new(move |_| {
+                assert!(
+                    probe_sessions.store_is_free(),
+                    "Sessions.store must stay free when large write hits WouldBlock"
+                );
+                // Block the underlying transport on the first write inside `start_send` so
+                // `buffer_frame` receives `WouldBlock` and `write_committed_frame` parks in
+                // `poll_flush`.
+                gate.store(false, Ordering::Release);
+            }));
+            let socket = TungsteniteSocket::server(io, in_start_send).await;
+            let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+            let pump = pump_stream(&ctx, socket, ws_auth.key, rx);
+            tokio::pin!(pump);
+
+            assert!(futures_util::poll!(pump.as_mut()).is_pending());
+            assert!(
+                ctl.writes_during_start_send.load(Ordering::Acquire) >= 1,
+                "blocked 200 KiB frame must still attempt transport write in start_send"
+            );
+            if abort_by_shutdown {
+                shutdown.cancel();
+                assert!(futures_util::poll!(pump.as_mut()).is_ready());
+            } else {
+                tokio::time::advance(SEND_DEADLINE - std::time::Duration::from_secs(1)).await;
+                assert!(futures_util::poll!(pump.as_mut()).is_pending());
+                tokio::time::advance(std::time::Duration::from_secs(2)).await;
+                assert!(futures_util::poll!(pump.as_mut()).is_ready());
+            }
+            assert!(ctl.written.lock().unwrap().is_empty());
+        }
+
+        // 3. Automatic control frame (`Pong`) backpressure: a masked 64-byte client Ping queues
+        //    an automatic Pong while writes are blocked. A subsequent alert parks in pre-admission
+        //    readiness wait outside `Sessions.store`; revoking drops the alert before admission,
+        //    and unblocking writes flushes `[Pong, Close(4401)]` with no leaked alert.
+        let (_, ws_auth) = sessions.create(admin, sessions.generation(), limits).unwrap();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let events = crate::state::UiEvents::new();
+        let rx = events.subscribe();
+        events.send("alert", serde_json::json!({"seq": "must-not-send"}));
+
+        let mut ping_frame = Vec::with_capacity(70);
+        ping_frame.extend_from_slice(&[0x89, 0x80 | 64, 0, 0, 0, 0]);
+        ping_frame.extend_from_slice(&[b'p'; 64]);
+
+        let probe_sessions = sessions.clone();
+        let (io, ctl, in_start_send) = ProbeIo::new(
+            ping_frame,
+            false,
+            Some(Box::new(move |_| {
+                assert!(
+                    probe_sessions.store_is_free(),
+                    "Sessions.store must stay free during automatic Pong backpressure"
+                );
+            })),
+        );
+        let socket = TungsteniteSocket::server(io, in_start_send).await;
+        let ctx = AuthCtx::new(&sessions, &clock, &shutdown, || limits, SEND_DEADLINE);
+        let pump = pump_stream(&ctx, socket, ws_auth.key, rx);
+        tokio::pin!(pump);
+
+        // Poll 1: reads client Ping (queues blocked auto-Pong), pulls alert, parks in
+        // `wait_ready_to_enqueue` trying to flush the auto-Pong.
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert!(ctl.total_writes.load(Ordering::Acquire) >= 1);
+        assert!(ctl.written.lock().unwrap().is_empty());
+
+        // Revoke while auto-Pong blocks readiness: alert is dropped before admission and
+        // `Close(4401)` queues behind the auto-Pong.
+        sessions.end(&ws_auth.key);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert!(ctl.written.lock().unwrap().is_empty());
+
+        // Open writes: auto-Pong and 4401 Close flush; the blocked alert never appears.
+        ctl.open_writes();
+        assert!(futures_util::poll!(pump.as_mut()).is_ready());
+        let frames = decode_server_frames(ctl.written.lock().unwrap().clone());
+        assert_eq!(
+            frames.len(),
+            2,
+            "expected auto-Pong + 4401 Close only: {frames:?}"
+        );
+        match &frames[0] {
+            Tm::Pong(p) => assert_eq!(p.as_ref(), &[b'p'; 64]),
+            other => panic!("expected automatic Pong, got {other:?}"),
+        }
+        match &frames[1] {
+            Tm::Close(Some(f)) => assert_eq!(u16::from(f.code), session::WS_SESSION_ENDED),
+            other => panic!("expected 4401 close without alert, got {other:?}"),
+        }
     }
 }
