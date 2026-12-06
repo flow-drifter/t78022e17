@@ -815,7 +815,7 @@ pub fn start(state: &SharedState) {
 /// as it sees a proposal): submits those due or interrupted, and builds a split whose dry run has
 /// reported or no longer holds it ([`crate::compiler::tier::submit_dry_runs`]).
 pub async fn submit_dry_runs(state: &SharedState) {
-    crate::compiler::tier::submit_dry_runs(state).await;
+    crate::compiler::tier::submit_dry_runs(&crate::compiler::BuildCx::of(state)).await;
 }
 
 struct AnalysisScan;

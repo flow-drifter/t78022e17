@@ -313,9 +313,11 @@ async fn open_after_recovery(
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
             clock: clock.clone(),
-            dir_lock: dir_lock
-                .take()
-                .ok_or_else(|| failed("the data directory's lock went before the state was built".into()))?,
+            dir_lock: Arc::new(
+                dir_lock.take().ok_or_else(|| {
+                    failed("the data directory's lock went before the state was built".into())
+                })?,
+            ),
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
@@ -328,7 +330,7 @@ async fn open_after_recovery(
             )),
             entries,
             keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
-            compiler: crate::compiler::Compiler::default(),
+            compiler: Arc::default(),
             lists: crate::lists::Lists::default(),
             lookups: Arc::new(crate::lookups::Lookups::with_registry(
                 opts.modules.lookups.clone(),
@@ -731,7 +733,25 @@ impl crate::compiler::publication::Publication for CorePublication {
                     c.segments_changed,
                 )
                 .await;
-            crate::compiler::warn::bundle_built(&state, &c.bundle, c.recheck_warnings).await;
+            crate::compiler::warn::bundle_built(
+                &crate::compiler::BuildCx::of(&state),
+                &c.bundle,
+                c.recheck_warnings,
+            )
+            .await;
         })
+    }
+
+    fn retired<'a>(&'a self, _bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else { return };
+            state.edges.publisher.trigger(None);
+        })
+    }
+
+    fn compact_verdict_set(&self, provider: &str) {
+        if let Some(state) = self.0.upgrade() {
+            crate::lookups::verdict_sets::request_base(&state, provider);
+        }
     }
 }

@@ -563,7 +563,7 @@ fn listing(a: std::ops::Range<usize>, b: std::ops::Range<usize>, nets: &[&str]) 
 async fn build_now(c: &Core, force: bool) -> bool {
     c.state.feeds.dirty().flush();
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         BUNDLE,
         picket_core::compiler::Request {
             reasons: ["test".to_string()].into(),

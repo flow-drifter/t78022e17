@@ -1026,7 +1026,7 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
         lines.push(s.block("b-d", i + 10, now, "x.sec-only.example", "sec-only.example"));
     }
     s.post(lines).await;
-    let due = picket_core::compiler::tier::dry_runs_due(&s.c.state)
+    let due = picket_core::compiler::tier::dry_runs_due(&picket_core::compiler::BuildCx::of(&s.c.state))
         .await
         .unwrap();
     assert!(due.is_empty(), "no cold-capable bundle yet: {due:?}");
@@ -1037,11 +1037,11 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
         json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv"}]}),
     )
     .await;
-    let due = picket_core::compiler::tier::dry_runs_due(&s.c.state)
+    let due = picket_core::compiler::tier::dry_runs_due(&picket_core::compiler::BuildCx::of(&s.c.state))
         .await
         .unwrap();
     assert_eq!(due.len(), 1);
-    let r = picket_core::compiler::tier::dry_run(&s.c.state, &due[0], Timestamp::now())
+    let r = picket_core::compiler::tier::dry_run(&picket_core::compiler::BuildCx::of(&s.c.state), &due[0], Timestamp::now())
         .await
         .unwrap();
     assert_eq!(r.status, "done", "{r:?}");
@@ -1049,7 +1049,7 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
     // ads.example is also listed by f-priv (hot): only sec-only.example's two blocks go cold.
     assert_eq!(r.cold_blocks, Some(2), "{r:?}");
     assert!(
-        picket_core::compiler::tier::dry_runs_due(&s.c.state)
+        picket_core::compiler::tier::dry_runs_due(&picket_core::compiler::BuildCx::of(&s.c.state))
             .await
             .unwrap()
             .is_empty()

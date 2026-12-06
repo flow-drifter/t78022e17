@@ -20,11 +20,11 @@ use picket_rules::compile::Part;
 use rusqlite::params;
 use serde_json::json;
 
+use super::BuildCx;
 use super::build::{Ctx, Mode};
 use super::keyset::{Assembled, BuildKeys, CommitPlan};
 use super::store::{self, part_text};
 use crate::alerts::{Changes, RaiseSpec, Severity};
-use crate::state::SharedState;
 use crate::store::publish::Decision;
 
 /// How the commit's transaction ended.
@@ -50,12 +50,12 @@ pub fn large_overrides_key(bundle: &str) -> String {
 }
 
 /// Commits a finished build.
-pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::time::Instant) -> Result<()> {
+pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::Instant) -> Result<()> {
     let edge = ctx.spec.has_edge_bundle();
-    let now = state.clock.now_ts();
+    let now = cx.clock.now_ts();
     let b = bundle.to_string();
-    let alerts = state.alerts.clone();
-    let entries = state.entries.clone();
+    let alerts = cx.alerts.clone();
+    let entries = cx.entries.clone();
     let members = ctx.spec.members.clone();
     // The feeds and rule types whose rules this bundle compiles as blocks: the only ones a
     // public-suffix hit can come from (#49).
@@ -182,14 +182,14 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     let incarnation = ctx.incarnation;
     // Tests: a change that commits here, after the step read its state, is caught by the checks
     // inside the write.
-    if let Some(pause) = state.compiler.take_commit_pause() {
+    if let Some(pause) = cx.compiler.take_commit_pause() {
         pause.await;
     }
     // What the commit does to the key set, made ready before the transaction that applies it.
-    let keys = state.keys.clone();
+    let keys = cx.keys.clone();
     let prepared = keys
         .prepare(
-            &state.db,
+            &cx.db,
             CommitPlan {
                 bundle: b.clone(),
                 fresh: mode == Mode::Fresh,
@@ -208,7 +208,7 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
             },
         )
         .await?;
-    let committed = state
+    let committed = cx
         .db
         .write(move |c| {
             // One publication (decision 0003): the key set's files are placed already; the
@@ -422,17 +422,17 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
             Ok::<_, anyhow::Error>(p.value)
         })
         .await?;
-    state.keys.end_build(bundle);
+    cx.keys.end_build(bundle);
     let Outcome(committed, work) = committed;
-    state.retention.note_build_work(state.clock.instant(), work);
+    cx.retention.note_build_work(cx.clock.instant(), work);
     let (ch, published, changed) = match committed {
         Ended::Committed(ch, published, changed) => (ch, published, changed),
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");
-            return super::retire(state, bundle).await;
+            return super::retire(cx, bundle).await;
         }
     };
-    state.alerts.announce(ch);
+    cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, mode = mode.as_str(), head = ?head_id.as_deref().map(picket_api::ids::short_id),
         changed = changed_keys, ms = picket_api::duration::as_millis_u64(started.elapsed()), "bundle built");
     // Announced once everything the build sets off below has run.
@@ -444,8 +444,8 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     // Other bundles' overlays this build found largest on an edge past its overlay budget: their
     // compaction builds (bundles.md §5; core.md §3 P2).
     for (other, parts) in compact_requests {
-        state.compiler.request(
-            state,
+        cx.compiler.request(
+            cx,
             &other,
             super::build::Request {
                 reasons: [format!("overlay budget (found by bundle {bundle}'s build)")].into(),
@@ -463,8 +463,8 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
         && !hot_over
         && !reranked
     {
-        state.compiler.request(
-            state,
+        cx.compiler.request(
+            cx,
             bundle,
             super::build::Request {
                 reasons: ["hot part past hot_max_mib".to_string()].into(),
@@ -483,7 +483,7 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     // edges' config objects naming a new head, the browser lists, and the block bundle's open
     // warnings, checked again after a definition change (a feed may have left) or changed IP
     // rules (one may have gone; bundles.md §3).
-    if let Some(p) = state.compiler.publication() {
+    if let Some(p) = cx.compiler.publication() {
         p.committed(&super::publication::Committed {
             bundle: bundle.to_string(),
             head: head_id.clone(),
@@ -499,11 +499,11 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
     // A definition saved while the build ran, other than the one it built (#168): one more
     // build takes it. Read after the commit, so a save the config watch compared with the
     // previous version (and found nothing to do) is seen here, and a later one there.
-    if let Some(current) = current_hash(state, bundle).await
+    if let Some(current) = current_hash(cx, bundle).await
         && current != built_hash
     {
-        state.compiler.request(
-            state,
+        cx.compiler.request(
+            cx,
             bundle,
             super::build::Request {
                 reasons: ["definition changed during the build".to_string()].into(),
@@ -512,7 +512,7 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
             crate::scheduler::Priority::P0,
         );
     }
-    state.compiler.announce(built);
+    cx.compiler.announce(built);
     Ok(())
 }
 
@@ -520,11 +520,11 @@ pub async fn commit(state: &SharedState, bundle: &str, ctx: Ctx, started: std::t
 /// [`super::derive_pending`] compares it); `None` when it can't be read or the bundle is gone.
 /// Read only: a split the dry run released is recorded by the build that applies it
 /// ([`super::tier::effective_spec`]), not here.
-async fn current_hash(state: &SharedState, bundle: &str) -> Option<String> {
-    let model = state.config.model().await.ok()?;
+async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
+    let model = cx.config.model().await.ok()?;
     let spec = super::spec::Spec::of(model.bundles.get(bundle)?, &model);
-    let now = state.clock.now();
-    let (spec, _) = state
+    let now = cx.clock.now();
+    let (spec, _) = cx
         .db
         .read(move |c| super::tier::effective_in(c, &spec, now))
         .await

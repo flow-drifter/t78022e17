@@ -43,6 +43,7 @@ use picket_bundle::shard_dir::ShardDir;
 use picket_rules::compile::{Part, covering_subs, is_subsumed};
 use picket_rules::{Flags, RuleType};
 
+use super::BuildCx;
 use super::compile::{self, Action, BundleWide, CompileCounts};
 use super::guard::Findings;
 use super::keyset::{BuildKeys, KeySet, Keys, Op, Seed};
@@ -54,7 +55,6 @@ use crate::entries::seg::{
     NUMERIC_PREPARE_PER_STEP, ORDER_SCAN_PER_STEP, OrderStep, OrderStream, OrderedEntries,
 };
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
-use crate::state::SharedState;
 
 /// Keys compiled per step.
 pub const KEYS_PER_STEP: usize = 10_000;
@@ -306,7 +306,7 @@ struct CollectAt {
 
 /// One build of one bundle.
 pub struct BuildJob {
-    state: SharedState,
+    cx: BuildCx,
     bundle: String,
     phase: Phase,
     ctx: Option<Box<Ctx>>,
@@ -316,9 +316,9 @@ pub struct BuildJob {
 }
 
 impl BuildJob {
-    pub fn new(state: SharedState, bundle: &str) -> Self {
+    pub fn new(cx: BuildCx, bundle: &str) -> Self {
         Self {
-            state,
+            cx,
             bundle: bundle.to_string(),
             phase: Phase::Setup,
             ctx: None,
@@ -379,7 +379,7 @@ impl BuildJob {
             Phase::Expand(at) => self.expand(at).await?,
             Phase::Keys { cursor } => self.keys(cursor).await?,
             Phase::Ips => {
-                let st = self.state.clone();
+                let st = self.cx.clone();
                 let ctx = self.ctx()?;
                 if !super::assemble::ips_needed(ctx) {
                     ctx.ips = Some(super::assemble::IpOutcome::default());
@@ -393,7 +393,7 @@ impl BuildJob {
                 }
             }
             Phase::IpFold => {
-                let st = self.state.clone();
+                let st = self.cx.clone();
                 if super::ipfold::fold_step(&st, self.ctx()?).await? {
                     Phase::Patterns
                 } else {
@@ -401,7 +401,7 @@ impl BuildJob {
                 }
             }
             Phase::Patterns => {
-                let st = self.state.clone();
+                let st = self.cx.clone();
                 if super::assemble::patterns_step(&st, self.ctx()?).await? {
                     Phase::Cancellations
                 } else {
@@ -409,7 +409,7 @@ impl BuildJob {
                 }
             }
             Phase::Cancellations => {
-                let st = self.state.clone();
+                let st = self.cx.clone();
                 if super::guard::cancellations_step(&st, self.ctx()?).await? {
                     Phase::Warnings
                 } else {
@@ -418,15 +418,15 @@ impl BuildJob {
             }
             Phase::Warnings => self.warnings_step().await?,
             Phase::Assemble(stage) => {
-                let state = self.state.clone();
-                match super::assemble::step(&state, self.ctx()?, stage).await? {
+                let cx = self.cx.clone();
+                match super::assemble::step(&cx, self.ctx()?, stage).await? {
                     Some(next) => Phase::Assemble(next),
                     None => Phase::Commit,
                 }
             }
             Phase::Commit => {
                 let ctx = self.ctx.take().ok_or_else(|| anyhow!("build context missing"))?;
-                super::commit::commit(&self.state, &self.bundle, *ctx, self.started).await?;
+                super::commit::commit(&self.cx, &self.bundle, *ctx, self.started).await?;
                 Phase::Done
             }
             Phase::Done => Phase::Done,
@@ -440,14 +440,14 @@ impl BuildJob {
 
     /// Runs one warning-check step and releases the changed-key set once warnings finish.
     async fn warnings_step(&mut self) -> Result<Phase> {
-        let state = self.state.clone();
+        let cx = self.cx.clone();
         if !self.ctx()?.warn_started {
-            let check = super::warn::WarnCheck::new(&state, self.ctx()?).await?;
+            let check = super::warn::WarnCheck::new(&cx, self.ctx()?).await?;
             let ctx = self.ctx()?;
             ctx.warn = check;
             ctx.warn_started = true;
         }
-        if !super::warn::check_step(&state, self.ctx()?).await? {
+        if !super::warn::check_step(&cx, self.ctx()?).await? {
             return Ok(Phase::Warnings);
         }
         // Compilation, cancellations and warning checks have finished reading the changed-key set;
@@ -455,9 +455,8 @@ impl BuildJob {
         // before base assembly and commit.
         let b = self.bundle.clone();
         let fresh = self.ctx()?.mode == Mode::Fresh;
-        let keyset = state.keys.clone();
-        state
-            .db
+        let keyset = cx.keys.clone();
+        cx.db
             .read(move |c| {
                 keyset.build(c, &b, fresh).release_changed();
                 Ok::<_, anyhow::Error>(())
@@ -479,7 +478,7 @@ impl BuildJob {
             return true;
         };
         let b = self.bundle.clone();
-        self.state
+        self.cx
             .db
             .read(move |c| Ok::<_, anyhow::Error>(store::incarnation(c, &b)?))
             .await
@@ -489,32 +488,31 @@ impl BuildJob {
     /// Reads the definition, snapshot and previous state; decides the mode. `None`: nothing to
     /// build (or another build of the bundle runs: it takes the request when it ends).
     async fn setup(&mut self) -> Result<Option<Phase>> {
-        let Some(mut guard) = self.state.compiler.begin(&self.bundle) else {
+        let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle) else {
             // No event: the build running now announces how it ends, and its end resubmits the
             // requests made meanwhile, whose build announces its own.
             return Ok(None);
         };
-        guard.attach(&self.state);
         self.guard = Some(guard);
-        let request = self.state.compiler.take_request(&self.bundle);
-        if let Some(error) = self.state.compiler.take_injected_failure(&self.bundle) {
+        let request = self.cx.compiler.take_request(&self.bundle);
+        if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             anyhow::bail!(error);
         }
-        let model = self.state.config.model().await?;
+        let model = self.cx.config.model().await?;
         let Some(def) = model.bundles.get(&self.bundle).cloned() else {
             // Deleted: its rows go (versions age out with retention).
-            super::retire(&self.state, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle).await?;
             return Ok(None);
         };
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
         // Tiering): meanwhile the build applies the split the bundle's builds last applied.
-        let spec = super::tier::effective_spec(&self.state, Spec::of(&def, &model)).await?;
+        let spec = super::tier::effective_spec(&self.cx, Spec::of(&def, &model)).await?;
         let bundle = self.bundle.clone();
-        let dd = self.state.data_dir.clone();
+        let dd = self.cx.data_dir.clone();
         let spec2 = spec.clone();
-        let entries = self.state.entries.clone();
+        let entries = self.cx.entries.clone();
         let read = self
-            .state
+            .cx
             .db
             .read(move |c| {
                 let Some(incarnation) = store::incarnation(c, &bundle)? else {
@@ -552,7 +550,7 @@ impl BuildJob {
             .await?;
         let Some((crate::entries::Snapshot { runs, pin }, row, prev, seed_head, incarnation)) = read else {
             // Deleted since the model was read: as above.
-            super::retire(&self.state, &self.bundle).await?;
+            super::retire(&self.cx, &self.bundle).await?;
             return Ok(None);
         };
         let seed = bundle_hash_seed(&self.bundle);
@@ -575,7 +573,7 @@ impl BuildJob {
         // scrub found the damage: not the pending promotions (a fresh build places every key
         // again), nor a re-rank, which waits for a build after this one (the commit asks for
         // one when the hot part is past `hot_max_mib`, and the daily one comes anyway).
-        let damaged = self.state.keys.damage(&self.bundle);
+        let damaged = self.cx.keys.damage(&self.bundle);
         let mut request = request;
         if let Some(why) = &damaged {
             tracing::warn!(bundle = %self.bundle, why = %why, "the bundle's key set is damaged; this build is a full one");
@@ -589,7 +587,7 @@ impl BuildJob {
         // after a definition change.
         let replayable = old_runs
             .iter()
-            .all(|(feed, run)| self.state.entries.replayable(feed, *run));
+            .all(|(feed, run)| self.cx.entries.replayable(feed, *run));
         // An edge bundle's head without its side index (#153 §6.7: none recorded yet, or its blob
         // gone) can't give the build its `overrides.bin` and `answers_digest` from the changes
         // alone: the build stages every key again.
@@ -611,10 +609,10 @@ impl BuildJob {
             && request.compact.is_empty()
             && row.as_ref().is_some_and(|r| r.status == "ok")
             && !(spec.can_promote()
-                && super::tier::pending_promotions(&self.state, &self.bundle, &state).await?)
+                && super::tier::pending_promotions(&self.cx, &self.bundle, &state).await?)
         {
             tracing::debug!(bundle = %self.bundle, "bundle up to date");
-            self.state.compiler.announce(super::BuildEvent::UpToDate {
+            self.cx.compiler.announce(super::BuildEvent::UpToDate {
                 bundle: self.bundle.clone(),
             });
             return Ok(None);
@@ -675,7 +673,7 @@ impl BuildJob {
             ..Touched::default()
         };
         tracing::info!(bundle = %self.bundle, mode = mode.as_str(), reasons = ?request.reasons, "bundle build started");
-        let now = self.state.compiler.now(&self.state.clock);
+        let now = self.cx.compiler.now(&self.cx.clock);
         let purpose = Action(spec.rules_action());
         self.ctx = Some(Box::new(Ctx {
             incarnation,
@@ -725,8 +723,8 @@ impl BuildJob {
         }));
         let bundle = self.bundle.clone();
         // The work a build before this one left goes: this one starts empty.
-        self.state.keys.end_build(&self.bundle);
-        self.state
+        self.cx.keys.end_build(&self.bundle);
+        self.cx
             .db
             .write(move |c| Ok::<_, anyhow::Error>(store::clear_work(c, &bundle)?))
             .await?;
@@ -739,7 +737,7 @@ impl BuildJob {
 
     /// One re-rank step; at its end the new cutoffs place this build's keys.
     async fn rank(&mut self) -> Result<Phase> {
-        let st = self.state.clone();
+        let st = self.cx.clone();
         let bundle = self.bundle.clone();
         let ctx = self.ctx()?;
         let mut rr = ctx.rerank.take().ok_or_else(|| anyhow!("re-rank missing"))?;
@@ -758,7 +756,7 @@ impl BuildJob {
     /// One step of the bundle-wide inputs; at their end, urlfilter's exact filing when two
     /// rewrites can match one query, else the collect phase.
     async fn wide(&mut self) -> Result<Phase> {
-        let st = self.state.clone();
+        let st = self.cx.clone();
         let ctx = self.ctx()?;
         let mut pass = ctx
             .wide_pass
@@ -797,8 +795,8 @@ impl BuildJob {
         let ctx = self.ctx()?;
         let mut pass = ctx.order.take().ok_or_else(|| anyhow!("order pass missing"))?;
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-        let page_rows = self.state.compiler.order_rows().unwrap_or(ORDER_ROWS_PER_STEP);
-        let entries = self.state.entries.clone();
+        let page_rows = self.cx.compiler.order_rows().unwrap_or(ORDER_ROWS_PER_STEP);
+        let entries = self.cx.entries.clone();
         let mut feed_idx = pass.feed;
         let mut stream = pass.stream.take();
         enum OrderOut {
@@ -897,7 +895,7 @@ impl BuildJob {
     /// Fills the build's changed keys (bundles.md §2 "Changed entries", "Changed keys").
     async fn collect(&mut self, mut at: CollectAt) -> Result<Phase> {
         let bundle = self.bundle.clone();
-        let keyset = self.state.keys.clone();
+        let keyset = self.cx.keys.clone();
         let ctx = self.ctx()?;
         if !at.extras {
             // Bundle-wide keys (rewrites, entities), promotions, and in a full build the old
@@ -909,7 +907,7 @@ impl BuildJob {
             let last = ctx.state.last_build_at.clone();
             // The work file takes the keys; `core.db` is only read (the hits), so this holds no
             // writer while a full build walks the whole head.
-            self.state
+            self.cx
                 .db
                 .read(move |c| {
                     let build = keyset.build(c, &bundle, mode == Mode::Fresh);
@@ -957,9 +955,9 @@ impl BuildJob {
                 return Ok(Phase::Collect(next_member(&at)));
             }
             let (feed, by_removed, cursor) = (m.feed.clone(), at.pass == 1, at.run_cursor.take());
-            let entries = self.state.entries.clone();
+            let entries = self.cx.entries.clone();
             let (page, next) = self
-                .state
+                .cx
                 .db
                 .read(move |c| {
                     Ok::<_, anyhow::Error>(source::changed_page(
@@ -997,9 +995,9 @@ impl BuildJob {
             return Ok(Phase::Collect(next_member(&at)));
         };
         let (feed, cursor) = (m.feed.clone(), at.key_cursor.take());
-        let entries = self.state.entries.clone();
+        let entries = self.cx.entries.clone();
         let (page, next) = self
-            .state
+            .cx
             .db
             .read(move |c| {
                 Ok::<_, anyhow::Error>(source::keys_page(
@@ -1102,10 +1100,10 @@ impl BuildJob {
     /// Adds keys to the build's changed keys; returns how many were new.
     async fn add_changed(&mut self, keys: Vec<String>) -> Result<usize> {
         let bundle = self.bundle.clone();
-        let keyset = self.state.keys.clone();
+        let keyset = self.cx.keys.clone();
         let fresh = self.ctx()?.mode == Mode::Fresh;
         // Only the work file is written: this holds no writer of `core.db`.
-        self.state
+        self.cx
             .db
             .read(move |c| keyset.build(c, &bundle, fresh).add_changed(&keys))
             .await
@@ -1119,8 +1117,8 @@ impl BuildJob {
     /// first; so are the descendants this phase adds.
     async fn expand(&mut self, at: ExpandAt) -> Result<Phase> {
         let bundle = self.bundle.clone();
-        let entries = self.state.entries.clone();
-        let keyset = self.state.keys.clone();
+        let entries = self.cx.entries.clone();
+        let keyset = self.cx.keys.clone();
         let ctx = self.ctx()?;
         let fresh = ctx.mode == Mode::Fresh;
         // Include all compiled member feeds so numeric wildcard removals also rediscover IPv4
@@ -1145,7 +1143,7 @@ impl BuildJob {
             }
         };
         let (next, added, ordered_back) = self
-            .state
+            .cx
             .db
             .read(move |c| {
                 let (next, added) = expand_step(
@@ -1185,9 +1183,9 @@ impl BuildJob {
     /// Compiles one chunk of changed keys (bundles.md §2 steps 1–3).
     async fn keys(&mut self, cursor: String) -> Result<Phase> {
         let bundle = self.bundle.clone();
-        let entries = self.state.entries.clone();
-        let keyset = self.state.keys.clone();
-        let cache_cap = self.state.compiler.ancestor_cache_cap();
+        let entries = self.cx.entries.clone();
+        let keyset = self.cx.keys.clone();
+        let cache_cap = self.cx.compiler.ancestor_cache_cap();
         let ctx = self.ctx()?;
         let input = KeyPass {
             bundle: bundle.clone(),
@@ -1212,7 +1210,7 @@ impl BuildJob {
         let mut ancestor_cache = std::mem::take(&mut ctx.ancestor_cache);
         let cur = cursor.clone();
         let (out, rich_back, ordered_back, cache_back) = self
-            .state
+            .cx
             .db
             .read(move |c| {
                 let r = key_pass(c, &input, &cur, &mut rich, &mut ordered, &mut ancestor_cache);
@@ -1247,7 +1245,7 @@ impl BuildJob {
         let ops = out.ops;
         let local = out.local;
         // Only the work file is written: this holds no writer of `core.db`.
-        self.state
+        self.cx
             .db
             .read(move |c| keyset.build(c, &bundle, direct).write(&ops))
             .await?;
@@ -1503,15 +1501,15 @@ impl WidePass {
     /// One step; the inputs and the rewrite rules the exact filing wants once done.
     async fn step(
         &mut self,
-        state: &SharedState,
+        cx: &BuildCx,
         ctx: &mut Ctx,
     ) -> Result<Option<(BundleWide, HashSet<source::OrderKey>)>> {
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-        let entries = state.entries.clone();
+        let entries = cx.entries.clone();
         let purpose = self.purpose.0;
         match std::mem::replace(&mut self.at, WideAt::Done) {
             WideAt::Rewrites => {
-                let (rewrites, bad) = state
+                let (rewrites, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1535,7 +1533,7 @@ impl WidePass {
                 self.at = WideAt::Entities;
             }
             WideAt::Entities => {
-                let (rows, bad) = state
+                let (rows, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1567,13 +1565,13 @@ impl WidePass {
                 let page: Vec<String> = self
                     .keys
                     .range::<str, _>((Excluded(after.as_str()), Unbounded))
-                    .take(state.compiler.step_rows(WIDE_KEYS_PER_STEP))
+                    .take(cx.compiler.step_rows(WIDE_KEYS_PER_STEP))
                     .cloned()
                     .collect();
                 let last = page.last().cloned();
                 if !page.is_empty() {
                     let ordered_in = self.ordered.take();
-                    let (cands, bad, ordered_back) = state
+                    let (cands, bad, ordered_back) = cx
                         .db
                         .read(move |_c| {
                             let view = View::new(&entries, &spec, &runs);
@@ -1613,7 +1611,7 @@ impl WidePass {
                 };
             }
             WideAt::Patterns => {
-                let (cands, bad) = state
+                let (cands, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1635,7 +1633,7 @@ impl WidePass {
             WideAt::Ips(None) => {
                 // `$badfilter` only relates rules of one range: the staged groups give the
                 // candidates the whole IP group would.
-                self.at = if super::ipfold::load_step(state, ctx).await? {
+                self.at = if super::ipfold::load_step(cx, ctx).await? {
                     WideAt::Ips(Some(super::ipfold::fam_start(0)))
                 } else {
                     WideAt::Ips(None)
@@ -1643,9 +1641,9 @@ impl WidePass {
             }
             WideAt::Ips(Some(cursor)) => {
                 let bundle = ctx.spec.id.clone();
-                let rows = state.compiler.step_rows(super::ipfold::FOLD_ROWS);
+                let rows = cx.compiler.step_rows(super::ipfold::FOLD_ROWS);
                 let b2 = bundle.clone();
-                let (cands, next, bad) = state
+                let (cands, next, bad) = cx
                     .keys
                     .with_work(&b2, move |c| {
                         let mut bad = 0u64;
@@ -1942,13 +1940,13 @@ impl HeavyJob for BuildJob {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
                     self.ctx = None;
                     self.phase = Phase::Done;
-                    super::retire(&self.state, &self.bundle).await?;
+                    super::retire(&self.cx, &self.bundle).await?;
                     Ok(Step::Done)
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail(&self.state, &self.bundle, &msg).await;
+                    super::fail(&self.cx, &self.bundle, &msg).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
                     Ok(Step::Done)

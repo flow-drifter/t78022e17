@@ -150,7 +150,7 @@ pub async fn build_row(c: &Core, bundle: &str) -> Option<(String, Option<String>
 /// head.
 pub async fn build(c: &Core, bundle: &str) -> Option<String> {
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         bundle,
         picket_core::compiler::Request {
             reasons: ["test".to_string()].into(),

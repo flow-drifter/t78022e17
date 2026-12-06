@@ -686,9 +686,9 @@ async fn the_same_inputs_give_byte_identical_outputs() {
     save(&c, "df", &text).await;
     build(&c, "det").await.unwrap();
     // Two builds from scratch over the same entries.
-    picket_core::compiler::retire(&c.state, "det").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det").await.unwrap();
     let h1 = build(&c, "det").await.unwrap();
-    picket_core::compiler::retire(&c.state, "det").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det").await.unwrap();
     let h2 = build(&c, "det").await.unwrap();
     assert_eq!(h1, h2, "byte-identical heads");
     let (_, _, head) = load(&c, &h1);
@@ -841,7 +841,7 @@ async fn fresh_builds_continue_the_shard_numbering() {
                 id = build(&c, "num").await.unwrap();
             }
             Retired => {
-                picket_core::compiler::retire(&c.state, "num").await.unwrap();
+                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num").await.unwrap();
                 id = build(&c, "num").await.unwrap();
             }
             DamagedSame | DamagedChanged | DamagedColdRefilled => {
@@ -961,9 +961,9 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
     // so the bundle is new again.
     settle(&c, "rb").await;
     let reference_head = build_row(&c, "rb").await.unwrap().1.unwrap();
-    picket_core::compiler::retire(&c.state, "rb").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb").await.unwrap();
     // Drive a build by hand into its key pass and stop it there.
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "rb");
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "rb");
     for _ in 0..8 {
         job.step().await.unwrap();
     }
@@ -976,7 +976,7 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
         "nothing was published"
     );
     // Start-time recovery.
-    let n = picket_core::compiler::recover(&c.state).await.unwrap();
+    let n = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state)).await.unwrap();
     assert!(n >= 1);
     let head = settle(&c, "rb").await.unwrap();
     assert_eq!(
@@ -1535,7 +1535,7 @@ async fn a_failed_build_keeps_the_previous_version() {
     save(&c, "ff", "||a.example^\n||b.example^\n").await;
     let mut events = c.state.compiler.events();
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         "fb",
         picket_core::compiler::Request::default(),
         picket_core::scheduler::Priority::P0,
@@ -1865,7 +1865,7 @@ async fn intelligent_tiering_ranks_and_moves_keys() {
     assert!(d.reason.unwrap().cold, "answered from the cold part");
     // Ranking determinism: re-ranking the same inputs moves nothing and publishes nothing new.
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         "tier",
         picket_core::compiler::Request {
             rerank: true,

@@ -48,7 +48,7 @@ async fn save_quietly(c: &Core, content: &str) {
 
 fn request(c: &Core, reason: &str, force: bool) {
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         "b",
         Request {
             reasons: [reason.to_string()].into(),

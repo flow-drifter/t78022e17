@@ -465,7 +465,7 @@ struct BuildOutcome {
 async fn build_one(state: &SharedState, bundle_id: &str) -> Result<BuildOutcome> {
     let s0 = StoreStats::snapshot();
     let t_total = Instant::now();
-    let mut job = BuildJob::new(state.clone(), bundle_id);
+    let mut job = BuildJob::new(picket_core::compiler::BuildCx::of(state), bundle_id);
     let mut mode: Option<&'static str> = None;
     let mut subphases_us: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut subphase_steps: BTreeMap<&'static str, u64> = BTreeMap::new();

@@ -486,7 +486,7 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
     // Its full build makes it whole.
     let mut events = c.state.compiler.events();
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         "al",
         picket_core::compiler::Request {
             force: true,

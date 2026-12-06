@@ -12,7 +12,7 @@ use picket_core::scheduler::BoxFuture;
 use serde_json::json;
 
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Committed>>);
+struct Recorder(Mutex<Vec<Committed>>, Mutex<Vec<String>>);
 
 impl Publication for Recorder {
     fn committed<'a>(&'a self, c: &'a Committed) -> BoxFuture<'a, ()> {
@@ -20,6 +20,14 @@ impl Publication for Recorder {
             self.0.lock().unwrap().push(c.clone());
         })
     }
+
+    fn retired<'a>(&'a self, bundle: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.1.lock().unwrap().push(bundle.to_string());
+        })
+    }
+
+    fn compact_verdict_set(&self, _provider: &str) {}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -42,4 +50,9 @@ async fn a_commit_names_what_it_publishes() {
     while let Ok(e) = events.try_recv() {
         assert_ne!(e.kind, "bundle_version", "{:?}", e.data);
     }
+    // A retirement goes through it too.
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "pb")
+        .await
+        .unwrap();
+    assert_eq!(*recorder.1.lock().unwrap(), ["pb"]);
 }

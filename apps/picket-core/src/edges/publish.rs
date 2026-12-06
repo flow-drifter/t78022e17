@@ -761,7 +761,7 @@ impl Publisher {
         // §3 P2); a request for a bundle already waiting merges into it.
         for (bundle, (parts, edges)) in compact {
             state.compiler.request(
-                state,
+                &crate::compiler::BuildCx::of(state),
                 &bundle,
                 crate::compiler::Request {
                     reasons: edges

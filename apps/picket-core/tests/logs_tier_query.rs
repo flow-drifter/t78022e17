@@ -257,7 +257,7 @@ async fn a_first_split_waits_for_its_dry_run() {
     )
     .await;
     s.c.state.compiler.request(
-        &s.c.state,
+        &picket_core::compiler::BuildCx::of(&s.c.state),
         "b1",
         picket_core::compiler::Request::default(),
         picket_core::scheduler::Priority::P0,
@@ -275,7 +275,7 @@ async fn a_first_split_waits_for_its_dry_run() {
         0,
         "no key cold before the dry run reports"
     );
-    let eff = picket_core::compiler::tier::effective_spec(&s.c.state, spec.clone())
+    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
         .await
         .unwrap();
     assert!(!eff.cold_capable(), "{eff:?}");
@@ -284,7 +284,7 @@ async fn a_first_split_waits_for_its_dry_run() {
     // The dry run, submitted as soon as the bundles are looked at (a configuration change, a
     // start, or the analysis loop's backstop); its report builds the split.
     s.c.state.compiler.set_dry_runs_paused(false);
-    picket_core::compiler::tier::submit_dry_runs(&s.c.state).await;
+    picket_core::compiler::tier::submit_dry_runs(&picket_core::compiler::BuildCx::of(&s.c.state)).await;
     settle(&s.c, "b1").await;
     let (_, st) = get(&s.c, "/bundles/b1/status").await;
     assert_eq!(st["dry_run"]["status"], "done", "{st}");
@@ -337,7 +337,7 @@ async fn a_split_waits_at_most_the_hold() {
         })
         .await
         .unwrap();
-    let eff = picket_core::compiler::tier::effective_spec(&s.c.state, spec.clone())
+    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
         .await
         .unwrap();
     assert_eq!(eff.def_hash, spec.def_hash, "the hold is over");
@@ -358,7 +358,7 @@ async fn a_split_waits_at_most_the_hold() {
         })
         .await
         .unwrap();
-    let eff = picket_core::compiler::tier::effective_spec(&s.c.state, spec.clone())
+    let eff = picket_core::compiler::tier::effective_spec(&picket_core::compiler::BuildCx::of(&s.c.state), spec.clone())
         .await
         .unwrap();
     assert_ne!(eff.def_hash, spec.def_hash, "held");
@@ -389,7 +389,7 @@ async fn a_dry_run_steps_and_resumes() {
     )
     .await;
     let spec = spec_of(&s, "b1").await;
-    let mut job = picket_core::compiler::tier::DryRunJob::new(s.c.state.clone(), spec.clone());
+    let mut job = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
     assert!(matches!(
         job.step().await.unwrap(),
         picket_core::scheduler::Step::More
@@ -408,7 +408,7 @@ async fn a_dry_run_steps_and_resumes() {
     assert!(progress.is_some());
     // A stop: the job is gone; a new one resumes from the stored position.
     drop(job);
-    let mut job = picket_core::compiler::tier::DryRunJob::new(s.c.state.clone(), spec.clone());
+    let mut job = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
     let mut steps = 0;
     while matches!(job.step().await.unwrap(), picket_core::scheduler::Step::More) {
         steps += 1;
@@ -433,7 +433,7 @@ async fn a_dry_run_steps_and_resumes() {
         json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-sec", "tier": "cold"}, {"feed": "f-priv", "tier": "cold"}]}),
     )
     .await;
-    let mut stale = picket_core::compiler::tier::DryRunJob::new(s.c.state.clone(), spec.clone());
+    let mut stale = picket_core::compiler::tier::DryRunJob::new(picket_core::compiler::BuildCx::of(&s.c.state), spec.clone());
     assert!(matches!(
         stale.step().await.unwrap(),
         picket_core::scheduler::Step::Done

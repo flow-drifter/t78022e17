@@ -51,6 +51,7 @@ use picket_rules::{Flags, Kind, Rule, RuleType};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
+use super::BuildCx;
 use super::build::Ctx;
 use super::keyset::BuildKeys;
 use super::source::{KeyCursor, OrderKey, Row, View};
@@ -59,7 +60,6 @@ use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
 use crate::entries::seg::OrderedEntries;
 use crate::entries::{Entries, EntrySource, HEAD, Ident};
-use crate::state::SharedState;
 
 /// Findings kept per build (README §2 Bounded); past it they are counted.
 pub const MAX_FINDINGS: usize = 1000;
@@ -464,7 +464,7 @@ const SWEEP_TYPES: [RuleType; 2] = [RuleType::Dns, RuleType::Ip];
 /// reported as "may cancel", one whose candidates were cut as cancelling "at least" what was
 /// found, and the bundle's `cancel_scan_incomplete` warning names the reasons ([`gap`]). It
 /// resolves once a scan covering the whole bundle is complete. `Ok(true)` when done.
-pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
+pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let bundle = ctx.spec.id.clone();
     let skip_key = format!("bundle_guardrail:{bundle}:cancel_scan");
     let Some(mut scan) = ctx.cancel.take() else {
@@ -483,8 +483,8 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             return Ok(true);
         }
         let (spec, runs, skip) = (ctx.spec.clone(), ctx.runs.clone(), skip_key.clone());
-        let entries = state.entries.clone();
-        let (read, was_skipped) = state
+        let entries = cx.entries.clone();
+        let (read, was_skipped) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
@@ -584,12 +584,12 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             }
         } else {
             let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-            let entries = state.entries.clone();
+            let entries = cx.entries.clone();
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
             let mut ordered = scan.ordered.take();
             let mut patterns = scan.patterns.take();
             let mut ip_rules = scan.ip_rules.take();
-            let (out, ordered_back, patterns_back, ip_rules_back) = state
+            let (out, ordered_back, patterns_back, ip_rules_back) = cx
                 .db
                 .read(move |c| {
                     let view = View::new(&entries, &spec, &runs);
@@ -626,10 +626,10 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
             }));
         } else {
             let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-            let entries = state.entries.clone();
+            let entries = cx.entries.clone();
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
             let mut patterns = scan.patterns.take();
-            let (out, patterns_back) = state
+            let (out, patterns_back) = cx
                 .db
                 .read(move |c| {
                     let out =
@@ -672,11 +672,11 @@ pub async fn cancellations_step(state: &SharedState, ctx: &mut Ctx) -> Result<bo
                 .map(|p| (p.row.rule.clone(), p.row.feed.clone()))
                 .collect();
             let input = sweep.clone();
-            let entries = state.entries.clone();
-            let keyset = state.keys.clone();
+            let entries = cx.entries.clone();
+            let keyset = cx.keys.clone();
             let fresh = ctx.mode == super::build::Mode::Fresh;
             let mut ordered = scan.ordered.take();
-            let (out, ordered_back) = state
+            let (out, ordered_back) = cx
                 .db
                 .read(move |c| {
                     let view = View::new(&entries, &spec, &runs);

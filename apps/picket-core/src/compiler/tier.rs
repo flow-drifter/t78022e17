@@ -51,12 +51,12 @@ use picket_bundle::hash::KeyHash;
 use picket_rules::compile::{KeyValue, Part};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::BuildCx;
 use super::keyset::{KeySet, KeyState};
 use super::source::Row;
 use super::spec::Spec;
 use super::store::{BuildState, Rank, TierCutoffs};
 use crate::config::model::Tier;
-use crate::state::SharedState;
 
 /// Bytes one hot key costs on the edge (filter 1.13 B + FST 12–14 B, edge.md §17), for
 /// `hot_max_mib` accounting.
@@ -145,13 +145,10 @@ pub fn place(
 }
 
 /// True when a cold auto key of the bundle was hit after the last build.
-pub async fn pending_promotions(state: &SharedState, bundle: &str, st: &BuildState) -> Result<bool> {
+pub async fn pending_promotions(cx: &BuildCx, bundle: &str, st: &BuildState) -> Result<bool> {
     let (b, last) = (bundle.to_string(), st.last_build_at.clone().unwrap_or_default());
-    let keys = state.keys.clone();
-    state
-        .db
-        .read(move |c| keys.head(c, &b).cold_hit_after(&last))
-        .await
+    let keys = cx.keys.clone();
+    cx.db.read(move |c| keys.head(c, &b).cold_hit_after(&last)).await
 }
 
 /// Keys one re-rank step reads (core.md §3: bounded steps).
@@ -200,75 +197,84 @@ fn rank_key(r: &str) -> Vec<u8> {
     v
 }
 
-/// One re-rank step; `Some(cutoffs)` when done (`None` inside: nothing to rank yet, every key
-/// starts hot).
-pub async fn rerank_step(
-    state: &SharedState,
+/// The re-rank's first phase, one step: the head's `auto` keys go to the work file by rank, and
+/// the hot keys that aren't `auto` count toward the budget. `Some(cutoffs)` when those alone
+/// exceed it.
+async fn rerank_fill(
+    cx: &BuildCx,
     bundle: &str,
     rr: &mut Rerank,
+    per_step: usize,
 ) -> Result<Option<Option<TierCutoffs>>> {
     let b = bundle.to_string();
-    let per_step = state.compiler.step_rows(RANK_ROWS_PER_STEP);
-    if !rr.filled {
-        let cursor = rr.cursor.clone();
-        let keys = state.keys.clone();
-        let (rows, base, last) = state
-            .db
-            .read(move |c| {
-                let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
-                let n = scanned.len();
-                let (mut out, mut base, mut last) = (Vec::new(), 0u64, None);
-                for s in scanned {
-                    let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
-                    if it {
-                        out.push((rank_key(&s.rank), s.hash128, s.rank));
-                    } else if s.part == Part::Hot {
-                        base += 1;
-                    }
-                    last = Some(s.key);
+    let cursor = rr.cursor.clone();
+    let keys = cx.keys.clone();
+    let (rows, base, last) = cx
+        .db
+        .read(move |c| {
+            let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
+            let n = scanned.len();
+            let (mut out, mut base, mut last) = (Vec::new(), 0u64, None);
+            for s in scanned {
+                let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
+                if it {
+                    out.push((rank_key(&s.rank), s.hash128, s.rank));
+                } else if s.part == Part::Hot {
+                    base += 1;
                 }
-                let last = if n >= per_step { last } else { None };
-                Ok::<_, anyhow::Error>((out, base, last))
+                last = Some(s.key);
+            }
+            let last = if n >= per_step { last } else { None };
+            Ok::<_, anyhow::Error>((out, base, last))
+        })
+        .await?;
+    rr.base += base;
+    if !rows.is_empty() {
+        let b = bundle.to_string();
+        cx
+            .keys
+            .with_work(bundle, move |c| {
+                let tx = c.unchecked_transaction()?;
+                {
+                    let mut st = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO bundle_build_rank(bundle_id, rkey, hash128, r) VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (k, h, r) in &rows {
+                        st.execute(params![b, k, h, r])?;
+                    }
+                }
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
             })
             .await?;
-        rr.base += base;
-        if !rows.is_empty() {
-            let b = bundle.to_string();
-            state
-                .keys
-                .with_work(bundle, move |c| {
-                    let tx = c.unchecked_transaction()?;
-                    {
-                        let mut st = tx.prepare_cached(
-                            "INSERT OR REPLACE INTO bundle_build_rank(bundle_id, rkey, hash128, r) VALUES (?1, ?2, ?3, ?4)",
-                        )?;
-                        for (k, h, r) in &rows {
-                            st.execute(params![b, k, h, r])?;
-                        }
-                    }
-                    tx.commit()?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await?;
-        }
-        match last {
-            Some(k) => rr.cursor = k,
-            None => {
-                rr.filled = true;
-                rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
-                if rr.bytes >= rr.budget {
-                    return Ok(Some(Some(TierCutoffs {
-                        enter: None,
-                        stay: None,
-                        hot_tier_over: true,
-                    })));
-                }
+    }
+    match last {
+        Some(k) => rr.cursor = k,
+        None => {
+            rr.filled = true;
+            rr.bytes = rr.base.saturating_mul(HOT_BYTES_PER_KEY);
+            if rr.bytes >= rr.budget {
+                return Ok(Some(Some(TierCutoffs {
+                    enter: None,
+                    stay: None,
+                    hot_tier_over: true,
+                })));
             }
         }
-        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// One re-rank step; `Some(cutoffs)` when done (`None` inside: nothing to rank yet, every key
+/// starts hot).
+pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<Option<Option<TierCutoffs>>> {
+    let b = bundle.to_string();
+    let per_step = cx.compiler.step_rows(RANK_ROWS_PER_STEP);
+    if !rr.filled {
+        return rerank_fill(cx, bundle, rr, per_step).await;
     }
     let after = rr.after.clone();
-    let rows: Vec<(Vec<u8>, Vec<u8>, String)> = state
+    let rows: Vec<(Vec<u8>, Vec<u8>, String)> = cx
         .keys
         .with_work(bundle, move |c| {
             let (k, h) = after.unwrap_or_default();
@@ -492,14 +498,13 @@ pub fn effective_in(c: &Connection, spec: &Spec, now: jiff::Timestamp) -> Result
 }
 
 /// [`effective_in`] for a build that starts now; records a proposal it applies.
-pub async fn effective_spec(state: &SharedState, spec: Spec) -> Result<Spec> {
+pub async fn effective_spec(cx: &BuildCx, spec: Spec) -> Result<Spec> {
     let s = spec.clone();
-    let now = state.clock.now();
-    let (eff, release) = state.db.read(move |c| effective_in(c, &s, now)).await?;
+    let now = cx.clock.now();
+    let (eff, release) = cx.db.read(move |c| effective_in(c, &s, now)).await?;
     if release {
         let (b, p) = (spec.id.clone(), proposed(&spec).to_string());
-        state
-            .db
+        cx.db
             .write(move |c| {
                 c.execute(
                     "UPDATE tier_dry_runs SET released_json = ?2 WHERE bundle_id = ?1",
@@ -518,10 +523,10 @@ pub async fn effective_spec(state: &SharedState, spec: Spec) -> Result<Spec> {
 /// The block bundles whose proposed split has no finished dry run: a cold-capable bundle never dry
 /// run (before the first split), one whose `hot_max_mib` or tiers differ from its last dry run,
 /// and one whose dry run a stop interrupted (it resumes).
-pub async fn dry_runs_due(state: &SharedState) -> Result<Vec<Spec>> {
-    let model = state.config.model().await?;
+pub async fn dry_runs_due(cx: &BuildCx) -> Result<Vec<Spec>> {
+    let model = cx.config.model().await?;
     let mut due = Vec::new();
-    let last: HashMap<String, (String, String)> = state
+    let last: HashMap<String, (String, String)> = cx
         .db
         .read(|c| {
             let mut st = c.prepare("SELECT bundle_id, proposed_json, status FROM tier_dry_runs")?;
@@ -555,25 +560,25 @@ pub async fn dry_runs_due(state: &SharedState) -> Result<Vec<Spec>> {
 /// Submits the dry runs due ([`dry_runs_due`]) to the heavy lane at P2, beside the re-rank they
 /// inform, and asks for the build that applies a proposal whose dry run has reported or no longer
 /// holds it ([`DRY_RUN_HOLD`]).
-pub async fn submit_dry_runs(state: &SharedState) {
-    if state.compiler.dry_runs_paused() {
+pub async fn submit_dry_runs(cx: &BuildCx) {
+    if cx.compiler.dry_runs_paused() {
         return;
     }
-    if let Err(e) = forget_unconfigured(state).await {
+    if let Err(e) = forget_unconfigured(cx).await {
         tracing::warn!(error = %format!("{e:#}"), "cannot drop dry runs of removed bundles");
     }
-    match dry_runs_due(state).await {
+    match dry_runs_due(cx).await {
         // Paused while it read what's due (tests): nothing is registered, run or released. A
         // call already past the check above at the pause would otherwise act on rows written
         // after it.
-        Ok(_) if state.compiler.dry_runs_paused() => return,
+        Ok(_) if cx.compiler.dry_runs_paused() => return,
         Ok(due) => {
             for spec in due {
-                if let Some(p) = state.compiler.take_dry_run_register_pause() {
+                if let Some(p) = cx.compiler.take_dry_run_register_pause() {
                     p.await;
                 }
                 // Seen now: the split's wait counts from here, not from when the lane gets to it.
-                match register(state, &spec).await {
+                match register(cx, &spec).await {
                     Ok(true) => {}
                     // Paused (tests): nothing more is registered or submitted.
                     Ok(false) => return,
@@ -582,37 +587,36 @@ pub async fn submit_dry_runs(state: &SharedState) {
                         continue;
                     }
                 }
-                if state.compiler.dry_runs_paused() {
+                if cx.compiler.dry_runs_paused() {
                     return;
                 }
-                state.scheduler.heavy.submit(
+                cx.heavy.submit(
                     crate::scheduler::Priority::P2,
-                    Box::new(DryRunJob::new(state.clone(), spec)),
+                    Box::new(DryRunJob::new(cx.clone(), spec)),
                 );
             }
         }
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot check tiering dry runs"),
     }
-    if state.compiler.dry_runs_paused() {
+    if cx.compiler.dry_runs_paused() {
         return;
     }
-    if let Err(e) = release_reported(state).await {
+    if let Err(e) = release_reported(cx).await {
         tracing::warn!(error = %format!("{e:#}"), "cannot check held tier splits");
     }
 }
 
 /// Drops the `tier_dry_runs` rows of bundles the configuration no longer has as block bundles
 /// (deleted, or gone in an instance recovery).
-async fn forget_unconfigured(state: &SharedState) -> Result<()> {
-    let model = state.config.model().await?;
+async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
+    let model = cx.config.model().await?;
     let keep: std::collections::HashSet<String> = model
         .bundles
         .values()
         .filter(|d| d.purpose == crate::config::model::BundlePurpose::Block)
         .map(|d| d.id.clone())
         .collect();
-    state
-        .db
+    cx.db
         .write(move |c| {
             let ids: Vec<String> = {
                 let mut st = c.prepare("SELECT bundle_id FROM tier_dry_runs")?;
@@ -629,18 +633,21 @@ async fn forget_unconfigured(state: &SharedState) -> Result<()> {
 /// Records `spec`'s proposal as seen (a `running` row from now), unless its dry run is already
 /// recorded; the split last applied stays. False, with nothing written, while dry runs are paused
 /// (checked on the writer, right before the write).
-async fn register(state: &SharedState, spec: &Spec) -> Result<bool> {
+async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
     let (id, hash, p, now) = (
         spec.id.clone(),
         spec.def_hash.clone(),
         proposed(spec).to_string(),
         crate::util::now_ts(),
     );
-    let st = state.clone();
-    state
+    let compiler = std::sync::Arc::clone(&cx.compiler);
+    // The write may run after this future is gone (a stop): it holds the directory's lock.
+    let lock = std::sync::Arc::clone(&cx.lock);
+    cx
         .db
         .write(move |c| {
-            if st.compiler.dry_runs_paused() {
+            let _held = &lock;
+            if compiler.dry_runs_paused() {
                 return Ok::<_, anyhow::Error>(false);
             }
             c.execute(
@@ -659,16 +666,16 @@ async fn register(state: &SharedState, spec: &Spec) -> Result<bool> {
 }
 
 /// Asks for a build of every bundle whose current proposal waits no more but isn't applied yet.
-async fn release_reported(state: &SharedState) -> Result<()> {
-    let model = state.config.model().await?;
+async fn release_reported(cx: &BuildCx) -> Result<()> {
+    let model = cx.config.model().await?;
     let specs: Vec<Spec> = model
         .bundles
         .values()
         .filter(|d| d.purpose == crate::config::model::BundlePurpose::Block)
         .map(|d| Spec::of(d, &model))
         .collect();
-    let now = state.clock.now();
-    let ready: Vec<Spec> = state
+    let now = cx.clock.now();
+    let ready: Vec<Spec> = cx
         .db
         .read(move |c| {
             let mut out = Vec::new();
@@ -686,18 +693,18 @@ async fn release_reported(state: &SharedState) -> Result<()> {
         })
         .await?;
     for s in ready {
-        request_split(state, &s);
+        request_split(cx, &s);
     }
     Ok(())
 }
 
 /// [`splits`] for `spec` and the split its builds last applied.
-async fn needs_split(state: &SharedState, spec: &Spec) -> bool {
+async fn needs_split(cx: &BuildCx, spec: &Spec) -> bool {
     if spec.cold_capable() {
         return true;
     }
     let id = spec.id.clone();
-    let released = state
+    let released = cx
         .db
         .read(move |c| Ok::<_, anyhow::Error>(hold_row(c, &id)?.and_then(|r| r.released)))
         .await
@@ -708,13 +715,13 @@ async fn needs_split(state: &SharedState, spec: &Spec) -> bool {
 
 /// The build that applies `spec`'s split (its definition changed, so it recomputes every key; a
 /// hot part it pushes past `hot_max_mib` re-ranks, as any build's does).
-fn request_split(state: &SharedState, spec: &Spec) {
+fn request_split(cx: &BuildCx, spec: &Spec) {
     // Paused (tests): no build is asked for, whichever caller got here.
-    if state.compiler.dry_runs_paused() {
+    if cx.compiler.dry_runs_paused() {
         return;
     }
-    state.compiler.request(
-        state,
+    cx.compiler.request(
+        cx,
         &spec.id,
         super::Request {
             reasons: ["tiering dry run reported".to_string()].into(),
@@ -815,15 +822,15 @@ struct Progress {
 /// delta runs between steps and a restart resumes. A newer proposal replaces a queued or running
 /// one between steps.
 pub struct DryRunJob {
-    state: SharedState,
+    cx: BuildCx,
     spec: Spec,
     started: bool,
 }
 
 impl DryRunJob {
-    pub fn new(state: SharedState, spec: Spec) -> Self {
+    pub fn new(cx: BuildCx, spec: Spec) -> Self {
         Self {
-            state,
+            cx,
             spec,
             started: false,
         }
@@ -845,7 +852,7 @@ impl crate::scheduler::HeavyJob for DryRunJob {
             self.started = true;
             if first {
                 // A proposal changed again since this job was queued: the newer one's job runs.
-                let model = self.state.config.model().await?;
+                let model = self.cx.config.model().await?;
                 let current = model
                     .bundles
                     .get(&self.spec.id)
@@ -854,7 +861,7 @@ impl crate::scheduler::HeavyJob for DryRunJob {
                     return Ok(crate::scheduler::Step::Done);
                 }
             }
-            let done = dry_run_step(&self.state, &self.spec, self.state.clock.now(), first).await?;
+            let done = dry_run_step(&self.cx, &self.spec, self.cx.clock.now(), first).await?;
             Ok(if done.is_some() {
                 crate::scheduler::Step::Done
             } else {
@@ -870,10 +877,10 @@ impl crate::scheduler::HeavyJob for DryRunJob {
 
 /// Runs the dry run of `spec`'s proposed split over the log window ending `now` to its end (or
 /// returns the finished one), and stores it.
-pub async fn dry_run(state: &SharedState, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
+pub async fn dry_run(cx: &BuildCx, spec: &Spec, now: jiff::Timestamp) -> Result<DryRun> {
     let mut first = true;
     loop {
-        if let Some(r) = dry_run_step(state, spec, now, first).await? {
+        if let Some(r) = dry_run_step(cx, spec, now, first).await? {
             return Ok(r);
         }
         first = false;
@@ -885,20 +892,19 @@ pub async fn dry_run(state: &SharedState, spec: &Spec, now: jiff::Timestamp) -> 
 /// otherwise it starts a new one over the window ending `now` (when core first saw the proposal
 /// stays as recorded).
 async fn dry_run_step(
-    state: &SharedState,
+    cx: &BuildCx,
     spec: &Spec,
     now: jiff::Timestamp,
     first: bool,
 ) -> Result<Option<DryRun>> {
-    let lock = state.compiler.dry_run_lock(&spec.id);
+    let lock = cx.compiler.dry_run_lock(&spec.id);
     let _g = lock.lock().await;
     let id = spec.id.clone();
     let p = proposed(spec).to_string();
     // The run's row.
     let row: Option<(DryRun, Option<String>)> = {
         let id = id.clone();
-        state
-            .db
+        cx.db
             .read(move |c| {
                 let d = last_dry_run(c, &id)?;
                 let prog: Option<String> = c
@@ -925,7 +931,7 @@ async fn dry_run_step(
                 // Replaced by a newer proposal's run: this one stops.
                 return Ok(Some(DryRun::default()));
             }
-            start_run(state, spec, now, other.map(|(d, _)| d)).await?
+            start_run(cx, spec, now, other.map(|(d, _)| d)).await?
         }
     };
     let from = run
@@ -938,23 +944,23 @@ async fn dry_run_step(
         .as_deref()
         .and_then(crate::util::parse_ts)
         .unwrap_or(now);
-    let finished = match replay_chunk(state, spec, &mut prog, from, to).await {
+    let finished = match replay_chunk(cx, spec, &mut prog, from, to).await {
         Ok(f) => f,
         Err(e) => {
             let mut out = run.clone();
             out.status = "failed".into();
             out.error = Some(format!("{e:#}"));
             out.finished_at = Some(crate::util::now_ts());
-            store_run(state, &id, &out, None).await?;
+            store_run(cx, &id, &out, None).await?;
             // A failed dry run holds the split no longer.
-            if needs_split(state, spec).await {
-                request_split(state, spec);
+            if needs_split(cx, spec).await {
+                request_split(cx, spec);
             }
             return Ok(Some(out));
         }
     };
     if !finished {
-        store_progress(state, &id, &p, &prog).await?;
+        store_progress(cx, &id, &p, &prog).await?;
         return Ok(None);
     }
     let mut out = run;
@@ -969,11 +975,11 @@ async fn dry_run_step(
         "top_cold_keys": top.iter().map(|(k, n)| serde_json::json!({"key": k, "blocks": n})).collect::<Vec<_>>(),
     }));
     out.finished_at = Some(crate::util::now_ts());
-    store_run(state, &id, &out, None).await?;
+    store_run(cx, &id, &out, None).await?;
     tracing::info!(bundle = %id, blocks = ?out.blocks, cold = ?out.cold_blocks, "tiering dry run");
     // The split waited for this report: build it now.
-    if needs_split(state, spec).await {
-        request_split(state, spec);
+    if needs_split(cx, spec).await {
+        request_split(cx, spec);
     }
     Ok(Some(out))
 }
@@ -981,12 +987,12 @@ async fn dry_run_step(
 /// Starts a dry run of `spec`'s proposal: the window, the cutoff, a `running` row (keeping when core
 /// first saw this proposal, and the split last applied).
 async fn start_run(
-    state: &SharedState,
+    cx: &BuildCx,
     spec: &Spec,
     now: jiff::Timestamp,
     same: Option<DryRun>,
 ) -> Result<(DryRun, Progress)> {
-    let window = state
+    let window = cx
         .settings()
         .retention
         .query_logs
@@ -994,8 +1000,8 @@ async fn start_run(
         .min(std::time::Duration::from_secs(72 * 3600));
     let from = crate::util::window_start(now, window);
     let (id, mib, from_s) = (spec.id.clone(), spec.hot_max_mib, crate::util::ts(&from));
-    let keys = state.keys.clone();
-    let cutoff = state
+    let keys = cx.keys.clone();
+    let cutoff = cx
         .db
         .read(move |c| it_cutoff(&keys.head(c, &id), mib, &from_s))
         .await?;
@@ -1012,15 +1018,15 @@ async fn start_run(
         cutoff: Some(cutoff),
         ..Default::default()
     };
-    store_run(state, &spec.id, &run, Some(&prog)).await?;
+    store_run(cx, &spec.id, &run, Some(&prog)).await?;
     Ok((run, prog))
 }
 
-async fn store_run(state: &SharedState, bundle: &str, o: &DryRun, prog: Option<&Progress>) -> Result<()> {
+async fn store_run(cx: &BuildCx, bundle: &str, o: &DryRun, prog: Option<&Progress>) -> Result<()> {
     let o = o.clone();
     let id = bundle.to_string();
     let prog = prog.map(serde_json::to_string).transpose()?;
-    state
+    cx
         .db
         .write(move |c| {
             c.execute(
@@ -1053,13 +1059,13 @@ async fn store_run(state: &SharedState, bundle: &str, o: &DryRun, prog: Option<&
         .await
 }
 
-async fn store_progress(state: &SharedState, bundle: &str, proposal: &str, prog: &Progress) -> Result<()> {
+async fn store_progress(cx: &BuildCx, bundle: &str, proposal: &str, prog: &Progress) -> Result<()> {
     let (id, p, j) = (
         bundle.to_string(),
         proposal.to_string(),
         serde_json::to_string(prog)?,
     );
-    state
+    cx
         .db
         .write(move |c| {
             c.execute(
@@ -1076,14 +1082,14 @@ async fn store_progress(state: &SharedState, bundle: &str, proposal: &str, prog:
 /// (only a plain block key may go cold, it takes the hottest proposed tier of the member feeds that
 /// list it, an `auto` key goes by [`Cutoff`]). True when the window is done.
 async fn replay_chunk(
-    state: &SharedState,
+    cx: &BuildCx,
     spec: &Spec,
     prog: &mut Progress,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> Result<bool> {
-    let per_step = state.compiler.step_rows(DRY_RUN_KEYS_PER_STEP);
-    let store = state.logs.writer().store().clone();
+    let per_step = cx.compiler.step_rows(DRY_RUN_KEYS_PER_STEP);
+    let store = cx.logs.clone();
     let bundle = spec.id.clone();
     let (from_s, to_s) = (crate::util::ts(&from), crate::util::ts(&to));
     let cur = prog.clone();
@@ -1167,9 +1173,9 @@ async fn replay_chunk(
     let from_s = crate::util::ts(&from);
     // (key, blocks, its proposed tier (none: no member feed lists it now), cold).
     type Placed = Vec<(String, i64, Option<Tier>, bool)>;
-    let entries = state.entries.clone();
-    let keyset = state.keys.clone();
-    let placed: Placed = state
+    let entries = cx.entries.clone();
+    let keyset = cx.keys.clone();
+    let placed: Placed = cx
         .db
         .read(move |c| -> Result<Placed> {
             let head = keyset.head(c, &spec2.id);
