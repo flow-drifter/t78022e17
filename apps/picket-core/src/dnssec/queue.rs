@@ -291,6 +291,74 @@ impl Context {
         self.n += 1;
     }
 
+    /// Takes in everything `other` gathered (its records, coverage, who answered and what, its
+    /// negative candidates), within the same bounds: two items for one check merged into one.
+    pub fn absorb(&mut self, other: &Context) {
+        for e in &other.edges {
+            push_named(&mut self.edges, e);
+        }
+        for c in &other.clients {
+            push_named(&mut self.clients, c);
+        }
+        for g in &other.groups {
+            push_named(&mut self.groups, g);
+        }
+        self.answered.absorb(&other.answered);
+        for r in &other.records {
+            let listed = self
+                .records
+                .iter()
+                .any(|x| x.edge == r.edge && x.boot == r.boot && x.seq == r.seq);
+            if !listed && self.records.len() < MAX_RECORDS {
+                self.records.push(r.clone());
+            }
+        }
+        for (edge, bins) in &other.cov {
+            let mine = self.cov.entry(edge.clone()).or_default();
+            for (bin, n) in bins {
+                if mine.len() >= MAX_BINS && !mine.contains_key(bin) {
+                    if let Some((_, last)) = mine.iter_mut().next_back() {
+                        *last += n;
+                    }
+                } else {
+                    *mine.entry(*bin).or_default() += n;
+                }
+            }
+        }
+        self.n += other.n;
+        if self.rcode.is_empty() {
+            self.rcode = other.rcode.clone();
+            self.nodata = other.nodata;
+        }
+        for o in &other.observed {
+            if self.observed.len() < MAX_NAMED && !self.observed.contains(o) {
+                self.observed.push(o.clone());
+            }
+        }
+        match (&mut self.negative, &other.negative) {
+            (Some(mine), Some(theirs)) => mine.absorb(theirs),
+            (None, Some(theirs)) => self.negative = Some(theirs.clone()),
+            _ => {}
+        }
+    }
+
+    /// The negative cross-check candidates among the records ([`Context::negative`]). A context
+    /// stored before they were gathered apart has none: its single record stands for itself
+    /// when that record was a candidate; with several records which were candidates can't be
+    /// told, and none is cross-checked.
+    pub fn negative_candidates(&self, qtype: &str) -> Option<&Context> {
+        match &self.negative {
+            Some(n) => Some(n),
+            None if self.n == 1
+                && self.observed.is_empty()
+                && negative_candidate(&self.rcode, qtype, self.nodata) =>
+            {
+                Some(self)
+            }
+            None => None,
+        }
+    }
+
     pub fn parse(s: Option<&str>) -> Self {
         s.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default()
     }
@@ -536,6 +604,48 @@ pub fn take_old_in(tx: &Transaction<'_>, cutoff: &str, limit: usize) -> rusqlite
         tx.execute("DELETE FROM dnssec_queue WHERE id = ?1", [it.id])?;
     }
     Ok(items)
+}
+
+/// Merges the other queued items for the root's check of the same type into item `id` (issue
+/// #138: rows stored under both spellings before they shared one key), with all they gathered,
+/// and keys it as the root is now spelled ([`work_name`]). Returns whether anything changed.
+pub fn coalesce_root_in(tx: &Transaction<'_>, id: i64, qtype: &str) -> rusqlite::Result<bool> {
+    let others: Vec<(i64, Option<String>, String)> = {
+        let mut st = tx.prepare(
+            "SELECT id, context_json, kind FROM dnssec_queue
+             WHERE answer_id IS NULL AND qname IN ('', '.') AND qtype = ?1 AND id != ?2 ORDER BY id",
+        )?;
+        st.query_map(params![qtype, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let Some((qname, ctx, kind)): Option<(String, Option<String>, String)> = tx
+        .query_row(
+            "SELECT qname, context_json, kind FROM dnssec_queue WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if others.is_empty() && qname.is_empty() {
+        return Ok(false);
+    }
+    let mut c = Context::parse(ctx.as_deref());
+    let mut kind = Kind::parse(&kind);
+    for (other, octx, okind) in &others {
+        c.absorb(&Context::parse(octx.as_deref()));
+        // A fallback record anywhere keeps the merged item's retries.
+        if Kind::parse(okind) == Kind::Fallback {
+            kind = Kind::Fallback;
+        }
+        tx.execute("DELETE FROM dnssec_queue WHERE id = ?1", [other])?;
+    }
+    tx.execute(
+        "UPDATE dnssec_queue SET qname = '', context_json = ?2, kind = ?3 WHERE id = ?1",
+        params![id, c.json(), kind.as_str()],
+    )?;
+    Ok(true)
 }
 
 /// Re-reads an item's kind (a fallback record that joined while it was checked makes a SERVFAIL

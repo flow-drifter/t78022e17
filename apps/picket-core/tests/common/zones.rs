@@ -140,7 +140,7 @@ impl World {
     ///   `gone.test.`, `alias-www` CNAME `www.test.`, `alias-unsigned` CNAME
     ///   `gone.unsigned.test.`, `alias-other` CNAME `gone.other.test.`, `hop1` CNAME
     ///   `hop2.other.test.` (which is CNAME `alias-nx.test.`), `*.wild` CNAME `gone.test.`,
-    ///   `dn` DNAME `other.test.`, `alias-bits` CNAME `bits.test.`, `alias-ent` CNAME
+    ///   `dn` DNAME `other.test.`, `dnp` DNAME `past.test.`, `alias-bits` CNAME `bits.test.`, `alias-ent` CNAME
     ///   `ent.test.` (an empty non-terminal: `x.ent.test.` A); in `other.test.` (signed),
     ///   `www` A and `alias` CNAME `gone.test.`; in `past.test.`, `alias` CNAME
     ///   `gone.past.test.`;
@@ -183,6 +183,7 @@ impl World {
                 rec(&name("hop1.test."), RData::CNAME(CNAME(name("hop2.other.test.")))),
                 rec(&name("*.wild.test."), RData::CNAME(CNAME(name("gone.test.")))),
                 rec(&name("dn.test."), dname(&name("other.test."))),
+                rec(&name("dnp.test."), dname(&name("past.test."))),
                 rec(&name("bits.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 9)))),
                 rec(&name("bits.test."), RData::MX(MX::new(10, name("mail.test.")))),
                 rec(&name("bits.test."), unknown(1234)),

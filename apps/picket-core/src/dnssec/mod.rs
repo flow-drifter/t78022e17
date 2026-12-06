@@ -978,12 +978,21 @@ fn apply_one(
     v: &Verdict,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
+    // Items stored under both spellings of the root are one check: merged into this one before
+    // its verdict applies ([`queue::coalesce_root_in`]).
+    if it.answer_id.is_none() && queue::work_name(&it.qname).is_empty() {
+        queue::coalesce_root_in(tx, it.id, &it.qtype)?;
+    }
     // The item as it stands now: a fallback record that joined while it was checked makes a
     // SERVFAIL item a fallback item, which is retried ([`queue::kind_in`]).
     let current;
     let it = match queue::kind_in(tx, it.id)? {
-        Some(kind) if kind != it.kind => {
-            current = Item { kind, ..it.clone() };
+        Some(kind) if kind != it.kind || it.qname == "." => {
+            current = Item {
+                kind,
+                qname: queue::work_name(&it.qname).to_string(),
+                ..it.clone()
+            };
             &current
         }
         _ => it,
@@ -1099,7 +1108,7 @@ fn store_result(
         && cx.cc.enabled
         && cx.cc.negative
         && cx.cc.group.is_some()
-        && let Some(neg) = ctx.negative.as_deref()
+        && let Some(neg) = ctx.negative_candidates(&it.qtype)
     {
         let res = crosscheck::admit_negative_in(tx, it, neg, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
         if res == crosscheck::Admitted::Dropped {

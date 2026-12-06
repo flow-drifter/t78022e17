@@ -1031,7 +1031,12 @@ fn raise_disagreement(
             .iter()
             .filter(|o| o.group.as_deref().unwrap_or("") == g)
             .collect();
-        let rcode = observed.first().map_or(ctx.rcode.as_str(), |o| o.rcode.as_str());
+        let rcode = observed.first().map(|o| o.rcode.as_str()).or_else(|| {
+            // Older queue entries keep only the first record's rcode.
+            let first = ctx.records.first()?;
+            (ctx.observed.is_empty() && first.group.as_deref().unwrap_or("") == g && !ctx.rcode.is_empty())
+                .then_some(ctx.rcode.as_str())
+        });
         let mut rcodes: Vec<&str> = Vec::new();
         for o in &observed {
             if !rcodes.contains(&o.rcode.as_str()) {
@@ -1055,7 +1060,7 @@ fn raise_disagreement(
             crate::util::sanitize_for_message(&it.qname, 128),
             it.qtype,
             if it.check == Check::Negative {
-                rcode
+                rcode.unwrap_or("with a negative response (rcode unavailable)")
             } else {
                 "a sinkhole address"
             },
