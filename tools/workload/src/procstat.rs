@@ -703,11 +703,14 @@ pub fn parse_smaps(raw: &str, core_bin: &str, work_prefix: &str) -> SmapsSummary
     summary
 }
 
-/// Reads and parses `/proc/<pid>/smaps` (Linux only).
+/// Reads and parses `/proc/<pid>/smaps` (Linux only). Prefers `/proc/<pid>/exe` over `core_bin`
+/// when readable so binary mappings still classify under `<core-bin>` if `core_bin` is a wrapper.
 pub fn read_smaps(pid: u32, core_bin: &std::path::Path, work_dir: &std::path::Path) -> Option<SmapsSummary> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/smaps")).ok()?;
-    let core_bin_s = std::fs::canonicalize(core_bin)
-        .unwrap_or_else(|_| core_bin.to_path_buf())
+    let resolved_exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let bin_path = resolved_exe.as_deref().unwrap_or(core_bin);
+    let core_bin_s = std::fs::canonicalize(bin_path)
+        .unwrap_or_else(|_| bin_path.to_path_buf())
         .display()
         .to_string();
     let work_s = std::fs::canonicalize(work_dir)
@@ -715,6 +718,81 @@ pub fn read_smaps(pid: u32, core_bin: &std::path::Path, work_dir: &std::path::Pa
         .display()
         .to_string();
     Some(parse_smaps(&raw, &core_bin_s, &work_s))
+}
+
+/// Sanitized executable basename for `pid` from `/proc/<pid>/exe` (fallback `/proc/<pid>/comm`).
+pub fn proc_exe_name(pid: u32) -> Option<String> {
+    if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        && let Some(name) = link.file_name().and_then(|n| n.to_str())
+    {
+        return Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string());
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn pid_matches_exe(pid: u32, target_exe: &str) -> bool {
+    if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/exe"))
+        && let Some(name) = link.file_name().and_then(|n| n.to_str())
+        && name.strip_suffix(" (deleted)").unwrap_or(name) == target_exe
+    {
+        return true;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .is_some_and(|c| c.trim() == target_exe)
+}
+
+/// Resolves the live process matching `target_exe` at or beneath `root_pid` in `/proc`.
+/// Used when a profiling launcher (e.g. `heaptrack`) spawns `picket-core` as a child process.
+pub fn resolve_descendant_pid(root_pid: u32, target_exe: &str) -> Option<u32> {
+    if pid_matches_exe(root_pid, target_exe) {
+        return Some(root_pid);
+    }
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let rd = std::fs::read_dir("/proc").ok()?;
+    for entry in rd.filter_map(Result::ok) {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if state == "Z" {
+            continue;
+        }
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut queue = std::collections::VecDeque::from([root_pid]);
+    let mut visited = std::collections::HashSet::from([root_pid]);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children.get(&cur) {
+            let mut sorted = kids.clone();
+            sorted.sort_unstable();
+            for kid in sorted {
+                if !visited.insert(kid) {
+                    continue;
+                }
+                if pid_matches_exe(kid, target_exe) {
+                    return Some(kid);
+                }
+                queue.push_back(kid);
+            }
+        }
+    }
+    None
 }
 
 /// Total bytes of the files under `dir`, and of each top-level entry.

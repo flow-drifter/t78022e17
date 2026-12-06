@@ -48,7 +48,7 @@ jobs:
   measure-core-memory:
     name: Core post-restart HWM & settled RSS (#158, x86_64)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
@@ -100,11 +100,11 @@ jobs:
           echo "OUT_DIR=$out_dir" >> "$GITHUB_ENV"
           tools/workload/measure-core-memory-158.sh "$out_dir"
 
-      - name: Upload whitelisted, privacy-validated measurement artifacts
-        if: always() && env.OUT_DIR != ''
+      - name: Upload atomically published, privacy-validated measurement artifacts
+        if: success() && env.OUT_DIR != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: core-memory-158-results
           path: ${{ env.OUT_DIR }}/publish/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14

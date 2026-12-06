@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Validator, heaptrack sanitizer, and publisher for issue #158 memory measurements.
+"""Validator, heaptrack sanitizer, massif aligner, and atomic publisher for #158.
 
-Validates completeness, drain outcome, restarted-core PID, usable fixed settled window,
-/proc/<pid>/smaps integrity, heaptrack attribution status, and privacy cleanliness across
-every whitelisted publishable artifact. Exits non-zero on any incomplete or invalid run.
+Validates completeness, confirmed drain outcome, restarted-core executable/PID, usable
+fixed settled window, /proc/<pid>/smaps integrity, heaptrack attribution status and
+settled-window trace alignment, and privacy cleanliness across every allowlisted
+publishable file.
+
+Stages outputs into an exclusively owned private sibling directory (mode 0700) and
+atomically renames it into place ONLY when all validation and privacy checks succeed.
+Privacy errors log only the safe filename and rule identifier, never matched text.
 """
 
 from __future__ import annotations
@@ -13,19 +18,22 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
-FORBIDDEN_PATTERNS = [
-    re.compile(r"/home/[^/\s\"']+", re.IGNORECASE),
-    re.compile(r"/Users/[^/\s\"']+", re.IGNORECASE),
-    re.compile(r"/var/tmp/[^\s\"']*", re.IGNORECASE),
-    re.compile(r"/tmp/core-mem-158[^\s\"']*", re.IGNORECASE),
-    re.compile(r"worktrees?", re.IGNORECASE),
-    re.compile(r"runner/work/", re.IGNORECASE),
-    re.compile(r"co-authored-by:", re.IGNORECASE),
+# Named rules so diagnostics never print matched private text.
+FORBIDDEN_RULES: list[tuple[str, re.Pattern[str]]] = [
+    ("home-unix-path", re.compile(r"/home/[^/\s\"']+", re.IGNORECASE)),
+    ("home-macos-path", re.compile(r"/Users/[^/\s\"']+", re.IGNORECASE)),
+    ("var-tmp-path", re.compile(r"/var/tmp/[^\s\"']*", re.IGNORECASE)),
+    ("campaign-tmp-path", re.compile(r"/tmp/(?:core-mem-158|p158)[^\s\"']*", re.IGNORECASE)),
+    ("worktree-path", re.compile(r"worktrees?", re.IGNORECASE)),
+    ("runner-work-path", re.compile(r"runner/work/", re.IGNORECASE)),
+    ("coauthor-trailer", re.compile(r"co-authored-by:", re.IGNORECASE)),
 ]
 
 
@@ -47,11 +55,11 @@ def fmt_mr(m: dict[str, Any] | None) -> str:
 
 
 def check_privacy_text(text: str, label: str) -> list[str]:
+    """Return safe (file, rule) error messages without ever logging matched content."""
     hits: list[str] = []
-    for pat in FORBIDDEN_PATTERNS:
-        m = pat.search(text)
-        if m:
-            hits.append(f"{label}: forbidden pattern {pat.pattern!r} matched {m.group(0)!r}")
+    for rule_name, pat in FORBIDDEN_RULES:
+        if pat.search(text):
+            hits.append(f"{label}: privacy rule {rule_name} triggered")
     return hits
 
 
@@ -67,16 +75,67 @@ def sanitize_text(text: str, scratch_root: str | None, repo_root: str | None) ->
     out = re.sub(r"/root(?=/|\b)", "<root>", out)
     out = re.sub(r"/var/tmp/[^\s:\"']+", "<var-tmp>", out)
     out = re.sub(r"/tmp/[^\s:\"']+", "<tmp>", out)
-    # Strip raw command line path if heaptrack printed the wrapper or core binary path.
     out = re.sub(r"(<scratch>|<tmp>)/bins/[0-9a-f]+/picket-core", "<core-bin>", out)
     return out
+
+
+def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
+    """Parse Massif snapshots and relate them to the settled window relative to core start."""
+    time_unit = "ms"
+    snapshots: list[dict[str, float]] = []
+    cur: dict[str, float] | None = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("time_unit:"):
+            time_unit = s.split(":", 1)[1].strip()
+        elif s.startswith("snapshot="):
+            if cur is not None and "time" in cur and "mem_heap_B" in cur:
+                snapshots.append(cur)
+            cur = {"snapshot": float(s.split("=", 1)[1])}
+        elif cur is not None and "=" in s:
+            k, v = s.split("=", 1)
+            if k in ("time", "mem_heap_B", "mem_heap_extra_B", "mem_stacks_B"):
+                try:
+                    cur[k] = float(v)
+                except ValueError:
+                    pass
+    if cur is not None and "time" in cur and "mem_heap_B" in cur:
+        snapshots.append(cur)
+
+    scale_to_s = {"ms": 1e-3, "s": 1.0, "us": 1e-6, "B": None, "i": None}.get(time_unit)
+    peak_mib = max((x["mem_heap_B"] / 1_048_576.0 for x in snapshots), default=0.0)
+    end_mib = snapshots[-1]["mem_heap_B"] / 1_048_576.0 if snapshots else 0.0
+    result: dict[str, Any] = {
+        "time_unit": time_unit,
+        "snapshots": len(snapshots),
+        "peak_heap_mib": round(peak_mib, 3),
+        "end_heap_mib": round(end_mib, 3),
+        "window_start_s": win_start_s,
+        "window_end_s": win_end_s,
+        "in_window_snapshots": 0,
+        "in_window_heap_mib": None,
+        "bracketing_heap_mib": None,
+    }
+    if scale_to_s is not None and win_start_s is not None and win_end_s is not None and snapshots:
+        timed = [(x["time"] * scale_to_s, x["mem_heap_B"] / 1_048_576.0) for x in snapshots]
+        in_win = [mib for t_s, mib in timed if win_start_s <= t_s <= win_end_s]
+        result["in_window_snapshots"] = len(in_win)
+        result["in_window_heap_mib"] = med_range(in_win)
+        before = [mib for t_s, mib in timed if t_s <= win_start_s]
+        after = [mib for t_s, mib in timed if t_s >= win_end_s]
+        if before or after:
+            result["bracketing_heap_mib"] = {
+                "last_before_start_mib": round(before[-1], 3) if before else None,
+                "first_after_end_mib": round(after[0], 3) if after else None,
+            }
+    return result
 
 
 def cmd_sanitize_heaptrack(args: argparse.Namespace) -> int:
     raw_path = Path(args.input)
     out_path = Path(args.output)
     if not raw_path.is_file():
-        print(f"error: raw heaptrack file missing: {raw_path}", file=sys.stderr)
+        print("error: raw heaptrack input file missing", file=sys.stderr)
         return 1
     raw = raw_path.read_text(encoding="utf-8", errors="replace")
     cleaned = sanitize_text(raw, args.scratch_root, args.repo_root)
@@ -86,17 +145,17 @@ def cmd_sanitize_heaptrack(args: argparse.Namespace) -> int:
     if args.kind == "summary":
         markers = ("peak heap memory consumption", "PEAK MEMORY CONSUMERS", "total runtime")
         if not any(m in cleaned for m in markers):
-            print("error: heaptrack summary lacks expected allocation summary markers", file=sys.stderr)
+            print("error: heaptrack summary lacks expected allocation markers", file=sys.stderr)
             return 1
     elif args.kind == "massif":
         if "snapshot=" not in cleaned or "mem_heap_B=" not in cleaned:
-            print("error: heaptrack massif output lacks expected snapshot markers", file=sys.stderr)
+            print("error: heaptrack massif lacks expected snapshot markers", file=sys.stderr)
             return 1
     leaks = check_privacy_text(cleaned, f"heaptrack:{args.kind}")
     if leaks:
         for hit in leaks:
             print(f"error: {hit}", file=sys.stderr)
-        return 1
+        return 2
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(cleaned, encoding="utf-8")
     return 0
@@ -109,7 +168,7 @@ def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bo
     total = sm.get("total", {})
     total_rss = total.get("rss_kib", 0)
     if not isinstance(total_rss, int) or total_rss <= 0:
-        errors.append(f"{ctx}: invalid smaps total.rss_kib ({total_rss!r})")
+        errors.append(f"{ctx}: invalid smaps total.rss_kib")
         return False
     cats = sm.get("categories", {})
     if not isinstance(cats, dict) or not cats:
@@ -125,6 +184,10 @@ def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bo
 def cmd_summarize(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     publish_dir = Path(args.publish_dir)
+    if publish_dir.exists():
+        print("error: publish_dir already exists; refusing to overwrite", file=sys.stderr)
+        return 2
+
     base_short = args.base_sha[:7]
     target_short = args.target_sha[:7]
     shorts = [base_short] if base_short == target_short else [base_short, target_short]
@@ -133,6 +196,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     min_samples = max(2, int(settle_s * 2)) if settle_s > 0 else 0
 
     errors: list[str] = []
+    privacy_errors: list[str] = []
     whitelisted: list[Path] = []
 
     machine_path = out_dir / "machine.txt"
@@ -216,14 +280,14 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 whitelisted.append(rel)
                 try:
                     d = json.loads(rp.read_text(encoding="utf-8"))
-                except Exception as exc:
-                    errors.append(f"{ctx}: invalid JSON ({exc})")
+                except Exception:
+                    errors.append(f"{ctx}: invalid JSON")
                     continue
                 if d.get("repeat") != rep:
-                    errors.append(f"{ctx}: repeat field mismatch ({d.get('repeat')!r} != {rep})")
+                    errors.append(f"{ctx}: repeat field mismatch")
                 run_errs = d.get("errors") or []
                 if run_errs:
-                    errors.append(f"{ctx}: run recorded errors: {run_errs}")
+                    errors.append(f"{ctx}: run recorded {len(run_errs)} error(s)")
 
                 phases = {ph["name"]: ph for ph in d.get("phases", [])}
                 run_core = phases.get("run", {}).get("resources", {}).get("procs", {}).get("core")
@@ -246,33 +310,29 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 conditions.append(str(sc.get("condition", "")))
                 interval_ms = int(sc.get("sample_interval_ms", 0))
                 if sc.get("drain_deadline_hit") is not False:
-                    errors.append(f"{ctx}: drain hit deadline before settling ({sc.get('condition')})")
+                    errors.append(f"{ctx}: drain hit deadline before settling")
                 if sc.get("drain_quiet_met") is not True:
                     errors.append(f"{ctx}: drain_quiet_met is not true")
                 if sc.get("drain_heartbeat_seen") is not True:
                     errors.append(f"{ctx}: drain_heartbeat_seen is not true")
+                if int(sc.get("drain_quiet_samples", 0)) < 2:
+                    errors.append(f"{ctx}: insufficient confirmed quiet drain samples")
 
+                if sc.get("core_exe_name") != "picket-core":
+                    errors.append(f"{ctx}: settled core_exe_name is not picket-core")
                 if sc.get("restarted") is not expect_restart:
-                    errors.append(
-                        f"{ctx}: settled_core.restarted={sc.get('restarted')!r}, expected {expect_restart}"
-                    )
+                    errors.append(f"{ctx}: settled_core.restarted mismatch")
                 if sc.get("pids_seen") != 1:
-                    errors.append(f"{ctx}: settled window observed {sc.get('pids_seen')!r} PIDs (expected 1)")
+                    errors.append(f"{ctx}: settled window observed {sc.get('pids_seen')!r} PIDs")
                 if sc.get("pid_matches_expected") is not True:
-                    errors.append(
-                        f"{ctx}: settled PID verification failed "
-                        f"(pid={sc.get('pid')}, expected={sc.get('expected_pid')}, "
-                        f"initial={sc.get('initial_core_pid')}, restarted={sc.get('restarted')})"
-                    )
+                    errors.append(f"{ctx}: settled PID verification failed")
                 if expect_restart and sc.get("pid") == sc.get("initial_core_pid"):
-                    errors.append(f"{ctx}: settled PID equals pre-restart core PID ({sc.get('pid')})")
+                    errors.append(f"{ctx}: settled PID equals pre-restart core PID")
 
                 dur = float(sc.get("duration_s", 0.0))
                 nsamp = int(sc.get("samples", 0))
                 if dur < min_duration_s:
-                    errors.append(
-                        f"{ctx}: settled window too short ({dur:.2f}s < {min_duration_s:.2f}s)"
-                    )
+                    errors.append(f"{ctx}: settled window too short ({dur:.2f}s < {min_duration_s:.2f}s)")
                 if nsamp < min_samples:
                     errors.append(f"{ctx}: too few settled samples ({nsamp} < {min_samples})")
 
@@ -315,7 +375,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 "sample_top_mappings": top_sample,
             }
 
-    # Validate heaptrack attribution status without ever treating an uncollected profile as evidence.
+    # Validate heaptrack attribution status and relate settled window to massif trace.
     ht_requested = args.heaptrack_requested == 1
     ht_status_rel = Path("heaptrack/status.json")
     ht_status_path = out_dir / ht_status_rel
@@ -325,6 +385,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         "verified_restarted_run": False,
         "summary_present": False,
         "massif_present": False,
+        "massif_alignment": None,
         "reason": "not requested" if not ht_requested else "missing heaptrack/status.json",
     }
     if ht_status_path.is_file():
@@ -333,8 +394,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             loaded = json.loads(ht_status_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 ht_info.update(loaded)
-        except Exception as exc:
-            errors.append(f"heaptrack/status.json: invalid JSON ({exc})")
+        except Exception:
+            errors.append("heaptrack/status.json: invalid JSON")
     elif ht_requested:
         errors.append("heaptrack: requested but heaptrack/status.json is missing")
 
@@ -346,18 +407,32 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         whitelisted.append(ht_sum_rel)
     if ht_info["massif_present"]:
         whitelisted.append(ht_mas_rel)
+        massif_text = (out_dir / ht_mas_rel).read_text(encoding="utf-8", errors="replace")
+        ht_info["massif_alignment"] = parse_massif_timeline(
+            massif_text,
+            ht_info.get("window_start_since_core_start_s"),
+            ht_info.get("window_end_since_core_start_s"),
+        )
 
     if ht_requested:
         if not ht_info.get("collected"):
             errors.append(f"heaptrack: profile not collected ({ht_info.get('reason')})")
         if not ht_info.get("verified_restarted_run"):
             errors.append("heaptrack: restarted core process run was not verified")
+        if ht_info.get("core_exe_name") != "picket-core":
+            errors.append("heaptrack: verified core_exe_name is not picket-core")
         if not ht_info["summary_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-summary.txt")
+        if not ht_info["massif_present"]:
+            errors.append("heaptrack: missing sanitized restarted-core-massif.txt")
+        elif (
+            ht_info["massif_alignment"]
+            and ht_info["massif_alignment"].get("snapshots", 0) == 0
+        ):
+            errors.append("heaptrack: massif timeline has zero snapshots")
 
     summary["heaptrack"] = ht_info
 
-    # Build report.md.
     lines = ["# Post-restart Core Memory Measurement (#158)\n"]
     lines.append(
         f"- **Base commit**: `{args.base_sha}`\n"
@@ -409,11 +484,18 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     lines.append("## Heaptrack allocation attribution\n")
     if ht_info.get("collected") and ht_info.get("verified_restarted_run") and ht_info["summary_present"]:
         lines.append(
-            "- **Status**: collected and verified for restarted core process "
-            f"(see `heaptrack/restarted-core-summary.txt`"
-            + (" and `heaptrack/restarted-core-massif.txt`" if ht_info["massif_present"] else "")
-            + ").\n"
+            f"- **Status**: collected and verified for restarted `{ht_info.get('core_exe_name')}` "
+            f"(settled window {ht_info.get('window_start_since_core_start_s')}–"
+            f"{ht_info.get('window_end_since_core_start_s')} s since core start)."
         )
+        ma = ht_info.get("massif_alignment")
+        if isinstance(ma, dict):
+            lines.append(
+                f"- **Massif trace**: {ma['snapshots']} snapshots (unit `{ma['time_unit']}`), "
+                f"peak heap {ma['peak_heap_mib']:.2f} MiB, end heap {ma['end_heap_mib']:.2f} MiB, "
+                f"in-settled-window snapshots: {ma['in_window_snapshots']} "
+                f"({fmt_mr(ma['in_window_heap_mib'])} MiB).\n"
+            )
     else:
         lines.append(
             f"- **Status**: NOT COLLECTED / NOT USABLE AS EVIDENCE "
@@ -422,66 +504,87 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             f"reason={ht_info.get('reason')}).\n"
         )
 
-    # Stage whitelisted publishable files and privacy-audit every single one.
-    if publish_dir.exists():
-        shutil.rmtree(publish_dir)
-    publish_dir.mkdir(parents=True, exist_ok=True)
-    for rel in whitelisted:
-        src = out_dir / rel
-        dst = publish_dir / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        text = dst.read_text(encoding="utf-8", errors="replace")
-        errors.extend(check_privacy_text(text, str(rel)))
+    # Stage allowlisted files into a private (0700) sibling directory and atomically rename ONLY
+    # after every validation and privacy check succeeds.
+    publish_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=".publish-staging-", dir=str(publish_dir.parent)))
+    os.chmod(staging_dir, 0o700)
+    published = False
 
-    if errors:
-        lines.insert(1, "> **INCOMPLETE / VALIDATION FAILED**: Do not treat this run as complete evidence.\n")
-        lines.append("## Validation errors\n")
-        for err in errors:
-            lines.append(f"- {err}")
-        lines.append("")
+    def _abort_handler(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt(f"interrupted by signal {signum}")
 
-    summary["validation_errors"] = errors
-    summary["complete"] = len(errors) == 0
+    prev_int = signal.signal(signal.SIGINT, _abort_handler)
+    prev_term = signal.signal(signal.SIGTERM, _abort_handler)
 
-    report_text = "\n".join(lines) + "\n"
-    summary_text = json.dumps(summary, indent=2) + "\n"
+    try:
+        for rel in whitelisted:
+            src = out_dir / rel
+            dst = staging_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            text = dst.read_text(encoding="utf-8", errors="replace")
+            privacy_errors.extend(check_privacy_text(text, str(rel)))
 
-    # Privacy-audit the generated summary and report themselves.
-    gen_leaks = check_privacy_text(report_text, "report.md") + check_privacy_text(
-        summary_text, "settled-summary.json"
-    )
-    if gen_leaks:
-        errors.extend(gen_leaks)
-        summary["validation_errors"] = errors
-        summary["complete"] = False
+        if args.fail_before_publish:
+            raise RuntimeError("simulated interruption before atomic publish")
+
+        all_errors = errors + privacy_errors
+        if all_errors:
+            lines.insert(1, "> **INCOMPLETE / VALIDATION FAILED**: Do not treat this run as complete evidence.\n")
+            lines.append("## Validation errors\n")
+            for err in all_errors:
+                lines.append(f"- {err}")
+            lines.append("")
+
+        summary["validation_errors"] = all_errors
+        summary["complete"] = len(all_errors) == 0
+
+        report_text = "\n".join(lines) + "\n"
         summary_text = json.dumps(summary, indent=2) + "\n"
 
-    (out_dir / "report.md").write_text(report_text, encoding="utf-8")
-    (out_dir / "settled-summary.json").write_text(summary_text, encoding="utf-8")
-    (publish_dir / "report.md").write_text(report_text, encoding="utf-8")
-    (publish_dir / "settled-summary.json").write_text(summary_text, encoding="utf-8")
+        gen_privacy = check_privacy_text(report_text, "report.md") + check_privacy_text(
+            summary_text, "settled-summary.json"
+        )
+        if gen_privacy:
+            privacy_errors.extend(gen_privacy)
+            all_errors = errors + privacy_errors
+            summary["validation_errors"] = all_errors
+            summary["complete"] = False
+            summary_text = json.dumps(summary, indent=2) + "\n"
 
-    if gen_leaks or any("forbidden pattern" in e for e in errors):
-        # Never leave a publishable directory containing privacy violations.
-        shutil.rmtree(publish_dir)
-        print("error: privacy violation detected in publishable outputs; publish dir removed", file=sys.stderr)
-        for e in errors:
-            print(f"  - {e}", file=sys.stderr)
-        return 2
+        # Always keep local diagnostic copies in out_dir (not publish_dir).
+        (out_dir / "report.md").write_text(report_text, encoding="utf-8")
+        (out_dir / "settled-summary.json").write_text(summary_text, encoding="utf-8")
 
-    if errors:
-        print(f"validation failed with {len(errors)} error(s):", file=sys.stderr)
-        for e in errors:
-            print(f"  - {e}", file=sys.stderr)
-        return 1
+        if privacy_errors:
+            print("error: privacy validation failed; refusing to publish", file=sys.stderr)
+            for e in privacy_errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 2
 
-    print(f"validation OK: staged {len(whitelisted) + 2} clean files in {publish_dir}")
-    return 0
+        if errors:
+            print(f"validation failed with {len(errors)} error(s); refusing to publish", file=sys.stderr)
+            for e in errors:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+
+        (staging_dir / "report.md").write_text(report_text, encoding="utf-8")
+        (staging_dir / "settled-summary.json").write_text(summary_text, encoding="utf-8")
+        os.chmod(staging_dir, 0o755)
+        os.replace(staging_dir, publish_dir)
+        published = True
+        print(f"validation OK: atomically published {len(whitelisted) + 2} clean files to {publish_dir}")
+        return 0
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        if not published and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate, sanitize, and summarize #158 memory results")
+    parser = argparse.ArgumentParser(description="Validate, sanitize, and publish #158 memory results")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ht = sub.add_parser("sanitize-heaptrack")
@@ -501,6 +604,7 @@ def main() -> int:
     p_sum.add_argument("--fanout-repeats", type=int, required=True)
     p_sum.add_argument("--settle-s", type=float, required=True)
     p_sum.add_argument("--heaptrack-requested", type=int, choices=(0, 1), required=True)
+    p_sum.add_argument("--fail-before-publish", action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args()
     if args.cmd == "sanitize-heaptrack":

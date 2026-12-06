@@ -14,6 +14,7 @@
 #   --scratch DIR   where sources, targets and binaries go (default: a new temp directory,
 #                   deleted at the end unless --keep)
 #   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
+#   --harness BIN   reuse a prebuilt picket-workload binary instead of building the harness
 #   --settle-s S    fixed post-drain settled window in seconds (default 0: disabled)
 #   --keep          keep the scratch directory
 #
@@ -28,6 +29,7 @@ repeat=3
 out=""
 scratch=""
 bins=""
+harness_bin=""
 settle_s=""
 keep=0
 commits=()
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --out) out="$2"; shift 2 ;;
     --scratch) scratch="$2"; shift 2 ;;
     --bins) bins="$2"; shift 2 ;;
+    --harness) harness_bin="$2"; shift 2 ;;
     --settle-s) settle_s="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
@@ -81,9 +84,14 @@ for c in "${commits[@]}"; do
   echo "$sha" > "$dest/COMMIT"
 done
 
-echo "== building the harness"
-(cd "$tool" && CARGO_TARGET_DIR="$scratch/target-harness" cargo build --release --locked)
-harness="$scratch/target-harness/release/picket-workload"
+if [[ -n "$harness_bin" && -x "$harness_bin" ]]; then
+  harness="$harness_bin"
+  echo "== reusing harness binary $harness"
+else
+  echo "== building the harness"
+  (cd "$tool" && CARGO_TARGET_DIR="$scratch/target-harness" cargo build --release --locked)
+  harness="$scratch/target-harness/release/picket-workload"
+fi
 
 order=("${!commits[@]}")
 for ((i = 1; i <= repeat; i++)); do

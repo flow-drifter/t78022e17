@@ -7,7 +7,8 @@
 #   tools/workload/measure-core-memory-158.sh OUT_DIR [SCRATCH_PARENT_DIR]
 #
 # OUT_DIR must either not exist or be empty (prior outputs are never overwritten).
-# All scratch builds live in an exclusively owned mktemp subdirectory and are cleaned on EXIT.
+# All scratch builds and short edge runtime dirs live in exclusively owned mktemp directories
+# cleaned on EXIT; caller-supplied parent directories are never deleted.
 #
 # Environment knobs:
 #   BASE_COMMIT       earlier in-repo commit for same-machine ABBA comparison (default: e56249f)
@@ -38,7 +39,9 @@ scratch_parent="${2:-${TMPDIR:-/tmp}}"
 mkdir -p "$scratch_parent"
 scratch_parent=$(cd "$scratch_parent" && pwd)
 run_scratch=$(mktemp -d "$scratch_parent/core-mem-158.XXXXXX")
-trap 'rm -rf "$run_scratch"' EXIT
+# Short exclusively owned runtime parent for edge admin sockets (must keep sun_path < 107 bytes).
+rt_scratch=$(mktemp -d /tmp/p158.XXXXXX)
+trap 'rm -rf "$run_scratch" "$rt_scratch"' EXIT
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 tool="$repo/tools/workload"
@@ -84,7 +87,7 @@ fi
   echo "run_heaptrack=$run_heaptrack"
 } > "$out_dir/machine.txt"
 
-# Build release binaries once per immutable commit inside exclusively owned run_scratch.
+# Build release product binaries once per immutable commit inside exclusively owned run_scratch.
 bins_dir="$run_scratch/bins"
 mkdir -p "$bins_dir"
 for sha in "${commits[@]}"; do
@@ -105,6 +108,13 @@ for sha in "${commits[@]}"; do
   echo "$sha" > "$dest/COMMIT"
 done
 
+# Build the workload harness ONCE and reuse across standard, fanout, and heaptrack runs.
+echo "== building picket-workload harness once ($harness_sha)"
+(cd "$tool" && CARGO_TARGET_DIR="$run_scratch/target-harness" cargo build --release --locked)
+harness_bin="$bins_dir/picket-workload"
+cp "$run_scratch/target-harness/release/picket-workload" "$harness_bin"
+rm -rf "$run_scratch/target-harness"
+
 # Record ELF sizes with sanitized relative labels.
 size_bins=()
 for sha in "${commits[@]}"; do
@@ -112,27 +122,29 @@ for sha in "${commits[@]}"; do
 done
 (cd "$bins_dir" && size "${size_bins[@]}") > "$out_dir/elf-sizes.txt"
 
-# Standard profile ABBA campaign with fixed settled window + smaps.
+# Standard profile ABBA campaign with fixed settled window + smaps (reusing single harness build).
 if (( std_repeats > 0 )); then
   echo "== running standard profile ($std_repeats ABBA repeats, settle_s=$settle_s)"
-  "$tool/baseline.sh" \
+  TMPDIR="$rt_scratch" "$tool/baseline.sh" \
     --profile standard \
     --repeat "$std_repeats" \
     --settle-s "$settle_s" \
     --bins "$bins_dir" \
+    --harness "$harness_bin" \
     --out "$out_dir/standard" \
     --scratch "$run_scratch/scratch-standard" \
     "${commits[@]}"
 fi
 
-# Fanout profile ABBA campaign (no restart) for cross-check.
+# Fanout profile ABBA campaign (no restart) for cross-check (reusing single harness build).
 if (( fanout_repeats > 0 )); then
   echo "== running fanout profile ($fanout_repeats ABBA repeats, settle_s=$settle_s)"
-  "$tool/baseline.sh" \
+  TMPDIR="$rt_scratch" "$tool/baseline.sh" \
     --profile fanout \
     --repeat "$fanout_repeats" \
     --settle-s "$settle_s" \
     --bins "$bins_dir" \
+    --harness "$harness_bin" \
     --out "$out_dir/fanout" \
     --scratch "$run_scratch/scratch-fanout" \
     "${commits[@]}"
@@ -147,15 +159,12 @@ if [[ "$run_heaptrack" == "1" ]]; then
   ht_collected=false
   ht_verified_restart=false
   ht_reason="not started"
+  ht_meta_json="{}"
 
   if ! command -v heaptrack >/dev/null 2>&1 || ! command -v heaptrack_print >/dev/null 2>&1; then
     ht_reason="heaptrack or heaptrack_print not installed"
   else
     echo "== running isolated heaptrack allocation profile on $target_short (restarted core only)"
-    harness_bin="$run_scratch/target-harness/release/picket-workload"
-    if [[ ! -x "$harness_bin" ]]; then
-      (cd "$tool" && CARGO_TARGET_DIR="$run_scratch/target-harness" cargo build --release --locked)
-    fi
 
     cat > "$ht_work/core-heaptrack-wrapper.sh" <<'WRAPPER'
 #!/usr/bin/env bash
@@ -180,7 +189,8 @@ exec "$real_core" "$@"
 WRAPPER
     chmod +x "$ht_work/core-heaptrack-wrapper.sh"
 
-    if REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
+    if TMPDIR="$rt_scratch" \
+      REAL_CORE_BIN="$bins_dir/$target_short/picket-core" \
       HEAPTRACK_OUT_DIR="$ht_work" \
       "$harness_bin" run \
         --core-bin "$ht_work/core-heaptrack-wrapper.sh" \
@@ -199,21 +209,46 @@ WRAPPER
       prof_file=$(ls -1 "$ht_work"/picket-core-run-2.* 2>/dev/null | head -n 1 || true)
       pid_ok=0
       if [[ -f "$ht_run_json" && "$wrapper_pid" -gt 0 ]]; then
-        if python3 - "$ht_run_json" "$wrapper_pid" <<'PYCHK'
+        if ht_meta_json=$(python3 - "$ht_run_json" "$wrapper_pid" "$settle_s" <<'PYCHK'
 import json, sys
 d = json.load(open(sys.argv[1]))
-want_pid = int(sys.argv[2])
+wrapper_pid = int(sys.argv[2])
+settle_s = float(sys.argv[3])
 sc = d.get("settled_core") or {}
+run_errs = d.get("errors") or []
+# Under Ubuntu heaptrack, wrapper_pid is the heaptrack launcher and picket-core is its child:
+# verify resolved executable is picket-core, PID matches expected restarted child (not initial,
+# not launcher unless exec'd directly), drain settled with confirmed metrics, and zero run errors.
+pid = sc.get("pid")
+launcher_pid = sc.get("launcher_pid")
+pid_linked = (launcher_pid == wrapper_pid and pid != wrapper_pid) or (launcher_pid is None and pid == wrapper_pid)
 ok = (
-    sc.get("restarted") is True
+    len(run_errs) == 0
+    and sc.get("restarted") is True
+    and sc.get("core_exe_name") == "picket-core"
     and sc.get("pid_matches_expected") is True
-    and sc.get("pid") == want_pid
+    and pid_linked
+    and sc.get("pids_seen") == 1
     and sc.get("drain_deadline_hit") is False
     and sc.get("drain_quiet_met") is True
+    and sc.get("drain_heartbeat_seen") is True
+    and int(sc.get("drain_quiet_samples", 0)) >= 2
+    and float(sc.get("duration_s", 0.0)) >= settle_s * 0.8
+    and int(sc.get("samples", 0)) >= max(2, int(settle_s * 2))
 )
+meta = {
+    "core_exe_name": sc.get("core_exe_name"),
+    "core_pid": pid,
+    "launcher_pid": launcher_pid,
+    "window_start_since_core_start_s": sc.get("window_start_since_core_start_s"),
+    "window_end_since_core_start_s": sc.get("window_end_since_core_start_s"),
+    "drain_quiet_samples": sc.get("drain_quiet_samples"),
+    "drain_scrape_failures": sc.get("drain_scrape_failures"),
+}
+print(json.dumps(meta))
 sys.exit(0 if ok else 1)
 PYCHK
-        then
+        ); then
           pid_ok=1
         fi
       fi
@@ -233,42 +268,52 @@ PYCHK
               --out "$ht_dir/restarted-core-summary.txt" \
               --kind summary \
               --scratch-root "$run_scratch" \
+              --repo-root "$repo" && \
+            python3 "$tool/summarize-core-memory-158.py" sanitize-heaptrack \
+              --in "$ht_work/massif-raw.txt" \
+              --out "$ht_dir/restarted-core-massif.txt" \
+              --kind massif \
+              --scratch-root "$run_scratch" \
               --repo-root "$repo"; then
             ht_collected=true
             ht_reason="ok"
-            if [[ -s "$ht_work/massif-raw.txt" ]]; then
-              python3 "$tool/summarize-core-memory-158.py" sanitize-heaptrack \
-                --in "$ht_work/massif-raw.txt" \
-                --out "$ht_dir/restarted-core-massif.txt" \
-                --kind massif \
-                --scratch-root "$run_scratch" \
-                --repo-root "$repo" || rm -f "$ht_dir/restarted-core-massif.txt"
-            fi
           else
-            ht_reason="sanitization or marker verification failed on heaptrack_print summary"
+            rm -f "$ht_dir/restarted-core-summary.txt" "$ht_dir/restarted-core-massif.txt"
+            ht_reason="sanitization or marker verification failed on heaptrack outputs"
           fi
         else
           ht_reason="heaptrack_print exited non-zero"
         fi
       else
-        ht_reason="restarted core profile missing (run_count=$run_count)"
+        ht_reason="restarted core profile verification failed (run_count=$run_count, pid_ok=$pid_ok)"
       fi
     else
       ht_reason="heaptrack workload run failed"
     fi
   fi
 
-  cat > "$ht_dir/status.json" <<EOF
-{
-  "requested": true,
-  "collected": $ht_collected,
-  "verified_restarted_run": $ht_verified_restart,
-  "target_sha": "$target_sha",
-  "profile": "standard",
-  "settle_s": $settle_s,
-  "reason": "$ht_reason"
+  python3 - "$ht_dir/status.json" "$ht_collected" "$ht_verified_restart" "$target_sha" "$settle_s" "$ht_reason" "$ht_meta_json" <<'PYST'
+import json, sys
+out_path, collected, verified, sha, settle_s, reason, meta_raw = sys.argv[1:8]
+doc = {
+    "requested": True,
+    "collected": collected == "true",
+    "verified_restarted_run": verified == "true",
+    "target_sha": sha,
+    "profile": "standard",
+    "settle_s": float(settle_s),
+    "reason": reason,
 }
-EOF
+try:
+    meta = json.loads(meta_raw)
+    if isinstance(meta, dict):
+        doc.update(meta)
+except Exception:
+    pass
+with open(out_path, "w") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+PYST
 else
   cat > "$ht_dir/status.json" <<EOF
 {
@@ -285,8 +330,8 @@ fi
 
 echo "loadavg_end=$(cat /proc/loadavg)" >> "$out_dir/machine.txt"
 
-# Strictly validate completeness, restarted PID, drain condition, settled window, smaps,
-# heaptrack status, and privacy across all whitelisted publishable outputs.
+# Strictly validate completeness, restarted PID/exe, confirmed drain, settled window, smaps,
+# heaptrack alignment, and privacy; atomically publish ONLY if all checks succeed.
 python3 "$tool/summarize-core-memory-158.py" summarize \
   --out-dir "$out_dir" \
   --publish-dir "$out_dir/publish" \
