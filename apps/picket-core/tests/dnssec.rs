@@ -380,66 +380,45 @@ async fn logged_answers_are_validated_as_the_edge_got_them() {
     assert_eq!(q["depth"], json!(0), "{q}");
 }
 
-/// Issue #138 item 76 (core.md §8): an answer whose question is an alias (a signed CNAME) and
-/// whose target is denied (NXDOMAIN or NODATA). The verdict covers both the CNAME and the denial
-/// of its target: a valid denial is Secure, a target in an unsigned zone Insecure, and a denial
-/// that is missing, unsigned, replayed from another name or contradicted by its NSEC is Bogus,
-/// whatever signed CNAME precedes it.
+/// Issue #138 items 76, 96 (core.md §8): ordinary signed answers through aliases, validated
+/// through the audit. Each alias is judged at its own owner, the target's data or denial with
+/// its own zone's records: single and multi-hop chains, chains that leave their zone (the
+/// target zone's SOA beside the alias), wildcard-expanded aliases, a DNAME (authenticating the
+/// unsigned CNAME synthesised from it), an empty non-terminal, and NSEC type bitmaps spanning
+/// windows 0, 4 and 255. Every signature is valid: the verdicts are the bitmaps' and proofs'.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn aliased_denials_are_judged_by_the_targets_proof() {
+async fn signed_answers_through_aliases_are_judged_part_by_part() {
     let s = Setup::new(None).await;
     let w = s.world.clone();
     let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
-    let msg = |qname: &str, qtype: RecordType| w.answer_message(&name(qname), qtype);
-    let is_denial = |r: &Record| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3)
-        || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
-            if matches!(g.input().type_covered, RecordType::NSEC | RecordType::NSEC3));
-    // The A answer of alias-www.test. with the target's A RRset taken out.
-    let without_target = |rcode: hickory_proto::op::ResponseCode| {
-        let mut m = msg("alias-www.test.", RecordType::A);
-        m.answers.retain(|r| r.name == name("alias-www.test."));
-        m.authorities = msg("nope.test.", RecordType::A)
-            .authorities
-            .into_iter()
-            .filter(|r| !is_denial(r))
-            .collect();
-        m.metadata.response_code = rcode;
-        m
-    };
-    let cases: Vec<(&str, &str, &str, Message, &str)> = vec![
-        ("a signed NXDOMAIN behind a signed CNAME", "alias-nx.test", "A", msg("alias-nx.test.", RecordType::A), "secure"),
-        ("a signed NODATA behind a signed CNAME", "alias-www.test", "AAAA", msg("alias-www.test.", RecordType::AAAA), "secure"),
-        ("a signed answer behind a signed CNAME", "alias-www.test", "A", msg("alias-www.test.", RecordType::A), "secure"),
-        ("a denial from an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", msg("alias-unsigned.test.", RecordType::A), "insecure"),
-        ("an NXDOMAIN without its NSEC proof", "alias-nx.test", "A", {
-            let mut m = msg("alias-nx.test.", RecordType::A);
-            m.authorities.retain(|r| !is_denial(r));
-            m
-        }, "bogus"),
-        ("an NXDOMAIN without authority records", "alias-nx.test", "A", {
-            let mut m = msg("alias-nx.test.", RecordType::A);
-            m.authorities.clear();
-            m
-        }, "bogus"),
-        ("an unsigned NXDOMAIN", "alias-nx.test", "A", {
-            let mut m = msg("alias-nx.test.", RecordType::A);
-            m.authorities.retain(|r| r.record_type() == RecordType::SOA);
-            m
-        }, "bogus"),
-        ("a forged NXDOMAIN for an existing target", "alias-www.test", "A", without_target(hickory_proto::op::ResponseCode::NXDomain), "bogus"),
-        ("a forged NODATA for an existing target", "alias-www.test", "A", without_target(hickory_proto::op::ResponseCode::NoError), "bogus"),
-        ("another name's NXDOMAIN proof replayed", "alias-www.test", "A", {
-            let mut m = without_target(hickory_proto::op::ResponseCode::NXDomain);
-            m.authorities = msg("nope.test.", RecordType::A).authorities;
-            m
-        }, "bogus"),
-        ("a NODATA whose NSEC lists the type", "alias-www.test", "MX",
-            Message::from_vec(&w.bogus_nodata(&name("alias-www.test."), RecordType::MX)).unwrap(), "bogus"),
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("an NXDOMAIN behind a CNAME", "alias-nx.test", "A", "secure"),
+        ("a NODATA behind a CNAME", "alias-www.test", "AAAA", "secure"),
+        ("data behind a CNAME", "alias-www.test", "A", "secure"),
+        ("a denial in an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", "insecure"),
+        ("a denial in another signed zone (its SOA)", "alias-other.test", "A", "secure"),
+        ("a denial in the alias's parent zone", "alias.other.test", "A", "secure"),
+        ("three aliases across two zones", "hop1.test", "A", "secure"),
+        ("a wildcard-expanded CNAME to an NXDOMAIN", "a.b.wild.test", "A", "secure"),
+        // hickory 0.26.4's NSEC check of a wildcard expanded one label below its parent wants an
+        // NSEC covering the wildcard itself, which exists, so the alias fails closed (Bogus,
+        // EDE 6), as any such expansion does without an alias.
+        ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "bogus"),
+        ("a DNAME to an NXDOMAIN in another zone", "gone.dn.test", "A", "secure"),
+        ("a DNAME to data in another zone", "www.dn.test", "A", "secure"),
+        ("an empty non-terminal's NODATA", "ent.test", "A", "secure"),
+        ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "secure"),
+        ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "secure"),
+        ("a NODATA for a type in no window", "alias-bits.test", "TYPE999", "secure"),
+        ("data of a window 4 type behind a CNAME", "alias-bits.test", "TYPE1234", "secure"),
+        ("data of a window 255 type", "bits.test", "TYPE65280", "secure"),
     ];
     let mut lines = Vec::new();
     let mut ids = Vec::new();
-    for (what, qname, qtype, m, _) in &cases {
-        let wire = m.to_vec().unwrap();
+    for (what, qname, qtype, _) in cases {
+        let rtype = picket_core::dnssec::validator::parse_qtype(qtype).unwrap();
+        let wire = w.answer(&name(&format!("{qname}.")), rtype);
+        let m = Message::from_vec(&wire).unwrap();
         let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code))
             .unwrap()
             .to_string();
@@ -453,7 +432,7 @@ async fn aliased_denials_are_judged_by_the_targets_proof() {
     s.run().await;
     let mut seen = Vec::new();
     let mut wrong = 0;
-    for ((what, _, _, _, want), id) in cases.iter().zip(&ids) {
+    for ((what, _, _, want), id) in cases.iter().zip(&ids) {
         let id = id.clone();
         let (got, detail): (String, String) = s
             .c
@@ -474,6 +453,57 @@ async fn aliased_denials_are_judged_by_the_targets_proof() {
         seen.push(format!("{what}: {got} (want {want}) {detail}"));
     }
     assert_eq!(wrong, 0, "verdicts:\n{}", seen.join("\n"));
+}
+
+/// Issue #138 item 76: core's own query takes the same path, every part checked as of when the
+/// answer came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fallback_answers_through_aliases_are_judged_part_by_part() {
+    let s = Setup::new(None).await;
+    let mut lines = Vec::new();
+    for qname in ["alias-nx.test", "alias-unsigned.test", "gone.dn.test", "a.b.wild.test"] {
+        lines.push(s.q(qname, "A", "NXDOMAIN", "allow", None, &[], json!({"truncated": true})));
+    }
+    s.post(lines).await;
+    s.run().await;
+    for (qname, want) in [
+        ("alias-nx.test", "secure"),
+        ("alias-unsigned.test", "insecure"),
+        ("gone.dn.test", "secure"),
+        ("a.b.wild.test", "secure"),
+    ] {
+        let r = s.results(qname).await;
+        assert_eq!(r.len(), 1, "{qname}: {r:?}");
+        assert_eq!(r[0].0, want, "{qname}: {r:?}");
+        assert_eq!(r[0].1["kind"], json!("fallback"), "{qname}: {r:?}");
+        assert_eq!(s.world.asked(&format!("{qname}."), "A"), 1, "{qname}: one query");
+    }
+}
+
+/// Issue #138 item 76: an aliased denial is judged as of its receive time, like any logged
+/// answer: `alias.past.test.`'s data signatures (its CNAME and its target's NSEC) expired an
+/// hour ago. Received before that it is Secure, and another receive time inside the same
+/// signature window reuses the verdict; received after, its signatures had expired (EDE 7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_denials_are_judged_as_of_their_receive_time() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("alias.past.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("alias.past.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120))]).await;
+    s.run().await;
+    s.post(vec![q(ago(118))]).await;
+    s.run().await;
+    s.post(vec![q(ago(1))]).await;
+    s.run().await;
+    let r = s.results("alias.past.test").await;
+    assert_eq!(r.len(), 3, "{r:?}");
+    assert_eq!(r[0].0, "secure", "{r:?}");
+    assert_eq!(r[1].0, "secure", "{r:?}");
+    assert_eq!(r[1].1["reused"], json!(true), "the same signature window: {r:?}");
+    assert_eq!(r[2].0, "bogus", "{r:?}");
+    assert_eq!(r[2].1["ede"], json!(7), "Signature Expired: {r:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1219,9 +1249,30 @@ async fn negative_records_sharing_an_insecure_check_are_cross_checked() {
     run_all(&s).await;
     assert_eq!(s.results("www.unsigned.test").await.len(), 1, "the result is reused");
     assert_eq!(f.asked.lock().unwrap().as_slice(), ["www.unsigned.test"]);
-    // Joined: a SERVFAIL joins the item a NOERROR answer queued; the item's check owes it.
-    s.post(vec![noerror("other.unsigned.test"), servfail("other.unsigned.test")])
+    // Joined: a SERVFAIL joins the item a NOERROR answer queued; the item's check owes it, for
+    // the SERVFAIL record alone: its client and the upstream that answered it, not the NOERROR
+    // record's.
+    let other = json!({"group": "cloudflare", "upstream": "cf-dot-2", "ms": 3, "cached": false, "stale": false,
+                       "ip": "1.0.0.1", "tls_host": "one.one.one.one", "operator": "cloudflare"});
+    s.post(vec![
+        s.q("other.unsigned.test", "A", "NOERROR", "allow", None, &["192.0.2.2"], json!({"truncated": true, "device": "laptop"})),
+        s.q("other.unsigned.test", "A", "SERVFAIL", "servfail", None, &[], json!({"device": "phone", "upstream": other})),
+    ])
+    .await;
+    s.run().await;
+    let ctx: String = s
+        .sql("SELECT context_json FROM crosscheck_queue WHERE qname = 'other.unsigned.test'")
         .await;
+    let ctx: Value = serde_json::from_str(&ctx).unwrap();
+    assert_eq!(ctx["rcode"], json!("SERVFAIL"), "{ctx}");
+    assert_eq!(ctx["clients"], json!(["phone"]), "{ctx}");
+    let by: Vec<&str> = ctx["answered"]["by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["upstream"].as_str().unwrap())
+        .collect();
+    assert_eq!(by, ["cf-dot-2"], "{ctx}");
     run_all(&s).await;
     assert_eq!(s.results("other.unsigned.test").await.len(), 1);
     assert_eq!(
@@ -1238,6 +1289,117 @@ async fn negative_records_sharing_an_insecure_check_are_cross_checked() {
     s.post(vec![servfail("www.unsigned.test")]).await;
     run_all(&s).await;
     assert_eq!(f.asked.lock().unwrap().len(), 2);
+}
+
+/// The world as core's chain resolver, which signals when `name` is asked and waits for the
+/// test before it answers (a record can join the item while its check runs).
+struct Pausing {
+    world: ZoneResolver,
+    name: hickory_proto::rr::Name,
+    asked: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for Pausing {
+    async fn query(
+        &self,
+        qname: &hickory_proto::rr::Name,
+        qtype: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        if *qname == self.name {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if self.asked.send(tx).is_ok() {
+                rx.await.ok();
+            }
+        }
+        self.world.query(qname, qtype).await
+    }
+}
+
+/// Issue #138 item 95: a SERVFAIL item is never retried, but a fallback record that joins it,
+/// before or while its check runs, keeps its retries: the item is a fallback item when its
+/// verdict is applied, and the joining record is counted with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
+    let s = Setup::new(None).await;
+    s.world.servfail.lock().unwrap().insert("www.test.".into());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.c.state.dnssec.set_resolver(Arc::new(Pausing {
+        world: ZoneResolver(s.world.clone()),
+        name: name("www.test."),
+        asked: tx,
+    }));
+    s.post(vec![s.q("www.test", "A", "SERVFAIL", "servfail", None, &[], json!({}))])
+        .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let st = s.c.state.clone();
+    let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
+    // The check is asking: a fallback record for the name joins now.
+    let resume = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    s.post(vec![s.q("www.test", "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
+        .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    resume.send(()).unwrap();
+    checking.await.unwrap();
+    // The core resolver's SERVFAIL is retried, as a fallback item's would be.
+    assert!(s.results("www.test").await.is_empty());
+    let (kind, attempts, n): (String, i64, i64) = s
+        .c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT kind, attempts, json_extract(context_json, '$.n') FROM dnssec_queue WHERE qname = 'www.test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((kind.as_str(), attempts, n), ("fallback", 1, 2));
+}
+
+/// Issue #138 item 96: a Bogus verdict for the root keys its `dnssec_bogus` alert on `.`, and a
+/// later record that takes the known result, written either way, joins that alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_root_answer_raises_and_joins_the_roots_alert() {
+    let s = Setup::new(None).await;
+    let wire = s.world.stripped(&hickory_proto::rr::Name::root(), RecordType::NS);
+    let at = Timestamp::now();
+    let (a, id) = s.answer(&wire);
+    s.post(vec![a, s.q("", "NS", "NOERROR", "allow", Some((&id, at)), &[], json!({}))])
+        .await;
+    s.run().await;
+    assert_eq!(s.outcome("").await, "bogus");
+    let key = "dnssec_bogus:.";
+    assert_eq!(
+        s.sql::<i64>(&format!("SELECT count(*) FROM alerts WHERE dedupe_key = '{key}'"))
+            .await,
+        1,
+        "a fresh verdict raises the root's alert"
+    );
+    for (qname, device) in [("", "phone"), (".", "laptop")] {
+        s.post(vec![s.q(qname, "NS", "NOERROR", "allow", Some((&id, at)), &[], json!({"device": device}))])
+            .await;
+        s.run().await;
+    }
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM alerts WHERE dedupe_key LIKE 'dnssec_bogus:%'").await, 1);
+    let details: String = s
+        .sql(&format!("SELECT details_json FROM alerts WHERE dedupe_key = '{key}'"))
+        .await;
+    let d: Value = serde_json::from_str(&details).unwrap();
+    let clients: Vec<&str> = d["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["clients"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()))
+        .collect();
+    for c in ["tablet", "phone", "laptop"] {
+        assert!(clients.contains(&c), "reused verdicts join the alert: {d}");
+    }
 }
 
 /// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge

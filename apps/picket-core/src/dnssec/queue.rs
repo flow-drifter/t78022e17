@@ -7,7 +7,10 @@
 //!   record whose check already has a result takes it at once; one whose check is queued joins
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
-//!   An Indeterminate fallback or SERVFAIL result isn't reused: the next record checks again.
+//!   An Indeterminate fallback or SERVFAIL result isn't reused: the next record checks again. A
+//!   fallback record that joins a SERVFAIL item makes it a fallback item (retried), and the
+//!   negative cross-check candidates among the records are gathered apart
+//!   ([`Context::negative`]).
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
 
 use std::collections::BTreeMap;
@@ -168,6 +171,12 @@ pub struct Context {
     /// Who answered them (the negative cross-check carries it over, [`super::crosscheck`]).
     #[serde(default)]
     pub answered: Answered,
+    /// The records that are negative cross-check candidates, gathered apart (issue #138): a
+    /// fallback or SERVFAIL item is shared by every rcode of its (qname, qtype), and an Insecure
+    /// result is cross-checked for these records only, with their own edges, clients, groups
+    /// and answering upstreams. Its `rcode` and `nodata` are the first such record's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<Box<Context>>,
 }
 
 fn push_named(v: &mut Vec<String>, s: &str) {
@@ -177,13 +186,19 @@ fn push_named(v: &mut Vec<String>, s: &str) {
 }
 
 impl Context {
-    /// Takes a joining record's rcode when it makes the item a negative cross-check candidate and
-    /// the item isn't one yet (issue #138): a fallback item first admitted for a NOERROR answer
-    /// still owes the check to a SERVFAIL or NXDOMAIN record that joins it.
-    pub fn negative(&mut self, rcode: &str, qtype: &str, nodata: bool) {
-        if !negative_candidate(&self.rcode, qtype, self.nodata) && negative_candidate(rcode, qtype, nodata) {
-            self.rcode = rcode.to_string();
-            self.nodata = nodata;
+    /// Adds one admitted record: to the item, and to its negative candidates when it is one.
+    fn admit(&mut self, a: &Admit<'_>) {
+        self.join(&a.rec, a.ts_ms);
+        if negative_candidate(a.rcode, a.qtype, a.nodata) {
+            self.negative
+                .get_or_insert_with(|| {
+                    Box::new(Context {
+                        rcode: a.rcode.to_string(),
+                        nodata: a.nodata,
+                        ..Context::default()
+                    })
+                })
+                .join(&a.rec, a.ts_ms);
         }
     }
 
@@ -325,7 +340,7 @@ pub fn admit_in(
     dedupe_from: Option<&str>,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
-    let queued: Option<(i64, Option<String>)> = match a.kind {
+    let queued: Option<(i64, Option<String>, String)> = match a.kind {
         Kind::Answer => {
             let known: Option<(i64, String)> = tx
                 .query_row(
@@ -340,18 +355,18 @@ pub fn admit_in(
                 return Ok(Admitted::Known(o, false, id));
             }
             tx.query_row(
-                "SELECT id, context_json FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
+                "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
                 params![a.answer_id, a.received_at],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
         }
         Kind::Fallback | Kind::Servfail => {
             let q = tx
                 .query_row(
-                    "SELECT id, context_json FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
+                    "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
                     params![a.qname, a.qtype],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
             if q.is_none()
@@ -377,13 +392,18 @@ pub fn admit_in(
             q
         }
     };
-    if let Some((id, ctx)) = queued {
+    if let Some((id, ctx, kind)) = queued {
         let mut c = Context::parse(ctx.as_deref());
-        c.join(&a.rec, a.ts_ms);
-        c.negative(a.rcode, a.qtype, a.nodata);
+        c.admit(a);
+        // A fallback record keeps its retries when it joins a SERVFAIL item (never retried): the
+        // item becomes a fallback item, read again when its check ends ([`kind_in`]).
+        let kind = match (Kind::parse(&kind), a.kind) {
+            (Kind::Servfail, Kind::Fallback) => Kind::Fallback,
+            (k, _) => k,
+        };
         tx.execute(
-            "UPDATE dnssec_queue SET context_json = ?2 WHERE id = ?1",
-            params![id, c.json()],
+            "UPDATE dnssec_queue SET context_json = ?2, kind = ?3 WHERE id = ?1",
+            params![id, c.json(), kind.as_str()],
         )?;
         return Ok(Admitted::Joined);
     }
@@ -395,7 +415,7 @@ pub fn admit_in(
         nodata: a.nodata,
         ..Context::default()
     };
-    c.join(&a.rec, a.ts_ms);
+    c.admit(a);
     tx.execute(
         "INSERT INTO dnssec_queue(answer_id, received_at, wire, qname, qtype, first_seen, attempts, next_at, context_json, kind, edge_id, stamped)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?6, ?7, ?8, ?9, ?10)",
@@ -457,6 +477,17 @@ pub fn take_old_in(tx: &Transaction<'_>, cutoff: &str, limit: usize) -> rusqlite
         tx.execute("DELETE FROM dnssec_queue WHERE id = ?1", [it.id])?;
     }
     Ok(items)
+}
+
+/// Re-reads an item's kind (a fallback record that joined while it was checked makes a SERVFAIL
+/// item a fallback item); `None` when the item is no longer queued.
+pub fn kind_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Kind>> {
+    Ok(tx
+        .query_row("SELECT kind FROM dnssec_queue WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .map(|k| Kind::parse(&k)))
 }
 
 /// Re-reads an item's context (records may have joined while it was checked).

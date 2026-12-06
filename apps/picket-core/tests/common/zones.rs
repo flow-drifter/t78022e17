@@ -20,8 +20,9 @@ use hickory_proto::dnssec::crypto::Ed25519SigningKey;
 use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, RRSIG, SigInput};
 use hickory_proto::dnssec::{Algorithm, DigestType, PublicKey, PublicKeyBuf, SigningKey, TBS, TrustAnchors};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, CNAME, NS, SOA};
+use hickory_proto::rr::rdata::{A, CNAME, MX, NS, NULL, SOA};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
+use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
 use jiff::Timestamp;
 use picket_core::dnssec::validator::{ChainResolver, ResolveError};
 
@@ -99,6 +100,34 @@ fn rec(n: &Name, data: RData) -> Record {
     Record::from_rdata(n.clone(), TTL, data)
 }
 
+/// A DNAME record's data (hickory reads DNAME as an unknown type; RFC 6672 §2.5: the target is
+/// never compressed).
+pub fn dname(target: &Name) -> RData {
+    RData::Unknown {
+        code: RecordType::DNAME,
+        rdata: NULL::with(target.to_bytes().unwrap()),
+    }
+}
+
+fn dname_target(r: &Record) -> Option<Name> {
+    match &r.data {
+        RData::Unknown { code, rdata } if *code == RecordType::DNAME => {
+            let mut n = Name::from_bytes(&rdata.anything).ok()?;
+            n.set_fqdn(true);
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
+/// Data of an unknown type `code`.
+fn unknown(code: u16) -> RData {
+    RData::Unknown {
+        code: RecordType::from(code),
+        rdata: NULL::with(vec![1, 2, 3]),
+    }
+}
+
 impl World {
     /// The standard world:
     /// - `test.` signed (DS in the root): `www.test.` A 192.0.2.1, `mail.test.` A 192.0.2.3;
@@ -107,9 +136,16 @@ impl World {
     /// - `nokey.test.` whose DS names a key its DNSKEY RRset doesn't hold;
     /// - `past.test.` whose data signatures expired an hour ago (its keys are signed now);
     /// - `nozone.test.` signed by a key without the Zone Key bit;
-    /// - aliases in `test.`: `alias-nx.test.` CNAME `gone.test.` (no such name),
-    ///   `alias-www.test.` CNAME `www.test.`, and `alias-unsigned.test.` CNAME
-    ///   `gone.unsigned.test.` (no such name in the unsigned zone).
+    /// - aliases (issue #138), where `gone.*` names don't exist: in `test.`, `alias-nx` CNAME
+    ///   `gone.test.`, `alias-www` CNAME `www.test.`, `alias-unsigned` CNAME
+    ///   `gone.unsigned.test.`, `alias-other` CNAME `gone.other.test.`, `hop1` CNAME
+    ///   `hop2.other.test.` (which is CNAME `alias-nx.test.`), `*.wild` CNAME `gone.test.`,
+    ///   `dn` DNAME `other.test.`, `alias-bits` CNAME `bits.test.`, `alias-ent` CNAME
+    ///   `ent.test.` (an empty non-terminal: `x.ent.test.` A); in `other.test.` (signed),
+    ///   `www` A and `alias` CNAME `gone.test.`; in `past.test.`, `alias` CNAME
+    ///   `gone.past.test.`;
+    /// - `bits.test.`: A, MX, TYPE1234 and TYPE65280, so its NSEC bitmap spans windows 0, 4
+    ///   and 255.
     pub fn standard() -> Arc<World> {
         let t = now();
         let good = (t - 86_400, t + 30 * 86_400);
@@ -140,6 +176,20 @@ impl World {
                     &name("alias-unsigned.test."),
                     RData::CNAME(CNAME(name("gone.unsigned.test."))),
                 ),
+                rec(
+                    &name("alias-other.test."),
+                    RData::CNAME(CNAME(name("gone.other.test."))),
+                ),
+                rec(&name("hop1.test."), RData::CNAME(CNAME(name("hop2.other.test.")))),
+                rec(&name("*.wild.test."), RData::CNAME(CNAME(name("gone.test.")))),
+                rec(&name("dn.test."), dname(&name("other.test."))),
+                rec(&name("bits.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 9)))),
+                rec(&name("bits.test."), RData::MX(MX::new(10, name("mail.test.")))),
+                rec(&name("bits.test."), unknown(1234)),
+                rec(&name("bits.test."), unknown(65280)),
+                rec(&name("alias-bits.test."), RData::CNAME(CNAME(name("bits.test.")))),
+                rec(&name("x.ent.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 10)))),
+                rec(&name("alias-ent.test."), RData::CNAME(CNAME(name("ent.test.")))),
             ],
         };
         zones.push(test);
@@ -189,10 +239,32 @@ impl World {
             ds_key: None,
             window: good,
             data_window: Some((t - 10 * 86_400, t - 3600)),
-            records: vec![rec(
-                &name("www.past.test."),
-                RData::A(A(Ipv4Addr::new(192, 0, 2, 6))),
-            )],
+            records: vec![
+                rec(&name("www.past.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 6)))),
+                rec(
+                    &name("alias.past.test."),
+                    RData::CNAME(CNAME(name("gone.past.test."))),
+                ),
+            ],
+        });
+        zones.push(Zone {
+            apex: name("other.test."),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: good,
+            data_window: None,
+            records: vec![
+                rec(&name("www.other.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 8)))),
+                rec(
+                    &name("alias.other.test."),
+                    RData::CNAME(CNAME(name("gone.test."))),
+                ),
+                rec(
+                    &name("hop2.other.test."),
+                    RData::CNAME(CNAME(name("alias-nx.test."))),
+                ),
+            ],
         });
         zones.push(Zone {
             apex: name("nozone.test."),
@@ -408,30 +480,84 @@ impl World {
             m.answers = ans;
             return m;
         }
-        let alias = if qtype == RecordType::CNAME || hops == 0 {
-            vec![]
-        } else {
+        let follow = qtype != RecordType::CNAME && hops > 0;
+        let alias = if follow {
             Self::rrset(z, &all, qname, RecordType::CNAME)
+        } else {
+            vec![]
         };
         if let Some(target) = alias.iter().find_map(|r| match &r.data {
             RData::CNAME(c) => Some(c.0.clone()),
             _ => None,
         }) {
-            let t = self.answer_message_at(&target, qtype, hops - 1);
-            m.answers = alias;
-            m.answers.extend(t.answers);
-            m.authorities = t.authorities;
-            m.metadata.response_code = t.metadata.response_code;
-            return m;
+            return self.chained(m, alias, vec![], &target, qtype, hops);
+        }
+        // The name, or an empty non-terminal above names that exist.
+        let exists = all.iter().any(|r| qname.zone_of(&r.name));
+        if follow && !exists {
+            // A DNAME above the name (RFC 6672): its signed RRset and the unsigned CNAME
+            // synthesised from it.
+            if let Some((owner, target)) = all
+                .iter()
+                .filter(|r| r.name != *qname && r.name.zone_of(qname))
+                .filter_map(|r| Some((r.name.clone(), dname_target(r)?)))
+                .max_by_key(|(o, _)| o.num_labels())
+            {
+                let keep = qname.iter().count() - owner.iter().count();
+                let mut to = Name::from_labels(qname.iter().take(keep))
+                    .unwrap()
+                    .append_domain(&target)
+                    .unwrap();
+                to.set_fqdn(true);
+                let mut answers = Self::rrset(z, &all, &owner, RecordType::DNAME);
+                answers.push(rec(qname, RData::CNAME(CNAME(to.clone()))));
+                return self.chained(m, answers, vec![], &to, qtype, hops);
+            }
+            // A wildcard at the closest encloser (RFC 4592), expanded with its signature (whose
+            // labels field names the wildcard) and the NSEC proving no closer name exists.
+            if let Some(wild) = self.wildcard_for(z, &all, qname) {
+                let expand = |t: RecordType| {
+                    Self::rrset(z, &all, &wild, t)
+                        .into_iter()
+                        .map(|mut r| {
+                            r.name = qname.clone();
+                            r
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let chain = Self::nsec_chain(z, &all);
+                let proof = Self::covering(&chain, qname)
+                    .map(|(o, next, types)| Self::nsec_rrset(z, &o, &next, &types))
+                    .unwrap_or_default();
+                let data = expand(qtype);
+                if !data.is_empty() {
+                    m.answers = data;
+                    m.authorities = proof;
+                    return m;
+                }
+                let alias = expand(RecordType::CNAME);
+                if let Some(target) = alias.iter().find_map(|r| match &r.data {
+                    RData::CNAME(c) => Some(c.0.clone()),
+                    _ => None,
+                }) {
+                    return self.chained(m, alias, proof, &target, qtype, hops);
+                }
+            }
         }
         // Negative: the SOA, and for a signed zone the NSEC proof.
         m.authorities = Self::rrset(z, &all, &z.apex, RecordType::SOA);
-        let exists = all.iter().any(|r| r.name == *qname);
         if z.key.is_some() {
             let chain = Self::nsec_chain(z, &all);
             if exists {
-                if let Some((next, types)) = chain.get(qname) {
-                    m.authorities.extend(Self::nsec_rrset(z, qname, next, types));
+                // The name's own NSEC, or for an empty non-terminal the NSEC whose next name
+                // lies below it.
+                match chain.get(qname) {
+                    Some((next, types)) => m.authorities.extend(Self::nsec_rrset(z, qname, next, types)),
+                    None => {
+                        if let Some((o, next, types)) = Self::covering(&chain, qname) {
+                            m.authorities.extend(Self::nsec_rrset(z, &o, &next, &types));
+                        }
+                    }
                 }
             } else {
                 let mut proofs: Vec<(Name, Name, Vec<RecordType>)> = Vec::new();
@@ -453,6 +579,46 @@ impl World {
             m.metadata.response_code = ResponseCode::NXDomain;
         }
         m
+    }
+
+    /// `m` answered with `answers` (an alias), then the answer for `target`: its records, or its
+    /// rcode and authority section after `proof` (a wildcard's NSEC).
+    fn chained(
+        &self,
+        mut m: Message,
+        answers: Vec<Record>,
+        proof: Vec<Record>,
+        target: &Name,
+        qtype: RecordType,
+        hops: u8,
+    ) -> Message {
+        let t = self.answer_message_at(target, qtype, hops - 1);
+        m.answers = answers;
+        m.answers.extend(t.answers);
+        m.authorities = proof;
+        for r in t.authorities {
+            if !m.authorities.contains(&r) {
+                m.authorities.push(r);
+            }
+        }
+        m.metadata.response_code = t.metadata.response_code;
+        m
+    }
+
+    /// The wildcard that synthesises `qname` (RFC 4592 §3.3.1): `*.` the closest encloser,
+    /// when it exists.
+    fn wildcard_for(&self, z: &Zone, all: &[Record], qname: &Name) -> Option<Name> {
+        let mut encloser = qname.base_name();
+        loop {
+            if encloser == z.apex || all.iter().any(|r| encloser.zone_of(&r.name)) {
+                let wild = encloser.prepend_label("*").ok()?;
+                return all.iter().any(|r| r.name == wild).then_some(wild);
+            }
+            if !z.apex.zone_of(&encloser) || encloser.is_root() {
+                return None;
+            }
+            encloser = encloser.base_name();
+        }
     }
 
     pub fn answer(&self, qname: &Name, qtype: RecordType) -> Vec<u8> {

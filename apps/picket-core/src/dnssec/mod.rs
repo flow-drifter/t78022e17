@@ -976,6 +976,16 @@ fn apply_one(
     v: &Verdict,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
+    // The item as it stands now: a fallback record that joined while it was checked makes a
+    // SERVFAIL item a fallback item, which is retried ([`queue::kind_in`]).
+    let current;
+    let it = match queue::kind_in(tx, it.id)? {
+        Some(kind) if kind != it.kind => {
+            current = Item { kind, ..it.clone() };
+            &current
+        }
+        _ => it,
+    };
     let fallback = it.kind != Kind::Answer;
     if fallback && !v.unreachable {
         acc.counts.push((
@@ -1079,14 +1089,15 @@ fn store_result(
         }
     }
     // The negative cross-check takes Insecure answers that look like an upstream blocking the
-    // name (core.md §8).
+    // name (core.md §8): the item's negative candidates only, with their own edges, clients,
+    // groups and answering upstreams ([`Context::negative`]).
     if outcome == Outcome::Insecure
         && cx.cc.enabled
         && cx.cc.negative
         && cx.cc.group.is_some()
-        && candidate::negative_candidate(&ctx.rcode, &it.qtype, ctx.nodata)
+        && let Some(neg) = ctx.negative.as_deref()
     {
-        let res = crosscheck::admit_negative_in(tx, it, &ctx, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
+        let res = crosscheck::admit_negative_in(tx, it, neg, &cx.now_s, cx.cc_from, &mut acc.cc_sizes)?;
         if res == crosscheck::Admitted::Dropped {
             acc.counts.push(crosscheck::count("negative", "dropped"));
             acc.counts
@@ -1100,14 +1111,16 @@ fn store_result(
 }
 
 /// The zone a Bogus verdict keys on: the broken zone, else the name (core.md §8).
-fn bogus_zone(it: &Item, v: &Verdict) -> String {
-    v.zone
-        .clone()
-        .unwrap_or_else(|| it.qname.trim_end_matches('.').to_ascii_lowercase())
+fn bogus_zone(qname: &str, zone: Option<&str>) -> String {
+    let name = zone.filter(|z| !z.is_empty()).unwrap_or(qname);
+    match name {
+        "" | "." => ".".into(),
+        _ => name.trim_end_matches('.').to_ascii_lowercase(),
+    }
 }
 
 fn bogus_key(it: &Item, v: &Verdict) -> Option<String> {
-    let z = bogus_zone(it, v);
+    let z = bogus_zone(&it.qname, v.zone.as_deref());
     (!z.is_empty()).then(|| format!("dnssec_bogus:{z}"))
 }
 
@@ -1232,12 +1245,7 @@ fn join_bogus_in(
     let Some(detail) = queue::result_detail_in(tx, result_id)? else {
         return Ok(None);
     };
-    let zone = detail
-        .get("zone")
-        .and_then(Value::as_str)
-        .filter(|z| !z.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| qname.trim_end_matches('.').to_ascii_lowercase());
+    let zone = bogus_zone(qname, detail.get("zone").and_then(Value::as_str));
     if zone.is_empty() {
         return Ok(None);
     }
@@ -1329,7 +1337,7 @@ fn raise_bogus_in(
         return Ok(None);
     }
     let b = Bogus {
-        zone: bogus_zone(it, v),
+        zone: bogus_zone(&it.qname, v.zone.as_deref()),
         ede: v.ede,
         proof: v.proof.clone(),
         kind: it.kind,
@@ -1585,6 +1593,17 @@ pub async fn results_by_outcome(state: &AppState) -> anyhow::Result<BTreeMap<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_alerts_share_a_zone_across_log_spellings() {
+        for qname in ["", "."] {
+            for zone in [None, Some(""), Some(".")] {
+                assert_eq!(bogus_zone(qname, zone), ".");
+            }
+        }
+        assert_eq!(bogus_zone("HOST.Example.", None), "host.example");
+        assert_eq!(bogus_zone("HOST.Example.", Some(".")), ".");
+    }
 
     #[test]
     fn backoff_doubles_to_thirty_minutes() {
