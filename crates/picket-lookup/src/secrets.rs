@@ -373,16 +373,13 @@ impl Needle {
     /// `text` with each occurrence replaced; `None` when there is none.
     fn replace(&self, text: &str) -> Option<String> {
         let needle = self.text.as_str();
-        if !text.contains(needle) {
+        if needle.is_empty() || !text.contains(needle) {
             return None;
         }
         if !self.whole_token {
             return Some(text.replace(needle, &self.reference));
         }
         let bytes = text.as_bytes();
-        let mut out = String::with_capacity(text.len());
-        let mut done = 0;
-        let mut found = false;
         // A side the needle itself ends in a delimiter needs no boundary there ("abc123/" in
         // ".../abc123/example.com"); a needle of delimiters alone needs both, or "/" would match
         // every slash.
@@ -390,22 +387,38 @@ impl Needle {
         let delimiters_only = !nb.iter().copied().any(token_byte);
         let check_before = delimiters_only || nb.first().copied().is_some_and(token_byte);
         let check_after = delimiters_only || nb.last().copied().is_some_and(token_byte);
-        for (i, _) in text.match_indices(needle) {
+        // Every occurrence is a candidate, overlapping ones included: one refused for its
+        // boundary must not hide one that starts inside it ("abc/abc" in "xabc/abc/abc").
+        // Accepted spans that overlap are masked as one.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0;
+        while let Some(off) = text.get(from..).and_then(|t| t.find(needle)) {
+            let i = from + off;
             let end = i + needle.len();
             let before = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
             let after = bytes.get(end).copied();
-            if (check_before && before.is_some_and(token_byte))
-                || (check_after && after.is_some_and(token_byte))
+            if !((check_before && before.is_some_and(token_byte))
+                || (check_after && after.is_some_and(token_byte)))
             {
-                continue;
+                match spans.last_mut() {
+                    Some(last) if i < last.1 => last.1 = last.1.max(end),
+                    _ => spans.push((i, end)),
+                }
             }
+            from = i + text
+                .get(i..)
+                .and_then(|t| t.chars().next())
+                .map_or(1, char::len_utf8);
+        }
+        if spans.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut done = 0;
+        for (i, end) in spans {
             out.push_str(text.get(done..i).unwrap_or(""));
             out.push_str(&self.reference);
             done = end;
-            found = true;
-        }
-        if !found {
-            return None;
         }
         out.push_str(text.get(done..).unwrap_or(""));
         Some(out)
@@ -572,6 +585,18 @@ mod tests {
             red.redact("https://api.example/v1/xabc123/"),
             "https://api.example/v1/xabc123/"
         );
+    }
+
+    /// Whole-token matching checks every occurrence, overlapping ones too: one refused for its
+    /// boundary doesn't hide a valid one starting inside it. "abc/\tabc" serialises in a URL path
+    /// as "abc/abc"; in ".../xabc/abc/abc" the first occurrence follows a word and the second
+    /// stands alone.
+    #[test]
+    fn a_short_form_is_masked_where_an_overlapping_occurrence_was_refused() {
+        let red = redactor("abc/\tabc");
+        let out = red.redact("https://x/xabc/abc/abc");
+        assert!(!out.contains("abc/abc"), "{out}");
+        assert_eq!(out, "https://x/xabc/${secret:k}");
     }
 
     /// A form two values share is matched within words if either value is long enough: a short
