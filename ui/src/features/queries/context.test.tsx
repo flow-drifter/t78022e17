@@ -550,6 +550,7 @@ describe("the record's page", () => {
       `No profile by source range (no client entry that names it gives it a profile, and no default profile is set), unless the device's MAC (not held by the record) is now listed on another client entry such as other-tablet (profile ${record.profile}).`,
     );
     expect(now2).not.toHaveTextContent("No profile: the edge refuses queries from this source.");
+    expect(why2).not.toHaveTextContent("This differs from the profile applied then.");
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

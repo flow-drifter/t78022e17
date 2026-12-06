@@ -230,7 +230,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
           ))}
         </ul>
       )}
-      {ready && !same && !now?.dependsOnMac && (
+      {ready && !same && !now?.dependsOnMac && !now?.possibleMacOverride && (
         <Explain className="mt-3">
           This differs from the profile applied then. That does not have to be a change: the client list, a profile&apos;s admitted sources or the default profile may have been edited since, and the record does not hold the device&apos;s MAC, so an
           entry that lists MACs is found by the name the edge logged{encrypted ? "; and a device that asks over DoH or DoT can reach a profile's own address, whatever the client list says" : ""}. The device&apos;s page under{" "}
