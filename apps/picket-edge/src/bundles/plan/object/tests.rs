@@ -312,13 +312,14 @@ fn rule_6_from_head_fields_alone() {
     let mut c = crate::bundles::counts::Counts::default();
     c.planned(&p);
     assert_eq!(c.taints.get("pattern_budget"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.len(), 1, "{c:?}");
 }
 
 /// Rules 5 and 7 from head fields, counted as an attempt counts them (#153 §7 item 7). `feed`
 /// drops an exception (an allow change) and `safe` answers, so the answer rule taints `home`,
 /// which stages `feed`. `work` lists `feed` too, so the closure taints it, and it stages its own
-/// changing bundle, `extra`; `still` doesn't change and doesn't stage. `home` isn't tainted back
-/// through `feed`: `work` staged it only because `feed` tainted `work`.
+/// changing bundle, `extra`; `still` doesn't change and doesn't stage. `work` was tainted only
+/// through `feed`, so it doesn't stage `feed` back, and `home` isn't tainted through it in turn.
 #[test]
 fn the_answer_rule_and_the_closure_from_heads() {
     let mut w = World::default();
@@ -378,6 +379,7 @@ fn the_answer_rule_and_the_closure_from_heads() {
     c.planned(&p);
     assert_eq!(c.taints.get("answer_rule"), Some(&1), "{c:?}");
     assert_eq!(c.taints.get("closure"), Some(&1), "{c:?}");
+    assert_eq!(c.taints.len(), 2, "{c:?}");
 }
 
 /// Placement purity (§3.2): a target shard map the parts can't reach stages the bundle.

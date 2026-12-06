@@ -359,14 +359,16 @@ them isn't needed:
 - the planner's tests (`apps/picket-edge/src/bundles/plan/object/tests.rs`) plan the
   `answer_rule`, `pattern_budget` and `closure` taints from heads and count them as an attempt
   does. Writing them turned up a double count: a profile the closure tainted staged the bundle
-  back, which tainted the profile that staged it with `closure` too. The planner no longer does;
+  back, which tainted the profile that staged it with `closure` too. A profile tainted through one
+  bundle alone no longer does; #114 has the general case (several shared bundles, a cycle through
+  a third profile, the provider-unit path);
 - a unit test (`apps/picket-edge/src/bundles/counts.rs`) counts every taint and unstaged reason
   under its own key, as `picket-edge status` prints them.
 
-Both boots are scripts that set off one taint of each kind they show, so the counts say the plumbing works, not which taints a real fleet hits. §9 item
-3's question — which to narrow — would need deployed edges, and Picket won't have any, so it is
-closed. (The script's step meant for `answer_rule` lands as `bundle_class`: an answer rule needs an
-allow change beside it.)
+Both boots are scripts that set off one taint of each kind they show, so the counts say the plumbing
+works, not which taints a real fleet hits. §9 item 3's question — which to narrow — would need
+deployed edges, and Picket won't have any, so it is closed. (The script's step meant for
+`answer_rule` lands as `bundle_class`: an answer rule needs an allow change beside it.)
 
 ## What would settle the rest
 
