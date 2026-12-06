@@ -519,8 +519,16 @@ impl Flight {
 /// The owner of an address whose records disagree, with no departure to settle them (past the
 /// bound of [`Neighbours::departed`]): the last sighting names one device and the watch's record
 /// another, in an order nothing tells. No device has it (it is the broadcast address), so the
-/// address is every device's to be refused until the table shows it again.
+/// address is every device's to be refused until the table shows it again. A dispute is no
+/// proof of a move, though: a stored allow keeps listing such an address, and its entry stays
+/// ([`FwClient::revoke_moved`], [`is_disputed`]).
 const DISPUTED: Mac = [0xff; 6];
+
+/// Whether an owner the firewall gives for an address ([`FwClient::owner_mac`],
+/// [`FwClient::owner_mac_in`]) is [`DISPUTED`] rather than a device.
+pub(crate) fn is_disputed(mac: &Mac) -> bool {
+    *mac == DISPUTED
+}
 
 /// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
 const SIGHTING_ROOM: usize = 256;
@@ -2236,9 +2244,10 @@ impl FwClient {
     }
 
     /// Ends `device`'s IP allow on those of `keys` whose address another device owns now
-    /// ([`Self::holds`]), checked under the shadow lock with the write, as a move's cleanup
-    /// checks, and returns them: a key whose address is `device`'s again is left as it is. For a
-    /// caller that picked `keys` from a snapshot of the neighbour table, which can be older.
+    /// ([`Self::owner_mac`]), checked under the shadow lock with the write, as a move's cleanup
+    /// checks, and returns them: a key whose address is `device`'s again is left as it is, and
+    /// so is one whose address is [`DISPUTED`] (no proof of a move). For a caller that picked
+    /// `keys` from a snapshot of the neighbour table, which can be older.
     pub fn revoke_moved(&self, device: &str, keys: &[FwKey]) -> Vec<FwKey> {
         let owner = owner_of(device);
         let mut out = Outbox::new(self);
@@ -2246,7 +2255,12 @@ impl FwClient {
             let mut sh = self.shadow();
             let moved: Vec<FwKey> = keys
                 .iter()
-                .filter(|k| k.src.is_some_and(|ip| !self.holds(owner, &ip)))
+                .filter(|k| {
+                    k.src.is_some_and(|ip| {
+                        self.owner_mac(&ip)
+                            .is_some_and(|mac| !is_disputed(&mac) && owner_of_mac(&mac) != owner)
+                    })
+                })
                 .copied()
                 .collect();
             self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
@@ -5755,6 +5769,39 @@ mod tests {
                 "{who} granted a disputed address"
             );
         }
+    }
+
+    /// A disputed address is no proof of a move: a stored allow's revoke of moved addresses
+    /// leaves its entry and reports it as not moved, while new grants there are still refused.
+    #[tokio::test]
+    async fn a_disputed_address_is_not_taken_as_moved() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+        // x is a's when its allow is granted; the watch's record still says b.
+        c.neighbours.replace(&[(x, a)]);
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c.grant_allow(&a_text, &[x], dst, 600).await.unwrap();
+        c.neighbours.replace(&[]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert!(c.owner_mac(&x).is_some_and(|m| is_disputed(&m)));
+        assert!(c.revoke_moved(&a_text, &keys).is_empty());
+        assert!(c.holds_allow(&a_text, &keys[0]), "a's entry stays");
+        assert!(c.grant_allow(&a_text, &[x], dst, 900).await.is_err());
     }
 
     /// A neighbour event handled after its address has aged out of the table doesn't record its

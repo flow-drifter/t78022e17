@@ -1625,8 +1625,9 @@ fn revoke_each(edge: &Edge, keys: &[(String, FwKey)]) {
 
 /// Whether the address `x` (text) belongs to the device `m`, or to no device known: an IP allow
 /// keeps listing it (an address that aged out of the neighbour table with no move seen stays
-/// listed). One another device holds, in the table or as the owner the firewall last saw for it
-/// once it aged out, is that device's (edge-firewall.md §1).
+/// listed, as does one whose records disagree: a dispute is no proof of a move). One another
+/// device holds, in the table or as the owner the firewall last saw for it once it aged out, is
+/// that device's (edge-firewall.md §1).
 fn owned_by_or_unknown(edge: &Edge, x: &str, m: &crate::neighbours::Mac) -> bool {
     owned_by_or_unknown_in(edge, &edge.neighbours.snapshot(), x, m)
 }
@@ -1641,7 +1642,7 @@ fn owned_by_or_unknown_in(
     x.parse::<IpAddr>()
         .ok()
         .and_then(|ip| edge.fw.owner_mac_in(map, &ip))
-        .is_none_or(|o| o == *m)
+        .is_none_or(|o| o == *m || crate::firewall::is_disputed(&o))
 }
 
 /// Takes an address that moved to another device after the ownership filter ran, but before the
