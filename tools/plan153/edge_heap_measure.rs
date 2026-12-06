@@ -1017,6 +1017,27 @@ impl ChildGuard {
         }
     }
 
+    /// Waits up to `timeout` for the child to exit cleanly, retaining ownership of `self.child`
+    /// on timeout or polling error so `Drop` / [`Self::reap`] still kills and reaps the child.
+    fn wait_exit_bounded(&mut self, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if self.child.is_none() {
+                        return Err("child already reaped".into());
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("timed out after {timeout:?} waiting for child exit"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("poll child exit: {e}")),
+            }
+        }
+    }
+
     fn reap(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
@@ -1048,6 +1069,93 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.reap();
     }
+}
+
+const EXACT_HEAP_TEST_CHILD_ENV: &str = "PLAN153_EXACT_HEAP_TEST_CHILD";
+
+/// Isolates an exact-byte `#[global_allocator] static GLOBAL: PeakAlloc` control test inside a
+/// single-test child process so concurrent libtest execution (`RUST_TEST_THREADS=1/2/4` or
+/// default parallel `cargo test`) never contaminates global heap deltas while preserving exact
+/// byte assertions unchanged.
+///
+/// Returns `false` inside the isolated single-test child (`PLAN153_EXACT_HEAP_TEST_CHILD=1`) so
+/// the caller executes its test body directly with zero sibling libtest threads.
+fn run_in_isolated_single_test_process(test_name: &str, timeout: Duration) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if std::env::var_os(EXACT_HEAP_TEST_CHILD_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return false;
+    }
+
+    let exe = std::env::current_exe()
+        .expect("resolve current_exe for isolated exact heap control test");
+    let mut out_file = tempfile::tempfile()
+        .expect("create stdout capture file for isolated exact heap control test");
+    let mut err_file = tempfile::tempfile()
+        .expect("create stderr capture file for isolated exact heap control test");
+    let out_stdio = std::process::Stdio::from(
+        out_file
+            .try_clone()
+            .expect("clone stdout capture file for isolated exact heap control test"),
+    );
+    let err_stdio = std::process::Stdio::from(
+        err_file
+            .try_clone()
+            .expect("clone stderr capture file for isolated exact heap control test"),
+    );
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(EXACT_HEAP_TEST_CHILD_ENV, "1")
+        .env("RUST_TEST_THREADS", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(out_stdio)
+        .stderr(err_stdio);
+
+    let mut guard = ChildGuard::new(
+        cmd.spawn()
+            .unwrap_or_else(|e| panic!("spawn isolated child for {test_name}: {e}")),
+        Duration::from_millis(50),
+    );
+
+    let wait_res = guard.wait_exit_bounded(timeout);
+    if wait_res.is_err() {
+        guard.reap();
+    }
+
+    let read_capture = |f: &mut std::fs::File| -> String {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort read of isolated child capture file"
+        )]
+        let _ = f.seek(SeekFrom::Start(0));
+        let mut s = String::new();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort read of isolated child capture file"
+        )]
+        let _ = f.read_to_string(&mut s);
+        s
+    };
+    let stdout = read_capture(&mut out_file);
+    let stderr = read_capture(&mut err_file);
+
+    let status = wait_res.unwrap_or_else(|err| {
+        panic!(
+            "isolated exact heap control test {test_name} did not exit cleanly: {err}\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "isolated exact heap control test {test_name} failed with {status}\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}"
+    );
+    assert!(
+        stdout.contains("running 1 test") && stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "isolated exact heap control test {test_name} did not execute exactly 1 passing test\n--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}"
+    );
+    true
 }
 
 struct IsolatedCtl {
@@ -2815,200 +2923,217 @@ async fn verify_revert_publications() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan() {
-    let lines_v1: Vec<String> = (0..200u32)
-        .map(|i| format!("||reg-old-{i:04}.plan153.example^"))
-        .chain(["@@||allow-v1.plan153.example^".to_owned()])
-        .collect();
-    let lines_v2: Vec<String> = (0..200u32)
-        .map(|i| format!("||reg-new-{i:04}.plan153.example^"))
-        .chain(["@@||allow-v2.plan153.example^".to_owned()])
-        .collect();
-    let refs1: Vec<&str> = lines_v1.iter().map(String::as_str).collect();
-    let refs2: Vec<&str> = lines_v2.iter().map(String::as_str).collect();
-    let b1 = build_sharded("b", &refs1, None, 64);
-    let (h2, blobs2, _, _) = incremental(
-        &b1.head,
-        &b1.blobs,
-        &b1.hot_keys,
-        &b1.cold_keys,
-        &refs2,
-        None,
-        1,
-    );
-    let comp = companion_bundle("comp0", 1234, 200);
-
-    let up = FakeUpstream::plain(|m, _| {
-        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
-    })
-    .await;
-    let core = IsolatedMockCore::start();
-    let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("edge.json");
-    let data = tmp.path().join("data");
-    let run = tmp.path().join("run");
-    write_edge_json_for_core(&config, &core, json!({}));
-
-    let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
-    let id2 = publish_isolated(&core, &h2, &blobs2);
-    let cid = publish_isolated(&core, &comp.head, &comp.blobs);
-
-    let make_cfg = |head_id: &str| {
-        json!({
-            "edge": {"id": "e-01", "name": "reg", "platform": "debian"},
-            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-            "default_profile": "default",
-            "profiles": {"default": {"upstream_group": "g", "block": ["b", "comp0"], "block_response": {"type": "nxdomain", "ttl": 10}}},
-            "upstreams": {"up1": plain_upstream(&up, "udp")},
-            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-            "bundles": {"b": head_id, "comp0": cid},
-            "logging": {"spool_after_s": 1},
-            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
-        })
-    };
-
-    let rss = Arc::new(SharedRss::new());
-    let observer = Arc::new(WitnessObserver::new(
-        "b".into(),
-        vec![b"allow-v1".to_vec(), b"plan153".to_vec(), b"example".to_vec()],
-        Arc::clone(&rss),
-    ));
-
-    let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    // Aggressive follower cadence + step_by_step batches directly exercises the #88 race where
-    // background `follow_locations -> refresh_versions` publishes while the observer is armed.
-    t.bundles.follow_every = Duration::from_millis(15);
-    t.bundles.step_by_step = true;
-    t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
-    t.firewall.socket = run.join("no-helper.sock");
-
-    let o1 = core.set_config(&make_cfg(&id1));
-    let running = service::start(
-        Options {
-            config: Some(config),
-            data_dir: Some(data),
-            runtime_dir: run,
-        },
-        t,
-        |_| {},
-    )
-    .await
-    .unwrap();
-
-    assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o1.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
-        "v1 did not load"
-    );
-
-    let prepared = prepare_activation(&core, &make_cfg(&id2));
-    let o2 = prepared.object_id.clone();
-    let sampler = RssSampler::start(Arc::clone(&rss));
-    let start_rss = rss.start_window();
-    let start_heap = GLOBAL.start_window();
-    observer.arm(&o2, true, start_heap, start_rss);
-    // Directly invoke `follow_locations` (which calls `refresh_versions` -> `store_active` ->
-    // `observer.published`) while armed BEFORE `o2` begins: reproduces the #88 background refresh!
-    running.edge.bundles.follow_locations(&running.edge).await;
-    assert_eq!(
-        observer.ignored_while_armed(),
-        1,
-        "background follow_locations refresh_versions before o2 must be ignored"
-    );
-    assert_eq!(observer.captured_len(), 0);
-    prepared.publish_and_notify(&core);
-
-    assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o2.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-                && observer.final_observed()
-        })
-        .await,
-        "v2 did not converge or final callback did not finish"
-    );
-    // Invoke `follow_locations` again after convergence to prove capture already stopped on the
-    // final callback and post-activation refreshes are not counted.
-    running.edge.bundles.follow_locations(&running.edge).await;
-    sampler.finish();
-    let reg_obs = observer.stop_and_take();
-    drop(prepared);
-    let peak_heap = reg_obs
-        .final_peak_heap
-        .expect("final callback must record peak_heap");
-    let peak_rss = reg_obs
-        .final_peak_rss_kib
-        .expect("final callback must record peak_rss");
-    let captured = &reg_obs.snaps;
-    assert!(peak_heap >= start_heap);
-    assert!(peak_rss >= start_rss);
-
-    assert!(
-        running.edge.bundles.last_plan().is_none(),
-        "testkit BundleManager::last_plan must be skipped when WitnessObserver::planned consumes it"
-    );
-    let (plan_obj, planned) = reg_obs
-        .last_plan
-        .as_ref()
-        .expect("observer must capture runtime ObjectPlan");
-    assert_eq!(plan_obj, &o2);
-    let executed = running.edge.bundles.executed();
-    assert_eq!(executed.object, o2);
-    assert_eq!(executed.ran, executed.approved);
-    assert!(executed.divergences.is_empty());
-    assert!(planned.batches.len() >= 2, "step_by_step must yield >= 2 batches");
-    assert_eq!(
-        captured.len(),
-        planned.batches.len(),
-        "background refresh_versions must not inflate publication count"
-    );
-    for (i, snap) in captured.iter().enumerate() {
-        assert_eq!(snap.pub_index, i);
-        assert!(snap.batch_peak_heap_bytes >= snap.batch_min_heap_bytes);
-        assert!(snap.batch_peak_rss_kib >= snap.batch_min_rss_kib);
+#[test]
+fn regression_observer_filters_background_refreshes_and_uses_runtime_plan() {
+    if run_in_isolated_single_test_process(
+        "regression_observer_filters_background_refreshes_and_uses_runtime_plan",
+        Duration::from_secs(300),
+    ) {
+        return;
     }
 
-    // Also test the `ran_len <= last_ran_len` filter branch (e.g., revert mode where
-    // `stop_on_target_commit == false` and `follow_locations` fires while `executed.object == o2`).
-    observer.arm(&o2, false, GLOBAL.live_bytes(), proc_rss_kib());
-    // Seed `last_ran_len` equal to `executed.ran.len()` via one synthetic check: calling
-    // `follow_locations` twice while `executed.object == o2` with `ran.len() == N` must count
-    // at most once if unseeded; with `last_ran_len == N` (as after capturing all N batches), it
-    // counts 0 times.
-    {
-        let mut g = observer.capture.lock().unwrap();
-        g.last_ran_len = executed.ran.len();
-    }
-    running.edge.bundles.follow_locations(&running.edge).await;
-    assert_eq!(
-        observer.ignored_while_armed(),
-        1,
-        "post-batch follow_locations with unchanged executed.ran.len() must be ignored"
-    );
-    assert_eq!(observer.captured_len(), 0);
-    let _ = observer.stop_and_take();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let lines_v1: Vec<String> = (0..200u32)
+            .map(|i| format!("||reg-old-{i:04}.plan153.example^"))
+            .chain(["@@||allow-v1.plan153.example^".to_owned()])
+            .collect();
+        let lines_v2: Vec<String> = (0..200u32)
+            .map(|i| format!("||reg-new-{i:04}.plan153.example^"))
+            .chain(["@@||allow-v2.plan153.example^".to_owned()])
+            .collect();
+        let refs1: Vec<&str> = lines_v1.iter().map(String::as_str).collect();
+        let refs2: Vec<&str> = lines_v2.iter().map(String::as_str).collect();
+        let b1 = build_sharded("b", &refs1, None, 64);
+        let (h2, blobs2, _, _) = incremental(
+            &b1.head,
+            &b1.blobs,
+            &b1.hot_keys,
+            &b1.cold_keys,
+            &refs2,
+            None,
+            1,
+        );
+        let comp = companion_bundle("comp0", 1234, 200);
 
-    // Also verify the companion head key is present in isolated MockCore where revert checks look for it.
-    let comp_head_key = format!("bundles/comp0/heads/{cid}.json");
-    assert!(
-        core.has_object(&comp_head_key),
-        "companion head key missing: {comp_head_key}"
-    );
+        let up = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+        })
+        .await;
+        let core = IsolatedMockCore::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("edge.json");
+        let data = tmp.path().join("data");
+        let run = tmp.path().join("run");
+        write_edge_json_for_core(&config, &core, json!({}));
 
-    running.shutdown().await;
+        let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+        let id2 = publish_isolated(&core, &h2, &blobs2);
+        let cid = publish_isolated(&core, &comp.head, &comp.blobs);
+
+        let make_cfg = |head_id: &str| {
+            json!({
+                "edge": {"id": "e-01", "name": "reg", "platform": "debian"},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": ["b", "comp0"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+                "upstreams": {"up1": plain_upstream(&up, "udp")},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "bundles": {"b": head_id, "comp0": cid},
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+            })
+        };
+
+        let rss = Arc::new(SharedRss::new());
+        let observer = Arc::new(WitnessObserver::new(
+            "b".into(),
+            vec![b"allow-v1".to_vec(), b"plan153".to_vec(), b"example".to_vec()],
+            Arc::clone(&rss),
+        ));
+
+        let mut t = Tuning {
+            platform: Some(picket_edge::paths::HostPlatform::Debian),
+            clock: Some(picket_edge::clock::Clock::fixed(true)),
+            update_result: Some(data.join("no-update-result.json")),
+            service: Some(false),
+            firmware_file: data.join("no-such-version-file"),
+            ..Default::default()
+        };
+        // Aggressive follower cadence + step_by_step batches directly exercises the #88 race where
+        // background `follow_locations -> refresh_versions` publishes while the observer is armed.
+        t.bundles.follow_every = Duration::from_millis(15);
+        t.bundles.step_by_step = true;
+        t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
+        t.firewall.socket = run.join("no-helper.sock");
+
+        let o1 = core.set_config(&make_cfg(&id1));
+        let running = service::start(
+            Options {
+                config: Some(config),
+                data_dir: Some(data),
+                runtime_dir: run,
+            },
+            t,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o1.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+            })
+            .await,
+            "v1 did not load"
+        );
+
+        let prepared = prepare_activation(&core, &make_cfg(&id2));
+        let o2 = prepared.object_id.clone();
+        let sampler = RssSampler::start(Arc::clone(&rss));
+        let start_rss = rss.start_window();
+        let start_heap = GLOBAL.start_window();
+        observer.arm(&o2, true, start_heap, start_rss);
+        // Directly invoke `follow_locations` (which calls `refresh_versions` -> `store_active` ->
+        // `observer.published`) while armed BEFORE `o2` begins: reproduces the #88 background refresh!
+        running.edge.bundles.follow_locations(&running.edge).await;
+        assert_eq!(
+            observer.ignored_while_armed(),
+            1,
+            "background follow_locations refresh_versions before o2 must be ignored"
+        );
+        assert_eq!(observer.captured_len(), 0);
+        prepared.publish_and_notify(&core);
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o2.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+                    && observer.final_observed()
+            })
+            .await,
+            "v2 did not converge or final callback did not finish"
+        );
+        // Invoke `follow_locations` again after convergence to prove capture already stopped on the
+        // final callback and post-activation refreshes are not counted.
+        running.edge.bundles.follow_locations(&running.edge).await;
+        sampler.finish();
+        let reg_obs = observer.stop_and_take();
+        drop(prepared);
+        let peak_heap = reg_obs
+            .final_peak_heap
+            .expect("final callback must record peak_heap");
+        let peak_rss = reg_obs
+            .final_peak_rss_kib
+            .expect("final callback must record peak_rss");
+        let captured = &reg_obs.snaps;
+        assert!(peak_heap >= start_heap);
+        assert!(peak_rss >= start_rss);
+
+        assert!(
+            running.edge.bundles.last_plan().is_none(),
+            "testkit BundleManager::last_plan must be skipped when WitnessObserver::planned consumes it"
+        );
+        let (plan_obj, planned) = reg_obs
+            .last_plan
+            .as_ref()
+            .expect("observer must capture runtime ObjectPlan");
+        assert_eq!(plan_obj, &o2);
+        let executed = running.edge.bundles.executed();
+        assert_eq!(executed.object, o2);
+        assert_eq!(executed.ran, executed.approved);
+        assert!(executed.divergences.is_empty());
+        assert!(planned.batches.len() >= 2, "step_by_step must yield >= 2 batches");
+        assert_eq!(
+            captured.len(),
+            planned.batches.len(),
+            "background refresh_versions must not inflate publication count"
+        );
+        for (i, snap) in captured.iter().enumerate() {
+            assert_eq!(snap.pub_index, i);
+            assert!(snap.batch_peak_heap_bytes >= snap.batch_min_heap_bytes);
+            assert!(snap.batch_peak_rss_kib >= snap.batch_min_rss_kib);
+        }
+
+        // Also test the `ran_len <= last_ran_len` filter branch (e.g., revert mode where
+        // `stop_on_target_commit == false` and `follow_locations` fires while `executed.object == o2`).
+        observer.arm(&o2, false, GLOBAL.live_bytes(), proc_rss_kib());
+        // Seed `last_ran_len` equal to `executed.ran.len()` via one synthetic check: calling
+        // `follow_locations` twice while `executed.object == o2` with `ran.len() == N` must count
+        // at most once if unseeded; with `last_ran_len == N` (as after capturing all N batches), it
+        // counts 0 times.
+        {
+            let mut g = observer.capture.lock().unwrap();
+            g.last_ran_len = executed.ran.len();
+        }
+        running.edge.bundles.follow_locations(&running.edge).await;
+        assert_eq!(
+            observer.ignored_while_armed(),
+            1,
+            "post-batch follow_locations with unchanged executed.ran.len() must be ignored"
+        );
+        assert_eq!(observer.captured_len(), 0);
+        let _ = observer.stop_and_take();
+
+        // Also verify the companion head key is present in isolated MockCore where revert checks look for it.
+        let comp_head_key = format!("bundles/comp0/heads/{cid}.json");
+        assert!(
+            core.has_object(&comp_head_key),
+            "companion head key missing: {comp_head_key}"
+        );
+
+        running.shutdown().await;
+        drop(core);
+        drop(up);
+    });
+    rt.shutdown_timeout(Duration::from_secs(5));
 }
 
 #[test]
@@ -3252,6 +3377,13 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
 
 #[test]
 fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
+    if run_in_isolated_single_test_process(
+        "observer_callback_boundary_preserves_retained_64kib_batch_delta",
+        Duration::from_secs(300),
+    ) {
+        return;
+    }
+
     use std::io;
     use std::sync::atomic::AtomicUsize;
 
@@ -3520,7 +3652,10 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     obs_b.arm(&o2, false, start_h_q, start_r_q);
 
     // Let live 500 us `/proc` sampler run concurrently during quiet batch 0.
-    std::thread::sleep(Duration::from_millis(25));
+    let q0_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while proc_reads.load(Ordering::Relaxed) < 5 && std::time::Instant::now() < q0_deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     // Intermediate publication (exercises 68 KiB `executed.ran`, 62 KiB `rss_snap`, 62 KiB
     // `reset_batch`, and `cap.snaps.push` inside the activation window).
     obs_b.published(&edge, &active);
@@ -3528,7 +3663,10 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     // Fire an ignored background refresh (`ran_len <= last_ran_len`) during quiet batch 1.
     obs_b.published(&edge, &active);
     assert_eq!(obs_b.ignored_while_armed(), 1);
-    std::thread::sleep(Duration::from_millis(25));
+    let q1_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while proc_reads.load(Ordering::Relaxed) < 10 && std::time::Instant::now() < q1_deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
 
     // Final commit publication (captures `final_peak_heap = global_peak_bytes` and stops).
     {
@@ -3589,7 +3727,10 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     obs_b.published(&edge, &active);
     let retained_b = vec![0xA5u8; 64 * 1024];
     std::hint::black_box(&retained_b);
-    std::thread::sleep(Duration::from_millis(25));
+    let rb_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while proc_reads.load(Ordering::Relaxed) < 10 && std::time::Instant::now() < rb_deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     {
         let mut g = obs_b.capture.lock().unwrap();
         g.stop_on_target_commit = true;
@@ -3703,6 +3844,13 @@ fn resolve_fail_batch_index_uses_runtime_plan_when_batching_differs() {
 
 #[test]
 fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained_delta() {
+    if run_in_isolated_single_test_process(
+        "actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained_delta",
+        Duration::from_secs(300),
+    ) {
+        return;
+    }
+
     use picket_bundle::page::{PAGE_SIZE, PageReader};
     use picket_edge::bundles::pages::{FilePages, Owner};
     use picket_edge::metrics::Metrics;
@@ -4156,6 +4304,13 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
 
 #[test]
 fn isolated_mock_core_4mib_fetch_and_untracked_plan_controls() {
+    if run_in_isolated_single_test_process(
+        "isolated_mock_core_4mib_fetch_and_untracked_plan_controls",
+        Duration::from_secs(300),
+    ) {
+        return;
+    }
+
     use http_body_util::{BodyExt, Empty};
     use hyper_util::rt::TokioIo;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -4654,6 +4809,13 @@ async fn mixed_fallback_and_consumed_plan_clears_stale_manager_last_plan() {
 
 #[test]
 fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failures() {
+    if run_in_isolated_single_test_process(
+        "isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failures",
+        Duration::from_secs(300),
+    ) {
+        return;
+    }
+
     // --- Part A: `RssSampler` stops & joins cleanly on Drop, panic unwind, AND explicit finish,
     //     preserving exact-byte `PeakAlloc` boundaries with 0 reads after drop! ---
     let reads = Arc::new(AtomicUsize::new(0));
@@ -4665,12 +4827,18 @@ fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failur
         }),
         Box::new(|| Ok(())),
     ));
+    let wait_for_reads = |target: usize| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while reads.load(Ordering::Relaxed) < target && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
 
     // A1. Plain `drop(sampler)` (without calling `finish()`): MUST stop immediately (0 reads after).
     reads.store(0, Ordering::Relaxed);
     {
         let _sampler = RssSampler::start(Arc::clone(&rss));
-        std::thread::sleep(Duration::from_millis(10));
+        wait_for_reads(2);
         assert!(
             reads.load(Ordering::Relaxed) >= 2,
             "sampler must perform live reads while active"
@@ -4688,9 +4856,13 @@ fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failur
     // A2. Panic unwind while `RssSampler` is live: Drop MUST stop & join cleanly (0 reads after).
     reads.store(0, Ordering::Relaxed);
     let rss_unwind = Arc::clone(&rss);
+    let reads_unwind = Arc::clone(&reads);
     let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _sampler = RssSampler::start(rss_unwind);
-        std::thread::sleep(Duration::from_millis(10));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while reads_unwind.load(Ordering::Relaxed) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         panic!("expected unwind while RssSampler is live");
     }));
     assert!(unwind_res.is_err());
@@ -4707,7 +4879,7 @@ fn isolated_mock_core_and_rss_sampler_lifecycle_cleanup_on_drop_and_early_failur
     // A3. Explicit `finish()` path: 0 reads after finish.
     reads.store(0, Ordering::Relaxed);
     let sampler_fin = RssSampler::start(Arc::clone(&rss));
-    std::thread::sleep(Duration::from_millis(10));
+    wait_for_reads(2);
     sampler_fin.finish();
     let reads_at_fin = reads.load(Ordering::Relaxed);
     assert!(reads_at_fin >= 2);

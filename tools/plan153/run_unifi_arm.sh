@@ -21,7 +21,7 @@ block_dev=${3:-nvme0n1}
 # Validate runner architecture, repeat count, and physical block device before claiming the lock or out_dir.
 arch=$(uname -m)
 if [[ $arch != aarch64 ]]; then
-  echo "ERROR: run_unifi_arm.sh requires aarch64, got '$arch'" >&2
+  echo "ERROR: run_unifi_arm.sh requires aarch64" >&2
   exit 1
 fi
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
@@ -33,10 +33,13 @@ if [[ ! $block_dev =~ ^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|sd[a-z]+|hd[a-z]+)$ ]]; t
   echo "ERROR: invalid block device name (expected a physical whole disk such as nvme0n1, mmcblk0, or sda)" >&2
   exit 1
 fi
-# Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.
+# Overridable only for offline runner fixture tests; verify_campaign.py refuses non-system overrides
+# in live host mode and bundle_measure itself always reads real /sys/block.
 sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
 dev_root="${PLAN153_DEV_DIR:-/dev}"
 sys_fs_btrfs="${PLAN153_SYS_FS_BTRFS_DIR:-/sys/fs/btrfs}"
+mountinfo_path="${PLAN153_MOUNTINFO_PATH:-/proc/self/mountinfo}"
+sys_dev_block="${PLAN153_SYS_DEV_BLOCK_DIR:-/sys/dev/block}"
 if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
   echo "ERROR: physical block device counter unreadable for /dev/$block_dev" >&2
   exit 1
@@ -77,9 +80,18 @@ check_storage_args=(
   --sys-block "$sys_block"
   --dev-root "$dev_root"
   --sys-fs-btrfs "$sys_fs_btrfs"
+  --target-path "$work_dir"
+  --mountinfo "$mountinfo_path"
+  --sys-dev-block "$sys_dev_block"
 )
 if [[ -n $mount_uuid ]]; then
   check_storage_args+=(--fs-uuid "$mount_uuid")
+fi
+if [[ -n ${PLAN153_TARGET_ST_DEV:-} ]]; then
+  check_storage_args+=(--target-st-dev "$PLAN153_TARGET_ST_DEV")
+fi
+if [[ -n ${PLAN153_BTRFS_FS_INFO:-} ]]; then
+  check_storage_args+=(--btrfs-fs-info "$PLAN153_BTRFS_FS_INFO")
 fi
 [[ -n $mount_opts ]] || { echo "ERROR: cannot determine storage mount options" >&2; exit 1; }
 check_storage_args+=(--mount-options "$mount_opts")
@@ -138,26 +150,50 @@ export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit_by_sha256"
 
 mkdir -p "$PLAN153_SSD_DIR" "$scratch/probe_ssd" "$scratch/compaction_ssd"
 
-# Collect sanitized machine & storage metadata (no hostnames, no volume UUIDs).
-nvme_model=$(tr -s ' ' < "$sys_block/$block_dev/device/model" 2>/dev/null | sed 's/^ //;s/ $//' || echo unknown)
-nvme_size_gib=$(awk '{printf "%.1f", $1 * 512 / 1073741824}' "$sys_block/$block_dev/size" 2>/dev/null || echo unknown)
+# Collect strictly allowlisted, sanitized machine & storage metadata (no hostnames, no device
+# models/serials, no PCI addresses, no volume UUIDs, no raw smart-log dump).
+raw_sectors=$(cat "$sys_block/$block_dev/size" 2>/dev/null || true)
+raw_sectors=${raw_sectors//[[:space:]]/}
+if [[ $raw_sectors =~ ^[0-9]+$ ]]; then
+  storage_size_gib=$(awk -v s="$raw_sectors" 'BEGIN{printf "%.1f", s * 512 / 1073741824}')
+else
+  storage_size_gib="unknown"
+fi
+raw_product_sha=${PLAN153_PRODUCT_SHA:-unknown}
+if [[ $raw_product_sha =~ ^[0-9a-f]{7,64}$ ]]; then
+  sanitized_product_sha=$raw_product_sha
+else
+  sanitized_product_sha="unknown"
+fi
+raw_gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true)
+raw_gov=${raw_gov//[[:space:]]/}
+if [[ $raw_gov =~ ^[a-zA-Z0-9_-]+$ ]]; then
+  sanitized_gov=$raw_gov
+else
+  sanitized_gov="unknown"
+fi
+raw_freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || true)
+raw_freq=${raw_freq//[[:space:]]/}
+if [[ $raw_freq =~ ^[0-9]+$ ]]; then
+  sanitized_freq=$raw_freq
+else
+  sanitized_freq="unknown"
+fi
 
 {
   echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "product_sha=${PLAN153_PRODUCT_SHA:-unknown}"
+  echo "product_sha=$sanitized_product_sha"
   echo "uname=$(uname -s -r -m -o)"
   echo "edge_prod_sha256=$EDGE_PROD_SHA256"
   echo "edge_prod_features=$PLAN153_EDGE_FEATURES"
   echo "storage_block_dev=/dev/$block_dev"
   printf '%s\n' "$storage_meta"
-  echo "storage_nvme_model=$nvme_model"
-  echo "storage_nvme_size_gib=$nvme_size_gib"
-  echo "cpu0_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
-  echo "cpu0_freq_khz=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo unknown)"
+  echo "storage_size_gib=$storage_size_gib"
+  echo "cpu0_governor=$sanitized_gov"
+  echo "cpu0_freq_khz=$sanitized_freq"
   lscpu 2>/dev/null || true
   free -m || true
-  nvme smart-log "/dev/$block_dev" 2>/dev/null || true
-} | tee "$stage/machine.txt"
+} > "$stage/machine.txt"
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and
 # passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,

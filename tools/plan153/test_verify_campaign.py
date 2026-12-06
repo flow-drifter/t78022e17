@@ -431,12 +431,23 @@ def _default_bus_for_disk(block_dev: str) -> str:
     return "nvme"
 
 
+def _default_controller_for_disk(block_dev: str) -> str:
+    if block_dev.startswith("mmcblk"):
+        return "mmc:platform"
+    if block_dev.startswith("sd"):
+        return "scsi:ata:pci"
+    if block_dev.startswith("hd"):
+        return "ide:pci"
+    return "nvme:pcie:pci"
+
+
 def _build_current_fixture(
     dst: Path,
     *,
     runner: str,
     block_dev: str = "nvme0n1",
     block_bus: str | None = None,
+    block_controller: str | None = None,
     logical_block_size: int = 512,
     mount_source: str | None = None,
     mount_resolved: str | None = None,
@@ -504,9 +515,12 @@ def _build_current_fixture(
         else:
             ev = fs_evidence
         bus = _default_bus_for_disk(block_dev) if block_bus is None else block_bus
+        ctrl = _default_controller_for_disk(block_dev) if block_controller is None else block_controller
         m_lines.append(f"storage_block_dev=/dev/{block_dev}")
         if bus != "":
             m_lines.append(f"storage_block_bus={bus}")
+        if ctrl != "":
+            m_lines.append(f"storage_block_controller={ctrl}")
         m_lines.extend(
             [
                 f"storage_mount_source={ms}",
@@ -528,8 +542,7 @@ def _build_current_fixture(
         m_lines.extend(
             [
                 f"storage_block_lineage={lin}",
-                "storage_nvme_model=SYNTH-NVME-1TB",
-                "storage_nvme_size_gib=931.5",
+                "storage_size_gib=931.5",
             ]
         )
     (dst / "machine.txt").write_text("\n".join(m_lines) + "\n")
@@ -1167,10 +1180,17 @@ def _make_mock_sys_block(
     *,
     logical_block_size: int = 512,
     block_bus: str | None = None,
+    controller_mode: str | None = None,
+    nvme_transport: str | None = "pcie",
+    controller_driver: str | None = None,
+    scsi_proc_name: str | None = None,
     omit_device_dir: bool = False,
     omit_subsystem: bool = False,
     dangling_subsystem: bool = False,
+    omit_controller_driver: bool = False,
     virtual_backing: bool = False,
+    raw_model: str = "FAKE-MODEL-SERIAL-9999\nstorage_injected=FAKE\n",
+    raw_size: str = "1953525168\n",
     partitions: tuple[str, ...] = (),
     stacked_devices: dict[str, tuple[str, ...]] | None = None,
     stacked_partitions: dict[str, tuple[str, ...]] | None = None,
@@ -1178,58 +1198,259 @@ def _make_mock_sys_block(
     block_dev_slaves: tuple[str, ...] = (),
 ) -> Path:
     sys_block = root / "sys_block"
+    sys_dev_block = root / "sys_dev_block"
     sys_block.mkdir(parents=True, exist_ok=True)
+    sys_dev_block.mkdir(parents=True, exist_ok=True)
+
+    def _bus_dir(name: str) -> Path:
+        p = root / "sys_buses" / name
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _drv_dir(name: str) -> Path:
+        p = root / "sys_drivers" / name
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def _reg_dev(dev_path: Path, maj: int, minor: int) -> None:
+        (dev_path / "dev").write_text(f"{maj}:{minor}\n")
+        link = sys_dev_block / f"{maj}:{minor}"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(dev_path)
+
+    disk_cls = vc._physical_disk_class(block_dev) or "nvme"
+    bus_name = _default_bus_for_disk(block_dev) if block_bus is None else block_bus
+    mode = controller_mode or (
+        "nvme_pcie"
+        if disk_cls == "nvme"
+        else "mmc_platform"
+        if disk_cls == "mmcblk"
+        else "scsi_ata_pci"
+        if disk_cls == "sd"
+        else "ide_pci"
+    )
+
     if virtual_backing:
         real_dev_dir = root / "sys_devices" / "virtual" / "block" / block_dev
         real_dev_dir.mkdir(parents=True, exist_ok=True)
         dev_dir = sys_block / block_dev
         dev_dir.symlink_to(real_dev_dir)
-    else:
+        device_target = real_dev_dir / "device"
+        if not omit_device_dir:
+            device_target.mkdir(parents=True, exist_ok=True)
+    elif mode == "nvme_pcie":
+        pci_dev = root / "sys_devices" / "pci0000:00" / "0000:04:00.0"
+        nvme_ctl = pci_dev / "nvme" / "nvme0"
+        real_dev_dir = nvme_ctl / block_dev
+        real_dev_dir.mkdir(parents=True, exist_ok=True)
+        (pci_dev / "subsystem").symlink_to(_bus_dir("pci"))
+        if not omit_controller_driver:
+            (pci_dev / "driver").symlink_to(_drv_dir(controller_driver or "nvme"))
+        if nvme_transport is not None:
+            (nvme_ctl / "transport").write_text(f"{nvme_transport}\n")
+        (nvme_ctl / "device").symlink_to(pci_dev)
         dev_dir = sys_block / block_dev
+        dev_dir.symlink_to(real_dev_dir)
+        device_target = pci_dev if bus_name == "pci" else nvme_ctl
+        if not omit_device_dir:
+            (real_dev_dir / "device").symlink_to(device_target)
+    elif mode in ("mmc_platform", "mmc_pci"):
+        host_bus = "platform" if mode == "mmc_platform" else "pci"
+        host_ctl = root / "sys_devices" / host_bus / ("10000000.mmc" if host_bus == "platform" else "0000:02:00.0")
+        card_dir = host_ctl / "mmc_host" / "mmc0" / "mmc0:0001"
+        real_dev_dir = card_dir / "block" / block_dev
+        real_dev_dir.mkdir(parents=True, exist_ok=True)
+        (host_ctl / "subsystem").symlink_to(_bus_dir(host_bus))
+        if not omit_controller_driver:
+            (host_ctl / "driver").symlink_to(_drv_dir(controller_driver or "sdhci_pltfm"))
+        dev_dir = sys_block / block_dev
+        dev_dir.symlink_to(real_dev_dir)
+        device_target = card_dir
+        if not omit_device_dir:
+            (real_dev_dir / "device").symlink_to(device_target)
+    elif mode in (
+        "scsi_ata_pci",
+        "scsi_hba_pci",
+        "scsi_usb_pci",
+        "scsi_virtio",
+        "scsi_debug",
+        "scsi_hv_vmbus",
+        "scsi_pvscsi",
+        "scsi_tcm_loop",
+        "scsi_iscsi",
+        "scsi_vhci_usb",
+        "scsi_xen",
+        "scsi_no_ctrl_driver",
+    ):
+        if mode == "scsi_ata_pci":
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:00:17.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            host_dir = ctrl / "ata1" / "host0"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+            if not omit_controller_driver:
+                (ctrl / "driver").symlink_to(_drv_dir(controller_driver or "ahci"))
+        elif mode == "scsi_hba_pci":
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:03:00.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            host_dir = ctrl / "host0"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+            if not omit_controller_driver:
+                (ctrl / "driver").symlink_to(_drv_dir(controller_driver or "mpt3sas"))
+        elif mode == "scsi_usb_pci":
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:00:14.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            usb_dev = ctrl / "usb2" / "2-1"
+            host_dir = usb_dev / "2-1:1.0" / "host1"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+            if not omit_controller_driver:
+                (ctrl / "driver").symlink_to(_drv_dir(controller_driver or "xhci_hcd"))
+            usb_dev.mkdir(parents=True, exist_ok=True)
+            (usb_dev / "subsystem").symlink_to(_bus_dir("usb"))
+        elif mode == "scsi_virtio":
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:00:05.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            virt = ctrl / "virtio2"
+            host_dir = virt / "host0"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+            (ctrl / "driver").symlink_to(_drv_dir("virtio-pci"))
+            virt.mkdir(parents=True, exist_ok=True)
+            (virt / "subsystem").symlink_to(_bus_dir("virtio"))
+            (virt / "driver").symlink_to(_drv_dir("virtio_scsi"))
+        elif mode == "scsi_debug":
+            host_dir = root / "sys_devices" / "pseudo_0" / "adapter0" / "host0"
+            (host_dir.parent.parent).mkdir(parents=True, exist_ok=True)
+            (host_dir.parent.parent / "driver").symlink_to(_drv_dir("scsi_debug"))
+        elif mode == "scsi_hv_vmbus":
+            vmb = root / "sys_devices" / "vmbus_0" / "00000000-0001"
+            host_dir = vmb / "host0"
+            vmb.mkdir(parents=True, exist_ok=True)
+            (vmb / "subsystem").symlink_to(_bus_dir("vmbus"))
+            (vmb / "driver").symlink_to(_drv_dir("hv_storvsc"))
+        elif mode == "scsi_pvscsi":
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:03:00.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            host_dir = ctrl / "host0"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+            (ctrl / "driver").symlink_to(_drv_dir("vmw_pvscsi"))
+        elif mode == "scsi_tcm_loop":
+            host_dir = root / "sys_devices" / "tcm_loop_0" / "host0"
+            host_dir.parent.mkdir(parents=True, exist_ok=True)
+            (host_dir.parent / "driver").symlink_to(_drv_dir("tcm_loop"))
+        elif mode == "scsi_iscsi":
+            ctrl = root / "sys_devices" / "platform" / "host3"
+            host_dir = ctrl / "session1" / "host3"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            (ctrl / "subsystem").symlink_to(_bus_dir("platform"))
+            (ctrl / "driver").symlink_to(_drv_dir("iscsi_tcp"))
+        elif mode == "scsi_vhci_usb":
+            ctrl = root / "sys_devices" / "platform" / "vhci_hcd.0"
+            usb_dev = ctrl / "usb2" / "2-1"
+            host_dir = usb_dev / "2-1:1.0" / "host1"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            (ctrl / "subsystem").symlink_to(_bus_dir("platform"))
+            (ctrl / "driver").symlink_to(_drv_dir("vhci_hcd"))
+            usb_dev.mkdir(parents=True, exist_ok=True)
+            (usb_dev / "subsystem").symlink_to(_bus_dir("usb"))
+        elif mode == "scsi_xen":
+            ctrl = root / "sys_devices" / "vbd-0"
+            host_dir = ctrl / "host0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            (ctrl / "subsystem").symlink_to(_bus_dir("xen"))
+            (ctrl / "driver").symlink_to(_drv_dir("xen_scsifront"))
+        else:  # scsi_no_ctrl_driver
+            ctrl = root / "sys_devices" / "pci0000:00" / "0000:00:17.0"
+            ctrl.mkdir(parents=True, exist_ok=True)
+            host_dir = ctrl / "ata1" / "host0"
+            (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+        lun_dir = host_dir / "target0:0:0" / "0:0:0:0"
+        real_dev_dir = lun_dir / "block" / block_dev
+        real_dev_dir.mkdir(parents=True, exist_ok=True)
+        if scsi_proc_name is not None:
+            pn = host_dir / "scsi_host" / host_dir.name / "proc_name"
+            pn.parent.mkdir(parents=True, exist_ok=True)
+            pn.write_text(f"{scsi_proc_name}\n")
+        dev_dir = sys_block / block_dev
+        dev_dir.symlink_to(real_dev_dir)
+        device_target = lun_dir
+        if not omit_device_dir:
+            (real_dev_dir / "device").symlink_to(device_target)
+    else:  # ide_pci
+        ctrl = root / "sys_devices" / "pci0000:00" / "0000:00:01.1"
+        ide_dev = ctrl / "ide0" / "0.0"
+        real_dev_dir = ide_dev / "block" / block_dev
+        real_dev_dir.mkdir(parents=True, exist_ok=True)
+        (ctrl / "subsystem").symlink_to(_bus_dir("pci"))
+        if not omit_controller_driver:
+            (ctrl / "driver").symlink_to(_drv_dir(controller_driver or "piix"))
+        dev_dir = sys_block / block_dev
+        dev_dir.symlink_to(real_dev_dir)
+        device_target = ide_dev
+        if not omit_device_dir:
+            (real_dev_dir / "device").symlink_to(device_target)
+
     (dev_dir / "queue").mkdir(parents=True, exist_ok=True)
     (dev_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
+    _reg_dev(Path(os.path.realpath(dev_dir)), 259, 0)
     if not omit_device_dir:
-        (dev_dir / "device").mkdir(parents=True, exist_ok=True)
-        (dev_dir / "device/model").write_text("TEST-NVME-1TB\n")
+        (device_target / "model").write_text(raw_model)
+        sub_link = device_target / "subsystem"
+        if sub_link.is_symlink() or sub_link.exists():
+            sub_link.unlink()
         if dangling_subsystem:
-            (dev_dir / "device/subsystem").symlink_to(root / "no_such_subsystem")
+            sub_link.symlink_to(root / "no_such_subsystem")
         elif not omit_subsystem:
-            bus_name = _default_bus_for_disk(block_dev) if block_bus is None else block_bus
-            bus_dir = root / "sys_buses" / bus_name
-            bus_dir.mkdir(parents=True, exist_ok=True)
-            (dev_dir / "device/subsystem").symlink_to(bus_dir)
-    (dev_dir / "size").write_text("1953525168\n")
+            sub_link.symlink_to(_bus_dir(bus_name))
+    (dev_dir / "size").write_text(raw_size)
     (dev_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
     if block_dev_slaves:
         sdir = dev_dir / "slaves"
         sdir.mkdir(parents=True, exist_ok=True)
         for s in block_dev_slaves:
             (sdir / s).mkdir(exist_ok=True)
-    for part in partitions:
-        (dev_dir / part).mkdir(parents=True, exist_ok=True)
-        (dev_dir / part / "partition").write_text("1\n")
+    for idx, part in enumerate(partitions, start=1):
+        pdir = Path(os.path.realpath(dev_dir)) / part
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "partition").write_text(f"{idx}\n")
+        _reg_dev(pdir, 259, idx)
+    dm_minor = 0
+    md_minor = 0
     for dm, slaves in (stacked_devices or {}).items():
         dm_dir = sys_block / dm
         (dm_dir / "queue").mkdir(parents=True, exist_ok=True)
         (dm_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
         (dm_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
+        if dm.startswith("md"):
+            _reg_dev(dm_dir, 9, md_minor)
+            md_minor += 1
+        else:
+            _reg_dev(dm_dir, 253, dm_minor)
+            dm_minor += 1
         slaves_dir = dm_dir / "slaves"
         slaves_dir.mkdir(parents=True, exist_ok=True)
         for s in slaves:
             (slaves_dir / s).mkdir(exist_ok=True)
+    sp_minor = 100
     for parent_stacked, parts in (stacked_partitions or {}).items():
         for idx, p in enumerate(parts, start=1):
             pdir = sys_block / parent_stacked / p
             pdir.mkdir(parents=True, exist_ok=True)
             (pdir / "partition").write_text(f"{idx}\n")
+            _reg_dev(pdir, 259, sp_minor)
+            sp_minor += 1
+    other_minor = 0
     for disk, dparts in (other_disks or {}).items():
         od = sys_block / disk
         (od / "queue").mkdir(parents=True, exist_ok=True)
         (od / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
         (od / "queue/logical_block_size").write_text("512\n")
+        _reg_dev(od, 8, other_minor)
         for idx, p in enumerate(dparts, start=1):
-            (od / p).mkdir(parents=True, exist_ok=True)
-            (od / p / "partition").write_text(f"{idx}\n")
+            pdir = od / p
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "partition").write_text(f"{idx}\n")
+            _reg_dev(pdir, 8, other_minor + idx)
+        other_minor += 16
     return sys_block
 
 
@@ -2362,49 +2583,237 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         )
                     self.assertNotIn("FAKE-", str(cm.exception))
 
-            # Positive physical-disk hardware bus checks (accept real NVMe/PCI/SCSI/MMC; refuse virtual/missing/wrong bus):
-            for disk_name, bus_name, part_name in (
-                ("nvme0n1", "pci", "nvme0n1p1"),
-                ("sda", "scsi", "sda1"),
-                ("mmcblk0", "mmc", "mmcblk0p1"),
+            # Positive physical-disk hardware bus + controller ancestry checks (accept real NVMe/MMC/SCSI;
+            # refuse virtual/simulated/network transports including virtio_scsi, scsi_debug, hv_storvsc,
+            # vmw_pvscsi, tcm_loop, iscsi, vhci_hcd, xen, and NVMe-oF loop/tcp/rdma/fc):
+            for disk_name, bus_name, ctrl_mode, expected_ctrl, part_name in (
+                ("nvme0n1", "nvme", "nvme_pcie", "nvme:pcie:pci", "nvme0n1p1"),
+                ("nvme0n1", "pci", "nvme_pcie", "nvme:pcie:pci", "nvme0n1p1"),
+                ("mmcblk0", "mmc", "mmc_platform", "mmc:platform", "mmcblk0p1"),
+                ("mmcblk0", "mmc", "mmc_pci", "mmc:pci", "mmcblk0p1"),
+                ("sda", "scsi", "scsi_ata_pci", "scsi:ata:pci", "sda1"),
+                ("sda", "scsi", "scsi_hba_pci", "scsi:hba:pci", "sda1"),
+                ("sda", "scsi", "scsi_usb_pci", "scsi:usb:pci", "sda1"),
             ):
-                with self.subTest(physical_bus_accept=(disk_name, bus_name)):
+                with self.subTest(physical_ctrl_accept=(disk_name, bus_name, ctrl_mode)):
                     sb = _make_mock_sys_block(
-                        root / f"bus_ok_{disk_name}_{bus_name}",
+                        root / f"bus_ok_{disk_name}_{bus_name}_{ctrl_mode}",
                         disk_name,
                         block_bus=bus_name,
+                        controller_mode=ctrl_mode,
                         partitions=(part_name,),
                     )
                     dr = _make_mock_dev_root(
-                        root / f"bus_ok_{disk_name}_{bus_name}",
+                        root / f"bus_ok_{disk_name}_{bus_name}_{ctrl_mode}",
                         nodes=(disk_name, part_name),
                     )
                     res = resolve(
                         f"/dev/{part_name}", "ext4", disk_name, sys_block_dir=str(sb), dev_root=str(dr)
                     )
                     self.assertEqual(res["block_bus"], bus_name)
+                    self.assertEqual(res["block_controller"], expected_ctrl)
+                    self.assertNotIn("FAKE-", json.dumps(res))
 
-            for bad_label, sb_kwargs, err_re in (
-                ("virtual_sysfs_backing", {"virtual_backing": True}, "resolves to a virtual block device"),
-                ("missing_device_dir", {"omit_device_dir": True}, "/device missing"),
-                ("missing_subsystem", {"omit_subsystem": True}, "/device/subsystem is missing"),
-                ("dangling_subsystem", {"dangling_subsystem": True}, "/device/subsystem is dangling symlink"),
-                ("virtio_bus_refused", {"block_bus": "virtio"}, "not a supported physical storage bus"),
-                ("untrusted_bus_refused", {"block_bus": "FAKE-BUS-MARKER"}, "not a supported physical storage bus"),
-                ("mismatched_scsi_on_nvme", {"block_bus": "scsi"}, "not a supported physical storage bus"),
+            for bad_label, disk_name, part_name, sb_kwargs, err_re in (
+                ("virtual_sysfs_backing", "nvme0n1", "nvme0n1p1", {"virtual_backing": True}, "resolves to a virtual block device"),
+                ("missing_device_dir", "nvme0n1", "nvme0n1p1", {"omit_device_dir": True}, "/device missing"),
+                ("missing_subsystem", "nvme0n1", "nvme0n1p1", {"omit_subsystem": True}, "/device/subsystem is missing"),
+                ("dangling_subsystem", "nvme0n1", "nvme0n1p1", {"dangling_subsystem": True}, "/device/subsystem is dangling symlink"),
+                ("virtio_bus_refused", "nvme0n1", "nvme0n1p1", {"block_bus": "virtio"}, "not a supported physical storage bus"),
+                ("untrusted_bus_refused", "nvme0n1", "nvme0n1p1", {"block_bus": "FAKE-BUS-MARKER"}, "not a supported physical storage bus"),
+                ("mismatched_scsi_on_nvme", "nvme0n1", "nvme0n1p1", {"block_bus": "scsi"}, "not a supported physical storage bus"),
+                ("nvme_loop_transport_refused", "nvme0n1", "nvme0n1p1", {"nvme_transport": "loop"}, "not local PCIe"),
+                ("nvme_tcp_transport_refused", "nvme0n1", "nvme0n1p1", {"nvme_transport": "tcp"}, "not local PCIe"),
+                ("nvme_missing_transport_refused", "nvme0n1", "nvme0n1p1", {"nvme_transport": None}, "device/transport unreadable"),
+                ("nvme_missing_pci_driver", "nvme0n1", "nvme0n1p1", {"omit_controller_driver": True}, "lacks verified PCI hardware controller ancestry"),
+                ("scsi_virtio_refused", "sda", "sda1", {"controller_mode": "scsi_virtio"}, "virtual or non-local"),
+                ("scsi_debug_refused", "sda", "sda1", {"controller_mode": "scsi_debug"}, "virtual or non-local"),
+                ("scsi_hv_vmbus_refused", "sda", "sda1", {"controller_mode": "scsi_hv_vmbus"}, "virtual or non-local"),
+                ("scsi_pvscsi_refused", "sda", "sda1", {"controller_mode": "scsi_pvscsi"}, "virtual or simulated storage controller driver"),
+                ("scsi_tcm_loop_refused", "sda", "sda1", {"controller_mode": "scsi_tcm_loop"}, "virtual or non-local"),
+                ("scsi_iscsi_refused", "sda", "sda1", {"controller_mode": "scsi_iscsi"}, "virtual or non-local"),
+                ("scsi_vhci_usb_refused", "sda", "sda1", {"controller_mode": "scsi_vhci_usb"}, "virtual or simulated storage controller driver"),
+                ("scsi_xen_refused", "sda", "sda1", {"controller_mode": "scsi_xen"}, "virtual or non-local"),
+                ("scsi_no_ctrl_driver_refused", "sda", "sda1", {"controller_mode": "scsi_no_ctrl_driver"}, "lacks verified local hardware controller ancestry"),
+                ("scsi_proc_name_debug_refused", "sda", "sda1", {"controller_mode": "scsi_hba_pci", "scsi_proc_name": "scsi_debug"}, "virtual or simulated SCSI host transport"),
+                ("mmc_missing_host_driver", "mmcblk0", "mmcblk0p1", {"controller_mode": "mmc_platform", "omit_controller_driver": True}, "lacks verified hardware host controller ancestry"),
             ):
                 with self.subTest(sysfs_backing_refuse=bad_label):
+                    sub_root = root / f"bus_bad_{bad_label}"
                     sb_bad = _make_mock_sys_block(
-                        root / f"bus_bad_{bad_label}",
-                        "nvme0n1",
-                        partitions=("nvme0n1p1",),
+                        sub_root,
+                        disk_name,
+                        partitions=(part_name,),
                         **sb_kwargs,
                     )
+                    dr_bad = _make_mock_dev_root(sub_root, nodes=(disk_name, part_name))
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
                         resolve(
-                            "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sb_bad), dev_root=str(dev_root)
+                            f"/dev/{part_name}", "ext4", disk_name, sys_block_dir=str(sb_bad), dev_root=str(dr_bad)
                         )
                     self.assertNotIn("FAKE-", str(cm.exception))
+
+            # --- 2b. Live mount-object binding: reused aliases, overmounts, Btrfs subvol dev numbers ---
+            live_root = root / "live_bind"
+            sb_live = _make_mock_sys_block(
+                live_root,
+                "nvme0n1",
+                partitions=("nvme0n1p1", "nvme0n1p2"),
+                other_disks={"sda": ("sda1",)},
+            )
+            sdb_live = live_root / "sys_dev_block"
+            dr_live = _make_mock_dev_root(
+                live_root,
+                nodes=("nvme0n1", "nvme0n1p1", "nvme0n1p2", "sda", "sda1"),
+                symlinks={"mapper/FAKE-REUSED-ALIAS": "../nvme0n1p1"},
+            )
+            mnt_work = live_root / "mnt" / "work"
+            mnt_work.mkdir(parents=True)
+            mnt_work_c = os.path.realpath(mnt_work)
+            mnt_parent_c = os.path.realpath(live_root / "mnt")
+            mi_live = live_root / "mountinfo"
+
+            # Valid ext4 live mount binding (259:1 -> nvme0n1p1).
+            mi_live.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                f"2 1 259:1 / {mnt_work_c} rw,relatime - ext4 /dev/nvme0n1p1 rw\n"
+            )
+            info_live = resolve(
+                "/dev/nvme0n1p1",
+                "ext4",
+                "nvme0n1",
+                sys_block_dir=str(sb_live),
+                dev_root=str(dr_live),
+                target_path=str(mnt_work),
+                mountinfo_path=str(mi_live),
+                sys_dev_block_dir=str(sdb_live),
+                target_st_dev="259:1",
+            )
+            self.assertEqual(info_live["block_controller"], "nvme:pcie:pci")
+            self.assertEqual(info_live["mount_resolved"], "/dev/nvme0n1p1")
+
+            # Reused source alias (/dev/mapper/FAKE-REUSED-ALIAS -> nvme0n1p1) CANNOT override
+            # a live mount actually on /dev/sda1 (st_dev=8:1)!
+            mi_live.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                f"2 1 8:1 / {mnt_work_c} rw,relatime - ext4 /dev/mapper/FAKE-REUSED-ALIAS rw\n"
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "disagrees with live mounted kernel block device") as cm:
+                resolve(
+                    "/dev/mapper/FAKE-REUSED-ALIAS",
+                    "ext4",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_live),
+                    dev_root=str(dr_live),
+                    target_path=str(mnt_work),
+                    mountinfo_path=str(mi_live),
+                    sys_dev_block_dir=str(sdb_live),
+                    target_st_dev="8:1",
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Visible tmpfs overmount at `/mnt` hides deeper ext4 `/mnt/work` -> REFUSED!
+            mi_live.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                f"2 1 259:2 / {mnt_parent_c} rw,relatime - ext4 /dev/nvme0n1p2 rw\n"
+                f"3 2 259:1 / {mnt_work_c} rw,relatime - ext4 /dev/nvme0n1p1 rw\n"
+                f"4 2 0:65 / {mnt_parent_c} rw,nosuid - tmpfs tmpfs rw\n"
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "non-block / virtual filesystem"):
+                resolve(
+                    "/dev/nvme0n1p1",
+                    "ext4",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_live),
+                    dev_root=str(dr_live),
+                    target_path=str(mnt_work),
+                    mountinfo_path=str(mi_live),
+                    sys_dev_block_dir=str(sdb_live),
+                    target_st_dev="259:1",
+                )
+
+            # Alternate superblock `sb=` hidden in kernel mountinfo super_opts -> REFUSED even if
+            # caller passed clean `mount_options="rw,relatime"`!
+            mi_live.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                f"2 1 259:1 / {mnt_work_c} rw,relatime - ext4 /dev/nvme0n1p1 rw,sb=32768\n"
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "alternate superblock"):
+                resolve(
+                    "/dev/nvme0n1p1",
+                    "ext4",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_live),
+                    dev_root=str(dr_live),
+                    target_path=str(mnt_work),
+                    mountinfo_path=str(mi_live),
+                    sys_dev_block_dir=str(sdb_live),
+                    target_st_dev="259:1",
+                )
+
+            # Live Btrfs binding: nested subvolume dev number (`0:43` under mount `0:42`) ACCEPTED,
+            # while reused alias pointing to nvme0n1p1 when live BTRFS_IOC_FS_INFO fsid is on sda1
+            # and mismatched `num_devices` are REFUSED!
+            btrfs_live = _make_mock_sys_fs_btrfs(
+                live_root / "btrfs_live",
+                {
+                    "FAKE-LIVE-NVME-FSID": ("nvme0n1p1",),
+                    "FAKE-LIVE-SDA-FSID": ("sda1",),
+                },
+            )
+            mi_live.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                f"2 1 0:42 /@work {mnt_work_c} rw,relatime - btrfs /dev/nvme0n1p1 rw,ssd\n"
+            )
+            info_btrfs_sub = resolve(
+                "/dev/nvme0n1p1[/@FAKE-NESTED-SUBVOL]",
+                "btrfs",
+                "nvme0n1",
+                sys_block_dir=str(sb_live),
+                dev_root=str(dr_live),
+                sys_fs_btrfs_dir=str(btrfs_live),
+                target_path=str(mnt_work),
+                mountinfo_path=str(mi_live),
+                sys_dev_block_dir=str(sdb_live),
+                target_st_dev="0:43",
+                btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 1),
+            )
+            self.assertEqual(info_btrfs_sub["fs_evidence"], "btrfs_devinfo:complete_healthy_1")
+            self.assertNotIn("FAKE-", json.dumps(info_btrfs_sub))
+
+            # Reused Btrfs alias -> live BTRFS_IOC_FS_INFO fsid belongs to `sda1`, NOT `nvme0n1p1`!
+            with self.assertRaisesRegex(vc.ValidationError, "do not include resolved mount device") as cm:
+                resolve(
+                    "/dev/mapper/FAKE-REUSED-ALIAS",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_live),
+                    dev_root=str(dr_live),
+                    sys_fs_btrfs_dir=str(btrfs_live),
+                    target_path=str(mnt_work),
+                    mountinfo_path=str(mi_live),
+                    sys_dev_block_dir=str(sdb_live),
+                    target_st_dev="0:43",
+                    btrfs_fs_info=("FAKE-LIVE-SDA-FSID", 1),
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Live BTRFS_IOC_FS_INFO `num_devices` mismatch vs sysfs -> REFUSED!
+            with self.assertRaisesRegex(vc.ValidationError, "BTRFS_IOC_FS_INFO reports 2 devices") as cm:
+                resolve(
+                    "/dev/nvme0n1p1",
+                    "btrfs",
+                    "nvme0n1",
+                    sys_block_dir=str(sb_live),
+                    dev_root=str(dr_live),
+                    sys_fs_btrfs_dir=str(btrfs_live),
+                    target_path=str(mnt_work),
+                    mountinfo_path=str(mi_live),
+                    sys_dev_block_dir=str(sdb_live),
+                    target_st_dev="0:42",
+                    btrfs_fs_info=("FAKE-LIVE-NVME-FSID", 2),
+                )
+            self.assertNotIn("FAKE-", str(cm.exception))
 
             # Even a non-dm-named block_dev with underlying slaves in sysfs is rejected without leaking slave names!
             sys_block_hidden = _make_mock_sys_block(
@@ -2955,6 +3364,39 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     },
                     "malformed empty entry in storage_block_lineage",
                 ),
+                (
+                    "offline_missing_block_controller",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_controller": "",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "missing non-empty 'storage_block_controller='",
+                ),
+                (
+                    "offline_untrusted_block_controller_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_controller": "FAKE-CTRL-MARKER",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_block_controller",
+                ),
+                (
+                    "offline_mismatched_block_controller",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_controller": "scsi:ata:pci",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_block_controller",
+                ),
             ]
             for label, kwargs, err_re in offline_refusals:
                 with self.subTest(offline_refuse=label):
@@ -2963,36 +3405,71 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
                     self.assertNotIn("FAKE-", str(cm.exception))
 
-            # Additional offline sanitization controls: non-/dev/ storage_block_dev, non-int lbs,
-            # whitespace-padded storage key, duplicate required keys, and compaction_ssd block_dev!
-            for label, mut_fn, err_re in (
+            # Additional offline sanitization & allowlist controls: disallowed storage_* keys
+            # (including storage_nvme_model), malformed storage_size_gib, non-/dev/ storage_block_dev,
+            # non-int lbs, whitespace-padded storage key, duplicate required keys, storage_* on x86!
+            for label, runner_kind, mut_fn, err_re in (
+                (
+                    "disallowed_storage_nvme_model",
+                    "unifi-arm64",
+                    lambda txt: txt + "storage_nvme_model=FAKE-MODEL-SERIAL\n",
+                    "disallowed storage metadata field",
+                ),
+                (
+                    "disallowed_storage_unknown_key",
+                    "unifi-arm64",
+                    lambda txt: txt + "storage_FAKE_KEY=FAKE-VAL\n",
+                    "disallowed storage metadata field",
+                ),
+                (
+                    "invalid_storage_size_gib",
+                    "unifi-arm64",
+                    lambda txt: txt.replace("storage_size_gib=931.5", "storage_size_gib=FAKE-SIZE"),
+                    "invalid storage_size_gib",
+                ),
+                (
+                    "storage_key_on_hosted_x86",
+                    "hosted-x86",
+                    lambda txt: txt + "storage_nvme_model=FAKE-X86-MODEL\n",
+                    "unexpected storage metadata field",
+                ),
                 (
                     "non_dev_block_dev",
+                    "unifi-arm64",
                     lambda txt: txt.replace("storage_block_dev=/dev/nvme0n1", "storage_block_dev=FAKE-NO-DEV"),
                     "must start with '/dev/'",
                 ),
                 (
                     "non_int_lbs",
+                    "unifi-arm64",
                     lambda txt: txt.replace("storage_logical_block_size=512", "storage_logical_block_size=FAKE-LBS"),
                     "must be integer",
                 ),
                 (
                     "ws_padded_storage_key",
+                    "unifi-arm64",
                     lambda txt: txt + " storage_mount_source=/dev/FAKE-WS-DUP\n",
                     "malformed storage field name",
                 ),
                 (
                     "dup_edge_sha",
+                    "unifi-arm64",
                     lambda txt: txt + "edge_prod_sha256=FAKE-DUP-SHA\n",
                     "duplicate required field 'edge_prod_sha256'",
                 ),
+                (
+                    "untrusted_uname_arch",
+                    "unifi-arm64",
+                    lambda txt: txt.replace("aarch64", "FAKE-ARCH-UNAME"),
+                    "does not match expected architecture",
+                ),
             ):
                 with self.subTest(machine_sanitized=label):
-                    st = _build_current_fixture(root / f"san_{label}", runner="unifi-arm64")
+                    st = _build_current_fixture(root / f"san_{label}", runner=runner_kind)
                     m_path = st / "machine.txt"
                     m_path.write_text(mut_fn(m_path.read_text()))
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as caught:
-                        vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
+                        vc.validate_stage(st, runner=runner_kind, expected_repeats=5, schema="current")
                     self.assertNotIn("FAKE-", str(caught.exception))
 
             # compaction_ssd artifact validator refuses nullb0 AND never leaks untrusted got_dev!
@@ -3100,10 +3577,19 @@ class RunnerEndToEndTests(unittest.TestCase):
         unreadable_dev_nodes: tuple[str, ...] = (),
         logical_block_size: int = 512,
         block_bus: str | None = None,
+        controller_mode: str | None = None,
+        nvme_transport: str | None = "pcie",
         omit_device_dir: bool = False,
         omit_subsystem: bool = False,
         dangling_subsystem: bool = False,
+        omit_controller_driver: bool = False,
         virtual_backing: bool = False,
+        raw_model: str = "FAKE-MODEL-SERIAL-9999\nstorage_injected=FAKE\n",
+        raw_size: str = "1953525168\n",
+        target_st_dev_override: str | None = None,
+        mountinfo_override: str | None = None,
+        btrfs_fs_info_override: str | None = None,
+        product_sha_env: str | None = None,
         stacked_devices: dict[str, tuple[str, ...]] | None = None,
         stacked_partitions: dict[str, tuple[str, ...]] | None = None,
         other_disks: dict[str, tuple[str, ...]] | None = None,
@@ -3245,10 +3731,15 @@ esac
                 block_dev,
                 logical_block_size=logical_block_size,
                 block_bus=block_bus,
+                controller_mode=controller_mode,
+                nvme_transport=nvme_transport,
                 omit_device_dir=omit_device_dir,
                 omit_subsystem=omit_subsystem,
                 dangling_subsystem=dangling_subsystem,
+                omit_controller_driver=omit_controller_driver,
                 virtual_backing=virtual_backing,
+                raw_model=raw_model,
+                raw_size=raw_size,
                 partitions=(f"{block_dev}p1", f"{block_dev}p2"),
                 stacked_devices=stacked_devices,
                 stacked_partitions=stacked_partitions,
@@ -3258,6 +3749,8 @@ esac
             if create_sys_block
             else (root / "missing_sys")
         )
+        sys_dev_block = root / "sys_dev_block"
+        sys_dev_block.mkdir(parents=True, exist_ok=True)
         all_nodes = tuple(
             set(dev_nodes)
             | {block_dev, f"{block_dev}p1", f"{block_dev}p2"}
@@ -3287,6 +3780,43 @@ esac
             else (root / "missing_sys_fs_btrfs")
         )
 
+        # Build matching kernel-shaped mountinfo + live target st_dev / BTRFS_IOC_FS_INFO stub
+        # so EVERY end-to-end runner test exercises live mount-object binding.
+        work_c = os.path.realpath(work)
+        kernel_opts = mount_options if mount_options is not None else "rw,relatime"
+        stripped_ms = ms.split("[", 1)[0].strip()
+        resolved_ms_dev = None
+        if stripped_ms.startswith("/dev/"):
+            cand_p = dev_root / stripped_ms[len("/dev/"):]
+            if cand_p.exists():
+                resolved_ms_dev = Path(os.path.realpath(cand_p)).name
+            else:
+                resolved_ms_dev = stripped_ms[len("/dev/"):].split("/")[-1]
+        inferred_st_dev = "0:42" if mount_fstype == "btrfs" else "259:1"
+        if mount_fstype != "btrfs" and resolved_ms_dev is not None:
+            for entry in sys_dev_block.iterdir():
+                if Path(os.path.realpath(entry)).name == resolved_ms_dev:
+                    inferred_st_dev = entry.name
+                    break
+        effective_st_dev = target_st_dev_override or inferred_st_dev
+        mountinfo_file = root / "mountinfo"
+        if mountinfo_override is not None:
+            mountinfo_file.write_text(mountinfo_override.replace("{WORK}", work_c).replace("{ROOT}", os.path.realpath(root)))
+        else:
+            mi_dev = "0:42" if mount_fstype == "btrfs" else effective_st_dev
+            mi_opts = kernel_opts if kernel_opts.strip() else "rw"
+            mountinfo_file.write_text(
+                f"1 0 259:0 / / rw,relatime - ext4 /dev/{block_dev} rw\n"
+                f"2 1 {mi_dev} / {work_c} {mi_opts} - {mount_fstype} {stripped_ms} {mi_opts}\n"
+            )
+        effective_btrfs_info = btrfs_fs_info_override
+        if effective_btrfs_info is None and mount_fstype == "btrfs":
+            if btrfs_filesystems:
+                chosen_fsid = mount_uuid if mount_uuid in btrfs_filesystems else next(iter(btrfs_filesystems))
+                effective_btrfs_info = f"{chosen_fsid}:{len(btrfs_filesystems[chosen_fsid])}"
+            else:
+                effective_btrfs_info = f"{mount_uuid or 'FAKE-BTRFS-MISSING-SYSFS'}:1"
+
         env = os.environ.copy()
         env.update(
             {
@@ -3294,6 +3824,9 @@ esac
                 "PLAN153_SYS_BLOCK_DIR": str(sys_block),
                 "PLAN153_DEV_DIR": str(dev_root),
                 "PLAN153_SYS_FS_BTRFS_DIR": str(sys_fs_btrfs),
+                "PLAN153_MOUNTINFO_PATH": str(mountinfo_file),
+                "PLAN153_SYS_DEV_BLOCK_DIR": str(sys_dev_block),
+                "PLAN153_TARGET_ST_DEV": effective_st_dev,
                 "PLAN153_EDGE_SHA256_VERIFIED": edge_sha,
                 "PLAN153_BUNDLE_MEASURE_SHA256": _sha256(work / "bin/plan153_bundle_measure"),
                 "PLAN153_EDGE_LIVE_SHA256": _sha256(work / "bin/plan153_edge_live"),
@@ -3301,6 +3834,12 @@ esac
                 "PLAN153_REPEATS": "5",
             }
         )
+        if effective_btrfs_info is not None:
+            env["PLAN153_BTRFS_FS_INFO"] = effective_btrfs_info
+        else:
+            env.pop("PLAN153_BTRFS_FS_INFO", None)
+        if product_sha_env is not None:
+            env["PLAN153_PRODUCT_SHA"] = product_sha_env
         return work, env, fixtures
 
     def _stage_hosted_runner_repo(
@@ -3545,6 +4084,24 @@ fi
                 "btrfs_devinfo:complete_healthy_2",
             ),
             (
+                "btrfs_nested_subvolume_dev_number",
+                {
+                    "mount_source": "/dev/nvme0n1p1[/@FAKE-NESTED-SUBVOL]",
+                    "mount_fstype": "btrfs",
+                    "mount_uuid": "FAKE-BTRFS-FSID-NESTED",
+                    "target_st_dev_override": "0:43",
+                    "raw_size": "FAKE-BAD-SIZE\n",
+                    "product_sha_env": "FAKE-BAD-SHA",
+                    "btrfs_filesystems": {
+                        "FAKE-BTRFS-FSID-NESTED": ("nvme0n1p1",),
+                    },
+                },
+                "btrfs_members:partition:nvme0n1p1->nvme0n1",
+                "/dev/nvme0n1p1",
+                "direct",
+                "btrfs_devinfo:complete_healthy_1",
+            ),
+            (
                 "btrfs_same_disk_mixed_stacked",
                 {
                     "mount_source": "/dev/mapper/FAKE-MAPPER-MARKER-7766[/@FAKE-SUBVOL-3322]",
@@ -3578,12 +4135,14 @@ fi
                 self.assertEqual(_snapshot_tree_hashes(fixtures), before_hashes)
                 m_txt = (out / "machine.txt").read_text()
                 self.assertIn("storage_block_bus=nvme", m_txt)
+                self.assertIn("storage_block_controller=nvme:pcie:pci", m_txt)
+                self.assertNotIn("storage_nvme_model=", m_txt)
                 self.assertIn(f"storage_mount_source={expected_canon}", m_txt)
                 self.assertIn(f"storage_mount_resolved={expected_canon}", m_txt)
                 self.assertIn(f"storage_mount_source_kind={expected_kind}", m_txt)
                 self.assertIn(f"storage_fs_evidence={expected_ev}", m_txt)
                 self.assertIn(f"storage_block_lineage={expected_lineage}", m_txt)
-                # Verify ZERO fake identifier markers leak across stdout, stderr, or machine.txt!
+                # Verify ZERO fake identifier/model/size/sha markers leak across stdout, stderr, or machine.txt!
                 for surface_name, text in (("stdout", res.stdout), ("stderr", res.stderr), ("machine.txt", m_txt)):
                     self.assertNotIn("FAKE-", text, f"{label}: fake marker leaked to {surface_name}")
                 vc.validate_stage(
@@ -3752,6 +4311,53 @@ fi
                 {"block_dev_slaves": ("FAKE-SLAVE-0", "FAKE-SLAVE-1")},
                 "nvme0n1",
                 "has underlying slaves",
+            ),
+            (
+                "nvme_loop_of_transport_refused",
+                {"nvme_transport": "loop"},
+                "nvme0n1",
+                "not local PCIe",
+            ),
+            (
+                "reused_source_alias_cannot_override_mount",
+                {
+                    "mount_source": "/dev/mapper/FAKE-REUSED-MAPPER",
+                    "dev_symlinks": {"mapper/FAKE-REUSED-MAPPER": "../nvme0n1p1"},
+                    "other_disks": {"sda": ("sda1",)},
+                    "target_st_dev_override": "8:1",
+                },
+                "nvme0n1",
+                "disagrees with live mounted kernel block device",
+            ),
+            (
+                "tmpfs_overmount_hiding_ext4_work_refused",
+                {
+                    "mount_source": "/dev/nvme0n1p1",
+                    "mountinfo_override": (
+                        "1 0 259:0 / / rw,relatime - ext4 /dev/nvme0n1 rw\n"
+                        "2 1 259:2 / {ROOT} rw,relatime - ext4 /dev/nvme0n1p2 rw\n"
+                        "3 2 259:1 / {WORK} rw,relatime - ext4 /dev/nvme0n1p1 rw\n"
+                        "4 2 0:65 / {ROOT} rw,nosuid - tmpfs tmpfs rw\n"
+                    ),
+                },
+                "nvme0n1",
+                "non-block / virtual filesystem",
+            ),
+            (
+                "scsi_virtio_disk_refused_by_runner",
+                {
+                    "block_dev": "sda",
+                    "mount_source": "/dev/sda1",
+                    "controller_mode": "scsi_virtio",
+                },
+                "sda",
+                "virtual or non-local",
+            ),
+            (
+                "untrusted_arch_sanitized_by_runner",
+                {"uname_arch": "FAKE-ARCH-9999"},
+                "nvme0n1",
+                "requires aarch64",
             ),
             (
                 "multi_disk_md_partition",

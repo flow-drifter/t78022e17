@@ -25,26 +25,20 @@ mod imp {
 
     // POSIX `clock_getcpuclockid` and `clock_gettime` live directly in `libc.so.6` on glibc >= 2.17
     // (both x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and musl.
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+
     unsafe extern "C" {
         fn clock_getcpuclockid(pid: c_int, clock_id: *mut c_int) -> c_int;
         fn clock_gettime(clock_id: c_int, tp: *mut Timespec) -> c_int;
     }
 
-    pub(super) fn read_cpu_ns(raw_pid: c_int) -> io::Result<u64> {
-        let mut clock_id: c_int = 0;
-        // SAFETY: `clock_id` is a valid writable pointer; `clock_getcpuclockid` returns 0 or a
-        // positive POSIX errno value directly.
-        let rc = unsafe { clock_getcpuclockid(raw_pid, &mut clock_id) };
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
-        }
-
+    fn read_clock_ns(clock_id: c_int) -> io::Result<u64> {
         let mut ts = Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: `clock_id` was just returned by `clock_getcpuclockid`, and `ts` is a valid
-        // writable `Timespec`.
+        // SAFETY: `clock_id` is a valid POSIX/Linux clock ID and `ts` is a valid writable
+        // `Timespec`.
         let rc = unsafe { clock_gettime(clock_id, &mut ts) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
@@ -64,7 +58,22 @@ mod imp {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative timespec tv_nsec"))?;
         secs.checked_mul(1_000_000_000)
             .and_then(|s| s.checked_add(nsecs))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "process CPU nanoseconds overflow"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CPU clock nanoseconds overflow"))
+    }
+
+    pub(super) fn read_cpu_ns(raw_pid: c_int) -> io::Result<u64> {
+        let mut clock_id: c_int = 0;
+        // SAFETY: `clock_id` is a valid writable pointer; `clock_getcpuclockid` returns 0 or a
+        // positive POSIX errno value directly.
+        let rc = unsafe { clock_getcpuclockid(raw_pid, &mut clock_id) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        read_clock_ns(clock_id)
+    }
+
+    pub(super) fn read_thread_cpu_ns() -> io::Result<u64> {
+        read_clock_ns(CLOCK_THREAD_CPUTIME_ID)
     }
 }
 
@@ -78,12 +87,24 @@ mod imp {
             "process CPU clock helper requires 64-bit Linux",
         ))
     }
+
+    pub(super) fn read_thread_cpu_ns() -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "thread CPU clock helper requires 64-bit Linux",
+        ))
+    }
 }
 
 /// Returns total CPU time in nanoseconds consumed by the calling process across all live and
 /// retired threads.
 pub fn self_cpu_ns() -> io::Result<u64> {
     imp::read_cpu_ns(0)
+}
+
+/// Returns CPU time in nanoseconds consumed by the calling thread (`CLOCK_THREAD_CPUTIME_ID`).
+pub fn thread_cpu_ns() -> io::Result<u64> {
+    imp::read_thread_cpu_ns()
 }
 
 /// Returns total CPU time in nanoseconds consumed by process `pid` across all live and retired
@@ -124,7 +145,7 @@ pub fn cpu_delta_ms(start_ns: u64, end_ns: u64) -> io::Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cpu_delta_ms, process_cpu_ns, self_cpu_ns};
+    use super::{cpu_delta_ms, process_cpu_ns, self_cpu_ns, thread_cpu_ns};
     use std::collections::BTreeSet;
     use std::hint::black_box;
     use std::io::{self, BufRead, BufReader, Write};
@@ -180,6 +201,10 @@ mod tests {
             self.child.as_ref().expect("child already reaped").id()
         }
 
+        fn is_live_owned(&self) -> bool {
+            self.child.is_some()
+        }
+
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
             match self.child.as_mut() {
                 Some(c) => {
@@ -190,6 +215,29 @@ mod tests {
                     Ok(status)
                 }
                 None => Ok(None),
+            }
+        }
+
+        /// Waits up to `timeout` for the child to exit cleanly, retaining ownership of `self.child`
+        /// on timeout or polling error so `Drop` still kills and reaps the child.
+        fn wait_exit_bounded(&mut self, timeout: Duration) -> Result<ExitStatus, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.try_wait() {
+                    Ok(Some(status)) => return Ok(status),
+                    Ok(None) => {
+                        if self.child.is_none() {
+                            return Err("worker child already reaped".into());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "timed out after {timeout:?} waiting for worker child exit"
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(format!("poll worker child exit: {e}")),
+                }
             }
         }
 
@@ -356,14 +404,28 @@ mod tests {
             .collect()
     }
 
-    fn burn_cpu(min_wall: Duration) {
-        let end = Instant::now() + min_wall;
+    /// Burns CPU until this thread's own `CLOCK_THREAD_CPUTIME_ID` advances by at least
+    /// `target_cpu_ns` (bounded by `wall_cap`), so retired-thread CPU controls remain reliable
+    /// even under heavy host CPU contention.
+    fn burn_cpu_ns(target_cpu_ns: u64, wall_cap: Duration) -> u64 {
+        let start_cpu = thread_cpu_ns().expect("read thread CPU clock");
+        let wall_deadline = Instant::now() + wall_cap;
         let mut acc = 1u64;
-        while Instant::now() < end {
+        loop {
             for _ in 0..10_000 {
                 acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
             }
             black_box(acc);
+            let elapsed_cpu = thread_cpu_ns()
+                .expect("read thread CPU clock")
+                .saturating_sub(start_cpu);
+            if elapsed_cpu >= target_cpu_ns {
+                return elapsed_cpu;
+            }
+            assert!(
+                Instant::now() < wall_deadline,
+                "thread failed to accrue {target_cpu_ns} ns CPU within {wall_cap:?} wall cap (accrued {elapsed_cpu} ns)"
+            );
         }
     }
 
@@ -397,11 +459,16 @@ mod tests {
             "expected ESRCH from kernel for max encodable pid {max_encodable:#x}"
         );
 
-        // `process_cpu_ns(self_pid)` agrees monotonically with `self_cpu_ns()`.
+        // `process_cpu_ns(self_pid)` agrees monotonically with `self_cpu_ns()`, and
+        // `thread_cpu_ns()` advances monotonically when burning CPU.
         let s0 = self_cpu_ns().unwrap();
         let p1 = process_cpu_ns(std::process::id()).unwrap();
         let s2 = self_cpu_ns().unwrap();
         assert!(s0 <= p1 && p1 <= s2, "expected s0 <= p1 <= s2: {s0}, {p1}, {s2}");
+        let t0 = thread_cpu_ns().unwrap();
+        let burned = burn_cpu_ns(2_000_000, Duration::from_secs(5));
+        let t1 = thread_cpu_ns().unwrap();
+        assert!(burned >= 2_000_000 && t1.saturating_sub(t0) >= 2_000_000);
 
         let err = cpu_delta_ms(100, 99).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -414,25 +481,25 @@ mod tests {
     fn mid_window_worker_child_helper() {
         let sock_path = std::env::var_os(WORKER_CTL_SOCK_ENV)
             .expect("PLAN153_PROC_CPU_CTL_SOCK must be set by parent test");
-        if let Ok(mode) = std::env::var(WORKER_FAULT_ENV) {
-            match mode.as_str() {
-                "exit_early" => std::process::exit(42),
-                "drop_after_connect" => {
-                    let _s = UnixStream::connect(&sock_path).unwrap();
-                    return;
-                }
-                "stall_before_ready" => {
-                    let _s = UnixStream::connect(&sock_path).unwrap();
-                    std::thread::sleep(Duration::from_secs(30));
-                    return;
-                }
-                other => panic!("unknown worker fault mode: {other}"),
+        let fault_mode = std::env::var(WORKER_FAULT_ENV).ok();
+        match fault_mode.as_deref() {
+            Some("exit_early") => std::process::exit(42),
+            Some("drop_after_connect") => {
+                let _s = UnixStream::connect(&sock_path).unwrap();
+                return;
             }
+            Some("stall_before_ready") => {
+                let _s = UnixStream::connect(&sock_path).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            Some("stall_after_bye") | None => {}
+            Some(other) => panic!("unknown worker fault mode: {other}"),
         }
 
         let stream = UnixStream::connect(&sock_path).expect("connect to parent control socket");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut writer = stream.try_clone().unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -444,16 +511,18 @@ mod tests {
         let n = reader.read_line(&mut line).unwrap();
         assert!(n > 0 && line.trim() == "GO", "expected GO command, got {line:?}");
 
-        let tids_before = list_tids(std::process::id());
-        let h = std::thread::spawn(|| {
-            burn_cpu(Duration::from_millis(80));
-        });
-        h.join().unwrap();
-        // Wait for Linux to finish reaping the retired worker from `/proc/self/task` so start
-        // and end TID sets are identical before the parent takes its end reading.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while list_tids(std::process::id()) != tids_before && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
+        if fault_mode.as_deref() != Some("stall_after_bye") {
+            let tids_before = list_tids(std::process::id());
+            let h = std::thread::spawn(|| {
+                burn_cpu_ns(80_000_000, Duration::from_secs(15));
+            });
+            h.join().unwrap();
+            // Wait for Linux to finish reaping the retired worker from `/proc/self/task` so start
+            // and end TID sets are identical before the parent takes its end reading.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while list_tids(std::process::id()) != tids_before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
 
         writeln!(writer, "DONE").unwrap();
@@ -461,11 +530,16 @@ mod tests {
 
         line.clear();
         let _ = reader.read_line(&mut line);
+        if fault_mode.as_deref() == Some("stall_after_bye") {
+            // Hang intentionally after receiving `BYE` to verify bounded parent exit wait and
+            // retained cleanup ownership on timeout.
+            std::thread::sleep(Duration::from_secs(30));
+        }
     }
 
     #[test]
     fn child_process_captures_mid_window_retired_worker_and_rejects_exited_pid() {
-        let mut worker = WorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+        let mut worker = WorkerChildHandle::spawn(None, Duration::from_secs(20), Duration::from_secs(20))
             .expect("spawn and handshake worker child");
         let pid = worker.pid();
 
@@ -479,7 +553,7 @@ mod tests {
         let delta_ms = cpu_delta_ms(cpu0, cpu1).unwrap();
 
         // Start and end TID sets are identical (a TID-set sweep would see zero worker threads),
-        // yet `clock_getcpuclockid(pid)` MUST capture the retired worker's ~80 ms CPU burn.
+        // yet `clock_getcpuclockid(pid)` MUST capture the retired worker's 80 ms CPU burn.
         assert_eq!(
             tids_before, tids_after,
             "expected identical start/end TID sets after mid-window worker retirement"
@@ -494,7 +568,7 @@ mod tests {
         // Wait until the child has exited into unreaped zombie state (`State: Z`) to verify the
         // exact final-boundary contract: Linux's `clock_getcpuclockid(pid)` still succeeds on an
         // unreaped zombie, so callers MUST check `try_wait()` after the final CPU read.
-        let z_deadline = Instant::now() + Duration::from_secs(2);
+        let z_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < z_deadline {
             if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
                 && status_txt.lines().any(|l| l.starts_with("State:\tZ"))
@@ -560,10 +634,54 @@ mod tests {
     }
 
     #[test]
+    fn child_post_bye_stall_times_out_and_reaps_child() {
+        let mut worker = WorkerChildHandle::spawn(
+            Some("stall_after_bye"),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .expect("spawn stall_after_bye worker child");
+        let pid = worker.pid();
+        worker.send_cmd("GO").unwrap();
+        worker.expect_line("DONE").unwrap();
+        worker.send_cmd("BYE").unwrap();
+
+        let t0 = Instant::now();
+        let err = worker
+            .child
+            .wait_exit_bounded(Duration::from_millis(200))
+            .expect_err("stalled post-BYE child must time out");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error after post-BYE stall, got {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(5),
+            "post-BYE wait_exit_bounded did not honor short timeout budget: elapsed={elapsed:?}"
+        );
+        assert!(
+            worker.child.is_live_owned(),
+            "ChildGuard must retain child ownership after wait_exit_bounded timeout"
+        );
+        assert!(
+            process_cpu_ns(pid).is_ok(),
+            "stalled child pid {pid} should remain owned until guard drop"
+        );
+
+        drop(worker);
+        assert_eq!(
+            process_cpu_ns(pid).unwrap_err().raw_os_error(),
+            Some(3),
+            "dropping guard after post-BYE timeout must kill and reap pid {pid}"
+        );
+    }
+
+    #[test]
     fn self_cpu_clock_captures_mid_window_retired_worker() {
         let c0 = self_cpu_ns().unwrap();
         let h = std::thread::spawn(|| {
-            burn_cpu(Duration::from_millis(60));
+            burn_cpu_ns(60_000_000, Duration::from_secs(15));
         });
         h.join().unwrap();
         let c1 = self_cpu_ns().unwrap();

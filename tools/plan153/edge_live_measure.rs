@@ -57,7 +57,7 @@ use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_r
 use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::psl::PublicSuffixList;
 use picket_rules::{Flags, QueryCtx};
-use plan153_proc_cpu::{cpu_delta_ms, process_cpu_ns, self_cpu_ns};
+use plan153_proc_cpu::{cpu_delta_ms, process_cpu_ns, self_cpu_ns, thread_cpu_ns};
 use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
@@ -2690,6 +2690,10 @@ impl SyncWorkerChildGuard {
         self.child.as_ref().expect("worker child already reaped").id()
     }
 
+    fn is_live_owned(&self) -> bool {
+        self.child.is_some()
+    }
+
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match self.child.as_mut() {
             Some(c) => {
@@ -2703,9 +2707,27 @@ impl SyncWorkerChildGuard {
         }
     }
 
-    fn wait_success(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let mut child = self.child.take().expect("worker child already reaped");
-        child.wait()
+    /// Waits up to `timeout` for the child to exit cleanly, retaining ownership of `self.child`
+    /// on timeout or polling error so `Drop` still kills and reaps the child.
+    fn wait_exit_bounded(&mut self, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    if self.child.is_none() {
+                        return Err("worker child already reaped".into());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out after {timeout:?} waiting for worker child exit"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("poll worker child exit: {e}")),
+            }
+        }
     }
 
     fn reap(&mut self) {
@@ -3052,20 +3074,20 @@ fn mid_window_worker_child_helper() {
 
     let sock_path = std::env::var_os(LIVE_WORKER_CTL_SOCK_ENV)
         .expect("PLAN153_LIVE_WORKER_CTL_SOCK must be set by parent test");
-    if let Ok(mode) = std::env::var(LIVE_WORKER_FAULT_ENV) {
-        match mode.as_str() {
-            "exit_early" => std::process::exit(42),
-            "drop_after_connect" => {
-                let _s = UnixStream::connect(&sock_path).unwrap();
-                return;
-            }
-            "stall_before_ready" => {
-                let _s = UnixStream::connect(&sock_path).unwrap();
-                std::thread::sleep(Duration::from_secs(30));
-                return;
-            }
-            other => panic!("unknown worker fault mode: {other}"),
+    let fault_mode = std::env::var(LIVE_WORKER_FAULT_ENV).ok();
+    match fault_mode.as_deref() {
+        Some("exit_early") => std::process::exit(42),
+        Some("drop_after_connect") => {
+            let _s = UnixStream::connect(&sock_path).unwrap();
+            return;
         }
+        Some("stall_before_ready") => {
+            let _s = UnixStream::connect(&sock_path).unwrap();
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        Some("stall_after_bye") | None => {}
+        Some(other) => panic!("unknown worker fault mode: {other}"),
     }
 
     let list_self_tids = || -> BTreeSet<u32> {
@@ -3076,10 +3098,10 @@ fn mid_window_worker_child_helper() {
     };
     let stream = UnixStream::connect(&sock_path).expect("connect to parent worker control socket");
     stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
+        .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
+        .set_write_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
@@ -3092,21 +3114,37 @@ fn mid_window_worker_child_helper() {
     let n = reader.read_line(&mut line).unwrap();
     assert!(n > 0 && line.trim() == "GO", "expected GO command, got {line:?}");
 
-    let tids_before = list_self_tids();
-    let worker = std::thread::spawn(|| {
-        let end = Instant::now() + Duration::from_millis(80);
-        let mut acc = 1u64;
-        while Instant::now() < end {
-            for _ in 0..10_000 {
-                acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+    if fault_mode.as_deref() != Some("stall_after_bye") {
+        let tids_before = list_self_tids();
+        let worker = std::thread::spawn(|| {
+            // Drive the burn loop against this thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`)
+            // rather than wall time so retired-thread CPU controls remain reliable under heavy
+            // host CPU contention.
+            let start_cpu = thread_cpu_ns().expect("read thread CPU clock");
+            let wall_deadline = Instant::now() + Duration::from_secs(15);
+            let mut acc = 1u64;
+            loop {
+                for _ in 0..10_000 {
+                    acc = acc.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
+                std::hint::black_box(acc);
+                let elapsed_cpu = thread_cpu_ns()
+                    .expect("read thread CPU clock")
+                    .saturating_sub(start_cpu);
+                if elapsed_cpu >= 80_000_000 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < wall_deadline,
+                    "retired worker failed to accrue 80 ms CPU within 15 s wall cap (accrued {elapsed_cpu} ns)"
+                );
             }
-            std::hint::black_box(acc);
+        });
+        worker.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while list_self_tids() != tids_before && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
         }
-    });
-    worker.join().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while list_self_tids() != tids_before && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(2));
     }
 
     writeln!(writer, "DONE").unwrap();
@@ -3118,6 +3156,11 @@ fn mid_window_worker_child_helper() {
         reason = "best-effort wait for parent BYE or socket EOF before helper exit"
     )]
     let _ = reader.read_line(&mut line);
+    if fault_mode.as_deref() == Some("stall_after_bye") {
+        // Hang intentionally after receiving `BYE` to verify bounded synchronous exit wait and
+        // retained cleanup ownership on timeout.
+        std::thread::sleep(Duration::from_secs(30));
+    }
 }
 
 #[test]
@@ -3153,7 +3196,7 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
     };
 
     let mut worker =
-        SyncWorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+        SyncWorkerChildHandle::spawn(None, Duration::from_secs(20), Duration::from_secs(20))
             .expect("spawn and handshake sync worker child");
     let pid = worker.pid();
 
@@ -3175,7 +3218,11 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
     );
 
     worker.send_cmd("BYE").unwrap();
-    assert!(worker.child.wait_success().unwrap().success());
+    let status = worker
+        .child
+        .wait_exit_bounded(Duration::from_secs(5))
+        .expect("worker child must exit promptly after BYE");
+    assert!(status.success(), "worker child exited with {status}");
 
     // After child exits and is reaped, reading its CPU clock must fail closed (`ESRCH`).
     assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
@@ -3184,7 +3231,7 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn final_boundary_child_exit_is_caught_after_cpu_read() {
     let mut worker =
-        AsyncWorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+        AsyncWorkerChildHandle::spawn(None, Duration::from_secs(20), Duration::from_secs(20))
             .await
             .expect("spawn and handshake async worker child");
     let pid = worker.pid;
@@ -3196,11 +3243,11 @@ async fn final_boundary_child_exit_is_caught_after_cpu_read() {
     // Drive the worker and then tell the child to exit on the final boundary without reaping it
     // first, reproducing a child crashing/exiting right before the end CPU read.
     worker
-        .send_cmd("GO", Duration::from_secs(5))
+        .send_cmd("GO", Duration::from_secs(20))
         .await
         .unwrap();
     worker
-        .expect_line("DONE", Duration::from_secs(5))
+        .expect_line("DONE", Duration::from_secs(20))
         .await
         .unwrap();
     worker
@@ -3209,7 +3256,7 @@ async fn final_boundary_child_exit_is_caught_after_cpu_read() {
         .unwrap();
 
     // Wait until the process enters unreaped zombie state (`State: Z`).
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_zombie = false;
     while Instant::now() < deadline {
         if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -3284,6 +3331,50 @@ async fn mid_window_worker_handshake_failure_and_timeout_reap_child() {
             "async fault={fault}: guard must kill and reap worker pid {async_pid}"
         );
     }
+}
+
+#[test]
+fn sync_worker_post_bye_stall_times_out_and_reaps_child() {
+    let mut worker = SyncWorkerChildHandle::spawn(
+        Some("stall_after_bye"),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .expect("spawn stall_after_bye sync worker child");
+    let pid = worker.pid();
+    worker.send_cmd("GO").unwrap();
+    worker.expect_line("DONE").unwrap();
+    worker.send_cmd("BYE").unwrap();
+
+    let t0 = Instant::now();
+    let err = worker
+        .child
+        .wait_exit_bounded(Duration::from_millis(200))
+        .expect_err("stalled post-BYE sync worker must time out");
+    let elapsed = t0.elapsed();
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error after post-BYE stall, got {err:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(5),
+        "post-BYE wait_exit_bounded did not honor short timeout budget: elapsed={elapsed:?}"
+    );
+    assert!(
+        worker.child.is_live_owned(),
+        "SyncWorkerChildGuard must retain child ownership after wait_exit_bounded timeout"
+    );
+    assert!(
+        capture_process_cpu_ns(pid).is_ok(),
+        "stalled child pid {pid} should remain owned until guard drop"
+    );
+
+    drop(worker);
+    assert_eq!(
+        capture_process_cpu_ns(pid).unwrap_err().raw_os_error(),
+        Some(3),
+        "dropping guard after post-BYE timeout must kill and reap pid {pid}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

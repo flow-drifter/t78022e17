@@ -498,41 +498,60 @@ predate these fixes):
   per-run scratch subdirectory (`RunScratchDir`, removed on drop) inside the directory it is given,
   never deleting or overwriting pre-existing sibling files when run standalone;
   `edge_live_measure.rs` similarly uses exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
-  `arm-cold-probe` resolves kernel BDI `read_ahead_kb` across whole disks and stacked block devices
-  (`/sys/class/bdi/<maj>:<min>` or `/sys/dev/block/<maj>:<min>/bdi`), partitioned block devices
-  (verifying `/sys/dev/block/<maj>:<min>/partition` and resolving the parent whole-disk BDI), and
-  Btrfs mounts/subvolumes (`major == 0` matched against `/proc/self/mountinfo` to resolve
-  `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb`, with legacy single-filesystem `0:<minor>` / `btrfs-*`
-  fallbacks), while failing closed on non-block mounts (`tmpfs`, `overlay`, etc.) and missing or
-  ambiguous BDI evidence.
-- **Bounded libtest-independent child handshakes.** Retired-thread child-process tests in
-  `tools/plan153/proc-cpu` and `tools/plan153/edge_live_measure.rs` coordinate over a private Unix
-  domain socket with bounded accept/read/write timeouts and immediate RAII child reaping guards
-  (instead of parsing `READY`/`DONE` from child stdout, which hangs under `RUST_TEST_THREADS=1`
-  where `libtest` omits a newline before the test body).
+  `arm-cold-probe` resolves kernel BDI `read_ahead_kb` by first walking `/proc/self/mountinfo`'s
+  `(mount_id, parent_id, mount_point)` tree to bind to the **currently visible mount** for the
+  measured directory (respecting overmounts, ignoring hidden deeper submounts, and rejecting
+  visible `tmpfs`/`overlay` or non-block mounts), then verifying `st_dev` against that mount
+  across whole disks and stacked block devices (`/sys/class/bdi/<maj>:<min>` or
+  `/sys/dev/block/<maj>:<min>/bdi`), partitioned block devices (verifying
+  `/sys/dev/block/<maj>:<min>/partition` and resolving the parent whole-disk BDI), and Btrfs
+  mounts/subvolumes (requiring a kernel-bound `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb` or
+  `dev_t`-bound `/sys/class/bdi/0:<minor>` match; lone unbound `/sys/class/bdi/btrfs-*` entries
+  are refused), while failing closed on missing or ambiguous BDI evidence.
+- **Bounded libtest-independent child handshakes, CPU-clock worker controls, and isolated exact-heap
+  controls.** Retired-thread child-process tests in `tools/plan153/proc-cpu` and
+  `tools/plan153/edge_live_measure.rs` coordinate over a private Unix domain socket with bounded
+  accept/read/write timeouts, bounded post-`BYE` child exit waits (`wait_exit_bounded`) that retain
+  guard ownership on timeout so `Drop` kills and reaps stalled children, and worker burn loops
+  driven by `CLOCK_THREAD_CPUTIME_ID` (`plan153_proc_cpu::thread_cpu_ns`, bounded by a wall-clock
+  safety cap) instead of wall time so controls stay reliable under CPU contention. In
+  `tools/plan153/edge_heap_measure.rs`, the five exact-`GLOBAL` `PeakAlloc` control tests isolate
+  themselves into bounded single-test child processes (`PLAN153_EXACT_HEAP_TEST_CHILD=1`) so
+  concurrent `libtest` execution (`RUST_TEST_THREADS=1/2/4`) never perturbs exact-byte assertions.
 - **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`) and strict publication gate.**
   `run_unifi_arm.sh` is at parity with `run_campaign.sh`: validates `aarch64` architecture,
   `PLAN153_REPEATS`, and a recognized physical whole-disk block device (`nvme*n*`, `mmcblk*`,
   `sd*`, `hd*`, rejecting virtual/memory-backed devices such as `nullb0`) with a readable
   `/sys/block/<block_dev>/stat` counter up front before claiming the work lock, and verifies
   workload-filesystem -> single physical backing-disk lineage (`verify_campaign.py check-storage`,
-  requiring positive kernel sysfs hardware-bus evidence — non-virtual `/sys/block/<block_dev>` with
-  a valid `/sys/block/<block_dev>/device/subsystem` bus recorded as `storage_block_bus`, zero
-  slaves, and no `sb=` alternate ext superblock or empty mount options; requiring complete
-  filesystem-specific physical-write evidence — `ext2`/`ext3`/`ext4` superblock verification at
-  offset 1024 proving an internal or absent journal with no
+  binding the live mounted object via `--target-path`, `/proc/self/mountinfo`'s visible-mount tree,
+  `/sys/dev/block/<maj>:<min>` + superblock `st_rdev` checks for `ext2`/`ext3`/`ext4`, and
+  live `BTRFS_IOC_FS_INFO` ioctl identity + device count for `btrfs` subvolumes so reused source
+  aliases such as `/dev/mapper/...` or `/dev/disk/by-uuid/...` cannot override the mounted kernel
+  object; requiring positive kernel sysfs hardware-bus and controller-ancestry evidence —
+  non-virtual `/sys/block/<block_dev>` with valid `/sys/block/<block_dev>/device/subsystem` bus
+  recorded as `storage_block_bus` and hardware controller/transport ancestry recorded as
+  host-identifier-free `storage_block_controller`, rejecting virtual/paravirtual/simulated/network
+  transports such as `virtio_scsi`, `scsi_debug`, `hv_storvsc`, `vmw_pvscsi`, `tcm_loop`,
+  `iscsi_tcp`, `vhci_hcd`, `dummy_hcd`, `xen_scsifront`, NVMe-oF non-`pcie` transports, and
+  missing controller drivers; zero slaves; non-empty mount options with no `sb=` alternate ext
+  superblock; complete filesystem-specific physical-write evidence — `ext2`/`ext3`/`ext4`
+  superblock verification at offset 1024 proving an internal or absent journal with no
   `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy same-disk `btrfs`
   with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched `devinfo/*/missing == 0`
   evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`, `bcachefs`, degraded/missing-
   `devinfo` Btrfs, external-journal ext4, `tmpfs`, `nullb0`/virtual devices, multi-disk
-  `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly sanitized canonical kernel
-  device paths, `storage_block_bus`, provenance kind `storage_mount_source_kind`, and
-  `storage_fs_evidence` with zero untrusted device names, volume UUIDs, disk serials, subvol
-  names, mapper/VG names, or raw Btrfs `<fsid>` paths echoed in `machine.txt` or diagnostics)
+  `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly sanitized allowlisted
+  `storage_*` fields — omitting `device/model` (`storage_nvme_model`) and raw `nvme smart-log`,
+  sanitizing `storage_size_gib`, `product_sha`, `cpu0_governor`, `cpu0_freq_khz`, and `arch`
+  errors, writing staged `machine.txt` directly without teeing untrusted values to stdout, and
+  never echoing untrusted device names, volume UUIDs, disk serials, subvol names, mapper/VG
+  names, or raw Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
   before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
-  `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture and `PLAN153_REPEATS` up
+  `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture (without echoing raw
+  untrusted `uname` strings) and `PLAN153_REPEATS` up
   front. Both runners unconditionally export `PLAN153_SKIP_COMPANIONS=0` (so an inherited
   `PLAN153_SKIP_COMPANIONS=1` cannot drop the four companion variants), verify production
   `picket-edge` has no `testkit`, `PublicationObserver`, `plan153_peak_alloc`, or
@@ -540,8 +559,9 @@ predate these fixes):
   `--schema current` mode after every step and across the whole staging directory before publishing
   `machine.txt`. The `--schema current` gate (kept separate from explicit `--schema legacy-archive`
   used only for historical `2026-12-05` runs) parses JSON strictly, rejects `libtest`
-  zero-match/wrong-test/ignored outputs, rejects duplicate `storage_*` and required `machine.txt`
-  fields, enforces strict JSON-type-aware stream-to-summary
+  zero-match/wrong-test/ignored outputs, allowlists public `storage_*` keys (rejecting
+  `storage_nvme_model`, unknown `storage_*` keys, duplicate `storage_*` and required `machine.txt`
+  fields, and any `storage_*` keys on non-UniFi runners), enforces strict JSON-type-aware stream-to-summary
   equivalence (`LIVE_ROW` vs `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs
   `OVERRIDES_REVERT_SUMMARY.cases`, rejecting `false` vs numeric `0`), enforces every
   producer/consumer field (`window_p99_us`, typed integer indices rejecting boolean `batch_index`,
@@ -552,10 +572,11 @@ predate these fixes):
   sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt` and all four
   live-edge logs, validates runner architecture across `machine.txt` and every artifact (requiring
   `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a recognized
-  physical whole-disk `block_dev` + consistent `storage_block_bus`, sanitized canonical
+  physical whole-disk `block_dev` + consistent `storage_block_bus` + `storage_block_controller`, sanitized canonical
   source/parent/member single-disk storage lineage and filesystem evidence (`storage_mount_source ==
   storage_mount_resolved`, `storage_mount_source_kind`, `storage_fs_evidence`, plus
   `storage_fs_members` and `btrfs_members:` chains for `btrfs`; refusing `nullb0`/virtual devices,
+  virtual SCSI/NVMe-oF controllers,
   leaked alias paths such as `/dev/disk/by-uuid/...`, missing/external-journal ext4 evidence,
   unenumerated or missing-`devinfo` Btrfs, `f2fs`/`xfs`/`zfs`/`bcachefs`, multi-disk
   `dm`/`md`/Btrfs arrays, mismatched direct sources such as `/dev/sda1` claimed as an NVMe

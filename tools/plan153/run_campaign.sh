@@ -12,7 +12,7 @@ arch=$(uname -m)
 case "$arch" in
   x86_64) runner_kind="hosted-x86" ;;
   aarch64) runner_kind="hosted-arm64" ;;
-  *) echo "ERROR: unsupported runner architecture '$arch' (expected x86_64 or aarch64)" >&2; exit 1 ;;
+  *) echo "ERROR: unsupported runner architecture (expected x86_64 or aarch64)" >&2; exit 1 ;;
 esac
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
 [[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
