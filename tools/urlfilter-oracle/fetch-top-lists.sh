@@ -898,6 +898,7 @@ acquire_publish_locks() { # display-snaps
 # so a newer `./current` installed by another actor is never overwritten.
 rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-link new-target
 	rdcs_new_id="$1"; rdcs_prev_kind="$2"; rdcs_prev_target="$3"; rdcs_tmp="$4"
+	rdcs_new_target="$5"
 	[ "$(stat_id "./$CURRENT_LINK" || true)" = "$rdcs_new_id" ] || return 0
 	case "$rdcs_prev_kind" in
 	absent)
@@ -909,10 +910,10 @@ rollback_detached_current_switch() { # expected-inode prev-kind prev-target tmp-
 		# detached `snapshots/` inode.
 		case "$rdcs_prev_target" in
 		"$SNAPSHOTS_DIR"/.hold.*)
-			rdcs_named_id=${5#"$SNAPSHOTS_DIR"/}
-			if [ ! -e "./$rdcs_prev_target" ] && [ "$5" = "$SNAPSHOTS_DIR/$rdcs_named_id" ] &&
+			rdcs_named_id=${rdcs_new_target#"$SNAPSHOTS_DIR"/}
+			if [ ! -e "./$rdcs_prev_target" ] && [ "$rdcs_new_target" = "$SNAPSHOTS_DIR/$rdcs_named_id" ] &&
 				is_hex_len "$rdcs_named_id" 16 && [ ! -L "./$SNAPSHOTS_DIR" ] &&
-				( verify_dir "./$5" "$rdcs_named_id" ) >/dev/null 2>&1; then
+				( verify_dir "./$rdcs_new_target" "$rdcs_named_id" ) >/dev/null 2>&1; then
 				return 1
 			fi
 			;;
