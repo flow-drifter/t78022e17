@@ -283,17 +283,32 @@ impl Hub {
             .collect();
         // A row that can't be read fails the refresh (the registry stays as it was, marked
         // stale), never a map missing that edge, which would read as its deletion. The rows that
-        // were read still end the sessions of keys they replaced, as a full refresh would; an
-        // edge whose row wasn't read keeps its session.
+        // were read still end the sessions of keys they replaced, as a full refresh would, and
+        // the edges' ids, read on their own, end the sessions of edges deleted. An edge whose row
+        // wasn't read keeps its session; so does every edge missing from the rows when an id
+        // can't be read either, as a deleted edge can't be told from it then.
         if let Some(e) = unreadable {
+            let present: Option<std::collections::HashSet<String>> = c
+                .prepare("SELECT id FROM edges")
+                .and_then(|mut st| {
+                    st.query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<_>>()
+                })
+                .ok();
             if let Ok(mut s) = self.sessions.lock() {
                 s.retain(|edge, slot| {
-                    let keep = by_id.get(edge).is_none_or(|fp| *fp == slot.fingerprint);
+                    let keep = match by_id.get(edge) {
+                        Some(fp) => *fp == slot.fingerprint,
+                        None => present.as_ref().is_none_or(|p| p.contains(edge)),
+                    };
                     if !keep {
                         slot.close.cancel();
                     }
                     keep
                 });
+            }
+            if let (Some(p), Ok(mut l)) = (&present, self.live.lock()) {
+                l.retain(|edge, _| p.contains(edge));
             }
             return Err(e);
         }
@@ -792,10 +807,15 @@ mod tests {
         // #102: a refresh missing an edge would read as its deletion (its session closed, its
         // retention input gone) and clear the stale mark: a row that can't be read fails it.
         let hub = Hub::new();
-        hub.refresh_registry(&edges(&[("e1", "SHA256:e1"), ("e2", "SHA256:e2")]))
-            .unwrap();
+        hub.refresh_registry(&edges(&[
+            ("e1", "SHA256:e1"),
+            ("e2", "SHA256:e2"),
+            ("e3", "SHA256:e3"),
+        ]))
+        .unwrap();
         let rotated = hub.register("e1", "SHA256:e1", None, addr(), "b1").unwrap();
         let unread = hub.register("e2", "SHA256:e2", None, addr(), "b1").unwrap();
+        let deleted = hub.register("e3", "SHA256:e3", None, addr(), "b1").unwrap();
         let c = edges(&[("e1", "SHA256:e1-new")]);
         c.execute("INSERT INTO edges VALUES ('e2', NULL, 'SHA256:e2')", [])
             .unwrap();
@@ -804,6 +824,10 @@ mod tests {
         assert!(
             rotated.close.is_cancelled(),
             "a key the rows read replaced still ends its session"
+        );
+        assert!(
+            deleted.close.is_cancelled(),
+            "an edge deleted still ends its session"
         );
         assert!(
             !unread.close.is_cancelled(),
