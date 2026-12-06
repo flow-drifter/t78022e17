@@ -95,6 +95,15 @@ pub struct EdgeState {
     /// The LAN CA's current root: edges replace managed certificates another root issued
     /// (`EdgeConfig.lanca_root`; core.md §11, edge.md §5).
     pub lanca_root: Option<String>,
+    /// The features the edge reported in its current key's hello (`Hello::features`); `None`
+    /// until it has reported. A config that routes through a proxy renders only for an edge that
+    /// lists `proxy_routes` (#66): an older one would connect directly.
+    pub features: Option<Vec<String>>,
+}
+
+/// Whether an edge that reported `features` runs `feature`.
+pub fn supports_feature(features: Option<&[String]>, feature: &str) -> bool {
+    features.is_some_and(|f| f.iter().any(|x| x == feature))
 }
 
 impl EdgeState {
@@ -113,6 +122,7 @@ impl EdgeState {
             .map(|a| a.provider.as_str())
             .collect();
         EdgeState {
+            features: Some(vec![picket_api::session::feature::PROXY_ROUTES.to_owned()]),
             lookup_modules: Some(
                 model
                     .lookup_providers
@@ -214,6 +224,14 @@ pub enum RenderError {
         module: String,
         provider: String,
     },
+    /// The config routes through a proxy and the edge doesn't report the feature (#66): an
+    /// older edge would ignore the route and connect directly, so core holds it back.
+    #[error("edge {edge:?} doesn't report {feature:?}, which routing through proxy {proxy:?} needs")]
+    MissingFeature {
+        edge: String,
+        feature: &'static str,
+        proxy: String,
+    },
     #[error("no edge {0:?}")]
     UnknownEdge(String),
     #[error("cannot serialise the config: {0}")]
@@ -235,9 +253,12 @@ pub enum RenderError {
 pub fn edge_groups(model: &Model) -> BTreeSet<String> {
     let mut groups = forwarding_groups(model);
     for pid in sync_providers(model) {
+        // A provider with its own proxy has the proxy resolve its names: its DNS group is
+        // unused, so it isn't sent (nor its route's proxy and credentials).
         if let Some(g) = model
             .lookup_providers
             .get(&pid)
+            .filter(|p| p.proxy.is_none())
             .and_then(|p| p.dns_group.as_ref())
             && model.upstream_groups.contains_key(g)
         {
@@ -245,6 +266,28 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
         }
     }
     groups
+}
+
+/// The proxies every edge routes through (#66): its groups' routes, its sync lookup providers'
+/// own proxies, and the routes of the groups a `dns` provider's servers come from. Every edge
+/// renders every profile, so the set is the same for each edge.
+pub fn edge_proxies(model: &Model) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = edge_groups(model)
+        .iter()
+        .filter_map(|g| model.upstream_groups.get(g)?.proxy.clone())
+        .collect();
+    for pid in sync_providers(model) {
+        let Some(p) = model.lookup_providers.get(&pid) else {
+            continue;
+        };
+        out.extend(p.proxy.clone());
+        out.extend(
+            crate::config::shared::lookup_group(p)
+                .and_then(|g| model.upstream_groups.get(g))
+                .and_then(|g| g.proxy.clone()),
+        );
+    }
+    out
 }
 
 /// The groups edges forward clients' queries through: each profile's, and those of the forward
@@ -265,6 +308,10 @@ pub fn forwarding_groups(model: &Model) -> BTreeSet<String> {
 /// The group a provider's host names resolve through on an edge (#66): its own `dns_group`, or
 /// the default profile's group when it inherits. `None` leaves the choice to the edge.
 pub fn edge_dns_group(model: &Model, provider: &crate::config::model::LookupProviderDef) -> Option<String> {
+    // Its own proxy resolves its names: no group is used.
+    if provider.proxy.is_some() {
+        return None;
+    }
     provider.dns_group.clone().or_else(|| {
         model
             .settings
@@ -282,16 +329,21 @@ fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::
     use crate::config::model::{ProxyAuth, ProxyProtocol};
     use picket_api::edge_config::ProxyProtocol as Wire;
     let reference = |name: &str| format!("{}{name}}}", picket_lookup::secrets::SECRET_PREFIX);
-    let (username, password) = match &p.authentication {
-        None => (None, None),
+    let (username, username_secret, password) = match &p.authentication {
+        None => (None, None, None),
+        // A typed username stays a literal, whatever it reads like.
         Some(ProxyAuth::PlainUsername {
             username,
             password_secret,
-        }) => (Some(username.clone()), Some(reference(password_secret))),
+        }) => (Some(username.clone()), None, Some(reference(password_secret))),
         Some(ProxyAuth::SecretUsername {
             username_secret,
             password_secret,
-        }) => (Some(reference(username_secret)), Some(reference(password_secret))),
+        }) => (
+            None,
+            Some(reference(username_secret)),
+            Some(reference(password_secret)),
+        ),
     };
     let trust = crate::config::trust::roots_of(model, p.trust_store.as_deref());
     picket_api::edge_config::Proxy {
@@ -305,6 +357,7 @@ fn edge_proxy(model: &Model, p: &crate::config::model::ProxyDef) -> picket_api::
         trust_store: trust.pem,
         mozilla_roots: trust.mozilla_roots,
         username,
+        username_secret,
         password,
     }
 }
@@ -601,6 +654,19 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
         p.config = crate::config::credentials::mask(&p.config);
     }
 
+    // An edge that doesn't run routes would ignore them and connect directly (#66).
+    if let Some(proxy) = cfg.proxies.keys().next()
+        && !supports_feature(
+            state.features.as_deref(),
+            picket_api::session::feature::PROXY_ROUTES,
+        )
+    {
+        return Err(RenderError::MissingFeature {
+            edge: edge_id.to_owned(),
+            feature: picket_api::session::feature::PROXY_ROUTES,
+            proxy: proxy.clone(),
+        });
+    }
     let targets = Targets {
         bundles: heads,
         verdict_sets,
@@ -1096,7 +1162,10 @@ mod tests {
     }
 
     fn state() -> EdgeState {
-        let mut s = EdgeState::default();
+        let mut s = EdgeState {
+            features: Some(vec![picket_api::session::feature::PROXY_ROUTES.to_owned()]),
+            ..EdgeState::default()
+        };
         for b in [
             "allow-common",
             "block-common",
@@ -1300,7 +1369,8 @@ mod tests {
     /// #66: a routed group and a proxied lookup provider take their proxies to the edge with
     /// credential references only (the values go in the sealed envelope), an HTTPS proxy's trust
     /// store as its certificates; a proxy nothing on the edge uses stays on core; a provider
-    /// that inherits its DNS group gets the default profile's.
+    /// with its own proxy takes no DNS group, and a direct one that inherits its DNS group gets
+    /// the default profile's.
     #[test]
     fn edges_get_the_proxies_they_run_with_credential_references() {
         use crate::config::model::{ProxyAuth, ProxyDef, ProxyProtocol, ReachableFrom};
@@ -1351,19 +1421,16 @@ mod tests {
         assert_eq!(c.upstream_groups[&group].proxy.as_deref(), Some("grp"));
         assert_eq!(c.proxies.keys().collect::<Vec<_>>(), ["api", "grp"]);
         assert_eq!(c.proxies["grp"].username.as_deref(), Some("edge"));
+        assert_eq!(c.proxies["grp"].username_secret, None);
         assert_eq!(c.proxies["grp"].password.as_deref(), Some("${secret:proxy_pw}"));
-        assert_eq!(c.proxies["api"].username.as_deref(), Some("${secret:api_user}"));
+        assert_eq!(c.proxies["api"].username, None);
+        assert_eq!(
+            c.proxies["api"].username_secret.as_deref(),
+            Some("${secret:api_user}")
+        );
         let lp = &c.lookup_providers["am-rt"];
         assert_eq!(lp.proxy.as_deref(), Some("api"));
-        let default_group = m
-            .settings
-            .default_profile
-            .as_ref()
-            .map(|d| m.profiles[d].edge.upstream_group.clone());
-        assert_eq!(
-            lp.dns_group, default_group,
-            "inherits the default profile's group"
-        );
+        assert_eq!(lp.dns_group, None, "its proxy resolves its names");
         // The values travel in the envelope, never in the config.
         for n in ["proxy_pw", "api_user", "api_pw"] {
             assert!(r.secrets.contains_key(n), "{n}");
@@ -1372,14 +1439,31 @@ mod tests {
         for v in ["pw-1", "user-1", "pw-2"] {
             assert!(!bytes.contains(v), "{v}");
         }
-        // A provider's own DNS group goes to the edge, and so does that group.
+        // With its own proxy, its own DNS group is unused: it stays on core.
         m.lookup_providers.get_mut("am-rt").unwrap().dns_group = Some("quad9".into());
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(r.config.lookup_providers["am-rt"].dns_group, None);
+        assert!(!r.config.upstream_groups.contains_key("quad9"));
+        // Direct: its own DNS group goes to the edge, and so does that group.
+        m.lookup_providers.get_mut("am-rt").unwrap().proxy = None;
         let r = render(&m, "e-01", &s).unwrap();
         assert_eq!(
             r.config.lookup_providers["am-rt"].dns_group.as_deref(),
             Some("quad9")
         );
         assert!(r.config.upstream_groups.contains_key("quad9"));
+        // Without one, it inherits the default profile's.
+        m.lookup_providers.get_mut("am-rt").unwrap().dns_group = None;
+        let default_group = m
+            .settings
+            .default_profile
+            .as_ref()
+            .map(|d| m.profiles[d].edge.upstream_group.clone());
+        let r = render(&m, "e-01", &s).unwrap();
+        assert_eq!(
+            r.config.lookup_providers["am-rt"].dns_group, default_group,
+            "inherits the default profile's group"
+        );
     }
 
     #[test]

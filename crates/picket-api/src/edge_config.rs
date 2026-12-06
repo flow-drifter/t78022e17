@@ -686,11 +686,14 @@ pub struct Proxy {
     pub trust_store: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mozilla_roots: bool,
-    /// A literal username or a `${secret:name}` reference; `None` with `password` unset for an
-    /// unauthenticated proxy.
+    /// A username typed as it is (visible in configuration): taken literally, even text that
+    /// reads like a reference. At most one of `username` and `username_secret`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// Always a `${secret:name}` reference.
+    /// The username as a `${secret:name}` reference, resolved against the secrets envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username_secret: Option<String>,
+    /// Always a `${secret:name}` reference. With a username, none: an unauthenticated proxy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
 }
@@ -704,15 +707,16 @@ impl Default for Proxy {
             trust_store: None,
             mozilla_roots: false,
             username: None,
+            username_secret: None,
             password: None,
         }
     }
 }
 
 impl Proxy {
-    /// The `${secret:name}` references among its credentials.
+    /// The secret names its credentials reference (never a typed username).
     pub fn secret_refs(&self) -> impl Iterator<Item = &str> {
-        [self.username.as_deref(), self.password.as_deref()]
+        [self.username_secret.as_deref(), self.password.as_deref()]
             .into_iter()
             .flatten()
             .filter_map(|v| v.strip_prefix("${secret:")?.strip_suffix('}'))

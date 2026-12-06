@@ -91,6 +91,11 @@ impl RouteSlot {
                         Some(&self.id),
                         Some(serde_json::json!({ "error": crate::diag::cap(&e) })),
                     );
+                } else {
+                    // It answered (refusing the credentials or the port, or failing to reach
+                    // the destination): the proxy itself can be reached.
+                    self.conditions
+                        .clear(condition_kind::PROXY_UNREACHABLE, Some(&self.id));
                 }
                 Err(message)
             }
@@ -182,29 +187,29 @@ impl Routes {
     }
 }
 
-/// A credential field: a `${secret:name}` reference resolves against `secrets`; anything else
-/// is literal (a username only: core refuses a literal password).
-fn credential(field: &str, value: &str, secrets: &BTreeMap<String, String>) -> Result<String, String> {
-    match value
+/// A `${secret:name}` reference resolved against `secrets`.
+fn secret(field: &str, value: &str, secrets: &BTreeMap<String, String>) -> Result<String, String> {
+    let name = value
         .strip_prefix(picket_lookup::secrets::SECRET_PREFIX)
         .and_then(|t| t.strip_suffix('}'))
-    {
-        Some(name) => secrets
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("its {field} secret {name:?} has no value on this edge")),
-        None if field == "username" => Ok(value.to_owned()),
-        None => Err(format!("its {field} must be a secret reference")),
-    }
+        .ok_or_else(|| format!("its {field} must be a secret reference"))?;
+    secrets
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("its {field} secret {name:?} has no value on this edge"))
 }
 
 fn spec(proxy: &Proxy, secrets: &BTreeMap<String, String>) -> Result<Spec, String> {
-    let credentials = match (&proxy.username, &proxy.password) {
+    // A typed username is taken as it is; a referenced one resolves.
+    let username = match (&proxy.username, &proxy.username_secret) {
         (None, None) => None,
-        (Some(u), Some(p)) => Some((
-            credential("username", u, secrets)?,
-            credential("password", p, secrets)?,
-        )),
+        (Some(u), None) => Some(u.clone()),
+        (None, Some(r)) => Some(secret("username", r, secrets)?),
+        (Some(_), Some(_)) => return Err("a username is typed or a secret, never both".into()),
+    };
+    let credentials = match (username, &proxy.password) {
+        (None, None) => None,
+        (Some(u), Some(p)) => Some((u, secret("password", p, secrets)?)),
         _ => return Err("a username needs a password, and a password a username".into()),
     };
     Ok(Spec {
@@ -277,6 +282,74 @@ mod tests {
         })));
         assert!(routes.slot("p").is_none());
         assert!(Arc::ptr_eq(&routes.slot("q").unwrap(), &q));
+    }
+
+    /// A typed username stays a literal, even text that reads like a reference; a referenced
+    /// one resolves against the envelope.
+    #[test]
+    fn typed_usernames_stay_literal_and_referenced_ones_resolve() {
+        let secrets = BTreeMap::from([
+            ("u".to_owned(), "from-envelope".to_owned()),
+            ("p".to_owned(), "pw".to_owned()),
+        ]);
+        let typed = proxy(
+            serde_json::json!({"a": {"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "${secret:u}", "password": "${secret:p}"}}),
+        );
+        let s = spec(&typed["a"], &secrets).unwrap();
+        assert_eq!(s.credentials, Some(("${secret:u}".to_owned(), "pw".to_owned())));
+        let referenced = proxy(
+            serde_json::json!({"a": {"protocol": "http", "address": "127.0.0.1:3128",
+            "username_secret": "${secret:u}", "password": "${secret:p}"}}),
+        );
+        let s = spec(&referenced["a"], &secrets).unwrap();
+        assert_eq!(s.credentials, Some(("from-envelope".to_owned(), "pw".to_owned())));
+        let both = proxy(
+            serde_json::json!({"a": {"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "x", "username_secret": "${secret:u}", "password": "${secret:p}"}}),
+        );
+        assert!(spec(&both["a"], &secrets).is_err());
+        let literal_password = proxy(
+            serde_json::json!({"a": {"protocol": "http", "address": "127.0.0.1:3128",
+            "username": "x", "password": "pw"}}),
+        );
+        assert!(
+            spec(&literal_password["a"], &secrets).is_err(),
+            "a password is always a reference"
+        );
+    }
+
+    /// A proxy that answers but refuses (its credentials, the port) is reachable: the condition
+    /// a failure to reach it held ends.
+    #[tokio::test]
+    async fn a_refusal_from_a_reachable_proxy_ends_its_unreachable_condition() {
+        let conditions = conditions();
+        let routes = Routes::new(Arc::clone(&conditions));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        routes.configure(&proxy(
+            serde_json::json!({"p": {"protocol": "http", "address": addr.to_string()}}),
+        ));
+        let slot = routes.slot("p").unwrap();
+        let soon = || Instant::now() + std::time::Duration::from_secs(2);
+        let dest = Destination::Address("192.0.2.53:853".parse().unwrap());
+        assert!(slot.connect(dest, soon()).await.is_err());
+        assert!(conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p")));
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut c, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 256];
+            let _n = c.read(&mut buf).await.unwrap();
+            c.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await.unwrap();
+        });
+        let err = slot.connect(dest, soon()).await.unwrap_err();
+        assert!(err.contains("853"), "{err}");
+        assert!(
+            !conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p")),
+            "it answered"
+        );
     }
 
     #[tokio::test]

@@ -73,6 +73,7 @@ pub fn hello(edge: &Edge) -> Hello {
         update: state.update.clone(),
         cert_roots: edge.dns.certs.served_roots(),
         interfaces: edge.dns.interfaces.report(),
+        features: vec![picket_api::session::feature::PROXY_ROUTES.to_owned()],
     }
 }
 

@@ -24,13 +24,15 @@ pub const MAX_HAVE_TARGETS: usize = 512;
 pub const MAX_CONDITIONS: usize = picket_api::session::MAX_CONDITIONS;
 pub const MAX_ALLOWED_BINDS: usize = 1024;
 pub const MAX_FLUSH_LOOKUPS: usize = 256;
-pub const MAX_UPSTREAMS: usize = 64;
+/// Upstreams an edge reports, a member of a routed group as `<upstream>@<group>` (#66).
+pub const MAX_UPSTREAMS: usize = picket_api::edge_limits::UPSTREAMS + picket_api::edge_limits::ROUTED_MEMBERS;
 pub const MAX_LOOKUP_PROVIDERS: usize = 64;
 pub const MAX_COLD_BUNDLES: usize = 256;
 pub const MAX_REASONS: usize = 32;
 /// Listeners whose certificate's root one message may report (`cert_roots`).
 pub const MAX_CERT_ROOTS: usize = 256;
-const MAX_KEY: usize = 128;
+/// A label's longest key: `<upstream>@<group>`, two ids of at most 64 and the `@` (#66).
+const MAX_KEY: usize = 129;
 const MAX_DETAIL: usize = 4096;
 
 /// A decoded message from the edge.
@@ -431,8 +433,11 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
         update,
         cert_roots,
         interfaces,
+        features,
     } = h;
     check_boot(boot)?;
+    features.retain(|f| is_label(f));
+    features.truncate(32);
     cut(edge_version, 64);
     cut(arch, 32);
     cut(os, 128);
@@ -638,7 +643,7 @@ mod tests {
     #[test]
     fn heartbeat_labels_are_safe() {
         let mut up = serde_json::Map::new();
-        for i in 0..100 {
+        for i in 0..MAX_UPSTREAMS + 10 {
             up.insert(format!("u{i}"), serde_json::json!({"queries": 1}));
         }
         up.insert("bad\"label".into(), serde_json::json!({"queries": 1}));
@@ -663,6 +668,10 @@ mod tests {
         };
         assert_eq!(hb.metrics.upstream.len(), MAX_UPSTREAMS);
         assert!(hb.metrics.upstream.keys().all(|k| is_label(k)));
+        // A routed member's key (#66): the longest legal upstream and group ids.
+        let routed = format!("{}@{}", "u".repeat(64), "g".repeat(64));
+        assert!(is_label(&routed));
+        assert!(!is_label(&format!("{routed}x")));
         assert_eq!(hb.metrics.fw_servfail.len(), MAX_REASONS);
         assert!(hb.metrics.fw_servfail.keys().all(|k| is_label(k)));
         let u0 = &hb.metrics.upstream["u0"];

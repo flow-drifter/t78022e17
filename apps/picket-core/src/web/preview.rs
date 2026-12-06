@@ -855,6 +855,15 @@ fn evaluate(
                             .is_some_and(|def| live.hello_key.as_ref() == Some(&def.key))
                     })
                     .map(|hello| hello.lookup_modules.clone()),
+                features: live
+                    .hello
+                    .as_ref()
+                    .filter(|_| {
+                        m.edges
+                            .get(&b.edge)
+                            .is_some_and(|def| live.hello_key.as_ref() == Some(&def.key))
+                    })
+                    .map(|hello| hello.features.clone()),
                 ..Default::default()
             };
             let r = crate::edges::render::render(m, &b.edge, &state)

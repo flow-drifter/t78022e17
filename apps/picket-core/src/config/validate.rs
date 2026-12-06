@@ -2215,24 +2215,45 @@ fn route_rules(m: &Model, o: &mut Out) {
                 format!("dns_group names no upstream group {g:?}"),
             );
         }
-        // Core resolves the provider's names through it too (its `dns_group`, #66): DoT and DoH
-        // members only, as for core's resolver.
-        if let Some(g) = p.dns_group.as_ref().and_then(|g| m.upstream_groups.get(g))
-            && g.upstreams
+        // The group its names resolve through when it connects directly (its `dns_group`, #66),
+        // on core and on edges: DoT and DoH members only, and at most as many as core's
+        // resolver asks. A provider with its own proxy uses none (the proxy resolves its names).
+        if let Some(g) = p
+            .dns_group
+            .as_ref()
+            .filter(|_| p.proxy.is_none())
+            .and_then(|g| m.upstream_groups.get(g))
+        {
+            if g.upstreams
                 .iter()
                 .filter_map(|u| m.upstreams.get(u))
                 .any(|u| !u.protocol.is_encrypted())
-        {
-            o.err(
-                "lookup_provider",
-                id,
-                Some("dns_group"),
-                "group_not_encrypted",
-                format!(
-                    "upstream group {:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)",
-                    g.id
-                ),
-            );
+            {
+                o.err(
+                    "lookup_provider",
+                    id,
+                    Some("dns_group"),
+                    "group_not_encrypted",
+                    format!(
+                        "upstream group {:?} holds plain upstreams; a provider's names resolve through DoT and DoH upstreams only (core resolves them too)",
+                        g.id
+                    ),
+                );
+            }
+            let max = super::shared::MAX_CORE_GROUP_MEMBERS;
+            if g.upstreams.is_empty() || g.upstreams.len() > max {
+                o.err(
+                    "lookup_provider",
+                    id,
+                    Some("dns_group"),
+                    "group_size",
+                    format!(
+                        "upstream group {:?} has {} members; a provider's names resolve through a group of 1 to {max}",
+                        g.id,
+                        g.upstreams.len()
+                    ),
+                );
+            }
         }
         let Some(pid) = &p.proxy else { continue };
         if !m.proxies.contains_key(pid) {
@@ -2265,6 +2286,32 @@ fn route_rules(m: &Model, o: &mut Out) {
             .and_then(|g| g.proxy.as_deref());
         for proxy in [p.proxy.as_deref(), servers].into_iter().flatten() {
             on_edges.entry(proxy).or_default().push(("lookup_provider", pid));
+        }
+    }
+    // Each routed member is an actor of its own on every edge, with its route's own counters
+    // (`<upstream>@<group>`): bounded, as the upstreams are.
+    let routed: Vec<&str> = edge_groups
+        .iter()
+        .filter(|g| m.upstream_groups.get(*g).is_some_and(|d| d.proxy.is_some()))
+        .map(String::as_str)
+        .collect();
+    let members: usize = routed
+        .iter()
+        .filter_map(|g| m.upstream_groups.get(*g))
+        .map(|g| g.upstreams.len())
+        .sum();
+    if members > edge_limits::ROUTED_MEMBERS {
+        for g in &routed {
+            o.err(
+                "upstream_group",
+                g,
+                Some("proxy"),
+                "too_many_routed_members",
+                format!(
+                    "edges would run {members} members of routed groups; at most {} (each has its route's own connections)",
+                    edge_limits::ROUTED_MEMBERS
+                ),
+            );
         }
     }
     for (pid, consumers) in &on_edges {
@@ -2321,7 +2368,7 @@ fn route_rules(m: &Model, o: &mut Out) {
         if let Some(g) = super::shared::lookup_group(p) {
             core_groups.push(("lookup_provider", id, "config.servers", g));
         }
-        if let Some(g) = &p.dns_group {
+        if let Some(g) = p.dns_group.as_ref().filter(|_| p.proxy.is_none()) {
             core_groups.push(("lookup_provider", id, "dns_group", g));
         }
     }

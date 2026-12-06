@@ -561,6 +561,10 @@ const HELD_TITLE = {
     newer: "A newer configuration needs a lookup module this edge does not have",
     first: "This edge's first configuration needs a lookup module the edge does not have",
   },
+  missing_feature: {
+    newer: "A newer configuration routes through a proxy, which this edge's release does not support",
+    first: "This edge's first configuration routes through a proxy, which the edge's release does not support",
+  },
   too_large: {
     newer: "A newer configuration is larger than an edge accepts",
     first: "This edge's first configuration is larger than an edge accepts",

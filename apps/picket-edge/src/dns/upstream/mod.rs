@@ -535,6 +535,15 @@ impl UpstreamPool {
                             bad = true;
                             break;
                         }
+                        let routed = next.keys().filter(|(_, g)| g.is_some()).count();
+                        if routed >= picket_api::edge_limits::ROUTED_MEMBERS {
+                            warnings.push(format!(
+                                "group {gid}: more than {} members of routed groups: refused",
+                                picket_api::edge_limits::ROUTED_MEMBERS
+                            ));
+                            bad = true;
+                            break;
+                        }
                         let key = (uid.clone(), Some(gid.clone()));
                         let kept = old
                             .get(&key)

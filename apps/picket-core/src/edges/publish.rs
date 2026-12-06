@@ -237,6 +237,8 @@ pub enum HeldReason {
     OverBudget,
     /// A synchronous lookup provider needs a module the edge doesn't report.
     MissingModule,
+    /// The config routes through a proxy and the edge doesn't report the feature (#66).
+    MissingFeature,
     /// The config, its manifest or its secrets envelope would be larger than an edge accepts
     /// (`picket_api::edge_limits`, `picket_api::envelope`).
     TooLarge,
@@ -286,6 +288,12 @@ impl Held {
                 reason: HeldReason::CannotSeal,
                 message: format!(
                     "Core can't encrypt the new configuration's secrets for this edge ({reason}), so it holds it back"
+                ),
+            }),
+            RenderError::MissingFeature { proxy, .. } => Some(Held {
+                reason: HeldReason::MissingFeature,
+                message: format!(
+                    "The edge's release doesn't run proxy routes, which proxy {proxy} needs: it would connect directly, so core holds the new configuration back until the edge is updated"
                 ),
             }),
             RenderError::UnknownEdge(_) | RenderError::Serialize(_) => None,
@@ -599,6 +607,7 @@ impl Publisher {
         let bundle_heads = shared.bundle_heads.clone();
         Ok(EdgeState {
             lookup_modules: hello.map(|h| h.lookup_modules.clone()),
+            features: hello.map(|h| h.features.clone()),
             bundle_heads,
             verdict_set_heads: shared.verdict_sets.clone(),
             release: shared.release.clone(),
@@ -910,7 +919,7 @@ impl Publisher {
             .current(edge)
             .ok_or_else(|| CoreError::NotFound(format!("no config for edge {edge:?}")))?;
         // A cached publication may precede a downgrade or replacement of the edge.
-        if published.config.lookup_providers.is_empty() {
+        if published.config.lookup_providers.is_empty() && published.config.proxies.is_empty() {
             return Ok(published);
         }
         let id = edge.to_owned();
@@ -918,6 +927,16 @@ impl Publisher {
             .db
             .read(move |c| crate::config::store::lookup_report(c, &id, None))
             .await?;
+        if let Some(proxy) = published.config.proxies.keys().next()
+            && !super::render::supports_feature(
+                hello.as_ref().map(|h| h.features.as_slice()),
+                picket_api::session::feature::PROXY_ROUTES,
+            )
+        {
+            return Err(CoreError::Conflict(format!(
+                "edge {edge:?} doesn't run proxy routes, which proxy {proxy:?} needs"
+            )));
+        }
         let reported = hello.as_ref().map(|h| h.lookup_modules.as_slice());
         for (id, provider) in &published.config.lookup_providers {
             if !super::render::supports_lookup(reported, &provider.module) {
@@ -1233,10 +1252,20 @@ impl SharedInputs {
         // The model's references, and those of each edge's served config: a held config
         // (`render::keep`) may name a secret the model no longer references (a provider moved
         // to another one, or detached), and its edge keeps using that value until the hold ends.
+        // The proxies' credentials go to an edge that routes through them (#66), in the same
+        // envelope: the model's, and those a held config's proxies name.
         let mut names: BTreeSet<String> = model
             .lookup_providers
             .values()
             .flat_map(|p| p.secret_refs())
+            .chain(
+                // Only those edges route through: a proxy core alone uses never needs a read.
+                crate::edges::render::edge_proxies(model)
+                    .iter()
+                    .filter_map(|id| model.proxies.get(id))
+                    .filter_map(|p| p.authentication.as_ref())
+                    .flat_map(|a| a.secret_fields().map(|(_, n)| n.clone()).collect::<Vec<_>>()),
+            )
             .collect();
         for e in model.edges.keys() {
             if let Some(p) = state.edges.publisher.current(e) {
@@ -1245,6 +1274,12 @@ impl SharedInputs {
                         .lookup_providers
                         .values()
                         .flat_map(|lp| crate::config::model::secret_refs_in(&lp.config)),
+                );
+                names.extend(
+                    p.config
+                        .proxies
+                        .values()
+                        .flat_map(|px| px.secret_refs().map(str::to_owned).collect::<Vec<_>>()),
                 );
             }
         }

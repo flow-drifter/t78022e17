@@ -283,6 +283,7 @@ impl FakeEdge {
                 .iter()
                 .map(|m| (*m).to_string())
                 .collect(),
+            features: vec![picket_api::session::feature::PROXY_ROUTES.to_owned()],
             ..Default::default()
         };
         let key = self.fingerprint.clone();
@@ -316,11 +317,12 @@ impl FakeEdge {
     }
 }
 
-/// A minimal hello, reporting the built-in lookup modules as a real edge does.
+/// A minimal hello, reporting the built-in lookup modules and features as a real edge does.
 pub fn hello(boot: &str) -> Value {
     json!({"edge_version": picket_api::VERSION, "arch": "x86_64", "os": "debian", "kernel": "6.1",
            "platform": "debian", "boot": boot, "allowed_binds": ["*"], "updates_enabled": true,
            "lookup_modules": picket_lookup::modules::IDS,
+           "features": [picket_api::session::feature::PROXY_ROUTES],
            "have": {}, "starts": 0, "conditions": [], "applied": {}})
 }
 

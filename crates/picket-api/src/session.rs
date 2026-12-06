@@ -83,6 +83,18 @@ pub struct Hello {
     /// report them, or before the edge has read its tables for the first time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interfaces: Option<InterfaceReport>,
+    /// What this release of the edge can run that an older one ignores ([`feature`]). Core sends
+    /// a configuration that needs one only to an edge that lists it; a hello without the list
+    /// lists none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+/// Edge features a hello lists (`Hello::features`).
+pub mod feature {
+    /// Upstream groups and lookup providers routed through named proxies (#66): an older edge
+    /// would ignore `EdgeConfig::proxies` and connect directly.
+    pub const PROXY_ROUTES: &str = "proxy_routes";
 }
 
 /// The edge's network interfaces and their addresses, as its kernel lists them (rtnetlink),

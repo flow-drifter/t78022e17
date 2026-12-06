@@ -75,6 +75,8 @@ pub struct HelloInfo {
     pub updates_enabled: bool,
     pub boot: String,
     pub starts: u32,
+    /// What the edge's release can run that an older one ignores (`Hello::features`).
+    pub features: Vec<String>,
     /// When core received the hello.
     pub at: String,
     /// The session's peer address.
@@ -101,6 +103,7 @@ impl HelloInfo {
             updates_enabled: h.updates_enabled,
             boot: h.boot.clone(),
             starts: h.starts,
+            features: h.features.clone(),
             at: now.to_string(),
             addr,
         }

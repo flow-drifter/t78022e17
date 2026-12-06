@@ -912,3 +912,127 @@ async fn revoking_a_logged_allow_preserves_its_history() {
     }).await.unwrap();
     c.stop.cancel();
 }
+
+/// #66: the production publisher puts the proxies' credentials an edge routes through in its
+/// envelope, beside the lookup providers' ones; a typed username goes as typed, even one that
+/// reads like a reference, and a referenced one as its reference. An edge whose release doesn't
+/// report proxy routes would ignore them and connect directly: core holds its configuration
+/// back until it does. A config held over its budgets keeps its proxies' credentials, rotated
+/// ones included, after the model stops referencing them.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_credentials_reach_an_edge_that_runs_routes_and_wait_for_one_that_does() {
+    use common::bundles::{build, save};
+    use picket_core::edges::publish::HeldReason;
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    for (n, v) in [("relay_user", "edge-user"), ("relay_pw", "relay-password-1"), ("api_pw", "api-password-1")] {
+        assert_eq!(set_secret(&c, n, v).await, StatusCode::OK);
+    }
+    let all = json!({"core": true, "edges": "all"});
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": "192.0.2.10:3128", "reachable_from": all,
+        "authentication": {"username_secret": "${secret:relay_user}", "password_secret": "${secret:relay_pw}"}}))).await;
+    apply(&c, EntityKind::Proxy, Op::Create(json!({"id": "api-relay", "name": "API relay", "protocol": "socks5",
+        "address": "192.0.2.11:1080", "reachable_from": all,
+        "authentication": {"username": "${secret:looks_like}", "password_secret": "${secret:api_pw}"}}))).await;
+    apply(&c, EntityKind::Upstream, Op::Create(json!({"id": "dot", "name": "DoT", "protocol": "dot",
+        "ip": "192.0.2.53", "port": 853, "tls_host": "dns.example", "operator": "example"}))).await;
+    apply(&c, EntityKind::UpstreamGroup, Op::Create(json!({"id": "routed", "name": "Routed", "upstreams": ["dot"],
+        "proxy": "relay"}))).await;
+    let mut lp = provider("q9", "tok");
+    lp["proxy"] = json!("api-relay");
+    assert_eq!(set_secret(&c, "tok", "provider-token").await, StatusCode::OK);
+    apply(&c, EntityKind::LookupProvider, Op::Create(lp)).await;
+    let mut p = profile(&[("q9", "before_answer")]);
+    p["upstream_group"] = json!("routed");
+    apply(&c, EntityKind::Profile, Op::Create(p)).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let kp = KeyPair::generate().unwrap();
+
+    // An older release: no `proxy_routes` in its hello. Nothing routed reaches it.
+    let mut old = hello_with_key("b1", &kp);
+    old.as_object_mut().unwrap().remove("features");
+    let (ws, _) = a.session(old).await;
+    assert!(eventually(|| async { c.state.edges.publisher.served(&a.id).1.held.is_some() }).await);
+    assert_eq!(
+        c.state.edges.publisher.served(&a.id).1.held.map(|h| h.reason),
+        Some(HeldReason::MissingFeature)
+    );
+    assert!(c.state.edges.publisher.served(&a.id).0.is_none(), "no configuration served");
+    drop(ws);
+
+    // A release that runs routes: the config names the proxies, the envelope holds their values.
+    let (_ws, _) = a.session(hello_with_key("b2", &kp)).await;
+    assert!(eventually(|| async { opened(&a, &kp).await.is_some() }).await);
+    let (_, _, values) = opened(&a, &kp).await.unwrap();
+    for (n, v) in [("relay_user", "edge-user"), ("relay_pw", "relay-password-1"), ("api_pw", "api-password-1"), ("tok", "provider-token")] {
+        assert_eq!(values.get(n).map(String::as_str), Some(v), "{n}");
+    }
+    assert!(!values.contains_key("looks_like"), "a typed username is no reference");
+    let (_, _, cfg) = a.config(None).await;
+    assert_eq!(cfg["upstream_groups"]["routed"]["proxy"], "relay");
+    assert_eq!(cfg["proxies"]["relay"]["username_secret"], "${secret:relay_user}");
+    assert!(cfg["proxies"]["relay"].get("username").is_none());
+    assert_eq!(cfg["proxies"]["api-relay"]["username"], "${secret:looks_like}");
+    assert!(cfg["proxies"]["api-relay"].get("username_secret").is_none());
+    assert_eq!(cfg["lookup_providers"]["q9"]["proxy"], "api-relay");
+    let text = cfg.to_string();
+    for v in ["edge-user", "relay-password-1", "api-password-1"] {
+        assert!(!text.contains(v), "{v} in the config");
+    }
+    // A config held over its budgets keeps its proxies (decision record 0131): the routes go
+    // away in the model and the proxies are deleted, and the envelope still carries the
+    // credentials the edge keeps routing with; a rotation still reaches them.
+    save(&c, "manual-block", "||blocked.example^\n").await;
+    let h = build(&c, "block-common").await.unwrap();
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.edge_mem_bytes', 20971520) WHERE head_id = ?1",
+                [h],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let m = c.state.config.model().await.unwrap();
+    let mut def = m.edges.get(&a.id).unwrap().clone();
+    def.settings.bundle_budget_mib = 16;
+    apply(&c, EntityKind::Edge, Op::Update(a.id.clone(), serde_json::to_value(&def).unwrap())).await;
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    assert_eq!(
+        c.state.edges.publisher.served(&a.id).1.held.map(|h| h.reason),
+        Some(HeldReason::OverBudget)
+    );
+    let held_id = c.state.edges.publisher.current(&a.id).unwrap().config_id.clone();
+    apply(&c, EntityKind::UpstreamGroup, Op::Update("routed".into(), json!({"id": "routed", "name": "Routed",
+        "upstreams": ["dot"]}))).await;
+    let mut direct = provider("q9", "tok");
+    direct["proxy"] = Value::Null;
+    apply(&c, EntityKind::LookupProvider, Op::Update("q9".into(), direct)).await;
+    apply(&c, EntityKind::Proxy, Op::Delete("relay".into())).await;
+    apply(&c, EntityKind::Proxy, Op::Delete("api-relay".into())).await;
+    assert_eq!(set_secret(&c, "relay_pw", "relay-password-2").await, StatusCode::OK);
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (served, decision) = c.state.edges.publisher.served(&a.id);
+    assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::OverBudget));
+    let served = served.unwrap();
+    assert_eq!(served.config_id, held_id, "the held config runs");
+    assert!(served.config.proxies.contains_key("relay") && served.config.proxies.contains_key("api-relay"));
+    assert!(served.missing_secrets.is_empty(), "{:?}", served.missing_secrets);
+    assert!(
+        eventually(|| async {
+            opened(&a, &kp)
+                .await
+                .is_some_and(|(_, _, v)| v.get("relay_pw").map(String::as_str) == Some("relay-password-2"))
+        })
+        .await,
+        "a held config's proxy credentials still rotate"
+    );
+    let (_, _, values) = opened(&a, &kp).await.unwrap();
+    for n in ["relay_user", "api_pw"] {
+        assert!(values.contains_key(n), "{n} left the envelope of a held config");
+    }
+}

@@ -3884,6 +3884,11 @@
             "type": "string"
           },
           {
+            "const": "missing_feature",
+            "description": "The config routes through a proxy and the edge doesn't report the feature (#66).",
+            "type": "string"
+          },
+          {
             "const": "too_large",
             "description": "The config, its manifest or its secrets envelope would be larger than an edge accepts\n(`picket_api::edge_limits`, `picket_api::envelope`).",
             "type": "string"
@@ -6672,6 +6677,14 @@
           "edge_version": {
             "default": "",
             "type": "string"
+          },
+          "features": {
+            "default": [],
+            "description": "What the edge's release can run that an older one ignores (`Hello::features`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "firmware": {
             "default": null,

@@ -4153,7 +4153,7 @@ export interface components {
             message: string;
             reason: components["schemas"]["EdgeConfigHeldReason"];
         };
-        EdgeConfigHeldReason: "over_budget" | "missing_module" | "too_large" | "cannot_seal";
+        EdgeConfigHeldReason: "over_budget" | "missing_module" | "missing_feature" | "too_large" | "cannot_seal";
         /** @description A registered edge and its per-edge settings. */
         EdgeDef: {
             /**
@@ -5478,6 +5478,11 @@ export interface components {
             boot?: string;
             /** @default  */
             edge_version?: string;
+            /**
+             * @description What the edge's release can run that an older one ignores (`Hello::features`).
+             * @default []
+             */
+            features?: string[];
             /** @default null */
             firmware?: string | null;
             /**
