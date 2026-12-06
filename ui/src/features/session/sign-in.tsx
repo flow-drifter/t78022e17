@@ -51,6 +51,9 @@ export function SignInDialog() {
       queryClient.removeQueries({ type: "inactive" });
     } else if (wasOut.current) {
       wasOut.current = false;
+      // Recovery can cancel the ordinary read that just identified the replacement session.
+      const view = session.view();
+      if (view) queryClient.setQueryData(qk.session, view);
       void queryClient.invalidateQueries();
     }
   }, [state, queryClient]);

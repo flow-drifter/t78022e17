@@ -1137,6 +1137,12 @@ end.
   made here, keeps it signed out. When the event socket connects and no read of the session has
   answered yet (core was out of reach at startup), the page checks the session then. If that read
   is still out, the page waits for it, and runs one check only if it settles without an answer.
+  Which session a `401` concerned comes from the newest view from a request sent before it, even if
+  that reply arrives last. So when it turns out to be the same session a later read showed, a page
+  already signed in again by that read is signed out again, and the result follows the order the
+  requests were sent in, not the order their replies came. When the page is signed in again, the
+  view that showed the replacement stays its session view even if the re-read that follows gets no
+  answer.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

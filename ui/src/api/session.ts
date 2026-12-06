@@ -54,6 +54,12 @@ const listeners = new Set<() => void>();
 let seq = 0;
 /** The first `SessionMark.seq` known to carry the cookie held now. */
 let cookieFrom = 0;
+/**
+ * The first `SessionMark.seq` after the latest cookie change made here: replies to requests sent
+ * before it are about a cookie this tab replaced. (A replacement another tab made, which only a
+ * view shows, moves `cookieFrom` but not this: an earlier request may have carried it already.)
+ */
+let localFrom = 0;
 /** Times the page stopped being signed in (`ok` to another state). */
 let ends = 0;
 /** Moves on whenever what views derive from the session changes (`version`). */
@@ -208,7 +214,32 @@ const RETIRED: unique symbol = Symbol("retired");
  * holds a replacement (another tab's sign-in or password change), and the page is signed in again.
  * A deliberate state change (a sign-out, a sign-in) clears it.
  */
-let lock: { seq: number; aboutSeq: number; about: SessionView | null } | null = null;
+interface Lock {
+  /** When the 401's request was sent. */
+  seq: number;
+  /** What it signed the page out as. */
+  state: SessionState;
+  /** The session it concerned, and when the request that told of it was sent. */
+  about: SessionView | null;
+  aboutSeq: number;
+}
+let lock: Lock | null = null;
+/**
+ * The lock a replacement released (`unlockReplacement`), kept while late replies may still tell
+ * which session its 401 concerned: if newer evidence from before that 401 shows the session the
+ * page now shows, the release was premature and the lock is restored. So the outcome follows the
+ * order requests were sent in, not the order their replies came. A deliberate change of state, a
+ * cookie change made here, a newer lock and a reset end it.
+ */
+let released: Lock | null = null;
+
+/** Newer evidence from before `l`'s 401 tells which session that 401 concerned. Returns whether it did. */
+function refine(l: Lock | null, sentAt: number, view: SessionView | null): boolean {
+  if (!l || sentAt > l.seq || sentAt < l.aboutSeq) return false;
+  l.about = view;
+  l.aboutSeq = sentAt;
+  return true;
+}
 
 function notify() {
   version++;
@@ -232,7 +263,10 @@ function apply(code: string, sentAt: number) {
   if (state === "ok") return;
   // The newest such 401 is what a later view must come after, and the session it concerned is
   // what that view must differ from. A sign-out made here (no lock) stays one.
-  if (was === "ok" || (lock !== null && sentAt >= lock.seq)) lock = { seq: sentAt, aboutSeq: currentSeq, about: current };
+  if (was === "ok" || (lock !== null && sentAt >= lock.seq)) {
+    lock = { seq: sentAt, state, about: current, aboutSeq: currentSeq };
+    released = null;
+  }
 }
 
 const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
@@ -246,8 +280,24 @@ const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user
  */
 function unlockReplacement() {
   if (lock && currentSeq > lock.seq && lock.about && current && !sameSession(lock.about, current)) {
+    released = lock;
     lock = null;
     setState("ok");
+  }
+}
+
+/**
+ * A released lock whose 401, as newer evidence from before it has just shown, concerned the session
+ * the page shows (a view from a request sent after that 401): the same session, which that 401 may
+ * have ended. The lock is restored, as if the replies had come in the order their requests went.
+ * Only such evidence does: a later view alone never restores it.
+ */
+function relockIfSameSession(refined: boolean) {
+  const r = released;
+  if (refined && r && state === "ok" && currentSeq > r.seq && r.about && current && sameSession(r.about, current)) {
+    released = null;
+    lock = r;
+    setState(r.state);
   }
 }
 
@@ -281,6 +331,7 @@ export const session = {
   /** A deliberate change of state (a sign-out confirmed, a sign-in): nothing a later read shows undoes it. */
   set(next: SessionState) {
     lock = null;
+    released = null;
     setState(next);
   },
   /** Taken as a request is sent (api/http.ts): its place in the order of this page's requests. */
@@ -317,8 +368,10 @@ export const session = {
         if (started !== lifetime || (when && !when())) return SKIPPED;
         const out = await send();
         if (started !== lifetime) return SKIPPED;
-        // Requests sent from now on carry the new cookie.
+        // Requests sent from now on carry the new cookie; what was known of 401s before is moot.
         newCookie(seq + 1);
+        localFrom = seq + 1;
+        released = null;
         changed?.(out);
         return out;
       } finally {
@@ -461,10 +514,12 @@ export const session = {
     current = null;
     currentSeq = -1;
     cookieFrom = seq + 1;
+    localFrom = seq + 1;
     changing = 0;
     queue = Promise.resolve();
     replaceOwner(null);
     lock = null;
+    released = null;
     confirming = null;
     confirmingFor = null;
     confirmingTicket = null;
@@ -505,23 +560,26 @@ export function noteUnauthenticated(code: string, mark?: SessionMark) {
  */
 export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   const sentAt = mark?.seq ?? ++seq;
-  if (sentAt < cookieFrom) return false;
+  // Sent with a cookie a change here replaced: about that cookie only.
+  if (sentAt < localFrom) return false;
   const v = (view && typeof view === "object" ? view : {}) as Partial<SessionView>;
   const readable = typeof v.user === "string" && typeof v.provider === "string" && typeof v.created_at === "string";
-  // A reply can identify the locked session even after a later view has reached the cache.
-  if (lock && sentAt <= lock.seq && sentAt >= lock.aboutSeq) {
-    lock.about = readable ? (v as SessionView) : null;
-    lock.aboutSeq = sentAt;
-  }
+  // A reply can identify the session a 401 concerned even after a later view has reached the
+  // cache: the lock's, or the one a replacement released.
+  const shown = readable ? (v as SessionView) : null;
+  refine(lock, sentAt, shown);
+  const refined = refine(released, sentAt, shown);
   if (sentAt < currentSeq) {
     unlockReplacement();
+    relockIfSameSession(refined);
     return false;
   }
   const before = current;
   const same = before !== null && readable && sameSession(before, v);
   if (before !== null && !same) newCookie(sentAt);
-  current = readable ? (v as SessionView) : null;
+  current = shown;
   currentSeq = sentAt;
   unlockReplacement();
+  relockIfSameSession(refined);
   return true;
 }

@@ -586,6 +586,77 @@ describe("the newest 401 that signed the page out", () => {
     expect(session.get()).toBe("expired");
   });
 
+  describe("a check sent before the 401 and a read sent after it, replying in either order", () => {
+    /** A held, then a check (p), the 401 (i) and a read (r), sent in that order; the 401 replies first. */
+    function sent() {
+      noteSessionView(A, session.mark());
+      const p = session.mark();
+      const i = session.mark();
+      const r = session.mark();
+      noteUnauthenticated("session_expired", i);
+      expect(session.get()).toBe("expired");
+      return { p, r };
+    }
+
+    it.each([
+      ["the check first", "p"],
+      ["the read first", "r"],
+    ])("both show B, so the 401 concerned B: the page stays out (%s)", (_, first) => {
+      const { p, r } = sent();
+      if (first === "p") {
+        noteSessionView(B, p);
+        noteSessionView(B, r);
+      } else {
+        noteSessionView(B, r);
+        noteSessionView(B, p);
+      }
+      expect(session.get()).toBe("expired");
+      expect(session.view()).toEqual(B);
+    });
+
+    it.each([
+      ["the check first", "p"],
+      ["the read first", "r"],
+    ])("the check shows C, the read B: B replaced the session the 401 concerned (%s)", (_, first) => {
+      const C = { ...A, created_at: "2026-11-24T03:00:00.000000Z" };
+      const { p, r } = sent();
+      if (first === "p") {
+        noteSessionView(C, p);
+        noteSessionView(B, r);
+      } else {
+        noteSessionView(B, r);
+        noteSessionView(C, p);
+      }
+      expect(session.get()).toBe("ok");
+      expect(session.view()).toEqual(B);
+    });
+
+    it("a sign-out made in between stays one", () => {
+      const { p, r } = sent();
+      noteSessionView(B, r);
+      expect(session.get()).toBe("ok");
+      session.set("signed_out");
+      noteSessionView(B, p);
+      expect(session.get()).toBe("signed_out");
+    });
+
+    it("a cookie change made here in between makes the check's reply moot", async () => {
+      const { p, r } = sent();
+      noteSessionView(B, r);
+      await session.changeCookie(() => Promise.resolve());
+      expect(noteSessionView(B, p)).toBe(false);
+      expect(session.get()).toBe("ok");
+    });
+
+    it("a later read alone never restores the lock a replacement released", () => {
+      const { r } = sent();
+      noteSessionView(B, r);
+      expect(session.get()).toBe("ok");
+      noteSessionView(A, session.mark());
+      expect(session.get()).toBe("ok");
+    });
+  });
+
   it("an older one doesn't move what a later read must come after", () => {
     noteSessionView(A, session.mark());
     const older = session.mark();

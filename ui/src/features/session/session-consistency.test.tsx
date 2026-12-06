@@ -793,17 +793,23 @@ describe("a 401 and a later read of the session, in either order", () => {
    * A read of the attention summary (sent first) and a read of the session (sent after it), both
    * answered when the test says: the summary with a 401, the session with `later`.
    */
-  async function twoReads(later: typeof SESSION, extra: Parameters<typeof mockApi>[0] = []) {
+  async function twoReads(later: typeof SESSION, extra: Parameters<typeof mockApi>[0] = [], recoveryFails = false) {
     let answerAttention!: () => void;
     let answerSession!: () => void;
     let hold = false;
+    let released = false;
     const { calls } = mockApi([
       ...extra,
       {
         method: "GET",
         path: "/session",
         refuses: true,
-        body: (c: Call) => (c.query.get("activity") === "false" ? later : hold ? new Promise((resolve) => (answerSession = () => resolve(later))) : SESSION),
+        body: (c: Call) => {
+          if (c.query.get("activity") === "false") return later;
+          if (hold) return new Promise((resolve) => (answerSession = () => resolve(later)));
+          if (released && recoveryFails) return reply(503, { error: { code: "starting", message: "core is starting" } });
+          return SESSION;
+        },
       },
       { method: "GET", path: "/attention", refuses: true, body: () => (hold ? new Promise((resolve) => (answerAttention = () => resolve(expired()))) : NOTHING) },
     ]);
@@ -815,6 +821,7 @@ describe("a 401 and a later read of the session, in either order", () => {
     act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
     await waitFor(() => expect(answerSession).toBeDefined(), T);
     hold = false;
+    released = true;
     return { calls, queryClient, answerAttention: () => answerAttention(), answerSession: () => answerSession() };
   }
 
@@ -836,6 +843,16 @@ describe("a 401 and a later read of the session, in either order", () => {
     await waitFor(() => expect(gets(r.calls, "/session").some((c) => c.query.get("activity") === "false")).toBe(true), T);
     await new Promise((res) => setTimeout(res, 300));
     expect(signInDialog()).toBeNull();
+  });
+
+  it("keeps the replacement session from an ordinary read when a recovery refetch is offline", async () => {
+    const r = await twoReads(SESSION_B, [], true);
+    await act(async () => r.answerAttention());
+    expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+    await act(async () => r.answerSession());
+    await waitFor(() => expect(signInDialog()).toBeNull(), T);
+    await waitFor(() => expect(r.queryClient.isFetching({ queryKey: qk.session })).toBe(0), T);
+    expect(r.queryClient.getQueryData(qk.session)).toEqual(SESSION_B);
   });
 
   it("the later read shows the same session: the 401 may be its end, and the page stays signed out", async () => {
@@ -1021,6 +1038,100 @@ describe("a 401 while the startup read of the session is still out", () => {
     expect(queryClient.getQueryData(qk.session)).toEqual(SESSION_B);
     expect(signInDialog()).toBeNull();
     expect(gets(calls, "/session").filter((c) => c.query.get("activity") === "false")).toHaveLength(1);
+  });
+});
+
+/**
+ * A page that read A, then, in this order: the socket's check (`check`, answered with `checkShows`),
+ * a read of core's identity (answered 401), and an ordinary read of the session (answered B), each
+ * held until the test answers it. Requests sent after them get no answer (core out of reach), so
+ * the page decides from these replies alone.
+ */
+async function replyOrder(checkShows: typeof SESSION, extra: Parameters<typeof mockApi>[0] = []) {
+  const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const held: Record<string, () => void> = {};
+  let phase: "startup" | "holding" | "after" = "startup";
+  let identityReads = 0;
+  const offline = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  mockApi([
+    ...extra,
+    {
+      method: "GET",
+      path: "/session",
+      refuses: true,
+      body: (c: Call) => {
+        if (phase === "startup") return SESSION;
+        if (phase === "after") return offline();
+        if (c.query.get("activity") === "false") return new Promise((resolve) => (held.check = () => resolve(checkShows)));
+        return new Promise((resolve) => (held.read = () => resolve(SESSION_B)));
+      },
+    },
+    {
+      method: "GET",
+      path: "/identity",
+      refuses: true,
+      body: () => {
+        if (identityReads++ === 0) return IDENTITY;
+        if (phase === "holding") return new Promise((resolve) => (held.identity = () => resolve(expired())));
+        return offline();
+      },
+    },
+  ]);
+  const { queryClient } = renderApp("/system");
+  await screen.findByRole("button", { name: "Sign out" }, T);
+  phase = "holding";
+  act(() => socket().open());
+  act(() => socket().onclose?.({ code: 1006 }));
+  await waitFor(() => expect(held.check).toBeDefined(), T);
+  act(() => void queryClient.invalidateQueries({ queryKey: qk.identity }));
+  await waitFor(() => expect(held.identity).toBeDefined(), T);
+  act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
+  await waitFor(() => expect(held.read).toBeDefined(), T);
+  phase = "after";
+  return { queryClient, SESSION_B, answer: async (name: "check" | "identity" | "read") => act(async () => held[name]!()) };
+}
+
+describe("a 401 between a check and a read of the session, replies in either order", () => {
+  const SESSION_C = { ...SESSION, created_at: "2026-11-24T03:00:00.000000Z", expires_at: "2026-11-24T15:00:00.000000Z" };
+  const settle = () => new Promise((r) => setTimeout(r, 400));
+
+  it.each([
+    ["the check, then the read", ["identity", "check", "read"] as const],
+    ["the read, then the check", ["identity", "read", "check"] as const],
+  ])("both show B: the 401 concerned B, and the page ends signed out showing B (%s)", async (_, order) => {
+    const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" });
+    for (const name of order) await r.answer(name);
+    await settle();
+    expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
+    expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
+  });
+
+  it.each([
+    ["the check, then the read", ["identity", "check", "read"] as const],
+    ["the read, then the check", ["identity", "read", "check"] as const],
+  ])("the check shows C, the read B: B replaced it, and the page ends signed in showing B (%s)", async (_, order) => {
+    const r = await replyOrder(SESSION_C);
+    for (const name of order) await r.answer(name);
+    await settle();
+    expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull();
+    expect(r.queryClient.getQueryData(qk.session)).toEqual(r.SESSION_B);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+  });
+
+  it("a sign-out made after the read signed the page in stays one when the check replies", async () => {
+    const user = userEvent.setup();
+    const r = await replyOrder({ ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" }, [
+      { method: "DELETE", path: "/session", refuses: true, body: () => reply(204, undefined) },
+    ]);
+    await r.answer("identity");
+    await r.answer("read");
+    await user.click(await screen.findByRole("button", { name: "Sign out" }, T));
+    expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
+    await r.answer("check");
+    await settle();
+    expect(screen.getByRole("dialog", { name: "Sign in to Picket" })).toBeInTheDocument();
   });
 });
 
