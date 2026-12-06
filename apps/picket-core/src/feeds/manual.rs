@@ -713,11 +713,12 @@ fn after(prev: Option<Timestamp>, now: Timestamp) -> Timestamp {
 /// keeps decode/hash scans, gzip compression, and fast-path directory-chain fsyncs off the SQLite
 /// writer thread, enforces `guard` inside SQLite before any repair or sync, preserves logical
 /// no-op timestamps and refcounts, and returns `(SaveResult, needs_run)` where `needs_run` is true
-/// only when damaged bytes were repaired, a missing `blobs` row was restored, or durability for a
-/// prior renamed-but-unsynced repair was just completed.
+/// only when damaged bytes were repaired, a missing `blobs` row was restored, or this feed still
+/// owed its post-repair scheduling wake from an earlier failed repair attempt.
 async fn repair_identical_manual_blob(
     db: &crate::db::Db,
     data_dir: &std::path::Path,
+    repairs: &super::RepairTracker,
     feed: &str,
     mut file: StagedFile,
     current: &FileInfo,
@@ -768,15 +769,16 @@ async fn repair_identical_manual_blob(
                 .await
                 .map_err(|e| anyhow::anyhow!("syncing manual feed file stopped: {e}"))?
                 {
-                    Ok(completed_repair) => {
+                    Ok(()) => {
                         file.discard();
+                        let had_pending = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
                         return Ok((
                             SaveResult {
                                 version,
                                 saved_at: Some(crate::util::ts(&saved_at)),
                                 changed: false,
                             },
-                            completed_repair,
+                            had_pending,
                         ));
                     }
                     Err(crate::blobs::AdoptError::Changed) => continue,
@@ -788,6 +790,7 @@ async fn repair_identical_manual_blob(
         let f = feed.to_string();
         let b3_w = b3.clone();
         let g = guard.clone();
+        let repairs_w = repairs.clone();
         let step = db
             .write(move |conn| {
                 let tx = conn.transaction()?;
@@ -804,15 +807,19 @@ async fn repair_identical_manual_blob(
                     return Ok(Err(SaveError::Conflict { current: version }));
                 }
                 let damaged_bytes = plan.needs_write();
-                let completed_repair = match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
-                    Ok(completed) => completed,
+                let row = crate::blobs::info(&tx, &b3_w)?;
+                let missing_row = row.is_none();
+                if damaged_bytes || missing_row {
+                    repairs_w.note_pending_blob_repair(&f, g.source_gen, &b3_w);
+                }
+                match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
+                    Ok(()) => {}
                     Err(crate::blobs::AdoptError::Changed) => {
                         return Ok(Ok(RepairStep::Retry(file)));
                     }
                     Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
-                };
-                let row = crate::blobs::info(&tx, &b3_w)?;
-                if row.is_none() {
+                }
+                if missing_row {
                     crate::blobs::register(&tx, &b3_w, crate::blobs::kind::MANUAL_FILE, size)?;
                 } else {
                     tx.execute(
@@ -824,19 +831,20 @@ async fn repair_identical_manual_blob(
                 Ok(Ok(RepairStep::Done(
                     version,
                     saved_at,
-                    damaged_bytes || row.is_none() || completed_repair,
+                    damaged_bytes || missing_row,
                 )))
             })
             .await??;
         match step {
-            RepairStep::Done(version, saved_at, needs_run) => {
+            RepairStep::Done(version, saved_at, repaired_now) => {
+                let had_pending = repairs.take_pending_blob_repair(feed, guard.source_gen, &b3);
                 return Ok((
                     SaveResult {
                         version,
                         saved_at: Some(crate::util::ts(&saved_at)),
                         changed: false,
                     },
-                    needs_run,
+                    repaired_now || had_pending,
                 ));
             }
             RepairStep::Retry(returned) => {
@@ -864,20 +872,23 @@ pub(crate) async fn store_and_check(
     if let Some(c) = &current
         && c.blake3 == file.blake3()
     {
-        let (result, needs_run) =
-            repair_identical_manual_blob(&state.db, &state.data_dir, feed, file, c, &guard).await?;
+        let (result, needs_run) = repair_identical_manual_blob(
+            &state.db,
+            &state.data_dir,
+            &state.feeds.repair_tracker(),
+            feed,
+            file,
+            c,
+            &guard,
+        )
+        .await?;
         if needs_run {
             tracing::warn!(
                 feed = %feed,
                 version = %result.version,
                 "repaired a damaged or unregistered manual feed file from an identical replacement"
             );
-            let reg = state.entries.registry();
-            if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
-                state.feeds.want_rebuild(state, feed);
-                reg.notify_damage();
-            }
-            state.feeds.trigger_manual(state, feed);
+            state.feeds.wake_after_blob_repair(state, feed, true);
         }
         return Ok(result);
     }
@@ -911,7 +922,7 @@ pub(crate) async fn store_and_check(
                     return Ok::<_, anyhow::Error>(Err(e));
                 }
                 match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
-                    Ok(_) => {}
+                    Ok(()) => {}
                     Err(crate::blobs::AdoptError::Changed) => {
                         return Ok(Ok(SaveStep::Retry(file)));
                     }
@@ -952,6 +963,7 @@ pub(crate) async fn store_and_check(
             crate::blobs::MAX_ADOPT_RETRIES
         ))
     })?;
+    state.feeds.clear_pending_blob_repair(feed);
     state.feeds.trigger_manual(state, feed);
     Ok(SaveResult {
         version,
@@ -1243,6 +1255,24 @@ mod saved_at_tests {
             format: ManualFormatGuard::Any,
             base_version: Some(version.clone()),
         };
+        let feeds = crate::feeds::Feeds::default();
+        feeds.insert_test_feed(crate::config::model::FeedDef {
+            id: "m1".into(),
+            name: "M1".into(),
+            category: crate::config::model::Category::Mixed,
+            safety_check_against: None,
+            enabled: true,
+            provider: None,
+            file: None,
+            format: crate::config::model::FeedFormat::Plain,
+            format_options: Default::default(),
+            rule_policy: Default::default(),
+            modes: Default::default(),
+            update_gates: Default::default(),
+            system: false,
+            stored: None,
+        });
+        let repairs = feeds.repair_tracker();
         let log = fsync_hook::ScopedRootLog::new(root_dir.clone());
         let custom_at = "2026-01-01T00:00:00Z".to_string();
 
@@ -1291,20 +1321,38 @@ mod saved_at_tests {
                     ..guard.clone()
                 };
                 assert!(matches!(
-                    repair_identical_manual_blob(&db, dir.path(), "m1", stage(text), &current, &stale_guard)
-                        .await,
+                    repair_identical_manual_blob(
+                        &db,
+                        dir.path(),
+                        &repairs,
+                        "m1",
+                        stage(text),
+                        &current,
+                        &stale_guard
+                    )
+                    .await,
                     Err(SaveError::Conflict { .. })
                 ));
+                assert!(!repairs.has_pending_blob_repair("m1"));
 
                 // Attempt 1: rename repairs corrupt bytes on disk, then fsync fails with EIO.
-                let err1 = repair_identical_manual_blob(&db, dir.path(), "m1", stage(text), &current, &guard)
-                    .await
-                    .unwrap_err();
+                let err1 = repair_identical_manual_blob(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "m1",
+                    stage(text),
+                    &current,
+                    &guard,
+                )
+                .await
+                .unwrap_err();
                 assert!(
                     matches!(err1, SaveError::Other(_)),
                     "attempt 1 must fail EIO at {} (missing_row={missing_row}): {err1:?}",
                     failing_dir.display()
                 );
+                assert!(repairs.has_pending_blob_repair("m1"));
                 let mut decoded = Vec::new();
                 blobs::open_text(dir.path(), &b3)
                     .unwrap()
@@ -1322,14 +1370,23 @@ mod saved_at_tests {
 
                 // Attempt 2 (persistent EIO): disk bytes are now intact and registry row matches
                 // (or is missing), yet retry MUST still fail while EIO persists.
-                let err2 = repair_identical_manual_blob(&db, dir.path(), "m1", stage(text), &current, &guard)
-                    .await
-                    .unwrap_err();
+                let err2 = repair_identical_manual_blob(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "m1",
+                    stage(text),
+                    &current,
+                    &guard,
+                )
+                .await
+                .unwrap_err();
                 assert!(
                     matches!(err2, SaveError::Other(_)),
                     "attempt 2 must fail persistent EIO at {} (missing_row={missing_row}): {err2:?}",
                     failing_dir.display()
                 );
+                assert!(repairs.has_pending_blob_repair("m1"));
                 if missing_row {
                     assert!(read_blob_row(&db, &b3).await.is_none());
                 }
@@ -1339,10 +1396,17 @@ mod saved_at_tests {
                 // logical no-op timestamps and refcounts.
                 drop(fail_guard);
                 let _ = log.take();
-                let (res3, needs_run3) =
-                    repair_identical_manual_blob(&db, dir.path(), "m1", stage(text), &current, &guard)
-                        .await
-                        .unwrap();
+                let (res3, needs_run3) = repair_identical_manual_blob(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "m1",
+                    stage(text),
+                    &current,
+                    &guard,
+                )
+                .await
+                .unwrap();
                 assert_eq!(log.take(), chain);
                 assert!(!res3.changed);
                 assert_eq!(res3.version, version);
@@ -1352,6 +1416,7 @@ mod saved_at_tests {
                     "recovery after failed fsync must wake rebuild at {} (missing_row={missing_row})",
                     failing_dir.display()
                 );
+                assert!(!repairs.has_pending_blob_repair("m1"));
                 if missing_row {
                     let row = read_blob_row(&db, &b3).await.unwrap();
                     assert_eq!(
@@ -1373,10 +1438,17 @@ mod saved_at_tests {
                     ..current
                 };
                 let _ = log.take();
-                let (res4, needs_run4) =
-                    repair_identical_manual_blob(&db, dir.path(), "m1", stage(text), &current_after, &guard)
-                        .await
-                        .unwrap();
+                let (res4, needs_run4) = repair_identical_manual_blob(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "m1",
+                    stage(text),
+                    &current_after,
+                    &guard,
+                )
+                .await
+                .unwrap();
                 assert_eq!(log.take(), chain);
                 assert!(!res4.changed);
                 assert_eq!(res4.saved_at.as_deref(), Some("2026-11-24T12:00:00.000000Z"));
@@ -1384,8 +1456,557 @@ mod saved_at_tests {
                     !needs_run4,
                     "healthy logical no-op must not spuriously wake rebuild"
                 );
+                assert_eq!(repairs.pending_blob_repair_count(), 0);
                 assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manual_repair_obligation_survives_shared_adoption_rollback_lifecycle_and_restart_with_real_scheduler()
+     {
+        use super::{SaveError, file_info, save};
+        use crate::blobs::{self, fsync_hook};
+        use crate::config::{Actor, EntityKind, store::Op};
+        use crate::feeds::check;
+        use crate::instance::{InitOptions, init};
+        use crate::modules::download::ctx::stage_sync_in;
+        use crate::run::{StartOptions, start_with};
+        use crate::state::SharedState;
+        use std::io::Write;
+        use std::path::PathBuf;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        async fn wait_until<F, Fut>(label: &str, mut pred: F)
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = bool>,
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                if pred().await {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for: {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        async fn start_core(data_dir: &std::path::Path) -> (SharedState, CancellationToken) {
+            let stop = CancellationToken::new();
+            let opts = StartOptions {
+                any_port: true,
+                clock_synced: Some(true),
+                disk_watch: false,
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                ..Default::default()
+            };
+            let mut tries = 0;
+            let (state, _info) = loop {
+                match start_with(data_dir, stop.clone(), opts.clone()).await {
+                    Err(e) if e.code == crate::error::EXIT_IN_USE && tries < 100 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    r => break r.unwrap(),
+                }
+            };
+            (state, stop)
+        }
+
+        async fn run_count(state: &SharedState, feed: &str) -> i64 {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(c.query_row(
+                        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1",
+                        [f],
+                        |r| r.get(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn newest_run_kind(state: &SharedState, feed: &str) -> Option<String> {
+            let f = feed.to_string();
+            state
+                .db
+                .read(move |c| {
+                    use rusqlite::OptionalExtension;
+                    Ok::<_, anyhow::Error>(
+                        c.query_row(
+                            "SELECT kind FROM feed_runs WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1",
+                            [f],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+        }
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .map(|a| a.port())
+                .unwrap()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let web_port = free_port();
+        let mut edge_port = free_port();
+        while edge_port == web_port {
+            edge_port = free_port();
+        }
+        init(&InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: Some(web_port),
+            web_addresses: None,
+            edge_port: Some(edge_port),
+            lanca_zones: None,
+        })
+        .unwrap();
+
+        let (state, stop) = start_core(dir.path()).await;
+
+        // Create two manual feeds m1 and m2 sharing identical initial file content.
+        for (id, name) in [("m1", "Manual One"), ("m2", "Manual Two")] {
+            state
+                .config
+                .apply(
+                    EntityKind::Feed,
+                    Op::Create(serde_json::json!({
+                        "id": id,
+                        "name": name,
+                        "category": "mixed",
+                        "format": "plain",
+                    })),
+                    Actor::cli(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        state.feeds.reload(&state).await;
+
+        let shared = b"alpha.example\nbeta.example\n";
+        let r1 = save(
+            &state,
+            "m1",
+            None,
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        let r2 = save(
+            &state,
+            "m2",
+            None,
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        wait_until("m1 and m2 initial runs finish", || async {
+            run_count(&state, "m1").await == 1
+                && run_count(&state, "m2").await == 1
+                && !state.feeds.is_busy("m1")
+                && !state.feeds.is_busy("m2")
+        })
+        .await;
+
+        let info1 = file_info(&state, "m1").await.unwrap().unwrap();
+        let b3 = info1.blake3.clone();
+        let version = r1.version.clone();
+        assert_eq!(version, r2.version);
+        let gz = blobs::gz_path(dir.path(), &b3).unwrap();
+        let prefix_dir = gz.parent().unwrap().to_path_buf();
+        let blobs_dir = dir.path().join(blobs::BLOBS_DIR);
+        let root_dir = dir.path().to_path_buf();
+        let chain = vec![prefix_dir.clone(), blobs_dir.clone(), root_dir.clone()];
+        let dir_m1 = state.entries.registry().live("m1").unwrap().dir;
+        let staging = dir.path().join("staging");
+
+        let corrupt_gz_valid_wrong_bytes = |path: &std::path::Path| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(b"tampered.example\n").unwrap();
+            std::fs::write(path, enc.finish().unwrap()).unwrap();
+        };
+
+        let stage = |bytes: &[u8]| {
+            std::fs::create_dir_all(&staging).unwrap();
+            let mut w = stage_sync_in(&staging, "prov", 1 << 20).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        // --- Scenario A: Shared provider adoption & unrelated feed must NOT consume m1's obligation ---
+        corrupt_gz_valid_wrong_bytes(&gz);
+        let failed_before = state.scheduler.heavy.stats().failed;
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(dir_m1, "scenario A corrupt gz")
+        );
+        wait_until("m1 rebuild fails on corrupt gz", || async {
+            state.scheduler.heavy.stats().failed > failed_before && !state.feeds.is_busy("m1")
+        })
+        .await;
+        assert!(state.entries.registry().is_damaged(dir_m1));
+
+        // Attempt 1 on m1: rename repairs bytes, then blobs/ fsync fails with EIO.
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            let err = save(
+                &state,
+                "m1",
+                Some(version.clone()),
+                axum::body::Body::from(shared.to_vec()),
+                None,
+                Actor::cli(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, SaveError::Other(_)));
+            assert!(state.feeds.repair_tracker().has_pending_blob_repair("m1"));
+            assert!(state.entries.registry().is_damaged(dir_m1));
+        }
+
+        // Ordinary provider adoption of the SAME digest succeeds after EIO clears.
+        {
+            let mut prov_file = stage(shared);
+            let plan = blobs::prepare_staged_text(dir.path(), &mut prov_file).unwrap();
+            let dd = dir.path().to_path_buf();
+            state
+                .db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let _ = check::adopt_prepared(&tx, &dd, &mut prov_file, plan, blobs::kind::DOWNLOAD)
+                        .expect("provider adoption must succeed");
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        }
+        assert!(
+            state.feeds.repair_tracker().has_pending_blob_repair("m1"),
+            "shared provider adoption must not consume m1's repair obligation"
+        );
+
+        // Unrelated healthy manual feed m2 with the SAME digest gets a truthful no-op and does
+        // not touch m1's obligation.
+        let m2_runs_before = run_count(&state, "m2").await;
+        let m2_res = save(
+            &state,
+            "m2",
+            Some(version.clone()),
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!m2_res.changed);
+        assert_eq!(m2_res.saved_at, r2.saved_at);
+        assert_eq!(run_count(&state, "m2").await, m2_runs_before);
+        assert_eq!(state.feeds.repair_tracker().pending_blob_repair_count(), 1);
+        assert!(state.feeds.repair_tracker().has_pending_blob_repair("m1"));
+
+        // Originating m1 retries via real save(): wakes actual Feeds scheduler and rebuilds m1!
+        let m1_runs_before = run_count(&state, "m1").await;
+        let m1_res = save(
+            &state,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!m1_res.changed);
+        assert_eq!(m1_res.saved_at, r1.saved_at);
+        assert_eq!(state.feeds.repair_tracker().pending_blob_repair_count(), 0);
+        wait_until("m1 rebuild recovers after shared adoption", || async {
+            !state.entries.registry().is_damaged(dir_m1)
+                && run_count(&state, "m1").await > m1_runs_before
+                && newest_run_kind(&state, "m1").await.as_deref() == Some("rebuild")
+                && !state.feeds.is_busy("m1")
+        })
+        .await;
+
+        // --- Scenario B: Actual SQLite rollback after successful rename+fsync + provider restores row ---
+        corrupt_gz_valid_wrong_bytes(&gz);
+        let failed_before = state.scheduler.heavy.stats().failed;
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(dir_m1, "scenario B sql abort")
+        );
+        wait_until("m1 rebuild fails before scenario B", || async {
+            state.scheduler.heavy.stats().failed > failed_before && !state.feeds.is_busy("m1")
+        })
+        .await;
+        state
+            .db
+            .write({
+                let b = b3.clone();
+                move |c| {
+                    c.execute("DELETE FROM blobs WHERE blake3 = ?1", [&b])?;
+                    c.execute(
+                        "CREATE TRIGGER fail_manual_blob_insert BEFORE INSERT ON blobs
+                         BEGIN SELECT RAISE(ABORT, 'simulated commit failure'); END",
+                        [],
+                    )?;
+                    Ok::<_, anyhow::Error>(())
+                }
+            })
+            .await
+            .unwrap();
+
+        let err_sql = save(
+            &state,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_sql, SaveError::Other(_)));
+        assert!(state.feeds.repair_tracker().has_pending_blob_repair("m1"));
+        assert!(state.entries.registry().is_damaged(dir_m1));
+
+        // Drop trigger and let ordinary provider adoption register the blob row with matching size.
+        state
+            .db
+            .write(|c| {
+                c.execute("DROP TRIGGER fail_manual_blob_insert", [])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        {
+            let mut prov_file = stage(shared);
+            let plan = blobs::prepare_staged_text(dir.path(), &mut prov_file).unwrap();
+            assert!(
+                !plan.needs_write(),
+                "rename+fsync had already repaired disk bytes"
+            );
+            let dd = dir.path().to_path_buf();
+            state
+                .db
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let _ = check::adopt_prepared(&tx, &dd, &mut prov_file, plan, blobs::kind::DOWNLOAD)
+                        .expect("provider adoption must succeed");
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        }
+        // Originating m1 retries on the fast path -> still rebuilds damaged store!
+        let m1_runs_before = run_count(&state, "m1").await;
+        let m1_res_b = save(
+            &state,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(!m1_res_b.changed);
+        assert_eq!(state.feeds.repair_tracker().pending_blob_repair_count(), 0);
+        wait_until("m1 rebuild recovers after SQLite rollback", || async {
+            !state.entries.registry().is_damaged(dir_m1)
+                && run_count(&state, "m1").await > m1_runs_before
+                && newest_run_kind(&state, "m1").await.as_deref() == Some("rebuild")
+                && !state.feeds.is_busy("m1")
+        })
+        .await;
+
+        // --- Scenario C: Lifecycle changes (newer save and feed deletion) clear obligations cleanly ---
+        corrupt_gz_valid_wrong_bytes(&gz);
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                save(
+                    &state,
+                    "m2",
+                    Some(version.clone()),
+                    axum::body::Body::from(shared.to_vec()),
+                    None,
+                    Actor::cli(),
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(state.feeds.repair_tracker().has_pending_blob_repair("m2"));
+        let newer = b"newer-m2.example\n";
+        let r2_new = save(
+            &state,
+            "m2",
+            Some(version.clone()),
+            axum::body::Body::from(newer.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert!(r2_new.changed);
+        assert!(
+            !state.feeds.repair_tracker().has_pending_blob_repair("m2"),
+            "committing a newer file must clear old pending repair"
+        );
+        wait_until("m2 newer run finishes", || async {
+            run_count(&state, "m2").await == 2 && !state.feeds.is_busy("m2")
+        })
+        .await;
+
+        // Arm pending repair on m2's new blob, then delete m2 and verify reload cleans it up.
+        let m2_new_b3 = file_info(&state, "m2").await.unwrap().unwrap().blake3;
+        let m2_new_gz = blobs::gz_path(dir.path(), &m2_new_b3).unwrap();
+        corrupt_gz_valid_wrong_bytes(&m2_new_gz);
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                save(
+                    &state,
+                    "m2",
+                    Some(r2_new.version.clone()),
+                    axum::body::Body::from(newer.to_vec()),
+                    None,
+                    Actor::cli(),
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(state.feeds.repair_tracker().has_pending_blob_repair("m2"));
+        state
+            .config
+            .apply(EntityKind::Feed, Op::Delete("m2".into()), Actor::cli(), None)
+            .await
+            .unwrap();
+        state.feeds.reload(&state).await;
+        assert_eq!(state.feeds.repair_tracker().pending_blob_repair_count(), 0);
+
+        // --- Scenario D: 64 failed novel placements + damaged m1 EIO + real restart & orphan sweep ---
+        let mut orphan_paths = Vec::with_capacity(64);
+        for idx in 0..64usize {
+            let body = format!("novel-orphan-{idx}.example\n");
+            let mut f = stage(body.as_bytes());
+            let ob3 = f.blake3().to_string();
+            let ogz = blobs::gz_path(dir.path(), &ob3).unwrap();
+            let oprefix = ogz.parent().unwrap().to_path_buf();
+            let fail_dir = match idx % 3 {
+                0 => oprefix,
+                1 => blobs_dir.clone(),
+                _ => root_dir.clone(),
+            };
+            let plan = blobs::prepare_staged_text(dir.path(), &mut f).unwrap();
+            let _fail = fsync_hook::ScopedFail::new(fail_dir);
+            assert!(blobs::adopt_prepared_staged(dir.path(), &mut f, plan).is_err());
+            assert!(ogz.exists());
+            orphan_paths.push(ogz);
+        }
+        assert_eq!(
+            state.feeds.repair_tracker().pending_blob_repair_count(),
+            0,
+            "failed novel placements must not accumulate per-feed repair tracking"
+        );
+
+        corrupt_gz_valid_wrong_bytes(&gz);
+        let failed_before = state.scheduler.heavy.stats().failed;
+        assert!(
+            state
+                .entries
+                .registry()
+                .mark_damaged(dir_m1, "scenario D restart recovery")
+        );
+        wait_until("m1 rebuild fails before restart", || async {
+            state.scheduler.heavy.stats().failed > failed_before && !state.feeds.is_busy("m1")
+        })
+        .await;
+        {
+            let _fail = fsync_hook::ScopedFail::new(prefix_dir.clone());
+            assert!(
+                save(
+                    &state,
+                    "m1",
+                    Some(version.clone()),
+                    axum::body::Body::from(shared.to_vec()),
+                    None,
+                    Actor::cli(),
+                )
+                .await
+                .is_err()
+            );
+        }
+        let m1_runs_before_restart = run_count(&state, "m1").await;
+
+        // Shut down core #1 and start core #2 on the exact same data directory (EIO cleared).
+        stop.cancel();
+        drop(state);
+
+        let (state2, stop2) = start_core(dir.path()).await;
+        // Startup sweep_unregistered deleted all 64 orphan novel files while keeping m1's blob.
+        for p in &orphan_paths {
+            assert!(!p.exists(), "startup sweep must delete orphan {}", p.display());
+        }
+        assert!(gz.exists(), "registered blob for m1 must survive startup sweep");
+        // Startup rebuild::spawn_watch automatically rebuilds m1's persisted damaged store!
+        wait_until("restarted core rebuilds m1 damaged store", || async {
+            state2
+                .entries
+                .registry()
+                .live("m1")
+                .is_some_and(|v| !state2.entries.registry().is_damaged(v.dir))
+                && run_count(&state2, "m1").await > m1_runs_before_restart
+                && newest_run_kind(&state2, "m1").await.as_deref() == Some("rebuild")
+                && !state2.feeds.is_busy("m1")
+        })
+        .await;
+
+        // Post-restart identical save still syncs full directory chain through data_dir and stays
+        // a truthful no-op with zero extra runs.
+        let log = fsync_hook::ScopedRootLog::new(root_dir.clone());
+        let runs_after_restart = run_count(&state2, "m1").await;
+        let _ = log.take();
+        let after_res = save(
+            &state2,
+            "m1",
+            Some(version.clone()),
+            axum::body::Body::from(shared.to_vec()),
+            None,
+            Actor::cli(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.take(), chain);
+        assert!(!after_res.changed);
+        assert_eq!(run_count(&state2, "m1").await, runs_after_restart);
+        assert_eq!(state2.feeds.repair_tracker().pending_blob_repair_count(), 0);
+
+        stop2.cancel();
+        drop(state2);
     }
 }

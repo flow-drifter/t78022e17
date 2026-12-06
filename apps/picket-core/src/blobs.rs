@@ -619,7 +619,6 @@ pub fn open_verified_text(
 
 /// Removes both forms of blob `b3` (its row is gone).
 pub fn remove(data_dir: &Path, b3: &str) {
-    clear_unsynced_rename(data_dir, b3);
     for p in [path(data_dir, b3), gz_path(data_dir, b3)].into_iter().flatten() {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(p);
@@ -635,38 +634,6 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Tracks `(data_dir, b3)` pairs where [`place`] renamed repaired/new bytes into place on disk
-/// and the subsequent [`make_durable`] failed (e.g., EIO on `prefix/`, `blobs/`, or `data_dir`).
-/// Until a retry finishes syncing the full directory chain, callers taking a reuse/unchanged fast
-/// path learn that they just completed durability for that repair so damaged-store rebuilds wake
-/// accurately without waking on untouched logical no-ops.
-fn pending_unsynced_renames() -> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>> {
-    static PENDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>> =
-        std::sync::OnceLock::new();
-    PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
-fn note_unsynced_rename(data_dir: &Path, b3: &str) {
-    let mut set = pending_unsynced_renames()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    set.insert((data_dir.to_path_buf(), b3.to_string()));
-}
-
-fn clear_unsynced_rename(data_dir: &Path, b3: &str) {
-    let mut set = pending_unsynced_renames()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    set.remove(&(data_dir.to_path_buf(), b3.to_string()));
-}
-
-fn take_unsynced_rename(data_dir: &Path, b3: &str) -> bool {
-    let mut set = pending_unsynced_renames()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    set.remove(&(data_dir.to_path_buf(), b3.to_string()))
-}
-
 /// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
 /// blob `b3`'s paths, and makes it durable ([`make_durable`]).
 fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
@@ -677,12 +644,7 @@ fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
         let _ = std::fs::remove_file(tmp);
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
-    if let Err(e) = make_durable(data_dir, b3) {
-        note_unsynced_rename(data_dir, b3);
-        return Err(e);
-    }
-    clear_unsynced_rename(data_dir, b3);
-    Ok(())
+    make_durable(data_dir, b3)
 }
 
 /// Makes blob `b3`'s entry durable through the data root: its prefix directory (the file's
@@ -697,13 +659,6 @@ pub(crate) fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
         sync_dir(dir)?;
     }
     Ok(())
-}
-
-/// Runs [`make_durable`] for `b3` and returns `Ok(true)` if this sync completed a previously
-/// renamed-but-unsynced placement (from an earlier failed `fsync`), or `Ok(false)` otherwise.
-pub(crate) fn make_durable_checked(data_dir: &Path, b3: &str) -> Result<bool> {
-    make_durable(data_dir, b3)?;
-    Ok(take_unsynced_rename(data_dir, b3))
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -1485,14 +1440,13 @@ mod tests {
 
 /// Verifies that the on-disk representations inspected in `plan` (when `!plan.needs_write()`)
 /// have not changed concurrently, then makes the full directory chain durable through `data_dir`.
-/// Returns `Ok(true)` when syncing completed durability for an earlier placement whose `fsync`
-/// failed after rename, `Ok(false)` on a healthy no-op, `Err(AdoptError::Changed)` if either
-/// representation changed concurrently, or `Err(AdoptError::Other)` on I/O failure.
+/// Returns `Err(AdoptError::Changed)` if either representation changed concurrently, or
+/// `Err(AdoptError::Other)` on I/O failure.
 pub(crate) fn ensure_durable_unchanged(
     data_dir: &Path,
     b3: &str,
     plan: TextPlan,
-) -> std::result::Result<bool, AdoptError> {
+) -> std::result::Result<(), AdoptError> {
     let gz = gz_path(data_dir, b3).map_err(AdoptError::Other)?;
     let plain = path(data_dir, b3).map_err(AdoptError::Other)?;
     let gz_ok = identity_matches(&gz, plan.gz).map_err(AdoptError::Other)?;
@@ -1500,7 +1454,7 @@ pub(crate) fn ensure_durable_unchanged(
     if !(gz_ok && plain_ok) {
         return Err(AdoptError::Changed);
     }
-    make_durable_checked(data_dir, b3).map_err(AdoptError::Other)
+    make_durable(data_dir, b3).map_err(AdoptError::Other)
 }
 
 /// Adopts a previously inspected and pre-compressed staged file inside the SQLite writer turn
@@ -1508,16 +1462,13 @@ pub(crate) fn ensure_durable_unchanged(
 /// identities of both `<b3>.gz` and `<b3>` before placing or reusing; returns
 /// [`AdoptError::Changed`] (preserving `file` intact) if either representation changed
 /// concurrently so the caller can re-prepare off the writer thread and retry.
-///
-/// Returns `Ok(true)` when reusing intact bytes completed durability for an earlier placement
-/// whose `fsync` failed after rename; `Ok(false)` otherwise.
 pub(crate) fn adopt_prepared_staged(
     data_dir: &Path,
     file: &mut picket_download::StagedFile,
     plan: TextPlan,
-) -> std::result::Result<bool, AdoptError> {
+) -> std::result::Result<(), AdoptError> {
     if !file.is_staged() {
-        return Ok(false);
+        return Ok(());
     }
     let b3 = file.blake3().to_string();
     let gz = gz_path(data_dir, &b3).map_err(AdoptError::Other)?;
@@ -1528,28 +1479,22 @@ pub(crate) fn adopt_prepared_staged(
         return Err(AdoptError::Changed);
     }
     match (plan.needs_gz(), plan.needs_plain()) {
-        (true, true) => {
-            file.publish_both(
+        (true, true) => file
+            .publish_both(
                 |id, p| place_text(data_dir, id, p),
                 |p| place(data_dir, &b3, p, &plain),
             )
-            .map_err(AdoptError::Other)?;
-            Ok(false)
-        }
-        (true, false) => {
-            file.publish(|id, p| place_text(data_dir, id, p))
-                .map_err(AdoptError::Other)?;
-            Ok(false)
-        }
-        (false, true) => {
-            file.publish_plain(|p| place(data_dir, &b3, p, &plain))
-                .map_err(AdoptError::Other)?;
-            Ok(false)
-        }
+            .map_err(AdoptError::Other),
+        (true, false) => file
+            .publish(|id, p| place_text(data_dir, id, p))
+            .map_err(AdoptError::Other),
+        (false, true) => file
+            .publish_plain(|p| place(data_dir, &b3, p, &plain))
+            .map_err(AdoptError::Other),
         (false, false) => {
-            let completed_pending = make_durable_checked(data_dir, &b3).map_err(AdoptError::Other)?;
+            make_durable(data_dir, &b3).map_err(AdoptError::Other)?;
             file.discard();
-            Ok(completed_pending)
+            Ok(())
         }
     }
 }
@@ -1565,7 +1510,7 @@ pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> 
     for _ in 0..MAX_ADOPT_RETRIES {
         let plan = prepare_staged_text(data_dir, file)?;
         match adopt_prepared_staged(data_dir, file, plan) {
-            Ok(_) => return Ok(()),
+            Ok(()) => return Ok(()),
             Err(AdoptError::Changed) => continue,
             Err(AdoptError::Other(e)) => return Err(e),
         }
@@ -2291,10 +2236,7 @@ mod staging_tests {
         super::fsync_hook::take();
         {
             let tx = conn.transaction().unwrap();
-            assert!(
-                super::adopt_prepared_staged(d.path(), &mut file3, plan3).unwrap(),
-                "reuse after failed fsync must report completed pending rename"
-            );
+            super::adopt_prepared_staged(d.path(), &mut file3, plan3).unwrap();
             assert_eq!(super::fsync_hook::take(), chain);
             super::register(&tx, &b3, super::kind::DOWNLOAD, file3.size()).unwrap();
             tx.commit().unwrap();
@@ -2362,5 +2304,94 @@ mod staging_tests {
             );
             assert_eq!(super::fsync_hook::take(), ochain);
         }
+    }
+
+    #[tokio::test]
+    async fn sweep_unregistered_cleans_64_failed_novel_placements_and_preserves_registered_blob() {
+        let d = tempfile::tempdir().unwrap();
+        let staging = d.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+
+        let stage = |bytes: &[u8]| {
+            let mut w = picket_download::ctx::stage_sync_in(&staging, "f", 1024).unwrap();
+            w.write(bytes).unwrap();
+            w.finish().unwrap()
+        };
+
+        // Store and register one healthy blob that must survive the orphan sweep.
+        let healthy = b"||keep-healthy.example^\n";
+        let healthy_b3 = picket_api::ids::object_id(healthy);
+        {
+            let mut f = stage(healthy);
+            let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
+            super::adopt_prepared_staged(d.path(), &mut f, plan).unwrap();
+            let b = healthy_b3.clone();
+            let sz = f.size();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                super::register(&tx, &b, super::kind::DOWNLOAD, sz)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Fail 64 novel placements after rename (rotating EIO across prefix/, blobs/, and data_dir)
+        // so 64 unregistered .gz files sit on disk without any blobs rows.
+        let blobs_root = d.path().join(super::BLOBS_DIR);
+        let mut orphan_paths = Vec::with_capacity(64);
+        for idx in 0..64usize {
+            let body = format!("||orphan-novel-{idx}.example^\n");
+            let mut f = stage(body.as_bytes());
+            let b3 = f.blake3().to_string();
+            let gz = super::gz_path(d.path(), &b3).unwrap();
+            let prefix = gz.parent().unwrap().to_path_buf();
+            let fail_dir = match idx % 3 {
+                0 => prefix,
+                1 => blobs_root.clone(),
+                _ => d.path().to_path_buf(),
+            };
+            let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
+            let _fail = super::fsync_hook::ScopedFail::new(fail_dir);
+            assert!(
+                super::adopt_prepared_staged(d.path(), &mut f, plan).is_err(),
+                "novel placement {idx} must fail EIO"
+            );
+            assert!(gz.exists(), "rename placed orphan {idx} before fsync failed");
+            orphan_paths.push(gz);
+        }
+
+        // Actual startup sweep removes all 64 orphan files while keeping the registered healthy blob.
+        let removed = super::sweep_unregistered(&db, d.path()).await.unwrap();
+        assert_eq!(removed, 64);
+        for p in &orphan_paths {
+            assert!(!p.exists(), "orphan {} must be deleted by sweep", p.display());
+        }
+        assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+        // Repeat a sync sweep check with one more failed novel placement.
+        let extra = b"||orphan-sync-sweep.example^\n";
+        let mut f = stage(extra);
+        let extra_b3 = f.blake3().to_string();
+        let extra_gz = super::gz_path(d.path(), &extra_b3).unwrap();
+        let plan = super::prepare_staged_text(d.path(), &mut f).unwrap();
+        {
+            let _fail = super::fsync_hook::ScopedFail::new(blobs_root.clone());
+            assert!(super::adopt_prepared_staged(d.path(), &mut f, plan).is_err());
+        }
+        assert!(extra_gz.exists());
+        let data_dir = d.path().to_path_buf();
+        let sync_removed = db
+            .read(move |c| super::sweep_unregistered_sync(c, &data_dir))
+            .await
+            .unwrap();
+        assert_eq!(sync_removed, 1);
+        assert!(!extra_gz.exists());
+        assert!(super::gz_path(d.path(), &healthy_b3).unwrap().exists());
     }
 }

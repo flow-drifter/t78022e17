@@ -234,6 +234,94 @@ pub struct AcceptReq {
     pub running: bool,
 }
 
+/// Per-feed repair wake obligation recorded once a repair of this feed's retained blob verified
+/// its live guard and observed damaged bytes or a missing `blobs` row. Cleared only once a repair
+/// for the same `(source_gen, blake3)` durably succeeds and commits (or when the feed is deleted,
+/// purged, retargeted, or commits a newer file), so another feed adopting the same digest or a
+/// failed `fsync`/`commit` never consumes or drops the originating feed's scheduling wake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingBlobRepair {
+    source_gen: Option<i64>,
+    blake3: String,
+}
+
+/// Cloneable handle into [`Feeds`]'s per-feed `pending_blob_repair` slot inside [`FeedRt`].
+/// Bounded strictly by live configured feeds in [`Feeds`] rather than a process-wide map.
+#[derive(Clone)]
+pub(crate) struct RepairTracker(Arc<Mutex<Inner>>);
+
+impl RepairTracker {
+    /// Records that `feed` (if currently configured in [`Feeds`]) observed damaged bytes or a
+    /// missing `blobs` row for `(source_gen, blake3)` under a verified live guard and still owes
+    /// its post-repair scheduling wake once durability and commit succeed.
+    pub(crate) fn note_pending_blob_repair(&self, feed: &str, source_gen: Option<i64>, blake3: &str) {
+        if let Ok(mut i) = self.0.lock()
+            && let Some(f) = i.feeds.get_mut(feed)
+            && f.def.is_some()
+        {
+            f.pending_blob_repair = Some(PendingBlobRepair {
+                source_gen,
+                blake3: blake3.to_string(),
+            });
+        }
+    }
+
+    /// Consumes and returns `true` if `feed` holds a pending repair wake obligation matching
+    /// `(source_gen, blake3)`.
+    pub(crate) fn take_pending_blob_repair(&self, feed: &str, source_gen: Option<i64>, blake3: &str) -> bool {
+        let Ok(mut i) = self.0.lock() else {
+            return false;
+        };
+        let Some(f) = i.feeds.get_mut(feed) else {
+            return false;
+        };
+        if let Some(p) = &f.pending_blob_repair {
+            if p.source_gen == source_gen && p.blake3 == blake3 {
+                f.pending_blob_repair = None;
+                return true;
+            }
+            if p.source_gen < source_gen {
+                // `source_gen` is strictly monotonic and the caller just verified `source_gen` is
+                // live, so any strictly older generation's obligation is obsolete.
+                f.pending_blob_repair = None;
+            }
+        }
+        false
+    }
+
+    /// Clears any pending repair wake obligation for `feed`.
+    pub(crate) fn clear_pending_blob_repair(&self, feed: &str) {
+        if let Ok(mut i) = self.0.lock()
+            && let Some(f) = i.feeds.get_mut(feed)
+        {
+            f.pending_blob_repair = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_blob_repair(&self, feed: &str) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|i| i.feeds.get(feed).map(|f| f.pending_blob_repair.is_some()))
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_blob_repair_count(&self) -> usize {
+        self.0
+            .lock()
+            .ok()
+            .map(|i| {
+                i.feeds
+                    .values()
+                    .filter(|f| f.pending_blob_repair.is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct FeedRt {
     def: Option<FeedDef>,
@@ -252,6 +340,8 @@ struct FeedRt {
     rebuilding: bool,
     /// The feed's store is damaged: its rebuild starts when the feed is free.
     pending_rebuild: bool,
+    /// Retained blob repair whose post-repair scheduling wake is still owed by this feed.
+    pending_blob_repair: Option<PendingBlobRepair>,
     /// The earliest next full download the last list's `! Expires:` allows (its download time
     /// plus the header's interval): a `cron` provider's check leaves the feed out until then
     /// (feeds.md §5).
@@ -488,7 +578,7 @@ pub struct Feeds {
     transport: Option<Arc<dyn crate::modules::DownloadTransport>>,
     http: Mutex<Option<(Option<ResolverGroup>, Http)>>,
     provider_pools: Mutex<HashMap<String, proxy::ProviderPools>>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     pub(crate) claims: Arc<crate::queues::Claims<String>>,
     checked: Notify,
     dirty: dirty::Dirty,
@@ -554,7 +644,7 @@ impl Feeds {
             transport,
             http: Mutex::new(None),
             provider_pools: Mutex::default(),
-            inner: Mutex::new(Inner::default()),
+            inner: Arc::new(Mutex::new(Inner::default())),
             claims: Default::default(),
             checked: Notify::new(),
             dirty: dirty::Dirty::default(),
@@ -686,6 +776,26 @@ impl Feeds {
 
     fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
         self.inner.lock().ok().map(|mut g| f(&mut g))
+    }
+
+    /// Lightweight cloneable handle to this runtime's per-feed repair-obligation state inside
+    /// [`FeedRt`] (bounded by configured feeds; no global accumulator).
+    pub(crate) fn repair_tracker(&self) -> RepairTracker {
+        RepairTracker(self.inner.clone())
+    }
+
+    /// Clears any pending retained-blob repair obligation for `feed` (e.g., once a newer file
+    /// commits for that feed).
+    pub(crate) fn clear_pending_blob_repair(&self, feed: &str) {
+        self.repair_tracker().clear_pending_blob_repair(feed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_feed(&self, def: FeedDef) {
+        let id = def.id.clone();
+        self.with(|i| {
+            i.feeds.entry(id).or_default().def = Some(def);
+        });
     }
 
     /// The feed's definition as the runtime last loaded it.
@@ -1288,6 +1398,7 @@ impl Feeds {
                 f.floor = None;
                 f.manual_retry = None;
                 f.ask = None;
+                f.pending_blob_repair = None;
                 let def = f.def.as_ref()?;
                 Some((def.is_manual(), def.provider.clone()))
             })
@@ -1323,10 +1434,12 @@ impl Feeds {
         }
         // A damaged store is rebuilt before anything else of the feed runs: until then its
         // runs fail. The feed stays busy.
+        let reg = state.entries.registry();
+        let still_damaged = reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir));
         let rebuild = self
             .with(|i| {
                 i.feeds.get_mut(feed).is_some_and(|f| {
-                    let start = std::mem::take(&mut f.pending_rebuild) && f.def.is_some();
+                    let start = std::mem::take(&mut f.pending_rebuild) && f.def.is_some() && still_damaged;
                     f.rebuilding = start;
                     start
                 })
@@ -1426,12 +1539,22 @@ impl Feeds {
     /// The store of feed `feed` is damaged: its rebuild starts now, or when the feed's job in
     /// progress ends. Nothing for a feed that is being rebuilt, was deleted, or is unknown.
     pub(crate) fn want_rebuild(&self, state: &SharedState, feed: &str) {
+        self.want_rebuild_inner(state, feed, false);
+    }
+
+    fn want_rebuild_inner(&self, state: &SharedState, feed: &str, queue_if_rebuilding: bool) {
         let start = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
                     return false;
                 };
-                if f.def.is_none() || f.rebuilding || f.purging.is_some() {
+                if f.def.is_none() || f.purging.is_some() {
+                    return false;
+                }
+                if f.rebuilding {
+                    if queue_if_rebuilding {
+                        f.pending_rebuild = true;
+                    }
                     return false;
                 }
                 if f.busy {
@@ -1445,6 +1568,20 @@ impl Feeds {
             .unwrap_or(false);
         if start {
             rebuild::submit(state, feed);
+        }
+    }
+
+    /// Synchronously wakes damaged-store rebuild (queueing a follow-up rebuild even if an
+    /// in-flight rebuild started against the old corrupt blob) and, for manual feeds, triggers
+    /// [`Feeds::trigger_manual`]. Called immediately after a retained-blob repair durably commits.
+    pub(crate) fn wake_after_blob_repair(&self, state: &SharedState, feed: &str, manual: bool) {
+        let reg = state.entries.registry();
+        if reg.live(feed).is_some_and(|v| reg.is_damaged(v.dir)) {
+            self.want_rebuild_inner(state, feed, true);
+            reg.notify_damage();
+        }
+        if manual {
+            let _ = self.trigger_manual(state, feed);
         }
     }
 
@@ -2203,6 +2340,7 @@ impl Feeds {
                         f.queued_save = false;
                         f.pending_reingest = false;
                         f.pending_regate = false;
+                        f.pending_blob_repair = None;
                         f.accept = None;
                     }
                 } else {
@@ -2226,6 +2364,9 @@ impl Feeds {
                         regate.push(id.clone());
                     }
                     Some(old) => {
+                        if old.provider != def.provider || old.file != def.file {
+                            f.pending_blob_repair = None;
+                        }
                         if IngestParams::of(&old).reads_differently(&IngestParams::of(def)) {
                             reingest.push(id.clone());
                         }
@@ -2261,6 +2402,7 @@ impl Feeds {
                     if f.def.as_ref().and_then(|d| d.provider.as_deref()) == Some(p.as_str()) {
                         f.floor = None;
                         f.ask = None;
+                        f.pending_blob_repair = None;
                     }
                 }
             }
@@ -2846,6 +2988,7 @@ fn spawn_check(state: &SharedState, provider: &str, cause: Cause) {
 /// Takes the feed id for a purge: true when the caller queues it now; a busy feed runs it when
 /// freed; one under way is left alone (another deletion's newer run id is picked up after it).
 fn mark_purge(f: &mut FeedRt, run: i64) -> bool {
+    f.pending_blob_repair = None;
     if let Some(cur) = f.purging {
         if run > cur {
             f.pending_purge = Some(f.pending_purge.map_or(run, |r| r.max(run)));

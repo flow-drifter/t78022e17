@@ -310,14 +310,12 @@ pub(crate) fn adopt_prepared(
     kind: &str,
 ) -> std::result::Result<String, crate::blobs::AdoptError> {
     let b3 = file.blake3().to_string();
-    crate::blobs::adopt_prepared_staged(data_dir, file, plan)
-        .map(|_| ())
-        .map_err(|e| match e {
-            crate::blobs::AdoptError::Changed => crate::blobs::AdoptError::Changed,
-            crate::blobs::AdoptError::Other(err) => {
-                crate::blobs::AdoptError::Other(err.context("move a download into the blob store"))
-            }
-        })?;
+    crate::blobs::adopt_prepared_staged(data_dir, file, plan).map_err(|e| match e {
+        crate::blobs::AdoptError::Changed => crate::blobs::AdoptError::Changed,
+        crate::blobs::AdoptError::Other(err) => {
+            crate::blobs::AdoptError::Other(err.context("move a download into the blob store"))
+        }
+    })?;
     crate::blobs::register(c, &b3, kind, file.size()).map_err(crate::blobs::AdoptError::Other)?;
     Ok(b3)
 }
@@ -1457,6 +1455,7 @@ enum RepairOutcome {
 async fn repair_retained_blob_inner(
     db: &crate::db::Db,
     data_dir: &std::path::Path,
+    repairs: &super::RepairTracker,
     feed: &str,
     sgen: Option<i64>,
     mut file: StagedFile,
@@ -1465,6 +1464,7 @@ async fn repair_retained_blob_inner(
     enum StepOutcome {
         Repaired,
         MetadataOnly,
+        Unchanged,
         Skipped,
         Retry(StagedFile),
     }
@@ -1512,8 +1512,8 @@ async fn repair_retained_blob_inner(
                 ReadStatus::MatchedRow => {
                     // Verify inspected disk identities and sync the full directory chain through
                     // data_dir off the SQLite writer so a prior rename repair whose parent fsync
-                    // failed cannot silently succeed while EIO persists, and wakes rebuild once
-                    // durability finishes.
+                    // failed cannot silently succeed while EIO persists, and wakes this feed's
+                    // rebuild once durability finishes.
                     let dir = data_dir.to_path_buf();
                     let b3_d = b3.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -1522,9 +1522,10 @@ async fn repair_retained_blob_inner(
                     .await
                     .context("syncing retained feed blob stopped")?
                     {
-                        Ok(completed_repair) => {
+                        Ok(()) => {
                             file.discard();
-                            return Ok(if completed_repair {
+                            let had_pending = repairs.take_pending_blob_repair(&feed, sgen, &b3);
+                            return Ok(if had_pending {
                                 RepairOutcome::Repaired
                             } else {
                                 RepairOutcome::Skipped
@@ -1540,12 +1541,14 @@ async fn repair_retained_blob_inner(
         let dir = data_dir.to_path_buf();
         let feed_w = feed.clone();
         let b3_write = b3.clone();
+        let repairs_w = repairs.clone();
         let step = db
             .write(move |conn| {
                 let tx = conn.transaction()?;
                 if !store::source_current(&tx, &feed_w, sgen)?
                     || !has_live_retained_blob(&tx, &feed_w, &b3_write)?
                 {
+                    file.discard();
                     return Ok::<_, anyhow::Error>(StepOutcome::Skipped);
                 }
                 let damaged_bytes = plan.needs_write();
@@ -1554,23 +1557,22 @@ async fn repair_retained_blob_inner(
                 let wrong_size = matches == Some(false);
                 if !damaged_bytes && !missing_row && !wrong_size {
                     match crate::blobs::ensure_durable_unchanged(&dir, &b3_write, plan) {
-                        Ok(completed_repair) => {
+                        Ok(()) => {
                             file.discard();
-                            return Ok(if completed_repair {
-                                StepOutcome::Repaired
-                            } else {
-                                StepOutcome::Skipped
-                            });
+                            return Ok(StepOutcome::Unchanged);
                         }
                         Err(crate::blobs::AdoptError::Changed) => return Ok(StepOutcome::Retry(file)),
                         Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
                     }
                 }
-                let completed_repair = match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
-                    Ok(completed) => completed,
+                if damaged_bytes || missing_row {
+                    repairs_w.note_pending_blob_repair(&feed_w, sgen, &b3_write);
+                }
+                match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
+                    Ok(()) => {}
                     Err(crate::blobs::AdoptError::Changed) => return Ok(StepOutcome::Retry(file)),
                     Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
-                };
+                }
                 if missing_row {
                     crate::blobs::register(&tx, &b3_write, crate::blobs::kind::DOWNLOAD, size)?;
                 } else if wrong_size {
@@ -1580,7 +1582,7 @@ async fn repair_retained_blob_inner(
                     )?;
                 }
                 tx.commit()?;
-                Ok(if damaged_bytes || missing_row || completed_repair {
+                Ok(if damaged_bytes || missing_row {
                     StepOutcome::Repaired
                 } else {
                     StepOutcome::MetadataOnly
@@ -1588,8 +1590,26 @@ async fn repair_retained_blob_inner(
             })
             .await?;
         match step {
-            StepOutcome::Repaired => return Ok(RepairOutcome::Repaired),
-            StepOutcome::MetadataOnly => return Ok(RepairOutcome::MetadataOnly),
+            StepOutcome::Repaired => {
+                let _ = repairs.take_pending_blob_repair(&feed, sgen, &b3);
+                return Ok(RepairOutcome::Repaired);
+            }
+            StepOutcome::MetadataOnly => {
+                let had_pending = repairs.take_pending_blob_repair(&feed, sgen, &b3);
+                return Ok(if had_pending {
+                    RepairOutcome::Repaired
+                } else {
+                    RepairOutcome::MetadataOnly
+                });
+            }
+            StepOutcome::Unchanged => {
+                let had_pending = repairs.take_pending_blob_repair(&feed, sgen, &b3);
+                return Ok(if had_pending {
+                    RepairOutcome::Repaired
+                } else {
+                    RepairOutcome::Skipped
+                });
+            }
             StepOutcome::Skipped => return Ok(RepairOutcome::Skipped),
             StepOutcome::Retry(returned) => {
                 file = returned;
@@ -1612,20 +1632,23 @@ async fn repair_retained_blob_inner(
 async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool> {
     let state = fc.state;
     let b3 = file.blake3().to_string();
-    let outcome =
-        repair_retained_blob_inner(&state.db, &state.data_dir, fc.feed(), fc.source_gen, file, |_| {})
-            .await?;
+    let outcome = repair_retained_blob_inner(
+        &state.db,
+        &state.data_dir,
+        &state.feeds.repair_tracker(),
+        fc.feed(),
+        fc.source_gen,
+        file,
+        |_| {},
+    )
+    .await?;
     if outcome == RepairOutcome::Repaired {
         tracing::warn!(
             feed = %fc.feed(),
             blob = %b3,
             "repaired a damaged or unregistered retained feed blob from a fresh download"
         );
-        let reg = state.entries.registry();
-        if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
-            state.feeds.want_rebuild(state, fc.feed());
-            reg.notify_damage();
-        }
+        state.feeds.wake_after_blob_repair(state, fc.feed(), false);
         return Ok(true);
     }
     Ok(false)
@@ -1762,6 +1785,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
                     if let Some(l) = trained_w {
                         s2.feeds.install_learner(&f, l);
                     }
+                    s2.feeds.clear_pending_blob_repair(&f);
                     Ok(AdoptStep::Stored(blob, ch))
                 })
                 .await?;
@@ -2531,24 +2555,47 @@ mod repair_tests {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
+    fn test_provider_feed_def(feed: &str) -> crate::config::model::FeedDef {
+        crate::config::model::FeedDef {
+            id: feed.into(),
+            name: feed.into(),
+            category: crate::config::model::Category::Mixed,
+            safety_check_against: None,
+            enabled: true,
+            provider: Some("p1".into()),
+            file: Some(format!("{feed}.txt")),
+            format: crate::config::model::FeedFormat::Plain,
+            format_options: Default::default(),
+            rule_policy: Default::default(),
+            modes: Default::default(),
+            update_gates: Default::default(),
+            system: false,
+            stored: None,
+        }
+    }
+
     fn seed_provider_feed(c: &rusqlite::Connection, feed: &str, blob: &str) -> i64 {
         c.execute(
-            "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json)
+            "INSERT OR IGNORE INTO feed_providers(id, name, enabled, module, config_json, trigger_json)
              VALUES ('p1', 'P1', 1, 'http', '{}', '{}')",
             [],
         )
         .unwrap();
+        let file_name = format!("{feed}.txt");
         c.execute(
             "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json, modes_json, rule_policy_json, update_gates_json)
-             VALUES (?1, 'F1', 'mixed', 1, 'p1', 'list.txt', 'plain', '{}', '{}', '{}', '{}')",
-            [feed],
+             VALUES (?1, ?1, 'mixed', 1, 'p1', ?2, 'plain', '{}', '{}', '{}', '{}')",
+            rusqlite::params![feed, file_name],
         )
         .unwrap();
         let sgen = store::new_source_gen(c, feed).unwrap();
         store::set_seen_blake3(c, feed, blob).unwrap();
+        let run_id: i64 = c
+            .query_row("SELECT coalesce(max(id), 0) + 1 FROM feed_runs", [], |r| r.get(0))
+            .unwrap();
         c.execute(
-            "INSERT INTO feed_runs(id, feed_id, blob, status, kind) VALUES (1, ?1, ?2, 'accepted', 'download')",
-            rusqlite::params![feed, blob],
+            "INSERT INTO feed_runs(id, feed_id, blob, status, kind) VALUES (?1, ?2, ?3, 'accepted', 'download')",
+            rusqlite::params![run_id, feed, blob],
         )
         .unwrap();
         sgen
@@ -2613,10 +2660,15 @@ mod repair_tests {
             }
         };
 
+        let feeds = crate::feeds::Feeds::default();
+        feeds.insert_test_feed(test_provider_feed_def("f1"));
+        let repairs = feeds.repair_tracker();
+
         // 1. Intact bytes + right-sized blobs row -> true no-op (Skipped).
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2647,6 +2699,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2681,6 +2734,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2713,6 +2767,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2742,6 +2797,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2778,6 +2834,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2807,6 +2864,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2843,6 +2901,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen + 99),
             stage_bytes(&staging, text),
@@ -2866,6 +2925,7 @@ mod repair_tests {
         let outcome = repair_retained_blob_inner(
             &db,
             dir.path(),
+            &repairs,
             "f1",
             Some(sgen),
             stage_bytes(&staging, text),
@@ -2876,6 +2936,7 @@ mod repair_tests {
         assert_eq!(outcome, RepairOutcome::Skipped);
         assert!(read_blob_row(&db, &b3).await.is_none());
         assert!(!blobs::has_text(dir.path(), &b3));
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
         assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
     }
 
@@ -2937,6 +2998,9 @@ mod repair_tests {
             }
         };
 
+        let feeds = crate::feeds::Feeds::default();
+        feeds.insert_test_feed(test_provider_feed_def("f1"));
+        let repairs = feeds.repair_tracker();
         let log = fsync_hook::ScopedRootLog::new(root_dir.clone());
         let custom_at = "2026-01-01T00:00:00Z".to_string();
 
@@ -2976,6 +3040,7 @@ mod repair_tests {
                     repair_retained_blob_inner(
                         &db,
                         dir.path(),
+                        &repairs,
                         "f1",
                         Some(sgen + 77),
                         stage_bytes(&staging, text),
@@ -2985,12 +3050,14 @@ mod repair_tests {
                     .unwrap(),
                     RepairOutcome::Skipped
                 );
+                assert!(!repairs.has_pending_blob_repair("f1"));
 
                 // Attempt 1: rename repairs corrupt bytes on disk, then fsync fails with EIO.
                 assert!(
                     repair_retained_blob_inner(
                         &db,
                         dir.path(),
+                        &repairs,
                         "f1",
                         Some(sgen),
                         stage_bytes(&staging, text),
@@ -3001,6 +3068,7 @@ mod repair_tests {
                     "attempt 1 must fail EIO at {} (missing_row={missing_row})",
                     failing_dir.display()
                 );
+                assert!(repairs.has_pending_blob_repair("f1"));
                 let mut decoded = Vec::new();
                 blobs::open_text(dir.path(), &b3)
                     .unwrap()
@@ -3022,6 +3090,7 @@ mod repair_tests {
                     repair_retained_blob_inner(
                         &db,
                         dir.path(),
+                        &repairs,
                         "f1",
                         Some(sgen),
                         stage_bytes(&staging, text),
@@ -3032,6 +3101,7 @@ mod repair_tests {
                     "attempt 2 must fail persistent EIO at {} (missing_row={missing_row})",
                     failing_dir.display()
                 );
+                assert!(repairs.has_pending_blob_repair("f1"));
                 if missing_row {
                     assert!(read_blob_row(&db, &b3).await.is_none());
                 }
@@ -3043,6 +3113,7 @@ mod repair_tests {
                 let outcome3 = repair_retained_blob_inner(
                     &db,
                     dir.path(),
+                    &repairs,
                     "f1",
                     Some(sgen),
                     stage_bytes(&staging, text),
@@ -3057,6 +3128,7 @@ mod repair_tests {
                     "recovery after failed fsync must report Repaired at {} (missing_row={missing_row})",
                     failing_dir.display()
                 );
+                assert!(!repairs.has_pending_blob_repair("f1"));
                 if missing_row {
                     let row = read_blob_row(&db, &b3).await.unwrap();
                     assert_eq!(
@@ -3076,6 +3148,7 @@ mod repair_tests {
                 let outcome4 = repair_retained_blob_inner(
                     &db,
                     dir.path(),
+                    &repairs,
                     "f1",
                     Some(sgen),
                     stage_bytes(&staging, text),
@@ -3085,8 +3158,249 @@ mod repair_tests {
                 .unwrap();
                 assert_eq!(log.take(), chain);
                 assert_eq!(outcome4, RepairOutcome::Skipped);
+                assert_eq!(repairs.pending_blob_repair_count(), 0);
                 assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_repair_obligation_survives_shared_adoption_unrelated_feed_and_sql_rollback() {
+        use crate::blobs::fsync_hook;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let text = b"shared-provider.example\n";
+        let (b3, sgen_f1, sgen_f2) = {
+            let data_dir = dir.path().to_path_buf();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                let b3 = blobs::put(&tx, &data_dir, blobs::kind::DOWNLOAD, text)?;
+                let sgen_f1 = seed_provider_feed(&tx, "f1", &b3);
+                let sgen_f2 = seed_provider_feed(&tx, "f2", &b3);
+                tx.commit()?;
+                Ok::<_, anyhow::Error>((b3, sgen_f1, sgen_f2))
+            })
+            .await
+            .unwrap()
+        };
+        let gz = blobs::gz_path(dir.path(), &b3).unwrap();
+        let blobs_dir = dir.path().join(blobs::BLOBS_DIR);
+        let feeds = crate::feeds::Feeds::default();
+        feeds.insert_test_feed(test_provider_feed_def("f1"));
+        feeds.insert_test_feed(test_provider_feed_def("f2"));
+        let repairs = feeds.repair_tracker();
+
+        // Case 1: f1 renames corrupt bytes then fsync fails; ordinary provider adoption of the
+        // same digest AND unrelated healthy f2's unchanged check run after EIO clears; f2 stays a
+        // truthful no-op (Skipped) and f1 STILL gets Repaired when f1 retries.
+        std::fs::write(&gz, b"corrupt-shared").unwrap();
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen_f1),
+                    stage_bytes(&staging, text),
+                    |_| {},
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(repairs.has_pending_blob_repair("f1"));
+        assert!(!repairs.has_pending_blob_repair("f2"));
+
+        // Ordinary provider adoption of the same digest completes durability on disk.
+        {
+            let mut adopted = stage_bytes(&staging, text);
+            let plan = blobs::prepare_staged_text(dir.path(), &mut adopted).unwrap();
+            let data_dir = dir.path().to_path_buf();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                let _ = super::adopt_prepared(&tx, &data_dir, &mut adopted, plan, blobs::kind::DOWNLOAD)
+                    .expect("provider adoption must succeed");
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+        // Unrelated healthy feed f2 sharing the same digest stays a truthful no-op and does not
+        // consume f1's obligation.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f2",
+                Some(sgen_f2),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Skipped
+        );
+        assert!(repairs.has_pending_blob_repair("f1"));
+
+        // Originating feed f1 retries -> still gets Repaired and clears its obligation.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Repaired
+        );
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
+
+        // Case 2: SQLite write/commit failure AFTER adopt_prepared_staged renamed and fsynced
+        // cleanly (corrupt bytes + wrong blobs.size, trigger aborts UPDATE blobs) followed by an
+        // external size fix -> f1's fast-path retry STILL returns Repaired.
+        std::fs::write(&gz, b"corrupt-before-sql-abort").unwrap();
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("UPDATE blobs SET size = 1 WHERE blake3 = ?1", [&b])?;
+                c.execute(
+                    "CREATE TRIGGER fail_blob_update BEFORE UPDATE ON blobs
+                     BEGIN SELECT RAISE(ABORT, 'simulated sqlite write failure'); END",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .is_err()
+        );
+        assert!(repairs.has_pending_blob_repair("f1"));
+        // Drop trigger and repair size externally so f1 hits the !needs_write() + MatchedRow path.
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("DROP TRIGGER fail_blob_update", [])?;
+                c.execute(
+                    "UPDATE blobs SET size = ?2 WHERE blake3 = ?1",
+                    rusqlite::params![b, text.len() as i64],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Repaired
+        );
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
+        // Next healthy check is a truthful no-op.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Skipped
+        );
+
+        // Case 3: Provider retarget (source_gen bump) invalidates an earlier generation's pending
+        // obligation without waking the retargeted feed on a healthy check.
+        std::fs::write(&gz, b"corrupt-before-retarget").unwrap();
+        {
+            let _fail = fsync_hook::ScopedFail::new(blobs_dir.clone());
+            assert!(
+                repair_retained_blob_inner(
+                    &db,
+                    dir.path(),
+                    &repairs,
+                    "f1",
+                    Some(sgen_f1),
+                    stage_bytes(&staging, text),
+                    |_| {},
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(repairs.has_pending_blob_repair("f1"));
+        let sgen_f1_new = db
+            .write(|c| Ok::<_, anyhow::Error>(store::new_source_gen(c, "f1")?))
+            .await
+            .unwrap();
+        assert!(sgen_f1_new > sgen_f1);
+        // Stale old source_gen is rejected cleanly.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Skipped
+        );
+        // New generation's healthy unchanged check clears the obsolete older obligation and stays Skipped.
+        assert_eq!(
+            repair_retained_blob_inner(
+                &db,
+                dir.path(),
+                &repairs,
+                "f1",
+                Some(sgen_f1_new),
+                stage_bytes(&staging, text),
+                |_| {},
+            )
+            .await
+            .unwrap(),
+            RepairOutcome::Skipped
+        );
+        assert_eq!(repairs.pending_blob_repair_count(), 0);
     }
 }
