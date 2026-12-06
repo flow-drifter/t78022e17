@@ -249,8 +249,14 @@ export function NewProfilePage() {
   // runs with and what it sets here together (#71), never an older read of the profile, nor a
   // view read for another page. A read that fails offers Retry and no form.
   const copy = useProfileCopySource(search.from);
-  const initial = React.useMemo(() => (copy.data ? copyOf(copy.data.effective as ProfileDef) : undefined), [copy.data]);
-  const initialOverrides = React.useMemo(() => (copy.data ? overridesOf(copy.data.stored) : undefined), [copy.data]);
+  // The first good read is the copy's source for as long as its draft is on the page: a later
+  // read (a reconnect, a refusal) never replaces it under the reader's edits. Another source, or
+  // leaving the page, starts over.
+  const [held, setHeld] = React.useState<{ from: string; view: ResolvedView } | null>(null);
+  if (search.from && copy.data && !copy.error && held?.from !== search.from) setHeld({ from: search.from, view: copy.data });
+  const source = held && held.from === search.from ? held.view : undefined;
+  const initial = React.useMemo(() => (source ? copyOf(source.effective as ProfileDef) : undefined), [source]);
+  const initialOverrides = React.useMemo(() => (source ? overridesOf(source.stored) : undefined), [source]);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -259,7 +265,7 @@ export function NewProfilePage() {
         description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
       />
       {search.from ? (
-        <QueryView query={{ data: copy.error ? undefined : copy.data, isPending: copy.isPending, error: copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
+        <QueryView query={{ data: source ?? (copy.error ? undefined : copy.data), isPending: copy.isPending, error: source ? null : copy.error, refetch: copy.refetch }} what="The profile to copy" rows={6}>
           {(view) => {
             const profile = view.effective as ProfileDef;
             return (

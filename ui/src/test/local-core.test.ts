@@ -39,6 +39,10 @@ describe("core's profiles and edges for the tests (#71)", () => {
     expect(edgeRetentionH("2d")).toBe(48);
     expect(edgeRetentionH("90m")).toBe(2);
     expect(edgeRetentionH("10s")).toBe(1);
+    // As core reads durations: weeks, and sums.
+    expect(edgeRetentionH("1w")).toBe(168);
+    expect(edgeRetentionH("1d12h")).toBe(36);
+    expect(edgeRetentionH("90")).toBe(1);
     const e = edgeIntentView({ id: "e", platform: "unifi", cache: { size_mib: 8 }, logging: { retention_h: 5 } }, 48);
     expect((e.effective.logging as Record<string, unknown>).retention_h).toBe(48);
     expect(e.provenance["cache.size_mib"]?.source).toBe("override");

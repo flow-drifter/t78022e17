@@ -75,4 +75,32 @@ describe("the demo's profiles and edges (#71)", () => {
     // A read of it still says how it is.
     expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
   });
+
+  it("follow core's durations for the log retention, approve a Debian edge with its own budget and no interfaces, and answer a save without listeners", () => {
+    const { state, request } = demo();
+    for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
+      expect(request("PUT", "/settings", { retention: { query_logs: retention } }).status).toBe(200);
+      expect(((request("POST", "/edge-drafts/resolve", { platform: "unifi" }).body as View).effective.logging as Rec).retention_h).toBe(hours);
+      const e = state.edges[0]!.def;
+      expect(((request("GET", `/edges/${e.id ?? ""}`).body as Rec).logging as Rec).retention_h).toBe(hours);
+    }
+    const pending = (request("GET", "/edges/pending").body as { items: { key_path?: string }[] }).items[0];
+    expect(pending?.key_path).toBeTruthy();
+    {
+      const approved = request("POST", `/edges/pending/${pending?.key_path ?? ""}/approve`, { name: "deb", platform: "debian" });
+      expect(approved.status).toBe(201);
+      const id = (approved.body as { id: string }).id;
+      const read = request("GET", `/edges/${id}`).body as Rec;
+      expect(read.overlay_budget_mib).toBe(4);
+      expect((read.firewall as Rec).interfaces).toEqual([]);
+      expect((read.unifi as Rec).redirect).toBeNull();
+      const view = request("GET", `/edges/${id}/resolved`).body as View;
+      expect(view.provenance.overlay_budget_mib?.source).toBe("preset");
+    }
+    const e = state.edges[0]!.def;
+    const put = request("PUT", `/edges/${e.id ?? ""}`, { name: e.name, key: e.key, platform: e.platform });
+    const entity = (put.body as { entity: Rec }).entity;
+    expect(entity).not.toHaveProperty("listeners");
+    expect(entity).not.toHaveProperty("status");
+  });
 });

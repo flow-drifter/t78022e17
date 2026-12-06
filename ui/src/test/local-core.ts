@@ -77,10 +77,24 @@ function normalized(stored: Rec, leaves: readonly string[], defaults: Rec): Rec 
 
 /** Core's log retention for every edge, as the renderer sends it (edges/render.rs `log_retention_h`): the query-log retention in whole hours, rounded up, at least 1. */
 export function edgeRetentionH(queryLogs: string = (fixtures["/settings"] as { settings: { retention: { query_logs: string } } }).settings.retention.query_logs): number {
-  const m = /^(\d+)([smhd])$/.exec(queryLogs);
-  if (!m) return 72;
-  const secs = Number(m[1]) * { s: 1, m: 60, h: 3600, d: 86_400 }[m[2] as "s" | "m" | "h" | "d"];
-  return Math.max(1, Math.ceil(secs / 3600));
+  const secs = durationSecs(queryLogs);
+  return secs === null ? 72 : Math.max(1, Math.ceil(secs / 3600));
+}
+
+/** A duration as core reads one (picket-api `DurationStr::parse`): a bare number of seconds, or `<n><unit>` sums of `s`, `m`, `h`, `d` and `w` (`1w`, `1d12h`). */
+export function durationSecs(text: string): number | null {
+  const t = text.trim();
+  if (/^\d+$/.test(t)) return Number(t);
+  const units: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400, w: 604_800 };
+  let total = 0;
+  let rest = t;
+  while (rest !== "") {
+    const m = /^(\d+)([smhdw])/.exec(rest);
+    if (!m) return null;
+    total += Number(m[1]) * (units[m[2] ?? ""] ?? 0);
+    rest = rest.slice(m[0].length);
+  }
+  return t === "" ? null : total;
 }
 
 /** Core's view of a profile a test serves whole: its intent is what differs from the defaults. */
@@ -133,7 +147,12 @@ export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH(
     for (const [k, o] of Object.entries(own)) out[k] = isPlain(o) && isPlain(out[k]) ? { ...(out[k]), ...o } : o;
     return out;
   };
-  return { ...v, stored: merge(v.stored), effective: merge(v.effective) };
+  // What it runs with has every field the definition reads: the edge's own fields it leaves out
+  // are their defaults (no interface covered, no redirect check).
+  const ownDefaults: Rec = { platform: "unifi", unifi: { redirect: null }, firewall: { interfaces: [], always_reachable: [], exempt_sources: [] } };
+  const effective = merge(v.effective);
+  for (const [k, d] of Object.entries(ownDefaults)) effective[k] = isPlain(d) && isPlain(effective[k]) ? { ...d, ...effective[k] } : (effective[k] ?? d);
+  return { ...v, stored: merge(v.stored), effective };
 }
 
 /** Core's view of an edge a test serves whole: its intent is what differs from what it inherits. */

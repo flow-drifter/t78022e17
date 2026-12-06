@@ -581,9 +581,13 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
         const def = body as { name?: string; platform?: EdgeDef["platform"] };
-        const template = s.edges[0].def;
         const id = `e-${hex(p.key, 8)}`;
-        s.edges.push({ def: { ...template, id, name: def.name ?? "", platform: def.platform ?? "unifi", key: p.key, listeners: [], status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as typeof template, online: false, lastSeen: 0 });
+        // Core stores what the approval names and nothing else (#71): every setting inherits, from
+        // the defaults and the platform (Debian's overlay budget), and no interface is covered yet.
+        const intent = { id, name: def.name ?? "", platform: def.platform ?? "unifi", key: p.key };
+        intents(s, "edges").set(id, intent);
+        const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
+        s.edges.push({ def: { ...runs, created_at: iso(now), listeners: [], status: { conditions: [], edge: id, last_seen: null, online: false, alert_after_s: 300, offline_since: null } } as (typeof s.edges)[number]["def"], online: false, lastSeen: 0 });
         s.config[id] = { id: hex(`config:${id}`), namedAt: now, activeAt: null };
         for (const b of s.bundles) b.named[id] = b.head;
         return { status: 201, body: { id, warnings: [] } };
@@ -645,8 +649,9 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
       e.def = { ...e.def, ...runs, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();
-      // Core answers the edge as stored: its settings, not the runtime status a list read adds.
-      const { status: _status, ...entity } = e.def as typeof e.def & { status?: unknown };
+      // Core answers the edge as stored: its settings, not the runtime status or the listeners a
+      // list read adds.
+      const { status: _status, listeners: _listeners, ...entity } = e.def as typeof e.def & { status?: unknown; listeners?: unknown };
       return ok({ id: seg[1], entity, warnings: [] });
     }
 

@@ -1159,6 +1159,36 @@ describe("an edge's settings", () => {
     await user.click(within(form).getByRole("button", { name: /^Query log delivery/ }));
     expect(form).toHaveTextContent("48 hours");
     expect(form).not.toHaveTextContent("72 hours");
+    // Only the value core runs with: not the settings' retention, which may be read at another time.
+    expect(form).not.toHaveTextContent("3d");
+  });
+
+  it("say in a closed section what is set here, a value pinned at what it would inherit apart from one changed (#71)", async () => {
+    const user = userEvent.setup();
+    // Set here: the bundle budget at its default 384, request waterfalls explicitly off, and the
+    // answer cache at 32 MiB. The rest inherits.
+    const view = edgeView(EDGE);
+    const stored = { ...view.stored, bundle_budget_mib: 384, cache: { size_mib: 32 }, logging: { ...(view.stored.logging as object), query_waterfall: false } };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: { ...view, stored, effective: { ...view.effective, cache: { ...(view.effective.cache as object), size_mib: 32 } } } }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    const memory = within(form).getByRole("button", { name: /^Memory/ });
+    expect(memory).toHaveTextContent("Set here: Memory for bundles 384 MiB, the same as it would inherit");
+    expect(memory).not.toHaveTextContent("Memory planned for lookup verdicts");
+    const cache = within(form).getByRole("button", { name: /^Answer cache/ });
+    expect(cache).toHaveTextContent("Set here: Answer cache size 32 MiB");
+    expect(cache).not.toHaveTextContent("the same as it would inherit");
+    const delivery = within(form).getByRole("button", { name: /^Query log delivery/ });
+    expect(delivery).toHaveTextContent("Request waterfalls Off, the same as it would inherit");
+    // Nothing set here: says so.
+    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Nothing here is set on this object: everything is inherited.");
+    // Pinning a value at what it inherits, here, is set here too.
+    await user.click(within(form).getByRole("button", { name: /^Limits per device/ }));
+    const qps = within(form).getByLabelText(/^Queries a second per device/);
+    await user.clear(qps);
+    await user.type(qps, "100");
+    await user.click(within(form).getByRole("button", { name: /^Limits per device/, expanded: true }));
+    expect(within(form).getByRole("button", { name: /^Limits per device/ })).toHaveTextContent("Queries a second per device 100 queries a second, the same as it would inherit");
   });
 
   it("ask again when the other side's overlay budget goes from left out to null while the question is open (#71)", async () => {

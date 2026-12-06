@@ -139,6 +139,33 @@ describe("creating a profile", () => {
     expect(post.body).not.toHaveProperty("firewall");
   });
 
+  it("keeps the copy's source and the reader's edits when a later read of the original fails (#71)", async () => {
+    const user = userEvent.setup();
+    let refuse = false;
+    const { calls } = core([{ ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => (refuse ? reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) : profileIntentView({ ...KIDS, query_log: "none" })) },
+    ]);
+    const { queryClient } = renderApp("/new/profile?from=kids");
+    const name = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(name);
+    await user.type(name, "Copy two");
+    // A reconnect reads the original again, and core refuses it now: the draft stays.
+    refuse = true;
+    await act(() => queryClient.refetchQueries({ queryKey: ["profile-copy", "kids"] }));
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.getByLabelText("Name")).toHaveValue("Copy two");
+    await user.click(screen.getByRole("button", { name: "Create profile" }));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toMatchObject({ name: "Copy two", query_log: "none" }), T);
+  });
+
+  it("starts over from another original when the copy's source changes (#71)", async () => {
+    core([{ ...KIDS, query_log: "none" }, { ...KIDS, id: "teens", name: "Teens", query_log: "blocked_and_problems" }]);
+    const { router } = renderApp("/new/profile?from=kids");
+    expect(await screen.findByLabelText("Name", undefined, T)).toHaveValue("Kids copy");
+    await act(() => router.navigate({ to: "/new/profile", search: { from: "teens" } }));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Teens copy"), T);
+  });
+
   it("offers no copy while core cannot read what the source sets here (#71)", async () => {
     core([{ ...KIDS, query_log: "none" }], [
       { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },

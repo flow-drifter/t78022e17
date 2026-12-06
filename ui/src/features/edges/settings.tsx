@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
+import { saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
@@ -136,6 +136,7 @@ const LABELS: Record<string, string> = {
   "cache.stale_max_s": "Keep expired answers for",
   "cache.prefetch_min_hits": "Refresh ahead after",
   logging: "Query log delivery",
+  "logging.query_waterfall": "Request waterfalls",
   "logging.spool_after_s": "Write to disk after",
   "logging.spool_max_mib": "Disk space for waiting log records",
   "logging.ssd_spool_max_mib": "SSD space for waiting log records",
@@ -333,15 +334,27 @@ function GroupError({ form, name }: { form: FormApi<EdgeValues>; name: string })
 }
 
 /** The settings of a section set here (#71), for its collapsed summary. */
-function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib")[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
-  const words = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib") => {
+/**
+ * The settings of a section set here (#71), for its collapsed summary ("Set here: …"): each with
+ * its value, and said to be the same as what it would inherit where it is, so a value pinned at
+ * its default reads apart from one changed.
+ */
+function changed(v: EdgeValues, fields: (NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall")[], view: Pick<ResolvedView, "inherited"> | undefined): SectionNote[] {
+  const words = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall") => {
+    if (f === "logging.query_waterfall") return v[f] ? "On" : "Off";
     if (Object.hasOwn(NUMBERS, f)) return withUnit(Number(v[f]) || 0, NUMBERS[f as NumberField].unit);
     if (v[f] !== "") return `${v[f]} MiB`;
     // Set here to null: the overlay budget is then the platform's, as core states it; the SSD
     // spool has no limit of its own.
     return f === "overlay_budget_mib" ? `${String(inheritedAt(view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}` : "no limit";
   };
-  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: words(f) }));
+  const asInherited = (f: NumberField | "overlay_budget_mib" | "logging.ssd_spool_max_mib" | "logging.query_waterfall") => {
+    const x = inheritedAt(view, f, v.platform);
+    if (f === "logging.query_waterfall") return v[f] === (x === true);
+    if (f === "overlay_budget_mib" || f === "logging.ssd_spool_max_mib") return v[f] !== "" && Number(v[f]) === x;
+    return v[f].trim() !== "" && Number(v[f]) === x;
+  };
+  return fields.filter((f) => v.$overrides.includes(f)).map((f) => ({ label: LABELS[f] ?? f, value: asInherited(f) ? `${words(f)}, the same as it would inherit` : words(f) }));
 }
 
 const errorsIn = (form: FormApi<EdgeValues>, prefix: string) => Object.keys(form.errors).filter((k) => k === prefix || k.startsWith(`${prefix}.`)).length;
@@ -402,7 +415,6 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const listeners = useEntities("listeners");
   const profiles = useEntities("profiles");
   const providers = useEntities("lookup-providers");
-  const settings = useSettings();
   const statuses = useEdgeStatuses();
   const save = useEdgeMutation(({ compose }: { compose: () => Promise<EdgeDef> }) => saveEdgeComposed(id, compose));
   const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
@@ -521,7 +533,6 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const total = verdictTotal(profiles.data, providers.data);
   const budget = wholeNumber(v.verdict_budget_mib, 1, 4096);
   const over = total !== null && budget !== null && total > budget;
-  const retention = settings.data?.settings.retention?.query_logs;
   const assigned: Consumer[] = mine.map((l) => ({
     kind: "Listener",
     label: l.name || l.id || "",
@@ -537,8 +548,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const budgetNotes = changed(v, ["bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib"], live.view);
   const cacheNotes = changed(v, ["cache.size_mib", "cache.stale_ttl_s", "cache.stale_max_s", "cache.prefetch_min_hits"], live.view);
   const limitNotes = changed(v, ["limits.client_qps", "limits.client_inflight", "limits.max_rrset_records"], live.view);
-  const logNotes = changed(v, ["logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"], live.view);
-  if (v["logging.query_waterfall"]) logNotes.push({ label: "Request waterfalls", value: "On" });
+  const logNotes = changed(v, ["logging.query_waterfall", "logging.spool_after_s", "logging.spool_max_mib", "logging.ssd_spool_max_mib", "logging.batch_max"], live.view);
   return (
     <>
       <FormShell
@@ -695,7 +705,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           </FormSection>
         </When>
 
-        <FormSection title="Memory" advanced description="How much of the edge's memory Picket's data may take." notes={budgetNotes} errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
+        <FormSection title="Memory" advanced inherits description="How much of the edge's memory Picket's data may take." notes={budgetNotes} errors={errorsIn(form, "bundle_budget_mib") + errorsIn(form, "overlay_budget_mib") + errorsIn(form, "verdict_budget_mib")} warning={over ? `Lookup providers checked before answering may take ${total} MiB, above the ${budget} MiB planned here.` : null}>
           <NumberSetting form={form} name="bundle_budget_mib" live={live} help="The most memory the edge uses for the bundles it holds in memory. A bundle version that would pass it is not applied on this edge: the edge keeps the version it had and reports the failure." />
           <SettingField
             label={LABELS.overlay_budget_mib ?? "Overlay budget"}
@@ -725,7 +735,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           )}
         </FormSection>
 
-        <FormSection title="Answer cache" advanced description="The answers the edge keeps to answer repeated queries without asking an upstream." notes={cacheNotes} errors={errorsIn(form, "cache")}>
+        <FormSection title="Answer cache" advanced inherits description="The answers the edge keeps to answer repeated queries without asking an upstream." notes={cacheNotes} errors={errorsIn(form, "cache")}>
           <GroupError form={form} name="cache" />
           <NumberSetting form={form} name="cache.size_mib" live={live} help="Memory for cached answers. When it is full the least used answers make room." />
           <NumberSetting form={form} name="cache.stale_max_s" live={live} help="How long an answer is kept after it expired, to be used when every upstream fails or when a group serves expired answers while refreshing." />
@@ -733,14 +743,14 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           <NumberSetting form={form} name="cache.prefetch_min_hits" live={live} help="An answer used at least this often shortly before it expires is refreshed in the background, so the next query does not wait." />
         </FormSection>
 
-        <FormSection title="Limits per device" advanced description="What one device may ask of the edge. A query over a limit is refused and not logged." notes={limitNotes} errors={errorsIn(form, "limits")}>
+        <FormSection title="Limits per device" advanced inherits description="What one device may ask of the edge. A query over a limit is refused and not logged." notes={limitNotes} errors={errorsIn(form, "limits")}>
           <GroupError form={form} name="limits" />
           <NumberSetting form={form} name="limits.client_qps" live={live} help="Sustained queries a second from one device. Short bursts, as when a page loads, are let through." />
           <NumberSetting form={form} name="limits.client_inflight" live={live} help="Queries of one device that may be waiting for an answer at the same time." />
           <NumberSetting form={form} name="limits.max_rrset_records" live={live} help="The most records of one name and type the edge accepts from an upstream. A larger answer is refused and the device gets a failure. 0 means no limit of its own." />
         </FormSection>
 
-        <FormSection title="Query log delivery" advanced description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." notes={logNotes} errors={errorsIn(form, "logging")}>
+        <FormSection title="Query log delivery" advanced inherits description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." notes={logNotes} errors={errorsIn(form, "logging")}>
           <GroupError form={form} name="logging" />
           <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, live.view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
             {(control) => <Checkbox {...control} checked={v["logging.query_waterfall"]} onCheckedChange={(c) => form.set("logging.query_waterfall", c === true)} />}
@@ -751,7 +761,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             provenance={{ source: "managed", reason: "Follows the query log retention in Settings; it cannot be set per edge." }}
             effective={
               <>
-                {current.logging?.retention_h ?? 72} hours{retention ? `, from the query log retention of ${retention}` : ""}.{" "}
+                {current.logging?.retention_h ?? 72} hours.{" "}
                 <Link to="/settings" search={{ tab: "retention" }} className="underline underline-offset-2">
                   Retention settings
                 </Link>
