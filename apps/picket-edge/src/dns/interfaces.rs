@@ -810,7 +810,9 @@ impl NetlinkMessageCodec for StrictNetlinkCodec {
                 let (rlen, rstep) = next_message_step(rest)?;
                 let trailing = NetlinkMessage::<T>::deserialize(&rest[..rlen])
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                if !matches!(trailing.payload, NetlinkPayload::Noop) {
+                if trailing.header.flags & NLM_F_DUMP_INTR != 0
+                    || !matches!(trailing.payload, NetlinkPayload::Noop)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected trailing netlink message after terminal reply",
