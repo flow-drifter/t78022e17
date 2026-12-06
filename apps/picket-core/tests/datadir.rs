@@ -717,6 +717,57 @@ async fn a_build_context_keeps_the_directory_locked() {
     picket_core::instance::lock_data_dir(d.path()).expect("the directory is free once the context goes");
 }
 
+/// #18: a failure's write queued behind others keeps the directory's lock after its future is
+/// gone (a stop drops it) and core's state with it: the write runs on the database's writer
+/// later, and nothing else may open the directory until it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_failure_write_keeps_the_directory_locked() {
+    let (d, _, _, _) = init_dir();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let headless = picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts)
+        .await
+        .unwrap();
+    let cx = picket_core::compiler::BuildCx::of(headless.state());
+    // The writer is held until the test lets it go.
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let db = headless.state().db.clone();
+    let blocker = tokio::spawn(async move {
+        db.write(move |_| {
+            held_tx.send(()).ok();
+            go_rx.recv().ok();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    held_rx.await.unwrap();
+    // The failure's write is queued behind it, and its future goes.
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        picket_core::compiler::fail(&cx, "b", "a test failure"),
+    )
+    .await;
+    assert!(waited.is_err(), "the write waits behind the held writer");
+    drop(cx);
+    drop(headless);
+    assert!(
+        picket_core::instance::lock_data_dir(d.path()).is_err(),
+        "the queued write holds the lock"
+    );
+    go_tx.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while picket_core::instance::lock_data_dir(d.path()).is_err() {
+        assert!(tokio::time::Instant::now() < end, "the lock is still held after the write");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 #[test]
 fn init_accepts_and_persists_reachable_addresses() {
     let d = tempfile::tempdir().unwrap();

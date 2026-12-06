@@ -186,8 +186,9 @@ pub struct BuildCx {
     /// The query-log partitions a tiering dry run replays.
     pub logs: crate::logs::LogStore,
     /// The data directory's lock: held while anything that may still write holds the context
-    /// (a build stepped by hand, a failure's write queued behind others).
-    pub lock: Arc<crate::instance::DataDirLock>,
+    /// (a build stepped by hand, a failure's write queued behind others). Private, so a context
+    /// only comes from [`BuildCx::of`], with the lock of the core whose databases it writes.
+    lock: Arc<crate::instance::DataDirLock>,
 }
 
 impl BuildCx {
@@ -623,12 +624,15 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
-    let st = cx.clone();
+    let clock = Arc::clone(&cx.clock);
+    // The write may run after this future is gone (a stop): it holds the directory's lock.
+    let lock = Arc::clone(&cx.lock);
     let r = cx
         .db
         .write(move |c| {
+            let _held = &lock;
             // Stamped inside the write, as the failure is recorded, not when it was queued.
-            let now = st.clock.now_ts();
+            let now = clock.now_ts();
             let tx = c.transaction()?;
             store::record_failure(&tx, &b, &msg, &now)?;
             store::clear_work(&tx, &b)?;

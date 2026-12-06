@@ -640,11 +640,14 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
         proposed(spec).to_string(),
         crate::util::now_ts(),
     );
-    let st = cx.clone();
+    let compiler = std::sync::Arc::clone(&cx.compiler);
+    // The write may run after this future is gone (a stop): it holds the directory's lock.
+    let lock = std::sync::Arc::clone(&cx.lock);
     cx
         .db
         .write(move |c| {
-            if st.compiler.dry_runs_paused() {
+            let _held = &lock;
+            if compiler.dry_runs_paused() {
                 return Ok::<_, anyhow::Error>(false);
             }
             c.execute(
