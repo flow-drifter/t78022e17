@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -51,6 +51,7 @@ use picket_bundle::page::{
     MAGIC, PAGE_PAYLOAD, PAGE_SIZE, PageError, PageFileHeader, PageFileKind, PageReader,
     seal_header_page, seal_record_page,
 };
+use picket_bundle::reader::{ColdBaseBlobs, ColdProbe, ColdShard};
 use picket_bundle::rich::RichSegment;
 use picket_bundle::runs::diff_runs;
 use picket_bundle::shard_dir::{Histogram, ShardDir, plan as plan_shards};
@@ -212,33 +213,6 @@ fn median_range(vals: &[f64]) -> Json {
         "max": s.last().copied().unwrap_or(0.0),
         "mean": mean,
         "samples": vals,
-    })
-}
-
-fn percentiles_ns(vals: &[u64]) -> Json {
-    let mut s = vals.to_vec();
-    s.sort_unstable();
-    let n = s.len();
-    let pct = |p: usize| -> f64 {
-        if n == 0 {
-            return 0.0;
-        }
-        let idx = (n * p).div_ceil(100).saturating_sub(1).min(n - 1);
-        s[idx] as f64 / 1000.0
-    };
-    let mean_us = if n == 0 {
-        0.0
-    } else {
-        s.iter().sum::<u64>() as f64 / n as f64 / 1000.0
-    };
-    json!({
-        "n": n,
-        "p50_us": pct(50),
-        "p95_us": pct(95),
-        "p99_us": pct(99),
-        "mean_us": mean_us,
-        "min_us": s.first().copied().unwrap_or(0) as f64 / 1000.0,
-        "max_us": s.last().copied().unwrap_or(0) as f64 / 1000.0,
     })
 }
 
@@ -441,93 +415,28 @@ impl PageReader for OpenPreadCloseReader {
     }
 }
 
-/// Calls python3 (outside the timed loop) to sync, POSIX_FADV_DONTNEED, and verify 0 resident pages
-/// via mincore; or inspect resident pages after a cold round.
-fn py_evict_and_mincore(paths: &[PathBuf]) -> Vec<usize> {
-    let mut cmd = Command::new("python3");
-    cmd.arg("-c").arg(
-        r#"
-import ctypes, os, sys
-os.sync()
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-libc.mmap.restype = ctypes.c_void_p
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
-out = []
-for p in sys.argv[1:]:
-    fd = os.open(p, os.O_RDONLY)
-    sz = os.fstat(fd).st_size
-    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    if sz > 0:
-        pages = (sz + 4095) // 4096
-        addr = libc.mmap(None, sz, 1, 2, fd, 0)
-        vec = (ctypes.c_ubyte * pages)()
-        rc = libc.mincore(addr, sz, vec)
-        assert rc == 0, f"mincore failed on {p}"
-        res = sum(1 for v in vec if v & 1)
-        libc.munmap(addr, sz)
-    else:
-        res = 0
-    os.close(fd)
-    out.append(str(res))
-print(" ".join(out))
-"#,
-    );
-    for p in paths {
-        cmd.arg(p);
-    }
-    let out = cmd.output().expect("python3 evict+mincore");
-    assert!(
-        out.status.success(),
-        "evict failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .split_whitespace()
-        .map(|x| x.parse::<usize>().unwrap())
-        .collect()
+fn thread_cpu_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
-fn py_mincore_pages(path: &Path) -> Vec<u32> {
-    let out = Command::new("python3")
-        .arg("-c")
-        .arg(
-            r#"
-import ctypes, os, sys
-p = sys.argv[1]
-fd = os.open(p, os.O_RDONLY)
-sz = os.fstat(fd).st_size
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-libc.mmap.restype = ctypes.c_void_p
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
-libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
-pages = (sz + 4095) // 4096
-addr = libc.mmap(None, sz, 1, 2, fd, 0)
-vec = (ctypes.c_ubyte * pages)()
-rc = libc.mincore(addr, sz, vec)
-assert rc == 0
-res = [str(i) for i, v in enumerate(vec) if v & 1]
-libc.munmap(addr, sz)
-os.close(fd)
-print(" ".join(res))
-"#,
-        )
-        .arg(path)
+/// The files were fsynced at creation. Check all of them outside the timer with
+/// util-linux fincore (native mincore on the gateway kernel).
+fn evict_and_count_resident(paths: &[PathBuf]) -> usize {
+    for path in paths {
+        let file = File::open(path).unwrap();
+        rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).unwrap();
+    }
+    let out = Command::new("fincore")
+        .args(["--raw", "--noheadings", "--output", "PAGES", "--"])
+        .args(paths)
         .output()
-        .expect("python3 mincore");
-    assert!(
-        out.status.success(),
-        "mincore failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .split_whitespace()
-        .map(|x| x.parse::<u32>().unwrap())
-        .collect()
+        .expect("arm-cold-probe requires util-linux fincore on PATH");
+    assert!(out.status.success(), "fincore failed: {}", String::from_utf8_lossy(&out.stderr));
+    let counts: Vec<usize> = std::str::from_utf8(&out.stdout).unwrap()
+        .split_whitespace().map(|n| n.parse().unwrap()).collect();
+    assert_eq!(counts.len(), paths.len(), "missing residency result");
+    counts.iter().sum()
 }
 
 fn shuffle_indices(n: usize, mut seed: u64) -> Vec<usize> {
@@ -567,7 +476,13 @@ fn arm_cold_probe_cmd(args: &[String]) {
         }
     }
     fs::create_dir_all(work_dir).unwrap();
-    let hz = clk_tck();
+    assert!(inpage_rounds > 0 && cold_rounds > 0);
+    assert_eq!(rustix::param::page_size(), PAGE_SIZE, "probe requires a 4 KiB kernel page");
+    let dev = fs::metadata(work_dir).unwrap().dev();
+    let bdi = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
+    let readahead_kib: u32 = fs::read_to_string(format!("/sys/class/bdi/{bdi}/read_ahead_kb"))
+        .expect("place the probe on a block-backed filesystem").trim().parse().unwrap();
+    let gap = (readahead_kib / (PAGE_SIZE as u32 / 1024) + 1).max(8);
     let meta_before = machine_meta();
 
     let scale1_keys = read_keys(scale1_path);
@@ -649,7 +564,7 @@ fn arm_cold_probe_cmd(args: &[String]) {
             identity: u128,
             c2_pages_bytes: Vec<u8>,
             c2_pages_path: PathBuf,
-            c2_file_id: String,
+            cold: ColdShard,
             c2_dir: Directory,
             c2_dir_index: DirIndex,
             c2_bf8: picket_bundle::filter::KeyFilter,
@@ -689,8 +604,11 @@ fn arm_cold_probe_cmd(args: &[String]) {
             atomic_write_synced(&layout_dir, &format!("s{shard_id}_c2.pages"), &c2_pages);
             atomic_write_synced(&layout_dir, &format!("s{shard_id}_c1.pages"), &c1_pages);
 
-            let c2_file_id = format!("c2_{shard_id}");
-            reader_paths.insert(c2_file_id.clone(), c2_path.clone());
+            let cold = ColdShard::load("bench", base.id().into(), SEED, 0, ColdBaseBlobs {
+                base_id: base.id(), manifest: &base.manifest.bytes, bf8: &c2_bf8_blob,
+                index: c2_idx.clone(),
+            }, &c2_pages[..PAGE_SIZE]).unwrap();
+            reader_paths.insert(cold.pages_file().to_owned(), c2_path.clone());
 
             c2_total_pages += u64::from(hdr.page_count);
             c1_total_pages += u64::from(c1_page_count);
@@ -705,7 +623,7 @@ fn arm_cold_probe_cmd(args: &[String]) {
                     identity: hdr.identity,
                     c2_pages_bytes: c2_pages,
                     c2_pages_path: c2_path,
-                    c2_file_id,
+                    cold,
                     c2_dir,
                     c2_dir_index,
                     c2_bf8,
@@ -809,152 +727,44 @@ fn arm_cold_probe_cmd(args: &[String]) {
         let hit_order = shuffle_indices(pre_hits.len(), 0x1111);
         let miss_order = shuffle_indices(pre_misses.len(), 0x2222);
 
-        let mut inpage_c2_hit_ns = Vec::new();
-        let mut inpage_c1_hit_ns = Vec::new();
-        let mut inpage_c2_miss_ns = Vec::new();
-        let mut inpage_c1_miss_ns = Vec::new();
-        let mut inpage_c2_hit_cpu_ms = Vec::new();
-        let mut inpage_c1_hit_cpu_ms = Vec::new();
-        let mut inpage_c2_miss_cpu_ms = Vec::new();
-        let mut inpage_c1_miss_cpu_ms = Vec::new();
-
-        // Warmup 1 pass
-        for &idx in &hit_order {
-            let p = &pre_hits[idx];
-            std::hint::black_box(front_find(p.c2_buf, p.c2_page, p.identity, p.c2_sep, &hits[p.q_idx]).unwrap());
-            std::hint::black_box(legacy_find_in_page(p.c1_buf, p.c1_page, p.identity, p.hash).unwrap());
-        }
-
-        for r in 0..inpage_rounds {
-            let c2_first = r % 2 == 0;
-            let run_c2_hits = || {
-                let c0 = proc_self_cpu_ticks();
-                let t0 = Instant::now();
-                let mut found = 0usize;
-                for &idx in &hit_order {
-                    let p = &pre_hits[idx];
-                    if std::hint::black_box(
-                        front_find(p.c2_buf, p.c2_page, p.identity, p.c2_sep, &hits[p.q_idx]).unwrap(),
-                    )
-                    .is_some()
-                    {
-                        found += 1;
+        let mut warm = json!({"rounds": inpage_rounds});
+        for (kind, qs, probes, order) in [
+            ("hit", &hits, &pre_hits, &hit_order),
+            ("miss", &misses, &pre_misses, &miss_order),
+        ] {
+            let mut wall = [Vec::new(), Vec::new()];
+            let mut cpu = [Vec::new(), Vec::new()];
+            // Discard one warmup round; alternate codec order thereafter.
+            for r in 0..=inpage_rounds {
+                for codec in [r % 2, 1 - r % 2] {
+                    let c0 = thread_cpu_ns();
+                    let t0 = Instant::now();
+                    let mut found = 0;
+                    for &idx in order {
+                        let p = &probes[idx];
+                        let value = if codec == 1 {
+                            front_find(p.c2_buf, p.c2_page, p.identity, p.c2_sep, &qs[p.q_idx]).unwrap()
+                        } else {
+                            legacy_find_in_page(p.c1_buf, p.c1_page, p.identity, p.hash).unwrap()
+                        };
+                        found += usize::from(std::hint::black_box(value).is_some());
+                    }
+                    let dt = t0.elapsed();
+                    let dc = thread_cpu_ns() - c0;
+                    assert_eq!(found, if kind == "hit" { order.len() } else { 0 });
+                    if r > 0 {
+                        wall[codec].push(dt.as_nanos() as f64 / order.len() as f64);
+                        cpu[codec].push(dc as f64 / order.len() as f64);
                     }
                 }
-                let dt = t0.elapsed();
-                let c1 = proc_self_cpu_ticks();
-                assert_eq!(found, pre_hits.len());
-                (
-                    dt.as_nanos() as f64 / pre_hits.len() as f64,
-                    (c1 - c0) as f64 / hz * 1000.0,
-                )
-            };
-            let run_c1_hits = || {
-                let c0 = proc_self_cpu_ticks();
-                let t0 = Instant::now();
-                let mut found = 0usize;
-                for &idx in &hit_order {
-                    let p = &pre_hits[idx];
-                    if std::hint::black_box(
-                        legacy_find_in_page(p.c1_buf, p.c1_page, p.identity, p.hash).unwrap(),
-                    )
-                    .is_some()
-                    {
-                        found += 1;
-                    }
-                }
-                let dt = t0.elapsed();
-                let c1 = proc_self_cpu_ticks();
-                assert_eq!(found, pre_hits.len());
-                (
-                    dt.as_nanos() as f64 / pre_hits.len() as f64,
-                    (c1 - c0) as f64 / hz * 1000.0,
-                )
-            };
-            if c2_first {
-                let (ns, cpu) = run_c2_hits();
-                inpage_c2_hit_ns.push(ns);
-                inpage_c2_hit_cpu_ms.push(cpu);
-                let (ns, cpu) = run_c1_hits();
-                inpage_c1_hit_ns.push(ns);
-                inpage_c1_hit_cpu_ms.push(cpu);
-            } else {
-                let (ns, cpu) = run_c1_hits();
-                inpage_c1_hit_ns.push(ns);
-                inpage_c1_hit_cpu_ms.push(cpu);
-                let (ns, cpu) = run_c2_hits();
-                inpage_c2_hit_ns.push(ns);
-                inpage_c2_hit_cpu_ms.push(cpu);
             }
-
-            let run_c2_misses = || {
-                let c0 = proc_self_cpu_ticks();
-                let t0 = Instant::now();
-                let mut found = 0usize;
-                for &idx in &miss_order {
-                    let p = &pre_misses[idx];
-                    if std::hint::black_box(
-                        front_find(p.c2_buf, p.c2_page, p.identity, p.c2_sep, &misses[p.q_idx]).unwrap(),
-                    )
-                    .is_some()
-                    {
-                        found += 1;
-                    }
-                }
-                let dt = t0.elapsed();
-                let c1 = proc_self_cpu_ticks();
-                assert_eq!(found, 0);
-                (
-                    dt.as_nanos() as f64 / pre_misses.len() as f64,
-                    (c1 - c0) as f64 / hz * 1000.0,
-                )
-            };
-            let run_c1_misses = || {
-                let c0 = proc_self_cpu_ticks();
-                let t0 = Instant::now();
-                let mut found = 0usize;
-                for &idx in &miss_order {
-                    let p = &pre_misses[idx];
-                    if std::hint::black_box(
-                        legacy_find_in_page(p.c1_buf, p.c1_page, p.identity, p.hash).unwrap(),
-                    )
-                    .is_some()
-                    {
-                        found += 1;
-                    }
-                }
-                let dt = t0.elapsed();
-                let c1 = proc_self_cpu_ticks();
-                assert_eq!(found, 0);
-                (
-                    dt.as_nanos() as f64 / pre_misses.len() as f64,
-                    (c1 - c0) as f64 / hz * 1000.0,
-                )
-            };
-            if c2_first {
-                let (ns, cpu) = run_c2_misses();
-                inpage_c2_miss_ns.push(ns);
-                inpage_c2_miss_cpu_ms.push(cpu);
-                let (ns, cpu) = run_c1_misses();
-                inpage_c1_miss_ns.push(ns);
-                inpage_c1_miss_cpu_ms.push(cpu);
-            } else {
-                let (ns, cpu) = run_c1_misses();
-                inpage_c1_miss_ns.push(ns);
-                inpage_c1_miss_cpu_ms.push(cpu);
-                let (ns, cpu) = run_c2_misses();
-                inpage_c2_miss_ns.push(ns);
-                inpage_c2_miss_cpu_ms.push(cpu);
+            for (codec, prefix) in ["codec1", "codec2"].into_iter().enumerate() {
+                warm[format!("{prefix}_{kind}_ns_per_probe")] = median_range(&wall[codec]);
+                warm[format!("{prefix}_{kind}_cpu_ns_per_probe")] = median_range(&cpu[codec]);
             }
         }
 
-        // ---- PART B: OS cold-cache full probe (production open+pread+close, Directory resident) ----
-        // Select a shuffled subset of hits and misses such that EVERY query in a cold round:
-        // - avoids file pages 0..=4 (so initial-offset sequential readahead cannot trigger),
-        // - is spaced at least 8 pages (32 KiB) apart from every other query in BOTH codec 2 and
-        //   codec 1 (so Linux ext4/block readahead cannot warm any sibling query's page!).
-        // Combined with before-round mincore==0 and after-round mincore checking for extra pages,
-        // this proves 100% OS-page-cache-cold reads immediately before access.
+        // Choose distinct file pages farther apart than the backing device's readahead.
         let select_distinct_pages = |qs: &[Vec<u8>], max_n: usize, seed: u64| -> Vec<(usize, u32, u32, u32)> {
             let mut seen_c2: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
             let mut seen_c1: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -971,13 +781,13 @@ fn arm_cold_probe_cmd(args: &[String]) {
                 }
                 let too_close_c2 = seen_c2
                     .get(&s)
-                    .is_some_and(|ps| ps.iter().any(|&p| p.abs_diff(p2) < 8));
+                    .is_some_and(|ps| ps.iter().any(|&p| p.abs_diff(p2) < gap));
                 if too_close_c2 {
                     continue;
                 }
                 let too_close_c1 = seen_c1
                     .get(&s)
-                    .is_some_and(|ps| ps.iter().any(|&p| p.abs_diff(p1) < 8));
+                    .is_some_and(|ps| ps.iter().any(|&p| p.abs_diff(p1) < gap));
                 if too_close_c1 {
                     continue;
                 }
@@ -1000,118 +810,69 @@ fn arm_cold_probe_cmd(args: &[String]) {
         let c2_file_paths: Vec<PathBuf> = shards.values().map(|s| s.c2_pages_path.clone()).collect();
         let c1_file_paths: Vec<PathBuf> = shards.values().map(|s| s.c1_pages_path.clone()).collect();
 
-        let mut cold_c2_hit_lat = Vec::new();
-        let mut cold_c1_hit_lat = Vec::new();
-        let mut cold_c2_miss_lat = Vec::new();
-        let mut cold_c1_miss_lat = Vec::new();
-        let mut cold_c2_hit_round_us = Vec::new();
-        let mut cold_c1_hit_round_us = Vec::new();
-        let mut cold_c2_miss_round_us = Vec::new();
-        let mut cold_c1_miss_round_us = Vec::new();
-        let mut cold_c2_hit_cpu_us = Vec::new();
-        let mut cold_c1_hit_cpu_us = Vec::new();
-        let mut cold_c2_miss_cpu_us = Vec::new();
-        let mut cold_c1_miss_cpu_us = Vec::new();
-        let mut mincore_extra_pages_c2 = 0usize;
-        let mut mincore_extra_pages_c1 = 0usize;
-        let mut mincore_before_nonzero = 0usize;
-
-        for r in 0..cold_rounds {
-            let c2_first = r % 2 == 0;
-            for &is_hit in &[true, false] {
-                let plan = if is_hit { &cold_hit_plan } else { &cold_miss_plan };
-                let qs = if is_hit { &hits } else { &misses };
-                let order = shuffle_indices(plan.len(), 0x5555 + r as u64 * 17 + u64::from(is_hit));
-
-                let mut run_codec = |is_c2: bool| {
-                    let paths = if is_c2 { &c2_file_paths } else { &c1_file_paths };
-                    let before = py_evict_and_mincore(paths);
-                    mincore_before_nonzero += before.iter().sum::<usize>();
-
-                    let mut expected_pages: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-                    let mut lats = Vec::with_capacity(plan.len());
-                    let cpu0 = proc_self_cpu_ticks();
-                    let t_round = Instant::now();
-                    for &oi in &order {
-                        let (qidx, shard_id, p2, p1) = plan[oi];
-                        let q = &qs[qidx];
-                        let sb = &shards[&shard_id];
+        let mut cold_results = Vec::new();
+        for full in [false, true] {
+            let mut stats = json!({
+                "rounds": cold_rounds, "hits_per_round": cold_hit_plan.len(),
+                "misses_per_round": cold_miss_plan.len(),
+            });
+            for (kind, qs, plan) in [("hit", &hits, &cold_hit_plan), ("miss", &misses, &cold_miss_plan)] {
+                assert!(!plan.is_empty());
+                let mut cpu = [Vec::new(), Vec::new()];
+                let mut wall = [Vec::new(), Vec::new()];
+                let mut rejected = [0, 0];
+                for r in 0..cold_rounds {
+                    let order = shuffle_indices(plan.len(), 0x5555 + r as u64 * 17 + u64::from(kind == "hit"));
+                    for codec in [r % 2, 1 - r % 2] {
+                        let paths = if codec == 1 { &c2_file_paths } else { &c1_file_paths };
+                        let mut retries = 0;
+                        while evict_and_count_resident(paths) != 0 {
+                            rejected[codec] += 1;
+                            retries += 1;
+                            assert!(retries < 10, "could not establish a cold round");
+                        }
+                        let c0 = thread_cpu_ns();
                         let t0 = Instant::now();
-                        let res = if is_c2 {
-                            expected_pages.entry(shard_id).or_default().insert(p2 + 1);
-                            sb.c2_dir
-                                .lookup(&reader, &sb.c2_file_id, sb.identity, q)
-                                .unwrap()
-                        } else {
-                            expected_pages.entry(shard_id).or_default().insert(p1 + 1);
-                            let kh = KeyHash::of(SEED, q);
-                            let page_no = legacy_page_of(kh.0, sb.c1_page_count);
-                            let mut buf = [0u8; PAGE_SIZE];
-                            let f = File::open(&sb.c1_pages_path).unwrap();
-                            f.read_exact_at(&mut buf, (u64::from(page_no) + 1) * PAGE_SIZE as u64)
-                                .unwrap();
-                            legacy_find_in_page(&buf, page_no, sb.identity, kh.0).unwrap()
-                        };
-                        let dt_ns = t0.elapsed().as_nanos() as u64;
-                        if is_hit {
-                            assert_eq!(res, Some(block_value()));
-                        } else {
-                            assert_eq!(res, None);
+                        let mut found = 0;
+                        for &oi in &order {
+                            let (idx, selected_shard, _, _) = plan[oi];
+                            let q = &qs[idx];
+                            let hash = KeyHash::of(SEED, q);
+                            let shard = if full { dir.shard_of(hash) } else { selected_shard };
+                            let sb = &shards[&shard];
+                            let res = if codec == 1 && full {
+                                match sb.cold.probe(q, hash, &reader) {
+                                    ColdProbe::Hit(v) => Some(v),
+                                    ColdProbe::Miss => None,
+                                    ColdProbe::Failed(e) => panic!("cold lookup failed: {e:?}"),
+                                }
+                            } else if codec == 1 {
+                                sb.c2_dir.lookup(&reader, sb.cold.pages_file(), sb.identity, q).unwrap()
+                            } else if full && !sb.cold.may_contain(q, hash) {
+                                None
+                            } else {
+                                let page = legacy_page_of(hash.0, sb.c1_page_count);
+                                let mut buf = [0u8; PAGE_SIZE];
+                                File::open(&sb.c1_pages_path).unwrap()
+                                    .read_exact_at(&mut buf, (u64::from(page) + 1) * PAGE_SIZE as u64).unwrap();
+                                legacy_find_in_page(&buf, page, sb.identity, hash.0).unwrap()
+                            };
+                            found += usize::from(std::hint::black_box(res).is_some());
                         }
-                        lats.push(dt_ns);
+                        let dt = t0.elapsed();
+                        let dc = thread_cpu_ns() - c0;
+                        assert_eq!(found, if kind == "hit" { order.len() } else { 0 });
+                        wall[codec].push(dt.as_secs_f64() * 1e6 / order.len() as f64);
+                        cpu[codec].push(dc as f64 / 1000.0 / order.len() as f64);
                     }
-                    let round_us = t_round.elapsed().as_secs_f64() * 1e6 / plan.len() as f64;
-                    let cpu1 = proc_self_cpu_ticks();
-                    let cpu_us = (cpu1 - cpu0) as f64 / hz * 1e6 / plan.len() as f64;
-
-                    // Verify mincore after round: count any resident pages NOT in expected_pages
-                    // (would indicate kernel readahead warming unprobed pages).
-                    for (&shard_id, sb) in &shards {
-                        let path = if is_c2 {
-                            &sb.c2_pages_path
-                        } else {
-                            &sb.c1_pages_path
-                        };
-                        let res_pages = py_mincore_pages(path);
-                        let exp = expected_pages.get(&shard_id);
-                        let extra = res_pages
-                            .iter()
-                            .filter(|p| !exp.is_some_and(|e| e.contains(*p)))
-                            .count();
-                        if is_c2 {
-                            mincore_extra_pages_c2 += extra;
-                        } else {
-                            mincore_extra_pages_c1 += extra;
-                        }
-                    }
-
-                    if is_c2 && is_hit {
-                        cold_c2_hit_lat.extend_from_slice(&lats);
-                        cold_c2_hit_round_us.push(round_us);
-                        cold_c2_hit_cpu_us.push(cpu_us);
-                    } else if !is_c2 && is_hit {
-                        cold_c1_hit_lat.extend_from_slice(&lats);
-                        cold_c1_hit_round_us.push(round_us);
-                        cold_c1_hit_cpu_us.push(cpu_us);
-                    } else if is_c2 && !is_hit {
-                        cold_c2_miss_lat.extend_from_slice(&lats);
-                        cold_c2_miss_round_us.push(round_us);
-                        cold_c2_miss_cpu_us.push(cpu_us);
-                    } else {
-                        cold_c1_miss_lat.extend_from_slice(&lats);
-                        cold_c1_miss_round_us.push(round_us);
-                        cold_c1_miss_cpu_us.push(cpu_us);
-                    }
-                };
-
-                if c2_first {
-                    run_codec(true);
-                    run_codec(false);
-                } else {
-                    run_codec(false);
-                    run_codec(true);
+                }
+                for (codec, prefix) in ["codec1", "codec2"].into_iter().enumerate() {
+                    stats[format!("{prefix}_{kind}_cpu_us_per_probe_by_round")] = median_range(&cpu[codec]);
+                    stats[format!("{prefix}_{kind}_wall_us_per_probe_by_round")] = median_range(&wall[codec]);
+                    stats[format!("{prefix}_{kind}_rejected_rounds")] = json!(rejected[codec]);
                 }
             }
+            cold_results.push(stats);
         }
 
         layout_results.push(json!({
@@ -1129,44 +890,18 @@ fn arm_cold_probe_cmd(args: &[String]) {
             "miss_filtered_by_bf8_no_disk_read": miss_filtered_by_bf8,
             "miss_bf8_false_positives": miss_bf8_fp,
             "bf8_fp_rate": miss_bf8_fp as f64 / misses.len() as f64,
-            "inpage_decode": {
-                "rounds": inpage_rounds,
-                "codec2_hit_ns_per_probe": median_range(&inpage_c2_hit_ns),
-                "codec1_hit_ns_per_probe": median_range(&inpage_c1_hit_ns),
-                "codec2_miss_ns_per_probe": median_range(&inpage_c2_miss_ns),
-                "codec1_miss_ns_per_probe": median_range(&inpage_c1_miss_ns),
-                "codec2_hit_cpu_ms_per_round": median_range(&inpage_c2_hit_cpu_ms),
-                "codec1_hit_cpu_ms_per_round": median_range(&inpage_c1_hit_cpu_ms),
-                "codec2_miss_cpu_ms_per_round": median_range(&inpage_c2_miss_cpu_ms),
-                "codec1_miss_cpu_ms_per_round": median_range(&inpage_c1_miss_cpu_ms),
-            },
-            "os_cold_probe": {
-                "rounds": cold_rounds,
-                "hits_per_round": cold_hit_plan.len(),
-                "misses_per_round": cold_miss_plan.len(),
-                "mincore_before_round_nonzero_pages": mincore_before_nonzero,
-                "mincore_after_round_extra_readahead_pages_c2": mincore_extra_pages_c2,
-                "mincore_after_round_extra_readahead_pages_c1": mincore_extra_pages_c1,
-                "drive_internal_cache_state": "unknown (OS page cache verified cold via mincore; NVMe controller DRAM/SLC cache cannot be flushed from userspace)",
-                "codec2_hit_wall_us_per_probe_by_round": median_range(&cold_c2_hit_round_us),
-                "codec1_hit_wall_us_per_probe_by_round": median_range(&cold_c1_hit_round_us),
-                "codec2_miss_wall_us_per_probe_by_round": median_range(&cold_c2_miss_round_us),
-                "codec1_miss_wall_us_per_probe_by_round": median_range(&cold_c1_miss_round_us),
-                "codec2_hit_cpu_us_per_probe_by_round": median_range(&cold_c2_hit_cpu_us),
-                "codec1_hit_cpu_us_per_probe_by_round": median_range(&cold_c1_hit_cpu_us),
-                "codec2_miss_cpu_us_per_probe_by_round": median_range(&cold_c2_miss_cpu_us),
-                "codec1_miss_cpu_us_per_probe_by_round": median_range(&cold_c1_miss_cpu_us),
-                "codec2_hit_all_probes": percentiles_ns(&cold_c2_hit_lat),
-                "codec1_hit_all_probes": percentiles_ns(&cold_c1_hit_lat),
-                "codec2_miss_all_probes": percentiles_ns(&cold_c2_miss_lat),
-                "codec1_miss_all_probes": percentiles_ns(&cold_c1_miss_lat),
-            }
+            "inpage_decode": warm,
+            "os_cold_probe": cold_results[0],
+            "end_to_end": cold_results[1],
         }));
     }
 
     let meta_after = machine_meta();
     let out = json!({
         "measurement": "arm_cold_probe",
+        "cpu_clock": "CLOCK_THREAD_CPUTIME_ID",
+        "read_ahead_kib": readahead_kib,
+        "min_page_spacing": gap,
         "legacy_17shard_mod_validation_pages": legacy_17_mod_pages,
         "machine_before": meta_before,
         "machine_after": meta_after,
