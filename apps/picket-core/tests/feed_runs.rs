@@ -1000,7 +1000,13 @@ async fn a_recorded_sweep_keeps_the_applied_run_before_it() {
                 [id],
             )?;
             tx.execute(
-                "INSERT INTO bundle_builds(bundle_id, feed_runs_json) VALUES ('swept', json_object('h', ?1))",
+                "INSERT INTO bundles(id, name, purpose, max_shard_keys) VALUES ('swept', 'Swept', 'reference', 1024)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO bundle_builds(bundle_id, feed_runs_json, state_json)
+                 SELECT id, json_object('h', ?1), json_object('incarnation', incarnation)
+                 FROM bundles WHERE id = 'swept'",
                 [id],
             )?;
             tx.commit()?;
@@ -1029,6 +1035,16 @@ async fn a_recorded_sweep_keeps_the_applied_run_before_it() {
         ids,
         "the first save stays for the sweep a build recorded; the newest stays"
     );
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE bundle_builds SET state_json = NULL WHERE bundle_id = 'swept'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    retention_pass(&c).await;
+    assert_eq!(run_ids().await, vec![ids[2]], "an unowned build cannot pin a feed run");
 }
 
 /// F8: `policy_drops` is bounded: resolved rows age out, and a feed keeps at most

@@ -103,7 +103,7 @@ UPDATE feed_runs SET blob = NULL WHERE id IN (
                     ORDER BY h.id DESC LIMIT 1), '')) >= ?3)))
   LIMIT ?4)";
 
-/// What retained bundle versions record, and what each bundle's last build recorded (the run an
+/// What retained bundle versions record, and what each live bundle's own last build recorded (the run an
 /// incremental build replays from: warn and browser-only bundles publish no version, and any
 /// bundle's builds may fail for longer than the window): the recorded runs of each feed id.
 pub struct Recorded {
@@ -114,7 +114,10 @@ impl Recorded {
     pub fn read(c: &rusqlite::Connection) -> rusqlite::Result<Recorded> {
         let mut by_feed: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
         let mut st = c.prepare(
-            "SELECT feed_runs_json FROM bundle_versions UNION ALL SELECT feed_runs_json FROM bundle_builds",
+            "SELECT feed_runs_json FROM bundle_versions
+             UNION ALL
+             SELECT b.feed_runs_json FROM bundle_builds b JOIN bundles bn ON bn.id = b.bundle_id
+             WHERE json_extract(b.state_json, '$.incarnation') = bn.incarnation",
         )?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         for row in rows {
