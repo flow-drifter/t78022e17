@@ -470,10 +470,10 @@ async function fetchRefetchOlderPage<P extends ListPage>(
   rowKey: (row: P["items"][number]) => string,
 ): Promise<P> {
   if (cycle.seenCursors.has(pageParam)) throw new Error(DUPLICATE_CURSOR_ERROR);
-  cycle.seenCursors.add(pageParam);
   const page = await fetchPage(pageParam, signal);
   if (signal.aborted) return page;
   assertDistinctOlderPage(page, pageParam, cycle.seenCursors, cycle.seenRowKeys, rowKey);
+  cycle.seenCursors.add(pageParam);
   for (const item of page.items) cycle.seenRowKeys.add(rowKey(item));
   return page;
 }

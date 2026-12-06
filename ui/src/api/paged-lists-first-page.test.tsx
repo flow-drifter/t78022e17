@@ -1139,6 +1139,28 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("retries a failed older page during a full refetch", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const queryKey = ["retry-older-page"];
+    qc.setQueryDefaults(queryKey, { retry: 1, retryDelay: 0 });
+    let olderAttempts = 0;
+    const mounted = await mountTwoPages<P>(wrapper, {
+      queryKey,
+      rowKey: byId,
+      fetchPage: async (cursor) => {
+        if (cursor === undefined) return page(["head"], "older");
+        olderAttempts++;
+        if (olderAttempts === 2) throw new Error("temporarily unavailable");
+        return page([olderAttempts === 1 ? "old" : "updated"], null);
+      },
+    });
+    await act(() => qc.refetchQueries({ queryKey, exact: true }));
+    expect(olderAttempts).toBe(3);
+    await waitFor(() => expect(rows(mounted.result.current.data!)).toEqual(["head", "updated"]));
+    mounted.unmount();
+    qc.clear();
+  });
+
   it("rejects repeated server cursors/pages on ordinary fetchNextPage and drops removed older rows on unbounded remount (usePagedList)", async () => {
     const { qc, wrapper } = makePagedClient();
 
