@@ -105,9 +105,6 @@ fn find_snapshots_lock_dir_in(path: &Path, cwd: &Path) -> Option<PathBuf> {
         {
             return Some(found);
         }
-        if leaf == "snapshots" && is_real_dir(&cand) {
-            return Some(cand);
-        }
         if parent.file_name().is_some_and(|name| name == "snapshots") && is_real_dir(&parent) {
             return Some(parent);
         }
@@ -122,17 +119,17 @@ fn find_snapshots_lock_dir(path: &Path) -> Option<PathBuf> {
     find_snapshots_lock_dir_in(path, &cwd)
 }
 
-/// Acquires a shared lock on a managed cache's persistent `snapshots` directory before resolving
-/// `current`, compatible with `fetch-top-lists.sh`'s `flock` on the same directory. Returns
-/// `Ok(None)` for standalone or flat legacy directories without a `snapshots` directory.
+struct SharedCacheLock {
+    dir: PathBuf,
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
 #[cfg(unix)]
-fn acquire_shared_cache_lock(path: &Path) -> Result<Option<std::fs::File>, String> {
+fn acquire_shared_lock_on_dir(lock_dir: &Path) -> Result<Option<SharedCacheLock>, String> {
     use std::os::unix::fs::MetadataExt;
 
-    let Some(lock_dir) = find_snapshots_lock_dir(path) else {
-        return Ok(None);
-    };
-    let meta = match std::fs::symlink_metadata(&lock_dir) {
+    let meta = match std::fs::symlink_metadata(lock_dir) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("inspecting {}: {e}", lock_dir.display())),
@@ -143,7 +140,7 @@ fn acquire_shared_cache_lock(path: &Path) -> Result<Option<std::fs::File>, Strin
             lock_dir.display()
         ));
     }
-    let file = std::fs::File::open(&lock_dir).map_err(|e| format!("opening {}: {e}", lock_dir.display()))?;
+    let file = std::fs::File::open(lock_dir).map_err(|e| format!("opening {}: {e}", lock_dir.display()))?;
     let fmeta = file
         .metadata()
         .map_err(|e| format!("inspecting {}: {e}", lock_dir.display()))?;
@@ -152,12 +149,25 @@ fn acquire_shared_cache_lock(path: &Path) -> Result<Option<std::fs::File>, Strin
     }
     file.lock_shared()
         .map_err(|e| format!("locking {}: {e}", lock_dir.display()))?;
-    Ok(Some(file))
+    Ok(Some(SharedCacheLock {
+        dir: lock_dir.to_path_buf(),
+        _file: file,
+    }))
 }
 
 #[cfg(not(unix))]
-fn acquire_shared_cache_lock(_path: &Path) -> Result<Option<std::fs::File>, String> {
+fn acquire_shared_lock_on_dir(_lock_dir: &Path) -> Result<Option<SharedCacheLock>, String> {
     Ok(None)
+}
+
+/// Acquires a shared lock on a managed cache's persistent `snapshots` directory before resolving
+/// `current`, compatible with `fetch-top-lists.sh`'s `flock` on the same directory. Returns
+/// `Ok(None)` for standalone or flat legacy directories without a `snapshots` directory.
+fn acquire_shared_cache_lock(path: &Path) -> Result<Option<SharedCacheLock>, String> {
+    let Some(lock_dir) = find_snapshots_lock_dir(path) else {
+        return Ok(None);
+    };
+    acquire_shared_lock_on_dir(&lock_dir)
 }
 
 enum ResolvedDir {
@@ -451,16 +461,13 @@ fn resolve_target_dir(root_or_dir: &Path, resolve_current: bool) -> Result<Resol
     }
 }
 
-fn acquire_late_shared_cache_lock(
-    resolved: Option<&Path>,
-    root_or_dir: &Path,
-) -> Result<Option<std::fs::File>, String> {
-    if let Some(dir) = resolved
-        && let Some(lock) = acquire_shared_cache_lock(dir)?
-    {
-        return Ok(Some(lock));
-    }
-    acquire_shared_cache_lock(root_or_dir)
+fn needed_lock_dir(resolved: &Result<ResolvedDir, String>, root_or_dir: &Path) -> Option<PathBuf> {
+    resolved
+        .as_ref()
+        .ok()
+        .and_then(ResolvedDir::existing)
+        .and_then(find_snapshots_lock_dir)
+        .or_else(|| find_snapshots_lock_dir(root_or_dir))
 }
 
 fn open_snapshot(root_or_dir: &Path, resolve_current: bool) -> Result<OpenedSnapshot, String> {
@@ -548,25 +555,23 @@ fn open_snapshot_with_all_hooks(
     after_late_lock: impl FnOnce(),
     after_discovery: impl FnOnce(),
 ) -> Result<OpenedSnapshot, String> {
-    let mut shared_lock = acquire_shared_cache_lock(root_or_dir)?;
+    let mut held_lock = acquire_shared_cache_lock(root_or_dir)?;
     after_initial_lock();
-    let initial = resolve_target_dir(root_or_dir, resolve_current);
-    let resolved = if shared_lock.is_some() {
-        initial?
-    } else if let Some(late_lock) =
-        acquire_late_shared_cache_lock(initial.as_ref().ok().and_then(ResolvedDir::existing), root_or_dir)?
+    let mut initial = resolve_target_dir(root_or_dir, resolve_current);
+    if let Some(needed_dir) = needed_lock_dir(&initial, root_or_dir)
+        && held_lock.as_ref().is_none_or(|lock| lock.dir != needed_dir)
     {
-        shared_lock = Some(late_lock);
+        drop(held_lock);
+        held_lock = acquire_shared_lock_on_dir(&needed_dir)?;
         after_late_lock();
-        resolve_target_dir(root_or_dir, resolve_current)?
-    } else {
-        initial?
-    };
+        initial = resolve_target_dir(root_or_dir, resolve_current);
+    }
+    let resolved = initial?;
     after_discovery();
     let dir = match resolved {
         ResolvedDir::Existing(dir) => dir,
         ResolvedDir::Absent(dir) => {
-            drop(shared_lock);
+            drop(held_lock);
             return Ok(OpenedSnapshot {
                 dir,
                 manifest: None,
@@ -580,7 +585,7 @@ fn open_snapshot_with_all_hooks(
         Some(m) => (open_manifested_files(&dir, m)?, BTreeMap::new()),
         None => open_unmanifested_files(&dir),
     };
-    drop(shared_lock);
+    drop(held_lock);
     Ok(OpenedSnapshot {
         dir,
         manifest,
@@ -3216,5 +3221,330 @@ mod manifest_tests {
             .success(),
             "verify ignored wc failure inside stream_sha_and_bytes"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_atomic_replacement_stays_bound_to_requested_id_and_bytes() {
+        let rig = ShellRig::new("recovery-atomic-bind");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2"]);
+        let (id_a, id_b) = (&ids[0], &ids[1]);
+        assert_ne!(id_a, id_b);
+
+        // Include a >1 MiB comment in A's manifest to prove byte-exact preservation without
+        // comment reconstruction or shell-variable accumulation.
+        let orig_a = std::fs::read_to_string(&manifests[0]).unwrap();
+        let big_manifest_a = format!("{orig_a}# keep-exact-comment {}\n", "c".repeat(1 << 20));
+        let big_path_a = rig.tmp.path().join("big-a.tsv");
+        std::fs::write(&big_path_a, &big_manifest_a).unwrap();
+
+        let cache = rig.tmp.path().join("cache");
+        let snap_a = cache.join("snapshots").join(id_a);
+        let snap_b = cache.join("snapshots").join(id_b);
+        let cur = cache.join("current");
+        let cur_m = cur.join(MANIFEST_NAME);
+
+        // 1) Direct reproduce preserves large-comment manifest byte-for-byte.
+        let direct = rig.repro(&cache, &big_path_a);
+        assert!(
+            direct.status.success(),
+            "{}",
+            String::from_utf8_lossy(&direct.stderr)
+        );
+        assert_eq!(
+            std::fs::read(snap_a.join(MANIFEST_NAME)).unwrap(),
+            big_manifest_a.as_bytes()
+        );
+        rig.assert_verify_agrees("direct-large-comment", &cur, true);
+
+        // 2) Atomic replacement of `.replacing.<A>.*/old/MANIFEST.tsv` from A -> B right after
+        //    capture during recovery must still publish A with A's exact bytes (never B).
+        std::fs::write(snap_a.join("adguard-dns.txt"), b"corrupt-a\n").unwrap();
+        let rep_dir = cache.join("snapshots").join(format!(".replacing.{id_a}.race"));
+        std::fs::create_dir_all(&rep_dir).unwrap();
+        std::fs::rename(&snap_a, rep_dir.join("old")).unwrap();
+        assert!(!cur.exists());
+
+        let tr_bin = rig.tmp.path().join("tr-swap-b");
+        std::fs::create_dir_all(&tr_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), tr_bin.join("curl")).unwrap();
+        let shared_seen = rig.tmp.path().join("shared-lock-seen");
+        let swap_flag = rig.tmp.path().join("tr-swapped-b");
+        let b_copy = rig.tmp.path().join("b-swap-src.tsv");
+        std::fs::copy(&manifests[1], &b_copy).unwrap();
+        ShellRig::write_exec(
+            &tr_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do case \"$a\" in -s) : > \"$SHARED_SEEN\" ;; esac; done\n",
+                "exec /usr/bin/flock \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &tr_bin.join("tr"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ -f \"$SHARED_SEEN\" ] && [ ! -f \"$SWAP_FLAG\" ]; then\n",
+                "  : > \"$SWAP_FLAG\"\n",
+                "  /usr/bin/mv -f \"$SWAP_SRC\" \"$SWAP_DST\"\n",
+                "fi\n",
+                "exec /usr/bin/tr \"$@\"\n",
+            ),
+        );
+        let rec_out = rig.run(
+            &cache,
+            Some(&tr_bin),
+            &[
+                ("SHARED_SEEN", shared_seen.to_str().unwrap()),
+                ("SWAP_FLAG", swap_flag.to_str().unwrap()),
+                ("SWAP_SRC", b_copy.to_str().unwrap()),
+                (
+                    "SWAP_DST",
+                    rep_dir.join("old").join(MANIFEST_NAME).to_str().unwrap(),
+                ),
+            ],
+            &["reproduce", cur_m.to_str().unwrap()],
+        );
+        assert!(
+            swap_flag.exists(),
+            "recovery atomic-replacement hook did not fire"
+        );
+        assert!(
+            rec_out.status.success(),
+            "recovery reproduce failed: {}",
+            String::from_utf8_lossy(&rec_out.stderr)
+        );
+        assert_eq!(verify_snapshot_checked(&cur), Ok(Some(id_a.clone())));
+        assert!(!snap_b.exists(), "recovery for A published unrelated snapshot B");
+        assert_eq!(
+            std::fs::read(snap_a.join(MANIFEST_NAME)).unwrap(),
+            big_manifest_a.as_bytes()
+        );
+        for (name, expected_bytes) in fixture_lists("s1") {
+            assert_eq!(std::fs::read(snap_a.join(name)).unwrap(), expected_bytes);
+        }
+
+        // 3) Atomic replacement during `snapshots/<A>/MANIFEST.tsv` recovery while B is current
+        //    also stays bound to A's captured bytes and restores A.
+        assert!(rig.repro(&cache, &manifests[1]).status.success());
+        assert_eq!(verify_snapshot_checked(&cur), Ok(Some(id_b.clone())));
+        std::fs::write(snap_a.join("adguard-dns.txt"), b"corrupt-a-noncur\n").unwrap();
+        let rep_nc = cache.join("snapshots").join(format!(".replacing.{id_a}.noncur"));
+        std::fs::create_dir_all(&rep_nc).unwrap();
+        std::fs::rename(&snap_a, rep_nc.join("old")).unwrap();
+        std::fs::remove_file(&shared_seen).unwrap();
+        std::fs::remove_file(&swap_flag).unwrap();
+        std::fs::copy(&manifests[1], &b_copy).unwrap();
+        let nc_out = rig.run(
+            &cache,
+            Some(&tr_bin),
+            &[
+                ("SHARED_SEEN", shared_seen.to_str().unwrap()),
+                ("SWAP_FLAG", swap_flag.to_str().unwrap()),
+                ("SWAP_SRC", b_copy.to_str().unwrap()),
+                (
+                    "SWAP_DST",
+                    rep_nc.join("old").join(MANIFEST_NAME).to_str().unwrap(),
+                ),
+            ],
+            &["reproduce", snap_a.join(MANIFEST_NAME).to_str().unwrap()],
+        );
+        assert!(swap_flag.exists(), "non-current recovery swap hook did not fire");
+        assert!(
+            nc_out.status.success(),
+            "non-current recovery reproduce failed: {}",
+            String::from_utf8_lossy(&nc_out.stderr)
+        );
+        assert_eq!(verify_snapshot_checked(&cur), Ok(Some(id_a.clone())));
+        assert_eq!(
+            std::fs::read(snap_a.join(MANIFEST_NAME)).unwrap(),
+            big_manifest_a.as_bytes()
+        );
+
+        // 4) Atomic replacement with B's manifest BEFORE capture must fail rather than publish B.
+        std::fs::remove_dir_all(&snap_b).unwrap();
+        std::fs::write(snap_a.join("adguard-dns.txt"), b"corrupt-a2\n").unwrap();
+        let rep_pre = cache.join("snapshots").join(format!(".replacing.{id_a}.pre"));
+        std::fs::create_dir_all(&rep_pre).unwrap();
+        std::fs::rename(&snap_a, rep_pre.join("old")).unwrap();
+        std::fs::copy(&manifests[1], rep_pre.join("old").join(MANIFEST_NAME)).unwrap();
+        assert!(!cur.exists());
+        assert!(
+            !rig.repro(&cache, &cur_m).status.success(),
+            "recovery for A accepted B's manifest"
+        );
+        assert!(!snap_b.exists(), "failed recovery for A published B");
+        assert!(!cur.exists(), "failed recovery exposed damaged backup as current");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_root_named_snapshots_reacquires_inner_lock_on_first_publication() {
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("empty-root-snapshots");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let flock_bin = rig.install_flock_probe("flock-bin");
+
+        // 1) Rust: empty cache root named `snapshots` initially locks the outer root itself.
+        //    First publication creates & locks `root/snapshots/`. Reader MUST detect the mismatch,
+        //    drop the outer lock, acquire `root/snapshots/`, re-resolve under it, and visibly
+        //    contend against a subsequent pruning publisher on `root/snapshots/`.
+        let root = rig.tmp.path().join("outer").join("snapshots");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            find_snapshots_lock_dir(&root),
+            Some(std::fs::canonicalize(&root).unwrap()),
+            "precondition: empty root named snapshots initially resolves to outer root"
+        );
+        let s1_dir = root.join("snapshots").join(&ids[0]);
+        let pub_marker = rig.tmp.path().join("inner-pub-marker");
+        let pub_state = rig.tmp.path().join("inner-pub-state");
+        let mut pub_thread = None;
+        let mut switched_lock = false;
+
+        let mut opened = open_snapshot_with_hooks(
+            &root,
+            true,
+            || {
+                assert!(!root.join("snapshots").exists());
+                rig.seed_legacy_cache(&root, &ids, &["s1", "s2", "s3"]);
+            },
+            || {
+                switched_lock = true;
+                let t = rig.spawn_shell(
+                    &root,
+                    &flock_bin,
+                    None,
+                    &[
+                        ("FLOCK_MARKER", pub_marker.to_str().unwrap()),
+                        ("FLOCK_STATE", pub_state.to_str().unwrap()),
+                    ],
+                    &["reproduce", manifests[3].to_str().unwrap()],
+                );
+                ShellRig::wait_for_path(&pub_marker, "publisher contending on inner snapshots/");
+                assert_eq!(
+                    std::fs::read_to_string(&pub_state).unwrap().trim(),
+                    "contended",
+                    "reader kept wrong outer snapshots lock instead of inner snapshots/"
+                );
+                assert!(s1_dir.exists(), "publisher pruned s1 under inner lock");
+                pub_thread = Some(t);
+            },
+        )
+        .unwrap();
+
+        assert!(
+            switched_lock,
+            "reader never switched from outer root to inner snapshots/"
+        );
+        let pub_out = pub_thread.unwrap().join().unwrap();
+        assert!(
+            pub_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+        assert!(!s1_dir.exists(), "publisher did not prune s1 after unlock");
+        ShellRig::verify_all_opened_lists(&mut opened, &ids[0]);
+
+        // 2) Rust: observed absence is preserved when empty root named `snapshots` remains empty
+        //    through final discovery and first publication occurs in `after_discovery`.
+        let absent_root = rig.tmp.path().join("absent-outer").join("snapshots");
+        std::fs::create_dir_all(&absent_root).unwrap();
+        let opened_absent = open_snapshot_with_all_hooks(
+            &absent_root,
+            true,
+            || {},
+            || panic!("should not re-lock when cache remained empty through discovery"),
+            || rig.seed_legacy_cache(&absent_root, &ids, &["s1", "s2", "s3"]),
+        )
+        .unwrap();
+        assert!(opened_absent.manifest.is_none());
+        assert!(opened_absent.files.is_empty());
+
+        // 3) Shell `verify`: when initial lock hits an outer `snapshots` directory (symlink inside
+        //    `decoy/snapshots/alias -> real_cache/current` while `real_cache` starts empty),
+        //    once `real_cache` is populated before resolution `verify` must switch locks to
+        //    `real_cache/snapshots` and contend against a pruning publisher on `real_cache`.
+        let decoy_snaps = rig.tmp.path().join("decoy").join("snapshots");
+        std::fs::create_dir_all(&decoy_snaps).unwrap();
+        let real_cache = rig.tmp.path().join("real-cache");
+        std::fs::create_dir_all(&real_cache).unwrap();
+        let alias = decoy_snaps.join("alias");
+        symlink(real_cache.join("current"), &alias).unwrap();
+
+        let seed_src = rig.tmp.path().join("seed-shell-inner");
+        rig.seed_legacy_cache(&seed_src, &ids, &["s1", "s2", "s3"]);
+        let sh_bin = rig.tmp.path().join("sh-switch-bin");
+        std::fs::create_dir_all(&sh_bin).unwrap();
+        let sha_pause = rig.tmp.path().join("sh-switch-pause");
+        let sha_go = rig.tmp.path().join("sh-switch-go");
+        let sh_flock_cnt = rig.tmp.path().join("sh-flock-cnt");
+        ShellRig::write_exec(
+            &sh_bin.join("flock"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "n=0; [ -f \"$FLOCK_CNT\" ] && n=$(cat \"$FLOCK_CNT\"); n=$((n + 1)); printf '%s' \"$n\" > \"$FLOCK_CNT\"\n",
+                "if [ \"$n\" -eq 1 ] && [ ! -e \"$REAL_CACHE/snapshots\" ]; then\n",
+                "  cp -a \"$SEED_SRC/snapshots\" \"$REAL_CACHE/snapshots\"\n",
+                "  cp -a \"$SEED_SRC/current\" \"$REAL_CACHE/current\"\n",
+                "fi\n",
+                "exec /usr/bin/flock \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &sh_bin.join("sha256sum"),
+            "#!/bin/sh\nset -eu\nif [ ! -f \"$SHA_PAUSE\" ]; then : > \"$SHA_PAUSE\"; i=0; while [ ! -f \"$SHA_GO\" ]; do i=$((i + 1)); [ \"$i\" -lt 500 ] || break; sleep 0.01; done; fi\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+
+        let ver_thread = rig.spawn_shell(
+            &real_cache,
+            &sh_bin,
+            None,
+            &[
+                ("FLOCK_CNT", sh_flock_cnt.to_str().unwrap()),
+                ("REAL_CACHE", real_cache.to_str().unwrap()),
+                ("SEED_SRC", seed_src.to_str().unwrap()),
+                ("SHA_PAUSE", sha_pause.to_str().unwrap()),
+                ("SHA_GO", sha_go.to_str().unwrap()),
+            ],
+            &["verify", alias.to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(&sha_pause, "shell verify entering sha256sum after lock switch");
+        assert_eq!(
+            std::fs::read_to_string(&sh_flock_cnt).unwrap().trim(),
+            "2",
+            "shell verify did not switch from decoy outer snapshots to real_cache/snapshots"
+        );
+
+        let sh_pub_marker = rig.tmp.path().join("sh-inner-pub-marker");
+        let sh_pub_state = rig.tmp.path().join("sh-inner-pub-state");
+        let sh_pub_thread = rig.spawn_shell(
+            &real_cache,
+            &flock_bin,
+            None,
+            &[
+                ("FLOCK_MARKER", sh_pub_marker.to_str().unwrap()),
+                ("FLOCK_STATE", sh_pub_state.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        ShellRig::wait_for_path(
+            &sh_pub_marker,
+            "shell publisher contending after verify lock switch",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sh_pub_state).unwrap().trim(),
+            "contended",
+            "shell verify held wrong outer lock instead of real_cache/snapshots"
+        );
+        assert!(real_cache.join("snapshots").join(&ids[0]).exists());
+
+        std::fs::write(&sha_go, b"go").unwrap();
+        let vo = ver_thread.join().unwrap();
+        let po = sh_pub_thread.join().unwrap();
+        assert!(vo.status.success(), "{}", String::from_utf8_lossy(&vo.stderr));
+        assert!(po.status.success(), "{}", String::from_utf8_lossy(&po.stderr));
+        assert!(!real_cache.join("snapshots").join(&ids[0]).exists());
     }
 }

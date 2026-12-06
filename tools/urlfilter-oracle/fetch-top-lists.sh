@@ -152,7 +152,6 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 	[ "$vms_raw_bytes" = "$vms_clean_bytes" ] || { err "NUL byte in manifest: $vms_display"; return 1; }
 	is_valid_utf8 < "$vms_copy" || { err "manifest is not valid UTF-8: $vms_display"; return 1; }
 
-	vms_col_header=$(printf '# name\tbytes\tsha256\turl\trevision')
 	vms_line_no=0; vms_header=""; vms_seen=" "; vms_id_input=""
 	while IFS= read -r vms_line || [ -n "$vms_line" ]; do
 		vms_line_no=$((vms_line_no + 1))
@@ -162,8 +161,7 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 			case "$vms_header" in '# picket top-lists snapshot '*) continue ;; *) err "bad manifest header in $vms_display: $vms_header"; return 1 ;; esac
 		fi
 		case "$vms_line" in
-		"$vms_col_header") continue ;;
-		'#'*) validated_comments="${validated_comments}${vms_line}${nl}"; continue ;;
+		'#'*) continue ;;
 		"") err "blank line in manifest: $vms_display"; return 1 ;;
 		*) ;;
 		esac
@@ -199,22 +197,26 @@ validate_manifest_snapshot() { # captured-file display-path require-https [expec
 	validated_manifest_id="$vms_id"
 }
 
-# Captures a regular UTF-8 MANIFEST.tsv once and validates that immutable snapshot
-# without opening or downloading any list file. Sets validated_manifest_id, validated_rows,
-# and validated_comments on success.
-validate_manifest() { # manifest require-https [expected-id]
-	vm_manifest="$1"; vm_require_https="$2"; vm_want_id="${3:-}"
-	validated_manifest_id=""; validated_rows=""; validated_comments=""
+# Captures a regular UTF-8 MANIFEST.tsv once into `out-copy` and validates that immutable
+# snapshot without opening or downloading any list file. Sets validated_manifest_id and
+# validated_rows on success.
+capture_and_validate_manifest() { # manifest require-https expected-id out-copy
+	cvm_manifest="$1"; cvm_require_https="$2"; cvm_want_id="$3"; cvm_copy="$4"
+	validated_manifest_id=""; validated_rows=""
 
-	check_regular_file "$vm_manifest" "manifest" || return 1
-	vm_copy=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || { err "cannot create temp file for manifest"; return 1; }
-	if ! cat < "$vm_manifest" > "$vm_copy" 2>/dev/null; then
-		rm -f -- "$vm_copy"
-		err "cannot read manifest $vm_manifest"
+	check_regular_file "$cvm_manifest" "manifest" || return 1
+	if ! cat < "$cvm_manifest" > "$cvm_copy" 2>/dev/null; then
+		err "cannot read manifest $cvm_manifest"
 		return 1
 	fi
+	validate_manifest_snapshot "$cvm_copy" "$cvm_manifest" "$cvm_require_https" "$cvm_want_id"
+}
+
+validate_manifest() { # manifest require-https [expected-id]
+	vm_manifest="$1"; vm_require_https="$2"; vm_want_id="${3:-}"
+	vm_copy=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || { err "cannot create temp file for manifest"; return 1; }
 	vm_rc=0
-	validate_manifest_snapshot "$vm_copy" "$vm_manifest" "$vm_require_https" "$vm_want_id" || vm_rc=$?
+	capture_and_validate_manifest "$vm_manifest" "$vm_require_https" "$vm_want_id" "$vm_copy" || vm_rc=$?
 	rm -f -- "$vm_copy"
 	return "$vm_rc"
 }
@@ -336,51 +338,48 @@ recover_dangling_current() { # cache-dir
 
 # When `reproduce` is pointed at a missing snapshot manifest (through a dangling `current` symlink
 # or a missing `snapshots/<id>`) whose recovery material sits in `.hold.<id>.*` or `.replacing.*/old`,
-# locates a valid HTTPS MANIFEST.tsv for that snapshot id as a read-only refetch source without
-# moving or exposing any damaged directory. Caller must hold a lock on `snapshots/`.
-find_recovery_backup_manifest() { # manifest-arg snapshots-dir
-	fbm_arg="$1"; fbm_snaps_dir="$2"
-	[ "$(basename -- "$fbm_arg")" = "$MANIFEST_NAME" ] || return 0
-	fbm_dir=$(dirname -- "$fbm_arg")
-	while [ "$fbm_dir" != "/" ]; do
-		case "$fbm_dir" in
-		*/) fbm_dir="${fbm_dir%/}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
-		*/.) fbm_dir="${fbm_dir%/.}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
-		*) break ;;
-		esac
-	done
-	fbm_leaf=$(basename -- "$fbm_dir")
-	fbm_parent=$(cd -P -- "$(dirname -- "$fbm_dir")" 2>/dev/null && pwd -P) || return 0
-	fbm_target_id=""
-	if [ "$fbm_leaf" = "current" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
-		[ -L "$fbm_parent/current" ] && [ ! -e "$fbm_parent/current" ] || return 0
-		fbm_link=$(readlink -- "$fbm_parent/current" 2>/dev/null || true)
-		case "$fbm_link" in "$SNAPSHOTS_DIR"/*) fbm_target_id="${fbm_link#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
-	elif [ "$fbm_parent" = "$fbm_snaps_dir" ] && [ ! -e "$fbm_parent/$fbm_leaf" ] && [ ! -L "$fbm_parent/$fbm_leaf" ]; then
-		fbm_target_id="$fbm_leaf"
-	else
-		return 0
+# captures and validates a matching HTTPS MANIFEST.tsv directly into `out-copy` bound to the
+# requested snapshot id without reopening any candidate path or exposing damaged directories.
+# Caller must hold a lock on `snapshots/`.
+capture_recovery_backup_manifest() { # manifest-arg snapshots-dir out-copy
+	fbm_arg="$1"; fbm_snaps_dir="$2"; fbm_out="$3"
+	if [ "$(basename -- "$fbm_arg")" = "$MANIFEST_NAME" ]; then
+		fbm_dir=$(dirname -- "$fbm_arg")
+		while [ "$fbm_dir" != "/" ]; do
+			case "$fbm_dir" in
+			*/) fbm_dir="${fbm_dir%/}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
+			*/.) fbm_dir="${fbm_dir%/.}"; [ -n "$fbm_dir" ] || fbm_dir="/" ;;
+			*) break ;;
+			esac
+		done
+		fbm_leaf=$(basename -- "$fbm_dir")
+		fbm_parent=$(cd -P -- "$(dirname -- "$fbm_dir")" 2>/dev/null && pwd -P || true)
+		fbm_target_id=""
+		if [ -n "$fbm_parent" ] && [ "$fbm_leaf" = "current" ] && [ "$fbm_parent/$SNAPSHOTS_DIR" = "$fbm_snaps_dir" ]; then
+			if [ -L "$fbm_parent/current" ] && [ ! -e "$fbm_parent/current" ]; then
+				fbm_link=$(readlink -- "$fbm_parent/current" 2>/dev/null || true)
+				case "$fbm_link" in "$SNAPSHOTS_DIR"/*) fbm_target_id="${fbm_link#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
+			fi
+		elif [ -n "$fbm_parent" ] && [ "$fbm_parent" = "$fbm_snaps_dir" ] && [ ! -e "$fbm_parent/$fbm_leaf" ] && [ ! -L "$fbm_parent/$fbm_leaf" ]; then
+			fbm_target_id="$fbm_leaf"
+		fi
+		if is_hex_len "$fbm_target_id" 16 && [ ! -e "$fbm_snaps_dir/$fbm_target_id" ] && [ ! -L "$fbm_snaps_dir/$fbm_target_id" ]; then
+			for fbm_cand in "$fbm_snaps_dir/.hold.$fbm_target_id".*; do
+				[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] || continue
+				if capture_and_validate_manifest "$fbm_cand/$MANIFEST_NAME" 1 "$fbm_target_id" "$fbm_out" 2>/dev/null; then
+					return 0
+				fi
+			done
+			for fbm_cand in "$fbm_snaps_dir/.replacing.$fbm_target_id".* "$fbm_snaps_dir/.replacing".*; do
+				[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] && [ -d "$fbm_cand/old" ] && [ ! -L "$fbm_cand/old" ] || continue
+				if capture_and_validate_manifest "$fbm_cand/old/$MANIFEST_NAME" 1 "$fbm_target_id" "$fbm_out" 2>/dev/null; then
+					return 0
+				fi
+			done
+		fi
 	fi
-	is_hex_len "$fbm_target_id" 16 || return 0
-	[ ! -e "$fbm_snaps_dir/$fbm_target_id" ] && [ ! -L "$fbm_snaps_dir/$fbm_target_id" ] || return 0
-
-	for fbm_cand in "$fbm_snaps_dir/.hold.$fbm_target_id".*; do
-		[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] || continue
-		fbm_man="$fbm_cand/$MANIFEST_NAME"
-		if ( validate_manifest "$fbm_man" 1 "$fbm_target_id" ) >/dev/null 2>&1; then
-			printf '%s\n' "$fbm_man"
-			return 0
-		fi
-	done
-	for fbm_cand in "$fbm_snaps_dir/.replacing.$fbm_target_id".* "$fbm_snaps_dir/.replacing".*; do
-		[ -d "$fbm_cand" ] && [ ! -L "$fbm_cand" ] && [ -d "$fbm_cand/old" ] && [ ! -L "$fbm_cand/old" ] || continue
-		fbm_man="$fbm_cand/old/$MANIFEST_NAME"
-		if ( validate_manifest "$fbm_man" 1 "$fbm_target_id" ) >/dev/null 2>&1; then
-			printf '%s\n' "$fbm_man"
-			return 0
-		fi
-	done
-	return 0
+	err "manifest is missing or not a regular file: $fbm_arg"
+	return 1
 }
 
 make_hold_copy() { # src-dir hold-dir
@@ -571,10 +570,19 @@ publish() { # staging-dir [expected-id]
 	echo "snapshot $pub_id is current: $dir/$SNAPSHOTS_DIR/$pub_id"
 }
 
+cleanup_work() {
+	if [ -n "${staging:-}" ]; then
+		rm -rf -- "$staging"
+	fi
+	if [ -n "${captured_manifest:-}" ]; then
+		rm -f -- "$captured_manifest"
+	fi
+}
+
 stage() {
 	mkdir -p "$dir/$SNAPSHOTS_DIR"
 	staging=$(mktemp -d "$dir/$SNAPSHOTS_DIR/.staging.XXXXXX")
-	trap '[ -n "${staging:-}" ] && rm -rf -- "$staging"' EXIT
+	trap cleanup_work EXIT
 }
 
 fetch_all() {
@@ -664,9 +672,7 @@ find_snapshots_lock_dir() { # dir-path
 					return 0
 				fi
 			fi
-			if [ "$fsd_leaf" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_cand"; then
-				printf '%s\n' "$fsd_cand"
-			elif [ "$(basename -- "$fsd_parent_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
+			if [ "$(basename -- "$fsd_parent_abs")" = "$SNAPSHOTS_DIR" ] && is_real_dir "$fsd_parent_abs"; then
 				printf '%s\n' "$fsd_parent_abs"
 			fi
 		fi
@@ -675,26 +681,49 @@ find_snapshots_lock_dir() { # dir-path
 	return 0
 }
 
-verify() { # snapshot-dir
-	ver_arg="$1"
-	ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
-	if [ -z "$ver_lock_dir" ]; then
-		ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
-		if [ -n "$ver_resolved" ]; then
-			ver_lock_dir=$(find_snapshots_lock_dir "$ver_resolved")
-		fi
-		if [ -z "$ver_lock_dir" ]; then
-			ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
-		fi
-		if [ -z "$ver_lock_dir" ]; then
-			[ -n "$ver_resolved" ] || { err "snapshot directory not found: $ver_arg"; exit 1; }
-			verify_dir "$ver_resolved" || exit 1
+resolve_required_lock_dir() { # resolved-dir orig-arg
+	rrl_resolved="$1"; rrl_orig="$2"
+	if [ -n "$rrl_resolved" ]; then
+		rrl_dir=$(find_snapshots_lock_dir "$rrl_resolved")
+		if [ -n "$rrl_dir" ]; then
+			printf '%s\n' "$rrl_dir"
 			return 0
 		fi
 	fi
-	exec 8<"$ver_lock_dir"; flock -s 8
-	ver_status=0; verify_dir "$ver_arg" || ver_status=$?
-	exec 8>&-; exit "$ver_status"
+	find_snapshots_lock_dir "$rrl_orig"
+}
+
+verify() { # snapshot-dir
+	ver_arg="$1"
+	ver_lock_dir=$(find_snapshots_lock_dir "$ver_arg")
+	if [ -n "$ver_lock_dir" ]; then
+		exec 8<"$ver_lock_dir"
+		flock -s 8
+	fi
+	ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
+	ver_needed_lock=$(resolve_required_lock_dir "$ver_resolved" "$ver_arg")
+	if [ -n "$ver_needed_lock" ] && [ "$ver_needed_lock" != "$ver_lock_dir" ]; then
+		if [ -n "$ver_lock_dir" ]; then
+			exec 8>&-
+		fi
+		ver_lock_dir="$ver_needed_lock"
+		exec 8<"$ver_lock_dir"
+		flock -s 8
+		ver_resolved=$(cd -P -- "$ver_arg" 2>/dev/null && pwd -P || true)
+	fi
+	if [ -z "$ver_resolved" ]; then
+		if [ -n "$ver_lock_dir" ]; then
+			exec 8>&-
+		fi
+		err "snapshot directory not found: $ver_arg"
+		exit 1
+	fi
+	ver_status=0
+	verify_dir "$ver_resolved" || ver_status=$?
+	if [ -n "$ver_lock_dir" ]; then
+		exec 8>&-
+	fi
+	exit "$ver_status"
 }
 
 reproduce() { # manifest
@@ -716,50 +745,39 @@ reproduce() { # manifest
 		flock -s 8
 	fi
 	rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
-	if [ -z "$rep_lock_dir" ]; then
-		if [ -n "$rep_man_dir" ]; then
-			rep_late_lock=$(find_snapshots_lock_dir "$rep_man_dir")
-		else
-			rep_late_lock=""
-		fi
-		if [ -z "$rep_late_lock" ]; then
-			rep_late_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
-		fi
-		if [ -n "$rep_late_lock" ]; then
-			rep_lock_dir="$rep_late_lock"
-			exec 8<"$rep_lock_dir"
-			flock -s 8
-			rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
-		fi
-	fi
-	if [ -n "$rep_man_dir" ]; then
-		rep_manifest_in="$rep_man_dir/$(basename -- "$rep_arg")"
-	elif [ -n "$rep_lock_dir" ]; then
-		rep_backup_man=$(find_recovery_backup_manifest "$rep_arg" "$rep_lock_dir")
-		if [ -n "$rep_backup_man" ]; then
-			rep_manifest_in="$rep_backup_man"
-		else
+	rep_needed_lock=$(resolve_required_lock_dir "$rep_man_dir" "$rep_dir_arg")
+	if [ -n "$rep_needed_lock" ] && [ "$rep_needed_lock" != "$rep_lock_dir" ]; then
+		if [ -n "$rep_lock_dir" ]; then
 			exec 8>&-
-			die "manifest is missing or not a regular file: $rep_arg"
 		fi
-	else
+		rep_lock_dir="$rep_needed_lock"
+		exec 8<"$rep_lock_dir"
+		flock -s 8
+		rep_man_dir=$(cd -P -- "$rep_dir_arg" 2>/dev/null && pwd -P || true)
+	fi
+	if [ -z "$rep_man_dir" ] && [ -z "$rep_lock_dir" ]; then
 		die "manifest directory not found: $rep_dir_arg"
 	fi
+	captured_manifest=$(mktemp "${TMPDIR:-/tmp}/fetch-top-lists-manifest.XXXXXX") || {
+		if [ -n "$rep_lock_dir" ]; then
+			exec 8>&-
+		fi
+		die "cannot create temp file for manifest"
+	}
+	trap cleanup_work EXIT
 	rep_status=0
-	validate_manifest "$rep_manifest_in" 1 || rep_status=$?
+	if [ -n "$rep_man_dir" ]; then
+		capture_and_validate_manifest "$rep_man_dir/$(basename -- "$rep_arg")" 1 "" "$captured_manifest" || rep_status=$?
+	else
+		capture_recovery_backup_manifest "$rep_arg" "$rep_lock_dir" "$captured_manifest" || rep_status=$?
+	fi
 	if [ -n "$rep_lock_dir" ]; then
 		exec 8>&-
 	fi
 	[ "$rep_status" -eq 0 ] || exit "$rep_status"
 	rep_expected_id="$validated_manifest_id"
 	rep_manifest_rows="$validated_rows"
-	rep_manifest_comments="$validated_comments"
 	stage
-	{
-		printf '# picket top-lists snapshot %s\n' "$rep_expected_id"
-		printf '%s' "$rep_manifest_comments"
-		printf '# name\tbytes\tsha256\turl\trevision\n'
-	} > "$staging/$MANIFEST_NAME"
 	rep_moved=0
 	while IFS= read -r rep_line || [ -n "$rep_line" ]; do
 		[ -n "$rep_line" ] || continue
@@ -775,11 +793,13 @@ reproduce() { # manifest
 		else
 			echo "$row_name: upstream changed since the manifest ($row_rev, $row_url)"; rep_moved=1
 		fi
-		printf '%s\t%s\t%s\t%s\t%s\n' "$row_name" "$rep_actual_bytes" "$rep_actual_sum" "$row_url" "$row_rev" >> "$staging/$MANIFEST_NAME"
 	done <<-EOF
 		$rep_manifest_rows
 	EOF
 	[ "$rep_moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
+	cat < "$captured_manifest" > "$staging/$MANIFEST_NAME"
+	rm -f -- "$captured_manifest"
+	captured_manifest=""
 	publish "$staging" "$rep_expected_id"
 	trap - EXIT
 }
