@@ -166,9 +166,9 @@ enum Release {
 /// stay off it.
 async fn release_refused(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
     let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
-    let decided = state
+    let queued = state
         .db
-        .write(move |c| {
+        .enqueue_write(move |c| {
             let held = crate::edges::holds_key(c, &edge, &key)?;
             let hub = &st.edges.hub;
             let now = hub.incarnations();
@@ -183,6 +183,14 @@ async fn release_refused(state: &SharedState, peer: &EdgePeer, incarnation: u64)
             })
         })
         .await;
+    let decided = match queued {
+        Ok(reply) => {
+            #[cfg(feature = "testkit")]
+            state.edges.csr.paused_at(CsrPoint::ReleaseQueued).await;
+            reply.await
+        }
+        Err(e) => Err(e),
+    };
     match decided {
         Ok(Release::Granted) => None,
         Ok(Release::Ended) => Some(key_gone()),
@@ -313,6 +321,9 @@ pub enum CsrPoint {
     BeforeAdmission,
     /// Once signed, before the registration is read for the last time.
     AfterSigning,
+    /// Once the final registration check has been accepted by the database writer queue.
+    #[cfg(feature = "testkit")]
+    ReleaseQueued,
 }
 
 /// The edges' CSR windows ([`CsrLimiter`]).

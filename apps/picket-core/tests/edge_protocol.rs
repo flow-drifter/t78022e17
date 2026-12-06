@@ -3384,13 +3384,14 @@ async fn a_certificates_release_is_decided_on_the_writer_in_commit_order() {
     // asked while the writer works on a change waits for it and is decided on what the change
     // left: refused after the edge was deleted and added again with the same id and key (two
     // commits, each published as its hook does it), released when the registration is as it was.
-    use picket_core::edge_api::api::CsrPoint::AfterSigning;
+    use picket_core::edge_api::api::CsrPoint::{AfterSigning, ReleaseQueued};
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
     for re_create in [true, false] {
         let held = c.state.edges.csr.pause_at(AfterSigning);
-        let mut csr = tokio::spawn(
+        let queued = c.state.edges.csr.pause_at(ReleaseQueued);
+        let csr = tokio::spawn(
             a.http
                 .post(a.url("/v1/csr"))
                 .json(&csr_body("lan-dot"))
@@ -3430,10 +3431,12 @@ async fn a_certificates_release_is_decided_on_the_writer_in_commit_order() {
             .unwrap()
             .expect("the change holds the writer");
         held.resume.notify_one();
-        let waited = tokio::time::timeout(Duration::from_millis(300), &mut csr).await;
+        tokio::time::timeout(Duration::from_secs(10), queued.reached.notified())
+            .await
+            .expect("the certificate release entered the writer queue");
+        queued.resume.notify_one();
         go_tx.send(()).unwrap();
         writer.await.unwrap().unwrap();
-        assert!(waited.is_err(), "the release waits for the change on the writer");
         let r = csr.await.unwrap().unwrap();
         if re_create {
             ended(r).await;
