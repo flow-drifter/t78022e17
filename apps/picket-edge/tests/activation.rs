@@ -7882,6 +7882,14 @@ struct ObjectCoverage {
     union_held: usize,
     /// Queries the assertion held at a publication of the transitional runtime.
     transitional_held: usize,
+    /// The queries held at those publications only because the transitional allow lists keep
+    /// them unblocked (#120): an added allow bundle allows them, and every split bundle deciding
+    /// them swaps under a layer or the fast path ([`objects::untouched`]).
+    transitional_covered: usize,
+    /// Of those, the ones the lists are what keeps unblocked: a split bundle of the running
+    /// profile's block list blocks the name in its target version, and the running allow list
+    /// allows it in neither revision.
+    transitional_shielded: usize,
 }
 
 /// True when `p`, a publication of a degraded attempt, served a profile's allow list as the
@@ -7924,7 +7932,10 @@ impl ObjectCoverage {
     /// retained parts are what keeps each one unblocked: some were published before the bundle
     /// swapped a part. `transitional_held` counts what a publication serving the transitional
     /// allow lists held, which shows the assertion reached those publications, not that the lists
-    /// are what keeps those queries unblocked.
+    /// are what keeps those queries unblocked. `transitional_covered` counts the ones held there
+    /// only because the lists allow them (#120), and `transitional_shielded` those of them a
+    /// split bundle's target version blocks: the gate fails on them without the lists, which a
+    /// mutation removing the runtime shows.
     fn note(
         &mut self,
         p: &objects::ObjectPublication,
@@ -7943,6 +7954,15 @@ impl ObjectCoverage {
         }
         if transitional {
             self.transitional_held += held.all.iter().filter(|h| **h).count();
+            // Counted where the assertion bites: unblocked in every revision.
+            let asserted = |of: &[bool]| {
+                of.iter()
+                    .enumerate()
+                    .filter(|(i, h)| **h && revisions.iter().all(|r| r[*i] != objects::Seen::Blocked))
+                    .count()
+            };
+            self.transitional_covered += asserted(&held.transitional);
+            self.transitional_shielded += asserted(&held.shielded);
         }
     }
 }
@@ -8095,6 +8115,13 @@ async fn object_gate(gate: Gate) {
             "{coverage:?}"
         );
         assert!(coverage.transitional_held > 0, "{coverage:?}");
+        // The transitional runtime held to the assertion (#120): queries only its allow lists
+        // keep unblocked, at its publications, some of them blocked by a split bundle's target
+        // version.
+        assert!(
+            coverage.transitional_covered > 0 && coverage.transitional_shielded > 0,
+            "{coverage:?}"
+        );
     }
 }
 
@@ -8105,6 +8132,10 @@ async fn object_gate(gate: Gate) {
 struct Held {
     all: Vec<bool>,
     unions: Vec<bool>,
+    /// Held only because the transitional allow lists keep them unblocked (#120), and of those,
+    /// the ones a split bundle's target version blocks ([`objects::Untouched`]).
+    transitional: Vec<bool>,
+    shielded: Vec<bool>,
     /// The attempt ran as a degraded transition, so a publication whose allow lists differ from
     /// O's is serving the transitional runtime's and not just a changed config's.
     degraded: bool,
@@ -8124,17 +8155,21 @@ fn held_queries(
         return Held {
             all: vec![true; queries.len()],
             unions: vec![false; queries.len()],
+            transitional: vec![false; queries.len()],
+            shielded: vec![false; queries.len()],
             degraded: false,
         };
     }
     cov.several_degraded += usize::from(several);
     cov.degraded += 1;
     cov.transitional += usize::from(x.ran.iter().flatten().any(|s| s == "transitional"));
-    let (all, unions) = objects::untouched(old, new, &x.split, &x.modes, queries);
-    cov.untouched += all.iter().filter(|h| **h).count();
+    let u = objects::untouched(old, new, &x.split, &x.modes, queries);
+    cov.untouched += u.all.iter().filter(|h| **h).count();
     Held {
-        all,
-        unions,
+        all: u.all,
+        unions: u.unions,
+        transitional: u.transitional,
+        shielded: u.shielded,
         degraded: true,
     }
 }
@@ -8533,6 +8568,15 @@ async fn check_object_transition(
         if n != old {
             new = n;
         }
+    }
+    // One degraded seed in eight, by index, holds the case only the transitional runtime keeps
+    // unblocked (#120): the target's `default` adds an allow bundle allowing a name that a split
+    // block bundle of `default`'s running list blocks in the target alone. Left to the draw, it
+    // came up in 4 of the 42 seeds of 48 not built for it and none of the suite's first eight.
+    // Seed 3 of every eight: neither failing nor superseded, so T runs forward and back; the case
+    // takes no draw, so the others are as they were.
+    if degraded && seed % 8 == 3 {
+        objects::shield_by_transitional_lists(&mut old, &mut new);
     }
     // Half the failing seeds skip T (O, T never activated, T2), by index: once T's attempt
     // fails, core moves on to T2, drawn from T, and the edge goes from O to T2 and back. Drawn

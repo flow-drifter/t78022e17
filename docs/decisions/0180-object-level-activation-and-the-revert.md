@@ -1119,8 +1119,8 @@ Tests:
     `a_wait_freed_past_its_deadline_replans_the_next_batches` with batches of several steps.
     `batches_and_their_revert_peaks` now holds a batch of several steps to both its peaks plus
     the reserve (`batch::reserve`), and checks such a batch is there.
-24. Optional, half done: union mode is held to the degraded gate's assertion (#86); the
-    transitional runtime isn't yet (below, "The gate", at its end).
+24. Optional, done: union mode (#86) and the transitional runtime (#120) are held to the degraded
+    gate's assertion (below, "The gate", at its end).
 
 0180 and simplifications:
 25. **This record listed "not yet" items while it said nothing was left.** Built: a resume of a
@@ -1284,14 +1284,16 @@ objects differ and those figures are history, not a current reading. The cases:
   other.
 - **T superseded before its attempt starts.** The mock core's config-fetch hold point, the
   deterministic kind record 0004 asks for, settles it: the gate waits for the edge to have settled
-  on O (its activation over and the fetch the session's welcome wakes behind it, which could
-  otherwise be answered with T), shuts the hold, offers T, sets T2 while the fetch waits, then
-  releases it. The edge's one fetch is answered with T2 and it never sees T, so the change is an
-  ordinary transition to T2, held to O's and T2's answers. That the edge never began T comes from
-  the event order: once T2's `activation_started` is at core, T's would be there too had it
-  happened. Counter: `superseded`, in every variant but random headroom — a superseded T never
-  runs, and every seed fails there, for the batched reverts that variant is for.
-- **More of the degraded variant held** (part of item 24, which stays open). The variant dropped
+  on O (its activation over), shuts the hold, offers T, sets T2 while the fetch waits, then releases
+  it. The mock decides each answer under the lock it checks the hold under, so a fetch that passed
+  before the hold was shut was answered with O, and the one the session's welcome wakes is either
+  that or held; it waited for that second fetch until #127, but the welcome's wake-up can be taken
+  by the edge's first fetch, leaving none. The edge's one fetch is answered with T2 and it never
+  sees T, so the change is an ordinary transition to T2, held to O's and T2's answers. That the edge
+  never began T comes from the event order: once T2's `activation_started` is at core, T's would be
+  there too had it happened. Counter: `superseded`, in every variant but random headroom — a
+  superseded T never runs, and every seed fails there, for the batched reverts that variant is for.
+- **More of the degraded variant held** (part of item 24). The variant dropped
   every query whose profile listed a split bundle, so the assertion never reached a publication of
   a union or of the transitional runtime at all. `objects::untouched` now drops a query only where
   a split bundle can decide it: a profile serving it reads that bundle — in its ladder, in its
@@ -1322,17 +1324,42 @@ objects differ and those figures are history, not a current reading. The cases:
   rules would need. And the exclude-scope reads (`excluded_by`) are held in principle but seldom
   reached: one of 48 seeds splits a changing bundle that a profile reads in an exclude scope alone.
 
-**Still not in the gate**, and to add as the executor grows:
+- **The transitional runtime held** (#120, item 24's remaining half). A missing transitional runtime
+  false-blocks a name a profile's grown allow list covers while a block bundle of its running list
+  already serves the target's rule, and that block bundle is one the taint staged, so it is in the
+  split. `objects::untouched` now also holds a query where an allow bundle the transitional lists
+  add allows it and every split bundle deciding it swaps under a layer or the fast path
+  (`Untouched.transitional`). The lists are those §3.9 gives: the profile the running client table
+  serves the query from, its running allow list followed by the bundles only the target's same
+  profile lists. A step-2 allow answers before step 3 and turns the lookup off, so such a query is
+  unblocked whatever the split block bundles' parts are. The added bundle must be one whose state
+  the rules decide: the same in both revisions, or new (loaded whole before the transitional runtime
+  goes out). Whether it allows the name is `picket_rules`' `BundleMatcher` over its rules, the
+  reference the within-bundle gates use, so the gate tells an allow from an exception per name
+  without asking the edge. A layer or the fast path keeps each of a bundle's own names to an answer
+  of one revision or the other (§3.2), so the profile's lists are the only difference the split
+  exposes; a split bundle in union mode, swapping unprotected or as a whole step still drops the
+  query. Counters: `transitional_covered`, the queries held this way at a publication of the
+  transitional runtime and unblocked in both revisions, and `transitional_shielded`, those of them
+  that a split bundle of the running profile's block list blocks in its target version for the
+  client asking, while no allow bundle of the running list allows them in either revision: the ones
+  the lists are what keeps unblocked. Left to the draw the second came up in 4 of the 42 seeds of 48
+  not built for it and none of the suite's first eight (`transitional_covered` alone in seed 0), so
+  one degraded seed in eight (seed 3, which neither fails nor is superseded) is built for it
+  (`objects::shield_by_transitional_lists`): the target's `default` adds the allow bundle `x`, the
+  same in both revisions and allowing `track.demo`, while `a`, first in `default`'s block list in
+  both and in no scope role, blocks the name in the target only. Over the 8 seeds 514 queries are
+  covered and 130 shielded; over 48, 2,095 and 534, with no violation in either, and the random
+  headroom variant, whose degraded attempts reach none of these queries, is unchanged. With the
+  transitional runtime removed (a local mutation of `BundleManager::transitional` building the
+  runtime from the running lists, so the step publishes and nothing departs from the plan), seed 3's
+  forward transition false-blocks 106 queries and the variant fails on them. Before this the
+  assertion never saw that mutation, since it dropped every query a split block bundle decides; only
+  a counter failed (`transitional_held`, which reads each publication's own allow lists, then never
+  different from O's), and a runtime that served lists grown short of the target's would have
+  passed.
 
-- **The transitional runtime held to the assertion** (item 24's remaining half). A missing
-  transitional runtime false-blocks a name a profile's grown allow list covers while a block bundle
-  of its running list already serves the target's rule — and that block bundle is one the taint
-  staged, so it is in the split and the rule above drops the query. Holding it needs the gate to
-  tell, per name, an allow rule from a block one, and to hold a query only where an allow bundle the
-  transitional lists add covers it while every split bundle deciding it swaps under a layer or the
-  fast path. Short of that the queries held at those publications (`transitional_held`, which reads
-  each publication's own allow lists, not the one step named `transitional`) show the assertion
-  reached them, not that the lists are what keeps them unblocked.
+**Still not in the gate**, and to add as the executor grows:
 
 - **T2 arriving while T's revert is pending.** The gate offers T2 once the revert has ended;
   reaching the other order needs the revert to stop first, which takes O's files for the shards
