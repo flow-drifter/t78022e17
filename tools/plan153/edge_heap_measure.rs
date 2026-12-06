@@ -87,19 +87,21 @@ const MIB: u64 = 1 << 20;
 const T: Duration = Duration::from_secs(120);
 
 fn proc_rss_and_hwm_kib() -> (u64, u64) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let parse_kib = |prefix: &str| -> u64 {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix(prefix))
-            .unwrap()
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    (parse_kib("VmRSS:"), parse_kib("VmHWM:"))
+    GLOBAL.without_tracking(|| {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let parse_kib = |prefix: &str| -> u64 {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        (parse_kib("VmRSS:"), parse_kib("VmHWM:"))
+    })
 }
 
 fn proc_rss_kib() -> u64 {
@@ -107,7 +109,7 @@ fn proc_rss_kib() -> u64 {
 }
 
 fn reset_vm_hwm() -> std::io::Result<()> {
-    std::fs::write("/proc/self/clear_refs", b"5\n")
+    GLOBAL.without_tracking(|| std::fs::write("/proc/self/clear_refs", b"5\n"))
 }
 
 /// Evaluates whether `reserve_bytes` covers `excess_bytes` for an exact linearized Rust
@@ -159,6 +161,16 @@ struct BatchRssStats {
     reset_error: Option<String>,
 }
 
+impl Drop for BatchRssStats {
+    fn drop(&mut self) {
+        if self.reset_error.is_some() {
+            GLOBAL.without_tracking(|| {
+                let _ = self.reset_error.take();
+            });
+        }
+    }
+}
+
 fn machine_meta() -> Value {
     let uname = std::process::Command::new("uname")
         .args(["-s", "-r", "-m", "-o"])
@@ -186,6 +198,16 @@ struct RssBatchState {
     batch_hwm_valid: bool,
     window_hwm_valid: bool,
     reset_error: Option<String>,
+}
+
+impl Drop for RssBatchState {
+    fn drop(&mut self) {
+        if self.reset_error.is_some() {
+            GLOBAL.without_tracking(|| {
+                let _ = self.reset_error.take();
+            });
+        }
+    }
 }
 
 impl RssBatchState {
@@ -269,11 +291,15 @@ impl SharedRss {
         mut reset_hwm: Box<dyn FnMut() -> std::io::Result<()> + Send>,
     ) -> Self {
         // Read baseline strictly BEFORE resetting `VmHWM` so `t_baseline < t_reset`.
-        let (r, _) = read_rss_hwm();
-        let hwm_res = reset_hwm();
+        let (r, hwm_res) = GLOBAL.without_tracking(|| {
+            let (r, _) = read_rss_hwm();
+            let hwm_res = reset_hwm();
+            (r, hwm_res)
+        });
+        let state = GLOBAL.without_tracking(|| RssBatchState::new(r, hwm_res));
         Self {
             inner: Mutex::new(SharedRssInner {
-                state: RssBatchState::new(r, hwm_res),
+                state,
                 read_rss_hwm,
                 reset_hwm,
             }),
@@ -281,78 +307,84 @@ impl SharedRss {
     }
 
     fn start_window(&self) -> u64 {
-        let mut g = self.inner.lock().unwrap();
-        // Read window/batch baseline strictly BEFORE calling `clear_refs` so any `VmHWM` observed
-        // later occurred strictly after `r` (`t_baseline < t_reset <= t_hwm`).
-        let (r, _) = (g.read_rss_hwm)();
-        g.state.global_peak_rss_kib = r;
-        g.state.reset_batch(r);
-        match (g.reset_hwm)() {
-            Ok(()) => {
-                g.state.batch_hwm_valid = true;
-                g.state.window_hwm_valid = true;
-                g.state.reset_error = None;
+        GLOBAL.without_tracking(|| {
+            let mut g = self.inner.lock().unwrap();
+            // Read window/batch baseline strictly BEFORE calling `clear_refs` so any `VmHWM`
+            // observed later occurred strictly after `r` (`t_baseline < t_reset <= t_hwm`).
+            let (r, _) = (g.read_rss_hwm)();
+            g.state.global_peak_rss_kib = r;
+            g.state.reset_batch(r);
+            match (g.reset_hwm)() {
+                Ok(()) => {
+                    g.state.batch_hwm_valid = true;
+                    g.state.window_hwm_valid = true;
+                    g.state.reset_error = None;
+                }
+                Err(e) => {
+                    g.state.batch_hwm_valid = false;
+                    g.state.window_hwm_valid = false;
+                    g.state.reset_error = Some(e.to_string());
+                }
             }
-            Err(e) => {
-                g.state.batch_hwm_valid = false;
-                g.state.window_hwm_valid = false;
-                g.state.reset_error = Some(e.to_string());
-            }
-        }
-        r
+            r
+        })
     }
 
     fn sample(&self) {
-        let mut g = self.inner.lock().unwrap();
-        let (r, _) = (g.read_rss_hwm)();
-        g.state.record(r);
+        GLOBAL.without_tracking(|| {
+            let mut g = self.inner.lock().unwrap();
+            let (r, _) = (g.read_rss_hwm)();
+            g.state.record(r);
+        });
     }
 
     /// Snapshots RSS statistics for the batch ending now and resets per-batch tracking for the
     /// next interval. Never imports `VmHWM` unless `clear_refs` succeeded after this batch's
     /// baseline read.
     fn take_batch_and_reset(&self) -> BatchRssStats {
-        let mut g = self.inner.lock().unwrap();
-        let (cur_r, hwm_r) = (g.read_rss_hwm)();
-        g.state.record(cur_r);
-        let batch_hwm_backed = g.state.batch_hwm_valid;
-        let window_hwm_backed = g.state.window_hwm_valid;
-        if batch_hwm_backed {
-            g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
-            g.state.peak_rss_kib = g.state.peak_rss_kib.max(hwm_r);
-            // `batch_start_rss_kib` was read strictly before `clear_refs`, so `hwm_r` occurred
-            // strictly after `batch_start_rss_kib` and `hwm_r - batch_start_rss_kib` is a
-            // temporally ordered observed rise (still subject to `/proc` endpoint error).
-            let causal_hwm_rise = hwm_r.saturating_sub(g.state.batch_start_rss_kib);
-            g.state.max_rise_rss_kib = g.state.max_rise_rss_kib.max(causal_hwm_rise);
-        }
-        let out = BatchRssStats {
-            end_rss_kib: cur_r,
-            sampled_min_rss_kib: g.state.min_rss_kib,
-            peak_rss_kib: g.state.peak_rss_kib,
-            max_rise_rss_observed_kib: g.state.max_rise_rss_kib,
-            global_peak_rss_kib: g.state.global_peak_rss_kib,
-            batch_hwm_backed,
-            window_hwm_backed,
-            reset_error: g.state.reset_error.clone(),
-        };
-        // Seed next interval's baseline from `cur_r` (already read) strictly BEFORE `clear_refs`.
-        g.state.reset_batch(cur_r);
-        if g.state.window_hwm_valid {
-            match (g.reset_hwm)() {
-                Ok(()) => {
-                    g.state.batch_hwm_valid = true;
-                }
-                Err(e) => {
-                    g.state.batch_hwm_valid = false;
-                    g.state.window_hwm_valid = false;
-                    g.state.reset_error.get_or_insert_with(|| e.to_string());
-                }
+        GLOBAL.without_tracking(|| {
+            let mut g = self.inner.lock().unwrap();
+            let (cur_r, hwm_r) = (g.read_rss_hwm)();
+            g.state.record(cur_r);
+            let batch_hwm_backed = g.state.batch_hwm_valid;
+            let window_hwm_backed = g.state.window_hwm_valid;
+            if batch_hwm_backed {
+                g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
+                g.state.peak_rss_kib = g.state.peak_rss_kib.max(hwm_r);
+                // `batch_start_rss_kib` was read strictly before `clear_refs`, so `hwm_r` occurred
+                // strictly after `batch_start_rss_kib` and `hwm_r - batch_start_rss_kib` is a
+                // temporally ordered observed rise (still subject to `/proc` endpoint error).
+                let causal_hwm_rise = hwm_r.saturating_sub(g.state.batch_start_rss_kib);
+                g.state.max_rise_rss_kib = g.state.max_rise_rss_kib.max(causal_hwm_rise);
             }
-        } else {
-            g.state.batch_hwm_valid = false;
-        }
-        out
+            let out = BatchRssStats {
+                end_rss_kib: cur_r,
+                sampled_min_rss_kib: g.state.min_rss_kib,
+                peak_rss_kib: g.state.peak_rss_kib,
+                max_rise_rss_observed_kib: g.state.max_rise_rss_kib,
+                global_peak_rss_kib: g.state.global_peak_rss_kib,
+                batch_hwm_backed,
+                window_hwm_backed,
+                reset_error: g.state.reset_error.clone(),
+            };
+            // Seed next interval's baseline from `cur_r` (already read) strictly BEFORE `clear_refs`.
+            g.state.reset_batch(cur_r);
+            if g.state.window_hwm_valid {
+                match (g.reset_hwm)() {
+                    Ok(()) => {
+                        g.state.batch_hwm_valid = true;
+                    }
+                    Err(e) => {
+                        g.state.batch_hwm_valid = false;
+                        g.state.window_hwm_valid = false;
+                        g.state.reset_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            } else {
+                g.state.batch_hwm_valid = false;
+            }
+            out
+        })
     }
 
     /// Re-seeds the next batch after observer bookkeeping completes without dropping concurrent
@@ -363,28 +395,30 @@ impl SharedRss {
     /// 3. If `clear_refs` fails here, latches `batch_hwm_valid = false` and
     ///    `window_hwm_valid = false` so subsequent batches never import stale `VmHWM`.
     fn reset_batch(&self) -> u64 {
-        let mut g = self.inner.lock().unwrap();
-        let (cur_r, hwm_r) = (g.read_rss_hwm)();
-        g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(cur_r);
-        if g.state.batch_hwm_valid {
-            g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
-        }
-        g.state.reset_batch(cur_r);
-        if g.state.window_hwm_valid {
-            match (g.reset_hwm)() {
-                Ok(()) => {
-                    g.state.batch_hwm_valid = true;
-                }
-                Err(e) => {
-                    g.state.batch_hwm_valid = false;
-                    g.state.window_hwm_valid = false;
-                    g.state.reset_error.get_or_insert_with(|| e.to_string());
-                }
+        GLOBAL.without_tracking(|| {
+            let mut g = self.inner.lock().unwrap();
+            let (cur_r, hwm_r) = (g.read_rss_hwm)();
+            g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(cur_r);
+            if g.state.batch_hwm_valid {
+                g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
             }
-        } else {
-            g.state.batch_hwm_valid = false;
-        }
-        cur_r
+            g.state.reset_batch(cur_r);
+            if g.state.window_hwm_valid {
+                match (g.reset_hwm)() {
+                    Ok(()) => {
+                        g.state.batch_hwm_valid = true;
+                    }
+                    Err(e) => {
+                        g.state.batch_hwm_valid = false;
+                        g.state.window_hwm_valid = false;
+                        g.state.reset_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            } else {
+                g.state.batch_hwm_valid = false;
+            }
+            cur_r
+        })
     }
 }
 
@@ -396,13 +430,21 @@ struct RssSampler {
 impl RssSampler {
     fn start(rss: Arc<SharedRss>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
+        let r = Arc::clone(&ready);
         let thread = std::thread::spawn(move || {
-            while !s.load(Ordering::Relaxed) {
-                rss.sample();
-                std::thread::sleep(Duration::from_micros(500));
-            }
+            GLOBAL.without_tracking(|| {
+                r.store(true, Ordering::Release);
+                while !s.load(Ordering::Relaxed) {
+                    rss.sample();
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            });
         });
+        while !ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
         Self { stop, thread }
     }
 
@@ -820,6 +862,35 @@ struct CaptureState {
     snaps: Vec<PubSnapshot>,
 }
 
+impl Drop for CaptureState {
+    fn drop(&mut self) {
+        GLOBAL.without_tracking(|| {
+            let _ = std::mem::take(&mut self.target_object);
+            let _ = self.final_rss_reset_error.take();
+            let _ = std::mem::take(&mut self.snaps);
+        });
+    }
+}
+
+/// Captured observer outputs whose heap buffers were allocated inside `GLOBAL.without_tracking`
+/// and are released inside `GLOBAL.without_tracking` on drop so `GLOBAL.live_bytes()` stays exact.
+struct ObservedCapture {
+    final_peak_heap: Option<isize>,
+    final_peak_rss_kib: Option<u64>,
+    final_rss_window_hwm_backed: bool,
+    final_rss_reset_error: Option<String>,
+    snaps: Vec<PubSnapshot>,
+}
+
+impl Drop for ObservedCapture {
+    fn drop(&mut self) {
+        GLOBAL.without_tracking(|| {
+            let _ = self.final_rss_reset_error.take();
+            let _ = std::mem::take(&mut self.snaps);
+        });
+    }
+}
+
 struct WitnessObserver {
     bundle: String,
     witness_labels: Vec<Vec<u8>>,
@@ -857,21 +928,23 @@ impl WitnessObserver {
     }
 
     fn arm(&self, target_object: &str, stop_on_target_commit: bool, start_heap: isize, start_rss_kib: u64) {
-        let mut g = self.capture.lock().unwrap();
-        g.target_object = target_object.to_owned();
-        g.stop_on_target_commit = stop_on_target_commit;
-        g.last_ran_len = 0;
-        g.final_observed = false;
-        g.final_peak_heap = None;
-        g.final_peak_rss_kib = None;
-        g.final_rss_window_hwm_backed = false;
-        g.final_rss_reset_error = None;
-        g.next_batch_start_heap = start_heap;
-        g.next_batch_start_rss_kib = start_rss_kib;
-        g.snaps.clear();
-        g.capturing = true;
-        self.ignored_while_armed.store(0, Ordering::Relaxed);
-        self.active.store(true, Ordering::Release);
+        GLOBAL.without_tracking(|| {
+            let mut g = self.capture.lock().unwrap();
+            g.target_object = target_object.to_owned();
+            g.stop_on_target_commit = stop_on_target_commit;
+            g.last_ran_len = 0;
+            g.final_observed = false;
+            g.final_peak_heap = None;
+            g.final_peak_rss_kib = None;
+            g.final_rss_window_hwm_backed = false;
+            g.final_rss_reset_error = None;
+            g.next_batch_start_heap = start_heap;
+            g.next_batch_start_rss_kib = start_rss_kib;
+            g.snaps.clear();
+            g.capturing = true;
+            self.ignored_while_armed.store(0, Ordering::Relaxed);
+            self.active.store(true, Ordering::Release);
+        });
     }
 
     fn ignored_while_armed(&self) -> usize {
@@ -886,19 +959,19 @@ impl WitnessObserver {
         self.capture.lock().unwrap().snaps.len()
     }
 
-    fn stop_and_take(
-        &self,
-    ) -> (Option<isize>, Option<u64>, bool, Option<String>, Vec<PubSnapshot>) {
-        self.active.store(false, Ordering::Release);
-        let mut g = self.capture.lock().unwrap();
-        g.capturing = false;
-        (
-            g.final_peak_heap,
-            g.final_peak_rss_kib,
-            g.final_rss_window_hwm_backed,
-            g.final_rss_reset_error.take(),
-            std::mem::take(&mut g.snaps),
-        )
+    fn stop_and_take(&self) -> ObservedCapture {
+        GLOBAL.without_tracking(|| {
+            self.active.store(false, Ordering::Release);
+            let mut g = self.capture.lock().unwrap();
+            g.capturing = false;
+            ObservedCapture {
+                final_peak_heap: g.final_peak_heap,
+                final_peak_rss_kib: g.final_peak_rss_kib,
+                final_rss_window_hwm_backed: g.final_rss_window_hwm_backed,
+                final_rss_reset_error: g.final_rss_reset_error.take(),
+                snaps: std::mem::take(&mut g.snaps),
+            }
+        })
     }
 }
 
@@ -912,91 +985,106 @@ impl std::fmt::Debug for WitnessObserver {
 
 impl PublicationObserver for WitnessObserver {
     fn published(&self, edge: &Edge, state: &ActiveState) {
-        if !self.active.load(Ordering::Acquire) {
-            return;
-        }
-        let mut cap = self.capture.lock().unwrap();
-        if !cap.capturing {
-            return;
-        }
-        // Count ONLY publications of the armed target activation: background version refreshes
-        // (such as `follow_locations -> refresh_versions`) and pre-plan evictions do not advance
-        // `executed.ran` for `target_object`.
-        let Some(ran_len) = edge.bundles.executed_ran_len(&cap.target_object) else {
-            self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        if ran_len <= cap.last_ran_len {
-            self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-
-        // Snapshot allocator high-water marks and RSS BEFORE any observer allocations.
-        let heap = GLOBAL.take_batch_and_reset();
-        let rss_snap = self.rss.take_batch_and_reset();
-
-        let pub_index = ran_len - 1;
-        let total_accounted = edge.bundles.accounted(edge).0;
-
-        let batch_start_heap = cap.next_batch_start_heap;
-        let batch_start_rss = cap.next_batch_start_rss_kib;
-        if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
-            let step_names = edge.bundles.executed().ran.into_iter().nth(pub_index).unwrap_or_default();
-            let trans = match b.versions() {
-                BundleVersion::Parts(p) => p.transition.len(),
-                BundleVersion::Plain(_) => 0,
+        // Keep ALL observer bookkeeping (ignored-refresh checks, `/proc/self/status` reads,
+        // `executed.ran` clones, witness lookup scratch, and `cap.snaps` storage) strictly outside
+        // `GLOBAL`'s measured allocations so neither activation-wide `global_peak_bytes` nor
+        // per-batch `PeakAlloc` metrics are inflated by the observer itself. Concurrent Edge
+        // worker threads remain tracked normally because `without_tracking` is per-thread.
+        GLOBAL.without_tracking(|| {
+            if !self.active.load(Ordering::Acquire) {
+                return;
+            }
+            let mut cap = self.capture.lock().unwrap();
+            if !cap.capturing {
+                return;
+            }
+            // Count ONLY publications of the armed target activation: background version refreshes
+            // (such as `follow_locations -> refresh_versions`) and pre-plan evictions do not advance
+            // `executed.ran` for `target_object`.
+            let Some(ran_len) = edge.bundles.executed_ran_len(&cap.target_object) else {
+                self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+                return;
             };
-            let labels: Vec<&[u8]> = self.witness_labels.iter().map(Vec::as_slice).collect();
-            let ctx = picket_rules::QueryCtx {
-                qtype: 1,
-                ..Default::default()
-            };
-            let out = match state.bundles.pages.as_deref() {
-                Some(reader) => b.lookup_labels_full(&labels, &ctx, reader),
-                None => b.lookup_labels(&labels, &ctx),
-            };
-            let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
-            cap.snaps.push(PubSnapshot {
-                pub_index,
-                step_names,
-                total_accounted_bytes: total_accounted,
-                target_bundle_memory_usage: b.memory_usage(),
-                layer_bytes: b.layer_bytes(),
-                transition_heads: trans,
-                witness_blocked: Some(blocked),
-                batch_start_heap_bytes: batch_start_heap,
-                pub_heap_bytes: heap.end_bytes,
-                batch_min_heap_bytes: heap.min_bytes,
-                batch_peak_heap_bytes: heap.peak_bytes,
-                batch_max_rise_heap_bytes: heap.max_rise_bytes,
-                batch_start_rss_kib: batch_start_rss,
-                pub_rss_kib: rss_snap.end_rss_kib,
-                batch_min_rss_kib: rss_snap.sampled_min_rss_kib,
-                batch_peak_rss_kib: rss_snap.peak_rss_kib,
-                batch_max_rise_rss_observed_kib: rss_snap.max_rise_rss_observed_kib,
-                batch_rss_hwm_backed: rss_snap.batch_hwm_backed,
-            });
-        }
-        cap.last_ran_len = ran_len;
+            if ran_len <= cap.last_ran_len {
+                self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
 
-        let is_final = cap.stop_on_target_commit
-            && state.object_id.as_deref() == Some(cap.target_object.as_str());
-        if is_final {
-            cap.final_peak_heap = Some(heap.global_peak_bytes);
-            cap.final_peak_rss_kib = Some(rss_snap.global_peak_rss_kib);
-            cap.final_rss_window_hwm_backed = rss_snap.window_hwm_backed;
-            cap.final_rss_reset_error = rss_snap.reset_error;
-            cap.final_observed = true;
-            cap.capturing = false;
-            self.active.store(false, Ordering::Release);
-        } else {
-            // Sampling RSS and dropping temporary observation data can change the allocator counters.
-            drop(rss_snap);
-            cap.next_batch_start_rss_kib = self.rss.reset_batch();
-            cap.next_batch_start_heap = GLOBAL.reset_batch();
-        }
-        drop(cap);
-        self.notify.notify_waiters();
+            // Atomically close batch `k` and open batch `k + 1` at `heap.end_bytes` BEFORE any
+            // observer work. Because this callback runs inside `GLOBAL.without_tracking`, all
+            // observer allocations/drops below have zero effect on `GLOBAL`, so no second
+            // `GLOBAL.reset_batch()` is needed and concurrent Edge threads have zero blind window.
+            let heap = GLOBAL.take_batch_and_reset();
+            let rss_snap = self.rss.take_batch_and_reset();
+
+            let pub_index = ran_len - 1;
+            let total_accounted = edge.bundles.accounted(edge).0;
+
+            let batch_start_heap = cap.next_batch_start_heap;
+            let batch_start_rss = cap.next_batch_start_rss_kib;
+            if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
+                let step_names = edge
+                    .bundles
+                    .executed()
+                    .ran
+                    .into_iter()
+                    .nth(pub_index)
+                    .unwrap_or_default();
+                let trans = match b.versions() {
+                    BundleVersion::Parts(p) => p.transition.len(),
+                    BundleVersion::Plain(_) => 0,
+                };
+                let labels: Vec<&[u8]> = self.witness_labels.iter().map(Vec::as_slice).collect();
+                let ctx = picket_rules::QueryCtx {
+                    qtype: 1,
+                    ..Default::default()
+                };
+                let out = match state.bundles.pages.as_deref() {
+                    Some(reader) => b.lookup_labels_full(&labels, &ctx, reader),
+                    None => b.lookup_labels(&labels, &ctx),
+                };
+                let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
+                cap.snaps.push(PubSnapshot {
+                    pub_index,
+                    step_names,
+                    total_accounted_bytes: total_accounted,
+                    target_bundle_memory_usage: b.memory_usage(),
+                    layer_bytes: b.layer_bytes(),
+                    transition_heads: trans,
+                    witness_blocked: Some(blocked),
+                    batch_start_heap_bytes: batch_start_heap,
+                    pub_heap_bytes: heap.end_bytes,
+                    batch_min_heap_bytes: heap.min_bytes,
+                    batch_peak_heap_bytes: heap.peak_bytes,
+                    batch_max_rise_heap_bytes: heap.max_rise_bytes,
+                    batch_start_rss_kib: batch_start_rss,
+                    pub_rss_kib: rss_snap.end_rss_kib,
+                    batch_min_rss_kib: rss_snap.sampled_min_rss_kib,
+                    batch_peak_rss_kib: rss_snap.peak_rss_kib,
+                    batch_max_rise_rss_observed_kib: rss_snap.max_rise_rss_observed_kib,
+                    batch_rss_hwm_backed: rss_snap.batch_hwm_backed,
+                });
+            }
+            cap.last_ran_len = ran_len;
+
+            let is_final = cap.stop_on_target_commit
+                && state.object_id.as_deref() == Some(cap.target_object.as_str());
+            if is_final {
+                cap.final_peak_heap = Some(heap.global_peak_bytes);
+                cap.final_peak_rss_kib = Some(rss_snap.global_peak_rss_kib);
+                cap.final_rss_window_hwm_backed = rss_snap.window_hwm_backed;
+                cap.final_rss_reset_error = rss_snap.reset_error.clone();
+                cap.final_observed = true;
+                cap.capturing = false;
+                self.active.store(false, Ordering::Release);
+            } else {
+                drop(rss_snap);
+                cap.next_batch_start_rss_kib = self.rss.reset_batch();
+                cap.next_batch_start_heap = heap.end_bytes;
+            }
+            drop(cap);
+            self.notify.notify_waiters();
+        });
     }
 }
 
@@ -1207,12 +1295,14 @@ async fn verify_layers_batches_and_reserve() {
 
         // Hold config fetches across `set_config` -> observer arming so the edge cannot start
         // activating `o2` before `WitnessObserver` and `GLOBAL`/`rss` are armed for `o2`.
+        // Spawn `RssSampler` BEFORE `GLOBAL.start_window()` so thread-spawn allocations stay
+        // outside the measured window; its background `/proc` sampling runs in `without_tracking`.
         let config_gate = core.step_config_fetches();
         let o2 = core.set_config(&make_cfg(&id2));
-        let start_heap = GLOBAL.start_window();
         let start_rss = rss.start_window();
-        observer.arm(&o2, true, start_heap, start_rss);
         let sampler = RssSampler::start(Arc::clone(&rss));
+        let start_heap = GLOBAL.start_window();
+        observer.arm(&o2, true, start_heap, start_rss);
         core.resume_config_fetches();
         drop(config_gate);
         core.changed(&o2);
@@ -1232,13 +1322,12 @@ async fn verify_layers_batches_and_reserve() {
         );
 
         sampler.finish();
-        let (
-            final_peak_heap,
-            final_peak_rss,
-            final_rss_window_hwm_backed,
-            final_rss_reset_error,
-            captured,
-        ) = observer.stop_and_take();
+        let obs_capture = observer.stop_and_take();
+        let final_peak_heap = obs_capture.final_peak_heap;
+        let final_peak_rss = obs_capture.final_peak_rss_kib;
+        let final_rss_window_hwm_backed = obs_capture.final_rss_window_hwm_backed;
+        let final_rss_reset_error = obs_capture.final_rss_reset_error.clone();
+        let captured = &obs_capture.snaps;
         let peak_heap = final_peak_heap
             .unwrap_or_else(|| panic!("{case_name}: final callback did not record peak_heap"));
         let peak_rss = final_peak_rss
@@ -1774,8 +1863,8 @@ async fn verify_revert_publications() {
 
                 let config_gate = core.step_config_fetches();
                 let o2 = core.set_config(&make_cfg(&id2));
-                let start_heap = GLOBAL.start_window();
                 let start_rss = rss.start_window();
+                let start_heap = GLOBAL.start_window();
                 observer.arm(&o2, false, start_heap, start_rss);
                 core.resume_config_fetches();
                 drop(config_gate);
@@ -1802,7 +1891,8 @@ async fn verify_revert_publications() {
                     running.edge.convergence.load(),
                     running.edge.bundles.counts()
                 );
-                let (_, _, _, _, revert_captured) = observer.stop_and_take();
+                let revert_obs = observer.stop_and_take();
+                let revert_captured = &revert_obs.snaps;
 
                 let (plan_object_id, runtime_plan) = running
                     .edge
@@ -2096,10 +2186,10 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
 
     let config_gate = core.step_config_fetches();
     let o2 = core.set_config(&make_cfg(&id2));
-    let start_heap = GLOBAL.start_window();
     let start_rss = rss.start_window();
-    observer.arm(&o2, true, start_heap, start_rss);
     let sampler = RssSampler::start(Arc::clone(&rss));
+    let start_heap = GLOBAL.start_window();
+    observer.arm(&o2, true, start_heap, start_rss);
     // Directly invoke `follow_locations` (which calls `refresh_versions` -> `store_active` ->
     // `observer.published`) while armed BEFORE `o2` begins: reproduces the #88 background refresh!
     running.edge.bundles.follow_locations(&running.edge).await;
@@ -2127,9 +2217,14 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
     // final callback and post-activation refreshes are not counted.
     running.edge.bundles.follow_locations(&running.edge).await;
     sampler.finish();
-    let (peak_heap, peak_rss, _, _, captured) = observer.stop_and_take();
-    let peak_heap = peak_heap.expect("final callback must record peak_heap");
-    let peak_rss = peak_rss.expect("final callback must record peak_rss");
+    let reg_obs = observer.stop_and_take();
+    let peak_heap = reg_obs
+        .final_peak_heap
+        .expect("final callback must record peak_heap");
+    let peak_rss = reg_obs
+        .final_peak_rss_kib
+        .expect("final callback must record peak_rss");
+    let captured = &reg_obs.snaps;
     assert!(peak_heap >= start_heap);
     assert!(peak_rss >= start_rss);
 
@@ -2426,8 +2521,8 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(rss_observed_relation(101, 100), "observed_above_reserve");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
+#[test]
+fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
     use std::io;
     use std::sync::atomic::AtomicUsize;
 
@@ -2474,89 +2569,107 @@ async fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         1,
     );
 
-    let up = FakeUpstream::plain(|m, _| {
-        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
-    })
-    .await;
-    let core = support::MockCore::start().await;
-    let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("edge.json");
-    let data = tmp.path().join("data");
-    let run = tmp.path().join("run");
-    support::write_edge_json(&config, Some(&core), json!({}));
-
-    let aid1 = publish(&core, &a1.head, &a1.blobs);
-    let aid2 = publish(&core, &ah2, &ablobs2);
-    let bid1 = publish(&core, &b1.head, &b1.blobs);
-    let bid2 = publish(&core, &bh2, &bblobs2);
-    let make_cfg = |a_head: &str, b_head: &str| {
-        let mut bundles = serde_json::Map::new();
-        bundles.insert(long_a.clone(), json!(a_head));
-        bundles.insert(long_b.clone(), json!(b_head));
-        json!({
-            "edge": {"id": "e-01", "name": "cb-boundary", "platform": "debian"},
-            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
-            "default_profile": "default",
-            "profiles": {"default": {"upstream_group": "g", "block": [long_a, long_b], "block_response": {"type": "nxdomain", "ttl": 10}}},
-            "upstreams": {"up1": plain_upstream(&up, "udp")},
-            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
-            "bundles": Value::Object(bundles),
-            "logging": {"spool_after_s": 1},
-            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+    // Run live `picket-edge` convergence on a dedicated Tokio runtime, then shut down the
+    // runtime completely so ZERO background worker/timer/I/O threads exist during the exact
+    // 0-byte quiet and 64 KiB retained observer/sampler phases below.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (_tmp, edge, active, o2) = rt.block_on(async {
+        let up = FakeUpstream::plain(|m, _| {
+            Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
         })
-    };
+        .await;
+        let core = support::MockCore::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("edge.json");
+        let data = tmp.path().join("data");
+        let run = tmp.path().join("run");
+        support::write_edge_json(&config, Some(&core), json!({}));
 
-    let mut t = Tuning {
-        platform: Some(picket_edge::paths::HostPlatform::Debian),
-        clock: Some(picket_edge::clock::Clock::fixed(true)),
-        update_result: Some(data.join("no-update-result.json")),
-        service: Some(false),
-        firmware_file: data.join("no-such-version-file"),
-        ..Default::default()
-    };
-    t.bundles.step_by_step = true;
-    t.firewall.socket = run.join("no-helper.sock");
+        let aid1 = publish(&core, &a1.head, &a1.blobs);
+        let aid2 = publish(&core, &ah2, &ablobs2);
+        let bid1 = publish(&core, &b1.head, &b1.blobs);
+        let bid2 = publish(&core, &bh2, &bblobs2);
+        let make_cfg = |a_head: &str, b_head: &str| {
+            let mut bundles = serde_json::Map::new();
+            bundles.insert(long_a.clone(), json!(a_head));
+            bundles.insert(long_b.clone(), json!(b_head));
+            json!({
+                "edge": {"id": "e-01", "name": "cb-boundary", "platform": "debian"},
+                "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+                "default_profile": "default",
+                "profiles": {"default": {"upstream_group": "g", "block": [long_a, long_b], "block_response": {"type": "nxdomain", "ttl": 10}}},
+                "upstreams": {"up1": plain_upstream(&up, "udp")},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "bundles": Value::Object(bundles),
+                "logging": {"spool_after_s": 1},
+                "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+            })
+        };
 
-    let o1 = core.set_config(&make_cfg(&aid1, &bid1));
-    let running = service::start(
-        Options {
-            config: Some(config),
-            data_dir: Some(data),
-            runtime_dir: run,
-        },
-        t,
-        |_| {},
-    )
-    .await
-    .unwrap();
+        let mut t = Tuning {
+            platform: Some(picket_edge::paths::HostPlatform::Debian),
+            clock: Some(picket_edge::clock::Clock::fixed(true)),
+            update_result: Some(data.join("no-update-result.json")),
+            service: Some(false),
+            firmware_file: data.join("no-such-version-file"),
+            ..Default::default()
+        };
+        t.bundles.step_by_step = true;
+        t.firewall.socket = run.join("no-helper.sock");
 
-    assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o1.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
-        "v1 did not load; conv={:?}",
-        running.edge.convergence.load()
-    );
+        let o1 = core.set_config(&make_cfg(&aid1, &bid1));
+        let running = service::start(
+            Options {
+                config: Some(config),
+                data_dir: Some(data),
+                runtime_dir: run,
+            },
+            t,
+            |_| {},
+        )
+        .await
+        .unwrap();
 
-    let o2 = core.set_config(&make_cfg(&aid2, &bid2));
-    core.changed(&o2);
-    assert!(
-        support::wait_until(T, || {
-            let a = running.edge.active();
-            a.object_id.as_deref() == Some(o2.as_str())
-                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
-        })
-        .await,
-        "v2 did not converge; conv={:?}",
-        running.edge.convergence.load()
-    );
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o1.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+            })
+            .await,
+            "v1 did not load; conv={:?}",
+            running.edge.convergence.load()
+        );
+
+        let o2 = core.set_config(&make_cfg(&aid2, &bid2));
+        core.changed(&o2);
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o2.as_str())
+                    && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+            })
+            .await,
+            "v2 did not converge; conv={:?}",
+            running.edge.convergence.load()
+        );
+
+        let edge = Arc::clone(&running.edge);
+        let active = edge.active();
+        running.shutdown().await;
+        drop(core);
+        drop(up);
+        (tmp, edge, active, o2)
+    });
+    rt.shutdown_timeout(Duration::from_secs(5));
 
     let ran_heap_bytes = {
         let before = GLOBAL.live_bytes();
-        let ran = running.edge.bundles.executed().ran;
+        let ran = edge.bundles.executed().ran;
         let delta = GLOBAL.live_bytes() - before;
         eprintln!(
             "callback boundary test: executed.ran len={} heap_bytes={delta}",
@@ -2575,74 +2688,94 @@ async fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         "expected executed.ran heap footprint >= 56 KiB to exercise boundary release, got {ran_heap_bytes} B"
     );
 
-    let active = running.edge.active();
     let witness_labels = vec![
         b"cb-a-allow-v2".to_vec(),
         b"plan153".to_vec(),
         b"example".to_vec(),
     ];
 
-    // --- Part A: `executed.ran` (~62+ KiB) must drop strictly BEFORE `GLOBAL.reset_batch()` ---
-    // Previously, keeping `let ran = edge.bundles.executed().ran;` live across `GLOBAL.reset_batch()`
-    // dropped ~62 KiB on callback return and masked a subsequent 64 KiB retained allocation down to ~2 KiB.
+    // --- Part A: `executed.ran` (~68 KiB) must NOT perturb batch OR activation-wide `global_peak` ---
     let rss_clean = Arc::new(SharedRss::with_io(
         Box::new(|| (10_000, 10_000)),
         Box::new(|| Ok(())),
     ));
     let obs_a = WitnessObserver::new(long_a.clone(), witness_labels.clone(), Arc::clone(&rss_clean));
-    let start_h_a = GLOBAL.start_window();
+    let live_before_a = GLOBAL.live_bytes();
     let start_r_a = rss_clean.start_window();
+    let start_h_a = GLOBAL.start_window();
     obs_a.arm(&o2, false, start_h_a, start_r_a);
-    obs_a.published(&running.edge, &active);
+    obs_a.published(&edge, &active);
 
     let retained_a = vec![0x5Au8; 64 * 1024];
     std::hint::black_box(&retained_a);
     obs_a.capture.lock().unwrap().last_ran_len = 0;
-    obs_a.published(&running.edge, &active);
-    let (_, _, _, _, snaps_a) = obs_a.stop_and_take();
+    obs_a.published(&edge, &active);
+    let global_peak_a = GLOBAL.global_peak_bytes();
+    let obs_a_cap = obs_a.stop_and_take();
     drop(retained_a);
 
-    assert_eq!(snaps_a.len(), 2);
-    let delta_a = snaps_a[1].batch_peak_heap_bytes - snaps_a[1].batch_start_heap_bytes;
-    let trough_a = snaps_a[1].batch_start_heap_bytes - snaps_a[1].batch_min_heap_bytes;
+    assert_eq!(obs_a_cap.snaps.len(), 2);
+    let delta_a = obs_a_cap.snaps[1].batch_peak_heap_bytes - obs_a_cap.snaps[1].batch_start_heap_bytes;
+    let trough_a = obs_a_cap.snaps[1].batch_start_heap_bytes - obs_a_cap.snaps[1].batch_min_heap_bytes;
+    let act_delta_a = global_peak_a - start_h_a;
     eprintln!(
-        "callback boundary Part A (executed.ran): delta_a={delta_a} B trough_a={trough_a} B max_rise={}",
-        snaps_a[1].batch_max_rise_heap_bytes
+        "callback boundary Part A (executed.ran): delta_a={delta_a} B trough_a={trough_a} B max_rise={} act_delta_a={act_delta_a} B",
+        obs_a_cap.snaps[1].batch_max_rise_heap_bytes
     );
-    assert!(
-        delta_a >= 64 * 1024,
-        "batch 1 missed retained 64 KiB increase (got {delta_a} B; ran_heap_bytes={ran_heap_bytes} B): {:?}",
-        snaps_a[1]
+    assert_eq!(
+        delta_a,
+        64 * 1024,
+        "batch 1 must report exact 64 KiB retained increase (ran_heap_bytes={ran_heap_bytes} B): {:?}",
+        obs_a_cap.snaps[1]
     );
-    assert!(
-        trough_a < 8 * 1024,
-        "observer executed.ran temporary dropped after GLOBAL.reset_batch() (trough={trough_a} B): {:?}",
-        snaps_a[1]
+    assert_eq!(
+        trough_a, 0,
+        "observer executed.ran temporary must not drop into batch 1: {:?}",
+        obs_a_cap.snaps[1]
     );
-    assert!(
-        snaps_a[1].batch_max_rise_heap_bytes >= 64 * 1024,
-        "batch 1 causal rise missed retained 64 KiB increase: {:?}",
-        snaps_a[1]
+    assert_eq!(
+        obs_a_cap.snaps[1].batch_max_rise_heap_bytes,
+        64 * 1024,
+        "batch 1 causal rise must equal exact 64 KiB: {:?}",
+        obs_a_cap.snaps[1]
+    );
+    assert_eq!(
+        act_delta_a,
+        64 * 1024,
+        "activation-wide global_peak must NOT be inflated by executed.ran (~68 KiB) or cap.snaps (got {act_delta_a} B)"
+    );
+    drop(obs_a_cap);
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before_a,
+        "ObservedCapture drop must leave GLOBAL.live_bytes() balanced"
     );
 
-    // --- Part B: `drop(rss_snap)` (62 KiB error string) AND `self.rss.reset_batch()` (62 KiB temp
-    //     read buffer) must both finish strictly BEFORE `GLOBAL.reset_batch()` ---
+    // --- Part B & C: Live 500 us `/proc/self/status` `RssSampler` (~2 KiB per read) + 62 KiB
+    //     `rss_snap` + 62 KiB `read_rss_hwm` scratch + 68 KiB `executed.ran` + ignored background
+    //     refresh MUST leave BOTH quiet-batch AND activation-wide `global_peak_bytes` at 0 B,
+    //     and report an exact 64 KiB increase when 64 KiB is retained! ---
     let reset_calls = Arc::new(AtomicUsize::new(0));
     let reset_calls_cb = Arc::clone(&reset_calls);
+    let proc_reads = Arc::new(AtomicUsize::new(0));
+    let proc_reads_cb = Arc::clone(&proc_reads);
     let rss_heavy = Arc::new(SharedRss::with_io(
-        Box::new(|| {
-            // Simulates a heap allocation made and dropped during `/proc/self/status` reads inside
-            // `self.rss.reset_batch()`.
+        Box::new(move || {
+            proc_reads_cb.fetch_add(1, Ordering::Relaxed);
+            // Perform a REAL `/proc/self/status` read (~2 KiB String) PLUS a 62 KiB callback scratch
+            // buffer so both normal `/proc` sampling and large callback scratch are exercised.
+            let (cur, hwm) = proc_rss_and_hwm_kib();
             let scratch = vec![0x11u8; 62 * 1024];
             std::hint::black_box(&scratch);
             drop(scratch);
-            (10_000, 10_000)
+            (cur, hwm)
         }),
         Box::new(move || {
             let n = reset_calls_cb.fetch_add(1, Ordering::Relaxed);
-            if n == 1 {
-                // Fails on `start_window()`, storing a 62 KiB `reset_error` String cloned into
-                // every `rss_snap` returned by `take_batch_and_reset()`.
+            if n == 1 || n == 3 {
+                // n == 1 fails on Phase 1 `start_window()`, n == 3 fails on Phase 2 batch 0
+                // `take_batch_and_reset()`, exercising both pre-existing and mid-window 62 KiB
+                // `reset_error` Strings cloned into `rss_snap`.
                 Err(io::Error::other("e".repeat(62 * 1024)))
             } else {
                 Ok(())
@@ -2650,64 +2783,145 @@ async fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
         }),
     ));
     let obs_b = WitnessObserver::new(long_a, witness_labels, Arc::clone(&rss_heavy));
-    let start_h_b = GLOBAL.start_window();
+
+    // Phase 1: Completely quiet activation with live 500 us RssSampler + ignored refresh +
+    // intermediate publication + final target commit publication.
+    let live_before_quiet = GLOBAL.live_bytes();
+    proc_reads.store(0, Ordering::Relaxed);
+    let start_r_q = rss_heavy.start_window();
+    let sampler_q = RssSampler::start(Arc::clone(&rss_heavy));
+    let start_h_q = GLOBAL.start_window();
+    obs_b.arm(&o2, false, start_h_q, start_r_q);
+
+    // Let live 500 us `/proc` sampler run concurrently during quiet batch 0.
+    std::thread::sleep(Duration::from_millis(25));
+    // Intermediate publication (exercises 68 KiB `executed.ran`, 62 KiB `rss_snap`, 62 KiB
+    // `reset_batch`, and `cap.snaps.push` inside the activation window).
+    obs_b.published(&edge, &active);
+
+    // Fire an ignored background refresh (`ran_len <= last_ran_len`) during quiet batch 1.
+    obs_b.published(&edge, &active);
+    assert_eq!(obs_b.ignored_while_armed(), 1);
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Final commit publication (captures `final_peak_heap = global_peak_bytes` and stops).
+    {
+        let mut g = obs_b.capture.lock().unwrap();
+        g.stop_on_target_commit = true;
+        g.last_ran_len = 0;
+    }
+    obs_b.published(&edge, &active);
+    assert!(obs_b.final_observed());
+    sampler_q.finish();
+    let quiet_proc_reads = proc_reads.load(Ordering::Relaxed);
+    let quiet_cap = obs_b.stop_and_take();
+
+    assert!(
+        quiet_proc_reads >= 10,
+        "expected >= 10 live /proc RssSampler reads during quiet activation, got {quiet_proc_reads}"
+    );
+    assert_eq!(quiet_cap.snaps.len(), 2);
+    let quiet_act_delta = quiet_cap.final_peak_heap.unwrap() - start_h_q;
+    let quiet_b0_delta = quiet_cap.snaps[0].batch_peak_heap_bytes - quiet_cap.snaps[0].batch_start_heap_bytes;
+    let quiet_b1_delta = quiet_cap.snaps[1].batch_peak_heap_bytes - quiet_cap.snaps[1].batch_start_heap_bytes;
+    let quiet_b1_trough = quiet_cap.snaps[1].batch_start_heap_bytes - quiet_cap.snaps[1].batch_min_heap_bytes;
+    eprintln!(
+        "callback boundary quiet phase (proc_reads={quiet_proc_reads}): act_delta={quiet_act_delta} B b0_delta={quiet_b0_delta} B b1_delta={quiet_b1_delta} B b1_trough={quiet_b1_trough} B b1_rise={}",
+        quiet_cap.snaps[1].batch_max_rise_heap_bytes
+    );
+    assert_eq!(
+        quiet_act_delta, 0,
+        "observer + live /proc sampler inflated activation-wide global_peak on quiet run by {quiet_act_delta} B"
+    );
+    assert_eq!(
+        quiet_b0_delta, 0,
+        "live /proc sampler inflated quiet batch 0 by {quiet_b0_delta} B: {:?}",
+        quiet_cap.snaps[0]
+    );
+    assert_eq!(
+        quiet_b1_delta, 0,
+        "observer + live /proc sampler inflated quiet batch 1 by {quiet_b1_delta} B: {:?}",
+        quiet_cap.snaps[1]
+    );
+    assert_eq!(
+        quiet_b1_trough, 0,
+        "observer temporaries dropped after boundary into quiet batch 1 (trough={quiet_b1_trough} B): {:?}",
+        quiet_cap.snaps[1]
+    );
+    assert_eq!(quiet_cap.snaps[1].batch_max_rise_heap_bytes, 0);
+    drop(quiet_cap);
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before_quiet,
+        "dropping quiet ObservedCapture must leave GLOBAL.live_bytes() exact"
+    );
+
+    // Phase 2: Real retained 64 KiB allocation under the exact same live 500 us `/proc` sampler
+    // + 68 KiB `executed.ran` + 62 KiB `rss_snap` + 62 KiB `reset_batch` scratch.
+    proc_reads.store(0, Ordering::Relaxed);
     let start_r_b = rss_heavy.start_window();
+    let sampler_b = RssSampler::start(Arc::clone(&rss_heavy));
+    let start_h_b = GLOBAL.start_window();
     obs_b.arm(&o2, false, start_h_b, start_r_b);
 
-    // Batch 0 -> arms batch 1 (quiet: zero allocations between batch 0 and batch 1).
-    obs_b.published(&running.edge, &active);
-    obs_b.capture.lock().unwrap().last_ran_len = 0;
-    obs_b.published(&running.edge, &active);
-
-    // Batch 1 -> arms batch 2 (retains 64 KiB between batch 1 and batch 2).
+    obs_b.published(&edge, &active);
     let retained_b = vec![0xA5u8; 64 * 1024];
     std::hint::black_box(&retained_b);
-    obs_b.capture.lock().unwrap().last_ran_len = 0;
-    obs_b.published(&running.edge, &active);
-
-    let (_, _, _, _, snaps_b) = obs_b.stop_and_take();
+    std::thread::sleep(Duration::from_millis(25));
+    {
+        let mut g = obs_b.capture.lock().unwrap();
+        g.stop_on_target_commit = true;
+        g.last_ran_len = 0;
+    }
+    obs_b.published(&edge, &active);
+    assert!(obs_b.final_observed());
+    sampler_b.finish();
+    let retained_proc_reads = proc_reads.load(Ordering::Relaxed);
+    let retained_cap = obs_b.stop_and_take();
     drop(retained_b);
-    drop(active);
 
-    assert_eq!(snaps_b.len(), 3);
-    // Quiet batch 1 must NOT see a fake +62 KiB spike from `self.rss.reset_batch()` or a fake
-    // -62 KiB trough from `drop(rss_snap)` / `executed.ran`.
-    let quiet_spike_b = snaps_b[1].batch_peak_heap_bytes - snaps_b[1].batch_start_heap_bytes;
-    let quiet_trough_b = snaps_b[1].batch_start_heap_bytes - snaps_b[1].batch_min_heap_bytes;
-    let delta_b = snaps_b[2].batch_peak_heap_bytes - snaps_b[2].batch_start_heap_bytes;
-    let trough_b = snaps_b[2].batch_start_heap_bytes - snaps_b[2].batch_min_heap_bytes;
+    assert!(
+        retained_proc_reads >= 10,
+        "expected >= 10 live /proc RssSampler reads during retained phase, got {retained_proc_reads}"
+    );
+    assert_eq!(retained_cap.snaps.len(), 2);
+    let act_delta_b = retained_cap.final_peak_heap.unwrap() - start_h_b;
+    let delta_b = retained_cap.snaps[1].batch_peak_heap_bytes - retained_cap.snaps[1].batch_start_heap_bytes;
+    let trough_b = retained_cap.snaps[1].batch_start_heap_bytes - retained_cap.snaps[1].batch_min_heap_bytes;
     eprintln!(
-        "callback boundary Part B (rss_snap+reset_batch): quiet_spike={quiet_spike_b} B quiet_trough={quiet_trough_b} B delta_b={delta_b} B trough_b={trough_b} B"
+        "callback boundary retained phase (proc_reads={retained_proc_reads}): act_delta={act_delta_b} B delta_b={delta_b} B trough_b={trough_b} B rise_b={}",
+        retained_cap.snaps[1].batch_max_rise_heap_bytes
     );
-    assert!(
-        quiet_spike_b < 8 * 1024,
-        "self.rss.reset_batch() leaked a fake spike ({quiet_spike_b} B) into quiet batch 1: {:?}",
-        snaps_b[1]
+    assert_eq!(
+        act_delta_b,
+        64 * 1024,
+        "activation-wide peak must equal exact 64 KiB retained allocation (got {act_delta_b} B)"
     );
-    assert!(
-        quiet_trough_b < 8 * 1024,
-        "observer temporaries dropped after GLOBAL.reset_batch() (trough={quiet_trough_b} B): {:?}",
-        snaps_b[1]
+    assert_eq!(
+        delta_b,
+        64 * 1024,
+        "batch 1 must report exact 64 KiB retained increase (got {delta_b} B): {:?}",
+        retained_cap.snaps[1]
     );
-
-    // Retained-64 KiB batch 2 must report the full >= 64 KiB increase, NOT ~2 KiB.
-    assert!(
-        delta_b >= 64 * 1024,
-        "batch 2 missed retained 64 KiB increase (got {delta_b} B): {:?}",
-        snaps_b[2]
+    assert_eq!(
+        trough_b, 0,
+        "batch 1 had unexpected post-reset trough ({trough_b} B): {:?}",
+        retained_cap.snaps[1]
     );
-    assert!(
-        trough_b < 8 * 1024,
-        "batch 2 had unexpected post-reset trough ({trough_b} B): {:?}",
-        snaps_b[2]
+    assert_eq!(
+        retained_cap.snaps[1].batch_max_rise_heap_bytes,
+        64 * 1024,
+        "batch 1 causal rise must equal exact 64 KiB: {:?}",
+        retained_cap.snaps[1]
     );
-    assert!(
-        snaps_b[2].batch_max_rise_heap_bytes >= 64 * 1024,
-        "batch 2 causal rise missed retained 64 KiB increase: {:?}",
-        snaps_b[2]
+    drop(retained_cap);
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before_quiet,
+        "dropping retained ObservedCapture must leave GLOBAL.live_bytes() exact"
     );
-
-    running.shutdown().await;
+    drop(active);
+    drop(edge);
 }
 
 #[test]

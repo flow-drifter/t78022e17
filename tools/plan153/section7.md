@@ -442,9 +442,14 @@ predate these fixes):
   `tools/plan153/proc-cpu`), capturing exact Rust-owned live heap bytes, whole-window high-water
   mark, and causal per-batch `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation
   (out-of-place system `realloc` copies remain allocator-internal and are observed via OS RSS).
-  Inside `WitnessObserver::published`, temporary observer allocations (`executed.ran`, `rss_snap`,
-  and `self.rss.reset_batch()`) are released strictly **before** `GLOBAL.reset_batch()` starts the
-  next batch so post-callback drops cannot mask a retained heap increase in the following batch.
+  Inside `WitnessObserver::published` and `SharedRss` (including the 500 µs background `RssSampler`
+  thread and `ObservedCapture` cleanup), all observer and `/proc` sampling bookkeeping runs inside
+  per-thread `PeakAlloc::without_tracking` scopes (const-initialized TLS, panic-safe, leaving
+  concurrent edge worker threads tracked normally), and `RssSampler` starts before
+  `GLOBAL.start_window()`. Consequently, neither callback scratch (`executed.ran`, `rss_snap`,
+  `cap.snaps`) nor background `/proc/self/status` reads inflate activation-wide `global_peak_bytes`
+  or quiet-batch exact reserve checks, and `GLOBAL.take_batch_and_reset()` transitions batches
+  atomically with no inter-batch blind window.
   For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
   calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
   causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
@@ -478,7 +483,10 @@ predate these fixes):
 - **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`) and strict publication gate.**
   `run_unifi_arm.sh` is at parity with `run_campaign.sh`: validates `aarch64` architecture,
   `PLAN153_REPEATS`, and a readable physical `/sys/block/<block_dev>/stat` counter up front before
-  claiming the work lock or output directory; verifies and runs all four binaries (adding
+  claiming the work lock, and verifies workload-filesystem -> physical block-device lineage
+  (`verify_campaign.py check-storage`, confirming the work directory sits on a real block
+  filesystem backed by `/dev/<block_dev>` as a whole disk, partition, or stacked device rather than
+  `tmpfs` or an unrelated disk) before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
   `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture and `PLAN153_REPEATS` up
@@ -489,14 +497,18 @@ predate these fixes):
   `--schema current` mode after every step and across the whole staging directory before publishing
   `machine.txt`. The `--schema current` gate (kept separate from explicit `--schema legacy-archive`
   used only for historical `2026-12-05` runs) parses JSON strictly, rejects `libtest`
-  zero-match/wrong-test/ignored outputs, checks full stream-to-summary equivalence (`LIVE_ROW` vs
-  `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs `OVERRIDES_REVERT_SUMMARY.cases`), enforces
-  every producer/consumer field (`window_p99_us`, per-repeat sample arrays, per-variant budgets and
-  paired companion counts, `clock_getcpuclockid`, runtime `ObjectPlan` provenance, non-`null` exact
-  live-heap verdicts and `null` sampled RSS verdicts), validates runner architecture across
-  `machine.txt` and every artifact (requiring `arm_cold_probe.json` on `aarch64` and rejecting it
-  on `x86_64`), and requires matching physical `block_dev` and positive `block_dev_host_write_bytes`
-  counters on every active write window of `compaction_ssd_x86.json` for `unifi-arm64`.
+  zero-match/wrong-test/ignored outputs, enforces strict JSON-type-aware stream-to-summary
+  equivalence (`LIVE_ROW` vs `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs
+  `OVERRIDES_REVERT_SUMMARY.cases`, rejecting `false` vs numeric `0`), enforces every
+  producer/consumer field (`window_p99_us`, non-empty `planned_batches` entries and plan aggregates,
+  per-repeat sample arrays, per-variant budgets and paired companion counts, `clock_getcpuclockid`,
+  runtime `ObjectPlan` provenance, recomputed per-batch and joining-batch exact live-heap reserve
+  verdicts, and `null` sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt`
+  and all four live-edge logs, validates runner architecture across `machine.txt` and every
+  artifact (requiring `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and
+  requires matching physical `block_dev`, verified storage lineage, and sector-aligned positive
+  `block_dev_host_write_bytes` counters (`% 512 == 0` and `% storage_logical_block_size == 0`) on
+  every active write window of `compaction_ssd_x86.json` for `unifi-arm64`.
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those

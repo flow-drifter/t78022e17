@@ -25,10 +25,25 @@
 //! `unsafe_code = "forbid"`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+std::thread_local! {
+    /// Per-thread nesting depth for [`PeakAlloc::without_tracking`].
+    ///
+    /// Constant-initialized TLS (`const { Cell::new(0) }`) uses direct ELF TLS with no heap
+    /// allocation or destructor registration, so it is safe to query inside `GlobalAlloc` hooks.
+    static TRACKING_SUPPRESSED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn is_tracking_suppressed() -> bool {
+    TRACKING_SUPPRESSED
+        .try_with(|depth| depth.get() > 0)
+        .unwrap_or(false)
+}
 
 /// Snapshot of live heap extremes observed in a single batch epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +304,31 @@ impl PeakAlloc {
     pub fn reset_batch(&self) -> isize {
         self.state.with_lock(PeakTracker::reset_batch)
     }
+
+    /// Executes `f` with allocator tracking suppressed on the calling thread only.
+    ///
+    /// Calls may nest arbitrarily and an RAII guard restores the previous depth if `f` unwinds.
+    /// Concurrent allocations on other threads continue to be tracked normally.
+    ///
+    /// Any heap memory allocated inside `without_tracking` should also be deallocated inside
+    /// `without_tracking` (either before `f` returns or inside a matching `without_tracking` drop
+    /// scope) so `live_bytes()` remains exact.
+    pub fn without_tracking<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore;
+        impl Drop for Restore {
+            #[inline]
+            fn drop(&mut self) {
+                let _ = TRACKING_SUPPRESSED.try_with(|depth| {
+                    depth.set(depth.get().saturating_sub(1));
+                });
+            }
+        }
+        TRACKING_SUPPRESSED.with(|depth| {
+            depth.set(depth.get().saturating_add(1));
+        });
+        let _restore = Restore;
+        f()
+    }
 }
 
 impl Default for PeakAlloc {
@@ -299,12 +339,12 @@ impl Default for PeakAlloc {
 
 // SAFETY: Every method delegates directly to `std::alloc::System` outside the tracking lock with
 // exact `Layout` and pointer contracts preserved; the tracking lock performs only non-allocating
-// atomic operations and arithmetic.
+// atomic operations and arithmetic, and `TRACKING_SUPPRESSED` uses const-initialized TLS.
 unsafe impl GlobalAlloc for PeakAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
+        if !ptr.is_null() && !is_tracking_suppressed() {
             self.record_alloc(layout.size());
         }
         ptr
@@ -313,7 +353,7 @@ unsafe impl GlobalAlloc for PeakAlloc {
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
+        if !ptr.is_null() && !is_tracking_suppressed() {
             self.record_alloc(layout.size());
         }
         ptr
@@ -321,14 +361,16 @@ unsafe impl GlobalAlloc for PeakAlloc {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        self.record_dealloc(layout.size());
+        if !is_tracking_suppressed() {
+            self.record_dealloc(layout.size());
+        }
         unsafe { System.dealloc(ptr, layout) };
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let out = unsafe { System.realloc(ptr, layout, new_size) };
-        if !out.is_null() {
+        if !out.is_null() && !is_tracking_suppressed() {
             self.record_realloc(layout.size(), new_size);
         }
         out
@@ -360,6 +402,7 @@ mod tests {
 
     #[test]
     fn tracker_enforces_causal_rise_across_interleaved_realloc_and_dealloc() {
+        let _guard = TEST_LOCK.lock().unwrap();
         // Exact interleaving scenario: growth to +50, then free -80 (trough at -30), then small
         // growth +30 (back to 0). A non-linearized tracker that pairs earlier `cur` (+50) with
         // later `min` (-30) would falsely compute max_rise = 80; causal max_rise must be 50.
@@ -392,6 +435,7 @@ mod tests {
 
     #[test]
     fn tracker_matches_bruteforce_oracle_over_adversarial_traces() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut t = PeakTracker::new();
         t.on_alloc(500);
         let mut seed = 0x5eed_cafe_1234_5678u64;
@@ -675,5 +719,86 @@ mod tests {
             peak_ns - sys_ns,
             peak_mt_ns - sys_mt_ns
         );
+    }
+
+    #[test]
+    fn without_tracking_excludes_current_thread_nests_restores_on_panic_and_tracks_other_threads() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let start = GLOBAL.start_window();
+
+        // 1. Nested `without_tracking` allocates, reallocs, and drops 64 KiB + 2 KiB without
+        //    perturbing `live`, `global_peak`, or any per-batch metric.
+        GLOBAL.without_tracking(|| {
+            let mut v = Vec::<u8>::with_capacity(2 * 1024);
+            v.resize(64 * 1024, 0x5A);
+            GLOBAL.without_tracking(|| {
+                let inner = vec![0xA5u8; 16 * 1024];
+                black_box(&inner);
+            });
+            black_box(&v);
+        });
+        let quiet = GLOBAL.take_batch_and_reset();
+        assert_eq!(quiet.end_bytes, start);
+        assert_eq!(quiet.min_bytes, start);
+        assert_eq!(quiet.peak_bytes, start);
+        assert_eq!(quiet.max_rise_bytes, 0);
+        assert_eq!(quiet.global_peak_bytes, start);
+
+        // 2. Panic inside `without_tracking` restores tracking cleanly via RAII guard.
+        //    Drop the caught panic payload inside `without_tracking` since `std::panicking`
+        //    allocated it while tracking was suppressed.
+        let res = std::panic::catch_unwind(|| {
+            GLOBAL.without_tracking(|| {
+                let scratch = vec![1u8; 32 * 1024];
+                black_box(&scratch);
+                panic!("expected unwind inside without_tracking");
+            });
+        });
+        assert!(res.is_err());
+        GLOBAL.without_tracking(|| drop(res));
+
+        // Subsequent tracked allocation on the same thread MUST be observed in full.
+        let post_panic = GLOBAL.start_window();
+        let tracked = vec![0x33u8; 64 * 1024];
+        black_box(&tracked);
+        let after_panic = GLOBAL.take_batch_and_reset();
+        drop(tracked);
+        assert_eq!(after_panic.peak_bytes - post_panic, 64 * 1024);
+        assert_eq!(after_panic.max_rise_bytes, 64 * 1024);
+        assert_eq!(after_panic.global_peak_bytes - post_panic, 64 * 1024);
+
+        // 3. Concurrent thread running `without_tracking` does NOT mask a tracked worker thread,
+        //    nor does its 128 KiB scratch inflate the tracked worker's 32 KiB spike.
+        let b_enter = Arc::new(Barrier::new(2));
+        let b_alloc = Arc::new(Barrier::new(2));
+        let b_done = Arc::new(Barrier::new(2));
+        let e2 = Arc::clone(&b_enter);
+        let a2 = Arc::clone(&b_alloc);
+        let d2 = Arc::clone(&b_done);
+
+        let observer_thread = std::thread::spawn(move || {
+            GLOBAL.without_tracking(|| {
+                e2.wait();
+                let scratch = vec![0x77u8; 128 * 1024];
+                black_box(&scratch);
+                a2.wait();
+                d2.wait();
+                drop(scratch);
+            });
+        });
+
+        b_enter.wait();
+        let w_start = GLOBAL.start_window();
+        b_alloc.wait();
+        let worker_buf = vec![0x22u8; 32 * 1024];
+        black_box(&worker_buf);
+        let w_stats = GLOBAL.take_batch_and_reset();
+        drop(worker_buf);
+        b_done.wait();
+        observer_thread.join().unwrap();
+
+        assert_eq!(w_stats.peak_bytes - w_start, 32 * 1024);
+        assert_eq!(w_stats.max_rise_bytes, 32 * 1024);
+        assert_eq!(w_stats.global_peak_bytes - w_start, 32 * 1024);
     }
 }

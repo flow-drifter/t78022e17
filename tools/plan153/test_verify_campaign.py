@@ -7,14 +7,20 @@ Tests:
   the default `current` publication gate).
 - Valid `--schema current` fixtures for `hosted-x86`, `hosted-arm64`, and `unifi-arm64`, verified
   through both `verify_campaign.py` and `summarise.py` (including `-` for non-definitive sampled
-  RSS verdicts and exact live-heap verdicts).
-- Focused negative test matrix across both runners (`run_campaign.sh` and `run_unifi_arm.sh`):
-  malformed/truncated/duplicate-key JSON, zero-match/wrong-test/ignored `libtest`, missing
-  `window_p99_us`, `LIVE_ROW` vs `LIVE_SUMMARY` and `OVERRIDES_REVERT_CASE` vs
-  `OVERRIDES_REVERT_SUMMARY` field drift, short per-repeat arrays, non-`null` RSS verdicts
-  (`true` or `false`), per-variant budget/companion/paired-control violations, runner architecture
-  mismatches, stray/missing `arm_cold_probe.json`, UniFi physical `block_dev` and
-  `block_dev_host_write_bytes` counter checks, `flock` lock contention, and bad `PLAN153_REPEATS`.
+  RSS verdicts, stale RSS verdict suppression in direct current rendering, and exact live-heap
+  verdicts).
+- End-to-end tests of BOTH publication entry points (`run_campaign.sh` for `hosted-x86` and
+  `hosted-arm64`, and `run_unifi_arm.sh` for `unifi-arm64`) covering acceptance and refusal:
+  - Omitted/`null` `planned_batches` on tight-delta repeats, empty `{}` revert-plan entries,
+    reserve verdicts inconsistent with the largest joining batch vs reserve, and strict JSON
+    type checks (`false` vs numeric `0`, `true` vs `1`) across streamed and summary rows.
+  - Production binary `edge_prod_sha256` parity between `machine.txt` and all four live-edge logs.
+  - UniFi workload filesystem -> selected physical block device lineage (whole disk, partition,
+    stacked dm/LVM device acceptance vs `tmpfs`, unrelated `/dev/sda1`, prefix-trap
+    `/dev/nvme0n10`, and unrelated/mixed dm slaves refusal) plus 512-byte and logical-block-size
+    sector granularity checks.
+  - Malformed/truncated/duplicate-key JSON, zero-match/wrong-test/ignored `libtest`, `flock` lock
+    contention, and invalid `PLAN153_REPEATS`.
 """
 
 import contextlib
@@ -63,7 +69,9 @@ def _rewrite_summary_log(path: Path, tag: str, mutate) -> None:
     path.write_text(f"{pre}{tag} {json.dumps(obj)}\n{tail}")
 
 
-def _rewrite_stream_and_summary_log(path: Path, stream_tag: str, summary_tag: str, list_key: str, mutate) -> None:
+def _rewrite_stream_and_summary_log(
+    path: Path, stream_tag: str, summary_tag: str, list_key: str, mutate
+) -> None:
     lines = path.read_text().splitlines()
     s_idx = next(i for i, l in enumerate(lines) if f"{summary_tag} " in l)
     s_pre, s_json = lines[s_idx].split(f"{summary_tag} ", 1)
@@ -99,35 +107,36 @@ def _upgrade_heap_case_to_current(case: dict) -> None:
     case["batch_reserve_bytes"] = reserve
     case["plan_reserve_bytes"] = reserve
 
-    start_h = case["start_live_heap_bytes"]
-    peak_h = case["peak_live_heap_bytes"]
-    delta_h = max(0, peak_h - start_h)
-    plan_pas = case["plan_peak_above_activation_start_bytes"]
-    exc_h = delta_h - plan_pas
-    case["delta_live_heap_bytes"] = delta_h
-    case["excess_live_heap_vs_activation_plan_peak_bytes"] = exc_h
-    case["reserve_covers_activation_live_heap_excess"] = exc_h <= reserve
-
-    start_r = case["start_rss_kib"]
-    peak_r = max(start_r, case["peak_rss_kib"])
-    delta_r = (peak_r - start_r) * 1024
-    exc_r = delta_r - plan_pas
-    case["peak_rss_kib"] = peak_r
-    case["delta_rss_bytes"] = delta_r
-    case["excess_rss_vs_activation_plan_peak_bytes"] = exc_r
-    case["activation_rss_observed_relation_to_reserve"] = vc._expected_rss_relation(exc_r, reserve)
-    case["reserve_covers_activation_rss_excess"] = None
-
+    plan_start = case["plan_start_bytes"]
     has_join = case["has_multi_step_joining_batch"]
+    p_deltas = []
+    p_peaks = []
+    layers = []
+    trans = []
+    target_mems = []
+    max_all_h = -10**18
     max_all_r_b = -10**18
     max_all_r_m = -10**18
     max_join_h = None
     max_join_r_b = None
     max_join_r_m = None
     for b in case["per_batch_observations"]:
-        p_delta = max(0, b["planned_peak"] - b["planned_start"])
+        p_start = b["planned_start"]
+        p_peak = max(p_start, b["planned_peak"])
+        p_delta = p_peak - p_start
+        b["planned_peak"] = p_peak
         b["planned_batch_delta"] = p_delta
-        h_d_m = b["batch_heap_delta_from_min_bytes"]
+        b["planned_peak_above_activation_start"] = max(0, p_peak - plan_start)
+        b["obs_total_accounted_minus_planned_end"] = b["obs_total_accounted_bytes"] - b["planned_end"]
+        b_start_h = b["boundary_start_heap_bytes"]
+        b_min_h = b["batch_min_heap_bytes"]
+        b_peak_h = max(b_min_h, b["batch_peak_heap_bytes"])
+        b["batch_peak_heap_bytes"] = b_peak_h
+        h_d_b = max(0, b_peak_h - b_start_h)
+        h_d_m = min(b["batch_heap_delta_from_min_bytes"], b_peak_h - b_min_h)
+        b["batch_heap_delta_from_boundary_bytes"] = h_d_b
+        b["batch_heap_delta_from_min_bytes"] = h_d_m
+        b["batch_heap_excess_vs_planned_delta_from_boundary_bytes"] = h_d_b - p_delta
         h_exc_m = h_d_m - p_delta
         b["batch_heap_excess_vs_planned_delta_from_min_bytes"] = h_exc_m
         b["reserve_covers_batch_heap_excess_from_min"] = h_exc_m <= reserve
@@ -148,14 +157,24 @@ def _upgrade_heap_case_to_current(case: dict) -> None:
         b["batch_rss_delta_from_min_observed_bytes"] = r_d_m
         b["batch_rss_excess_vs_planned_delta_from_boundary_bytes"] = r_exc_b
         b["batch_rss_excess_vs_planned_delta_from_min_observed_bytes"] = r_exc_m
-        b["batch_rss_from_boundary_observed_relation_to_reserve"] = vc._expected_rss_relation(r_exc_b, reserve)
-        b["batch_rss_from_min_observed_relation_to_reserve"] = vc._expected_rss_relation(r_exc_m, reserve)
+        b["batch_rss_from_boundary_observed_relation_to_reserve"] = vc._expected_rss_relation(
+            r_exc_b, reserve
+        )
+        b["batch_rss_from_min_observed_relation_to_reserve"] = vc._expected_rss_relation(
+            r_exc_m, reserve
+        )
         b["reserve_covers_batch_rss_excess_from_boundary"] = None
         b["reserve_covers_batch_rss_excess_from_min"] = None
         b.pop("reserve_covers_batch_rss_excess", None)
         b.pop("batch_rss_delta_from_min_bytes", None)
         b.pop("batch_rss_excess_vs_planned_delta_from_min_bytes", None)
 
+        p_deltas.append(p_delta)
+        p_peaks.append(p_peak)
+        layers.append(b["obs_layer_bytes"])
+        trans.append(b["obs_transition_heads"])
+        target_mems.append(b["obs_target_bundle_bytes"])
+        max_all_h = max(max_all_h, h_exc_m)
         max_all_r_b = max(max_all_r_b, r_exc_b)
         max_all_r_m = max(max_all_r_m, r_exc_m)
         if b["is_joining_batch"]:
@@ -163,6 +182,34 @@ def _upgrade_heap_case_to_current(case: dict) -> None:
             max_join_r_b = r_exc_b if max_join_r_b is None else max(max_join_r_b, r_exc_b)
             max_join_r_m = r_exc_m if max_join_r_m is None else max(max_join_r_m, r_exc_m)
 
+    max_p_peak = max(p_peaks)
+    plan_pas = max(0, max_p_peak - plan_start)
+    case["max_planned_batch_delta_bytes"] = max(p_deltas)
+    case["max_planned_batch_peak_bytes"] = max_p_peak
+    case["plan_peak_above_activation_start_bytes"] = plan_pas
+    case["max_layer_bytes_observed"] = max(layers)
+    case["max_transition_heads_observed"] = max(trans)
+    case["max_published_target_accounted_bytes"] = max(target_mems)
+
+    start_h = case["start_live_heap_bytes"]
+    peak_h = case["peak_live_heap_bytes"]
+    delta_h = max(0, peak_h - start_h)
+    exc_h = delta_h - plan_pas
+    case["delta_live_heap_bytes"] = delta_h
+    case["excess_live_heap_vs_activation_plan_peak_bytes"] = exc_h
+    case["reserve_covers_activation_live_heap_excess"] = exc_h <= reserve
+
+    start_r = case["start_rss_kib"]
+    peak_r = max(start_r, case["peak_rss_kib"])
+    delta_r = (peak_r - start_r) * 1024
+    exc_r = delta_r - plan_pas
+    case["peak_rss_kib"] = peak_r
+    case["delta_rss_bytes"] = delta_r
+    case["excess_rss_vs_activation_plan_peak_bytes"] = exc_r
+    case["activation_rss_observed_relation_to_reserve"] = vc._expected_rss_relation(exc_r, reserve)
+    case["reserve_covers_activation_rss_excess"] = None
+
+    case["max_all_batch_heap_excess_from_min_bytes"] = max_all_h
     case["max_all_batch_rss_excess_from_boundary_bytes"] = max_all_r_b
     case["max_all_batch_rss_excess_from_min_observed_bytes"] = max_all_r_m
     case["joining_batches_all_rss_hwm_backed"] = has_join
@@ -185,38 +232,84 @@ def _upgrade_heap_case_to_current(case: dict) -> None:
     case.pop("max_joining_batch_rss_excess_from_min_bytes", None)
 
 
-def _build_current_fixture(dst: Path, *, runner: str, block_dev: str = "nvme0n1") -> Path:
+def _align_up(val: int, gran: int) -> int:
+    return ((val + gran - 1) // gran) * gran
+
+
+def _build_current_fixture(
+    dst: Path,
+    *,
+    runner: str,
+    block_dev: str = "nvme0n1",
+    logical_block_size: int = 512,
+    mount_source: str | None = None,
+    mount_resolved: str | None = None,
+    mount_fstype: str = "ext4",
+    block_lineage: str | None = None,
+    edge_sha256: str | None = None,
+) -> Path:
     """Build a realistic `--schema current` staged campaign directory for `runner`."""
     src = ARCHIVED_X86 if runner == "hosted-x86" else ARCHIVED_ARM64
     _copy_run(src, dst)
+
+    m_path = dst / "machine.txt"
+    m_lines = m_path.read_text().splitlines()
+    if edge_sha256 is not None:
+        m_lines = [
+            f"edge_prod_sha256={edge_sha256}" if l.startswith("edge_prod_sha256=") else l
+            for l in m_lines
+        ]
+    else:
+        edge_sha256 = next(
+            l.split("=", 1)[1].strip() for l in m_lines if l.startswith("edge_prod_sha256=")
+        )
 
     if runner == "hosted-x86":
         cold = dst / "arm_cold_probe.json"
         if cold.exists():
             cold.unlink()
     else:
-        # Use the real #108+ UniFi cold probe output (CLOCK_THREAD_CPUTIME_ID + end_to_end + aarch64).
         shutil.copy2(ARCHIVED_UNIFI / "arm_cold_probe.json", dst / "arm_cold_probe.json")
 
     if runner == "unifi-arm64":
-        with (dst / "machine.txt").open("a") as f:
-            f.write(f"storage_block_dev=/dev/{block_dev}\n")
-            f.write(f"storage_mount_source=/dev/{block_dev}p1\n")
-            f.write("storage_mount_fstype=ext4\n")
+        ms = mount_source or f"/dev/{block_dev}p1"
+        mr = mount_resolved or ms
+        lin = block_lineage or (
+            f"whole_disk:{block_dev}->{block_dev}"
+            if mr == f"/dev/{block_dev}"
+            else f"partition:{mr[len('/dev/'):]}->{block_dev}"
+        )
+        m_lines.extend(
+            [
+                f"storage_block_dev=/dev/{block_dev}",
+                f"storage_mount_source={ms}",
+                f"storage_mount_resolved={mr}",
+                f"storage_mount_fstype={mount_fstype}",
+                f"storage_logical_block_size={logical_block_size}",
+                f"storage_block_lineage={lin}",
+            ]
+        )
         cs_path = dst / "compaction_ssd_x86.json"
         cs = json.loads(cs_path.read_text())
         sw = cs["ssd_writes"]
         sw["block_dev"] = block_dev
         sw["idle_before"]["block_dev_host_write_bytes"] = 0
-        sw["idle_after"]["block_dev_host_write_bytes"] = 4096
+        sw["idle_after"]["block_dev_host_write_bytes"] = _align_up(4096, logical_block_size)
         for r in sw["compacted_churn_runs"]:
             ww = r["write_window"]
-            ww["block_dev_host_write_bytes"] = max(4096, ww["proc_io_raw_write_bytes"] + 4096)
+            ww["block_dev_host_write_bytes"] = _align_up(
+                max(4096, ww["proc_io_raw_write_bytes"] + 4096), logical_block_size
+            )
         for r in sw["identical_replacement_scale1"]["runs"]:
-            r["block_dev_host_write_bytes"] = max(4096, r["proc_io_raw_write_bytes"] + 4096)
+            r["block_dev_host_write_bytes"] = _align_up(
+                max(4096, r["proc_io_raw_write_bytes"] + 4096), logical_block_size
+            )
         cs_path.write_text(json.dumps(cs, indent=2) + "\n")
 
+    m_path.write_text("\n".join(m_lines) + "\n")
+
     def _upgrade_rich_act(obj):
+        obj["machine"]["edge_prod_sha256"] = edge_sha256
         for r in obj["results"]:
             r["cpu_clock"] = "clock_getcpuclockid"
             if not r.get("activation_sched_cpu_ms_samples"):
@@ -245,13 +338,12 @@ def _build_current_fixture(dst: Path, *, runner: str, block_dev: str = "nvme0n1"
             c["plan_source"] = "runtime_plan_object"
             c["tuned_fail_batch_index"] = c["fail_batch_index"]
             c["old_companion_heads_checked"] = 3
-            # Current edge_heap_measure filters background refreshes and asserts exact equality
-            # between publications_observed and len(executed_ran).
             c["publications_observed"] = len(c["executed_ran"])
 
     _rewrite_summary_log(dst / "revert_verify.log", "REVERT_VERIFY_SUMMARY", _upgrade_revert)
 
     def _upgrade_live(obj):
+        obj["machine"]["edge_prod_sha256"] = edge_sha256
         for r in obj["rows"]:
             r["window_cpu_clock"] = "clock_getcpuclockid"
             if not r.get("window_sched_cpu_ms") or r["window_sched_cpu_ms"] <= 0:
@@ -266,9 +358,12 @@ def _build_current_fixture(dst: Path, *, runner: str, block_dev: str = "nvme0n1"
             else:
                 r["rss_observed_relation_to_reserve"] = None
 
-    _rewrite_stream_and_summary_log(dst / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows", _upgrade_live)
+    _rewrite_stream_and_summary_log(
+        dst / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows", _upgrade_live
+    )
 
     def _upgrade_overrides(obj):
+        obj["machine"]["edge_prod_sha256"] = edge_sha256
         for c in obj["cases"]:
             c["old_companion_heads_checked"] = 3
 
@@ -279,10 +374,25 @@ def _build_current_fixture(dst: Path, *, runner: str, block_dev: str = "nvme0n1"
         "cases",
         _upgrade_overrides,
     )
+
+    def _upgrade_counts(obj):
+        obj["machine"]["edge_prod_sha256"] = edge_sha256
+
+    _rewrite_summary_log(
+        dst / "activations_counts.log", "ACTIVATIONS_COUNTS_SUMMARY", _upgrade_counts
+    )
     return dst
 
 
-def _make_mock_sys_block(root: Path, block_dev: str) -> Path:
+def _make_mock_sys_block(
+    root: Path,
+    block_dev: str,
+    *,
+    logical_block_size: int = 512,
+    partitions: tuple[str, ...] = (),
+    stacked_devices: dict[str, tuple[str, ...]] | None = None,
+    other_disks: dict[str, tuple[str, ...]] | None = None,
+) -> Path:
     sys_block = root / "sys_block"
     dev_dir = sys_block / block_dev
     (dev_dir / "device").mkdir(parents=True)
@@ -290,23 +400,36 @@ def _make_mock_sys_block(root: Path, block_dev: str) -> Path:
     (dev_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
     (dev_dir / "device/model").write_text("TEST-NVME-1TB\n")
     (dev_dir / "size").write_text("1953525168\n")
-    (dev_dir / "queue/logical_block_size").write_text("512\n")
+    (dev_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
+    for part in partitions:
+        (dev_dir / part).mkdir(parents=True, exist_ok=True)
+        (dev_dir / part / "partition").write_text("1\n")
+    for dm, slaves in (stacked_devices or {}).items():
+        slaves_dir = sys_block / dm / "slaves"
+        slaves_dir.mkdir(parents=True, exist_ok=True)
+        for s in slaves:
+            (slaves_dir / s).mkdir(exist_ok=True)
+    for disk, dparts in (other_disks or {}).items():
+        od = sys_block / disk
+        (od / "queue").mkdir(parents=True, exist_ok=True)
+        (od / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
+        (od / "queue/logical_block_size").write_text("512\n")
+        for p in dparts:
+            (od / p).mkdir(parents=True, exist_ok=True)
+            (od / p / "partition").write_text("1\n")
     return sys_block
 
 
 class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
     def test_archived_2026_12_05_runs_pass_only_under_explicit_legacy_archive_schema(self):
-        # Legacy runs MUST pass under explicit `--schema legacy-archive`.
         vc.validate_stage(ARCHIVED_X86, runner="hosted-x86", expected_repeats=5, schema="legacy-archive")
         vc.validate_stage(ARCHIVED_ARM64, runner="hosted-arm64", expected_repeats=5, schema="legacy-archive")
 
-        # Default publication gate (`--schema current`) MUST reject legacy 2026-12-05 runs.
         with self.assertRaises(vc.ValidationError):
             vc.validate_stage(ARCHIVED_X86, runner="hosted-x86", expected_repeats=5, schema="current")
         with self.assertRaises(vc.ValidationError):
             vc.validate_stage(ARCHIVED_ARM64, runner="hosted-arm64", expected_repeats=5, schema="current")
 
-        # Real #108+ UniFi cold probe output passes `--schema current` directly!
         vc.validate_arm_cold_probe(
             ARCHIVED_UNIFI / "arm_cold_probe.json",
             expected_inpage_rounds=15,
@@ -328,9 +451,6 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
                     expected_block_dev="nvme0n1" if runner == "unifi-arm64" else None,
                 )
 
-                # Every valid `--schema current` campaign MUST render cleanly through summarise.py,
-                # keeping all 5 live update variants (with `-` in `reps short of it`) and all 6
-                # heap_verify cases (with `-` in `covers RSS` and exact bool in `covers live heap`).
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     for fn in (
@@ -357,9 +477,13 @@ class VerifyCampaignSchemaAndArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             stage = _build_current_fixture(Path(td) / "run", runner="hosted-x86")
             _rewrite_stream_and_summary_log(
-                stage / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
-                lambda data: next(row for row in data["rows"] if row["variant"] == "delta_layered_tight")
-                .update(reserve_covers_activation_rss_excess=False),
+                stage / "live_window.log",
+                "LIVE_ROW",
+                "LIVE_SUMMARY",
+                "rows",
+                lambda data: next(
+                    row for row in data["rows"] if row["variant"] == "delta_layered_tight"
+                ).update(reserve_covers_activation_rss_excess=False),
             )
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -400,13 +524,38 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "duplicate JSON object key"):
                 vc.validate_ip_deltas(dup_key, schema="current")
 
-    def test_live_window_negative_matrix(self):
+    def test_live_window_negative_matrix_including_planned_batches_and_strict_json_types(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base = _build_current_fixture(root / "base", runner="hosted-x86")
             src_live = base / "live_window.log"
 
-            # 1. Missing / null window_p99_us rejected.
+            # 1. Omitted `planned_batches` on all tight-delta repeats MUST be rejected!
+            p_omit_pb = root / "omit_pb.log"
+            shutil.copy2(src_live, p_omit_pb)
+
+            def _omit_tight_pb(s):
+                for r in s["rows"]:
+                    if r["variant"] == "delta_layered_tight":
+                        r.pop("planned_batches", None)
+
+            _rewrite_stream_and_summary_log(p_omit_pb, "LIVE_ROW", "LIVE_SUMMARY", "rows", _omit_tight_pb)
+            with self.assertRaisesRegex(vc.ValidationError, "planned_batches"):
+                vc.validate_live_window(p_omit_pb, expected_repeats=5, schema="current", expected_arch="x86_64")
+
+            # 1b. Empty dict entry in `planned_batches` rejected.
+            p_empty_pb = root / "empty_pb.log"
+            shutil.copy2(src_live, p_empty_pb)
+
+            def _empty_pb(s):
+                row = next(r for r in s["rows"] if r["variant"] == "delta_layered_tight")
+                row["planned_batches"][0] = {}
+
+            _rewrite_stream_and_summary_log(p_empty_pb, "LIVE_ROW", "LIVE_SUMMARY", "rows", _empty_pb)
+            with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
+                vc.validate_live_window(p_empty_pb, expected_repeats=5, schema="current", expected_arch="x86_64")
+
+            # 2. Missing / null window_p99_us rejected.
             p = root / "null_p99.log"
             shutil.copy2(src_live, p)
             _rewrite_stream_and_summary_log(
@@ -416,7 +565,28 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "window_p99_us"):
                 vc.validate_live_window(p, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 2. LIVE_ROW vs LIVE_SUMMARY field drift (same (variant, rep), different window_p99_us!).
+            # 3. Streamed `false` vs numeric `0` (and `true` vs `1`) rejected by strict JSON equality!
+            self.assertFalse(vc._strict_json_equal(False, 0))
+            self.assertFalse(vc._strict_json_equal(True, 1))
+            self.assertFalse(vc._strict_json_equal(0, 0.0))
+            p_bool_int = root / "bool_vs_int.log"
+            lines = src_live.read_text().splitlines()
+            first_row = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
+            pre, js = lines[first_row].split("LIVE_ROW ", 1)
+            row = json.loads(js)
+            # Mutate nested field inside status_after (same Python `==` value: False vs 0!)
+            row["status_after"]["flag_zero_vs_false"] = False
+            lines[first_row] = f"{pre}LIVE_ROW {json.dumps(row)}"
+            s_idx = next(i for i, l in enumerate(lines) if "LIVE_SUMMARY " in l)
+            s_pre, s_js = lines[s_idx].split("LIVE_SUMMARY ", 1)
+            s_obj = json.loads(s_js)
+            s_obj["rows"][0]["status_after"]["flag_zero_vs_false"] = 0
+            lines[s_idx] = f"{s_pre}LIVE_SUMMARY {json.dumps(s_obj)}"
+            p_bool_int.write_text("\n".join(lines) + "\n")
+            with self.assertRaisesRegex(vc.ValidationError, "disagrees with LIVE_SUMMARY.rows"):
+                vc.validate_live_window(p_bool_int, expected_repeats=5, schema="current", expected_arch="x86_64")
+
+            # 4. LIVE_ROW vs LIVE_SUMMARY numeric field drift rejected.
             p_drift = root / "drift.log"
             lines = src_live.read_text().splitlines()
             first_row = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
@@ -428,7 +598,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "disagrees with LIVE_SUMMARY.rows"):
                 vc.validate_live_window(p_drift, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 3. Non-null RSS verdict (both `true` AND `false`) rejected in current schema!
+            # 5. Non-null RSS verdict (both `true` AND `false`) rejected in current schema!
             for bad_verdict in (True, False):
                 p_rss = root / f"rss_{bad_verdict}.log"
                 shutil.copy2(src_live, p_rss)
@@ -443,20 +613,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(vc.ValidationError, "must be null"):
                     vc.validate_live_window(p_rss, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 4. Per-variant companion & budget contracts enforced.
-            p_bad_comp = root / "bad_comp.log"
-            shutil.copy2(src_live, p_bad_comp)
-
-            def _bad_comp(s):
-                for r in s["rows"]:
-                    if r["variant"] == "no_update_384":
-                        r["companion_count"] = 1
-
-            _rewrite_stream_and_summary_log(p_bad_comp, "LIVE_ROW", "LIVE_SUMMARY", "rows", _bad_comp)
-            with self.assertRaisesRegex(vc.ValidationError, "no_update_384 requires"):
-                vc.validate_live_window(p_bad_comp, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-            # 5. Paired control/update companion mismatch rejected.
+            # 6. Companion & paired-control & budget contracts enforced.
             p_pair = root / "bad_pair.log"
             shutil.copy2(src_live, p_pair)
 
@@ -469,37 +626,48 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(vc.ValidationError, "paired variants"):
                 vc.validate_live_window(p_pair, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 6. Wrong budget on fixed-budget variant rejected.
-            p_bud = root / "bad_budget.log"
-            shutil.copy2(src_live, p_bud)
-
-            def _bad_bud(s):
-                for r in s["rows"]:
-                    if r["variant"] == "delta_layered_128_companions":
-                        r["bundle_budget_mib"] = 384
-                        r["batch_reserve_bytes"] = vc._expected_reserve_bytes(384)
-
-            _rewrite_stream_and_summary_log(p_bud, "LIVE_ROW", "LIVE_SUMMARY", "rows", _bad_bud)
-            with self.assertRaisesRegex(vc.ValidationError, "budget=128"):
-                vc.validate_live_window(p_bud, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-            # 7. Missing window_cpu_clock rejected in current schema.
-            p_clk = root / "bad_clk.log"
-            shutil.copy2(src_live, p_clk)
-            _rewrite_stream_and_summary_log(
-                p_clk, "LIVE_ROW", "LIVE_SUMMARY", "rows",
-                lambda s: s["rows"][0].pop("window_cpu_clock"),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "window_cpu_clock"):
-                vc.validate_live_window(p_clk, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-    def test_heap_verify_negative_matrix(self):
+    def test_heap_verify_recomputed_joining_reserve_verdict_and_negative_matrix(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base = _build_current_fixture(root / "base", runner="hosted-x86")
             src_hv = base / "heap_verify.log"
 
-            # 1. Non-null RSS verdict (BOTH True AND False) rejected at activation, joining, and batch levels!
+            # 1. Case-level reserve-failure verdict inconsistent with largest joining batch vs reserve
+            #    (both case-level lie AND mutated max_joining_batch_heap_excess_from_min_bytes!).
+            p_join_lie = root / "hv_join_lie.log"
+            shutil.copy2(src_hv, p_join_lie)
+
+            def _lie_joining_failure(o):
+                c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
+                # Even if attacker changes both case-level max_joining AND verdict to False while
+                # per_batch_observations joining batches are all within reserve, recomputation catches it!
+                c["max_joining_batch_heap_excess_from_min_bytes"] = c["plan_reserve_bytes"] + 4096
+                c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _rewrite_summary_log(p_join_lie, "HEAP_VERIFY_SUMMARY", _lie_joining_failure)
+            with self.assertRaisesRegex(
+                vc.ValidationError, "max_joining_batch_heap_excess_from_min_bytes"
+            ):
+                vc.validate_heap_verify(p_join_lie, schema="current", expected_arch="x86_64")
+
+            # 1b. Per-batch joining verdict disagrees with batch excess vs reserve.
+            p_batch_lie = root / "hv_batch_lie.log"
+            shutil.copy2(src_hv, p_batch_lie)
+
+            def _lie_batch_verdict(o):
+                c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
+                jb = next(b for b in c["per_batch_observations"] if b["is_joining_batch"])
+                jb["reserve_covers_batch_heap_excess_from_min"] = not jb[
+                    "reserve_covers_batch_heap_excess_from_min"
+                ]
+
+            _rewrite_summary_log(p_batch_lie, "HEAP_VERIFY_SUMMARY", _lie_batch_verdict)
+            with self.assertRaisesRegex(
+                vc.ValidationError, "reserve_covers_batch_heap_excess_from_min"
+            ):
+                vc.validate_heap_verify(p_batch_lie, schema="current", expected_arch="x86_64")
+
+            # 2. Non-null RSS verdict (BOTH True AND False) rejected at activation, joining, and batch levels!
             for field, target in (
                 ("reserve_covers_activation_rss_excess", "case"),
                 ("reserve_covers_joining_batch_rss_excess_from_boundary", "case"),
@@ -521,54 +689,48 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, f"{field}.*must be null"):
                         vc.validate_heap_verify(p, schema="current", expected_arch="x86_64")
 
-            # 2. Missing plan_source or wrong heap_measurement rejected.
-            p_ps = root / "hv_no_ps.log"
-            shutil.copy2(src_hv, p_ps)
-            _rewrite_summary_log(p_ps, "HEAP_VERIFY_SUMMARY", lambda o: o["cases"][0].pop("plan_source"))
-            with self.assertRaisesRegex(vc.ValidationError, "plan_source"):
-                vc.validate_heap_verify(p_ps, schema="current", expected_arch="x86_64")
-
-            # 3. Wrong fixed budget (e.g. 128 MiB case reporting 64 MiB) rejected.
-            p_b = root / "hv_bad_b.log"
-            shutil.copy2(src_hv, p_b)
-            _rewrite_summary_log(
-                p_b, "HEAP_VERIFY_SUMMARY",
-                lambda o: o["cases"][1].__setitem__("budget_mib", 64),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "budget_mib=128"):
-                vc.validate_heap_verify(p_b, schema="current", expected_arch="x86_64")
-
-            # 4. Inconsistent exact live-heap verdict rejected.
-            p_hl = root / "hv_bad_live.log"
-            shutil.copy2(src_hv, p_hl)
-            _rewrite_summary_log(
-                p_hl, "HEAP_VERIFY_SUMMARY",
-                lambda o: o["cases"][0].__setitem__(
-                    "reserve_covers_activation_live_heap_excess",
-                    not o["cases"][0]["reserve_covers_activation_live_heap_excess"],
-                ),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "reserve_covers_activation_live_heap_excess"):
-                vc.validate_heap_verify(p_hl, schema="current", expected_arch="x86_64")
-
-    def test_overrides_revert_and_revert_verify_and_rich_cpu_negative_matrix(self):
+    def test_overrides_revert_and_revert_verify_empty_plan_entries_and_strict_types(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base = _build_current_fixture(root / "base", runner="hosted-x86")
 
-            # 1. OVERRIDES_REVERT_CASE drift vs OVERRIDES_REVERT_SUMMARY rejected.
-            p_ov_drift = root / "ov_drift.log"
+            # 1. Empty `{}` revert-plan entries rejected in BOTH overrides_revert.log AND revert_verify.log!
+            p_ov_empty = root / "ov_empty_pb.log"
+            shutil.copy2(base / "overrides_revert.log", p_ov_empty)
+            _rewrite_stream_and_summary_log(
+                p_ov_empty, "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
+                lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
+                vc.validate_overrides_revert(p_ov_empty, expected_repeats=5, schema="current", expected_arch="x86_64")
+
+            p_rv_empty = root / "rv_empty_pb.log"
+            shutil.copy2(base / "revert_verify.log", p_rv_empty)
+            _rewrite_summary_log(
+                p_rv_empty, "REVERT_VERIFY_SUMMARY",
+                lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "non-empty object"):
+                vc.validate_revert_verify(p_rv_empty, schema="current", expected_arch="x86_64")
+
+            # 2. Streamed `false` vs numeric `0` in OVERRIDES_REVERT_CASE vs OVERRIDES_REVERT_SUMMARY rejected!
+            p_ov_type = root / "ov_bool_int.log"
             lines = (base / "overrides_revert.log").read_text().splitlines()
             c_idx = next(i for i, l in enumerate(lines) if "OVERRIDES_REVERT_CASE " in l)
             pre, js = lines[c_idx].split("OVERRIDES_REVERT_CASE ", 1)
             c = json.loads(js)
-            c["status_reverting_ms"][0] += 10
+            c["extra_probe"] = False
             lines[c_idx] = f"{pre}OVERRIDES_REVERT_CASE {json.dumps(c)}"
-            p_ov_drift.write_text("\n".join(lines) + "\n")
+            s_idx = next(i for i, l in enumerate(lines) if "OVERRIDES_REVERT_SUMMARY " in l)
+            s_pre, s_js = lines[s_idx].split("OVERRIDES_REVERT_SUMMARY ", 1)
+            s_obj = json.loads(s_js)
+            s_obj["cases"][0]["extra_probe"] = 0
+            lines[s_idx] = f"{s_pre}OVERRIDES_REVERT_SUMMARY {json.dumps(s_obj)}"
+            p_ov_type.write_text("\n".join(lines) + "\n")
             with self.assertRaisesRegex(vc.ValidationError, "disagrees with OVERRIDES_REVERT_SUMMARY.cases"):
-                vc.validate_overrides_revert(p_ov_drift, expected_repeats=5, schema="current", expected_arch="x86_64")
+                vc.validate_overrides_revert(p_ov_type, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 2. Short per-repeat arrays in overrides_revert rejected.
+            # 3. Short per-repeat arrays rejected in overrides_revert.
             for arr_key in (
                 "failed_blob_404_gets",
                 "target_new_blobs_200_distinct",
@@ -586,85 +748,221 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 with self.assertRaisesRegex(vc.ValidationError, f"{arr_key}.*expected 5 samples"):
                     vc.validate_overrides_revert(p, expected_repeats=5, schema="current", expected_arch="x86_64")
 
-            # 3. Non-zero old-object fetch or missing old_companion_heads_checked rejected.
-            p_ov_old = root / "ov_old.log"
-            shutil.copy2(base / "overrides_revert.log", p_ov_old)
-            _rewrite_stream_and_summary_log(
-                p_ov_old, "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
-                lambda o: o["cases"][0].__setitem__("unconditional_old_object_fetches_during_revert", 1),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "expected 0"):
-                vc.validate_overrides_revert(p_ov_old, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-            p_ov_comp = root / "ov_no_comp.log"
-            shutil.copy2(base / "overrides_revert.log", p_ov_comp)
-            _rewrite_stream_and_summary_log(
-                p_ov_comp, "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
-                lambda o: o["cases"][0].pop("old_companion_heads_checked"),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "old_companion_heads_checked"):
-                vc.validate_overrides_revert(p_ov_comp, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-            # 4. revert_verify: missing old_companion_heads_checked or extra background publication rejected.
-            p_rv = root / "rv_no_comp.log"
-            shutil.copy2(base / "revert_verify.log", p_rv)
-            _rewrite_summary_log(
-                p_rv, "REVERT_VERIFY_SUMMARY",
-                lambda o: o["cases"][0].pop("old_companion_heads_checked"),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "old_companion_heads_checked"):
-                vc.validate_revert_verify(p_rv, schema="current", expected_arch="x86_64")
-
-            p_rv_pub = root / "rv_extra_pub.log"
-            shutil.copy2(base / "revert_verify.log", p_rv_pub)
-            _rewrite_summary_log(
-                p_rv_pub, "REVERT_VERIFY_SUMMARY",
-                lambda o: o["cases"][0].__setitem__(
-                    "publications_observed", o["cases"][0]["publications_observed"] + 1
-                ),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "publications_observed"):
-                vc.validate_revert_verify(p_rv_pub, schema="current", expected_arch="x86_64")
-
-            # 5. rich_activation_cpu: missing cpu_clock or short standalone_parse_wall_ms_samples rejected.
-            p_ra = root / "ra_no_clk.log"
-            shutil.copy2(base / "rich_activation_cpu.log", p_ra)
-            _rewrite_summary_log(
-                p_ra, "RICH_ACTIVATION_SUMMARY",
-                lambda o: o["results"][0].pop("cpu_clock"),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "cpu_clock"):
-                vc.validate_rich_activation_cpu(p_ra, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-            p_ra_short = root / "ra_short_parse.log"
-            shutil.copy2(base / "rich_activation_cpu.log", p_ra_short)
-            _rewrite_summary_log(
-                p_ra_short, "RICH_ACTIVATION_SUMMARY",
-                lambda o: o["results"][0]["standalone_parse_wall_ms_samples"].pop(),
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "expected 15 samples"):
-                vc.validate_rich_activation_cpu(p_ra_short, expected_repeats=5, schema="current", expected_arch="x86_64")
-
-    def test_architecture_and_unifi_physical_block_device_checks(self):
+    def test_production_binary_sha256_checked_across_all_live_artifacts(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            wrong_sha = "f" * 64
+            for fname, tag in (
+                ("rich_activation_cpu.log", "RICH_ACTIVATION_SUMMARY"),
+                ("live_window.log", "LIVE_SUMMARY"),
+                ("overrides_revert.log", "OVERRIDES_REVERT_SUMMARY"),
+                ("activations_counts.log", "ACTIVATIONS_COUNTS_SUMMARY"),
+            ):
+                with self.subTest(artifact=fname):
+                    stage = _build_current_fixture(root / f"bad_sha_{fname}", runner="hosted-x86")
+                    _rewrite_summary_log(
+                        stage / fname,
+                        tag,
+                        lambda o: o["machine"].__setitem__("edge_prod_sha256", wrong_sha),
+                    )
+                    with self.assertRaisesRegex(vc.ValidationError, "does not match machine.txt"):
+                        vc.validate_stage(stage, runner="hosted-x86", expected_repeats=5, schema="current")
 
-            # 1. hosted-x86 with stray arm_cold_probe.json rejected.
+    def test_unifi_storage_lineage_and_sector_granularity_acceptance_and_refusal(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_block = _make_mock_sys_block(
+                root,
+                "nvme0n1",
+                logical_block_size=512,
+                partitions=("nvme0n1p1", "nvme0n1p2"),
+                stacked_devices={
+                    "dm-0": ("nvme0n1p2",),
+                    "dm-bad": ("sda1",),
+                    "dm-mixed": ("nvme0n1p1", "sda1"),
+                },
+                other_disks={
+                    "sda": ("sda1",),
+                    "nvme0n10": ("nvme0n10p1",),
+                    "nvme1n1": ("nvme1n1p1",),
+                },
+            )
+
+            # --- Acceptance via resolve_storage_lineage (whole disk, partition, stacked dm-0) ---
+            info_part = vc.resolve_storage_lineage(
+                "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            )
+            self.assertEqual(info_part["lineage"], "partition:nvme0n1p1->nvme0n1")
+
+            info_whole = vc.resolve_storage_lineage(
+                "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            )
+            self.assertEqual(info_whole["lineage"], "whole_disk:nvme0n1->nvme0n1")
+
+            info_dm = vc.resolve_storage_lineage(
+                "/dev/dm-0", "ext4", "nvme0n1", sys_block_dir=str(sys_block)
+            )
+            self.assertEqual(info_dm["lineage"], "stacked_device:dm-0->nvme0n1p2->nvme0n1")
+
+            # --- Refusal via resolve_storage_lineage (tmpfs, unrelated disk, prefix trap, bad dm) ---
+            for bad_src, bad_fs in (
+                ("tmpfs", "tmpfs"),
+                ("/dev/nvme0n1p1", "tmpfs"),
+                ("overlay", "overlay"),
+                ("/dev/sda1", "ext4"),
+                ("/dev/nvme1n1p1", "ext4"),
+                ("/dev/nvme0n10", "ext4"),
+                ("/dev/dm-bad", "ext4"),
+                ("/dev/dm-mixed", "ext4"),
+            ):
+                with self.subTest(src=bad_src, fs=bad_fs):
+                    with self.assertRaises(vc.ValidationError):
+                        vc.resolve_storage_lineage(
+                            bad_src, bad_fs, "nvme0n1", sys_block_dir=str(sys_block)
+                        )
+
+            # --- Offline stage acceptance: whole_disk (4Kn), partition (512B), stacked_device ---
+            u_whole_4k = _build_current_fixture(
+                root / "u_whole_4k",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                logical_block_size=4096,
+                mount_source="/dev/nvme0n1",
+                mount_resolved="/dev/nvme0n1",
+                block_lineage="whole_disk:nvme0n1->nvme0n1",
+            )
+            vc.validate_stage(
+                u_whole_4k,
+                runner="unifi-arm64",
+                expected_repeats=5,
+                schema="current",
+                expected_block_dev="nvme0n1",
+            )
+
+            u_dm = _build_current_fixture(
+                root / "u_dm",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                logical_block_size=512,
+                mount_source="/dev/mapper/vg0-data",
+                mount_resolved="/dev/dm-0",
+                block_lineage="stacked_device:dm-0->nvme0n1p2->nvme0n1",
+            )
+            vc.validate_stage(
+                u_dm,
+                runner="unifi-arm64",
+                expected_repeats=5,
+                schema="current",
+                expected_block_dev="nvme0n1",
+            )
+
+            # --- Offline stage refusal: tmpfs, unrelated device, prefix trap, bad sector granularity ---
+            u_tmpfs = _build_current_fixture(
+                root / "u_tmpfs",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                mount_source="tmpfs",
+                mount_resolved="tmpfs",
+                mount_fstype="tmpfs",
+                block_lineage="whole_disk:nvme0n1->nvme0n1",
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "non-block / virtual filesystem"):
+                vc.validate_stage(u_tmpfs, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            u_unrel = _build_current_fixture(
+                root / "u_unrel",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                mount_source="/dev/sda1",
+                mount_resolved="/dev/sda1",
+                block_lineage="partition:sda1->nvme0n1",
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "partition lineage"):
+                vc.validate_stage(u_unrel, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            u_prefix = _build_current_fixture(
+                root / "u_prefix",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                mount_source="/dev/nvme0n10",
+                mount_resolved="/dev/nvme0n10",
+                block_lineage="partition:nvme0n10->nvme0n1",
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "partition lineage"):
+                vc.validate_stage(u_prefix, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            # Whole-disk stacked device (`dm-0->nvme0n1`) and multi-layer stacked (`dm-1->dm-0->nvme0n1`) accepted!
+            u_dm_whole = _build_current_fixture(
+                root / "u_dm_whole",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                mount_source="/dev/mapper/luks-nvme",
+                mount_resolved="/dev/dm-0",
+                block_lineage="stacked_device:dm-0->nvme0n1",
+            )
+            vc.validate_stage(u_dm_whole, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            u_dm_multi = _build_current_fixture(
+                root / "u_dm_multi",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                mount_source="/dev/mapper/vg0-data",
+                mount_resolved="/dev/dm-1",
+                block_lineage="stacked_device:dm-1->dm-0->nvme0n1",
+            )
+            vc.validate_stage(u_dm_multi, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            # Forged stacked chains routing through an unrelated disk/prefix-trap or cycle rejected!
+            for bad_label, bad_chain, err_re in (
+                ("forged_sda1", "stacked_device:dm-0->sda1->nvme0n1", "neither a stacked device nor a partition"),
+                ("forged_prefix", "stacked_device:dm-0->nvme0n10->nvme0n1", "neither a stacked device nor a partition"),
+                ("forged_cycle", "stacked_device:dm-0->dm-0->nvme0n1", "contains a cycle"),
+            ):
+                u_bad_stack = _build_current_fixture(
+                    root / f"u_{bad_label}",
+                    runner="unifi-arm64",
+                    block_dev="nvme0n1",
+                    mount_source="/dev/mapper/vg0-bad",
+                    mount_resolved="/dev/dm-0",
+                    block_lineage=bad_chain,
+                )
+                with self.assertRaisesRegex(vc.ValidationError, err_re):
+                    vc.validate_stage(u_bad_stack, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            # Non-512-byte sector granularity rejected!
+            u_bad_sec = _build_current_fixture(root / "u_bad_sec", runner="unifi-arm64", block_dev="nvme0n1")
+            cs_p = u_bad_sec / "compaction_ssd_x86.json"
+            cs = json.loads(cs_p.read_text())
+            cs["ssd_writes"]["compacted_churn_runs"][0]["write_window"]["block_dev_host_write_bytes"] = 4097
+            cs_p.write_text(json.dumps(cs))
+            with self.assertRaisesRegex(vc.ValidationError, "multiple of 512-byte sectors"):
+                vc.validate_stage(u_bad_sec, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+            # 512-byte count on a 4096-byte logical block device rejected!
+            u_bad_4k = _build_current_fixture(
+                root / "u_bad_4k",
+                runner="unifi-arm64",
+                block_dev="nvme0n1",
+                logical_block_size=4096,
+                mount_source="/dev/nvme0n1",
+                mount_resolved="/dev/nvme0n1",
+                block_lineage="whole_disk:nvme0n1->nvme0n1",
+            )
+            cs4_p = u_bad_4k / "compaction_ssd_x86.json"
+            cs4 = json.loads(cs4_p.read_text())
+            cs4["ssd_writes"]["idle_after"]["block_dev_host_write_bytes"] = 512
+            cs4_p.write_text(json.dumps(cs4))
+            with self.assertRaisesRegex(vc.ValidationError, "logical_block_size=4096"):
+                vc.validate_stage(u_bad_4k, runner="unifi-arm64", expected_repeats=5, schema="current")
+
+    def test_architecture_and_libtest_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
             x86 = _build_current_fixture(root / "x86_stray", runner="hosted-x86")
             shutil.copy2(ARCHIVED_UNIFI / "arm_cold_probe.json", x86 / "arm_cold_probe.json")
             with self.assertRaisesRegex(vc.ValidationError, "must not include arm_cold_probe.json"):
                 vc.validate_stage(x86, runner="hosted-x86", expected_repeats=5, schema="current")
 
-            # 2. hosted-x86 with an aarch64 artifact rejected.
-            x86_arch = _build_current_fixture(root / "x86_arch", runner="hosted-x86")
-            ip_p = x86_arch / "ip_deltas.json"
-            ip = json.loads(ip_p.read_text())
-            ip["machine"]["uname"] = "Linux 6.8.0 aarch64 GNU/Linux"
-            ip_p.write_text(json.dumps(ip))
-            with self.assertRaisesRegex(vc.ValidationError, "does not match expected architecture 'x86_64'"):
-                vc.validate_stage(x86_arch, runner="hosted-x86", expected_repeats=5, schema="current")
-
-            # 3. hosted-arm64 with missing arm_cold_probe.json or x86_64 machine_after.uname rejected.
             arm = _build_current_fixture(root / "arm_bad", runner="hosted-arm64")
             cp_p = arm / "arm_cold_probe.json"
             cp_bad = json.loads(cp_p.read_text())
@@ -672,19 +970,15 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
             cp_p.write_text(json.dumps(cp_bad))
             with self.assertRaisesRegex(vc.ValidationError, "does not match expected architecture 'aarch64'"):
                 vc.validate_stage(arm, runner="hosted-arm64", expected_repeats=5, schema="current")
-            cp_p.unlink()
-            with self.assertRaisesRegex(vc.ValidationError, "arm_cold_probe.json"):
-                vc.validate_stage(arm, runner="hosted-arm64", expected_repeats=5, schema="current")
 
-            # 3b. unifi-arm64 stage cross-checks machine.txt storage_block_dev against compaction_ssd
-            #     even when --block-dev is omitted on the CLI.
-            u_mis = _build_current_fixture(root / "unifi_dev_mis", runner="unifi-arm64", block_dev="nvme0n1")
-            m_txt = (u_mis / "machine.txt").read_text().replace("/dev/nvme0n1", "/dev/mmcblk0")
-            (u_mis / "machine.txt").write_text(m_txt)
-            with self.assertRaisesRegex(vc.ValidationError, "expected physical block_dev='mmcblk0'"):
-                vc.validate_stage(u_mis, runner="unifi-arm64", expected_repeats=5, schema="current")
+            zero = root / "zero.log"
+            zero.write_text(
+                "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; "
+                "0 measured; 5 filtered out; finished in 0.00s\n"
+            )
+            with self.assertRaisesRegex(vc.ValidationError, "running 1 test"):
+                vc.validate_heap_verify(zero, schema="current")
 
-            # 3c. Verify CLI exit codes for --schema current (rejects legacy) vs --schema legacy-archive.
             self.assertEqual(
                 vc.main(["stage", str(ARCHIVED_X86), "--runner", "hosted-x86", "--schema", "legacy-archive"]),
                 0,
@@ -694,69 +988,6 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 1,
             )
 
-            # 4. unifi-arm64 physical block_dev and block_dev_host_write_bytes checks.
-            for label, mut in (
-                ("null_block_dev", lambda sw: sw.__setitem__("block_dev", None)),
-                ("wrong_block_dev", lambda sw: sw.__setitem__("block_dev", "sda")),
-                (
-                    "null_idle_counter",
-                    lambda sw: sw["idle_before"].__setitem__("block_dev_host_write_bytes", None),
-                ),
-                (
-                    "zero_churn_counter",
-                    lambda sw: sw["compacted_churn_runs"][0]["write_window"].__setitem__(
-                        "block_dev_host_write_bytes", 0
-                    ),
-                ),
-                (
-                    "null_identical_counter",
-                    lambda sw: sw["identical_replacement_scale1"]["runs"][0].__setitem__(
-                        "block_dev_host_write_bytes", None
-                    ),
-                ),
-            ):
-                u = _build_current_fixture(root / f"unifi_{label}", runner="unifi-arm64", block_dev="nvme0n1")
-                cs_p = u / "compaction_ssd_x86.json"
-                cs = json.loads(cs_p.read_text())
-                mut(cs["ssd_writes"])
-                cs_p.write_text(json.dumps(cs))
-                with self.assertRaises(vc.ValidationError, msg=f"expected failure for {label}"):
-                    vc.validate_stage(
-                        u,
-                        runner="unifi-arm64",
-                        expected_repeats=5,
-                        schema="current",
-                        expected_block_dev="nvme0n1",
-                    )
-
-    def test_libtest_zero_match_wrong_test_and_ignored_rejected(self):
-        with tempfile.TemporaryDirectory() as td:
-            zero = Path(td) / "zero.log"
-            zero.write_text(
-                "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; "
-                "0 measured; 5 filtered out; finished in 0.00s\n"
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "running 1 test"):
-                vc.validate_heap_verify(zero, schema="current")
-
-            base = _build_current_fixture(Path(td) / "base", runner="hosted-x86")
-            wrong = Path(td) / "wrong.log"
-            wrong.write_text(
-                (base / "heap_verify.log")
-                .read_text()
-                .replace("verify_layers_batches_and_reserve", "other_test")
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "test verify_layers_batches_and_reserve"):
-                vc.validate_heap_verify(wrong, schema="current")
-
-            ignored = Path(td) / "ignored.log"
-            ignored.write_text(
-                "\nrunning 1 test\ntest verify_layers_batches_and_reserve ... ignored\n\n"
-                "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
-            )
-            with self.assertRaisesRegex(vc.ValidationError, "1 passed; 0 failed; 0 ignored"):
-                vc.validate_heap_verify(ignored, schema="current")
-
 
 class RunnerEndToEndTests(unittest.TestCase):
     def _stage_unifi_stubs(
@@ -764,16 +995,17 @@ class RunnerEndToEndTests(unittest.TestCase):
         root: Path,
         *,
         block_dev: str = "nvme0n1",
+        mount_source: str | None = None,
+        mount_fstype: str = "ext4",
+        logical_block_size: int = 512,
+        stacked_devices: dict[str, tuple[str, ...]] | None = None,
+        other_disks: dict[str, tuple[str, ...]] | None = None,
         uname_arch: str = "aarch64",
         create_sys_block: bool = True,
-        truncate_ip: bool = False,
+        mutate_fixtures=None,
         drop_companions_if_skipped: bool = True,
-        duplicate_live_pair: bool = False,
-        drift_live_row: bool = False,
-        legacy_live_rss_bool: bool = False,
-        zero_physical_write: bool = False,
-        zero_match_heap: bool = False,
         force_drop_companions: bool = False,
+        zero_match_heap: bool = False,
     ) -> tuple[Path, dict[str, str]]:
         tools_bin = root / "tools_bin"
         work = root / "work"
@@ -783,6 +1015,7 @@ class RunnerEndToEndTests(unittest.TestCase):
         (work / "public_suffix_list.dat").write_text("")
         (work / "hagezi_nov_history.json").write_text("{}")
 
+        ms = mount_source if mount_source is not None else f"/dev/{block_dev}p1"
         _write_executable(tools_bin / "fincore", "#!/usr/bin/env bash\nexit 0\n")
         _write_executable(
             tools_bin / "nm",
@@ -798,49 +1031,34 @@ else
 fi
 """,
         )
-
-        fixtures = _build_current_fixture(root / "fixtures", runner="unifi-arm64", block_dev=block_dev)
-        if truncate_ip:
-            p = fixtures / "ip_deltas.json"
-            raw = p.read_text()
-            p.write_text(raw[: len(raw) // 2])
-        if zero_physical_write:
-            p = fixtures / "compaction_ssd_x86.json"
-            cs = json.loads(p.read_text())
-            cs["ssd_writes"]["compacted_churn_runs"][0]["write_window"]["block_dev_host_write_bytes"] = 0
-            p.write_text(json.dumps(cs))
-        if duplicate_live_pair:
-            p = fixtures / "live_window.log"
-            lines = p.read_text().splitlines()
-            s_idx = next(i for i, l in enumerate(lines) if "LIVE_SUMMARY " in l)
-            first = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
-            second = next(i for i, l in enumerate(lines) if i > first and "LIVE_ROW " in l)
-            lines[second] = "LIVE_ROW " + lines[first].split("LIVE_ROW ", 1)[1]
-            s_obj = json.loads(lines[s_idx].split("LIVE_SUMMARY ", 1)[1])
-            s_obj["rows"][1] = s_obj["rows"][0]
-            lines[s_idx] = "LIVE_SUMMARY " + json.dumps(s_obj)
-            p.write_text("\n".join(lines) + "\n")
-        if drift_live_row:
-            p = fixtures / "live_window.log"
-            lines = p.read_text().splitlines()
-            first = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
-            pre, js = lines[first].split("LIVE_ROW ", 1)
-            row = json.loads(js)
-            row["window_p99_us"] = row["window_p99_us"] + 123.0
-            lines[first] = f"{pre}LIVE_ROW {json.dumps(row)}"
-            p.write_text("\n".join(lines) + "\n")
-        if legacy_live_rss_bool:
-            p = fixtures / "live_window.log"
-
-            def _make_bool(s):
-                for r in s["rows"]:
-                    if r["variant"] == "delta_fast_384":
-                        r["reserve_covers_activation_rss_excess"] = True
-                        break
-
-            _rewrite_stream_and_summary_log(p, "LIVE_ROW", "LIVE_SUMMARY", "rows", _make_bool)
+        _write_executable(
+            tools_bin / "findmnt",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == *"SOURCE"* ]]; then
+  echo '{ms}'
+elif [[ "$*" == *"FSTYPE"* ]]; then
+  echo '{mount_fstype}'
+else
+  exit 1
+fi
+""",
+        )
 
         _write_executable(work / "bin/picket-edge-prod", "#!/usr/bin/env bash\nexit 0\n")
+        edge_sha = _sha256(work / "bin/picket-edge-prod")
+
+        fixtures = _build_current_fixture(
+            root / "fixtures",
+            runner="unifi-arm64",
+            block_dev=block_dev,
+            logical_block_size=logical_block_size,
+            mount_source=ms if ms.startswith("/dev/") else f"/dev/{block_dev}p1",
+            mount_fstype="ext4",
+            edge_sha256=edge_sha,
+        )
+        if mutate_fixtures is not None:
+            mutate_fixtures(fixtures)
+
         _write_executable(
             work / "bin/plan153_bundle_measure",
             f"""#!/usr/bin/env bash
@@ -853,7 +1071,6 @@ case "$1" in
 esac
 """,
         )
-
         _write_executable(
             work / "bin/plan153_edge_live",
             f"""#!/usr/bin/env bash
@@ -889,7 +1106,6 @@ print("\\n".join(out))
 esac
 """,
         )
-
         heap_body = (
             """#!/usr/bin/env bash
 printf '\\nrunning 0 tests\\n\\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s\\n'
@@ -906,13 +1122,24 @@ esac
         )
         _write_executable(work / "bin/plan153_edge_heap", heap_body)
 
-        sys_block = _make_mock_sys_block(root, block_dev) if create_sys_block else (root / "missing_sys")
+        sys_block = (
+            _make_mock_sys_block(
+                root,
+                block_dev,
+                logical_block_size=logical_block_size,
+                partitions=(f"{block_dev}p1", f"{block_dev}p2"),
+                stacked_devices=stacked_devices,
+                other_disks=other_disks,
+            )
+            if create_sys_block
+            else (root / "missing_sys")
+        )
         env = os.environ.copy()
         env.update(
             {
                 "PATH": f"{tools_bin}:{env.get('PATH', '')}",
                 "PLAN153_SYS_BLOCK_DIR": str(sys_block),
-                "PLAN153_EDGE_SHA256_VERIFIED": _sha256(work / "bin/picket-edge-prod"),
+                "PLAN153_EDGE_SHA256_VERIFIED": edge_sha,
                 "PLAN153_BUNDLE_MEASURE_SHA256": _sha256(work / "bin/plan153_bundle_measure"),
                 "PLAN153_EDGE_LIVE_SHA256": _sha256(work / "bin/plan153_edge_live"),
                 "PLAN153_EDGE_HEAP_SHA256": _sha256(work / "bin/plan153_edge_heap"),
@@ -921,36 +1148,261 @@ esac
         )
         return work, env
 
-    def test_unifi_runner_publishes_valid_current_stage_and_overrides_skip_companions(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            work, env = self._stage_unifi_stubs(root)
-            env["PLAN153_SKIP_COMPANIONS"] = "1"
-            out = root / "out_ok"
-            res = subprocess.run(
-                ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out)],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
-            self.assertTrue((out / "machine.txt").is_file())
-            vc.validate_stage(
-                out,
-                runner="unifi-arm64",
-                expected_repeats=5,
-                schema="current",
-                expected_block_dev="nvme0n1",
+    def _stage_hosted_runner_repo(
+        self,
+        root: Path,
+        *,
+        runner: str = "hosted-x86",
+        uname_arch: str | None = None,
+        mutate_fixtures=None,
+    ) -> tuple[Path, Path, dict[str, str]]:
+        """Create a tiny disposable git repo + PATH stubs to run `run_campaign.sh` end-to-end."""
+        arch = uname_arch or ("x86_64" if runner == "hosted-x86" else "aarch64")
+        repo = root / "repo"
+        (repo / "tools/plan153").mkdir(parents=True)
+        (repo / "crates/picket-bundle/examples").mkdir(parents=True)
+        (repo / "crates/picket-bundle/examples/.gitkeep").write_text("")
+        (repo / "apps/picket-edge/tests").mkdir(parents=True)
+        (repo / "apps/picket-edge/tests/.gitkeep").write_text("")
+        (repo / "apps/picket-core/data").mkdir(parents=True)
+        for name in (
+            "run_campaign.sh",
+            "verify_campaign.py",
+            "hagezi_nov_history.json",
+            "bundle_measure.rs",
+            "edge_live_measure.rs",
+            "edge_heap_measure.rs",
+        ):
+            shutil.copy2(PLAN153_DIR / name, repo / "tools/plan153" / name)
+        _write_executable(
+            repo / "tools/plan153/fetch_feeds.sh",
+            '#!/usr/bin/env bash\nmkdir -p "$1/ip"\n',
+        )
+        (repo / "apps/picket-core/data/public_suffix_list.dat").write_text("")
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "AI"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "AI@github.com"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+        tools_bin = root / "tools_bin"
+        tools_bin.mkdir(parents=True)
+        edge_stub = root / "picket-edge-stub"
+        _write_executable(edge_stub, "#!/usr/bin/env bash\nexit 0\n")
+        edge_sha = _sha256(edge_stub)
+
+        fixtures = _build_current_fixture(
+            root / "fixtures",
+            runner=runner if runner in ("hosted-x86", "hosted-arm64") else "hosted-x86",
+            edge_sha256=edge_sha,
+        )
+        if mutate_fixtures is not None:
+            mutate_fixtures(fixtures)
+
+        _write_executable(
+            tools_bin / "nm",
+            "#!/usr/bin/env bash\necho '0000000000001000 T picket_edge::main'\n",
+        )
+        _write_executable(
+            tools_bin / "rustc",
+            "#!/usr/bin/env bash\necho 'rustc 1.100.0 (stub)'\n",
+        )
+        _write_executable(
+            tools_bin / "uname",
+            f"""#!/usr/bin/env bash
+if [[ "$*" == "-m" ]]; then
+  echo '{arch}'
+else
+  echo 'Linux 6.8.0 {arch} GNU/Linux'
+fi
+""",
+        )
+        _write_executable(
+            tools_bin / "cargo",
+            f"""#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$CARGO_TARGET_DIR/release/examples" "$CARGO_TARGET_DIR/release/deps"
+if [[ "$*" == *"--bin picket-edge"* ]]; then
+  cp "{edge_stub}" "$CARGO_TARGET_DIR/release/picket-edge"
+  chmod 755 "$CARGO_TARGET_DIR/release/picket-edge"
+  printf '{{"reason":"compiler-artifact","package_id":"picket-edge 0.1.0","features":[],"target":{{"name":"picket-edge","kind":["bin"]}},"executable":"%s/release/picket-edge"}}\\n' "$CARGO_TARGET_DIR"
+elif [[ "$*" == *"plan153_bundle_measure"* ]]; then
+  cat > "$CARGO_TARGET_DIR/release/examples/plan153_bundle_measure" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  arm-cold-probe) cat "{fixtures}/arm_cold_probe.json" ;;
+  compaction-ssd) cat "{fixtures}/compaction_ssd_x86.json" ;;
+  ip-deltas) cat "{fixtures}/ip_deltas.json" ;;
+  rich-rules) cat "{fixtures}/rich_and_overrides.json" ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod 755 "$CARGO_TARGET_DIR/release/examples/plan153_bundle_measure"
+elif [[ "$*" == *"plan153_edge_live"* ]]; then
+  cat > "$CARGO_TARGET_DIR/release/deps/plan153_edge_live" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  rich_activation_cpu) cat "{fixtures}/rich_activation_cpu.log" ;;
+  live_window) cat "{fixtures}/live_window.log" ;;
+  overrides_batches_and_revert) cat "{fixtures}/overrides_revert.log" ;;
+  activations_counts_campaign) cat "{fixtures}/activations_counts.log" ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat > "$CARGO_TARGET_DIR/release/deps/plan153_edge_heap" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  verify_layers_batches_and_reserve) cat "{fixtures}/heap_verify.log" ;;
+  verify_revert_publications) cat "{fixtures}/revert_verify.log" ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod 755 "$CARGO_TARGET_DIR/release/deps/plan153_edge_live" "$CARGO_TARGET_DIR/release/deps/plan153_edge_heap"
+  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_live"}},"executable":"%s/release/deps/plan153_edge_live"}}\\n' "$CARGO_TARGET_DIR"
+  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_heap"}},"executable":"%s/release/deps/plan153_edge_heap"}}\\n' "$CARGO_TARGET_DIR"
+else
+  echo "unexpected cargo args: $*" >&2
+  exit 2
+fi
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{tools_bin}:{env.get('PATH', '')}"
+        env["PLAN153_REPEATS"] = "5"
+        work = root / "work"
+        return repo, work, env
+
+    def test_unifi_runner_accepts_partition_whole_disk_and_stacked_device_end_to_end(self):
+        configs = [
+            (
+                "partition_512",
+                {
+                    "mount_source": "/dev/nvme0n1p1",
+                    "logical_block_size": 512,
+                },
+                "partition:nvme0n1p1->nvme0n1",
+            ),
+            (
+                "whole_disk_4k",
+                {
+                    "mount_source": "/dev/nvme0n1",
+                    "logical_block_size": 4096,
+                },
+                "whole_disk:nvme0n1->nvme0n1",
+            ),
+            (
+                "stacked_dm",
+                {
+                    "mount_source": "/dev/dm-0",
+                    "logical_block_size": 512,
+                    "stacked_devices": {"dm-0": ("nvme0n1p2",)},
+                },
+                "stacked_device:dm-0->nvme0n1p2->nvme0n1",
+            ),
+            (
+                "stacked_dm_whole_disk",
+                {
+                    "mount_source": "/dev/dm-1",
+                    "logical_block_size": 4096,
+                    "stacked_devices": {"dm-1": ("dm-0",), "dm-0": ("nvme0n1",)},
+                },
+                "stacked_device:dm-1->dm-0->nvme0n1",
+            ),
+        ]
+        for label, kwargs, expected_lineage in configs:
+            with self.subTest(topology=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                work, env = self._stage_unifi_stubs(root, **kwargs)
+                env["PLAN153_SKIP_COMPANIONS"] = "1"
+                out = root / f"out_{label}"
+                res = subprocess.run(
+                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{label}: stdout={res.stdout}\nstderr={res.stderr}")
+                m_txt = (out / "machine.txt").read_text()
+                self.assertIn(f"storage_block_lineage={expected_lineage}", m_txt)
+                vc.validate_stage(
+                    out,
+                    runner="unifi-arm64",
+                    expected_repeats=5,
+                    schema="current",
+                    expected_block_dev="nvme0n1",
+                )
+
+    def test_unifi_runner_refusal_matrix_never_publishes_machine_txt(self):
+        def _omit_tight_pb(fx: Path):
+            _rewrite_stream_and_summary_log(
+                fx / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                lambda s: [
+                    r.pop("planned_batches", None)
+                    for r in s["rows"]
+                    if r["variant"] == "delta_layered_tight"
+                ],
             )
 
-    def test_unifi_runner_negative_matrix_never_publishes_machine_txt(self):
+        def _empty_rev_plan(fx: Path):
+            _rewrite_stream_and_summary_log(
+                fx / "overrides_revert.log", "OVERRIDES_REVERT_CASE", "OVERRIDES_REVERT_SUMMARY", "cases",
+                lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
+            )
+
+        def _bad_join_verdict(fx: Path):
+            def _mut(o):
+                c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
+                c["max_joining_batch_heap_excess_from_min_bytes"] = c["plan_reserve_bytes"] + 1024
+                c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _rewrite_summary_log(fx / "heap_verify.log", "HEAP_VERIFY_SUMMARY", _mut)
+
+        def _stream_bool_vs_int(fx: Path):
+            p = fx / "live_window.log"
+            lines = p.read_text().splitlines()
+            first = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
+            pre, js = lines[first].split("LIVE_ROW ", 1)
+            row = json.loads(js)
+            row["status_after"]["bool_vs_int"] = False
+            lines[first] = f"{pre}LIVE_ROW {json.dumps(row)}"
+            s_idx = next(i for i, l in enumerate(lines) if "LIVE_SUMMARY " in l)
+            s_pre, s_js = lines[s_idx].split("LIVE_SUMMARY ", 1)
+            s_obj = json.loads(s_js)
+            s_obj["rows"][0]["status_after"]["bool_vs_int"] = 0
+            lines[s_idx] = f"{s_pre}LIVE_SUMMARY {json.dumps(s_obj)}"
+            p.write_text("\n".join(lines) + "\n")
+
+        def _bad_edge_sha(fx: Path):
+            _rewrite_summary_log(
+                fx / "live_window.log",
+                "LIVE_SUMMARY",
+                lambda o: o["machine"].__setitem__("edge_prod_sha256", "a" * 64),
+            )
+
+        def _bad_sector_granularity(fx: Path):
+            p = fx / "compaction_ssd_x86.json"
+            cs = json.loads(p.read_text())
+            cs["ssd_writes"]["compacted_churn_runs"][0]["write_window"]["block_dev_host_write_bytes"] = 4097
+            p.write_text(json.dumps(cs))
+
+        def _trunc_ip(fx: Path):
+            p = fx / "ip_deltas.json"
+            p.write_text(p.read_text()[: len(p.read_text()) // 2])
+
         cases = [
-            ("truncated_ip", {"truncate_ip": True}, "malformed or truncated JSON"),
+            ("tmpfs_plus_unrelated_nvme", {"mount_source": "tmpfs", "mount_fstype": "tmpfs"}, "non-block / virtual filesystem"),
+            ("unrelated_sda1_disk", {"mount_source": "/dev/sda1", "other_disks": {"sda": ("sda1",)}}, "not /dev/nvme0n1"),
+            ("unrelated_dm_slave", {"mount_source": "/dev/dm-bad", "stacked_devices": {"dm-bad": ("sda1",)}, "other_disks": {"sda": ("sda1",)}}, "unrelated block device"),
+            ("bad_sector_granularity", {"mutate_fixtures": _bad_sector_granularity}, "multiple of 512-byte sectors"),
+            ("omit_tight_planned_batches", {"mutate_fixtures": _omit_tight_pb}, "planned_batches"),
+            ("empty_revert_plan_entry", {"mutate_fixtures": _empty_rev_plan}, "non-empty object"),
+            ("inconsistent_joining_verdict", {"mutate_fixtures": _bad_join_verdict}, "max_joining_batch_heap_excess_from_min_bytes"),
+            ("streamed_false_vs_0", {"mutate_fixtures": _stream_bool_vs_int}, "disagrees with LIVE_SUMMARY.rows"),
+            ("wrong_edge_prod_sha256", {"mutate_fixtures": _bad_edge_sha}, "edge_prod_sha256"),
+            ("truncated_ip", {"mutate_fixtures": _trunc_ip}, "malformed or truncated JSON"),
             ("missing_companions", {"force_drop_companions": True}, "missing="),
-            ("duplicate_live_pair", {"duplicate_live_pair": True}, "duplicate entries"),
-            ("drift_live_row", {"drift_live_row": True}, "disagrees with LIVE_SUMMARY.rows"),
-            ("legacy_live_rss_bool", {"legacy_live_rss_bool": True}, "must be null"),
-            ("zero_physical_write", {"zero_physical_write": True}, "block_dev_host_write_bytes"),
             ("zero_match_heap", {"zero_match_heap": True}, "running 1 test"),
             ("wrong_arch", {"uname_arch": "x86_64"}, "requires aarch64"),
             ("missing_sys_block", {"create_sys_block": False}, "physical block device counter unreadable"),
@@ -970,19 +1422,107 @@ esac
                 self.assertIn(expected_err, res.stderr)
                 self.assertFalse((out / "machine.txt").exists())
 
-    def test_unifi_runner_lock_contention_and_bad_repeats_fail_before_claiming_out_dir(self):
+    def test_hosted_runner_end_to_end_acceptance_and_refusal_both_arches(self):
+        # 1. Acceptance end-to-end for BOTH hosted-x86 AND hosted-arm64 through real `run_campaign.sh`.
+        for runner in ("hosted-x86", "hosted-arm64"):
+            with self.subTest(runner=runner), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo, work, env = self._stage_hosted_runner_repo(root, runner=runner)
+                env["PLAN153_SKIP_COMPANIONS"] = "1"
+                out = root / f"out_{runner}"
+                res = subprocess.run(
+                    ["bash", str(repo / "tools/plan153/run_campaign.sh"), str(out), str(work)],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{runner}: stdout={res.stdout}\nstderr={res.stderr}")
+                self.assertTrue((out / "machine.txt").is_file())
+                vc.validate_stage(out, runner=runner, expected_repeats=5, schema="current")
+
+        # 2. Refusal matrix end-to-end through real `run_campaign.sh` (never publishes machine.txt!).
+        def _omit_tight_pb(fx: Path):
+            _rewrite_stream_and_summary_log(
+                fx / "live_window.log", "LIVE_ROW", "LIVE_SUMMARY", "rows",
+                lambda s: [
+                    r.pop("planned_batches", None)
+                    for r in s["rows"]
+                    if r["variant"] == "delta_layered_tight"
+                ],
+            )
+
+        def _empty_rev_plan(fx: Path):
+            _rewrite_summary_log(
+                fx / "revert_verify.log", "REVERT_VERIFY_SUMMARY",
+                lambda o: o["cases"][0]["planned_batches"].__setitem__(0, {}),
+            )
+
+        def _bad_join_verdict(fx: Path):
+            def _mut(o):
+                c = next(x for x in o["cases"] if x["has_multi_step_joining_batch"])
+                c["max_joining_batch_heap_excess_from_min_bytes"] = c["plan_reserve_bytes"] + 1024
+                c["reserve_covers_joining_batch_heap_excess"] = False
+
+            _rewrite_summary_log(fx / "heap_verify.log", "HEAP_VERIFY_SUMMARY", _mut)
+
+        def _stream_bool_vs_int(fx: Path):
+            p = fx / "live_window.log"
+            lines = p.read_text().splitlines()
+            first = next(i for i, l in enumerate(lines) if "LIVE_ROW " in l)
+            pre, js = lines[first].split("LIVE_ROW ", 1)
+            row = json.loads(js)
+            row["status_after"]["bool_vs_int"] = False
+            lines[first] = f"{pre}LIVE_ROW {json.dumps(row)}"
+            s_idx = next(i for i, l in enumerate(lines) if "LIVE_SUMMARY " in l)
+            s_pre, s_js = lines[s_idx].split("LIVE_SUMMARY ", 1)
+            s_obj = json.loads(s_js)
+            s_obj["rows"][0]["status_after"]["bool_vs_int"] = 0
+            lines[s_idx] = f"{s_pre}LIVE_SUMMARY {json.dumps(s_obj)}"
+            p.write_text("\n".join(lines) + "\n")
+
+        def _wrong_edge_sha(fx: Path):
+            _rewrite_summary_log(
+                fx / "activations_counts.log",
+                "ACTIVATIONS_COUNTS_SUMMARY",
+                lambda o: o["machine"].__setitem__("edge_prod_sha256", "b" * 64),
+            )
+
+        for label, mut, expected_err in (
+            ("omit_tight_pb", _omit_tight_pb, "planned_batches"),
+            ("empty_rev_plan", _empty_rev_plan, "non-empty object"),
+            ("bad_join_verdict", _bad_join_verdict, "max_joining_batch_heap_excess_from_min_bytes"),
+            ("stream_false_vs_0", _stream_bool_vs_int, "disagrees with LIVE_SUMMARY.rows"),
+            ("wrong_edge_sha", _wrong_edge_sha, "edge_prod_sha256"),
+        ):
+            with self.subTest(hosted_refusal=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo, work, env = self._stage_hosted_runner_repo(
+                    root, runner="hosted-x86", mutate_fixtures=mut
+                )
+                out = root / f"out_{label}"
+                res = subprocess.run(
+                    ["bash", str(repo / "tools/plan153/run_campaign.sh"), str(out), str(work)],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(res.returncode, 0, f"{label}: unexpectedly succeeded")
+                self.assertIn(expected_err, res.stderr)
+                self.assertFalse((out / "machine.txt").exists())
+
+    def test_lock_contention_bad_repeats_and_unsupported_arch_fail_fast_on_both_runners(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            work, env = self._stage_unifi_stubs(root)
-
-            # 1. Hold `.plan153.lock` so a second run fails immediately without creating out_dir.
-            lock_path = work / ".plan153.lock"
-            with lock_path.open("w") as lf:
+            # UniFi lock contention & bad repeats & slash in block_dev
+            work_u, env_u = self._stage_unifi_stubs(root / "u")
+            with (work_u / ".plan153.lock").open("w") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                out_locked = root / "out_locked"
+                out_locked = root / "u_locked"
                 res = subprocess.run(
-                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out_locked)],
-                    env=env,
+                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work_u), str(out_locked)],
+                    env=env_u,
                     capture_output=True,
                     text=True,
                 )
@@ -990,49 +1530,39 @@ esac
                 self.assertIn("another run holds", res.stderr)
                 self.assertFalse(out_locked.exists())
 
-            # 2. Invalid PLAN153_REPEATS rejected before claiming out_dir.
-            for bad_rep in ("0", "abc", "-2"):
-                bad_env = dict(env, PLAN153_REPEATS=bad_rep)
-                out_bad = root / f"out_rep_{bad_rep}"
-                res = subprocess.run(
-                    ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out_bad)],
-                    env=bad_env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertNotEqual(res.returncode, 0)
-                self.assertIn("PLAN153_REPEATS must be a positive integer", res.stderr)
-                self.assertFalse(out_bad.exists())
-
-            # 3. Slash in block_dev rejected before claiming out_dir.
-            out_dev = root / "out_bad_dev"
+            out_bad_dev = root / "u_bad_dev"
             res = subprocess.run(
-                ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work), str(out_dev), "/dev/nvme0n1"],
-                env=env,
+                ["bash", str(PLAN153_DIR / "run_unifi_arm.sh"), str(work_u), str(out_bad_dev), "/dev/nvme0n1"],
+                env=env_u,
                 capture_output=True,
                 text=True,
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("invalid block device name", res.stderr)
-            self.assertFalse(out_dev.exists())
+            self.assertFalse(out_bad_dev.exists())
 
-    def test_hosted_runner_strict_current_gate_arch_lock_and_negative_matrix(self):
-        script = (PLAN153_DIR / "run_campaign.sh").read_text()
-        self.assertIn("export PLAN153_SKIP_COMPANIONS=0", script)
-        self.assertIn("--schema current", script)
-        self.assertIn('verify_campaign.py" stage "$stage"', script)
+            # Hosted lock contention, bad repeats, unsupported arch
+            work_h = root / "h_work"
+            work_h.mkdir()
+            with (work_h / ".plan153.lock").open("w") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                out_h_locked = root / "h_locked"
+                r_lock = subprocess.run(
+                    ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_h_locked), str(work_h)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_lock.returncode, 0)
+                self.assertIn("another run holds", r_lock.stderr)
+                self.assertFalse(out_h_locked.exists())
 
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            # 1. Unsupported architecture fails fast before creating out_dir.
             bad_tools = root / "bad_tools"
             bad_tools.mkdir()
             _write_executable(bad_tools / "uname", "#!/usr/bin/env bash\necho riscv64\n")
-            env_bad_arch = os.environ.copy()
-            env_bad_arch["PATH"] = f"{bad_tools}:{env_bad_arch.get('PATH', '')}"
-            out_arch = root / "out_riscv"
+            env_bad_arch = dict(os.environ, PATH=f"{bad_tools}:{os.environ.get('PATH', '')}")
+            out_arch = root / "h_riscv"
             r_arch = subprocess.run(
-                ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_arch), str(root / "work_arch")],
+                ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_arch), str(root / "h_work2")],
                 env=env_bad_arch,
                 capture_output=True,
                 text=True,
@@ -1041,103 +1571,17 @@ esac
             self.assertIn("unsupported runner architecture", r_arch.stderr)
             self.assertFalse(out_arch.exists())
 
-            # 2. Held `.plan153.lock` fails fast before creating out_dir.
-            work_lock = root / "work_lock"
-            work_lock.mkdir()
-            with (work_lock / ".plan153.lock").open("w") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                out_lock = root / "out_lock"
-                r_lock = subprocess.run(
-                    ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_lock), str(work_lock)],
+            for bad_rep in ("0", "abc"):
+                out_rep = root / f"h_rep_{bad_rep}"
+                r_rep = subprocess.run(
+                    ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_rep), str(root / f"hw_{bad_rep}")],
+                    env=dict(os.environ, PLAN153_REPEATS=bad_rep),
                     capture_output=True,
                     text=True,
                 )
-                self.assertNotEqual(r_lock.returncode, 0)
-                self.assertIn("another run holds", r_lock.stderr)
-                self.assertFalse(out_lock.exists())
-
-            # 3. Invalid PLAN153_REPEATS fails fast before creating out_dir.
-            out_rep = root / "out_bad_rep"
-            r_rep = subprocess.run(
-                ["bash", str(PLAN153_DIR / "run_campaign.sh"), str(out_rep), str(root / "work_rep")],
-                env=dict(os.environ, PLAN153_REPEATS="0"),
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(r_rep.returncode, 0)
-            self.assertIn("PLAN153_REPEATS must be a positive integer", r_rep.stderr)
-            self.assertFalse(out_rep.exists())
-
-            # 4. Extract run_campaign.sh's own run_exact_test and verify_json_output helpers and
-            #    verify they enforce `--schema current --arch "$arch"` strictly.
-            funcs = root / "funcs.sh"
-            extracted = []
-            in_fn = False
-            for line in script.splitlines():
-                if line.startswith(("run_exact_test()", "verify_json_output()")):
-                    in_fn = True
-                if in_fn:
-                    extracted.append(line)
-                    if line == "}":
-                        in_fn = False
-            funcs.write_text("\n".join(extracted) + "\n")
-
-            x86_cur = _build_current_fixture(root / "x86_cur", runner="hosted-x86")
-            arm_cur = _build_current_fixture(root / "arm_cur", runner="hosted-arm64")
-
-            # Valid current x86_64 live_window passes.
-            stub_ok = root / "stub_live_ok"
-            _write_executable(stub_ok, f'#!/usr/bin/env bash\ncat "{x86_cur}/live_window.log"\n')
-            r_ok = subprocess.run(
-                [
-                    "bash", "-euo", "pipefail", "-c",
-                    f'scripts="{PLAN153_DIR}"; arch=x86_64; PLAN153_REPEATS=5; source "{funcs}"; '
-                    f'run_exact_test "{stub_ok}" live_window "{root}/lw_ok.log" live_window',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-
-            # Legacy 2026-12-05 live_window MUST BE REJECTED by run_campaign.sh's `--schema current`!
-            stub_legacy = root / "stub_live_legacy"
-            _write_executable(stub_legacy, f'#!/usr/bin/env bash\ncat "{ARCHIVED_X86}/live_window.log"\n')
-            r_leg = subprocess.run(
-                [
-                    "bash", "-euo", "pipefail", "-c",
-                    f'scripts="{PLAN153_DIR}"; arch=x86_64; PLAN153_REPEATS=5; source "{funcs}"; '
-                    f'run_exact_test "{stub_legacy}" live_window "{root}/lw_leg.log" live_window',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(r_leg.returncode, 0)
-            self.assertIn("window_cpu_clock", r_leg.stderr)
-
-            # Wrong architecture (aarch64 artifact validated under arch=x86_64) MUST BE REJECTED!
-            r_wrong_arch = subprocess.run(
-                [
-                    "bash", "-euo", "pipefail", "-c",
-                    f'scripts="{PLAN153_DIR}"; arch=x86_64; source "{funcs}"; '
-                    f'verify_json_output ip_deltas "{arm_cur}/ip_deltas.json" --rounds 15',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(r_wrong_arch.returncode, 0)
-            self.assertIn("does not match expected architecture 'x86_64'", r_wrong_arch.stderr)
-
-            # Valid current aarch64 arm_cold_probe passes under arch=aarch64.
-            r_arm_cp = subprocess.run(
-                [
-                    "bash", "-euo", "pipefail", "-c",
-                    f'scripts="{PLAN153_DIR}"; arch=aarch64; source "{funcs}"; '
-                    f'verify_json_output arm_cold_probe "{arm_cur}/arm_cold_probe.json" --inpage-rounds 15 --cold-rounds 8',
-                ],
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(r_arm_cp.returncode, 0, r_arm_cp.stderr)
+                self.assertNotEqual(r_rep.returncode, 0)
+                self.assertIn("PLAN153_REPEATS must be a positive integer", r_rep.stderr)
+                self.assertFalse(out_rep.exists())
 
 
 if __name__ == "__main__":

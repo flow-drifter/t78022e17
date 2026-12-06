@@ -172,6 +172,7 @@ run_exact_test() {
   python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$log_path" \
     --schema current \
     --arch "$arch" \
+    --edge-sha256 "$EDGE_PROD_SHA256" \
     --repeats "$PLAN153_REPEATS"
 }
 
@@ -229,6 +230,7 @@ fi
 python3 "$scripts/verify_campaign.py" stage "$stage" \
   --schema current \
   --runner "$runner_kind" \
+  --edge-sha256 "$EDGE_PROD_SHA256" \
   --repeats "$PLAN153_REPEATS" \
   --rounds 15 \
   --inpage-rounds 15 \

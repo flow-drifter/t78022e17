@@ -59,6 +59,13 @@ fi
 [[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
 [[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
 
+# Verify BEFORE claiming out_arg that work_dir resides on a real block filesystem physically
+# backed by /dev/$block_dev (whole disk, partition, or stacked device), not tmpfs or an unrelated disk.
+mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
+mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
+storage_meta=$(python3 "$validator" check-storage "$mount_src" "$mount_fstype" "$block_dev" --sys-block "$sys_block")
+nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
+
 # A run's results stand alone: the output directory must not exist yet, and the run claims it
 # with a plain mkdir, which only one run can win. It stays empty until the run ends (below).
 mkdir -p "$(dirname "$out_arg")"
@@ -112,11 +119,8 @@ export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit_by_sha256"
 mkdir -p "$PLAN153_SSD_DIR" "$scratch/probe_ssd" "$scratch/compaction_ssd"
 
 # Collect sanitized machine & storage metadata (no hostnames, no volume UUIDs).
-mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
-mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
 nvme_model=$(tr -s ' ' < "$sys_block/$block_dev/device/model" 2>/dev/null | sed 's/^ //;s/ $//' || echo unknown)
 nvme_size_gib=$(awk '{printf "%.1f", $1 * 512 / 1073741824}' "$sys_block/$block_dev/size" 2>/dev/null || echo unknown)
-nvme_logical_bs=$(cat "$sys_block/$block_dev/queue/logical_block_size" 2>/dev/null || echo unknown)
 
 {
   echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -125,11 +129,9 @@ nvme_logical_bs=$(cat "$sys_block/$block_dev/queue/logical_block_size" 2>/dev/nu
   echo "edge_prod_sha256=$EDGE_PROD_SHA256"
   echo "edge_prod_features=$PLAN153_EDGE_FEATURES"
   echo "storage_block_dev=/dev/$block_dev"
-  echo "storage_mount_source=$mount_src"
-  echo "storage_mount_fstype=$mount_fstype"
+  printf '%s\n' "$storage_meta"
   echo "storage_nvme_model=$nvme_model"
   echo "storage_nvme_size_gib=$nvme_size_gib"
-  echo "storage_logical_block_size=$nvme_logical_bs"
   echo "cpu0_governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
   echo "cpu0_freq_khz=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo unknown)"
   lscpu 2>/dev/null || true
@@ -146,6 +148,7 @@ run_exact_test() {
   python3 "$validator" artifact "$artifact_kind" "$log_path" \
     --schema current \
     --arch aarch64 \
+    --edge-sha256 "$EDGE_PROD_SHA256" \
     --repeats "$PLAN153_REPEATS"
 }
 
@@ -176,7 +179,9 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
   --block-dev "$block_dev" \
   --write-ssd 1 \
   > "$stage/compaction_ssd_x86.json"
-verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json" --block-dev "$block_dev"
+verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json" \
+  --block-dev "$block_dev" \
+  --logical-block-size "$nvme_logical_bs"
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
@@ -215,6 +220,7 @@ python3 "$validator" stage "$stage" \
   --schema current \
   --runner unifi-arm64 \
   --block-dev "$block_dev" \
+  --edge-sha256 "$EDGE_PROD_SHA256" \
   --repeats "$PLAN153_REPEATS" \
   --rounds 15 \
   --inpage-rounds 15 \
