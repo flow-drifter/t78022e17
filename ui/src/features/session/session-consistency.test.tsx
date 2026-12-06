@@ -1529,7 +1529,11 @@ describe("answers that don't come", () => {
       await user.click(screen.getByRole("button", { name: "Sign out" }));
       // Held behind the change until its deadline; then it goes.
       expect(mutations(calls)).toHaveLength(1);
-      expect(await within(form).findByText(/may or may not have changed/, undefined, T)).toBeInTheDocument();
+      // The queued sign-out can already have made the form inert beneath the sign-in dialog.
+      const alert = await within(form).findByRole("alert", { hidden: true }, T);
+      expect(alert).toHaveTextContent("Password change unconfirmed");
+      expect(alert).toHaveTextContent(/may or may not have changed/);
+      expect(alert).not.toHaveTextContent("The password was not changed");
       expect(await screen.findByRole("dialog", { name: "Sign in to Picket" }, T)).toBeInTheDocument();
       expect(mutations(calls).map((c) => `${c.method} ${c.path}`)).toEqual(["POST /account/password", "DELETE /session"]);
       await act(async () => lateAnswer());

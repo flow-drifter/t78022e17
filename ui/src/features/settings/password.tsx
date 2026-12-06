@@ -8,7 +8,7 @@ import { client, unwrap } from "@/api/http";
 import { qk, useSession, useSessionDetails } from "@/api/queries";
 import { OutcomeUnknown, session as sessionState, withDeadline } from "@/api/session";
 import { Field } from "@/components/patterns/field";
-import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
+import { OutcomeNote, useOutcome, type Outcome } from "@/components/patterns/outcome";
 import { Facts, Panel } from "@/components/patterns/page";
 import { ErrorState } from "@/components/patterns/states";
 import { Button } from "@/components/ui/button";
@@ -44,10 +44,21 @@ export function passwordRefusal(e: unknown): string {
     case 429:
       return `Too many failed sign-ins or password checks from this address. Nothing was changed.${wait}`;
     case 503:
-      return `Core is checking too many passwords at once. Nothing was changed.${wait}`;
+      if (e.code === "busy") return `Core is checking too many passwords at once. Nothing was changed.${wait}`;
+      return e.retryAfter === null ? e.message : `${e.message} · Retry after ${formatSeconds(e.retryAfter)}`;
     default:
       return errorMessage(e);
   }
+}
+
+function passwordOutcome(outcome: Outcome | null): Outcome | null {
+  if (outcome?.state === "running") return null;
+  if (outcome?.state !== "failed") return outcome;
+  return {
+    ...outcome,
+    text: outcome.error instanceof OutcomeUnknown ? "Password change unconfirmed" : outcome.text,
+    error: new Error(passwordRefusal(outcome.error), { cause: outcome.error }),
+  };
 }
 
 function SessionFacts() {
@@ -99,25 +110,19 @@ export function PasswordTab() {
     await run(
       { doing: "Changing the password…", done: "Password changed. Every other browser was signed out; this one has a new sign-in.", failed: "The password was not changed" },
       async () => {
-        try {
-          // Core ends every session, this browser's too, and answers with this browser's new one.
-          // Until that answer lands, a check of the ended one (the event socket's, a read in
-          // flight) waits for it, so the page stays signed in; a sign-out asked meanwhile is sent
-          // after it (api/session.ts).
-          await sessionState.changeCookie(() => {
-            // The whole answer within the deadline: a change answered too late may or may not
-            // have been made (`OutcomeUnknown`), and the sign-ins queued after it go on.
-            const abort = new AbortController();
-            return withDeadline(
-              unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal: abort.signal })),
-              passwordChange.timeoutMs,
-              () => new OutcomeUnknown(PASSWORD_UNKNOWN),
-              () => abort.abort(),
-            );
-          });
-        } catch (err) {
-          throw new Error(passwordRefusal(err), { cause: err });
-        }
+        // Core ends every session, this browser's too, and answers with this browser's new one.
+        // Until that answer lands, a check of the ended one (the event socket's, a read in
+        // flight) waits for it, so the page stays signed in; a sign-out asked meanwhile is sent
+        // after it (api/session.ts).
+        await sessionState.changeCookie(() => {
+          const abort = new AbortController();
+          return withDeadline(
+            unwrap(client.POST("/api/ui/v1/account/password", { body: { current, new: next }, signal: abort.signal })),
+            passwordChange.timeoutMs,
+            () => new OutcomeUnknown(PASSWORD_UNKNOWN),
+            () => abort.abort(),
+          );
+        });
         setCurrent("");
         setNext("");
         setRepeat("");
@@ -156,7 +161,7 @@ export function PasswordTab() {
             <Button type="submit" disabled={busy}>
               {busy ? "Changing the password…" : "Change password"}
             </Button>
-            <OutcomeNote outcome={outcome?.state === "running" ? null : outcome} onDismiss={clear} />
+            <OutcomeNote outcome={passwordOutcome(outcome)} onDismiss={clear} />
           </form>
         )}
       </Panel>

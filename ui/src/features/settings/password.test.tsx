@@ -39,7 +39,7 @@ describe("Settings → Password", () => {
     expect(passwordRefusal(new ApiError(413, "too_large", "x"))).toMatch(/too large for core\. Nothing was changed/);
     expect(passwordRefusal(new ApiError(422, "invalid", "the password is too short"))).toBe("Core refused the new password: the password is too short. Nothing was changed.");
     expect(passwordRefusal(new ApiError(429, "rate_limited", "x", [], 120))).toMatch(/Too many failed sign-ins or password checks from this address\. Nothing was changed\. Try again in 2 min\./);
-    expect(passwordRefusal(new ApiError(503, "unavailable", "x"))).toMatch(/checking too many passwords at once\. Nothing was changed\. Try again shortly\./);
+    expect(passwordRefusal(new ApiError(503, "busy", "x"))).toMatch(/checking too many passwords at once\. Nothing was changed\. Try again shortly\./);
   });
 
   it("shows this browser's sign-in, and marks the fields for a password manager", async () => {
@@ -147,6 +147,21 @@ describe("Settings → Password", () => {
     }
     expect(gets(calls, "/session")).toHaveLength(2);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("shows the session policy refusal and its retry delay on a password change", async () => {
+    const user = userEvent.setup();
+    mockApi([{
+      method: "POST", path: "/account/password", status: 503, refuses: true,
+      body: { error: { code: "unavailable", message: "session policy is updating; try again" } },
+      headers: { "Retry-After": "1" },
+    }]);
+    renderApp("/settings?tab=password");
+    const form = await fill(user, "the old password", "a new long password");
+    const alert = await within(form).findByRole("alert", undefined, T);
+    expect(alert).toHaveTextContent("session policy is updating; try again");
+    expect(alert).toHaveTextContent("Retry after 1 s");
+    expect(alert).not.toHaveTextContent("too many passwords");
   });
 
   it("a wrong current password is said in words, and the typed passwords stay", async () => {
