@@ -570,6 +570,10 @@ publish() { # staging-dir [expected-id]
 	echo "snapshot $pub_id is current: $dir/$SNAPSHOTS_DIR/$pub_id"
 }
 
+# The exit trap owns only paths allocated by this invocation.
+staging=
+captured_manifest=
+
 cleanup_work() {
 	if [ -n "${staging:-}" ]; then
 		rm -rf -- "$staging"
