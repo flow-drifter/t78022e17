@@ -370,7 +370,10 @@ type Held = { state: "fetching" } | { state: "held"; pem: string; computed: stri
  * A root that replaced the one this page opened with: its certificate is fetched at once, over
  * the connection the page still has, and kept in memory to save or copy, because with `web.tls`
  * managed core's web certificate already comes from this root and a new connection (a download
- * link, another part of the UI) may fail. Leaving asks first until it is saved or copied.
+ * link, another part of the UI) may fail. Leaving asks first until it is saved or copied, and only
+ * a certificate whose fingerprint is the one core reported counts: one that differs (the root may
+ * have changed again) or can't be checked here leaves the question in place, and a mismatch offers
+ * a new fetch.
  */
 function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /** The root it replaced, when known. */ from: string | null; /** This page's own change made it. */ mine: boolean; ref?: React.Ref<HTMLDivElement> }) {
   const [held, setHeld] = React.useState<Held>({ state: "fetching" });
@@ -400,6 +403,12 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
   const blocker = useBlocker({ shouldBlockFn: () => needed, enableBeforeUnload: () => needed, withResolver: true });
   const recovery = recoverySteps(web, ca.download);
   const mismatch = held.state === "held" && held.computed !== null && held.computed !== ca.fingerprint;
+  /** The certificate held is the root core reported: saving or copying it is keeping the root. */
+  const verified = held.state === "held" && held.computed === ca.fingerprint;
+  const refetch = () => {
+    setHeld({ state: "fetching" });
+    setAttempt((n) => n + 1);
+  };
   return (
     <>
       <Notice tone="attention" icon={RotateCwIcon} live="polite" testId={mine ? "lanca-rotated" : "lanca-replaced"} title={<>New root for {escapeControl(ca.zones.join(", "))}</>} ref={ref}>
@@ -429,9 +438,14 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                     : "Its fingerprint is the one core reported."}
               </p>
               {mismatch && (
-                <p role="alert" className="font-medium text-critical-foreground">
-                  The certificate fetched has fingerprint <Mono>{escapeControl(held.computed ?? "")}</Mono>, not the one above: the root may have changed again. Check the current root below before installing it.
-                </p>
+                <>
+                  <p role="alert" className="font-medium text-critical-foreground">
+                    The certificate fetched has fingerprint <Mono>{escapeControl(held.computed ?? "")}</Mono>, not the one above: the root may have changed again. Check the current root below before installing it.
+                  </p>
+                  <Button type="button" size="sm" variant="outline" onClick={refetch}>
+                    Fetch it again
+                  </Button>
+                </>
               )}
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -439,7 +453,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   size="sm"
                   onClick={() => {
                     saveBlob(new Blob([held.pem], { type: "application/x-pem-file" }), "picket-lan-ca.pem");
-                    setKept(true);
+                    if (verified) setKept(true);
                   }}
                 >
                   <DownloadIcon /> Save the new root (PEM)
@@ -451,7 +465,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   onClick={() => {
                     void copyText(held.pem).then((ok) => {
                       setCopy(ok ? "copied" : "refused");
-                      if (ok) setKept(true);
+                      if (ok && verified) setKept(true);
                     });
                   }}
                 >
@@ -461,7 +475,15 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                   {copy === "copied" ? "Copied." : copy === "refused" ? "The browser did not allow copying: save the file instead." : ""}
                 </span>
               </div>
-              {affected && <p className="text-small">{kept ? "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page." : "Leaving this page asks first until the root is saved or copied."}</p>}
+              {affected && (
+                <p className="text-small">
+                  {kept
+                    ? "You have the root: install it in this browser (or the system's) trusted authorities, then reload this page."
+                    : verified
+                      ? "Leaving this page asks first until the root is saved or copied."
+                      : "Leaving this page keeps asking: the certificate held isn't known to be the root core reported."}
+                </p>
+              )}
             </>
           )}
           {held.state === "failed" && (
@@ -470,15 +492,7 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
                 The new root could not be fetched (<SafeText>{held.why}</SafeText>).
               </p>
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setHeld({ state: "fetching" });
-                    setAttempt((n) => n + 1);
-                  }}
-                >
+                <Button type="button" size="sm" variant="outline" onClick={refetch}>
                   Fetch it again
                 </Button>
                 <Button asChild size="sm" variant="outline">
@@ -504,7 +518,13 @@ function NewRoot({ ca, web, from, mine, ref }: { ca: LancaView; web: WebTls; /**
             <AlertDialogTitle>Leave without the new root?</AlertDialogTitle>
             <AlertDialogDescription>
               Core&apos;s web certificate comes from the new root now, so this browser may not open Picket again until it trusts that root.{" "}
-              {held.state === "held" ? "Save or copy it on this page first." : "It isn't held on this page yet: stay, and see the ways back in listed with the new root."}
+              {verified
+                ? "Save or copy it on this page first."
+                : mismatch
+                  ? "The certificate this page fetched isn't that root: stay, and fetch it again on this page."
+                  : held.state === "held"
+                    ? "This page can't check the certificate it holds against that root: compare its fingerprint when you install it."
+                    : "It isn't held on this page yet: stay, and see the ways back in listed with the new root."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -871,7 +891,16 @@ function LanCa({ view, readAt, reload }: { view: SettingsView; readAt: number; r
                 </Button>
               </Confirm>
               {changed && (
-                <Button variant="outline" onClick={() => setDraft(ca.zones)} disabled={rotate.isPending}>
+                // The zones core has now, on the root core has now: after another change replaced
+                // the root, the draft's base follows too, so nothing is left unsaved.
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setBase({ fingerprint: ca.fingerprint, zones: ca.zones });
+                    setDraft(ca.zones);
+                  }}
+                  disabled={rotate.isPending}
+                >
                   Undo
                 </Button>
               )}

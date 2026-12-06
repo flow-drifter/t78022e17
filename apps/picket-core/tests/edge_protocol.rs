@@ -2343,6 +2343,25 @@ async fn partial_log_post(
     body: &[u8],
     sent: usize,
 ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    partial_post(
+        e,
+        "/v1/logs",
+        "Content-Encoding: gzip\r\nContent-Type: application/jsonl\r\n",
+        body,
+        sent,
+    )
+    .await
+}
+
+/// Opens a raw HTTP/1.1 `POST path` with `headers` (each line ending in CRLF) and a `body` of
+/// known length, sending only its first `sent` bytes.
+async fn partial_post(
+    e: &FakeEdge,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+    sent: usize,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     use tokio::io::AsyncWriteExt;
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", e.port))
         .await
@@ -2352,7 +2371,7 @@ async fn partial_log_post(
         .await
         .unwrap();
     let head = format!(
-        "POST /v1/logs HTTP/1.1\r\nHost: core\r\nContent-Encoding: gzip\r\nContent-Type: application/jsonl\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: core\r\n{headers}Content-Length: {}\r\n\r\n",
         body.len()
     );
     tls.write_all(head.as_bytes()).await.unwrap();
@@ -2405,6 +2424,182 @@ async fn a_log_post_whose_key_was_replaced_while_its_body_arrived_stores_nothing
     )
     .await;
     assert_eq!(ended, Some(None), "the allow stays on the revoke list");
+}
+
+/// A managed (LAN CA) listener `id` named `name` on `edge`.
+async fn managed_listener(c: &common::Core, id: &str, edge: &str, bind: &str, name: &str) {
+    c.state
+        .config
+        .apply(
+            EntityKind::Listener,
+            Op::Create(json!({"id": id, "name": id, "proto": "dot", "bind": bind, "edges": [edge],
+                              "tls": {"managed": name}})),
+            Actor::cli(),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A CSR's `POST /v1/csr` body for `listener` (a fresh key).
+fn csr_body(listener: &str) -> Value {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let pem = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .serialize_request(&key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    json!({"csr_pem": pem, "listener": listener})
+}
+
+/// Reads one HTTP/1.1 response (head and `Content-Length` body) within `wait`; what arrived.
+async fn response_within(
+    s: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    wait: Duration,
+) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let read = async {
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    return;
+                }
+            }
+        }
+    };
+    #[expect(clippy::let_underscore_must_use, reason = "a timeout leaves what arrived to assert on")]
+    let _ = tokio::time::timeout(wait, read).await;
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_whose_key_was_replaced_or_edge_deleted_while_its_body_arrived_is_not_signed() {
+    // api.md §1 Key change (#132): the key is checked again once a CSR's body is in, so a request
+    // that began before the key change, then took its time over the body, gets no certificate.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let body = csr_body("lan-dot").to_string().into_bytes();
+    let half = body.len() / 2;
+    let headers = "Content-Type: application/json\r\n";
+    // The same body, the key unchanged meanwhile: signed (the refusal below is the key's alone).
+    let mut post = partial_post(&a, "/v1/csr", headers, &body, half).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        post.write_all(&body[half..]).await.unwrap();
+        post.flush().await.unwrap();
+    }
+    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    assert!(r.starts_with("HTTP/1.1 200"), "signed: {r:?}");
+    assert!(r.contains("BEGIN CERTIFICATE"), "{r:?}");
+
+    let mut post = partial_post(&a, "/v1/csr", headers, &body, half).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        post.write_all(&body[half..]).await.unwrap();
+        post.flush().await.unwrap();
+    }
+    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "refused: {r:?}");
+    assert!(r.contains("this key is no longer registered"), "{r:?}");
+    assert!(!r.contains("BEGIN CERTIFICATE"), "{r:?}");
+    // The edge's new key gets its certificate.
+    let r = new
+        .http
+        .post(new.url("/v1/csr"))
+        .json(&csr_body("lan-dot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // An edge deleted while the body arrived: the same.
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    managed_listener(&c, "d-dot", &d.id, "192.168.1.2:853", "d.home.arpa").await;
+    let body = csr_body("d-dot").to_string().into_bytes();
+    let mut post = partial_post(&d, "/v1/csr", headers, &body, half).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    {
+        use tokio::io::AsyncWriteExt;
+        post.write_all(&body[half..]).await.unwrap();
+        post.flush().await.unwrap();
+    }
+    let r = response_within(&mut post, Duration::from_secs(10)).await;
+    assert!(r.starts_with("HTTP/1.1 403"), "refused: {r:?}");
+    assert!(r.contains("this key is no longer registered"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_csr_signed_as_its_key_was_replaced_or_edge_deleted_is_not_released() {
+    // api.md §1 Key change (#132): the registration must still authorise the key when the LAN CA
+    // has signed; a change committed while the leaf was signed drops it.
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    managed_listener(&c, "lan-dot", &a.id, "192.168.1.1:853", "dns.home.arpa").await;
+    let post = |e: &FakeEdge| {
+        e.http
+            .post(e.url("/v1/csr"))
+            .json(&csr_body("lan-dot"))
+            .send()
+    };
+    let new = FakeEdge::new(&c, "edge-a");
+    let pause = c.state.edges.csr.pause_after_signing();
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+            .await
+            .expect("the CSR is signed");
+        replace_key(&c, &a.id, &new.fingerprint).await;
+        pause.resume.notify_one();
+    };
+    let (r, ()) = tokio::join!(post(&a), change);
+    let r = r.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["message"], "this key is no longer registered");
+
+    // The new key, its edge deleted while the leaf is signed: refused too.
+    let pause = c.state.edges.csr.pause_after_signing();
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+            .await
+            .expect("the CSR is signed");
+        c.state
+            .config
+            .apply(EntityKind::Edge, Op::Delete(a.id.clone()), Actor::cli(), None)
+            .await
+            .unwrap();
+        pause.resume.notify_one();
+    };
+    let (r, ()) = tokio::join!(post(&new), change);
+    let r = r.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["message"], "this key is no longer registered");
 }
 
 #[tokio::test(flavor = "multi_thread")]

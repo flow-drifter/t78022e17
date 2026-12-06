@@ -6,7 +6,8 @@
 //!   address, claimed name), and `edge_key_mismatch` when an unknown key's certificate claims a
 //!   registered edge's name (core.md §4).
 //! - Every request is checked against the registry again, so a key replaced or an edge deleted
-//!   while its connection is open is refused from then on (api.md §1 Key change).
+//!   while its connection is open is refused from then on (api.md §1 Key change); a CSR is
+//!   checked again once its body is in and after it is signed ([`pinned`]).
 //! - The edge API (api.md §2): `GET /v1/session` ([`session`]), `POST /v1/logs` and
 //!   `POST /v1/csr` ([`api`]), and the `objects` bucket ([`objects`]).
 
@@ -282,19 +283,25 @@ async fn still_pinned(
     let Some(peer) = req.extensions().get::<EdgePeer>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if !pinned(&state, &peer).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(req).await
+}
+
+/// True while the registry still pins `peer`'s key to its edge (api.md §1 Key change). A
+/// request checks again before it acts when it may have waited since [`still_pinned`] (a CSR's
+/// body and signing, [`api::csr`]).
+async fn pinned(state: &SharedState, peer: &EdgePeer) -> bool {
     // The pin and the stale mark read as one registry (`Hub::vouched`).
-    let ok = match state.edges.hub.vouched(&peer.fingerprint) {
+    match state.edges.hub.vouched(&peer.fingerprint) {
         Some(Some(r)) => r.id == peer.edge_id,
         // The registry follows each commit, but a key may be missing from it (never noted), or
         // the registry stale (a commit's refresh failed): ask the database.
         _ => {
             matches!(crate::edges::by_key(&state.db, &peer.fingerprint).await, Ok(Some((id, _))) if id == peer.edge_id)
         }
-    };
-    if !ok {
-        return StatusCode::FORBIDDEN.into_response();
     }
-    next.run(req).await
 }
 
 /// Handles a client key after the handshake: a registered key gets the router; an unknown key

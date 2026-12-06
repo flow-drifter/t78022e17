@@ -212,6 +212,7 @@ describe("the new root, fetched and held when the change is made", () => {
   });
 
   it("asks before leaving until the root is saved or copied", async () => {
+    vi.stubGlobal("crypto", webcrypto);
     const user = userEvent.setup();
     captureDownloads();
     rotatingCore();
@@ -261,6 +262,66 @@ describe("the new root, fetched and held when the change is made", () => {
     expect(warning).toHaveTextContent(`SHA256:${createHash("sha256").update(other).digest("hex")}`);
     expect(warning).toHaveTextContent(/not the one above: the root may have changed again/);
     expect(root).not.toHaveTextContent("Its fingerprint is the one core reported.");
+  });
+
+  it("a certificate that isn't the root core reported, saved or copied, still asks before leaving; it is fetched again on request", async () => {
+    // #132: Save and Copy took a mismatched certificate for the root, and only a failed fetch
+    // could be retried.
+    vi.stubGlobal("crypto", webcrypto);
+    const user = userEvent.setup();
+    const saved = captureDownloads();
+    const other = Buffer.from("another root");
+    const { calls, served } = rotatingCore({ pem: `-----BEGIN CERTIFICATE-----\n${other.toString("base64")}\n-----END CERTIFICATE-----\n` });
+    const { router } = renderApp("/lan-ca");
+    await rotate(user);
+    const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+    await within(root).findByRole("alert", undefined, T);
+    await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    await user.click(within(root).getByRole("button", { name: /Copy the new root/ }));
+    expect(await within(root).findByText("Copied.", undefined, T)).toBeInTheDocument();
+    expect(saved).toHaveLength(1);
+    expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
+    expect(root).not.toHaveTextContent(/You have the root/);
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+    expect(ask).toHaveTextContent("The certificate this page fetched isn't that root: stay, and fetch it again on this page.");
+    await user.click(within(ask).getByRole("button", { name: "Stay on this page" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull(), T);
+    expect(router.state.location.pathname).toBe("/lan-ca");
+    // Fetched again, it is the root core reported: saving it now keeps it.
+    served.pem = PEM;
+    await user.click(within(root).getByRole("button", { name: "Fetch it again" }));
+    await waitFor(() => expect(root).toHaveTextContent("Its fingerprint is the one core reported."), T);
+    expect(within(root).queryByRole("alert")).toBeNull();
+    expect(calls.filter((c) => c.path === "/lanca/ca.pem")).toHaveLength(2);
+    await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+    expect(root).toHaveTextContent(/You have the root: install it/);
+    await user.click(screen.getByRole("link", { name: "Edges" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("a certificate this browser can't check is offered, and saving it still asks before leaving", async () => {
+    vi.stubGlobal("crypto", {});
+    try {
+      const user = userEvent.setup();
+      captureDownloads();
+      rotatingCore();
+      const { router } = renderApp("/lan-ca");
+      await rotate(user);
+      const root = within(await screen.findByTestId("lanca-rotated", undefined, T)).getByTestId("lanca-new-root");
+      await waitFor(() => expect(root).toHaveTextContent(/can't compute its fingerprint here; compare it with the fingerprint above/), T);
+      expect(within(root).queryByRole("button", { name: "Fetch it again" })).toBeNull();
+      await user.click(within(root).getByRole("button", { name: /Save the new root/ }));
+      expect(root).toHaveTextContent("Leaving this page keeps asking: the certificate held isn't known to be the root core reported.");
+      await user.click(screen.getByRole("link", { name: "Edges" }));
+      const ask = await screen.findByRole("alertdialog", { name: "Leave without the new root?" }, T);
+      expect(ask).toHaveTextContent("This page can't check the certificate it holds against that root: compare its fingerprint when you install it.");
+      await user.click(within(ask).getByRole("button", { name: "Leave anyway" }));
+      await waitFor(() => expect(router.state.location.pathname).toBe("/edges"), T);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("with certificate files, the root is offered for the devices and leaving asks nothing", async () => {

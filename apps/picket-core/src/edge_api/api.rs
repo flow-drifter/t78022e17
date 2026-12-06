@@ -95,11 +95,7 @@ pub async fn logs(
     {
         Ok(report) => (StatusCode::OK, Json(LogsAck { acked: report.ack })).into_response(),
         // api.md §1 Key change: replaced (or the edge deleted) while the body arrived.
-        Err(IngestError::KeyGone) => error(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "this key is no longer registered",
-        ),
+        Err(IngestError::KeyGone) => key_gone(),
         Err(IngestError::Batch(e)) => {
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST);
             error(
@@ -114,6 +110,15 @@ pub async fn logs(
         }
         Err(e) => unavailable(&peer.edge_id, &e),
     }
+}
+
+/// `403`: the request's key was replaced, or its edge deleted, after the request began.
+fn key_gone() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "this key is no longer registered",
+    )
 }
 
 /// `503` with `Retry-After`: the edge retries the batch.
@@ -177,9 +182,29 @@ fn clock_refusal() -> Response {
 #[derive(Default)]
 pub struct CsrLimiter {
     edges: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
+    signed_pause: Mutex<Option<std::sync::Arc<crate::logs::analysis::Pause>>>,
 }
 
 impl CsrLimiter {
+    /// Tests: the next CSR signed signals `reached` and waits for `resume` before its key is
+    /// checked again ([`csr`]).
+    #[doc(hidden)]
+    pub fn pause_after_signing(&self) -> std::sync::Arc<crate::logs::analysis::Pause> {
+        let p = std::sync::Arc::new(crate::logs::analysis::Pause::default());
+        if let Ok(mut g) = self.signed_pause.lock() {
+            *g = Some(p.clone());
+        }
+        p
+    }
+
+    async fn paused_after_signing(&self) {
+        let p = self.signed_pause.lock().ok().and_then(|mut g| g.take());
+        if let Some(p) = p {
+            p.reached.notify_one();
+            p.resume.notified().await;
+        }
+    }
+
     pub fn admit(&self, edge: &str) -> bool {
         let now = tokio::time::Instant::now();
         let Ok(mut m) = self.edges.lock() else {
@@ -229,7 +254,9 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// CA only for a managed listener assigned to the requesting edge (else `403`), with the subject
 /// and SANs from that listener's config; the CSR supplies only the public key, its signature
 /// checked. A leaf whose names or IPs would cover core's own is refused too, and nothing is signed
-/// while core's wall clock isn't synchronised (`503`).
+/// while core's wall clock isn't synchronised (`503`). The key is checked again once the body is
+/// in (before the edge's CSR budget) and after signing, so a key replaced or its edge deleted
+/// while the request was pending gets no certificate (`403`; api.md §1 Key change).
 pub async fn csr(
     State(state): State<SharedState>,
     Extension(peer): Extension<EdgePeer>,
@@ -252,6 +279,11 @@ pub async fn csr(
             );
         }
     };
+    // The body may have taken up to BODY_DEADLINE since `still_pinned` let the request in: a key
+    // replaced or deleted meanwhile is refused here, before it spends the edge's CSR budget.
+    if !super::pinned(&state, &peer).await {
+        return key_gone();
+    }
     let req: CsrRequest = match serde_json::from_slice(&bytes) {
         Ok(r) => r,
         Err(_) => {
@@ -321,6 +353,14 @@ pub async fn csr(
     match signed {
         Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {
+            // The registration must still authorise the key when the certificate is released: a
+            // key change or deletion committed while the listener was looked up or the leaf was
+            // signed drops it (api.md §1 Key change).
+            state.edges.csr.paused_after_signing().await;
+            if !super::pinned(&state, &peer).await {
+                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: the key is no longer registered");
+                return key_gone();
+            }
             // What the listener serves shows once the edge reports it (`cert_roots`,
             // lanca::rotation), not when core signs: the edge may never install it.
             tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate signed");
