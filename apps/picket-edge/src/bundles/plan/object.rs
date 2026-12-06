@@ -113,6 +113,10 @@ pub struct Start<'a> {
     /// Of `outside`, what readers and stuck queries hold (retired directories, lingering parts):
     /// what waiting can free.
     pub waitable: u64,
+    /// Live allocations currently pinned by lingering readers (by pointer address), so removing or
+    /// replacing a named active bundle that shares an entity trie with a lingering reader does not
+    /// credit that trie as freed until the reader drops it.
+    pub pinned: &'a HashMap<*const (), usize>,
     /// The serving state is a leftover (§3.7): an attempt from it is degraded, `after_degraded`.
     pub leftover: bool,
     /// Each step its own batch, and never everything at once: the testkit tuning the tests of
@@ -991,153 +995,455 @@ enum Shape {
     AtOnce,
 }
 
-/// Builds the step sequence for `modes` (#153 §3.5; §3.9 when degraded).
-fn sequence(ctx: &Ctx<'_>, modes: &BTreeMap<String, Mode>, shape: Shape) -> Vec<ObjectStep> {
-    let s = ctx.s;
-    let heads = s.heads;
-    let at_once = shape == Shape::AtOnce;
-    let mut begin = ObjectStep::new(Phase::Begin, None, None);
-    let mut tier1 = Vec::new();
-    let mut tier2 = Vec::new();
-    let mut adds = Vec::new();
-    let mut staged = ObjectStep::new(Phase::Staged, None, None);
-    for it in &ctx.items {
-        let Some(mode) = modes.get(&*it.id) else { continue };
+/// Tracks which initially-active bundles, pre-existing layers, and lingering reader-pinned
+/// allocations remain live across planned frees so replacing or dropping a bundle only frees
+/// allocations no other live bundle or lingering reader still holds (such as cached entity tries).
+///
+/// New-head `builds` intentionally continue using standalone head `ram` hints: `plan_object` runs
+/// from `Head` metadata before fetching `rich.json` blobs (which do not advertise entity hashes in
+/// `Head`), and `EntityCache` reuse is opportunistic, so planned totals are a sound conservative
+/// upper bound rather than assuming a cache hit.
+struct LiveTracker<'a> {
+    bundles: HashMap<&'a str, LiveEntry<'a>>,
+    kept_layers: Vec<&'a [picket_bundle::overrides::OverridesPart]>,
+    pinned: &'a HashMap<*const (), usize>,
+}
+
+struct LiveEntry<'a> {
+    bundle: &'a Bundle,
+    rich_dropped: bool,
+}
+
+struct DeferredPhase3<'a> {
+    bundle: &'a str,
+    cur: Option<&'a Bundle>,
+    new_rich: bool,
+    step: super::Step,
+    is_union: bool,
+}
+
+fn has_new_rich(heads: &dyn HeadSource, it: &Item<'_>) -> bool {
+    let cur_rich = it
+        .cur
+        .and_then(|b| heads.head(&b.patterns().head))
+        .and_then(|h| h.segment(RICH));
+    cur_rich != it.head.segment(RICH)
+}
+
+fn add_entry_allocations(entry: &LiveEntry<'_>, include_layers: bool, seen: &mut HashMap<*const (), usize>) {
+    let collect = |dst: &mut HashMap<*const (), usize>| {
+        if include_layers {
+            entry.bundle.allocations(dst);
+        } else {
+            entry.bundle.without_overrides().allocations(dst);
+        }
+    };
+    if !entry.rich_dropped {
+        collect(seen);
+        return;
+    }
+    let mut rich_keys = HashMap::new();
+    entry.bundle.patterns().rich.allocations(&mut rich_keys);
+    let mut b_seen = HashMap::new();
+    collect(&mut b_seen);
+    for k in rich_keys.keys() {
+        b_seen.remove(k);
+    }
+    if include_layers {
+        for o in entry.bundle.layer() {
+            o.allocations(&mut b_seen);
+        }
+    }
+    if let Some(p) = entry.bundle.previous() {
+        p.allocations(&mut b_seen);
+    }
+    seen.extend(b_seen);
+}
+
+impl<'a> LiveTracker<'a> {
+    fn new(
+        active: &'a HashMap<Arc<str>, Arc<Bundle>>,
+        names: impl Fn(&str) -> bool,
+        pinned: &'a HashMap<*const (), usize>,
+    ) -> Self {
+        let bundles = active
+            .iter()
+            .filter(|(k, _)| names(k))
+            .map(|(k, b)| {
+                (
+                    &**k,
+                    LiveEntry {
+                        bundle: b,
+                        rich_dropped: false,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            bundles,
+            kept_layers: Vec::new(),
+            pinned,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.total_with(true)
+    }
+
+    fn total_with(&self, include_layers: bool) -> usize {
+        let mut seen = HashMap::new();
+        for entry in self.bundles.values() {
+            add_entry_allocations(entry, include_layers, &mut seen);
+        }
+        if include_layers {
+            for layer in &self.kept_layers {
+                for o in *layer {
+                    o.allocations(&mut seen);
+                }
+            }
+        }
+        for (&k, &v) in self.pinned {
+            seen.insert(k, v);
+        }
+        seen.values().fold(0usize, |n, b| n.saturating_add(*b))
+    }
+
+    /// Removes `bundle` from the live set (keeping its activation layer until phase 3 when
+    /// `keep_layer` is true) and returns the exact unshared bytes freed.
+    fn remove(&mut self, bundle: &str, keep_layer: bool) -> u64 {
+        let before = self.total();
+        if let Some(entry) = self.bundles.remove(bundle)
+            && keep_layer
+            && !entry.bundle.layer().is_empty()
+        {
+            self.kept_layers.push(entry.bundle.layer());
+        }
+        to_u64(before.saturating_sub(self.total()))
+    }
+
+    /// Marks `bundle`'s old `RichSegment` as replaced and returns the exact unshared bytes freed.
+    fn remove_rich(&mut self, bundle: &str) -> u64 {
+        let before = self.total();
+        if let Some(entry) = self.bundles.get_mut(bundle) {
+            entry.rich_dropped = true;
+        }
+        to_u64(before.saturating_sub(self.total()))
+    }
+
+    /// Adjusts a single incremental step's `frees` for shared allocations (`Whole` and
+    /// `ColdSettle`'s old `rich.json` when `new_rich` is true).
+    fn adjust_step(&mut self, bundle: &str, cur: Option<&Bundle>, new_rich: bool, st: &mut super::Step) {
+        match st.kind {
+            StepKind::Whole => {
+                if cur.is_some() {
+                    st.frees = self.remove(bundle, true);
+                }
+            }
+            StepKind::ColdSettle => {
+                let old_rich = cur.map_or(0, |b| to_u64(b.patterns().rich.memory_usage()));
+                if new_rich && old_rich > 0 && st.frees >= old_rich {
+                    let cold_part = st.frees.saturating_sub(old_rich);
+                    let actual_rich = self.remove_rich(bundle);
+                    st.frees = cold_part.saturating_add(actual_rich);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drops all pre-existing activation layers at phase 3 and returns the exact unshared bytes
+    /// freed.
+    fn drop_layers(mut self) -> u64 {
+        let before = self.total();
+        self.kept_layers.clear();
+        let after = self.total_with(false);
+        to_u64(before.saturating_sub(after))
+    }
+}
+
+/// Accumulator for [`sequence_with_pinned`], keeping per-mode assembly and Phase 3 finalization
+/// separate.
+struct SequenceAcc<'a> {
+    live: LiveTracker<'a>,
+    deferred_phase3: Vec<DeferredPhase3<'a>>,
+    begin: ObjectStep,
+    tier1: Vec<ObjectStep>,
+    tier2: Vec<ObjectStep>,
+    adds: Vec<ObjectStep>,
+    staged: ObjectStep,
+}
+
+impl<'a> SequenceAcc<'a> {
+    fn new(s: &'a Start<'a>, pinned: &'a HashMap<*const (), usize>) -> Self {
+        let names = |k: &str| {
+            s.target.config.bundles.contains_key(k) || s.old.is_some_and(|o| o.bundles.contains_key(k))
+        };
+        Self {
+            live: LiveTracker::new(s.active, names, pinned),
+            deferred_phase3: Vec::new(),
+            begin: ObjectStep::new(Phase::Begin, None, None),
+            tier1: Vec::new(),
+            tier2: Vec::new(),
+            adds: Vec::new(),
+            staged: ObjectStep::new(Phase::Staged, None, None),
+        }
+    }
+
+    fn push_item(&mut self, ctx: &Ctx<'a>, it: &'a Item<'a>, mode: &Mode, at_once: bool) {
+        let new_rich = has_new_rich(ctx.s.heads, it);
         match mode {
             Mode::Unchanged | Mode::Dropped | Mode::Evicted => {}
             Mode::FastPath | Mode::Layer(_) | Mode::Unprotected(..) => {
-                if let Mode::Layer(l @ Layer::Attach(files)) = mode
-                    && !at_once
-                {
-                    let (ram, scratch, margin) = l.cost();
-                    begin.builds = begin.builds.saturating_add(ram);
-                    begin.retains = begin.retains.saturating_add(ram);
-                    begin.scratch = begin.scratch.max(scratch);
-                    begin.margin = begin.margin.saturating_add(margin);
-                    begin.attaches.push(Attachment::Layer {
-                        bundle: Arc::clone(&it.id),
-                        heads: files.iter().map(|(h, _)| Arc::clone(h)).collect(),
-                    });
-                }
-                for st in ctx.bundle_steps(it) {
-                    tier2.push(object_step(Phase::Tier2, it, &st, heads, s.cold_ok, false));
-                }
+                self.push_direct_item(ctx, it, mode, new_rich, at_once);
             }
-            Mode::Union => {
-                if !at_once {
-                    begin.attaches.push(Attachment::Union(Arc::clone(&it.id)));
-                }
-                let phase = if it.head.purpose == BundlePurpose::Allow {
-                    Phase::Tier1
-                } else {
-                    Phase::Tier2
-                };
-                for st in ctx.bundle_steps(it) {
-                    let o = object_step(phase, it, &st, heads, s.cold_ok, !at_once);
-                    if phase == Phase::Tier1 {
-                        tier1.push(o);
-                    } else {
-                        tier2.push(o);
-                    }
-                }
-            }
+            Mode::Union => self.push_union_item(ctx, it, new_rich, at_once),
             Mode::Added => {
                 for st in ctx.bundle_steps(it) {
-                    adds.push(object_step(Phase::Add, it, &st, heads, s.cold_ok, false));
+                    self.adds.push(object_step(
+                        Phase::Add,
+                        it,
+                        &st,
+                        ctx.s.heads,
+                        ctx.s.cold_ok,
+                        false,
+                    ));
                 }
             }
-            Mode::WholeStep(_) => {
-                // One step: the whole head, loaded beside what the bundle runs (the executor's
-                // `admit_whole`, at `whole_cost`), which it then replaces whole, its layer
-                // aside (phase 3 drops that); undone by loading the running head whole.
-                let (ram, scratch, margin) = super::whole_cost(it.head, s.cold_ok);
-                let st = super::Step {
-                    kind: StepKind::Whole,
-                    builds: ram,
-                    scratch,
-                    margin: if ram == 0 { 0 } else { margin },
-                    frees: it.cur.map_or(0, |b| {
-                        to_u64(b.memory_usage()).saturating_sub(to_u64(b.layer_bytes()))
-                    }),
-                    peak: 0,
-                };
-                if it.cur.is_some() {
-                    tier2.push(object_step(Phase::Tier2, it, &st, heads, s.cold_ok, false));
-                } else {
-                    adds.push(object_step(Phase::Add, it, &st, heads, s.cold_ok, false));
-                }
-            }
-            Mode::Staged(_) => {
-                for st in ctx.bundle_steps(it) {
-                    let mut o = object_step(Phase::Staged, it, &st, heads, s.cold_ok, true);
-                    // Replaced at phase 3, never undone: the swap is the commit point.
-                    o.frees = o.retains;
-                    o.retains = 0;
-                    o.undo = Undo::default();
-                    merge(&mut staged, o);
-                }
-            }
+            Mode::WholeStep(_) => self.push_whole_item(ctx, it),
+            Mode::Staged(_) => self.push_staged_item(ctx, it, new_rich),
         }
     }
-    // Phase 3: the verdict directories that change swap in with the config.
-    for (_, _, size, replaced) in set_changes(s) {
-        staged.builds = staged.builds.saturating_add(size);
-        staged.frees = staged.frees.saturating_add(replaced);
-    }
-    // What the running config names and the target drops stays until the swap (#70).
-    for (k, b) in s.active {
-        if !s.target.config.bundles.contains_key(&**k) && s.old.is_some_and(|o| o.bundles.contains_key(&**k))
+
+    fn push_direct_item(
+        &mut self,
+        ctx: &Ctx<'a>,
+        it: &'a Item<'a>,
+        mode: &Mode,
+        new_rich: bool,
+        at_once: bool,
+    ) {
+        if let Mode::Layer(l @ Layer::Attach(files)) = mode
+            && !at_once
         {
-            staged.frees = staged.frees.saturating_add(to_u64(b.memory_usage()));
-        }
-    }
-    for (p, r) in s.sets {
-        if !s.target.config.verdict_sets.contains_key(p) {
-            staged.frees = staged.frees.saturating_add(r.index_bytes);
-        }
-    }
-    // The layers attached before this attempt drop too.
-    for it in &ctx.items {
-        if let Some(b) = it.cur.filter(|b| !b.layer().is_empty()) {
-            staged.frees = staged.frees.saturating_add(to_u64(b.layer_bytes()));
-            staged.drops.push(Attachment::Layer {
+            let (ram, scratch, margin) = l.cost();
+            self.begin.builds = self.begin.builds.saturating_add(ram);
+            self.begin.retains = self.begin.retains.saturating_add(ram);
+            self.begin.scratch = self.begin.scratch.max(scratch);
+            self.begin.margin = self.begin.margin.saturating_add(margin);
+            self.begin.attaches.push(Attachment::Layer {
                 bundle: Arc::clone(&it.id),
-                heads: b.layer().iter().map(|o| Arc::clone(&o.head)).collect(),
+                heads: files.iter().map(|(h, _)| Arc::clone(h)).collect(),
             });
         }
-    }
-    // Phase 1 is a step only when it attaches something (#261 item 26).
-    let mut out = if begin.attaches.is_empty() {
-        Vec::new()
-    } else {
-        vec![begin]
-    };
-    if shape == Shape::Degraded {
-        out.extend(adds);
-        // When some profile's allow list grows: the transitional runtime would be the running
-        // one otherwise.
-        if s.old
-            .is_some_and(|o| !crate::dns::runtime::transitional_allows(o, &s.target.config).is_empty())
-        {
-            let mut t = ObjectStep::new(Phase::Transitional, None, None);
-            t.attaches.push(Attachment::Transitional);
-            out.push(t);
+        for mut st in ctx.bundle_steps(it) {
+            self.live.adjust_step(&it.id, it.cur, new_rich, &mut st);
+            self.tier2.push(object_step(
+                Phase::Tier2,
+                it,
+                &st,
+                ctx.s.heads,
+                ctx.s.cold_ok,
+                false,
+            ));
         }
-        out.extend(tier1);
-        out.extend(tier2);
-    } else {
-        out.extend(tier1);
-        out.extend(tier2);
-        out.extend(adds);
     }
-    // Phase 3 frees what earlier steps retained, and drops every attachment.
-    let retained = out.iter().fold(0u64, |n, st| n.saturating_add(st.retains));
-    staged.frees = staged.frees.saturating_add(retained);
-    for st in &out {
-        staged.drops.extend(st.attaches.iter().cloned());
+
+    fn push_union_item(&mut self, ctx: &Ctx<'a>, it: &'a Item<'a>, new_rich: bool, at_once: bool) {
+        if !at_once {
+            self.begin.attaches.push(Attachment::Union(Arc::clone(&it.id)));
+        }
+        let phase = if it.head.purpose == BundlePurpose::Allow {
+            Phase::Tier1
+        } else {
+            Phase::Tier2
+        };
+        for mut st in ctx.bundle_steps(it) {
+            if at_once {
+                self.live.adjust_step(&it.id, it.cur, new_rich, &mut st);
+            } else {
+                self.deferred_phase3.push(DeferredPhase3 {
+                    bundle: &it.id,
+                    cur: it.cur,
+                    new_rich,
+                    step: st.clone(),
+                    is_union: true,
+                });
+            }
+            let o = object_step(phase, it, &st, ctx.s.heads, ctx.s.cold_ok, !at_once);
+            if phase == Phase::Tier1 {
+                self.tier1.push(o);
+            } else {
+                self.tier2.push(o);
+            }
+        }
     }
-    out.push(staged);
-    out
+
+    fn push_whole_item(&mut self, ctx: &Ctx<'a>, it: &'a Item<'a>) {
+        // One step: the whole head, loaded beside what the bundle runs (the executor's
+        // `admit_whole`, at `whole_cost`), which it then replaces whole, its layer
+        // aside (phase 3 drops that); undone by loading the running head whole.
+        let (ram, scratch, margin) = super::whole_cost(it.head, ctx.s.cold_ok);
+        let st = super::Step {
+            kind: StepKind::Whole,
+            builds: ram,
+            scratch,
+            margin: if ram == 0 { 0 } else { margin },
+            frees: if it.cur.is_some() {
+                self.live.remove(&it.id, true)
+            } else {
+                0
+            },
+            peak: 0,
+        };
+        if it.cur.is_some() {
+            self.tier2.push(object_step(
+                Phase::Tier2,
+                it,
+                &st,
+                ctx.s.heads,
+                ctx.s.cold_ok,
+                false,
+            ));
+        } else {
+            self.adds.push(object_step(
+                Phase::Add,
+                it,
+                &st,
+                ctx.s.heads,
+                ctx.s.cold_ok,
+                false,
+            ));
+        }
+    }
+
+    fn push_staged_item(&mut self, ctx: &Ctx<'a>, it: &'a Item<'a>, new_rich: bool) {
+        for st in ctx.bundle_steps(it) {
+            self.deferred_phase3.push(DeferredPhase3 {
+                bundle: &it.id,
+                cur: it.cur,
+                new_rich,
+                step: st.clone(),
+                is_union: false,
+            });
+            let mut o = object_step(Phase::Staged, it, &st, ctx.s.heads, ctx.s.cold_ok, true);
+            // Replaced at phase 3, never undone: the swap is the commit point.
+            // `frees` is finalized below against `live` so shared allocations count once.
+            o.frees = 0;
+            o.retains = 0;
+            o.undo = Undo::default();
+            merge(&mut self.staged, o);
+        }
+    }
+
+    fn finish(mut self, ctx: &Ctx<'_>, shape: Shape) -> Vec<ObjectStep> {
+        let s = ctx.s;
+        // Phase 3: the verdict directories that change swap in with the config.
+        for (_, _, size, replaced) in set_changes(s) {
+            self.staged.builds = self.staged.builds.saturating_add(size);
+            self.staged.frees = self.staged.frees.saturating_add(replaced);
+        }
+        // Finalize deferred Phase 3 frees (staged steps and union-retained parts) against `live` so
+        // shared entity tries count once and are freed only when their last live holder leaves.
+        let (staged_deferred_frees, union_shared_delta) =
+            finalize_deferred_phase3(&mut self.live, self.deferred_phase3);
+        self.staged.frees = self.staged.frees.saturating_add(staged_deferred_frees);
+        // What the running config names and the target drops stays until the swap (#70).
+        for k in s.active.keys() {
+            if !s.target.config.bundles.contains_key(&**k)
+                && s.old.is_some_and(|o| o.bundles.contains_key(&**k))
+            {
+                self.staged.frees = self.staged.frees.saturating_add(self.live.remove(k, false));
+            }
+        }
+        for (p, r) in s.sets {
+            if !s.target.config.verdict_sets.contains_key(p) {
+                self.staged.frees = self.staged.frees.saturating_add(r.index_bytes);
+            }
+        }
+        // The layers attached before this attempt drop too.
+        self.staged.frees = self.staged.frees.saturating_add(self.live.drop_layers());
+        for it in &ctx.items {
+            if let Some(b) = it.cur.filter(|b| !b.layer().is_empty()) {
+                self.staged.drops.push(Attachment::Layer {
+                    bundle: Arc::clone(&it.id),
+                    heads: b.layer().iter().map(|o| Arc::clone(&o.head)).collect(),
+                });
+            }
+        }
+        // Phase 1 is a step only when it attaches something (#261 item 26).
+        let mut out = if self.begin.attaches.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.begin]
+        };
+        if shape == Shape::Degraded {
+            out.extend(self.adds);
+            // When some profile's allow list grows: the transitional runtime would be the running
+            // one otherwise.
+            if s.old
+                .is_some_and(|o| !crate::dns::runtime::transitional_allows(o, &s.target.config).is_empty())
+            {
+                let mut t = ObjectStep::new(Phase::Transitional, None, None);
+                t.attaches.push(Attachment::Transitional);
+                out.push(t);
+            }
+            out.extend(self.tier1);
+            out.extend(self.tier2);
+        } else {
+            out.extend(self.tier1);
+            out.extend(self.tier2);
+            out.extend(self.adds);
+        }
+        // Phase 3 frees what earlier steps retained (deduplicated against shared live allocations),
+        // and drops every attachment.
+        let retained = out.iter().fold(0u64, |n, st| n.saturating_add(st.retains));
+        self.staged.frees = self
+            .staged
+            .frees
+            .saturating_add(retained.saturating_sub(union_shared_delta));
+        for st in &out {
+            self.staged.drops.extend(st.attaches.iter().cloned());
+        }
+        out.push(self.staged);
+        out
+    }
+}
+
+/// Builds the step sequence for `modes` (#153 §3.5; §3.9 when degraded).
+fn sequence(ctx: &Ctx<'_>, modes: &BTreeMap<String, Mode>, shape: Shape) -> Vec<ObjectStep> {
+    sequence_with_pinned(ctx, modes, shape, ctx.s.pinned)
+}
+
+fn sequence_with_pinned(
+    ctx: &Ctx<'_>,
+    modes: &BTreeMap<String, Mode>,
+    shape: Shape,
+    pinned: &HashMap<*const (), usize>,
+) -> Vec<ObjectStep> {
+    let at_once = shape == Shape::AtOnce;
+    let mut acc = SequenceAcc::new(ctx.s, pinned);
+    for it in &ctx.items {
+        if let Some(mode) = modes.get(&*it.id) {
+            acc.push_item(ctx, it, mode, at_once);
+        }
+    }
+    acc.finish(ctx, shape)
+}
+
+/// Resolves deferred Phase 3 frees against `live`: returns `(staged_frees, union_shared_delta)`.
+fn finalize_deferred_phase3(live: &mut LiveTracker<'_>, deferred: Vec<DeferredPhase3<'_>>) -> (u64, u64) {
+    let mut staged_frees = 0u64;
+    let mut union_shared_delta = 0u64;
+    for mut item in deferred {
+        let raw_frees = item.step.frees;
+        live.adjust_step(item.bundle, item.cur, item.new_rich, &mut item.step);
+        if item.is_union {
+            union_shared_delta = union_shared_delta.saturating_add(raw_frees.saturating_sub(item.step.frees));
+        } else {
+            staged_frees = staged_frees.saturating_add(item.step.frees);
+        }
+    }
+    (staged_frees, union_shared_delta)
 }
 
 /// Folds `o` into the aggregate step `into` (the staged step, a whole-head step).
@@ -1241,13 +1547,10 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     let overlay_budget = u64::from(cfg.memory.overlay_budget_mib).saturating_mul(MIB);
     let reserve = batch::reserve(budget);
     let names = |b: &str| cfg.bundles.contains_key(b) || s.old.is_some_and(|o| o.bundles.contains_key(b));
-    let evictable = s
-        .active
-        .iter()
-        .filter(|(k, _)| !names(k))
-        .fold(0u64, |n, (_, b)| n.saturating_add(to_u64(b.memory_usage())));
-    let resident = to_u64(Bundle::memory_of(s.active.values().map(|b| &**b))).saturating_add(s.outside);
-    let start = resident.saturating_sub(evictable);
+    let retained = to_u64(Bundle::memory_of(
+        s.active.iter().filter(|(k, _)| names(k)).map(|(_, b)| &**b),
+    ));
+    let start = retained.saturating_add(s.outside);
     let mut plan = ObjectPlan {
         modes: BTreeMap::new(),
         tainted: Tainted::default(),
@@ -1364,8 +1667,16 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     let mut steps = sequence(&ctx, &plan.modes, Shape::Normal);
     let steady = end_of(start, &steps);
     plan.steady = steady;
-    // What readers and stuck queries hold goes in time: it isn't the target's.
-    if steady.saturating_sub(s.waitable) > budget {
+    // What readers and stuck queries hold goes in time: it isn't the target's (including tries
+    // currently pinned by lingering readers that would be freed once those readers finish).
+    let steady_after_wait = if s.pinned.is_empty() {
+        steady.saturating_sub(s.waitable)
+    } else {
+        let empty = HashMap::new();
+        let unpinned = sequence_with_pinned(&ctx, &plan.modes, Shape::Normal, &empty);
+        end_of(start.saturating_sub(s.waitable), &unpinned)
+    };
+    if steady_after_wait > budget {
         plan.outcome = Outcome::Refused(Refusal {
             step: None,
             peak: steady,
@@ -1422,10 +1733,11 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     if let Some((i, peak, before)) = first_over(start, &steps, budget) {
         // Retried while what readers and stuck queries hold is all that is in the way: before
         // detaching or degrading (#153 §5.3, record 0150's order).
-        if s.waitable > 0 && first_over(start.saturating_sub(s.waitable), &steps, budget).is_none() {
+        if let Some(waitable) = waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget)
+        {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
-            plan.outcome = waiting(&name, peak, cfg.memory.bundle_budget_mib, s.waitable, at);
+            plan.outcome = waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at);
             plan.steps = steps;
             return plan;
         }
@@ -1514,12 +1826,13 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         if let Some((i, peak, before)) = first_over(start, &steps, budget) {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
-            plan.outcome =
-                if s.waitable > 0 && first_over(start.saturating_sub(s.waitable), &steps, budget).is_none() {
-                    waiting(&name, peak, cfg.memory.bundle_budget_mib, s.waitable, at)
-                } else {
-                    over_budget(name, peak, before, budget, cfg.memory.bundle_budget_mib, at)
-                };
+            plan.outcome = if let Some(waitable) =
+                waitable_if_unpinned(&ctx, &plan.modes, Shape::Degraded, start, &steps, budget)
+            {
+                waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at)
+            } else {
+                over_budget(name, peak, before, budget, cfg.memory.bundle_budget_mib, at)
+            };
             plan.steps = steps;
             return plan;
         }
@@ -1551,6 +1864,34 @@ fn over_budget(name: String, peak: u64, before: u64, budget: u64, budget_mib: u3
         budget,
         at,
     })
+}
+
+fn waitable_if_unpinned(
+    ctx: &Ctx<'_>,
+    modes: &BTreeMap<String, Mode>,
+    shape: Shape,
+    start: u64,
+    pinned_steps: &[ObjectStep],
+    budget: u64,
+) -> Option<u64> {
+    let s = ctx.s;
+    if s.waitable == 0 && s.pinned.is_empty() {
+        return None;
+    }
+    let empty = HashMap::new();
+    let unpinned = if s.pinned.is_empty() {
+        None
+    } else {
+        Some(sequence_with_pinned(ctx, modes, shape, &empty))
+    };
+    let check_steps = unpinned.as_deref().unwrap_or(pinned_steps);
+    if first_over(start.saturating_sub(s.waitable), check_steps, budget).is_some() {
+        return None;
+    }
+    let pinned_end = end_of(start, pinned_steps);
+    let unpinned_end = end_of(start.saturating_sub(s.waitable), check_steps);
+    let releasable = s.waitable.max(pinned_end.saturating_sub(unpinned_end));
+    (releasable > 0).then_some(releasable)
 }
 
 fn waiting(step: &str, peak: u64, budget_mib: u32, waitable: u64, at: At) -> Outcome {
