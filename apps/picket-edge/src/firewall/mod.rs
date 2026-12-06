@@ -319,6 +319,9 @@ struct Op {
     /// How often the key's set had been recreated when the op was queued
     /// ([`FwClient::repairs`]).
     epoch: u32,
+    /// When an `ensure` was queued ([`FwClient::now_s`]; 0: not known): its timeout counts from
+    /// then, and is rebased to when it is sent ([`FwClient::run_fast`]).
+    queued: u64,
 }
 
 /// What an answer's `ensure` records once acked.
@@ -589,6 +592,7 @@ impl<'a> Outbox<'a> {
             Ok(place) => {
                 op.tag = sh.tag(&op.key);
                 op.epoch = self.c.repairs(op.key.set);
+                op.queued = self.c.now_s();
                 place.send(op);
             }
             Err(_) => {
@@ -652,9 +656,31 @@ impl AllowGrantError {
 }
 
 /// The firewall client.
+/// Per-set capacity recovery tracker ([`FwClient::set_capacity`]): O(1) per timed set.
+#[derive(Default, Clone, Copy)]
+struct SetCapacityState {
+    /// True once this set has experienced a capacity refusal (`set_full` event/reply or shadow
+    /// room refusal) or reached `FULL_AT` fill and has not yet reported newly available capacity.
+    blocked: bool,
+    /// When capacity was exhausted while total set fill was already below `FULL_CLEAR * max`
+    /// (per-device share exhaustion, or repeated `set_full` at an unchanged low fill), recovery
+    /// requires observed usage to drop strictly below this count rather than waking on unchanged
+    /// low status reports.
+    low_blocked_used: Option<u64>,
+    /// Usage count at the most recent low-fill capacity recovery wake; cleared on a successful
+    /// allow grant for this set or on any high-fill observation. Prevents repeated `set_full` at
+    /// an unchanged low fill from busy-retrying on subsequent heartbeats.
+    recovered_at_used: Option<u64>,
+    /// Last positive `max` reported by the helper for this set (0 until reported).
+    last_max: u64,
+}
+
 pub struct FwClient {
     pub tuning: FwTuning,
     base: Instant,
+    /// Seconds added to [`Self::now_s`] (tests: a fake clock).
+    #[cfg(test)]
+    skew_s: AtomicU64,
     shadow: Mutex<Shadow>,
     /// Keys an answer's `ensure` is out for: later answers wait on the same ack. Locked after
     /// the shadow map when both are held.
@@ -683,9 +709,14 @@ pub struct FwClient {
     replay_due: AtomicBool,
     replay_ready: Notify,
     /// Monotonic counter incremented on real helper readiness/recovery transitions (fast
-    /// connection `hello` up, initial seed, control reconnect, queue-drop drain) so deferred
-    /// bypass expansions retry once on genuine recovery without busy retries.
+    /// connection `hello` up, initial seed, control reconnect, queue-drop drain, or set capacity
+    /// recovery reported by status/reconcile) so deferred bypass expansions retry once on genuine
+    /// recovery without busy retries.
     helper_ready: tokio::sync::watch::Sender<u64>,
+    /// O(1) per-set capacity blocking/recovery tracker, updated by `set_full`, shadow room
+    /// refusals, `note_fill` (`hello`/`status`), and `reconcile`. Leaf lock (never held across
+    /// `shadow` or `inflight`).
+    set_capacity: Mutex<[SetCapacityState; 4]>,
     /// Run once before [`Self::replay_allows`] takes the shadow lock (tests).
     #[cfg(test)]
     before_replay_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -823,11 +854,6 @@ impl ManualFastBackend {
             self.client.bump_helper_ready();
         }
     }
-
-    /// Simulates a real helper recovery transition while connected (e.g., capacity/reconcile).
-    pub(crate) fn notify_recovered(&self) {
-        self.client.bump_helper_ready();
-    }
 }
 
 /// Holds back the running config's `apply` while a config without the helper takes over
@@ -878,6 +904,8 @@ impl FwClient {
         Arc::new(Self {
             tuning,
             base: Instant::now(),
+            #[cfg(test)]
+            skew_s: AtomicU64::new(0),
             shadow: Mutex::new(Shadow::default()),
             inflight: Mutex::new(Flights::default()),
             view: ArcSwap::from_pointee(View::default()),
@@ -898,6 +926,7 @@ impl FwClient {
             replay_due: AtomicBool::new(false),
             replay_ready: Notify::new(),
             helper_ready: tokio::sync::watch::channel(0).0,
+            set_capacity: Mutex::new([SetCapacityState::default(); 4]),
             #[cfg(test)]
             before_replay_lock: Mutex::new(None),
             reconcile_now: Notify::new(),
@@ -928,7 +957,10 @@ impl FwClient {
     /// Seconds since start on the monotonic clock, from 1 (a seeded entry's `changed` of 0 is
     /// before any reconcile).
     pub fn now_s(&self) -> u64 {
-        self.base.elapsed().as_secs() + 1
+        let now = self.base.elapsed().as_secs() + 1;
+        #[cfg(test)]
+        let now = now + self.skew_s.load(Relaxed);
+        now
     }
 
     fn ms(&self) -> u64 {
@@ -1044,6 +1076,52 @@ impl FwClient {
         self.helper_ready.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// Runs production [`Self::note_fill`] with synthetic `SetStatus` reports (offline tests).
+    #[cfg(test)]
+    pub(crate) fn note_fill_for_test(&self, sets_: &[picket_api::helper::SetStatus]) {
+        self.note_fill(sets_);
+    }
+
+    /// Positions the helper readiness epoch for generation-wrap unit tests without signaling a
+    /// recovery wakeup.
+    #[cfg(test)]
+    pub(crate) fn set_helper_ready_epoch_for_test(&self, epoch: u64) {
+        self.helper_ready.send_if_modified(|n| {
+            *n = epoch;
+            false
+        });
+    }
+
+    fn note_set_capacity_blocked(&self, set: SetId, low_used: Option<u64>) {
+        let mut caps = self.set_capacity.lock().unwrap_or_else(|p| p.into_inner());
+        let st = &mut caps[set.index()];
+        st.blocked = true;
+        let max = if st.last_max > 0 {
+            st.last_max
+        } else {
+            u64::from(sets::MAXELEM)
+        };
+        if let Some(u) = low_used {
+            if (u as f64) < FULL_CLEAR * (max as f64) && u > 0 {
+                st.low_blocked_used = Some(st.low_blocked_used.map_or(u, |prev| prev.min(u)));
+            } else {
+                st.low_blocked_used = None;
+            }
+            st.recovered_at_used = None;
+        } else if let Some(prev_low) = st.recovered_at_used.take() {
+            // Re-blocked after waking at `prev_low`: require observed usage to drop strictly
+            // below `prev_low` before waking again so unchanged low reports cannot busy-retry.
+            st.low_blocked_used = Some(prev_low);
+        } else {
+            st.low_blocked_used = None;
+        }
+    }
+
+    fn note_set_grant_succeeded(&self, set: SetId) {
+        let mut caps = self.set_capacity.lock().unwrap_or_else(|p| p.into_inner());
+        caps[set.index()].recovered_at_used = None;
+    }
+
     /// Returns a live key's shadow `allow_exp` (monotonic seconds), or `None` if absent/expired
     /// (tests).
     #[cfg(test)]
@@ -1062,6 +1140,8 @@ impl FwClient {
                     self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
                 }
                 self.conditions.clear(condition_kind::FW_DRIFT, None);
+                *self.set_capacity.lock().unwrap_or_else(|p| p.into_inner()) =
+                    [SetCapacityState::default(); 4];
             }
             self.wake.notify_waiters();
         }
@@ -1237,6 +1317,7 @@ impl FwClient {
             reply,
             tag: 0,
             epoch: 0,
+            queued: 0,
         }
     }
 
@@ -1250,6 +1331,9 @@ impl FwClient {
     /// the key stays unconfirmed and is sent again.
     /// Never call it with the shadow map's lock held.
     fn complete(&self, op: Op, res: &OpResult) {
+        if op.kind == OpKind::Ensure && matches!(res, OpResult::Failed(x) if x == "set_full") {
+            self.note_set_capacity_blocked(op.key.set, None);
+        }
         let mut result = res.clone();
         let mut follow = Outbox::new(self);
         if op.kind == OpKind::Ensure {
@@ -1486,6 +1570,7 @@ impl FwClient {
                     if kind_ == OpKind::Ensure {
                         op.tag = sh.tag(&key);
                         op.epoch = self.repairs(key.set);
+                        op.queued = now;
                     }
                     permit.send(op);
                     rxs.push(rx);
@@ -2094,6 +2179,10 @@ impl FwClient {
             let new =
                 u32::try_from(keys.iter().filter(|k| sh.live(k, now).is_none()).count()).unwrap_or(u32::MAX);
             if !sh.room(owner, keys[0].set, new) {
+                let set = keys[0].set;
+                let fill = u64::from(sh.fill(set));
+                drop(sh);
+                self.note_set_capacity_blocked(set, Some(fill));
                 return Err(AllowGrantError::Retryable("the firewall set is full".into()));
             }
             // A grant can precede the maintenance subscriber's first poll. Remember its
@@ -2131,6 +2220,9 @@ impl FwClient {
         let results = Self::wait_acks(rxs, deadline).await;
         let failed = results.iter().find_map(|r| match r {
             Some(OpResult::Ok) => None,
+            Some(OpResult::Failed(x)) if x == "expired before it was sent" => Some(
+                AllowGrantError::Permanent(format!("the helper refused the entry ({x})")),
+            ),
             Some(OpResult::Failed(x)) => Some(AllowGrantError::Retryable(format!(
                 "the helper refused the entry ({x})"
             ))),
@@ -2145,6 +2237,7 @@ impl FwClient {
             self.undo_allow(&keys, &prev, owner, allow_exp);
             return Err(reason);
         }
+        self.note_set_grant_succeeded(keys[0].set);
         Ok(keys)
     }
 
@@ -2952,27 +3045,65 @@ impl FwClient {
     }
 
     fn note_fill(&self, sets_: &[picket_api::helper::SetStatus]) {
-        let sh_fill: Vec<(SetId, u32)> = {
+        let sh_fill: [(SetId, u32); 4] = {
             let sh = self.shadow();
-            SetId::ALL.iter().map(|s| (*s, sh.fill(*s))).collect()
+            [
+                (SetId::P4, sh.fill(SetId::P4)),
+                (SetId::P6, sh.fill(SetId::P6)),
+                (SetId::G4, sh.fill(SetId::G4)),
+                (SetId::G6, sh.fill(SetId::G6)),
+            ]
         };
         let recent = self.full_event.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        for (s, shadow_fill) in sh_fill {
-            let kernel = sets_.iter().find(|x| x.name == s.name());
-            let max = kernel
-                .map(|k| k.max)
-                .filter(|m| *m > 0)
-                .unwrap_or(u64::from(sets::MAXELEM)) as f64;
-            let used = kernel.map(|k| k.entries).unwrap_or(0).max(u64::from(shadow_fill)) as f64;
-            let event_recent = recent
-                .get(&s)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
-            if used >= FULL_AT * max {
-                self.conditions
-                    .set(condition_kind::FW_SET_FULL, Some(s.name()), None);
-            } else if used < FULL_CLEAR * max && !event_recent {
-                self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
+        let mut recovered = false;
+        {
+            let mut caps = self.set_capacity.lock().unwrap_or_else(|p| p.into_inner());
+            for (s, shadow_fill) in sh_fill {
+                let kernel = sets_.iter().find(|x| x.name == s.name());
+                let st = &mut caps[s.index()];
+                if let Some(k) = kernel
+                    && k.max > 0
+                {
+                    st.last_max = k.max;
+                }
+                let max_u64 = kernel
+                    .map(|k| k.max)
+                    .filter(|m| *m > 0)
+                    .or_else(|| (st.last_max > 0).then_some(st.last_max))
+                    .unwrap_or(u64::from(sets::MAXELEM));
+                let max = max_u64 as f64;
+                let used_u64 = kernel.map(|k| k.entries).unwrap_or(0).max(u64::from(shadow_fill));
+                let used = used_u64 as f64;
+                let event_recent = recent
+                    .get(&s)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                if used >= FULL_AT * max {
+                    st.blocked = true;
+                    st.low_blocked_used = None;
+                    st.recovered_at_used = None;
+                    self.conditions
+                        .set(condition_kind::FW_SET_FULL, Some(s.name()), None);
+                } else {
+                    if used < FULL_CLEAR * max && !event_recent {
+                        self.conditions.clear(condition_kind::FW_SET_FULL, Some(s.name()));
+                    }
+                    if st.blocked && kernel.is_some() {
+                        let now_has_room = match st.low_blocked_used {
+                            Some(prev) => used_u64 < prev,
+                            None => used < FULL_CLEAR * max,
+                        };
+                        if now_has_room {
+                            st.blocked = false;
+                            st.low_blocked_used = None;
+                            st.recovered_at_used = Some(used_u64);
+                            recovered = true;
+                        }
+                    }
+                }
             }
+        }
+        if recovered && self.helper_grant_ready() {
+            self.bump_helper_ready();
         }
     }
 
@@ -2991,6 +3122,7 @@ impl FwClient {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(id, Instant::now());
+                    self.note_set_capacity_blocked(id, None);
                     self.conditions
                         .set(condition_kind::FW_SET_FULL, Some(id.name()), None);
                 }
@@ -3215,6 +3347,21 @@ impl FwClient {
         } else {
             self.conditions.clear(condition_kind::FW_DRIFT, None);
         }
+        let reconcile_sets: Vec<picket_api::helper::SetStatus> = {
+            let caps = self.set_capacity.lock().unwrap_or_else(|p| p.into_inner());
+            kernel
+                .iter()
+                .map(|(s, entries)| {
+                    let max = caps[s.index()].last_max;
+                    picket_api::helper::SetStatus {
+                        name: s.name().to_owned(),
+                        entries: entries.len() as u64,
+                        max: if max > 0 { max } else { u64::from(sets::MAXELEM) },
+                    }
+                })
+                .collect()
+        };
+        self.note_fill(&reconcile_sets);
         self.reconcile_served.fetch_max(asked, Relaxed);
         Ok(())
     }
@@ -3544,6 +3691,31 @@ impl FwClient {
                             break;
                         }
                         None => break,
+                    }
+                }
+                // An `ensure` that waited in the queue (behind a batch whose acks were slow, say)
+                // carries the expiry it was queued for, not that long past it: its timeout is
+                // rebased to now. One whose expiry has passed meanwhile isn't sent (it would put
+                // back, for a moment at least, an entry that has ended), and fails.
+                if k == OpKind::Ensure {
+                    let now = self.now_s();
+                    let mut sent = Vec::with_capacity(batch.len());
+                    for mut op in batch {
+                        if op.queued > 0 {
+                            let waited = now.saturating_sub(op.queued);
+                            match u64::from(op.timeout_s).checked_sub(waited).filter(|&t| t >= 1) {
+                                Some(t) => op.timeout_s = u32::try_from(t).unwrap_or(op.timeout_s),
+                                None => {
+                                    self.complete(op, &OpResult::Failed("expired before it was sent".into()));
+                                    continue;
+                                }
+                            }
+                        }
+                        sent.push(op);
+                    }
+                    batch = sent;
+                    if batch.is_empty() {
+                        continue;
                     }
                 }
                 let entries: Vec<_> = batch.iter().map(|o| o.key.entry(o.timeout_s)).collect();
@@ -3917,6 +4089,8 @@ mod tests {
         closed: usize,
         /// Connections that said `hello` with events.
         events: Vec<mpsc::UnboundedSender<Frame>>,
+        /// Set fill entries reported by `hello` and `status` (empty: omit).
+        status_sets: Vec<picket_api::helper::SetStatus>,
     }
 
     /// A fake helper: answers `hello`, `dump` (the configured entries, paged), `apply` and
@@ -4024,7 +4198,12 @@ mod tests {
                                 } else {
                                     g.fast_proto.unwrap_or(proto)
                                 };
-                                serde_json::json!({"proto_version": proto, "rules_ok": true, "helper_version": "0.0.9"})
+                                serde_json::json!({
+                                    "proto_version": proto,
+                                    "rules_ok": true,
+                                    "helper_version": "0.0.9",
+                                    "sets": g.status_sets,
+                                })
                             }
                             kind::DUMP => {
                                 let pause = st.lock().unwrap().pause_dump.clone();
@@ -4054,7 +4233,10 @@ mod tests {
                                 }
                                 serde_json::json!({"ok": ok, "rules_ok": true})
                             }
-                            kind::STATUS => serde_json::json!({"rules_ok": true, "rejects": 2}),
+                            kind::STATUS => {
+                                let sets = st.lock().unwrap().status_sets.clone();
+                                serde_json::json!({"rules_ok": true, "rejects": 2, "sets": sets})
+                            }
                             kind::ENSURE | kind::DELETE => {
                                 let r: EnsureRequest = f.parse_data().unwrap();
                                 let (delay, fail_src, fail_dst, pause) = {
@@ -8003,5 +8185,747 @@ mod tests {
         rechecks_task.abort();
         ctl_task.abort();
         fast_task.abort();
+    }
+
+    /// End-to-end offline `Fake` helper + `Bypass::run_rechecks` verification of stored-allow
+    /// replay durability: lock-time inventory loss and recovery, worker cancellation/replacement,
+    /// policy change while replay is held, no local-target grant or busy-loop, and duplicate
+    /// replay request coalescing during a successful pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stored_allow_replay_survives_lock_time_unavailability_worker_replacement_policy_change_and_duplicate_request()
+     {
+        use crate::edge::ActiveState;
+        use picket_api::duration::DurationStr;
+
+        let make_cfg = |ips: bool, max_dur_s: u64| -> EdgeConfig {
+            let mut cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "default_profile": "lan",
+                "profiles": {
+                    "lan": {
+                        "upstream_group": "g",
+                        "temporary_allows": {
+                            "self_service": true,
+                            "ips": ips,
+                            "max_duration": "1h",
+                            "max_active": 16,
+                            "rate_per_hour": 64
+                        }
+                    }
+                },
+                "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "firewall": {
+                    "interfaces": [{"name": "br0", "mode": "enforce"}],
+                    "ack_wait_ms": 500
+                }
+            }))
+            .unwrap();
+            cfg.profiles.get_mut("lan").unwrap().temporary_allows.max_duration = DurationStr::secs(max_dur_s);
+            cfg
+        };
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x31];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst_ok: IpAddr = "93.184.216.131".parse().unwrap();
+        let dst_local: IpAddr = "192.168.1.1".parse().unwrap();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert(dst_local, 2);
+            tbl
+        };
+        let make_allow = |id: &str, dst: IpAddr, secs: i64| {
+            let mut a = crate::allows::tests::allow(id, picket_api::logs::AllowKind::Ip, secs);
+            a.device = dev.clone();
+            a.source_addr = src1.to_string();
+            a.target = dst.to_string();
+            a.addresses = vec![src1.to_string()];
+            a
+        };
+
+        // 1. Inventory turns unavailable right at shadow lock acquisition (`before_replay_lock`),
+        //    then recovers: no local grant, zero busy-loop, replay succeeds on recovery.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-ok", dst_ok, 1800)).unwrap();
+            edge.allows
+                .upsert(make_allow("a-local", dst_local, 1800))
+                .unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            // Lose inventory exactly when `replay()` is about to take the shadow lock.
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit2 = Arc::clone(&hit);
+            let edge2 = Arc::clone(&edge);
+            edge.fw.set_before_replay_lock_for_test(move || {
+                hit2.store(true, Relaxed);
+                edge2.dns.interfaces.mark_unavailable();
+            });
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+
+            assert!(until(Duration::from_secs(3), || hit.load(Relaxed)).await);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            assert!(
+                edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst),
+                "lock-time inventory loss must re-arm replay_due"
+            );
+            assert!(ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty());
+            assert!(ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty());
+            let ensures_while_unavailable = f.ensures.load(Relaxed);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                f.ensures.load(Relaxed),
+                ensures_while_unavailable,
+                "no busy-loop while inventory stays unavailable"
+            );
+
+            // Inventory recovers -> replay completes once, remote replayed, local never granted.
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.replays_completed_for_test() == 1
+                        && !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                bypass.replays_completed_for_test(),
+                1,
+                "zero busy-loop after replay"
+            );
+            assert!(!edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(
+                ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty(),
+                "local target must never be granted"
+            );
+            assert!(edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "93.184.216.131")));
+            assert!(!edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "192.168.1.1")));
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 2. Worker canceled/replaced after picking up a deferred replay request: the replacement
+        //    worker still sees `replay_due` and replays once inventory recovers.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-worker", dst_ok, 1800)).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let worker1 = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            // Let worker 1 observe `wait_replay()` and hold `replay_held = true` while inventory
+            // is unavailable, then abort worker 1.
+            bypass.notify_policy_ready();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            worker1.abort();
+            assert!(worker1.await.is_err());
+            assert!(
+                edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst),
+                "aborting worker after pickup must leave replay_due pending"
+            );
+
+            let worker2 = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.replays_completed_for_test() == 1
+                        && !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                })
+                .await
+            );
+            assert!(edge.fw.holds_allow(&dev, &pkey("192.168.1.10", "93.184.216.131")));
+
+            worker2.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 3. Policy changes while replay is held: tightened `max_duration` replays with shortened
+        //    TTL, and disabled IP allows revoke without ever sending an `Ensure`.
+        for disable_ips in [false, true] {
+            let f = fake(Duration::ZERO);
+            let cfg_init = make_cfg(true, 3600);
+            let (_dir, edge, bypass, _rt_init) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg_init,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.active.store(Arc::new(ActiveState::default()));
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            edge.allows.upsert(make_allow("a-pol", dst_ok, 1800)).unwrap();
+            edge.allows.upsert(make_allow("a-loc", dst_local, 1800)).unwrap();
+            edge.fw.config_active(&cfg_init);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.replays_completed_for_test(), 0);
+            assert!(ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty());
+
+            let cfg_next = make_cfg(!disable_ips, 180);
+            let rt_next = Arc::new(crate::dns::runtime::DnsRuntime::build(Arc::new(cfg_next)).unwrap());
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt_next),
+                ..Default::default()
+            }));
+            bypass.notify_policy_ready();
+
+            assert!(
+                until(Duration::from_secs(3), || bypass.replays_completed_for_test()
+                    == 1)
+                .await
+            );
+            if disable_ips {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty(),
+                    "disabled IP policy must revoke before replay and never send Ensure"
+                );
+                assert!(edge.allows.list().is_empty());
+            } else {
+                assert!(
+                    until(Duration::from_secs(3), || {
+                        !ops_on(&f, &pkey("192.168.1.10", "93.184.216.131")).is_empty()
+                    })
+                    .await
+                );
+                let ops = ops_on(&f, &pkey("192.168.1.10", "93.184.216.131"));
+                assert!(
+                    ops.iter().all(|(is_e, ttl)| *is_e && *ttl <= 185),
+                    "tightened policy must replay with <= 185s TTL: {ops:?}"
+                );
+                assert!(ops_on(&f, &pkey("192.168.1.10", "192.168.1.1")).is_empty());
+            }
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 4. Duplicate `request_replay()` arriving inside `before_replay_lock` during a successful
+        //    replay must stay pending and run a second coalesced pass, then stay idle.
+        {
+            let f = fake(Duration::ZERO);
+            let cfg = make_cfg(true, 3600);
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.allows.upsert(make_allow("a-dup", dst_ok, 1800)).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed)
+                        && edge.fw.helper_grant_ready()
+                        && edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .await
+            );
+            let fw_dup = Arc::clone(&edge.fw);
+            edge.fw.set_before_replay_lock_for_test(move || {
+                fw_dup.request_replay();
+            });
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+
+            assert!(
+                until(Duration::from_secs(3), || bypass.replays_completed_for_test()
+                    == 2)
+                .await,
+                "concurrent duplicate request during successful replay must trigger a second pass, got {}",
+                bypass.replays_completed_for_test()
+            );
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                bypass.replays_completed_for_test(),
+                2,
+                "must not busy-loop after second pass"
+            );
+            assert!(!edge.fw.replay_due.load(std::sync::atomic::Ordering::SeqCst));
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+    }
+
+    /// An already-connected helper reporting real capacity recovery via `status` (`note_fill`)
+    /// or `reconcile` resumes deferred IP allow expansion without reconnect, with zero retries on
+    /// unchanged high or unchanged low status reports.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_helper_capacity_recovery_resumes_deferred_expansion_via_status_and_reconcile_without_reconnect()
+     {
+        use crate::edge::ActiveState;
+        use picket_api::helper::{SetEntry, SetStatus};
+
+        let make_cfg = || -> EdgeConfig {
+            serde_json::from_value(serde_json::json!({
+                "edge": {"id": "e-01", "name": "test-edge", "platform": "debian"},
+                "default_profile": "lan",
+                "profiles": {
+                    "lan": {
+                        "upstream_group": "g",
+                        "temporary_allows": {
+                            "self_service": true,
+                            "ips": true,
+                            "max_duration": "1h",
+                            "max_active": 16,
+                            "rate_per_hour": 64
+                        }
+                    }
+                },
+                "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+                "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+                "firewall": {
+                    "interfaces": [{"name": "br0", "mode": "enforce"}],
+                    "ack_wait_ms": 500
+                }
+            }))
+            .unwrap()
+        };
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x32];
+        let dev = crate::neighbours::format_mac(&mac);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.26".parse().unwrap();
+        let dst: IpAddr = "93.184.216.132".parse().unwrap();
+        let make_tbl = || {
+            let mut tbl = crate::dns::interfaces::Table::default();
+            tbl.names.insert(2, Arc::from("br0"));
+            tbl.addrs.insert("192.168.1.1".parse().unwrap(), 2);
+            tbl
+        };
+
+        // 1. Capacity recovery via real `status` (`FwClient::snapshot` -> `note_fill`) without
+        //    reconnecting; zero retries on unchanged high or unchanged low status reports.
+        {
+            let f = fake(Duration::ZERO);
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }];
+            f.st().fail_src = vec![src_new];
+            let cfg = make_cfg();
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    reconcile_every: Duration::from_secs(600),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            let mut stored =
+                crate::allows::tests::allow("a-cap-status", picket_api::logs::AllowKind::Ip, 1800);
+            stored.device = dev.clone();
+            stored.source_addr = src1.to_string();
+            stored.target = dst.to_string();
+            stored.addresses = vec![src1.to_string()];
+            edge.allows.upsert(stored).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                })
+                .await
+            );
+            let hellos_before = f.st().hellos;
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 1)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            assert!(!edge.allows.list()[0].addresses.contains(&src_new.to_string()));
+            f.event(kind::SET_FULL, serde_json::json!({"set": "picket4"}));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Unchanged high status reports (95/100 and 85/100 >= FULL_CLEAR=80) -> zero retries!
+            for entries in [95u64, 95, 85] {
+                f.st().status_sets = vec![SetStatus {
+                    name: "picket4".into(),
+                    entries,
+                    max: 100,
+                }];
+                let snap = edge.fw.snapshot().await;
+                assert!(snap.fw.is_some());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(
+                    bypass.catchups_completed_for_test(),
+                    1,
+                    "high/above-clear status ({entries}/100) must not trigger retry"
+                );
+            }
+
+            // Still failing `set_full` while status drops to 60/100 -> wakes ONCE; then repeated
+            // unchanged low status (60/100) MUST NOT busy-retry until fill drops further!
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 60,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 2)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+            // Repeated unchanged low (60/100) must produce zero retries!
+            let _ = edge.fw.snapshot().await;
+            let _ = edge.fw.snapshot().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                bypass.catchups_completed_for_test(),
+                2,
+                "unchanged low status after persistent set_full must not busy-retry"
+            );
+
+            // Real capacity frees (50/100 < 60, fail_src cleared) WITHOUT reconnecting -> resumes!
+            f.st().fail_src.clear();
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 50,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            assert!(
+                until(Duration::from_secs(3), || {
+                    bypass.catchups_completed_for_test() == 3
+                        && edge.allows.list()[0].addresses.contains(&src_new.to_string())
+                        && edge.fw.holds_allow(&dev, &pkey("192.168.1.26", "93.184.216.132"))
+                })
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+            assert_eq!(
+                f.st().hellos,
+                hellos_before,
+                "capacity recovery must resume without reconnecting"
+            );
+
+            // Subsequent unchanged low status reports after recovery produce zero retries.
+            let _ = edge.fw.snapshot().await;
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 40,
+                max: 100,
+            }];
+            let _ = edge.fw.snapshot().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(bypass.catchups_completed_for_test(), 3);
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+
+        // 2. Capacity recovery via `reconcile` (no `status` call, no reconnect): unchanged high
+        //    dump produces zero retries; reduced dump resumes deferred expansion once.
+        {
+            let f = fake(Duration::ZERO);
+            f.st().status_sets = vec![SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }];
+            let high_dump: Vec<SetEntry> = (0..95u32)
+                .map(|i| SetEntry {
+                    set: "picket4".into(),
+                    src: Some(IpAddr::from((0x0a50_0000 | i).to_be_bytes())),
+                    dst: "198.51.100.200".parse().unwrap(),
+                    timeout_s: 300,
+                })
+                .collect();
+            f.st().dump.insert("picket4".into(), high_dump.clone());
+            f.st().fail_src = vec![src_new];
+            let cfg = make_cfg();
+            let (_dir, edge, bypass, rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+                &cfg,
+                FwTuning {
+                    socket: f.path.clone(),
+                    reconnect: (Duration::from_millis(20), Duration::from_millis(50)),
+                    seed_wait: Duration::from_millis(200),
+                    allow_ack: Duration::from_millis(300),
+                    reconcile_every: Duration::from_secs(600),
+                    ..FwTuning::default()
+                },
+            );
+            edge.dns.interfaces.mark_unavailable();
+            edge.neighbours.replace(&[(src1, mac), (src_new, mac)]);
+            let mut stored = crate::allows::tests::allow("a-cap-rec", picket_api::logs::AllowKind::Ip, 1800);
+            stored.device = dev.clone();
+            stored.source_addr = src1.to_string();
+            stored.target = dst.to_string();
+            stored.addresses = vec![src1.to_string()];
+            edge.allows.upsert(stored).unwrap();
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt),
+                ..Default::default()
+            }));
+            edge.fw.config_active(&cfg);
+
+            let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+            let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready()
+                })
+                .await
+            );
+            let hellos_before = f.st().hellos;
+            edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
+            assert!(
+                until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
+                    == 1)
+                .await
+            );
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
+
+            // Reconcile while kernel dump is still 95/100 -> zero retries.
+            let served_before = edge.fw.reconcile_served.load(Relaxed);
+            edge.fw.reconcile_soon();
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.reconcile_served.load(Relaxed) > served_before
+                })
+                .await
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(bypass.catchups_completed_for_test(), 1);
+
+            // Kernel dump drops to 10/100 (and shadow pruned/clear of filler) -> reconcile wakes
+            // deferred expansion ONCE without any `status` call or reconnect!
+            {
+                let mut sh = edge.fw.shadow();
+                let fillers: Vec<FwKey> = sh
+                    .map
+                    .keys()
+                    .copied()
+                    .filter(|k| k.dst == "198.51.100.200".parse::<IpAddr>().unwrap())
+                    .collect();
+                for k in fillers {
+                    sh.remove(&k);
+                }
+            }
+            f.st().dump.insert("picket4".into(), high_dump[..10].to_vec());
+            f.st().fail_src.clear();
+            let served_before = edge.fw.reconcile_served.load(Relaxed);
+            edge.fw.reconcile_soon();
+            assert!(
+                until(Duration::from_secs(3), || {
+                    edge.fw.reconcile_served.load(Relaxed) > served_before
+                        && bypass.catchups_completed_for_test() == 2
+                        && edge.allows.list()[0].addresses.contains(&src_new.to_string())
+                        && edge.fw.holds_allow(&dev, &pkey("192.168.1.26", "93.184.216.132"))
+                })
+                .await
+            );
+            assert_eq!(f.st().hellos, hellos_before);
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+
+            rechecks.abort();
+            ctl.abort();
+            fast.abort();
+        }
+    }
+
+    /// An `ensure` queued behind a slow batch rebases its TTL to send time (`run_fast`), and one
+    /// whose expiry has elapsed while queued is never sent, fails as `Permanent` (never arming
+    /// helper retry), and rolls back cleanly while preserving predecessor allow ownership and DNS
+    /// permissions.
+    #[tokio::test]
+    async fn queued_ensure_rebases_ttl_and_drops_elapsed_preserving_predecessor_and_dns() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let m = [0x02, 0, 0, 0, 0, 0x0e];
+        let dev = crate::neighbours::format_mac(&m);
+        let addrs = |base: u32| -> Vec<IpAddr> {
+            (0..65u32)
+                .map(|i| IpAddr::from((base | i).to_be_bytes()))
+                .collect()
+        };
+        let key = |x: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(x),
+            dst,
+        };
+        let held = |xs: Vec<IpAddr>, dst: IpAddr, secs: u64| {
+            let (c, f, dev) = (&c, &f, &dev);
+            async move {
+                let pause = Arc::new(Notify::new());
+                f.st().pause_ensure = Some(Arc::clone(&pause));
+                let (r, ()) = tokio::join!(c.grant_allow_checked(dev, &xs, dst, secs), async {
+                    assert!(
+                        until(Duration::from_secs(5), || !ops_on(f, &key(xs[63], dst))
+                            .is_empty())
+                        .await
+                    );
+                    assert!(ops_on(f, &key(xs[64], dst)).is_empty(), "the 65th waits");
+                    c.skew_s.fetch_add(30, Relaxed);
+                    pause.notify_one();
+                });
+                r
+            }
+        };
+
+        // 1. 59s queued + 30s delay on first batch -> 65th pair rebased to true remaining ~28-29s.
+        let dst1: IpAddr = "100.100.100.155".parse().unwrap();
+        let xs1 = addrs(0x0a05_0000);
+        held(xs1.clone(), dst1, 59).await.unwrap();
+        let first = ops_on(&f, &key(xs1[0], dst1));
+        let last = ops_on(&f, &key(xs1[64], dst1));
+        assert!(first[0].0 && (58..=59).contains(&first[0].1), "{first:?}");
+        assert!(last[0].0 && (28..=29).contains(&last[0].1), "rebased: {last:?}");
+
+        // 2. 20s queued + 30s delay -> 65th pair elapsed before send: never ensured, fails as
+        //    Permanent, undoes new pairs, and preserves both DNS permission (`xs[0]`) and
+        //    predecessor allow ownership (`xs[1]`).
+        let dst2: IpAddr = "100.100.100.156".parse().unwrap();
+        let xs2 = addrs(0x0a06_0000);
+        c.neighbours.replace(&[(xs2[0], m), (xs2[1], m)]);
+        assert_eq!(ensure_mac(&c, xs2[0], m, dst2, 900).await.refusal, None);
+        let cr: &FwClient = &c;
+        let k0 = key(xs2[0], dst2);
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k0)).await);
+        c.grant_allow(&dev, &[xs2[1]], dst2, 120).await.unwrap();
+
+        let err = held(xs2.clone(), dst2, 20)
+            .await
+            .expect_err("elapsed 65th op must fail grant");
+        assert!(
+            matches!(err, AllowGrantError::Permanent(ref msg) if msg.contains("expired before it was sent")),
+            "elapsed queued ensure must fail as Permanent, got {err:?}"
+        );
+        let k64 = key(xs2[64], dst2);
+        let k1 = key(xs2[1], dst2);
+        let k2 = key(xs2[2], dst2);
+        assert!(
+            ops_on(&f, &k64).iter().all(|(is_ensure, _)| !*is_ensure),
+            "elapsed 65th op must never be sent as Ensure: {:?}",
+            ops_on(&f, &k64)
+        );
+        assert!(c.live_exp(&k64).is_none());
+        assert!(c.live_exp(&k2).is_none(), "newly added pair must be undone");
+        let e0 = c.shadow().get(&k0).copied();
+        assert!(
+            e0.is_some_and(|e| e.allow_owner.is_none() && e.dns_owner == Some(owner_of_mac(&m))),
+            "DNS permission on xs[0] must stay: {e0:?}"
+        );
+        let e1 = c.shadow().get(&k1).copied();
+        assert!(
+            e1.is_some_and(|e| {
+                let left = e.allow_exp.saturating_sub(c.now_s());
+                e.allow_owner == Some(owner_of(&dev)) && (85..=91).contains(&left)
+            }),
+            "predecessor allow ownership and remaining TTL on xs[1] must stay: {e1:?}"
+        );
     }
 }

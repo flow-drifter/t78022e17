@@ -55,7 +55,7 @@ pub mod ring;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -120,12 +120,11 @@ pub struct Bypass {
     /// interface table are ready.
     deferred_expansion: AtomicBool,
     /// At least one IP allow source expansion failed due to temporary firewall helper
-    /// unavailability/capacity while the helper was needed: bounded O(1) marker paired with
-    /// [`Self::deferred_helper_epoch`] so `run_rechecks` retries once on a real helper
-    /// readiness/recovery transition without busy retries.
-    deferred_helper_expansion: AtomicBool,
-    /// Helper readiness epoch observed when [`Self::deferred_helper_expansion`] was armed.
-    deferred_helper_epoch: AtomicU64,
+    /// unavailability/capacity while the helper was needed: bounded O(1) marker storing the
+    /// earliest helper readiness epoch observed among still-outstanding deferred expansions
+    /// (compared with wrap-safe serial-number ordering) so `run_rechecks` retries once on a real
+    /// helper readiness/recovery transition without busy retries or starving earlier siblings.
+    deferred_helper_epoch: Mutex<Option<u64>>,
     /// Wakes `run_rechecks` when policy activates or readiness recovers while a catch-up or held
     /// replay is pending.
     deferred_retry: tokio::sync::Notify,
@@ -136,10 +135,10 @@ pub struct Bypass {
     pub events_handled: std::sync::atomic::AtomicU64,
     /// Count of `Scope::CatchUp` re-checks completed by `run_rechecks` (unit tests).
     #[cfg(test)]
-    catchups_completed: AtomicU64,
+    catchups_completed: std::sync::atomic::AtomicU64,
     /// Count of serialized allow replays completed by `run_rechecks` (unit tests).
     #[cfg(test)]
-    replays_completed: AtomicU64,
+    replays_completed: std::sync::atomic::AtomicU64,
     /// Seconds added to the wall clock for deterministic unit tests (0 in production).
     #[cfg(test)]
     clock_skew_s: std::sync::atomic::AtomicI64,
@@ -528,6 +527,16 @@ fn new_allow_id() -> String {
     format!("a-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
+/// Wrap-safe serial-number ordering for 64-bit helper readiness epochs: returns `true` iff `a`
+/// strictly precedes `b` within half the `u64` generation space.
+fn epoch_earlier(a: u64, b: u64) -> bool {
+    a.wrapping_sub(b).cast_signed() < 0
+}
+
+fn earliest_epoch(a: u64, b: u64) -> u64 {
+    if epoch_earlier(a, b) { a } else { b }
+}
+
 /// One planned change.
 enum Plan {
     Create(Box<StoredAllow>),
@@ -536,6 +545,15 @@ enum Plan {
         new: Box<StoredAllow>,
     },
     Revoke(Box<StoredAllow>),
+}
+
+/// One IP allow grant already acknowledged by the firewall during [`Bypass::change`], kept until
+/// commit succeeds (for rollback on refusal or post-commit retiming if `max_duration` tightened).
+struct BatchGrant {
+    allow_id: String,
+    keys: Vec<FwKey>,
+    prev: Option<StoredAllow>,
+    granted_end: Timestamp,
 }
 
 impl Bypass {
@@ -548,15 +566,14 @@ impl Bypass {
             skipped: AtomicBool::new(false),
             startup_catch_up: AtomicBool::new(true),
             deferred_expansion: AtomicBool::new(false),
-            deferred_helper_expansion: AtomicBool::new(false),
-            deferred_helper_epoch: AtomicU64::new(0),
+            deferred_helper_epoch: Mutex::new(None),
             deferred_retry: tokio::sync::Notify::new(),
             #[cfg(feature = "testkit")]
             events_handled: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            catchups_completed: AtomicU64::new(0),
+            catchups_completed: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
-            replays_completed: AtomicU64::new(0),
+            replays_completed: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             clock_skew_s: std::sync::atomic::AtomicI64::new(0),
         })
@@ -764,6 +781,179 @@ impl Bypass {
                 r
             }
         }
+    }
+
+    /// Re-checks live clock sync, active policy/limits (`max_duration`, `max_active`,
+    /// `rate_per_hour`), DNS block hold (`earliest_end`), and IP destination locality/inventory
+    /// across every non-revoke plan in a [`Self::change`] batch right before a grant or commit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "live batch re-check over the active change's plans and device context"
+    )]
+    fn recheck_live_batch_policy(
+        &self,
+        edge: &Edge,
+        key: &DeviceKey,
+        text: &str,
+        src: IpAddr,
+        plans: &mut [Plan],
+        plan_entries: &[Option<usize>],
+        entries_len: usize,
+        counted: usize,
+        fallback_entry: Option<usize>,
+    ) -> Result<Timestamp, Refusal> {
+        if !edge.clock.synced() {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "clock",
+                "the edge's clock isn't synchronised yet",
+                fallback_entry,
+            ));
+        }
+        let Some(live_rt) = edge.active().dns.clone() else {
+            return Err(Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "no config is active",
+                fallback_entry,
+            ));
+        };
+        let check_now = self.now();
+        let live_addrs = device_addrs(edge, key, src);
+        let live_gov = governing(&live_rt, key, &live_addrs);
+        let mut live_lim_all: Option<Limits> = None;
+        for (p, &entry) in plans.iter_mut().zip(plan_entries) {
+            let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
+                Plan::Create(a) => (a, None),
+                Plan::Retime { old, new } => (new, Some(old)),
+                Plan::Revoke(_) => continue,
+            };
+            let gov = live_gov.as_ref().ok_or_else(|| {
+                Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "no profile admits this device",
+                    entry,
+                )
+            })?;
+            let mut profs: Vec<&ProfileRt> = gov.iter().map(|p| &**p).collect();
+            let stored_prof;
+            if a.kind == AllowKind::Dns
+                && let Some(bp) = &a.profile
+            {
+                stored_prof = live_rt.profile(bp).cloned();
+                match &stored_prof {
+                    Some(pr) => {
+                        if !profs.iter().any(|x| x.id == pr.id) {
+                            profs.push(pr);
+                        }
+                    }
+                    None => {
+                        return Err(Refusal::new(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "the block's profile no longer exists",
+                            entry,
+                        ));
+                    }
+                }
+            }
+            let lim = limits(&profs, a.kind).ok_or_else(|| {
+                Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "self-service temporary allows are disabled in a governing profile",
+                    entry,
+                )
+            })?;
+            live_lim_all = Some(match live_lim_all {
+                None => lim,
+                Some(l) => Limits {
+                    max_duration: l.max_duration.min(lim.max_duration),
+                    max_active: l.max_active.min(lim.max_active),
+                    rate_per_hour: l.rate_per_hour.min(lim.rate_per_hour),
+                },
+            });
+            let max_end = ends_by(check_now, lim.max_duration);
+            a.expires_at = a.expires_at.min(max_end);
+            if a.kind == AllowKind::Dns {
+                if let Some(earliest) = earliest_end(a.block_time, a.block_ttl, check_now)
+                    && a.expires_at < earliest
+                {
+                    let ttl = a.block_ttl.unwrap_or(0);
+                    return Err(too_short(earliest, max_end, ttl, check_now, entry.unwrap_or(0)));
+                }
+            } else if a.kind == AllowKind::Ip
+                && let Ok(ip) = a.target.parse::<IpAddr>().map(|ip| ip.to_canonical())
+            {
+                let allowed = match prev {
+                    Some(old) => retime_ip_allowed(old.expires_at, a.expires_at, ip, &edge.dns.interfaces),
+                    None => allowable_ip(ip, &edge.dns.interfaces),
+                };
+                if !allowed {
+                    return Err(Refusal::new(
+                        StatusCode::CONFLICT,
+                        "not_blocked",
+                        "not a unicast address of another host",
+                        entry,
+                    ));
+                }
+                if prev.is_none_or(|o| a.expires_at >= o.expires_at)
+                    && secs_left(a.expires_at, check_now).is_none()
+                {
+                    return Err(Refusal::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "firewall",
+                        "the firewall didn't take the allow: its end came before the firewall could take it",
+                        entry,
+                    ));
+                }
+            }
+        }
+        if let Some(l) = live_lim_all {
+            if self.rate_count(text) + counted > l.rate_per_hour as usize {
+                return Err(Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "rate_limited",
+                    "rate_per_hour reached",
+                    None,
+                ));
+            }
+            let live_mine: std::collections::HashSet<String> = edge
+                .allows
+                .list()
+                .into_iter()
+                .filter(|a| a.device == text && a.expires_at > check_now)
+                .map(|a| a.allow_id)
+                .collect();
+            let mut active_after = live_mine.len();
+            for p in plans.iter() {
+                match p {
+                    Plan::Create(a) if a.expires_at > check_now => active_after += 1,
+                    Plan::Retime { new, .. } => {
+                        if !live_mine.contains(&new.allow_id) && new.expires_at > check_now {
+                            active_after += 1;
+                        }
+                    }
+                    Plan::Revoke(a) => {
+                        if live_mine.contains(&a.allow_id) {
+                            active_after = active_after.saturating_sub(1);
+                        }
+                    }
+                    Plan::Create(_) => {}
+                }
+            }
+            if active_after > l.max_active as usize {
+                let idx = entries_len.checked_sub(1);
+                return Err(Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "max_active",
+                    "max_active reached",
+                    idx,
+                ));
+            }
+        }
+        Ok(check_now)
     }
 
     /// Creates, re-times and revokes `device`'s allows (`PATCH`; `PUT` also revokes every allow
@@ -1154,64 +1344,67 @@ impl Bypass {
         // If one fails (or the write after them does), each is put back as it was: a new one's
         // entries removed, an extended one's back at its previous expiry (all or nothing).
         // Shortenings and revocations can't fail the request and follow the write.
-        let mut granted: Vec<(Vec<FwKey>, Option<StoredAllow>)> = Vec::new();
-        for (p, &entry) in plans.iter_mut().zip(&plan_entries) {
-            let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
-                Plan::Create(a) => (a, None),
-                Plan::Retime { old, new } => (new, Some(old)),
+        let mut granted: Vec<BatchGrant> = Vec::new();
+        for idx in 0..plans.len() {
+            let needs_grant = match &plans[idx] {
+                Plan::Create(a) => a.kind == AllowKind::Ip,
+                Plan::Retime { old, new } => new.kind == AllowKind::Ip && new.expires_at >= old.expires_at,
+                Plan::Revoke(_) => false,
+            };
+            if !needs_grant {
+                continue;
+            }
+            let entry = plan_entries[idx];
+            // Re-check clock sync, active policy, tightened max_duration/max_active/rate_per_hour,
+            // current remaining lifetime, and local membership immediately before issuing each
+            // new, equal-expiry re-grant, or extended IP grant: awaiting an earlier helper ack in
+            // this batch can span a config activation, clock change, expiry, or interface refresh.
+            // Fail closed, roll back prior grants in the batch, keep storage unchanged, do not
+            // consume rate budget, and issue no backend grant.
+            let check_now = match self.recheck_live_batch_policy(
+                edge,
+                key,
+                &text,
+                src,
+                &mut plans,
+                &plan_entries,
+                entries.len(),
+                counted,
+                entry,
+            ) {
+                Ok(now) => now,
+                Err(refusal) => {
+                    undo_grants(edge, &text, &granted, self.now());
+                    return Err(refusal);
+                }
+            };
+            let (allow_id, target, addrs_text, expires_at, prev) = match &plans[idx] {
+                Plan::Create(a) => (
+                    a.allow_id.clone(),
+                    a.target.clone(),
+                    a.addresses.clone(),
+                    a.expires_at,
+                    None,
+                ),
+                Plan::Retime { old, new } => {
+                    if new.expires_at < old.expires_at {
+                        continue;
+                    }
+                    (
+                        new.allow_id.clone(),
+                        new.target.clone(),
+                        new.addresses.clone(),
+                        new.expires_at,
+                        Some((**old).clone()),
+                    )
+                }
                 Plan::Revoke(_) => continue,
             };
-            if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
-                continue;
-            }
-            let Ok(ip) = a.target.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
+            let Ok(ip) = target.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
                 continue;
             };
-            // Re-check clock sync, active policy/max_duration, current remaining lifetime, and
-            // local membership immediately before issuing each new, equal-expiry re-grant, or
-            // extended IP grant: awaiting an earlier helper ack in this batch can span a config
-            // activation, clock change, expiry, or interface refresh. Fail closed, roll back
-            // prior grants in the batch, keep storage unchanged, and issue no backend grant.
-            if !edge.clock.synced() {
-                undo_grants(edge, &text, &granted, self.now());
-                return Err(Refusal::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "clock",
-                    "the edge's clock isn't synchronised yet",
-                    entry,
-                ));
-            }
-            let Some(grant_rt) = edge.active().dns.clone() else {
-                undo_grants(edge, &text, &granted, self.now());
-                return Err(Refusal::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "no config is active",
-                    entry,
-                ));
-            };
-            let grant_addrs = device_addrs(edge, key, src);
-            let grant_gov = governing(&grant_rt, key, &grant_addrs);
-            let grant_lim = grant_gov.as_ref().and_then(|g| {
-                let refs: Vec<&ProfileRt> = g.iter().map(|p| &**p).collect();
-                limits(&refs, AllowKind::Ip)
-            });
-            let Some(grant_lim) = grant_lim else {
-                undo_grants(edge, &text, &granted, self.now());
-                return Err(Refusal::new(
-                    StatusCode::FORBIDDEN,
-                    "forbidden",
-                    "self-service temporary allows are disabled in a governing profile",
-                    entry,
-                ));
-            };
-            let grant_now = self.now();
-            a.expires_at = a.expires_at.min(ends_by(grant_now, grant_lim.max_duration));
-            if prev.is_some_and(|o| a.expires_at < o.expires_at) {
-                continue;
-            }
-            let Some(secs) = secs_left(a.expires_at, grant_now) else {
-                undo_grants(edge, &text, &granted, grant_now);
+            let Some(secs) = secs_left(expires_at, check_now) else {
+                undo_grants(edge, &text, &granted, check_now);
                 return Err(Refusal::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "firewall",
@@ -1219,18 +1412,14 @@ impl Bypass {
                     entry,
                 ));
             };
-            if !allowable_ip(ip, &edge.dns.interfaces) {
-                undo_grants(edge, &text, &granted, grant_now);
-                return Err(Refusal::new(
-                    StatusCode::CONFLICT,
-                    "not_blocked",
-                    "not a unicast address of another host",
-                    entry,
-                ));
-            }
-            let addrs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
+            let addrs: Vec<IpAddr> = addrs_text.iter().filter_map(|s| s.parse().ok()).collect();
             match edge.fw.grant_allow(&text, &addrs, ip, secs).await {
-                Ok(keys) => granted.push((keys, prev.cloned())),
+                Ok(keys) => granted.push(BatchGrant {
+                    allow_id,
+                    keys,
+                    prev,
+                    granted_end: expires_at,
+                }),
                 Err(reason) => {
                     undo_grants(edge, &text, &granted, self.now());
                     return Err(Refusal::new(
@@ -1241,6 +1430,25 @@ impl Bypass {
                     ));
                 }
             }
+        }
+        // Re-check live clock, active policy, limits (`max_duration`, `max_active`,
+        // `rate_per_hour`), and destination locality after awaiting the final helper ack and
+        // before committing to storage.
+        if !granted.is_empty()
+            && let Err(refusal) = self.recheck_live_batch_policy(
+                edge,
+                key,
+                &text,
+                src,
+                &mut plans,
+                &plan_entries,
+                entries.len(),
+                counted,
+                None,
+            )
+        {
+            undo_grants(edge, &text, &granted, self.now());
+            return Err(refusal);
         }
         // An address that moved to another device while the grants were awaited isn't listed
         // again (the firewall took it off the stored allow as it moved, and an extension's copy
@@ -1262,11 +1470,11 @@ impl Bypass {
                 })
                 .flatten()
                 .collect();
-            for (keys, _) in &mut granted {
+            for g in &mut granted {
                 let (kept, moved): (Vec<FwKey>, Vec<FwKey>) =
-                    keys.drain(..).partition(|k| listed.contains(k));
+                    g.keys.drain(..).partition(|k| listed.contains(k));
                 edge.fw.revoke_allow(&text, &moved);
-                *keys = kept;
+                g.keys = kept;
             }
         }
         // One write for every change, then the records.
@@ -1278,11 +1486,23 @@ impl Bypass {
             match p {
                 Plan::Create(a) => {
                     fresh.push(a.allow_id.clone());
+                    if a.kind == AllowKind::Ip
+                        && granted
+                            .iter()
+                            .any(|g| g.allow_id == a.allow_id && a.expires_at < g.granted_end)
+                    {
+                        shortened.push((*a).clone());
+                    }
                     upserts.push((*a, AllowAction::Created));
                 }
                 Plan::Retime { old, new } => {
                     fresh.push(new.allow_id.clone());
-                    if new.kind == AllowKind::Ip && new.expires_at < old.expires_at {
+                    if new.kind == AllowKind::Ip
+                        && (new.expires_at < old.expires_at
+                            || granted
+                                .iter()
+                                .any(|g| g.allow_id == new.allow_id && new.expires_at < g.granted_end))
+                    {
                         shortened.push((*new).clone());
                     }
                     upserts.push((*new, AllowAction::Changed));
@@ -1473,17 +1693,43 @@ impl Bypass {
         }
         let startup = self.startup_catch_up.swap(false, Ordering::SeqCst);
         let deferred = self.deferred_expansion.swap(false, Ordering::SeqCst);
-        let helper_deferred = if !edge.fw.needed() {
-            self.deferred_helper_expansion.store(false, Ordering::SeqCst);
-            false
-        } else if edge.fw.helper_grant_ready()
-            && edge.fw.helper_ready_epoch() != self.deferred_helper_epoch.load(Ordering::SeqCst)
-        {
-            self.deferred_helper_expansion.swap(false, Ordering::SeqCst)
-        } else {
-            false
+        let helper_deferred = {
+            let mut g = self
+                .deferred_helper_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !edge.fw.needed() {
+                *g = None;
+                false
+            } else if let Some(since) = *g
+                && edge.fw.helper_grant_ready()
+                && epoch_earlier(since, edge.fw.helper_ready_epoch())
+            {
+                *g = None;
+                true
+            } else {
+                false
+            }
         };
         startup || deferred || helper_deferred
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_helper_epoch_for_test(&self) -> Option<u64> {
+        *self
+            .deferred_helper_epoch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catchups_completed_for_test(&self) -> u64 {
+        self.catchups_completed.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replays_completed_for_test(&self) -> u64 {
+        self.replays_completed.load(Ordering::SeqCst)
     }
 
     /// Checks one device's allows (it gained an address), and expands its IP allows to it.
@@ -1506,17 +1752,28 @@ impl Bypass {
     }
 
     fn record_deferred_helper_expansion(&self, edge: &Edge, seen_epoch: u64) {
-        self.deferred_helper_epoch.store(seen_epoch, Ordering::SeqCst);
-        self.deferred_helper_expansion.store(true, Ordering::SeqCst);
+        let earliest = {
+            let mut g = self
+                .deferred_helper_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let e = match *g {
+                Some(prev) => earliest_epoch(prev, seen_epoch),
+                None => seen_epoch,
+            };
+            *g = Some(e);
+            e
+        };
         // Only wake immediately if a real helper readiness/recovery transition advanced the epoch
-        // AFTER `seen_epoch` (closing the race between a failed grant and storing the flag);
-        // never wakes while the helper remains unavailable or unchanged (no busy retries).
+        // strictly past `earliest` (closing the race between a failed grant and storing the
+        // marker, and preventing a later failure at a newer epoch from starving an earlier
+        // healthy sibling). Never wakes while the helper remains unavailable or unchanged.
         if edge.clock.synced()
             && edge.active().dns.is_some()
             && edge.dns.interfaces.has_fresh_complete_local_table()
             && edge.fw.needed()
             && edge.fw.helper_grant_ready()
-            && edge.fw.helper_ready_epoch() != seen_epoch
+            && epoch_earlier(earliest, edge.fw.helper_ready_epoch())
         {
             self.deferred_retry.notify_one();
         }
@@ -1595,6 +1852,15 @@ impl Bypass {
                 self.record_deferred_expansion(edge);
             }
             return;
+        }
+        if scope == Scope::CatchUp {
+            // A full catch-up visits every active allow at the current helper epoch; clear any
+            // earlier marker now so healthy completions don't leave a stale epoch behind while
+            // any allow that still fails records its fresh epoch below.
+            *self
+                .deferred_helper_epoch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
         }
         let mut revoke: Vec<StoredAllow> = Vec::new();
         // Changed allows: shortened (logged `changed`, `via: config`) or expanded to the
@@ -1774,10 +2040,11 @@ impl Bypass {
                                         }
                                     }))
                                     .await;
-                                    let mut allow_granted: DeviceKeys = Vec::new();
+                                    let mut newly_granted: Vec<(IpAddr, Vec<FwKey>, Timestamp)> = Vec::new();
                                     let mut deferred_inv = false;
                                     let mut deferred_helper: Option<u64> = None;
                                     let mut policy_disabled = false;
+                                    let mut skipped_clock = false;
                                     for outcome in results {
                                         match outcome {
                                             SourceGrantOutcome::Granted {
@@ -1785,16 +2052,7 @@ impl Bypass {
                                                 keys,
                                                 capped_end,
                                             } => {
-                                                allow_granted
-                                                    .extend(keys.into_iter().map(|k| (n.device.clone(), k)));
-                                                if !n.addresses.contains(&addr.to_string()) {
-                                                    n.addresses.push(addr.to_string());
-                                                }
-                                                if capped_end < n.expires_at {
-                                                    n.expires_at = capped_end;
-                                                    shortened = true;
-                                                }
-                                                expanded = true;
+                                                newly_granted.push((addr, keys, capped_end));
                                             }
                                             SourceGrantOutcome::DeferredInventory
                                             | SourceGrantOutcome::DeferredPolicy => {
@@ -1802,13 +2060,16 @@ impl Bypass {
                                             }
                                             SourceGrantOutcome::DeferredHelper(epoch) => {
                                                 deferred_helper = Some(
-                                                    deferred_helper.map_or(epoch, |prev| prev.max(epoch)),
+                                                    deferred_helper
+                                                        .map_or(epoch, |prev| earliest_epoch(prev, epoch)),
                                                 );
                                             }
                                             SourceGrantOutcome::PolicyDisabled => {
                                                 policy_disabled = true;
                                             }
-                                            SourceGrantOutcome::SkippedClock => {}
+                                            SourceGrantOutcome::SkippedClock => {
+                                                skipped_clock = true;
+                                            }
                                             SourceGrantOutcome::Refused(x, e) => {
                                                 tracing::debug!(
                                                     "allow {}: not expanded to {x}: {e}",
@@ -1817,46 +2078,113 @@ impl Bypass {
                                             }
                                         }
                                     }
-                                    // Re-check live policy after awaiting source acks so a policy
-                                    // disable or tightening mid-allow revokes/shortens cleanly and
-                                    // never arms a deferred retry for a revoked allow.
+                                    let all_new_keys =
+                                        |entries: &[(IpAddr, Vec<FwKey>, Timestamp)]| -> DeviceKeys {
+                                            entries
+                                                .iter()
+                                                .flat_map(|(_, keys, _)| {
+                                                    keys.iter().map(|&k| (n.device.clone(), k))
+                                                })
+                                                .collect()
+                                        };
+                                    // Settlement re-check BEFORE adding newly acked addresses to
+                                    // `n.addresses` or committing: awaiting helper acks can span
+                                    // clock unsync, policy deactivation/disable/tightening, allow
+                                    // expiry, destination locality/inventory changes, or source
+                                    // ownership moves.
+                                    if skipped_clock || !edge.clock.synced() {
+                                        self.skipped.store(true, Ordering::SeqCst);
+                                        if !edge.clock.synced() {
+                                            revoke_each(edge, &all_new_keys(&newly_granted));
+                                            break;
+                                        }
+                                        self.deferred_retry.notify_one();
+                                    }
+                                    let Some(post_rt) = edge.active().dns.clone() else {
+                                        revoke_each(edge, &all_new_keys(&newly_granted));
+                                        self.record_deferred_expansion(edge);
+                                        break;
+                                    };
+                                    let post_snap = edge.neighbours.snapshot();
                                     let mut revoked_mid_expand = policy_disabled;
-                                    if !revoked_mid_expand && !allow_granted.is_empty() {
-                                        let post_snap = edge.neighbours.snapshot();
-                                        if let Some(post_rt) = edge.active().dns.clone() {
-                                            match evaluate_allow_policy(
-                                                &post_rt,
-                                                &n,
-                                                &key,
-                                                Some(m),
-                                                src,
-                                                &post_snap,
-                                            )
-                                            .1
-                                            {
-                                                None => revoked_mid_expand = true,
-                                                Some(post_lim) => {
-                                                    let post_max_end =
-                                                        ends_by(self.now(), post_lim.max_duration);
-                                                    if n.expires_at > post_max_end {
-                                                        n.expires_at = post_max_end;
-                                                        shortened = true;
-                                                    }
+                                    if !revoked_mid_expand {
+                                        match evaluate_allow_policy(
+                                            &post_rt,
+                                            &n,
+                                            &key,
+                                            Some(m),
+                                            src,
+                                            &post_snap,
+                                        )
+                                        .1
+                                        {
+                                            None => revoked_mid_expand = true,
+                                            Some(post_lim) => {
+                                                let post_max_end = ends_by(self.now(), post_lim.max_duration);
+                                                if n.expires_at > post_max_end {
+                                                    n.expires_at = post_max_end;
+                                                    shortened = true;
                                                 }
                                             }
                                         }
                                     }
                                     if revoked_mid_expand {
-                                        revoke_each(edge, &allow_granted);
+                                        revoke_each(edge, &all_new_keys(&newly_granted));
                                         revoke.push(a);
                                         continue;
                                     }
-                                    granted.extend(allow_granted);
-                                    if deferred_inv {
-                                        self.record_deferred_expansion(edge);
-                                    }
-                                    if let Some(epoch) = deferred_helper {
-                                        self.record_deferred_helper_expansion(edge, epoch);
+                                    let settle_now = self.now();
+                                    if secs_left(n.expires_at, settle_now).is_none() {
+                                        revoke_each(edge, &all_new_keys(&newly_granted));
+                                    } else {
+                                        match expand_ip_allow_eligibility(&n.target, &edge.dns.interfaces) {
+                                            ExpandEligibility::Disallowed => {
+                                                revoke_each(edge, &all_new_keys(&newly_granted));
+                                            }
+                                            ExpandEligibility::DeferredUncertain(_) => {
+                                                revoke_each(edge, &all_new_keys(&newly_granted));
+                                                self.record_deferred_expansion(edge);
+                                            }
+                                            ExpandEligibility::Allowed(_) => {
+                                                let mut allow_granted: DeviceKeys = Vec::new();
+                                                let mut invalidated: DeviceKeys = Vec::new();
+                                                for (addr, keys, capped_end) in newly_granted {
+                                                    let still_owned = post_snap
+                                                        .by_mac
+                                                        .get(&m)
+                                                        .is_some_and(|s| s.contains(&addr));
+                                                    if !still_owned {
+                                                        invalidated.extend(
+                                                            keys.into_iter().map(|k| (n.device.clone(), k)),
+                                                        );
+                                                        continue;
+                                                    }
+                                                    allow_granted.extend(
+                                                        keys.into_iter().map(|k| (n.device.clone(), k)),
+                                                    );
+                                                    if !n.addresses.contains(&addr.to_string()) {
+                                                        n.addresses.push(addr.to_string());
+                                                    }
+                                                    if capped_end < n.expires_at {
+                                                        n.expires_at = capped_end;
+                                                        shortened = true;
+                                                    } else if n.expires_at < capped_end {
+                                                        shortened = true;
+                                                    }
+                                                    expanded = true;
+                                                }
+                                                if !invalidated.is_empty() {
+                                                    revoke_each(edge, &invalidated);
+                                                }
+                                                granted.extend(allow_granted);
+                                                if deferred_inv {
+                                                    self.record_deferred_expansion(edge);
+                                                }
+                                                if let Some(epoch) = deferred_helper {
+                                                    self.record_deferred_helper_expansion(edge, epoch);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2057,7 +2385,9 @@ impl Bypass {
                     helper_open && self.take_ready_catch_up(&edge)
                 }
                 _ = self.deferred_retry.notified() => {
-                    self.take_ready_catch_up(&edge)
+                    let skipped = edge.clock.synced() && self.skipped.swap(false, Ordering::SeqCst);
+                    let ready = self.take_ready_catch_up(&edge);
+                    skipped || ready
                 }
                 () = edge.fw.wait_replay(), if !replay_held => {
                     replay_held = true;
@@ -2184,15 +2514,15 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
 /// (and keys it newly covered lose the allow). A key on an address that moved to another device
 /// (`device` is the request's) loses the allow too, rather than getting the previous expiry back
 /// under its new owner (edge-firewall.md §1); one whose ownership is only disputed gets it back.
-fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredAllow>)], now: Timestamp) {
+fn undo_grants(edge: &Edge, device: &str, granted: &[BatchGrant], now: Timestamp) {
     let still_held = |k: &FwKey| k.src.is_none_or(|ip| edge.fw.device_keeps(device, &ip));
-    for (keys, prev) in granted {
-        match prev {
-            None => edge.fw.revoke_allow(device, keys),
+    for g in granted {
+        match &g.prev {
+            None => edge.fw.revoke_allow(device, &g.keys),
             Some(old) => {
                 let had = allow_keys(old);
                 let (kept, added): (Vec<FwKey>, Vec<FwKey>) =
-                    keys.iter().partition(|k| had.contains(k) && still_held(k));
+                    g.keys.iter().partition(|k| had.contains(k) && still_held(k));
                 retime_to(edge, device, &kept, old.expires_at, now);
                 edge.fw.revoke_allow(device, &added);
             }
@@ -3224,7 +3554,7 @@ pub(crate) mod tests {
                 StatusCode::CONFLICT,
                 "not_blocked",
                 "not a unicast address of another host",
-                Some(2),
+                Some(1),
             )
         );
         // Rollback MUST delete Entry 1's key and NEVER issue an Ensure for Entry 2.
@@ -3238,6 +3568,7 @@ pub(crate) mod tests {
         );
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip1)));
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip2)));
+        assert_eq!(bypass.rate_count(dev), 0);
         assert_eq!(edge.fw.shadow_allow_exp_for_test(&pair_key(new_ip1)), None);
         assert_eq!(edge.fw.shadow_allow_exp_for_test(&pair_key(new_ip2)), None);
         assert_eq!(
@@ -3302,7 +3633,7 @@ pub(crate) mod tests {
                 StatusCode::CONFLICT,
                 "not_blocked",
                 "not a unicast address of another host",
-                Some(1),
+                Some(0),
             )
         );
         // Rollback MUST retime existing 1 back down to its prior expiry, with NO op for eq2.
@@ -3329,9 +3660,10 @@ pub(crate) mod tests {
             Some(orig_eq2_exp)
         );
         assert_eq!(edge.allows.list(), before_storage);
+        assert_eq!(bypass.rate_count(dev), 0);
 
         // 3. Batch `[new IP 1, extend existing 1]`: publish overflow during new IP 1's ack.
-        // Entry 1 (strict extension) MUST be refused at index 1, roll back new IP 1, and issue no
+        // Live batch recheck catches the invalidated entry, rolls back new IP 1, and issues no
         // backend grant for existing 1.
         edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
         let (b3, e3, r3, k3) = (
@@ -3382,7 +3714,7 @@ pub(crate) mod tests {
                 StatusCode::CONFLICT,
                 "not_blocked",
                 "not a unicast address of another host",
-                Some(1),
+                Some(0),
             )
         );
         let rollback_new = backend.recv().await.unwrap();
@@ -3395,6 +3727,7 @@ pub(crate) mod tests {
         );
         assert!(!edge.fw.holds_allow(dev, &pair_key(new_ip1)));
         assert_eq!(edge.allows.list(), before_storage);
+        assert_eq!(bypass.rate_count(dev), 0);
 
         // 4. While overflow remains active, standalone shortening and revocation still succeed.
         let shorter = now.as_second() + 900;
@@ -3530,8 +3863,10 @@ pub(crate) mod tests {
 
         recheck_task.await.unwrap();
 
-        // Drain emitted backend ops: Allow 2's shortening may retime `src1 -> dst2`, but NO
-        // backend expansion grant may ever be emitted for `src1_new -> dst2`.
+        // Drain emitted backend ops: settlement compensates `src1_new -> dst1` with `Delete`,
+        // Allow 2's shortening retimes `src1 -> dst2`, and NO backend expansion grant may ever be
+        // emitted for `src1_new -> dst2`.
+        let mut saw_dst1_comp_delete = false;
         let mut saw_dst2_shorten = false;
         while let Ok(op) = backend.try_recv() {
             assert_ne!(
@@ -3539,22 +3874,34 @@ pub(crate) mod tests {
                 pair_key(src1_new, dst2),
                 "post-overflow allow must NOT emit a backend expansion grant for src1_new"
             );
+            if op.is_delete() && op.key() == pair_key(src1_new, dst1) {
+                saw_dst1_comp_delete = true;
+            }
             if op.is_ensure() && op.key() == pair_key(src1, dst2) && op.timeout_s() <= 3605 {
                 saw_dst2_shorten = true;
             }
             op.ack_ok();
         }
         assert!(
+            saw_dst1_comp_delete,
+            "mid-ack overflow must compensate allow 1's newly granted key at settlement"
+        );
+        assert!(
             saw_dst2_shorten,
             "overlong allow 2 must still be shortened in backend"
         );
-        assert!(edge.fw.holds_allow(dev, &pair_key(src1_new, dst1)));
+        assert!(!edge.fw.holds_allow(dev, &pair_key(src1_new, dst1)));
         assert!(!edge.fw.holds_allow(dev, &pair_key(src1_new, dst2)));
+        assert!(bypass.deferred_expansion.load(Ordering::SeqCst));
 
         let stored = edge.allows.list();
         let s1 = stored.iter().find(|a| a.allow_id == a1.allow_id).unwrap();
         let s2 = stored.iter().find(|a| a.allow_id == a2.allow_id).unwrap();
-        assert_eq!(s1.addresses, vec![src1.to_string(), src1_new.to_string()]);
+        assert_eq!(
+            s1.addresses,
+            vec![src1.to_string()],
+            "compensated grant must not be persisted on allow 1"
+        );
         assert_eq!(
             s2.addresses,
             vec![src1.to_string()],
@@ -3810,15 +4157,26 @@ pub(crate) mod tests {
 
             recheck_task.await.unwrap();
 
+            let mut saw_a_comp_delete = false;
             while let Ok(op) = backend.try_recv() {
                 assert_ne!(
                     op.key(),
                     pair_key(src_b),
                     "{label}: per-source check must prevent Ensure for src_b after candidate selection"
                 );
+                if op.is_delete() && op.key() == pair_key(src_a) {
+                    saw_a_comp_delete = true;
+                }
                 op.ack_ok();
             }
-            assert!(edge.fw.holds_allow(dev, &pair_key(src_a)));
+            assert!(
+                saw_a_comp_delete,
+                "{label}: settlement under uncertain inventory must compensate src_a with Delete"
+            );
+            assert!(
+                !edge.fw.holds_allow(dev, &pair_key(src_a)),
+                "{label}: compensated source must not remain held in firewall"
+            );
             assert!(
                 !edge.fw.holds_allow(dev, &pair_key(src_b)),
                 "{label}: blocked source must not be held in firewall"
@@ -3826,8 +4184,8 @@ pub(crate) mod tests {
             let stored = edge.allows.list();
             assert_eq!(
                 stored[0].addresses,
-                vec![src_existing.to_string(), src_a.to_string()],
-                "{label}: only pre-flip source may be recorded on the allow"
+                vec![src_existing.to_string()],
+                "{label}: uncertain settlement must not persist src_a or src_b"
             );
             assert!(
                 bypass.deferred_expansion.load(Ordering::SeqCst),
@@ -4567,26 +4925,43 @@ pub(crate) mod tests {
             })
             .await
             .expect("first startup catch-up completes");
+            let mut saw_first_comp_delete = false;
+            while let Ok(op) = backend.try_recv() {
+                assert_ne!(
+                    op.key(),
+                    pair_key(src_kept, second_dst),
+                    "second allow must NOT emit Ensure after mid-startup-catch-up overflow"
+                );
+                assert!(op.is_delete() && op.key() == pair_key(src_kept, first_dst));
+                saw_first_comp_delete = true;
+                op.ack_ok();
+            }
             assert!(
-                backend.try_recv().is_err(),
-                "second allow must NOT emit Ensure after mid-startup-catch-up overflow"
+                saw_first_comp_delete,
+                "mid-ack overflow must compensate first allow's newly granted key"
             );
-            assert!(edge.fw.holds_allow(dev, &pair_key(src_kept, first_dst)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_kept, first_dst)));
             assert!(!edge.fw.holds_allow(dev, &pair_key(src_kept, second_dst)));
             assert!(
                 bypass.deferred_expansion.load(Ordering::SeqCst),
-                "blocked second allow must re-arm deferred_expansion"
+                "blocked allows must re-arm deferred_expansion"
             );
 
-            // Complete inventory recovers -> follow-up catch-up expands the remaining allow.
+            // Complete inventory recovers -> follow-up catch-up expands BOTH allows cleanly.
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
-            let op2 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
-                .await
-                .expect("recovery catch-up expands blocked allow")
-                .unwrap();
-            assert!(op2.is_ensure());
-            assert_eq!(op2.key(), pair_key(src_kept, second_dst));
-            op2.ack_ok();
+            let mut recovered_dsts = Vec::new();
+            for _ in 0..2 {
+                let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                    .await
+                    .expect("recovery catch-up expands deferred allow")
+                    .unwrap();
+                assert!(op.is_ensure());
+                assert_eq!(op.key().src, Some(src_kept));
+                recovered_dsts.push(op.key().dst);
+                op.ack_ok();
+            }
+            assert!(recovered_dsts.contains(&first_dst));
+            assert!(recovered_dsts.contains(&second_dst));
             tokio::time::timeout(Duration::from_secs(2), async {
                 while bypass.catchups_completed.load(Ordering::SeqCst) < 2 {
                     tokio::task::yield_now().await;
@@ -4594,6 +4969,8 @@ pub(crate) mod tests {
             })
             .await
             .expect("recovery catch-up completes");
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_kept, first_dst)));
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_kept, second_dst)));
             assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
             rechecks_task.abort();
 
@@ -4922,10 +5299,22 @@ pub(crate) mod tests {
                     edge.clock.set(false);
                     op1.ack_ok();
                     recheck_task.await.unwrap();
+                    let mut saw_first_comp_delete = false;
+                    while let Ok(op) = backend.try_recv() {
+                        assert_ne!(
+                            op.key(),
+                            pair_key(src_new, second_dst),
+                            "mid-wait clock unsync must prevent Ensure for second allow"
+                        );
+                        assert!(op.is_delete() && op.key() == pair_key(src_new, first_dst));
+                        saw_first_comp_delete = true;
+                        op.ack_ok();
+                    }
                     assert!(
-                        backend.try_recv().is_err(),
-                        "mid-wait clock unsync must prevent Ensure for second allow"
+                        saw_first_comp_delete,
+                        "mid-wait clock unsync must compensate first allow's newly granted key"
                     );
+                    assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, first_dst)));
                     assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, second_dst)));
                     assert!(bypass.skipped.load(Ordering::SeqCst));
                 }
@@ -5346,8 +5735,8 @@ pub(crate) mod tests {
             }
             assert!(!bypass.startup_catch_up.load(Ordering::SeqCst));
             assert!(
-                bypass.deferred_helper_expansion.load(Ordering::SeqCst),
-                "unavailable helper must re-arm deferred_helper_expansion for unpersisted src_new"
+                bypass.deferred_helper_epoch_for_test().is_some(),
+                "unavailable helper must re-arm deferred_helper_epoch for unpersisted src_new"
             );
             assert!(edge.allows.list()[0].expires_at <= now + SignedDuration::from_secs(605));
             assert_eq!(edge.allows.list()[0].addresses, vec![src1.to_string()]);
@@ -5384,12 +5773,16 @@ pub(crate) mod tests {
             })
             .await
             .expect("helper recovery catch-up completes");
-            assert!(!bypass.deferred_helper_expansion.load(Ordering::SeqCst));
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
             assert!(edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
             assert!(edge.allows.list()[0].addresses.contains(&src_new.to_string()));
 
-            // Subsequent helper bumps/refreshes do NOT trigger extra catch-ups.
-            backend.notify_recovered();
+            // Subsequent low-fill status reports and inventory refreshes do NOT trigger extra catch-ups.
+            edge.fw.note_fill_for_test(&[picket_api::helper::SetStatus {
+                name: "picket4".into(),
+                entries: 10,
+                max: 100,
+            }]);
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
@@ -5399,10 +5792,11 @@ pub(crate) mod tests {
         }
 
         // 2. Helper connected at startup, fails transiently mid-grant (`ack_failed("set_full")`),
-        //    does NOT busy-retry on unrelated refreshes while epoch is unchanged; then before
-        //    recovery `src_moved` moves to `mac2`, policy tightens to 240s, and inventory goes
-        //    stale -> helper recovers while inventory stale (waits!) -> inventory recovers ->
-        //    expands ONLY still-owned `src_new` with <= 245s TTL!
+        //    does NOT busy-retry on unrelated refreshes or unchanged high-fill status reports;
+        //    then before recovery `src_moved` moves to `mac2`, policy tightens to 240s, and
+        //    inventory goes stale -> real production `note_fill` reports capacity recovery while
+        //    inventory is stale (waits!) -> inventory recovers -> expands ONLY still-owned
+        //    `src_new` with <= 245s TTL!
         {
             let cfg = test_bypass_cfg(true, true);
             let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
@@ -5448,8 +5842,8 @@ pub(crate) mod tests {
             }));
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
 
-            // Fail both startup expansion attempts transiently (one via `ack_failed`, one via
-            // `ack_unreachable`).
+            // Fail both startup expansion attempts transiently (one via `ack_failed("set_full")`,
+            // one via `ack_unreachable`).
             for _ in 0..2 {
                 let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
                     .await
@@ -5474,10 +5868,15 @@ pub(crate) mod tests {
                 assert!(op.is_delete(), "only undo Delete ops may follow failed grants");
                 op.ack_ok();
             }
-            assert!(bypass.deferred_helper_expansion.load(Ordering::SeqCst));
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
             assert_eq!(edge.allows.list()[0].addresses, vec![src1.to_string()]);
 
-            // Unrelated inventory refresh while helper epoch has NOT advanced must NOT busy-retry!
+            // Unrelated inventory refresh and unchanged high-fill status reports must NOT busy-retry!
+            edge.fw.note_fill_for_test(&[picket_api::helper::SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }]);
             edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
@@ -5486,7 +5885,8 @@ pub(crate) mod tests {
             assert!(backend.try_recv().is_err());
 
             // Move `src_moved -> mac2`, tighten policy to 240s, mark inventory unavailable, then
-            // signal helper recovery while inventory is unavailable (must wait for inventory!).
+            // report real capacity recovery via `note_fill` while inventory is unavailable (must
+            // wait for inventory without losing the deferred marker!).
             edge.neighbours
                 .replace(&[(src1, mac1), (src_new, mac1), (src_moved, mac2)]);
             let mut cfg_240 = test_bypass_cfg(true, true);
@@ -5501,7 +5901,11 @@ pub(crate) mod tests {
                 ..Default::default()
             }));
             edge.dns.interfaces.mark_unavailable();
-            backend.notify_recovered();
+            edge.fw.note_fill_for_test(&[picket_api::helper::SetStatus {
+                name: "picket4".into(),
+                entries: 50,
+                max: 100,
+            }]);
             for _ in 0..5 {
                 tokio::task::yield_now().await;
             }
@@ -5510,7 +5914,7 @@ pub(crate) mod tests {
                 1,
                 "helper recovery during stale inventory must wait without consuming deferred flag"
             );
-            assert!(bypass.deferred_helper_expansion.load(Ordering::SeqCst));
+            assert!(bypass.deferred_helper_epoch_for_test().is_some());
             assert!(backend.try_recv().is_err());
 
             // Complete inventory recovers -> runs ONE catch-up expanding ONLY `src_new` with
@@ -5539,12 +5943,972 @@ pub(crate) mod tests {
             })
             .await
             .expect("second catch-up completes");
-            assert!(!bypass.deferred_helper_expansion.load(Ordering::SeqCst));
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
             assert!(edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
             assert!(!edge.fw.holds_allow(dev, &pair_key(src_moved, dst1)));
             assert!(edge.allows.list()[0].addresses.contains(&src_new.to_string()));
             assert!(!edge.allows.list()[0].addresses.contains(&src_moved.to_string()));
             rechecks_task.abort();
+        }
+    }
+
+    /// Deferred helper recovery preserves the earliest outstanding helper epoch with wrap-safe
+    /// ordering across entries and sources (never overwritten by a later failure at a newer epoch)
+    /// so healthy siblings are never starved and quiet periods produce zero busy retries.
+    #[tokio::test]
+    async fn deferred_helper_preserves_earliest_epoch_across_entries_sources_and_wrap() {
+        use crate::edge::ActiveState;
+        use picket_api::helper::SetStatus;
+
+        assert!(epoch_earlier(u64::MAX, 0));
+        assert!(!epoch_earlier(0, u64::MAX));
+        assert!(!epoch_earlier(42, 42));
+        assert_eq!(earliest_epoch(u64::MAX, 0), u64::MAX);
+        assert_eq!(earliest_epoch(0, u64::MAX), u64::MAX);
+        assert_eq!(earliest_epoch(u64::MAX - 2, 1), u64::MAX - 2);
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let dev = "aa:bb:cc:dd:ee:41";
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_a: IpAddr = "192.168.1.21".parse().unwrap();
+        let src_b: IpAddr = "192.168.1.22".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.141".parse().unwrap();
+        let dst2: IpAddr = "93.184.216.142".parse().unwrap();
+        let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let make_allow = |id: &str, dst: IpAddr, now: Timestamp| StoredAllow {
+            allow_id: id.into(),
+            kind: AllowKind::Ip,
+            device: dev.into(),
+            device_name: None,
+            source_addr: src1.to_string(),
+            target: dst.to_string(),
+            subdomains: None,
+            block_id: None,
+            profile: None,
+            block_time: None,
+            block_ttl: None,
+            addresses: vec![src1.to_string()],
+            created_at: now,
+            expires_at: now + SignedDuration::from_secs(1800),
+            extra: Default::default(),
+        };
+
+        // 1. Intervening epoch advance across two entries (wrapping `u64::MAX -> 0`):
+        //    Allow 1 fails at `u64::MAX`; capacity recovers (epoch -> 0) before Allow 2 fails at
+        //    `0`. Earliest epoch (`u64::MAX`) is preserved, waking ONCE so healthy Allow 1
+        //    succeeds while still-failing Allow 2 records `0` with zero quiet-period retries.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.active.store(Arc::new(ActiveState::default()));
+            edge.neighbours.replace(&[(src1, mac1), (src_a, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-first", dst1, now)).unwrap();
+            edge.allows.upsert(make_allow("a-second", dst2, now)).unwrap();
+            for dst in [dst1, dst2] {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+            edge.fw.set_helper_ready_epoch_for_test(u64::MAX);
+
+            let rechecks_task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(rt_on),
+                ..Default::default()
+            }));
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+
+            // First entry (`dst1`) samples `u64::MAX`. While its ack is held, real `note_fill`
+            // capacity recovery wraps the helper epoch `u64::MAX -> 0`!
+            let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("first entry op")
+                .unwrap();
+            assert!(op1.is_ensure());
+            let first_dst = op1.key().dst;
+            let second_dst = if first_dst == dst1 { dst2 } else { dst1 };
+            edge.fw.note_fill_for_test(&[SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }]);
+            edge.fw.note_fill_for_test(&[SetStatus {
+                name: "picket4".into(),
+                entries: 50,
+                max: 100,
+            }]);
+            assert_eq!(edge.fw.helper_ready_epoch(), 0);
+            op1.ack_failed("set_full");
+
+            // Drain undo Delete for first entry, then receive second entry's Ensure (sampled at
+            // epoch 0) and fail it too!
+            let op2 = loop {
+                let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                    .await
+                    .expect("second entry op")
+                    .unwrap();
+                if op.is_delete() {
+                    op.ack_ok();
+                    continue;
+                }
+                assert_eq!(op.key().dst, second_dst);
+                break op;
+            };
+            op2.ack_failed("set_full");
+
+            // CatchUp #1 preserves `Some(u64::MAX)` and IMMEDIATELY wakes CatchUp #2 so the
+            // healthy first sibling succeeds while the second still fails at epoch 0.
+            let mut saw_first_retry = false;
+            let mut saw_second_retry = false;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 2 {
+                    match backend.try_recv() {
+                        Ok(op) if op.is_delete() => op.ack_ok(),
+                        Ok(op) if op.is_ensure() && op.key().dst == first_dst => {
+                            saw_first_retry = true;
+                            op.ack_ok();
+                        }
+                        Ok(op) if op.is_ensure() && op.key().dst == second_dst => {
+                            saw_second_retry = true;
+                            op.ack_failed("set_full");
+                        }
+                        Ok(op) => op.ack_ok(),
+                        Err(_) => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await
+            .expect("second catch-up completes and rescues healthy sibling");
+            while let Ok(op) = backend.try_recv() {
+                assert!(op.is_delete());
+                op.ack_ok();
+            }
+            assert!(saw_first_retry && saw_second_retry);
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_a, first_dst)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_a, second_dst)));
+            assert_eq!(bypass.deferred_helper_epoch_for_test(), Some(0));
+
+            // Quiet period + unchanged high status report -> ZERO retries!
+            edge.fw.note_fill_for_test(&[SetStatus {
+                name: "picket4".into(),
+                entries: 95,
+                max: 100,
+            }]);
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), 2);
+            assert!(backend.try_recv().is_err());
+
+            // Real capacity recovery (epoch 0 -> 1) retries ONCE and expands second sibling.
+            edge.fw.note_fill_for_test(&[SetStatus {
+                name: "picket4".into(),
+                entries: 40,
+                max: 100,
+            }]);
+            let op3 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("third catch-up expands second sibling")
+                .unwrap();
+            assert!(op3.is_ensure());
+            assert_eq!(op3.key(), pair_key(src_a, second_dst));
+            op3.ack_ok();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while bypass.catchups_completed.load(Ordering::SeqCst) < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("third catch-up completes");
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_a, second_dst)));
+            rechecks_task.abort();
+        }
+
+        // 2. Intervening epoch advance across two sources (`src_a`, `src_b`) of ONE allow,
+        //    wrapping `u64::MAX -> 0`: `SourceGrantOutcome::DeferredHelper` combining preserves
+        //    earliest epoch `u64::MAX` rather than overwriting it with `0`.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_a, mac1), (src_b, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-multisrc", dst1, now)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+            edge.fw.set_helper_ready_epoch_for_test(u64::MAX);
+
+            let seen_first = Arc::new(AtomicBool::new(false));
+            let (b, e, e_hook, sf) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&edge),
+                Arc::clone(&seen_first),
+            );
+            let task = tokio::spawn(async move {
+                b.recheck_catch_up_with_source_hook(&e, move |_, _| {
+                    // Advance epoch `u64::MAX -> 0` between the two source futures!
+                    if sf.swap(true, Ordering::SeqCst) {
+                        e_hook.fw.note_fill_for_test(&[SetStatus {
+                            name: "picket4".into(),
+                            entries: 95,
+                            max: 100,
+                        }]);
+                        e_hook.fw.note_fill_for_test(&[SetStatus {
+                            name: "picket4".into(),
+                            entries: 50,
+                            max: 100,
+                        }]);
+                    }
+                })
+                .await;
+            });
+            for _ in 0..2 {
+                let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                    .await
+                    .expect("source expansion op")
+                    .unwrap();
+                assert!(op.is_ensure());
+                op.ack_failed("set_full");
+            }
+            task.await.unwrap();
+            while let Ok(op) = backend.try_recv() {
+                assert!(op.is_delete());
+                op.ack_ok();
+            }
+            assert_eq!(edge.fw.helper_ready_epoch(), 0);
+            assert_eq!(
+                bypass.deferred_helper_epoch_for_test(),
+                Some(u64::MAX),
+                "combining DeferredHelper across sources must keep earliest epoch across wrap"
+            );
+            assert!(
+                bypass.take_ready_catch_up(&edge),
+                "earliest epoch u64::MAX < current epoch 0 must wake catch-up immediately"
+            );
+        }
+    }
+
+    /// Expansion settlement re-checks destination locality/inventory, per-source ownership, clock
+    /// sync, expiry, and governing policy AFTER awaiting helper acks and BEFORE persisting
+    /// `n.addresses`, compensating ONLY invalidated new keys while leaving sibling grants intact.
+    #[tokio::test]
+    async fn expansion_settlement_rechecks_locality_inventory_ownership_clock_expiry_and_policy_while_ack_held()
+     {
+        use crate::edge::ActiveState;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:51").unwrap();
+        let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:52").unwrap();
+        let dev = "aa:bb:cc:dd:ee:51";
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.25".parse().unwrap();
+        let src_sib: IpAddr = "192.168.1.26".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.151".parse().unwrap();
+        let dst_sib: IpAddr = "93.184.216.152".parse().unwrap();
+        let pair_key = |src: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src),
+            dst,
+        };
+        let make_allow = |id: &str, dst: IpAddr, now: Timestamp, dur_s: i64| StoredAllow {
+            allow_id: id.into(),
+            kind: AllowKind::Ip,
+            device: dev.into(),
+            device_name: None,
+            source_addr: src1.to_string(),
+            target: dst.to_string(),
+            subdomains: None,
+            block_id: None,
+            profile: None,
+            block_time: None,
+            block_ttl: None,
+            addresses: vec![src1.to_string()],
+            created_at: now,
+            expires_at: now + SignedDuration::from_secs(dur_s),
+            extra: Default::default(),
+        };
+
+        // 1. Destination turns known-local while ack is held -> compensated (`Delete`), NOT
+        //    stored, NOT deferred; sibling allow remains completely untouched.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-loc", dst1, now, 1800)).unwrap();
+            edge.allows
+                .upsert(make_allow("a-sib", dst_sib, now, 1800))
+                .unwrap();
+            for (s, d) in [(src1, dst1), (src1, dst_sib), (src_new, dst_sib)] {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[s], d, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+            // Mark `a-sib` as already listing `src_new` so only `a-loc` expands.
+            let mut sib = edge
+                .allows
+                .list()
+                .into_iter()
+                .find(|a| a.allow_id == "a-sib")
+                .unwrap();
+            sib.addresses.push(src_new.to_string());
+            edge.allows.upsert(sib).unwrap();
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("dst1 expansion ensure")
+                .unwrap();
+            assert!(op.is_ensure() && op.key() == pair_key(src_new, dst1));
+            // Flip `dst1` to a known-local interface address WHILE its ack is held!
+            let mut tbl = br0_table();
+            tbl.addrs.insert(dst1, 2);
+            edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+            op.ack_ok();
+            task.await.unwrap();
+
+            let comp = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("invalidated local grant must be compensated with Delete")
+                .unwrap();
+            assert!(comp.is_delete() && comp.key() == pair_key(src_new, dst1));
+            comp.ack_ok();
+            assert!(backend.try_recv().is_err());
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_new, dst_sib)));
+            assert!(edge.fw.holds_allow(dev, &pair_key(src1, dst1)));
+            let stored = edge
+                .allows
+                .list()
+                .into_iter()
+                .find(|a| a.allow_id == "a-loc")
+                .unwrap();
+            assert_eq!(stored.addresses, vec![src1.to_string()]);
+            assert!(
+                !bypass.deferred_expansion.load(Ordering::SeqCst),
+                "known-local target must NOT arm deferred expansion"
+            );
+        }
+
+        // 2. Inventory turns unavailable OR truncated while ack is held -> compensated (`Delete`),
+        //    NOT stored, armed for bounded recovery -> fresh complete inventory recovers via
+        //    `run_rechecks`!
+        for truncated in [false, true] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-unc", dst1, now, 1800)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("ensure before inventory flip")
+                .unwrap();
+            assert!(op.is_ensure() && op.key() == pair_key(src_new, dst1));
+            if truncated {
+                edge.dns.interfaces.set_with_local_uncertainty(br0_table(), true);
+            } else {
+                edge.dns.interfaces.mark_unavailable();
+            }
+            op.ack_ok();
+            task.await.unwrap();
+
+            let comp = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("uncertain settlement must compensate with Delete")
+                .unwrap();
+            assert!(comp.is_delete() && comp.key() == pair_key(src_new, dst1));
+            comp.ack_ok();
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            assert_eq!(edge.allows.list()[0].addresses, vec![src1.to_string()]);
+            assert!(bypass.deferred_expansion.load(Ordering::SeqCst));
+
+            // Clear startup_catch_up so recovery is proven to come from `deferred_expansion`.
+            bypass.startup_catch_up.store(false, Ordering::SeqCst);
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            let rec = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("complete inventory recovery must expand deferred allow")
+                .unwrap();
+            assert!(rec.is_ensure() && rec.key() == pair_key(src_new, dst1));
+            rec.ack_ok();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !edge.allows.list()[0].addresses.contains(&src_new.to_string()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("recovery persists src_new");
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            rechecks.abort();
+        }
+
+        // 3. Source `src_new` moves to `mac2` while acks are held alongside valid sibling source
+        //    `src_sib` on the same allow -> ONLY `src_new` is compensated, `src_sib` is retained!
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_new, mac1), (src_sib, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-move", dst1, now, 1800)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op_a = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let op_b = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(op_a.is_ensure() && op_b.is_ensure());
+            // Move `src_new -> mac2` while BOTH acks are held; keep `src_sib` on `mac1`!
+            edge.neighbours
+                .replace(&[(src1, mac1), (src_new, mac2), (src_sib, mac1)]);
+            op_a.ack_ok();
+            op_b.ack_ok();
+            task.await.unwrap();
+
+            let comp = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("moved source must be compensated with Delete")
+                .unwrap();
+            assert!(comp.is_delete() && comp.key() == pair_key(src_new, dst1));
+            comp.ack_ok();
+            assert!(backend.try_recv().is_err());
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            assert!(edge.fw.holds_allow(dev, &pair_key(src_sib, dst1)));
+            assert!(edge.fw.holds_allow(dev, &pair_key(src1, dst1)));
+            let addrs = edge.allows.list()[0].addresses.clone();
+            assert!(addrs.contains(&src_sib.to_string()));
+            assert!(!addrs.contains(&src_new.to_string()));
+        }
+
+        // 4. Clock unsyncs while ack is held -> compensated, NOT stored, `skipped` armed ->
+        //    re-syncing clock recovers via `run_rechecks`.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-clk", dst1, now, 1800)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            edge.clock.set(false);
+            op.ack_ok();
+            task.await.unwrap();
+
+            let comp = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("clock unsync at settlement must compensate with Delete")
+                .unwrap();
+            assert!(comp.is_delete() && comp.key() == pair_key(src_new, dst1));
+            comp.ack_ok();
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            assert_eq!(edge.allows.list()[0].addresses, vec![src1.to_string()]);
+            assert!(bypass.skipped.load(Ordering::SeqCst));
+
+            bypass.startup_catch_up.store(false, Ordering::SeqCst);
+            let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+            edge.clock.set(true);
+            let rec = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("clock re-sync must recover expansion")
+                .unwrap();
+            assert!(rec.is_ensure() && rec.key() == pair_key(src_new, dst1));
+            rec.ack_ok();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !edge.allows.list()[0].addresses.contains(&src_new.to_string()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("clock recovery persists src_new");
+            rechecks.abort();
+        }
+
+        // 5. Allow expires while ack is held -> compensated (`Delete`), NOT stored, NOT deferred.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-exp", dst1, now, 60)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 60).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            bypass.clock_skew_s.store(120, Ordering::SeqCst);
+            op.ack_ok();
+            task.await.unwrap();
+
+            let comp = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("expired settlement must compensate with Delete")
+                .unwrap();
+            assert!(comp.is_delete() && comp.key() == pair_key(src_new, dst1));
+            comp.ack_ok();
+            assert!(!edge.fw.holds_allow(dev, &pair_key(src_new, dst1)));
+            assert_eq!(edge.allows.list()[0].addresses, vec![src1.to_string()]);
+            assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            assert!(bypass.deferred_helper_epoch_for_test().is_none());
+        }
+
+        // 6. Policy disables OR tightens `max_duration` while ack is held.
+        for disable in [true, false] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, _rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1), (src_new, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            edge.allows.upsert(make_allow("a-pol", dst1, now, 1800)).unwrap();
+            {
+                let fw = Arc::clone(&edge.fw);
+                let t = tokio::spawn(async move { fw.grant_allow(dev, &[src1], dst1, 1800).await });
+                backend.recv().await.unwrap().ack_ok();
+                t.await.unwrap().unwrap();
+            }
+
+            let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+            let task = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+            let op = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(op.is_ensure() && op.key() == pair_key(src_new, dst1));
+            let mut next_cfg = test_bypass_cfg(true, true);
+            if disable {
+                next_cfg.profiles.get_mut("lan").unwrap().temporary_allows.ips = false;
+            } else {
+                next_cfg
+                    .profiles
+                    .get_mut("lan")
+                    .unwrap()
+                    .temporary_allows
+                    .max_duration = picket_api::duration::DurationStr::secs(180);
+            }
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(Arc::new(DnsRuntime::build(Arc::new(next_cfg)).unwrap())),
+                ..Default::default()
+            }));
+            op.ack_ok();
+            task.await.unwrap();
+
+            if disable {
+                let mut deleted = Vec::new();
+                while let Ok(d) = backend.try_recv() {
+                    assert!(d.is_delete());
+                    deleted.push(d.key());
+                    d.ack_ok();
+                }
+                assert!(deleted.contains(&pair_key(src_new, dst1)));
+                assert!(deleted.contains(&pair_key(src1, dst1)));
+                assert!(edge.allows.list().is_empty());
+                assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+            } else {
+                let mut retimed = Vec::new();
+                while let Ok(r) = backend.try_recv() {
+                    assert!(r.is_ensure());
+                    assert!(
+                        r.timeout_s() <= 185,
+                        "tightened policy at settlement must retime down to <= 185s, got {}s",
+                        r.timeout_s()
+                    );
+                    retimed.push(r.key());
+                    r.ack_ok();
+                }
+                assert!(retimed.contains(&pair_key(src_new, dst1)));
+                assert!(retimed.contains(&pair_key(src1, dst1)));
+                let stored = &edge.allows.list()[0];
+                assert!(stored.addresses.contains(&src_new.to_string()));
+                assert!(stored.expires_at <= now + SignedDuration::from_secs(185));
+            }
+        }
+    }
+
+    /// Direct multi-entry `Bypass::change` enforces live `max_active`, `rate_per_hour`,
+    /// `max_duration`, policy disable, and destination locality/inventory at grant and commit
+    /// gates, preserving transactional rollback and zero `rate_add` on refusal while retiming
+    /// earlier granted keys when `max_duration` tightens within permitted limits.
+    #[tokio::test]
+    async fn direct_multi_entry_change_enforces_live_max_active_rate_duration_and_locality_at_grant_and_commit()
+     {
+        use crate::edge::ActiveState;
+
+        let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:61").unwrap();
+        let dev = "aa:bb:cc:dd:ee:61";
+        let key = DeviceKey::Mac(mac1);
+        let src1: IpAddr = "192.168.1.10".parse().unwrap();
+        let dst1: IpAddr = "93.184.216.161".parse().unwrap();
+        let dst2: IpAddr = "93.184.216.162".parse().unwrap();
+        let pair_key = |dst: IpAddr| FwKey {
+            set: SetId::P4,
+            src: Some(src1),
+            dst,
+        };
+        let ip_entry = |dst: IpAddr, expires_at: i64| AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some(dst.to_string()),
+            expires_at,
+            subdomains: None,
+        };
+        let make_rt = |ips: bool, max_dur_s: u64, max_active: u32, rate_per_hour: u32| {
+            let mut cfg = test_bypass_cfg(true, true);
+            let ta = &mut cfg.profiles.get_mut("lan").unwrap().temporary_allows;
+            ta.ips = ips;
+            ta.max_duration = picket_api::duration::DurationStr::secs(max_dur_s);
+            ta.max_active = max_active;
+            ta.rate_per_hour = rate_per_hour;
+            Arc::new(DnsRuntime::build(Arc::new(cfg)).unwrap())
+        };
+
+        // 1. Tightened `max_active` and `rate_per_hour` while Entry 0's ack is held in a 2-entry
+        //    batch -> transactional rollback of Entry 0, Entry 1 never sent, storage empty, zero
+        //    `rate_count`.
+        for (mode, expected_code) in [("max_active", "max_active"), ("rate_per_hour", "rate_limited")] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1)]);
+            let end_s = Timestamp::now().as_second() + 1800;
+
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            let req = tokio::spawn(async move {
+                b.change(
+                    &e,
+                    &rt,
+                    &k,
+                    src1,
+                    vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
+                    false,
+                    "extension",
+                )
+                .await
+            });
+            let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 Ensure")
+                .unwrap();
+            assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
+
+            let tightened = if mode == "max_active" {
+                make_rt(true, 3600, 1, 64)
+            } else {
+                make_rt(true, 3600, 16, 1)
+            };
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(tightened),
+                ..Default::default()
+            }));
+            op0.ack_ok();
+
+            let err = req.await.unwrap().expect_err("batch must be refused");
+            assert_eq!(err.status, StatusCode::FORBIDDEN);
+            assert_eq!(err.code, expected_code);
+
+            let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 must be rolled back with Delete")
+                .unwrap();
+            assert!(undo.is_delete() && undo.key() == pair_key(dst1));
+            undo.ack_ok();
+            assert!(
+                backend.try_recv().is_err(),
+                "Entry 1 must never be sent after transactional refusal"
+            );
+            assert!(edge.allows.list().is_empty());
+            assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
+            assert!(!edge.fw.holds_allow(dev, &pair_key(dst2)));
+            assert_eq!(
+                bypass.rate_count(dev),
+                0,
+                "refused batch must not consume rate_per_hour budget"
+            );
+        }
+
+        // 2. Tightened `max_duration` while Entry 0's ack is held (still permitted!) -> Entry 1 is
+        //    granted at tightened 240s, both commit at <= 245s, Entry 0 is retimed down in the
+        //    firewall after commit, and `rate_count == 2`.
+        {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let end_s = now.as_second() + 1800;
+
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            let req = tokio::spawn(async move {
+                b.change(
+                    &e,
+                    &rt,
+                    &k,
+                    src1,
+                    vec![ip_entry(dst1, end_s), ip_entry(dst2, end_s)],
+                    false,
+                    "extension",
+                )
+                .await
+            });
+            let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 Ensure")
+                .unwrap();
+            assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
+            assert!(op0.timeout_s() > 1700);
+            edge.active.store(Arc::new(ActiveState {
+                dns: Some(make_rt(true, 240, 16, 64)),
+                ..Default::default()
+            }));
+            op0.ack_ok();
+
+            let op1 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 1 Ensure")
+                .unwrap();
+            assert!(op1.is_ensure() && op1.key() == pair_key(dst2));
+            assert!(
+                op1.timeout_s() <= 245,
+                "Entry 1 must use tightened 240s max_duration, got {}s",
+                op1.timeout_s()
+            );
+            op1.ack_ok();
+
+            let views = req.await.unwrap().expect("tightened batch succeeds");
+            assert_eq!(views.len(), 2);
+            let retime = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("Entry 0 must be retimed down after commit")
+                .unwrap();
+            assert!(retime.is_ensure() && retime.key() == pair_key(dst1));
+            assert!(
+                retime.timeout_s() <= 245,
+                "Entry 0 retime must lower TTL to <= 245s, got {}s",
+                retime.timeout_s()
+            );
+            retime.ack_ok();
+            for a in edge.allows.list() {
+                assert!(a.expires_at <= now + SignedDuration::from_secs(245));
+            }
+            assert_eq!(bypass.rate_count(dev), 2);
+        }
+
+        // 3. Commit-gate refusal while the LAST IP entry's ack is held:
+        //    `max_active`, `disable_policy`, `turn_local`, `turn_uncertain` all roll back
+        //    transactionally with unchanged storage and zero `rate_count`.
+        for case in ["max_active", "disable_policy", "turn_local", "turn_uncertain"] {
+            let cfg = test_bypass_cfg(true, true);
+            let (_dir, edge, bypass, rt_on) = build_offline_test_edge(&cfg);
+            let mut backend = edge
+                .fw
+                .enable_manual_backend_for_test(&cfg)
+                .expect("manual backend available");
+            edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+            edge.neighbours.replace(&[(src1, mac1)]);
+            let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+            let end_s = now.as_second() + 1800;
+
+            if case == "max_active" {
+                edge.allows
+                    .upsert(StoredAllow {
+                        allow_id: "a-existing".into(),
+                        kind: AllowKind::Dns,
+                        device: dev.into(),
+                        device_name: None,
+                        source_addr: src1.to_string(),
+                        target: "example.org".into(),
+                        subdomains: Some(false),
+                        block_id: Some("blk-existing".into()),
+                        profile: Some("lan".into()),
+                        block_time: Some(now),
+                        block_ttl: Some(0),
+                        addresses: vec![],
+                        created_at: now,
+                        expires_at: now + SignedDuration::from_secs(1800),
+                        extra: Default::default(),
+                    })
+                    .unwrap();
+            }
+            let before_ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+
+            let (b, e, rt, k) = (
+                Arc::clone(&bypass),
+                Arc::clone(&edge),
+                Arc::clone(&rt_on),
+                key.clone(),
+            );
+            let req = tokio::spawn(async move {
+                b.change(&e, &rt, &k, src1, vec![ip_entry(dst1, end_s)], false, "extension")
+                    .await
+            });
+            let op0 = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("single IP entry Ensure")
+                .unwrap();
+            assert!(op0.is_ensure() && op0.key() == pair_key(dst1));
+
+            match case {
+                "max_active" => {
+                    edge.active.store(Arc::new(ActiveState {
+                        dns: Some(make_rt(true, 3600, 1, 64)),
+                        ..Default::default()
+                    }));
+                }
+                "disable_policy" => {
+                    edge.active.store(Arc::new(ActiveState {
+                        dns: Some(make_rt(false, 3600, 16, 64)),
+                        ..Default::default()
+                    }));
+                }
+                "turn_local" => {
+                    let mut tbl = br0_table();
+                    tbl.addrs.insert(dst1, 2);
+                    edge.dns.interfaces.set_with_local_uncertainty(tbl, false);
+                }
+                "turn_uncertain" => {
+                    edge.dns.interfaces.mark_unavailable();
+                }
+                _ => unreachable!(),
+            }
+            op0.ack_ok();
+
+            let err = req
+                .await
+                .unwrap()
+                .expect_err("commit gate must refuse invalidated batch");
+            match case {
+                "max_active" => {
+                    assert_eq!(err.status, StatusCode::FORBIDDEN);
+                    assert_eq!(err.code, "max_active");
+                }
+                "disable_policy" => {
+                    assert_eq!(err.status, StatusCode::FORBIDDEN);
+                    assert_eq!(err.code, "forbidden");
+                }
+                "turn_local" | "turn_uncertain" => {
+                    assert_eq!(err.status, StatusCode::CONFLICT);
+                    assert_eq!(err.code, "not_blocked");
+                }
+                _ => unreachable!(),
+            }
+            let undo = tokio::time::timeout(Duration::from_secs(2), backend.recv())
+                .await
+                .expect("commit-gate refusal must roll back granted key")
+                .unwrap();
+            assert!(undo.is_delete() && undo.key() == pair_key(dst1));
+            undo.ack_ok();
+            assert!(!edge.fw.holds_allow(dev, &pair_key(dst1)));
+            let after_ids: Vec<String> = edge.allows.list().into_iter().map(|a| a.allow_id).collect();
+            assert_eq!(after_ids, before_ids, "storage must stay unchanged for {case}");
+            assert_eq!(bypass.rate_count(dev), 0, "zero rate_add on refusal for {case}");
         }
     }
 }
