@@ -713,7 +713,10 @@ fn misp_picket_feed(path: &std::path::Path) -> Option<Value> {
 }
 
 fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(), SaveError> {
-    let mut r = std::fs::File::open(path).map_err(anyhow::Error::from)?;
+    copy_reader(std::fs::File::open(path).map_err(anyhow::Error::from)?, out, max)
+}
+
+fn copy_reader(mut r: impl Read, out: &mut SyncStageWriter, max: u64) -> Result<(), SaveError> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = r.read(&mut buf).map_err(anyhow::Error::from)?;
@@ -723,6 +726,20 @@ fn copy(path: &std::path::Path, out: &mut SyncStageWriter, max: u64) -> Result<(
         out.write(&buf[..n])
             .map_err(|e| manual::body_err(BodyError::from(e), max))?;
     }
+}
+
+/// Stages the current file's verified text for merge, bounded by the same cap as the import.
+fn stage_current_for_merge(
+    data_dir: &std::path::Path,
+    b3: &str,
+    staging: &std::path::Path,
+    feed: &str,
+    max: u64,
+) -> Result<crate::modules::download::StagedFile, SaveError> {
+    let text = crate::blobs::open_text(data_dir, b3).map_err(anyhow::Error::from)?;
+    let mut out = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
+    copy_reader(text, &mut out, max)?;
+    Ok(out.finish().map_err(anyhow::Error::from)?)
 }
 
 /// Merges an imported file into a manual feed's current one (feeds.md §4): line formats add the
@@ -1415,23 +1432,10 @@ pub async fn import(
                 tokio::task::spawn_blocking(move || {
                     // The current file's text, as a file the merge reads (more than once for a
                     // warninglist).
-                    let cur = match cur {
-                        None => None,
-                        Some(b3) => {
-                            let mut text =
-                                crate::blobs::open_text(&data_dir, &b3).map_err(anyhow::Error::from)?;
-                            let mut w = stage_sync_in(&st3, &f3, u64::MAX).map_err(anyhow::Error::from)?;
-                            let mut buf = vec![0u8; 64 * 1024];
-                            loop {
-                                let n = text.read(&mut buf).map_err(anyhow::Error::from)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                w.write(&buf[..n]).map_err(anyhow::Error::from)?;
-                            }
-                            Some(w.finish().map_err(anyhow::Error::from)?)
-                        }
-                    };
+                    let cur = cur
+                        .as_deref()
+                        .map(|b3| stage_current_for_merge(&data_dir, b3, &st3, &f3, max))
+                        .transpose()?;
                     let r = merge_files(
                         cur.as_ref().map(|c| c.path()),
                         imported.path(),
@@ -1669,6 +1673,26 @@ pub fn disposition(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_the_current_file_for_a_merge_caps_the_decoded_bytes() {
+        use std::io::Write;
+        let data = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let id = picket_api::ids::object_id(b"firstlast");
+        let path = crate::blobs::gz_path(data.path(), &id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        for portion in [b"first".as_slice(), b"last"] {
+            let mut member = flate2::write::GzEncoder::new(&mut file, Default::default());
+            member.write_all(portion).unwrap();
+            member.finish().unwrap();
+        }
+        let stage = |max| stage_current_for_merge(data.path(), &id, staging.path(), "manual", max);
+        assert!(matches!(stage(8), Err(SaveError::TooLarge(8))));
+        assert_eq!(staging.path().read_dir().unwrap().count(), 0);
+        assert_eq!(std::fs::read(stage(9).unwrap().path()).unwrap(), b"firstlast");
+    }
 
     /// FP4 (feeds.md §4): a MISP merge joins the lists in order (duplicates collapse) and the
     /// maps (the earlier date wins, a date that parses over one that doesn't), streamed through a

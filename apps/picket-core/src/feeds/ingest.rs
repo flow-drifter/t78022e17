@@ -3007,6 +3007,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_step_can_finish_with_both_raw_and_decoded_progress_under_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs: FsRef = Arc::new(RealFs);
+        let parsed = Parsed {
+            collapse: Stage::new(&fs, dir.path()).finish().unwrap(),
+            stats: Default::default(),
+            counts: PolicyCounts::new(),
+            drops: Vec::new(),
+            misp_type: None,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let bytes = 5 * STEP_BYTES / 8;
+        tx.send(Msg::Progress {
+            raw: bytes,
+            decoded: bytes,
+        })
+        .await
+        .unwrap();
+        tx.send(Msg::Done(Box::new(Ok(parsed)))).await.unwrap();
+        assert!(parse_step(&mut Parser { rx }).await.unwrap().is_some());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn compressed_input_gets_a_fresh_budget_after_decoding_a_large_prefix() {
         let (tx, rx) = tokio::sync::mpsc::channel(1);

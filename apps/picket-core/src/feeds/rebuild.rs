@@ -136,12 +136,12 @@ async fn persist_closed_damage(
     }
 }
 
-async fn run_watch_with(
+async fn run_watch_with<F: std::future::Future<Output = ()>>(
     reg: Arc<crate::store::feed::Registry>,
     db: crate::db::Db,
     shutdown: tokio_util::sync::CancellationToken,
     found: Arc<tokio::sync::Notify>,
-    retry: Duration,
+    retry: impl Fn() -> F,
     mut request_live: impl FnMut() -> bool,
 ) {
     let mut persisted = HashMap::new();
@@ -151,7 +151,7 @@ async fn run_watch_with(
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = found.notified() => {}
-            () = tokio::time::sleep(retry), if waiting => {}
+            () = retry(), if waiting => {}
         }
     }
 }
@@ -167,9 +167,14 @@ pub fn spawn_watch(state: &SharedState) {
     let reg = s.entries.registry().clone();
     let db = s.db.clone();
     let shutdown = s.shutdown.clone();
-    tokio::spawn(run_watch_with(reg, db, shutdown, found, RETRY, move || {
-        request(&s)
-    }));
+    tokio::spawn(run_watch_with(
+        reg,
+        db,
+        shutdown,
+        found,
+        || tokio::time::sleep(RETRY),
+        move || request(&s),
+    ));
 }
 
 /// Queues the rebuild of a feed the caller holds busy. A job the heavy lane refuses frees it;
@@ -1290,7 +1295,7 @@ mod tests {
             db.clone(),
             shutdown.clone(),
             found,
-            Duration::from_millis(20),
+            || tokio::time::sleep(Duration::from_millis(20)),
             move || {
                 ticks_in.fetch_add(1, Ordering::SeqCst);
                 // No live damaged stores: retry must come solely from failed closed-store persistence.
@@ -1357,10 +1362,6 @@ mod tests {
         let (fs, _m) = mem();
         let reg = Registry::new(fs, Path::new("/d"));
 
-        let found = Arc::new(tokio::sync::Notify::new());
-        let hook = found.clone();
-        reg.on_damage(move || hook.notify_one());
-
         let (live_then_closed, sibling_closed) = {
             let reg = reg.clone();
             db.write(move |c| {
@@ -1380,46 +1381,39 @@ mod tests {
         // Mark the live store damaged BEFORE it closes so the watcher first observes it as live.
         assert!(reg.mark_damaged(live_then_closed, "live block corrupt"));
 
+        // The startup pass sees the existing mark. Only subsequent changes may notify the watcher.
+        let found = Arc::new(tokio::sync::Notify::new());
+        let hook = found.clone();
+        reg.on_damage(move || hook.notify_one());
+        let retry = Arc::new(tokio::sync::Notify::new());
+        let retry_wake = retry.clone();
+        let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = tokio_util::sync::CancellationToken::new();
-        let live_ticks = Arc::new(AtomicUsize::new(0));
-        let closed_only_ticks = Arc::new(AtomicUsize::new(0));
-        let live_ticks_in = live_ticks.clone();
-        let closed_only_ticks_in = closed_only_ticks.clone();
         let reg_req = reg.clone();
         let handle = tokio::spawn(run_watch_with(
             reg.clone(),
             db.clone(),
             shutdown.clone(),
             found,
-            Duration::from_millis(20),
+            move || retry_wake.clone().notified_owned(),
             move || {
-                let any_live = reg_req
+                let live = reg_req
                     .damaged()
                     .into_iter()
                     .any(|d| reg_req.view(d).is_some_and(|v| v.closed_run.is_none()));
-                if any_live {
-                    live_ticks_in.fetch_add(1, Ordering::SeqCst);
-                } else {
-                    closed_only_ticks_in.fetch_add(1, Ordering::SeqCst);
-                }
-                any_live
+                tick.send(live).unwrap();
+                live
             },
         ));
-
-        // Wait until the watcher has observed `live_then_closed` while it was still live.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while live_ticks.load(Ordering::SeqCst) == 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "watcher did not observe initial live damaged store"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        async fn next_pass(ticks: &mut tokio::sync::mpsc::UnboundedReceiver<bool>) -> bool {
+            tokio::time::timeout(Duration::from_secs(5), ticks.recv())
+                .await
+                .expect("watcher did not complete a pass")
+                .expect("watcher stopped")
         }
+        assert!(next_pass(&mut ticks).await);
 
-        // Inject a transient write failure targeting only `live_then_closed` and close it via
-        // `purge::close_views`. Do NOT mark any other store or send a manual `found` notification:
-        // the wakeup must come solely from the live-to-closed transition in `Registry::install` /
-        // `close_views`.
+        // Install the closed view directly so only the registry transition can wake this pass.
         {
             let reg = reg.clone();
             db.write(move |c| {
@@ -1431,24 +1425,15 @@ mod tests {
                          SELECT RAISE(ABORT, 'transient db write failure');
                      END;"
                 ))?;
-                close_store(c, "transitions", 9)?;
-                super::super::purge::close_views(c, &reg)?;
+                let closed = close_store(c, "transitions", 9)?.unwrap();
+                reg.install(closed.view(Vec::new()));
                 Ok::<_, anyhow::Error>(())
             })
             .await
             .unwrap();
         }
 
-        // Wait for the watcher to wake from the live-to-closed transition and retry with zero live
-        // damaged stores remaining.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while closed_only_ticks.load(Ordering::SeqCst) < 2 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "watcher did not wake and retry transitioned closed store without live rebuilds"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(!next_pass(&mut ticks).await);
         let still_unset = db
             .read(move |c| control::store(c, live_then_closed))
             .await
@@ -1460,23 +1445,13 @@ mod tests {
         // Now mark a sibling closed store damaged while `live_then_closed` is still failing: the
         // sibling must persist immediately without being blocked by `live_then_closed`.
         assert!(reg.mark_damaged(sibling_closed, "sibling closed corrupt"));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let sib_saved = db
-                .read(move |c| control::store(c, sibling_closed))
-                .await
-                .unwrap()
-                .unwrap()
-                .damaged;
-            if sib_saved.as_deref() == Some("sibling closed corrupt") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "watcher did not persist sibling closed store while another failed transiently"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(!next_pass(&mut ticks).await);
+        let sibling = db
+            .read(move |c| control::store(c, sibling_closed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling.damaged.as_deref(), Some("sibling closed corrupt"));
 
         // Lift the transient DB failure with no manual notification: the watcher's retry timer
         // must make the live-to-closed damage mark durable on its own.
@@ -1487,23 +1462,14 @@ mod tests {
         .await
         .unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let saved = db
-                .read(move |c| control::store(c, live_then_closed))
-                .await
-                .unwrap()
-                .unwrap()
-                .damaged;
-            if saved.as_deref() == Some("live block corrupt") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "watcher failed to persist live-to-closed damage after retry"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        retry.notify_one();
+        assert!(!next_pass(&mut ticks).await);
+        let saved = db
+            .read(move |c| control::store(c, live_then_closed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.damaged.as_deref(), Some("live block corrupt"));
 
         shutdown.cancel();
         handle.await.unwrap();
