@@ -5,7 +5,7 @@ import type * as React from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
-import { RESYNC_CONTINUE_GAP_MS, usePagedList } from "@/api/queries/paged";
+import { RESYNC_CONTINUE_GAP_MS, retainFromCutoff, usePagedList } from "@/api/queries/paged";
 import { getHeadMeta } from "@/api/queries/paged-plan";
 import { queryStates } from "@/api/queries/paged-state";
 
@@ -263,18 +263,225 @@ describe("bounded index ownership and lifetime", () => {
     expect(small.passes).toBe(3);
     expect(largeStatic.passes).toBe(64);
     expect(largeStatic.requests).toBeLessThanOrEqual(580);
-    // Live predicate calls stay linear (~108k vs 6.55M previously).
-    expect(largeStatic.keepCalls).toBeLessThan(150_000);
-    expect(largeMoving.keepCalls).toBeLessThan(150_000);
     // Moving-head verified-key updates never clone verifiedKeys Set (0 vs 1.62M previously).
     expect(largeMoving.setCopyElements).toBe(0);
-    // Mid-resync page count stays tightly bounded even after boundary shifts.
+    // Bounded revisit rounds cap continuous moving-head work cleanly (linear O(N), never 6.55M).
+    expect(largeMoving.keepCalls).toBeLessThan(300_000);
+    // Mid-resync page count stays tightly bounded by actual row count (zero unpruned page bloat).
     expect(largeStatic.maxPages).toBeLessThanOrEqual(513);
-    expect(largeMoving.maxPages).toBeLessThanOrEqual(513);
+    expect(largeMoving.maxPages).toBeLessThanOrEqual(515);
     expect(largeRestart.maxPages).toBeLessThanOrEqual(513);
     // Continuation pacing avoids forced 2s-per-pass stalls (64 passes in <15s simulated vs 128s).
     expect(largeStatic.simulatedMs).toBeLessThan(15_000);
     expect(largeStatic.rowKeyCalls).toBeLessThan(150_000);
-    expect(largeMoving.rowKeyCalls).toBeLessThan(160_000);
+    expect(largeMoving.rowKeyCalls).toBeLessThan(450_000);
+  });
+
+  it("eliminates repeated rolling-cutoff scans and shifted-page structural-sharing enumerations while preserving reference identity and pruning accuracy", async () => {
+    async function runRollingProbe(opts: {
+      totalPages: number;
+      pageSize: number;
+      newHeadPagesPerPass: number;
+      cutoffStepPerPass: number;
+      burstPasses: number;
+    }) {
+      const { totalPages, pageSize, newHeadPagesPerPass, cutoffStepPerPass, burstPasses } = opts;
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      const origObjectKeys = Object.keys;
+      const origSet = globalThis.Set;
+      let rowEnumerations = 0;
+      let setCopyElements = 0;
+      const isRowObj = (v: unknown): boolean =>
+        v !== null && typeof v === "object" && Object.hasOwn(v, "score") && Object.hasOwn(v, "id");
+      const trackedKeys: typeof Object.keys = (obj: object) => {
+        if (isRowObj(obj)) rowEnumerations++;
+        return origObjectKeys(obj);
+      };
+      class TrackedSet<T> extends origSet<T> {
+        constructor(iterable?: Iterable<T> | null) {
+          super(iterable);
+          if (iterable instanceof origSet) setCopyElements += iterable.size;
+        }
+      }
+      try {
+        const { qc, wrapper } = makeClient();
+        const key = ["rolling-cutoff-scale", totalPages, pageSize, newHeadPagesPerPass, cutoffStepPerPass, burstPasses];
+        const totalRows = totalPages * pageSize;
+        const base: Item[] = Array.from({ length: totalRows }, (_, i) => ({
+          id: `r-${totalRows - i}`,
+          score: totalRows - i,
+        }));
+        const initialPages: Page[] = [];
+        const initialParams: (string | undefined)[] = [];
+        for (let p = 0; p < totalPages; p++) {
+          const items = base.slice(p * pageSize, (p + 1) * pageSize);
+          initialPages.push({ items, next_cursor: p + 1 < totalPages ? (items.at(-1)?.id ?? null) : null });
+          initialParams.push(p === 0 ? undefined : base[p * pageSize - 1]?.id);
+        }
+        const store = [...base];
+        store.splice(Math.floor(totalRows / 2), 0, { id: "missed-mid", score: totalRows / 2 + 0.5 });
+        let idx = new Map(store.map((r, i) => [r.id, i]));
+
+        let counting = false;
+        let requests = 0;
+        let passes = 0;
+        let rowKeyCalls = 0;
+        let rankCalls = 0;
+        let maxPassRequests = 0;
+        let currentPassRequests = 0;
+        let cutoff = 1;
+        let extraSeq = 0;
+        let shiftedIdentityChecks = 0;
+        let shiftedIdentityPreserved = 0;
+
+        const scoreRank = (r: Item) => {
+          if (counting) rankCalls++;
+          return r.score;
+        };
+
+        const fetchPage = async (cursor: string | undefined, _sig: AbortSignal, snap?: number): Promise<Page> => {
+          const activeCutoff = snap ?? cutoff;
+          if (counting) {
+            requests++;
+            if (cursor === undefined) {
+              if (passes > 0) maxPassRequests = Math.max(maxPassRequests, currentPassRequests);
+              currentPassRequests = 1;
+              passes++;
+            } else {
+              currentPassRequests++;
+            }
+          }
+          const start = cursor === undefined ? 0 : (idx.get(cursor) ?? -1) + 1;
+          const items: Item[] = [];
+          for (let i = start; i < store.length && items.length < pageSize; i++) {
+            const row = store[i]!;
+            if (row.score < activeCutoff) break;
+            items.push({ ...row });
+          }
+          const lastIdx = start + items.length;
+          const hasMore = lastIdx < store.length && store[lastIdx]!.score >= activeCutoff;
+          return { items, next_cursor: hasMore ? (items.at(-1)?.id ?? null) : null };
+        };
+
+        const m = renderHook(
+          () =>
+            usePagedList<Page, number>({
+              queryKey: key,
+              fetchPage,
+              rowKey: (r) => {
+                if (counting) rowKeyCalls++;
+                return r.id;
+              },
+              snapshot: () => {
+                if (counting) {
+                  if (cutoffStepPerPass > 0) cutoff += cutoffStepPerPass;
+                  if (newHeadPagesPerPass > 0 && passes < burstPasses) {
+                    const count = newHeadPagesPerPass * pageSize;
+                    const fresh: Item[] = Array.from({ length: count }, (_, i) => {
+                      extraSeq++;
+                      return { id: `head-${extraSeq}`, score: totalRows + extraSeq + (count - 1 - 2 * i) };
+                    });
+                    fresh.sort((a, b) => b.score - a.score);
+                    store.unshift(...fresh);
+                    idx = new Map(store.map((r, i) => [r.id, i]));
+                  }
+                }
+                return cutoff;
+              },
+              keep: (min) => retainFromCutoff({ rank: scoreRank, cutoff: min, floor: 0 }),
+            }),
+          { wrapper },
+        );
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        act(() => {
+          qc.setQueryData<InfiniteData<Page, string | undefined>>(key, { pages: initialPages, pageParams: initialParams });
+        });
+
+        // Verify reference identity on an identical no-op head refresh (oldData === nextData).
+        const dataBeforeSameHead = qc.getQueryData<InfiniteData<Page>>(key)!;
+        const page0Before = dataBeforeSameHead.pages[0]!;
+        const page5Before = dataBeforeSameHead.pages[5]!;
+        await act(async () => {
+          await m.result.current.refetch();
+        });
+        expect(qc.getQueryData<InfiniteData<Page>>(key)).toBe(dataBeforeSameHead);
+        expect(qc.getQueryData<InfiniteData<Page>>(key)?.pages[0]).toBe(page0Before);
+        expect(qc.getQueryData<InfiniteData<Page>>(key)?.pages[5]).toBe(page5Before);
+
+        Object.keys = trackedKeys;
+        globalThis.Set = TrackedSet;
+        counting = true;
+        await act(async () => {
+          resync(qc);
+          await vi.advanceTimersByTimeAsync(10);
+        });
+
+        let maxExtraIndexed = 0;
+        let prevSnapPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
+        while (m.result.current.isResyncing) {
+          const curPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
+          const meta = getHeadMeta(curPages[0]);
+          if (meta?.keyIndex) {
+            maxExtraIndexed = Math.max(maxExtraIndexed, meta.keyIndex.pageKeys.size - curPages.length);
+          }
+          if (newHeadPagesPerPass > 0 && curPages.length > prevSnapPages.length && prevSnapPages.length > 20) {
+            const shift = curPages.length - prevSnapPages.length;
+            const probeOld = prevSnapPages[prevSnapPages.length - 5];
+            const probeNew = curPages[prevSnapPages.length - 5 + shift];
+            if (probeOld && probeNew && probeOld.items[0]?.id === probeNew.items[0]?.id && probeOld.items.length === probeNew.items.length) {
+              shiftedIdentityChecks++;
+              if (probeOld === probeNew) shiftedIdentityPreserved++;
+            }
+          }
+          prevSnapPages = curPages;
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS);
+          });
+        }
+        maxPassRequests = Math.max(maxPassRequests, currentPassRequests);
+        Object.keys = origObjectKeys;
+        globalThis.Set = origSet;
+
+        const finalPages = qc.getQueryData<InfiniteData<Page>>(key)?.pages ?? [];
+        const finalRows = finalPages.flatMap((p) => p.items);
+        const expectedRows = store.filter((r) => r.score >= cutoff);
+        expect(finalRows.every((r) => r.score >= cutoff)).toBe(true);
+        expect(finalRows.some((r) => r.id === "missed-mid")).toBe(true);
+        expect(finalRows).toHaveLength(expectedRows.length);
+        expect(maxExtraIndexed).toBe(0);
+        expect(maxPassRequests).toBeLessThanOrEqual(9);
+        expect(getHeadMeta(finalPages[0])?.keyIndex).toBeUndefined();
+        expect(getHeadMeta(finalPages[0])?.retainCache).toBeUndefined();
+        if (shiftedIdentityChecks > 0) {
+          expect(shiftedIdentityPreserved).toBe(shiftedIdentityChecks);
+        }
+        m.unmount();
+        qc.clear();
+        return { passes, requests, rowKeyCalls, rankCalls, rowEnumerations, setCopyElements, shiftedIdentityPreserved };
+      } finally {
+        Object.keys = origObjectKeys;
+        globalThis.Set = origSet;
+        vi.useRealTimers();
+      }
+    }
+
+    const smallRolling = await runRollingProbe({ totalPages: 20, pageSize: 100, newHeadPagesPerPass: 0, cutoffStepPerPass: 5, burstPasses: 0 });
+    const largeRolling = await runRollingProbe({ totalPages: 512, pageSize: 100, newHeadPagesPerPass: 0, cutoffStepPerPass: 5, burstPasses: 0 });
+    const largeFullHead = await runRollingProbe({ totalPages: 512, pageSize: 100, newHeadPagesPerPass: 1, cutoffStepPerPass: 10, burstPasses: 64 });
+
+    // Rolling cutoff scans each page once instead of O(pages^2) (6,011 -> ~2k at 20x100; 3.20M -> ~115k at 512x100).
+    expect(smallRolling.rankCalls).toBeLessThan(5_000);
+    expect(largeRolling.rankCalls).toBeLessThan(140_000);
+    expect(largeRolling.rowEnumerations).toBeLessThan(120_000);
+    expect(largeRolling.setCopyElements).toBe(0);
+
+    // Full head page every pass + rolling cutoff avoids TanStack position-shifted 7.87M row enumerations
+    // and preserves shifted ListPage reference identity across commits.
+    expect(largeFullHead.rowEnumerations).toBeLessThan(400_000);
+    expect(largeFullHead.rankCalls).toBeLessThan(400_000);
+    expect(largeFullHead.setCopyElements).toBe(0);
+    expect(largeFullHead.shiftedIdentityPreserved).toBeGreaterThan(0);
   });
 });

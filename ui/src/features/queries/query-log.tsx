@@ -15,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { useEntities, usePagedList } from "@/api/queries";
+import { collectRetainedRows, isKeepAll, retainFromCutoff, useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
 import { DECISION, options } from "@/lib/terms";
@@ -31,18 +31,14 @@ function requestBoundary(d: Date): Date {
   return new Date(toUrlInstant(d));
 }
 
-const KEEP_ALL_ROWS = () => true;
+const logRowTime = (r: { ts: string }) => Date.parse(r.ts);
 
 function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string }) => boolean) | undefined {
   if (from === undefined) return undefined;
   const lower = from.getTime();
   const first = since.getTime();
   if (Number.isNaN(lower) || Number.isNaN(first)) return undefined;
-  if (lower <= first) return KEEP_ALL_ROWS;
-  return (r) => {
-    const t = Date.parse(r.ts);
-    return Number.isNaN(t) || t < first || t >= lower;
-  };
+  return retainFromCutoff({ rank: logRowTime, cutoff: lower, floor: first });
 }
 
 /**
@@ -76,7 +72,7 @@ function readSentFrom(qc: QueryClient, queryKey: readonly unknown[], fallback: D
  */
 export function inWindow<R extends { ts: string }>(rows: R[], from: Date | undefined, since: Date): R[] {
   const keep = windowFilter(from, since);
-  return keep ? rows.filter(keep) : rows;
+  return !keep || isKeepAll(keep) ? rows : rows.filter(keep);
 }
 
 function Why({ r }: { r: LogRecord }) {
@@ -143,7 +139,7 @@ export function QueryLogPage() {
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });
   const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id } });
-  const records = inWindow(q.data?.pages.flatMap((p) => p.items) ?? [], inv.following ? windowFrom : undefined, sinceFrom);
+  const records = collectRetainedRows(q.data?.pages, inv.following ? windowFilter(windowFrom, sinceFrom) : undefined);
   const narrowed = filterCount(search);
   // The record last opened: where focus returns when the sheet closes after a page load with it open.
   const lastRecord = React.useRef(search.record);

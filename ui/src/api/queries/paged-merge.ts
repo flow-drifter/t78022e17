@@ -11,6 +11,9 @@ import {
   collectUniqueRowKeys,
   commitContinuationIndex,
   deeperPos,
+  didHeadChange,
+  filterPageWithRetain,
+  findKeyPosIndexed,
   findLastValidRange,
   findOverlapIndexed,
   isAtOrPast,
@@ -27,14 +30,17 @@ import {
   buildPrunedCommit,
   carryPendingRange,
   collectPrefixKeysForPlan,
+  finalizeSweepOrStartRevisit,
   findPendingSplit,
   finishEmptyBoundary,
   getHeadMeta,
   iterPrefixParams,
+  makeHeadOnlyMeta,
   materializePrefixAndSteps,
   materializeView,
   planBoundary,
   preserveRevisit,
+  spliceVerifiedTail,
   trySpliceBoundaryTail,
   viewFromData,
   viewPageAt,
@@ -46,9 +52,14 @@ import {
 export {
   assertDistinctOlderPage,
   assertDistinctPaginationPage,
+  collectRetainedRows,
   collectUniqueRowKeys,
   DUPLICATE_CURSOR_ERROR,
+  isKeepAll,
+  KEEP_ALL_ROWS,
   prunePages,
+  retainFromCutoff,
+  sharePagedData,
   type ListData,
   type ListPage,
 } from "./paged-index";
@@ -105,6 +116,7 @@ function mergeHeadCore<P extends ListPage>(
     sourceStart: overlap.pageIndex,
     length: data.pages.length - overlap.pageIndex,
   };
+  const headChanged = didHeadChange(data.pages[0], head, overlap, rowKey, prevMeta?.keyIndex);
   const lastPage = viewPageAt(view, view.length - 1) ?? mergedPage0;
   const { pending: carriedPending } = carryPendingRange({
     prevPending: prevMeta?.pending,
@@ -114,6 +126,7 @@ function mergeHeadCore<P extends ListPage>(
     nextLength: view.length,
     nextPageAt: (i) => viewPageAt(view, i),
     rowKey,
+    headChanged,
   });
   const verifiedDelta = carriedPending
     ? carryVerifiedKeys(prevMeta?.verifiedKeys, overlap, page, headKeys, rowKey)
@@ -166,6 +179,9 @@ export function withHead<P extends ListPage>(
 function applyBoundaryStep<P extends ListPage>(args: {
   stepPages: P[];
   stepParams: (string | undefined)[];
+  stepEntries: { page: P; keys: ReadonlyMap<string, number> }[];
+  stepKeys: ReadonlySet<string>;
+  prefixKeyView: KeySetLookup;
   cursor: string;
   rawBoundary: P;
   rawKeys: ReadonlyMap<string, number>;
@@ -173,29 +189,95 @@ function applyBoundaryStep<P extends ListPage>(args: {
   onOverlap: (pos: PagePos) => void;
   plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }>;
   lastValid: PagePos | null;
+  revisitTarget: PagePos | null;
   retain: (row: P["items"][number]) => boolean;
   rowKey: (row: P["items"][number]) => string;
+  snap: unknown;
+  hasSnapshot: boolean;
+  cleanPages?: ReadonlySet<ListPage>;
 }): { done: { data: ListData<P>; meta: HeadMeta } } | { nextCursor: string } {
-  const { stepPages, stepParams, cursor, rawBoundary, rawKeys, tailLookup, onOverlap, plan, lastValid, retain, rowKey } = args;
-  const boundaryItems = rawBoundary.items.filter(retain);
-  const clipped = boundaryItems.length < rawBoundary.items.length;
-  const boundary: P = clipped ? { ...rawBoundary, items: boundaryItems, next_cursor: null } : rawBoundary;
-  if (boundary.items.length === 0) {
+  const {
+    stepPages,
+    stepParams,
+    stepEntries,
+    stepKeys,
+    prefixKeyView,
+    cursor,
+    rawBoundary,
+    rawKeys,
+    tailLookup,
+    onOverlap,
+    plan,
+    lastValid,
+    revisitTarget,
+    retain,
+    rowKey,
+    snap,
+    hasSnapshot,
+    cleanPages,
+  } = args;
+  const finish = (data: ListData<P>, baseMeta: HeadMeta, syntheticOffsets: readonly number[] = [], remainingStart = data.pages.length) => ({
+    done: finalizeSweepOrStartRevisit({
+      data,
+      baseMeta,
+      plan,
+      tailLookup,
+      stepEntries,
+      syntheticOffsets,
+      remainingStart,
+      retain,
+      rowKey,
+      snap,
+      hasSnapshot,
+    }),
+  });
+  const filtered = filterPageWithRetain(rawBoundary, retain);
+  const clipped = filtered.dropped;
+  if (!filtered.page || filtered.page.items.length === 0) {
     const built = materializePrefixAndSteps(plan, stepPages, stepParams);
-    return { done: finishEmptyBoundary(built.pages, built.pageParams, cursor, boundary.next_cursor ?? null, plan.prefixMeta, rowKey) };
+    const emptyDone = finishEmptyBoundary(built.pages, built.pageParams, cursor, rawBoundary.next_cursor ?? null, plan.prefixMeta, rowKey);
+    return finish(emptyDone.data, emptyDone.meta);
   }
+  const boundary: P = clipped ? { ...filtered.page, next_cursor: null } : filtered.page;
   stepPages.push(boundary);
   stepParams.push(cursor);
   const nextCursor = boundary.next_cursor;
   if (clipped || nextCursor == null || !lastValid) {
     const built = materializePrefixAndSteps(plan, stepPages, stepParams);
-    return { done: { data: built, meta: { ...plan.prefixMeta, revisit: undefined } } };
+    return finish(built, { ...plan.prefixMeta, revisit: undefined });
   }
   const overlap = findOverlapIndexed(rawKeys.keys(), tailLookup);
   if (overlap) onOverlap(overlap);
   if (overlap && isAtOrPast(overlap, lastValid)) {
     const built = materializePrefixAndSteps(plan, stepPages, stepParams);
-    return { done: { data: built, meta: { ...plan.prefixMeta, revisit: undefined } } };
+    return finish(built, { ...plan.prefixMeta, revisit: undefined });
+  }
+  if (revisitTarget && overlap && isAtOrPast(overlap, revisitTarget)) {
+    const built = materializePrefixAndSteps(plan, stepPages, stepParams);
+    const hasSeenKey = (k: string) => prefixKeyView.has(k) || stepKeys.has(k) || rawKeys.has(k);
+    const verifiedSplice = spliceVerifiedTail({
+      boundary,
+      built,
+      tailSource: plan.tailSource,
+      tailParamSource: plan.tailParamSource,
+      tailStart: plan.tailStart,
+      tailEnd: plan.tailEnd,
+      overlap,
+      hasSeenKey,
+      tailMayPrune: plan.tailMayPrune !== false,
+      retain,
+      rowKey,
+      cleanPages,
+    });
+    if (verifiedSplice) {
+      return finish(
+        verifiedSplice.data,
+        { ...plan.prefixMeta, revisit: undefined },
+        verifiedSplice.syntheticOffsets,
+        verifiedSplice.remainingStart,
+      );
+    }
+    return { nextCursor };
   }
   const spliced = plan.authoritative ? null : trySpliceBoundaryTail(boundary, plan, overlap, retain, rowKey);
   if (spliced) {
@@ -262,10 +344,19 @@ function appendCappedTail<P extends ListPage>(args: {
     cleanPages,
   });
   if (assembled.remainingCount === 0) {
-    return {
+    return finalizeSweepOrStartRevisit({
       data: { pages: assembled.pages, pageParams: assembled.pageParams },
-      meta: { ...plan.prefixMeta, revisit: undefined, pending: undefined },
-    };
+      baseMeta: { ...plan.prefixMeta, revisit: undefined },
+      plan,
+      tailLookup,
+      stepEntries,
+      syntheticOffsets: assembled.syntheticOffsets,
+      remainingStart,
+      retain,
+      rowKey,
+      snap,
+      hasSnapshot,
+    });
   }
   const meta: HeadMeta = {
     ...plan.prefixMeta,
@@ -276,6 +367,9 @@ function appendCappedTail<P extends ListPage>(args: {
       authoritative: plan.authoritative,
       resyncGen: plan.resyncGen,
       splitIndex,
+      ...(plan.revisitThroughKey !== undefined ? { revisitThroughKey: plan.revisitThroughKey } : {}),
+      ...(plan.revisitTargetKey !== undefined ? { revisitTargetKey: plan.revisitTargetKey } : {}),
+      ...(plan.revisitRound !== undefined ? { revisitRound: plan.revisitRound } : {}),
     },
   };
   meta.finalize = (committedPages) => {
@@ -314,8 +408,12 @@ async function revalidateBoundary<P extends ListPage>(args: {
   const stepParamsList: (string | undefined)[] = [];
   const lastValid = findLastValidRange(plan.tailSource, plan.tailStart, plan.tailEnd, retain, cleanPages);
   const tailLookup = plan.initialTailLookup ?? buildRangeLookup(plan.tailSource, plan.tailStart, plan.tailEnd, rowKey, plan.keyIndex);
+  const rawRevisitTarget = plan.revisitTargetKey !== undefined ? findKeyPosIndexed(plan.revisitTargetKey, tailLookup) : null;
+  const revisitTarget = rawRevisitTarget && lastValid && !isAtOrPast(rawRevisitTarget, lastValid) ? rawRevisitTarget : null;
   const { source: prefixKeySource, view: prefixKeyView } = collectPrefixKeysForPlan(plan, rowKey);
   let maxOverlap: PagePos | null = plan.initialOverlap ?? null;
+  const trackedSteps: { page: P; keys: ReadonlyMap<string, number> }[] = [];
+  const trackedKeys = new Set<string>();
   return walkBoundedCursors({
     startCursor: plan.cursor,
     initialSeen: iterPrefixParams(plan),
@@ -324,10 +422,13 @@ async function revalidateBoundary<P extends ListPage>(args: {
     fetchCursor,
     superseded,
     rowKey,
-    onPage: (cursor, rawBoundary, rawKeys) =>
-      applyBoundaryStep({
+    onPage: (cursor, rawBoundary, rawKeys) => {
+      const outcome = applyBoundaryStep({
         stepPages: stepPagesList,
         stepParams: stepParamsList,
+        stepEntries: trackedSteps,
+        stepKeys: trackedKeys,
+        prefixKeyView,
         cursor,
         rawBoundary,
         rawKeys,
@@ -337,9 +438,19 @@ async function revalidateBoundary<P extends ListPage>(args: {
         },
         plan,
         lastValid,
+        revisitTarget,
         retain,
         rowKey,
-      }),
+        snap,
+        hasSnapshot,
+        cleanPages,
+      });
+      if ("nextCursor" in outcome) {
+        for (const k of rawKeys.keys()) trackedKeys.add(k);
+        trackedSteps.push({ page: rawBoundary, keys: rawKeys });
+      }
+      return outcome;
+    },
     onCapped: (resumeCursor, stepKeys, stepEntries) =>
       appendCappedTail({
         stepPagesList,
@@ -397,6 +508,7 @@ function joinBridgeOverlap<P extends ListPage>(args: {
     nextPageAt: (i) => nextPages[i],
     rowKey,
     prependedPages: pages.length,
+    headChanged: true,
   });
   const verifiedDelta = carriedPending
     ? carryBridgeVerifiedKeys({
@@ -440,12 +552,12 @@ function applyBridgeStep<P extends ListPage>(args: {
   rowKey: (row: P["items"][number]) => string;
 }): { done: HeadBridgeResult<P> } | { nextCursor: string } {
   const { pages, pageParams, bridgeKeys, cursor, raw, rawKeys, oldData, oldLookup, onOverlap, headMetaBase, step, lastValid, unverifiedAfter, retain, rowKey } = args;
-  const kept = raw.items.filter(retain);
-  const clipped = kept.length < raw.items.length;
-  const bridge: P = clipped ? { ...raw, items: kept, next_cursor: null } : raw;
-  if (bridge.items.length === 0) {
-    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, bridge.next_cursor ?? null, headMetaBase, rowKey) } };
+  const filtered = filterPageWithRetain(raw, retain);
+  const clipped = filtered.dropped;
+  if (!filtered.page || filtered.page.items.length === 0) {
+    return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, raw.next_cursor ?? null, headMetaBase, rowKey) } };
   }
+  const bridge: P = clipped ? { ...filtered.page, next_cursor: null } : filtered.page;
   if (bridge.next_cursor == null) {
     return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase } };
   }
@@ -497,9 +609,10 @@ async function bridgeHeadGap<P extends ListPage>(
   unverifiedAfter = -1,
 ): Promise<HeadBridgeResult<P> | null> {
   const { oldData, head, fetchCursor, superseded, retain, rowKey } = env;
-  const headItems = head.items.filter(retain);
-  if (headItems.length < head.items.length) {
-    return { kind: "done", data: { pages: [{ ...head, items: headItems, next_cursor: null }], pageParams: [oldData.pageParams[0]] }, meta: { merged: false, checkpoints: new Map() } };
+  const filteredHead = filterPageWithRetain(head, retain);
+  if (filteredHead.dropped) {
+    const cleanItems = filteredHead.page ? filteredHead.page.items : [];
+    return { kind: "done", data: { pages: [{ ...head, items: cleanItems, next_cursor: null }], pageParams: [oldData.pageParams[0]] }, meta: { merged: false, checkpoints: new Map() } };
   }
   const lastValid = findLastValidRange(oldData.pages, 0, oldData.pages.length, retain, cleanPages);
   if (head.next_cursor == null || !lastValid) {
@@ -583,31 +696,64 @@ async function bridgeHeadGap<P extends ListPage>(
   });
 }
 
-function makeHeadOnlyMeta<P extends ListPage>(head: P, rowKey: (row: P["items"][number]) => string): HeadMeta {
-  const checkpoints = new Map<string, string>();
-  const tail = head.items.at(-1);
-  if (tail !== undefined && head.next_cursor != null) checkpoints.set(rowKey(tail), head.next_cursor);
-  return { merged: false, checkpoints };
+function tryFinishHeadRevisit<P extends ListPage>(args: {
+  revisit: { targetKey?: string; round: number } | undefined;
+  oldLookup: PageLookup;
+  lastValid: PagePos;
+  overlap: PagePos | null;
+  cleanHead: P;
+  headKeys: ReadonlyMap<string, number>;
+  env: RefreshEnv<P>;
+  cleanPages: ReadonlySet<ListPage> | undefined;
+}): ListData<P> | null {
+  const { revisit, oldLookup, lastValid, overlap, cleanHead, headKeys, env, cleanPages } = args;
+  if (!revisit?.targetKey || !overlap) return null;
+  const target = findKeyPosIndexed(revisit.targetKey, oldLookup);
+  if (!target || isAtOrPast(target, lastValid) || !isAtOrPast(overlap, target)) return null;
+  const spliced = spliceVerifiedTail({
+    boundary: cleanHead,
+    built: { pages: [cleanHead], pageParams: [env.oldData.pageParams[0]] },
+    tailSource: env.oldData.pages,
+    tailParamSource: env.oldData.pageParams,
+    tailStart: 0,
+    tailEnd: env.oldData.pages.length,
+    overlap,
+    hasSeenKey: (k) => headKeys.has(k),
+    tailMayPrune: env.hasRetain !== false,
+    retain: env.retain,
+    rowKey: env.rowKey,
+    cleanPages,
+  });
+  return spliced ? spliced.data : null;
+}
+
+function isTailDropped(
+  hasRetain: boolean | undefined,
+  clipped: boolean,
+  lastValid: PagePos | null,
+  oldPages: readonly ListPage[],
+): boolean {
+  if (hasRetain !== true) return false;
+  if (clipped || !lastValid || lastValid.pageIndex < oldPages.length - 1) return true;
+  const lastPage = oldPages.at(-1);
+  return lastPage !== undefined && lastValid.rowIndex < lastPage.items.length - 1;
 }
 
 async function executeAuthoritativeResync<P extends ListPage>(
   env: RefreshEnv<P>,
   cleanPages: ReadonlySet<ListPage> | undefined,
+  revisit?: { targetKey?: string; round: number },
 ): Promise<{ data: ListData<P>; meta: HeadMeta; prunedTail: boolean } | null> {
   const { oldData, head, fetchCursor, superseded, retain, rowKey } = env;
   const headKeys = collectUniqueRowKeys(head.items, rowKey);
-  const headItems = head.items.filter(retain);
-  const clipped = headItems.length < head.items.length;
-  const cleanHead: P = clipped ? { ...head, items: headItems, next_cursor: null } : head;
+  const filteredHead = filterPageWithRetain(head, retain);
+  const clipped = filteredHead.dropped;
+  const cleanHead: P = clipped
+    ? { ...head, items: filteredHead.page ? filteredHead.page.items : [], next_cursor: null }
+    : head;
   const headMetaBase = makeHeadOnlyMeta(cleanHead, rowKey);
   const lastValid = findLastValidRange(oldData.pages, 0, oldData.pages.length, retain, cleanPages);
-  const lastPage = oldData.pages.at(-1);
-  const tailDropped =
-    env.hasRetain === true &&
-    (clipped ||
-      !lastValid ||
-      lastValid.pageIndex < oldData.pages.length - 1 ||
-      (lastPage !== undefined && lastValid.rowIndex < lastPage.items.length - 1));
+  const tailDropped = isTailDropped(env.hasRetain, clipped, lastValid, oldData.pages);
   if (clipped || cleanHead.next_cursor == null || !lastValid) {
     return { data: { pages: [cleanHead], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase, prunedTail: tailDropped };
   }
@@ -616,6 +762,10 @@ async function executeAuthoritativeResync<P extends ListPage>(
   const overlap = findOverlapIndexed(headKeys.keys(), oldLookup);
   if (overlap && isAtOrPast(overlap, lastValid)) {
     return { data: { pages: [cleanHead], pageParams: [oldData.pageParams[0]] }, meta: headMetaBase, prunedTail: tailDropped };
+  }
+  const headRevisitDone = tryFinishHeadRevisit({ revisit, oldLookup, lastValid, overlap, cleanHead, headKeys, env, cleanPages });
+  if (headRevisitDone) {
+    return { data: headRevisitDone, meta: headMetaBase, prunedTail: tailDropped };
   }
   const plan: Extract<BoundaryPlan<P>, { kind: "revalidate" }> = {
     kind: "revalidate",
@@ -631,6 +781,8 @@ async function executeAuthoritativeResync<P extends ListPage>(
     prefixMeta: headMetaBase,
     authoritative: true,
     resyncGen: env.resyncGen,
+    revisitTargetKey: revisit?.targetKey,
+    revisitRound: revisit?.round,
     keyIndex: prevMeta?.keyIndex,
     initialTailLookup: oldLookup,
     verifiedKeys: new Set<string>(headKeys.keys()),
@@ -753,9 +905,24 @@ async function resolveResyncRefresh<P extends ListPage>(
     ? activeCleanPages(prevMeta?.retainCache, env.snap, env.hasSnapshot === true, effectiveRetain)
     : undefined;
   const prevPending = prevMeta?.pending;
-  const prevSplit = prevPending ? findPendingSplit(prevPending, env.oldData.pages, env.rowKey) : -1;
-  if (prevPending?.authoritative && prevPending.resyncGen !== undefined && prevPending.resyncGen === env.resyncGen && prevSplit !== -1) {
-    return resolveResyncContinuation(fullEnv, prevSplit, cleanPages);
+  if (prevPending?.authoritative && prevPending.resyncGen !== undefined && prevPending.resyncGen === env.resyncGen) {
+    if (prevPending.restartRevisit) {
+      const res = await executeAuthoritativeResync(fullEnv, cleanPages, {
+        targetKey: prevPending.revisitTargetKey,
+        round: prevPending.revisitRound ?? 1,
+      });
+      if (!res) return null;
+      return {
+        data: res.data,
+        meta: res.meta,
+        trackTail: res.prunedTail || env.tailTracked,
+        clearedResync: res.meta.pending === undefined,
+      };
+    }
+    const prevSplit = findPendingSplit(prevPending, env.oldData.pages, env.rowKey);
+    if (prevSplit !== -1) {
+      return resolveResyncContinuation(fullEnv, prevSplit, cleanPages);
+    }
   }
   const res = await executeAuthoritativeResync(fullEnv, cleanPages);
   if (!res) return null;

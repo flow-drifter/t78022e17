@@ -10,7 +10,8 @@
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
-import { LISTED, areaOfKind, compareKeyDesc, getLogIngestSeq, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, type DemoBundle, type DemoState } from "./seed";
+import { getEvidencePerAlert } from "./system";
 
 interface Answer {
   status: number;
@@ -69,6 +70,9 @@ interface Rule {
   cname?: string;
 }
 
+/** Distinct clients and names one alert counts before overflow into `*_other` (matches Core `MAX_DISTINCT`). */
+const MAX_DISTINCT_COUNTS = 1000;
+
 interface StoredEvidence {
   rowId: number;
   record: LogRecord;
@@ -76,8 +80,15 @@ interface StoredEvidence {
 
 interface AlertEvidenceStore {
   ruleKey: string;
+  /** Stored copies kept ordered by `(record.ts ASC, rowId ASC)` to match Core's eviction victim selection. */
   rows: StoredEvidence[];
-  seenIds: Set<string>;
+  /** Strictly synchronized with currently retained `rows` (`storedIds.size === rows.length <= cap`). */
+  storedIds: Set<string>;
+  /** Persistent cumulative counts (never decremented on cap eviction or deletion). */
+  clientCounts: Map<string, number>;
+  nameCounts: Map<string, number>;
+  clientOther: number;
+  nameOther: number;
 }
 
 interface Investigate {
@@ -97,16 +108,55 @@ interface Investigate {
 
 const states = new WeakMap<DemoState, Investigate>();
 
-const under = (name: string, zone: string) => name === zone || name.endsWith(`.${zone}`);
+const stripDotLower = (s: string) => s.replace(/\.$/, "").toLowerCase();
+const under = (name: string, zone: string) => {
+  const n = stripDotLower(name);
+  const z = stripDotLower(zone);
+  return z.length > 0 && (n === z || n.endsWith(`.${z}`));
+};
 
 function recordId(ts: number, edge: string, seq: number) {
   return Buffer.from(`${iso(ts)}\t${edge}\tb-demo\t${seq}`).toString("base64url");
 }
 
+function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogRecord {
+  const dev = s.devices.find((d) => d.key === deviceKey);
+  const edgeId = dev?.edge ?? s.edges[0]?.def.id ?? "e-home";
+  return {
+    id: recordId(now, edgeId, 0),
+    ts: iso(now),
+    edge: edgeId,
+    boot: "b-demo",
+    seq: 0,
+    listener: "doh-lan",
+    proto: edgeId === "e-office" ? "udp" : "doh",
+    source_addr: dev?.addresses[0] ?? "192.0.2.1",
+    device: dev?.key ?? deviceKey,
+    profile: "default",
+    qname: "www.example.com",
+    qtype: "A",
+    rcode: "NOERROR",
+    decision: "allow",
+    reason: null,
+    answers: ["203.0.113.10"],
+    targets: [],
+    cname: [],
+    truncated: false,
+    tc: false,
+    answer_missing: false,
+    do: false,
+    upstream: { cached: false, group: "cloudflare", ms: 18, stale: false, upstream: "cloudflare--dot-v4a" },
+    us: { filter: 10, total: 80 },
+    cold_unchecked: [],
+    wire_check: "ok",
+    incomplete: false,
+  } as LogRecord;
+}
+
 /** Adds records to the demo's query log: the requests an alert's evidence is copied from. */
 function addRecords(s: DemoState, now: number, like: { device: string; qname: string; decision: "allow" | "block"; bundle?: string; minutesAgo: number[] }): LogRecord[] {
   const dev = s.devices.find((d) => d.key === like.device);
-  const template = s.logs.find((r) => r.device === like.device) ?? s.logs[0];
+  const template = s.logs.find((r) => r.device === like.device) ?? s.logs[0] ?? fallbackLogTemplate(s, like.device, now);
   const added = like.minutesAgo.map((m, i) => {
     const ts = now - m * MIN - i * 173;
     const seq = 10_000 + s.logs.length + i;
@@ -355,7 +405,17 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
 
   const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, appends: {}, evidence: new Map(), nextEvidenceId: 1 };
   for (const a of s.alerts) ensureAlertStore(inv, s, a, s.logs);
-  observeDemoLogs(s, (added, replaced) => captureLogsForAlerts(inv, s, added, replaced));
+  observeDemoLogs(s, (added) => captureLogsForAlerts(inv, s, added));
+  return inv;
+}
+
+/** Eagerly initializes demo Investigate state and log-capture hooks at startup (idempotent). */
+export function initInvestigate(s: DemoState, now = s.startedAt): Investigate {
+  let inv = states.get(s);
+  if (!inv) {
+    inv = seedInvestigate(s, now);
+    states.set(s, inv);
+  }
   return inv;
 }
 
@@ -418,38 +478,89 @@ function alertRuleKey(a: Alert): string {
   return rule ? `${rule.domain}\u001f${rule.device ?? ""}` : "";
 }
 
-function matchesAlert(a: Alert, r: LogRecord, slackMs = 0): boolean {
+function matchesAlertRule(a: Alert, r: LogRecord): boolean {
   const rule = alertRule(a);
   if (!rule) return false;
+  const dev = r.device ?? r.source_addr;
+  return under(r.qname, rule.domain) && (!rule.device || dev === rule.device);
+}
+
+/** Backfill rule: scopes initial seeding/re-targeted alert backfill to the alert's window. */
+function matchesAlertBackfill(a: Alert, r: LogRecord, slackMs = 0): boolean {
+  if (!matchesAlertRule(a, r)) return false;
   const since = Date.parse(a.first_seen) - slackMs;
-  return under(r.qname, rule.domain) && (!rule.device || r.device === rule.device) && Date.parse(r.ts) >= since;
+  return Number.isNaN(since) || Date.parse(r.ts) >= since;
 }
 
-/** The records an alert about a device's request copies: the same name (and names under it) from the same device. */
+/** The records an alert about a device's request copies during initial backfill. */
 function copiesOf(s: DemoState, a: Alert, slackMs = 0): LogRecord[] {
-  return s.logs.filter((r) => matchesAlert(a, r, slackMs));
+  return s.logs.filter((r) => matchesAlertBackfill(a, r, slackMs));
 }
 
-const count = (keys: string[]) => keys.reduce<Record<string, number>>((m, k) => ({ ...m, [k]: (m[k] ?? 0) + 1 }), {});
+function compareEvictionOrder(a: StoredEvidence, b: StoredEvidence): number {
+  if (a.record.ts !== b.record.ts) return a.record.ts < b.record.ts ? -1 : 1;
+  return a.rowId - b.rowId;
+}
 
-function appendCapturedRows(
-  inv: Investigate,
-  store: AlertEvidenceStore,
-  records: readonly LogRecord[],
-  sortByTime: boolean,
-): void {
-  const batch = sortByTime ? [...records].sort((x, y) => compareKeyDesc(logCursorKey(y), logCursorKey(x))) : records;
-  for (const r of batch) {
-    if (store.seenIds.has(r.id)) continue;
-    store.seenIds.add(r.id);
-    store.rows.push({ rowId: inv.nextEvidenceId++, record: structuredClone(r) });
+function insertOrderedEvidence(rows: StoredEvidence[], entry: StoredEvidence): void {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareEvictionOrder(rows[mid], entry) <= 0) lo = mid + 1;
+    else hi = mid;
   }
+  rows.splice(lo, 0, entry);
+}
+
+function incrementCumulativeCount(map: Map<string, number>, key: string): boolean {
+  const prev = map.get(key);
+  if (prev !== undefined) {
+    map.set(key, prev + 1);
+    return true;
+  }
+  if (map.size < MAX_DISTINCT_COUNTS) {
+    map.set(key, 1);
+    return true;
+  }
+  return false;
+}
+
+function captureOneRow(inv: Investigate, store: AlertEvidenceStore, r: LogRecord, cap: number): void {
+  if (store.storedIds.has(r.id)) return;
+  if (!incrementCumulativeCount(store.clientCounts, r.device ?? r.source_addr)) store.clientOther += 1;
+  if (!incrementCumulativeCount(store.nameCounts, r.qname)) store.nameOther += 1;
+  const entry: StoredEvidence = { rowId: inv.nextEvidenceId++, record: structuredClone(r) };
+  insertOrderedEvidence(store.rows, entry);
+  store.storedIds.add(r.id);
+  const limit = Math.max(2, Math.floor(cap));
+  while (store.rows.length > limit) {
+    const half = Math.floor(limit / 2);
+    const [victim] = store.rows.splice(half, 1);
+    if (victim) store.storedIds.delete(victim.record.id);
+  }
+}
+
+function appendCapturedRows(inv: Investigate, store: AlertEvidenceStore, records: readonly LogRecord[], cap: number): void {
+  for (const r of records) captureOneRow(inv, store, r, cap);
+}
+
+function makeEmptyStore(rk: string): AlertEvidenceStore {
+  return {
+    ruleKey: rk,
+    rows: [],
+    storedIds: new Set(),
+    clientCounts: new Map(),
+    nameCounts: new Map(),
+    clientOther: 0,
+    nameOther: 0,
+  };
 }
 
 /**
  * Ensures `a` has an independent evidence store matching its current rule. On initial creation (or
- * when a test re-targets `a.details` to a new domain/device), backfills from `backfill` preserving
- * insertion order for post-seed records and oldest-first chronological order for initial snapshots.
+ * when a test re-targets `a.details` to a new domain/device), backfills from `backfill` in Core's
+ * oldest-first backfill order while respecting `alerts.evidence_per_alert`.
  */
 function ensureAlertStore(
   inv: Investigate,
@@ -460,42 +571,43 @@ function ensureAlertStore(
   const rk = alertRuleKey(a);
   const existing = inv.evidence.get(a.id);
   if (existing && existing.ruleKey === rk) return existing;
-  const store: AlertEvidenceStore = { ruleKey: rk, rows: [], seenIds: new Set() };
+  const store = makeEmptyStore(rk);
   inv.evidence.set(a.id, store);
   if (rk && backfill && backfill.length > 0) {
-    const matched = backfill.filter((r) => matchesAlert(a, r));
-    matched.sort((x, y) => {
-      const seqDiff = getLogIngestSeq(s, x) - getLogIngestSeq(s, y);
-      return seqDiff !== 0 ? seqDiff : compareKeyDesc(logCursorKey(y), logCursorKey(x));
-    });
-    appendCapturedRows(inv, store, matched, false);
+    const matched = backfill.filter((r) => matchesAlertBackfill(a, r));
+    matched.sort((x, y) => compareKeyDesc(logCursorKey(y), logCursorKey(x)));
+    appendCapturedRows(inv, store, matched, getEvidencePerAlert(s));
   }
   return store;
 }
 
 /**
- * Captures newly inserted log records into each matching alert's independent evidence store at
- * insertion time with monotonic storage IDs, regardless of when evidence GETs occur and without
- * deleting already-stored copies when source logs expire.
+ * Captures newly inserted live log records into each matching alert's independent evidence store at
+ * insertion time in exact capture order (including late records whose timestamp precedes
+ * `alert.first_seen`, matching Core's `EvidenceRule::matches`).
  */
-function captureLogsForAlerts(
-  inv: Investigate,
-  s: DemoState,
-  added: readonly LogRecord[],
-  replaced: boolean,
-): void {
+function captureLogsForAlerts(inv: Investigate, s: DemoState, added: readonly LogRecord[]): void {
+  const liveAlertIds = new Set(s.alerts.map((a) => a.id));
+  for (const id of inv.evidence.keys()) {
+    if (!liveAlertIds.has(id)) inv.evidence.delete(id);
+  }
+  const cap = getEvidencePerAlert(s);
+  let priorLogs: LogRecord[] | undefined;
   for (const a of s.alerts) {
     const prev = inv.evidence.get(a.id);
     const rk = alertRuleKey(a);
-    const ruleChanged = !prev || prev.ruleKey !== rk;
-    if (ruleChanged) {
-      ensureAlertStore(inv, s, a, s.logs);
-      continue;
+    let store = prev;
+    if (!store || store.ruleKey !== rk) {
+      if (priorLogs === undefined) {
+        const addedSet = new Set(added);
+        priorLogs = s.logs.filter((r) => !addedSet.has(r));
+      }
+      store = ensureAlertStore(inv, s, a, priorLogs);
     }
     if (!rk || added.length === 0) continue;
-    const matched = added.filter((r) => !prev.seenIds.has(r.id) && matchesAlert(a, r));
+    const matched = added.filter((r) => !store.storedIds.has(r.id) && matchesAlertRule(a, r));
     if (matched.length === 0) continue;
-    appendCapturedRows(inv, prev, matched, replaced && matched.length > 1);
+    appendCapturedRows(inv, store, matched, cap);
   }
 }
 
@@ -505,15 +617,71 @@ export function ingestDemoLogs(s: DemoState, ...records: LogRecord[]): void {
   s.logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
 }
 
-/** Deletes specific stored copies from one alert's independent evidence table without touching `s.logs` or other alerts. */
+/** Read-only summary of per-alert evidence bookkeeping sizes (for boundedness tests). */
+export function demoEvidenceBookkeeping(s: DemoState): {
+  alertCount: number;
+  totalRows: number;
+  totalStoredIds: number;
+  maxRowsPerAlert: number;
+  maxStoredIdsPerAlert: number;
+  maxDistinctClientsPerAlert: number;
+  maxDistinctNamesPerAlert: number;
+} {
+  const inv = states.get(s);
+  if (!inv) {
+    return { alertCount: 0, totalRows: 0, totalStoredIds: 0, maxRowsPerAlert: 0, maxStoredIdsPerAlert: 0, maxDistinctClientsPerAlert: 0, maxDistinctNamesPerAlert: 0 };
+  }
+  let totalRows = 0;
+  let totalStoredIds = 0;
+  let maxRowsPerAlert = 0;
+  let maxStoredIdsPerAlert = 0;
+  let maxDistinctClientsPerAlert = 0;
+  let maxDistinctNamesPerAlert = 0;
+  for (const store of inv.evidence.values()) {
+    totalRows += store.rows.length;
+    totalStoredIds += store.storedIds.size;
+    maxRowsPerAlert = Math.max(maxRowsPerAlert, store.rows.length);
+    maxStoredIdsPerAlert = Math.max(maxStoredIdsPerAlert, store.storedIds.size);
+    maxDistinctClientsPerAlert = Math.max(maxDistinctClientsPerAlert, store.clientCounts.size);
+    maxDistinctNamesPerAlert = Math.max(maxDistinctNamesPerAlert, store.nameCounts.size);
+  }
+  return {
+    alertCount: inv.evidence.size,
+    totalRows,
+    totalStoredIds,
+    maxRowsPerAlert,
+    maxStoredIdsPerAlert,
+    maxDistinctClientsPerAlert,
+    maxDistinctNamesPerAlert,
+  };
+}
+
+/** Deletes specific stored copies from one alert's evidence without touching `s.logs`, other alerts, or cumulative counts. */
 export function deleteAlertEvidence(s: DemoState, alertId: number, recordIds: readonly string[]): number {
   const inv = states.get(s);
   const store = inv?.evidence.get(alertId);
   if (!store) return 0;
   const drop = new Set(recordIds);
   const before = store.rows.length;
-  store.rows = store.rows.filter((e) => !drop.has(e.record.id));
+  const kept: StoredEvidence[] = [];
+  for (const entry of store.rows) {
+    if (drop.has(entry.record.id)) {
+      store.storedIds.delete(entry.record.id);
+    } else {
+      kept.push(entry);
+    }
+  }
+  store.rows = kept;
   return before - store.rows.length;
+}
+
+function buildEvidenceCounts(store: AlertEvidenceStore): { counts: Record<string, Record<string, number>>; incomplete: boolean } {
+  const counts: Record<string, Record<string, number>> = {};
+  if (store.clientCounts.size > 0) counts.client = Object.fromEntries(store.clientCounts);
+  if (store.clientOther > 0) counts.client_other = { "": store.clientOther };
+  if (store.nameCounts.size > 0) counts.name = Object.fromEntries(store.nameCounts);
+  if (store.nameOther > 0) counts.name_other = { "": store.nameOther };
+  return { counts, incomplete: store.clientOther > 0 || store.nameOther > 0 };
 }
 
 /** `GET alerts/{id}/evidence`: copies newest stored first, the counts on the first page, the examples of a wire mismatch. */
@@ -526,9 +694,9 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   }
   const store = ensureAlertStore(inv, s, a, s.logs);
   const rows = store.rows;
-  const copies = rows.map((e) => e.record);
   const page = pageByKey(rows, q, (e) => padId(e.rowId));
   const first = !q.get("cursor");
+  const { counts, incomplete } = first ? buildEvidenceCounts(store) : { counts: {}, incomplete: false };
   const answers =
     a.kind === "dnssec_bogus" && first
       ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
@@ -536,10 +704,10 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   return {
     items: page.items.map(({ record: r }) => ({ ...r, age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
     next_cursor: page.next_cursor,
-    total: copies.length,
+    total: rows.length,
     examples: [],
-    counts: first ? { client: count(copies.map((r) => r.device ?? r.source_addr)), name: count(copies.map((r) => r.qname)) } : {},
-    incomplete: false,
+    counts,
+    incomplete,
     answers,
     rule: typeof d.domain === "string" ? { domain: d.domain, ...(typeof d.device === "string" ? { device: d.device } : {}) } : null,
   };
@@ -626,11 +794,7 @@ function withContext(s: DemoState, detail: Rec): Rec {
  */
 export function withInvestigate(inner: Inner): Inner {
   return (s, method, rawPath, q, body, now) => {
-    let inv = states.get(s);
-    if (!inv) {
-      inv = seedInvestigate(s, now);
-      states.set(s, inv);
-    }
+    const inv = initInvestigate(s, now);
     settle(s, inv, now);
     const path = rawPath.replace(/\/$/, "") || "/";
     const seg = path.split("/").filter(Boolean).map(decodeURIComponent);

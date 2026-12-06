@@ -18,6 +18,7 @@ import {
   forgetHeadMeta,
   rememberHeadMeta,
   resolveBoundedRefresh,
+  sharePagedData,
   type HeadMeta,
   type ListData,
   type ListPage,
@@ -56,7 +57,15 @@ import {
   type RefetchCycle,
 } from "./paged-state";
 
-export { prunePages, withHead, type ListPage } from "./paged-merge";
+export {
+  collectRetainedRows,
+  isKeepAll,
+  KEEP_ALL_ROWS,
+  prunePages,
+  retainFromCutoff,
+  withHead,
+  type ListPage,
+} from "./paged-merge";
 
 /** How many pages a paged list's query has loaded. */
 export const pagesLoaded = (q: Paged) => (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.length ?? 0;
@@ -825,17 +834,22 @@ export function usePagedList<P extends ListPage, S = undefined>({
   const qc = useQueryClient();
   const bounded = keep !== undefined;
   const hash = hashKey(queryKey);
+  const latest = React.useRef<PagedCallbacks<P, S>>({ fetchPage, rowKey, snapshot, keep });
+  React.useEffect(() => {
+    latest.current = { fetchPage, rowKey, snapshot, keep };
+  });
+  const structuralSharing = React.useCallback(
+    (oldData: unknown, newData: unknown) => sharePagedData(oldData, newData, latest.current.rowKey),
+    [],
+  );
   const queryFn = makePagedQueryFn({ qc, hash, bounded, fetchPage, rowKey });
   const q = useInfiniteQuery({
     queryKey,
     queryFn,
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p, _pages, _param, params) => nextPagedCursor(qc, hash, p, params),
+    structuralSharing,
     ...pagedRefresh(interval, bounded),
-  });
-  const latest = React.useRef<PagedCallbacks<P, S>>({ fetchPage, rowKey, snapshot, keep });
-  React.useEffect(() => {
-    latest.current = { fetchPage, rowKey, snapshot, keep };
   });
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
   const [resyncing, setResyncing] = React.useState(() => hasPendingGap(qc.getQueryCache().get(hash)));

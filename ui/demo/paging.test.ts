@@ -5,7 +5,7 @@ import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
-import { deleteAlertEvidence } from "./investigate";
+import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
 import { compareKeyDesc, iso, logCursorKey, seed } from "./seed";
 
 function makeDemo(now = Date.now()) {
@@ -172,16 +172,18 @@ describe("demo keyset pagination stability", () => {
     expect(p2AfterLate.items.map((r) => r.id)).toEqual(p2Initial.items.map((r) => r.id));
     expect(p2AfterLate.items.some((r) => r.id === "late-older-copy")).toBe(false);
 
-    // Retention (first_seen): a matching record older than alert.first_seen is excluded.
-    const beforeRetention: LogRecord = {
+    // Late live capture: matching live records whose timestamp precedes alert.first_seen (e.g. 1s earlier)
+    // ARE captured per Core's EvidenceRule::matches (unlike initial backfill).
+    const lateBeforeFirstSeen: LogRecord = {
       ...oldestInitial,
-      id: "expired-before-first-seen",
-      ts: iso(firstSeenMs - 60_000),
+      id: "late-live-before-first-seen",
+      ts: iso(firstSeenMs - 1_000),
       seq: 77_002,
     };
-    state.logs.push(beforeRetention);
-    expect(ev(blocked.id, { limit: "20" }).items.some((r) => r.id === "expired-before-first-seen")).toBe(false);
-    expect(ev(blocked.id, { limit: "20" }).total).toBe(initialTotal + 1);
+    state.logs.push(lateBeforeFirstSeen);
+    const afterLateBefore = ev(blocked.id, { limit: "20" });
+    expect(afterLateBefore.items[0].id).toBe("late-live-before-first-seen");
+    expect(afterLateBefore.total).toBe(initialTotal + 2);
 
     // Expiring source logs from state.logs MUST retain independently stored alert evidence copies.
     const cursorRowId = p1.items.at(-1)!.id;
@@ -189,7 +191,7 @@ describe("demo keyset pagination stability", () => {
     state.logs = state.logs.filter((r) => r.id !== cursorRowId && r.id !== removedOlderId);
     const p2AfterLogExpiry = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
     expect(p2AfterLogExpiry.items.map((r) => r.id)).toEqual(p2Initial.items.map((r) => r.id));
-    expect(p2AfterLogExpiry.total).toBe(initialTotal + 1);
+    expect(p2AfterLogExpiry.total).toBe(initialTotal + 2);
 
     // Deleting copies from the alert's own evidence store removes only that alert's copies and keeps cursors stable.
     expect(deleteAlertEvidence(state, blocked.id, [cursorRowId, removedOlderId])).toBe(2);
@@ -276,5 +278,213 @@ describe("demo keyset pagination stability", () => {
     const earlyBlocked = earlyAlerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
     const earlyEv = early.get(`/alerts/${earlyBlocked.id}/evidence`, { limit: "3" }).body as { items: LogRecord[] };
     expect(earlyEv.items.slice(0, 2).map((r) => r.id)).toEqual(["pre-second-older-ts", "pre-first-newer-ts"]);
+  });
+
+  it("captures and retains evidence before first GET, survives empty-source startup, preserves replacement capture order, and distinguishes live vs backfill rules", () => {
+    const fixedNow = Date.parse("2026-11-10T10:30:00Z");
+
+    // 1. Insert AND expire BEFORE the very first GET on ordinary seed() startup: copy survives and empty source never throws.
+    const { state: s1, get: get1 } = makeDemo(fixedNow);
+    const blocked1 = s1.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    expect(blocked1).toBeDefined();
+    const tpl1 = s1.logs[0]!;
+    const preGetCopy: LogRecord = {
+      ...tpl1,
+      id: "pre-get-inserted-then-expired",
+      device: "a4:83:e7:01:02:03",
+      qname: "malware-c2.example.org",
+      ts: iso(Date.parse(blocked1.first_seen) - 1_000), // 1s BEFORE first_seen: live capture MUST keep it per Core!
+      seq: 91_001,
+    };
+    s1.logs.push(preGetCopy);
+    // Expire ALL source logs before any GET has ever been issued!
+    s1.logs = [];
+    expect(() => get1("/alerts")).not.toThrow();
+    expect((get1("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+    const preGetEv = get1(`/alerts/${blocked1.id}/evidence`, { limit: "20" }).body as { items: LogRecord[]; total: number };
+    expect(preGetEv.items[0]?.id).toBe("pre-get-inserted-then-expired");
+    expect(preGetEv.total).toBeGreaterThanOrEqual(5);
+
+    // 2. Expiring ALL logs immediately after seed() before first GET never throws on template.edge.
+    const { state: sEmpty, get: getEmpty } = makeDemo(fixedNow);
+    sEmpty.logs = [];
+    expect(getEmpty("/alerts").status).toBe(200);
+    expect((getEmpty("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+
+    // 3. Synthetic uninitialized DemoState with empty logs passed directly to handle() never throws on template.edge.
+    const rawState = { ...seed({ ...wave5, ...core }, fixedNow), logs: [] as LogRecord[] };
+    expect(handle(rawState, "GET", "/alerts", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
+
+    // 4. Assigning a replacement array with two genuinely appended records preserves capture order ([611, 610]),
+    //    even when 610 has a newer event timestamp than 611; cover unshift, splice, and ingestDemoLogs too.
+    const { state: s2, get: get2 } = makeDemo(fixedNow);
+    const blocked2 = s2.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const tpl2 = s2.logs[0]!;
+    const baseMs = Date.parse(blocked2.first_seen) + 10_000;
+    const rec610: LogRecord = { ...tpl2, id: "rec-610", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs + 5_000), seq: 610 };
+    const rec611: LogRecord = { ...tpl2, id: "rec-611", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs + 1_000), seq: 611 };
+    s2.logs = [...s2.logs, rec610, rec611];
+    const afterAssign = get2(`/alerts/${blocked2.id}/evidence`, { limit: "5" }).body as { items: LogRecord[] };
+    expect(afterAssign.items.slice(0, 2).map((r) => r.id)).toEqual(["rec-611", "rec-610"]);
+
+    const recUnshift: LogRecord = { ...tpl2, id: "rec-unshift", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 20_000), seq: 612 };
+    s2.logs.unshift(recUnshift);
+    const recSplice: LogRecord = { ...tpl2, id: "rec-splice", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 30_000), seq: 613 };
+    s2.logs.splice(0, 0, recSplice);
+    const recIngest: LogRecord = { ...tpl2, id: "rec-ingest", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 40_000), seq: 614 };
+    ingestDemoLogs(s2, recIngest);
+    const afterAllMutators = get2(`/alerts/${blocked2.id}/evidence`, { limit: "5" }).body as { items: LogRecord[] };
+    expect(afterAllMutators.items.map((r) => r.id)).toEqual(["rec-ingest", "rec-splice", "rec-unshift", "rec-611", "rec-610"]);
+
+    // 5. Distinguish backfill rules (excludes records before alert.first_seen) vs live capture (captures 1s before first_seen).
+    const newAlertId = 8888;
+    const alertStartMs = fixedNow - 60_000;
+    const oldBeforeBackfill: LogRecord = { ...tpl2, id: "old-before-backfill", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs - 60_000), seq: 92_001 };
+    const inBackfill: LogRecord = { ...tpl2, id: "in-backfill-window", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs + 10_000), seq: 92_002 };
+    s2.logs.push(oldBeforeBackfill, inBackfill);
+    s2.alerts.push({
+      ...blocked2,
+      id: newAlertId,
+      dedupe_key: "category_blocked:backfill-scope",
+      first_seen: iso(alertStartMs),
+      last_seen: iso(alertStartMs + 10_000),
+      details: { device: "a4:83:e7:01:02:03", domain: "backfill-scope.example" },
+    });
+    const backfilled = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
+    expect(backfilled.items.map((r) => r.id)).toEqual(["in-backfill-window"]);
+
+    // Live record arriving AFTER the alert exists with ts 1s before first_seen IS captured per Core.
+    const lateLive: LogRecord = { ...tpl2, id: "late-live-1s-before", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs - 1_000), seq: 92_003 };
+    s2.logs.push(lateLive);
+    const afterLateLive = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
+    expect(afterLateLive.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
+  });
+
+  it("caps retained copies at alerts.evidence_per_alert (1,000) with half-first/half-latest eviction, preserves cumulative counts on eviction and deletion, isolates alerts, and bounds bookkeeping across 4,000 expired source logs", () => {
+    const fixedNow = Date.parse("2026-11-10T10:30:00Z");
+    const { state, get } = makeDemo(fixedNow);
+    const blocked = state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const answered = state.alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+    const tpl = state.logs[0]!;
+
+    // Create an isolated alert with zero seeded records so exact 1,013 math matches Core 1:1.
+    const capAlertId = 9001;
+    const baseMs = fixedNow - 2_000_000;
+    state.alerts.push({
+      ...blocked,
+      id: capAlertId,
+      dedupe_key: "category_blocked:cap-test",
+      first_seen: iso(baseMs),
+      last_seen: iso(baseMs),
+      details: { device: "a4:83:e7:01:02:03", domain: "cap-test.example" },
+    });
+
+    const otherBefore = get(`/alerts/${answered.id}/evidence`, { limit: "20" }).body as { total: number; items: LogRecord[] };
+
+    // Push 1,013 matching records in chronological order with 1,013 distinct subdomains (> 1,000 distinct names).
+    const batch: LogRecord[] = Array.from({ length: 1_013 }, (_, i) => ({
+      ...tpl,
+      id: `cap-${i + 1}`,
+      device: "a4:83:e7:01:02:03",
+      qname: `n${i + 1}.cap-test.example`,
+      ts: iso(baseMs + (i + 1) * 1_000),
+      seq: 200_000 + i,
+    }));
+    state.logs.push(...batch);
+
+    type EvView = {
+      items: LogRecord[];
+      next_cursor: string | null;
+      total: number;
+      counts: Record<string, Record<string, number>>;
+      incomplete: boolean;
+    };
+    const p1 = get(`/alerts/${capAlertId}/evidence`, { limit: "500" }).body as EvView;
+    const p2 = get(`/alerts/${capAlertId}/evidence`, { limit: "500", cursor: p1.next_cursor! }).body as EvView;
+    expect(p1.total).toBe(1_000);
+    expect(p2.next_cursor).toBeNull();
+    const retainedIds = [...p1.items, ...p2.items].map((r) => r.id);
+    expect(retainedIds).toHaveLength(1_000);
+    // Core half-first / half-latest retention: first 500 (cap-1..cap-500) + latest 500 (cap-514..cap-1013);
+    // middle 13 (cap-501..cap-513) evicted.
+    const retainedSet = new Set(retainedIds);
+    expect(retainedSet.has("cap-1")).toBe(true);
+    expect(retainedSet.has("cap-500")).toBe(true);
+    expect(retainedSet.has("cap-501")).toBe(false);
+    expect(retainedSet.has("cap-513")).toBe(false);
+    expect(retainedSet.has("cap-514")).toBe(true);
+    expect(retainedSet.has("cap-1013")).toBe(true);
+
+    // Cumulative counts count ALL 1,013 records (1,000 distinct names + 13 in name_other with incomplete: true).
+    const sumMap = (m: Record<string, number> | undefined) => Object.values(m ?? {}).reduce((a, b) => a + b, 0);
+    expect(sumMap(p1.counts.client)).toBe(1_013);
+    expect(Object.keys(p1.counts.name ?? {})).toHaveLength(1_000);
+    expect(sumMap(p1.counts.name) + sumMap(p1.counts.name_other)).toBe(1_013);
+    expect(p1.incomplete).toBe(true);
+
+    // Deleting one stored copy lowers retained total to 999 WITHOUT decrementing cumulative counts.
+    expect(deleteAlertEvidence(state, capAlertId, ["cap-1013"])).toBe(1);
+    const afterDelete = get(`/alerts/${capAlertId}/evidence`, { limit: "10" }).body as EvView;
+    expect(afterDelete.total).toBe(999);
+    expect(sumMap(afterDelete.counts.client)).toBe(1_013);
+    expect(sumMap(afterDelete.counts.name) + sumMap(afterDelete.counts.name_other)).toBe(1_013);
+
+    // Sibling alert remains completely isolated.
+    const otherAfter = get(`/alerts/${answered.id}/evidence`, { limit: "20" }).body as { total: number; items: LogRecord[] };
+    expect(otherAfter.total).toBe(otherBefore.total);
+    expect(otherAfter.items.map((r) => r.id)).toEqual(otherBefore.items.map((r) => r.id));
+
+    // Push 4,000 unrelated records and expire ALL source logs: watcher retains 0 source IDs and
+    // per-alert bookkeeping stays strictly bounded by capped evidence & MAX_DISTINCT (1,000).
+    const unrelated: LogRecord[] = Array.from({ length: 4_000 }, (_, i) => ({
+      ...tpl,
+      id: `unrelated-${i}`,
+      device: "emma-tablet",
+      qname: `benign-${i}.example.net`,
+      ts: iso(fixedNow + i * 100),
+      seq: 300_000 + i,
+    }));
+    state.logs.push(...unrelated);
+    state.logs = [];
+    expect((get("/logs").body as { items: LogRecord[] }).items).toEqual([]);
+    const stats = demoEvidenceBookkeeping(state);
+    expect(stats.maxRowsPerAlert).toBeLessThanOrEqual(1_000);
+    expect(stats.maxStoredIdsPerAlert).toBe(stats.maxRowsPerAlert);
+    expect(stats.maxDistinctClientsPerAlert).toBeLessThanOrEqual(1_000);
+    expect(stats.maxDistinctNamesPerAlert).toBeLessThanOrEqual(1_000);
+    // Retained evidence for capAlertId survived full source expiry intact.
+    expect((get(`/alerts/${capAlertId}/evidence`, { limit: "10" }).body as EvView).total).toBe(999);
+
+    // Updating alerts.evidence_per_alert via PUT /settings applies the configured cap live (half-first/half-latest + cumulative counts).
+    const putCap = handle(state, "PUT", "/settings", new URLSearchParams(), { alerts: { evidence_per_alert: 20 } }, fixedNow);
+    expect(putCap.status).toBe(200);
+    const customAlertId = 9002;
+    state.alerts.push({
+      ...blocked,
+      id: customAlertId,
+      dedupe_key: "category_blocked:custom-cap",
+      first_seen: iso(baseMs),
+      last_seen: iso(baseMs),
+      details: { device: "a4:83:e7:01:02:03", domain: "custom-cap.example" },
+    });
+    const smallBatch: LogRecord[] = Array.from({ length: 30 }, (_, i) => ({
+      ...tpl,
+      id: `small-cap-${i + 1}`,
+      device: "a4:83:e7:01:02:03",
+      qname: "custom-cap.example",
+      ts: iso(baseMs + (i + 1) * 1_000),
+      seq: 400_000 + i,
+    }));
+    state.logs.push(...smallBatch);
+    const customEv = get(`/alerts/${customAlertId}/evidence`, { limit: "50" }).body as EvView;
+    expect(customEv.total).toBe(20);
+    expect(sumMap(customEv.counts.client)).toBe(30);
+    const customSet = new Set(customEv.items.map((r) => r.id));
+    expect(customSet.has("small-cap-1")).toBe(true);
+    expect(customSet.has("small-cap-10")).toBe(true);
+    expect(customSet.has("small-cap-11")).toBe(false);
+    expect(customSet.has("small-cap-20")).toBe(false);
+    expect(customSet.has("small-cap-21")).toBe(true);
+    expect(customSet.has("small-cap-30")).toBe(true);
   });
 });

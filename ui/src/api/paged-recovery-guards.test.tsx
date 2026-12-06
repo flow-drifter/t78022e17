@@ -6,6 +6,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
 import { PAGED_EVENT_GAP_MS, RESYNC_CONTINUE_GAP_MS, usePagedList } from "@/api/queries/paged";
+import { getHeadMeta } from "@/api/queries/paged-plan";
 
 type Item = { id: string; score: number };
 type Page = { items: Item[]; next_cursor: string | null };
@@ -933,5 +934,204 @@ describe("capped authoritative reconnect continuations without polling", () => {
     expect(smallPerRow).toBeLessThan(2.5);
     expect(largePerRow).toBeLessThan(2.5);
     expect(large.rowKeyCalls).toBeLessThan(300_000);
+  });
+
+  it("revisits already-scanned prefix on observable head bursts to catch concurrent interior inserts alongside tail inserts, bursts across passes, errors, replacement, and quiet periods", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      // 1. Concurrent interior insert into an already-scanned page + 2 new full head pages between Pass 1 and Pass 2
+      //    (plus an insert in the not-yet-processed tail): first reconnect finishes fresh with ALL rows (670/670, never 669/670).
+      {
+        const { qc, wrapper } = makeClient();
+        const key = ["concurrent-interior-670"];
+        const pageSize = 20;
+        const initialCount = 628; // 32 pages (31x20 + 8 = 628); +40 new head rows + 1 interior + 1 tail = 670!
+        const base: Item[] = Array.from({ length: initialCount }, (_, i) => ({
+          id: `r-${initialCount - i}`,
+          score: initialCount - i,
+        }));
+        const initialPages: Page[] = [];
+        const initialParams: (string | undefined)[] = [];
+        for (let offset = 0; offset < base.length; offset += pageSize) {
+          const items = base.slice(offset, offset + pageSize);
+          initialPages.push({ items, next_cursor: offset + pageSize < base.length ? (items.at(-1)?.id ?? null) : null });
+          initialParams.push(offset === 0 ? undefined : base[offset - 1]?.id);
+        }
+        const src = createScoredSource(base, pageSize);
+        const m = renderHook(() => usePagedList(src.opts(key)), { wrapper });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+        act(() => {
+          qc.setQueryData<InfiniteData<Page, string | undefined>>(key, { pages: initialPages, pageParams: initialParams });
+        });
+
+        // Pass 1 scans pages 0..8 (180 rows, 9 reads).
+        const beforePass1 = src.cursors.length;
+        await act(async () => {
+          resync(qc);
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        expect(src.cursors.length - beforePass1).toBe(9);
+        expect(m.result.current.isResyncing).toBe(true);
+
+        // Between Pass 1 and Pass 2:
+        // - 2 brand-new full head pages (40 rows: h-40..h-1)
+        // - 1 concurrent interior insert into ALREADY-SCANNED page 3 (between r-568 and r-567)
+        // - 1 concurrent insert into NOT-YET-PROCESSED tail page 20 (between r-228 and r-227)
+        const mutated = [...base];
+        mutated.splice(60, 0, { id: "interior-already-scanned", score: initialCount - 60 + 0.5 });
+        mutated.splice(401, 0, { id: "interior-unprocessed-tail", score: initialCount - 400 + 0.5 });
+        const twoHeadPages: Item[] = Array.from({ length: pageSize * 2 }, (_, i) => ({
+          id: `head-${pageSize * 2 - i}`,
+          score: initialCount + pageSize * 2 - i,
+        }));
+        const expectedTotal = twoHeadPages.length + mutated.length;
+        expect(expectedTotal).toBe(670);
+        src.setStore([...twoHeadPages, ...mutated]);
+
+        for (let pass = 0; pass < 12 && m.result.current.isResyncing; pass++) {
+          const before = src.cursors.length;
+          await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+          expect(src.cursors.length - before).toBeLessThanOrEqual(9);
+        }
+        expect(m.result.current.isResyncing).toBe(false);
+        expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
+        const finalIds = new Set(idsOf(m.result.current.data));
+        expect(finalIds.has("interior-already-scanned")).toBe(true);
+        expect(finalIds.has("interior-unprocessed-tail")).toBe(true);
+        expect(finalIds.has("head-40")).toBe(true);
+        expect(finalIds.size).toBe(670);
+
+        // Quiet period after completion sends ZERO extra requests.
+        const callsAfterFresh = src.cursors.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 5); });
+        expect(src.cursors.length).toBe(callsAfterFresh);
+
+        m.unmount();
+        qc.clear();
+      }
+
+      // 2. Multi-pass bursts (burst on Pass 2 + burst on Pass 3 + burst during Revisit Round 1) + error/Retry during revisit.
+      {
+        const { qc, wrapper } = makeClient();
+        const key = ["multi-pass-bursts-and-revisit-error"];
+        const base: Item[] = Array.from({ length: 48 }, (_, i) => ({ id: `b-${48 - i}`, score: 48 - i }));
+        const src = createScoredSource(base, 2);
+        const m = renderHook(() => usePagedList(src.opts(key)), { wrapper });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+        for (let p = 1; p < 24; p++) {
+          await act(async () => {
+            await m.result.current.fetchNextPage();
+            await vi.advanceTimersByTimeAsync(10);
+          });
+        }
+
+        // Pass 1 scans pages 0..8 (b-48..b-31).
+        await act(async () => {
+          resync(qc);
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        expect(m.result.current.isResyncing).toBe(true);
+
+        // Burst 1 before Pass 2: 2 new head pages + interior insert #1 in already-scanned page 2.
+        const s1 = [
+          { id: "burst1-4", score: 54 }, { id: "burst1-3", score: 53 },
+          { id: "burst1-2", score: 52 }, { id: "burst1-1", score: 51 },
+          ...base.slice(0, 4),
+          { id: "miss-burst-1", score: 44.5 },
+          ...base.slice(4),
+        ];
+        src.setStore(s1);
+        const beforePass2 = src.cursors.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+        expect(src.cursors.length - beforePass2).toBeLessThanOrEqual(9);
+        expect(m.result.current.isResyncing).toBe(true);
+
+        // Burst 2 before Pass 3: 1 new head page + interior insert #2 into page scanned during Pass 2.
+        const s2 = [
+          { id: "burst2-2", score: 56 }, { id: "burst2-1", score: 55 },
+          ...s1.slice(0, 22),
+          { id: "miss-burst-2", score: 30.5 },
+          ...s1.slice(22),
+        ];
+        src.setStore(s2);
+        const beforePass3 = src.cursors.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+        expect(src.cursors.length - beforePass3).toBeLessThanOrEqual(9);
+        expect(m.result.current.isResyncing).toBe(true);
+
+        // Finish forward sweep, then fail a cursor right as Revisit Round 1 starts -> zero error loop, Retry recovers!
+        let failedOnce = false;
+        for (let pass = 0; pass < 12 && m.result.current.isResyncing; pass++) {
+          if (!failedOnce && getHeadMeta(m.result.current.data?.pages[0])?.pending?.restartRevisit === true) {
+            failedOnce = true;
+            src.setFailCursor("burst2-1");
+            await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+            expect(m.result.current.error?.message).toBe("cursor burst2-1 failed");
+            // Zero timer spin while in error state.
+            const callsOnErr = src.cursors.length;
+            await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 3); });
+            expect(src.cursors.length).toBe(callsOnErr);
+            // Manual Retry clears error and finishes revisit!
+            src.setFailCursor(null);
+            await act(async () => {
+              await m.result.current.refetch();
+              await vi.advanceTimersByTimeAsync(10);
+            });
+            continue;
+          }
+          const before = src.cursors.length;
+          await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+          expect(src.cursors.length - before).toBeLessThanOrEqual(9);
+        }
+
+        expect(failedOnce).toBe(true);
+        expect(m.result.current.error).toBeNull();
+        expect(m.result.current.isResyncing).toBe(false);
+        expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
+        const finalIds = new Set(idsOf(m.result.current.data));
+        expect(finalIds.has("miss-burst-1")).toBe(true);
+        expect(finalIds.has("miss-burst-2")).toBe(true);
+        expect(finalIds.has("burst2-2")).toBe(true);
+        expect(finalIds.size).toBe(s2.length);
+
+        const quietCalls = src.cursors.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS * 4); });
+        expect(src.cursors.length).toBe(quietCalls);
+
+        // 3. Replacement fence mid-revisit discards old data cleanly without splicing old rows.
+        const repStore = Array.from({ length: 40 }, (_, i) => ({ id: `old-${40 - i}`, score: 40 - i }));
+        const repSrc = createScoredSource(repStore, 2);
+        const repKey = ["revisit-replacement-fence"];
+        const r = renderHook(() => usePagedList(repSrc.opts(repKey)), { wrapper });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+        for (let p = 1; p < 16; p++) {
+          await act(async () => {
+            await r.result.current.fetchNextPage();
+            await vi.advanceTimersByTimeAsync(10);
+          });
+        }
+        await act(async () => {
+          resync(qc);
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        repSrc.setStore([{ id: "old-42", score: 42 }, { id: "old-41", score: 41 }, ...repStore]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+        expect(r.result.current.isResyncing).toBe(true);
+        // Core replacement arrives during revisit: must discard all old rows immediately and never splice old rows.
+        repSrc.setStore([{ id: "new-2", score: 2 }, { id: "new-1", score: 1 }]);
+        await act(async () => {
+          resync(qc, true);
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        expect(r.result.current.isResyncing).toBe(false);
+        expect(idsOf(r.result.current.data)).toEqual(["new-2", "new-1"]);
+
+        r.unmount();
+        m.unmount();
+        qc.clear();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

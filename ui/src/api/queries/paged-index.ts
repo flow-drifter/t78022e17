@@ -1,14 +1,23 @@
 // Pure row-key validation, zero-copy verified-key deltas, bounded page-position indexing, and
 // single-pass capped tail assembly for `usePagedList`, keeping continuations linear and leak-free.
-import type { InfiniteData } from "@tanstack/react-query";
+import {
+  classifyPageRetain,
+  filterPageWithRetain,
+  type ListData,
+  type ListPage,
+} from "./paged-retain";
 
-/** A page of a list, newest first: each next page starts after the previous page's last row. */
-export interface ListPage {
-  items: unknown[];
-  next_cursor?: string | null;
-}
-
-export type ListData<P extends ListPage> = InfiniteData<P, string | undefined>;
+export {
+  classifyPageRetain,
+  collectRetainedRows,
+  filterPageWithRetain,
+  isKeepAll,
+  KEEP_ALL_ROWS,
+  retainFromCutoff,
+  sharePagedData,
+  type ListData,
+  type ListPage,
+} from "./paged-retain";
 
 export interface PagePos {
   pageIndex: number;
@@ -149,6 +158,43 @@ export function buildRangeLookup<P extends ListPage>(
     }
   }
   return { pageOrder, rangeStart: 0, rangeEnd: end - start, byKey: base?.byKey ?? overlay, overlay, addedPageKeys };
+}
+
+/** Looks up a single row key's position inside the lookup's active slice in O(1) time. */
+export function findKeyPosIndexed(
+  key: string | undefined,
+  lookup: Pick<PageLookup, "pageOrder" | "rangeStart" | "rangeEnd" | "byKey" | "overlay">,
+): PagePos | null {
+  if (key === undefined) return null;
+  const hit = lookup.overlay.get(key) ?? lookup.byKey.get(key);
+  if (!hit) return null;
+  const rawIndex = lookup.pageOrder.get(hit.page);
+  if (rawIndex === undefined || rawIndex < lookup.rangeStart || rawIndex >= lookup.rangeEnd) return null;
+  return { pageIndex: rawIndex - lookup.rangeStart, rowIndex: hit.rowIndex };
+}
+
+/** Detects whether a fresh page-0 read differs from the cached head prefix (observable change). */
+export function didHeadChange<P extends ListPage>(
+  oldHead: P | undefined,
+  freshHead: P,
+  overlap: PagePos | null,
+  rowKey: (row: P["items"][number]) => string,
+  oldKeyIndex?: PageKeyIndex,
+): boolean {
+  if (!oldHead) return freshHead.items.length > 0;
+  if (freshHead.items.length === 0) {
+    return oldHead.items.length > 0 || oldHead.next_cursor !== freshHead.next_cursor;
+  }
+  if (!overlap || overlap.pageIndex !== 0 || overlap.rowIndex + 1 !== freshHead.items.length) return true;
+  const cachedOldKeys = oldKeyIndex?.pageKeys.get(oldHead);
+  for (let i = 0; i < freshHead.items.length; i++) {
+    const oldK = cachedOldKeys ? cachedOldKeys[i] : rowKey(oldHead.items[i]);
+    if (rowKey(freshHead.items[i]) !== oldK) return true;
+  }
+  if (oldHead.items.length === freshHead.items.length && oldHead.next_cursor !== freshHead.next_cursor) {
+    return true;
+  }
+  return false;
 }
 
 /** Finds the deepest (oldest) overlap of `fresh` keys within the lookup's active page slice in O(|fresh|) time. */
@@ -317,14 +363,6 @@ export function assertDistinctPaginationPage<P extends ListPage>(
   assertDistinctOlderPage(page, pageParam, seenCursors, seenRowKeys, rowKey);
 }
 
-function prunePage<P extends ListPage>(page: P | undefined, keep: (row: P["items"][number]) => boolean): { page?: P; dropped: boolean } {
-  if (!page) return { dropped: false };
-  const items = page.items.filter(keep);
-  const dropped = items.length < page.items.length;
-  if (items.length === 0) return { dropped };
-  return { page: dropped ? { ...page, items } : page, dropped };
-}
-
 /**
  * Drops rows failing `keep` from loaded pages (newest first), removing pages that become empty.
  * Once any row is pruned, the last retained page's `next_cursor` is cleared as well so pagination
@@ -336,7 +374,7 @@ export function prunePages<P extends ListPage>(data: ListData<P>, keep: (row: No
   const pageParams: (string | undefined)[] = [];
   let dropped = false;
   for (let i = 0; i < data.pages.length; i++) {
-    const res = prunePage(data.pages[i], keep);
+    const res = filterPageWithRetain(data.pages[i], keep);
     if (res.dropped) dropped = true;
     if (!res.page) continue;
     pages.push(res.page);
@@ -363,7 +401,10 @@ export function findFirstPrunedRange<P extends ListPage>(
 ): PagePos | null {
   for (let j = start; j < end; j++) {
     const page = pages[j];
-    if (!page || cleanPages?.has(page)) continue;
+    if (!page) continue;
+    const cls = classifyPageRetain(page, keep, cleanPages);
+    if (cls === "all_kept") continue;
+    if (cls === "all_dropped") return { pageIndex: j, rowIndex: 0 };
     const rowIndex = page.items.findIndex((row) => !keep(row));
     if (rowIndex !== -1) return { pageIndex: j, rowIndex };
   }
@@ -380,7 +421,9 @@ export function findLastValidRange<P extends ListPage>(
   for (let p = end - 1; p >= start; p--) {
     const page = pages[p];
     if (!page || page.items.length === 0) continue;
-    if (cleanPages?.has(page)) return { pageIndex: p - start, rowIndex: page.items.length - 1 };
+    const cls = classifyPageRetain(page, retain, cleanPages);
+    if (cls === "all_kept") return { pageIndex: p - start, rowIndex: page.items.length - 1 };
+    if (cls === "all_dropped") continue;
     for (let i = page.items.length - 1; i >= 0; i--) {
       if (retain(page.items[i])) return { pageIndex: p - start, rowIndex: i };
     }
@@ -470,7 +513,7 @@ function appendTailPage<P extends ListPage>(args: {
     outParams.push(param);
     return false;
   }
-  const res = prunePage(page, retain);
+  const res = filterPageWithRetain(page, retain, cleanPages);
   if (res.page) {
     if (res.page !== page) syntheticOffsets.push(outPages.length - remainingStart);
     outPages.push(res.page);
@@ -479,7 +522,7 @@ function appendTailPage<P extends ListPage>(args: {
   return res.dropped;
 }
 
-function appendRemainingTail<P extends ListPage>(args: {
+export function appendRemainingTail<P extends ListPage>(args: {
   outPages: P[];
   outParams: (string | undefined)[];
   syntheticOffsets: number[];
@@ -488,22 +531,23 @@ function appendRemainingTail<P extends ListPage>(args: {
   tailParamSource: readonly (string | undefined)[];
   startIdx: number;
   tailEnd: number;
-  resumeCursor: string;
+  resumeCursor: string | undefined;
   tailMayPrune: boolean;
   retain: (row: P["items"][number]) => boolean;
   cleanPages?: ReadonlySet<ListPage>;
-}): void {
+}): boolean {
   const { outPages, outParams, syntheticOffsets, remainingStart, tailSource, tailParamSource, startIdx, tailEnd, resumeCursor, tailMayPrune, retain, cleanPages } = args;
   let droppedAny = false;
   for (let i = startIdx; i < tailEnd; i++) {
     const page = tailSource[i];
     if (!page) continue;
-    const param = outPages.length === remainingStart ? resumeCursor : tailParamSource[i];
+    const param = outPages.length === remainingStart && resumeCursor !== undefined ? resumeCursor : tailParamSource[i];
     if (appendTailPage({ page, param, outPages, outParams, syntheticOffsets, remainingStart, tailMayPrune, retain, cleanPages })) {
       droppedAny = true;
     }
   }
   if (droppedAny) clearLastTailCursor(outPages, syntheticOffsets, remainingStart);
+  return droppedAny;
 }
 
 function pushPrefixAndSteps<P extends ListPage>(args: {

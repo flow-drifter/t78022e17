@@ -1652,6 +1652,64 @@ describe("live and paused", () => {
       expect(screen.queryByText("live-r-1.example")).toBeNull();
       expect(screen.queryByText("live-r-2.example")).toBeNull();
     }));
+
+  it("recovers a concurrent interior insert after two new head pages between reconnect passes on a routed query log and stays quiet once fresh", () =>
+    withFakeClock("2026-11-25T01:25:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+      const baseMs = Date.parse("2026-11-25T01:24:00Z");
+      let rowsOnCore = Array.from({ length: 24 }, (_, i) => {
+        const n = 24 - i;
+        return makeLogRow(`q-${n}`, new Date(baseMs - i * 10_000).toISOString(), { seq: n });
+      });
+      const { reads } = mockPagedLogs(() => rowsOnCore, { pageSize: () => 2 });
+      const pinnedUrl = "/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T01:25:00Z&tz=utc";
+      const { queryClient } = renderApp(pinnedUrl);
+      await screen.findByText("q-24.example", undefined, T);
+      for (let i = 1; i < 12; i++) {
+        await user.click(screen.getByRole("button", { name: "Load older records" }));
+        await waitFor(() => expect(cachedLogPages(queryClient).ids).toHaveLength((i + 1) * 2), T);
+      }
+
+      // Start reconnect (Pass 1 scans pages 0..8 = q-24..q-7, 9 requests).
+      const beforeReconnect = reads().length;
+      act(() => resync(queryClient));
+      expect(await screen.findByTestId("resync-pending", undefined, T)).toBeInTheDocument();
+
+      // Between Pass 1 and Pass 2: 2 new full head pages + concurrent interior insert into already-scanned page 2
+      // + concurrent insert into not-yet-processed tail page 10.
+      rowsOnCore = [
+        makeLogRow("q-head-4", "2026-11-25T01:24:40Z", { seq: 104 }),
+        makeLogRow("q-head-3", "2026-11-25T01:24:30Z", { seq: 103 }),
+        makeLogRow("q-head-2", "2026-11-25T01:24:20Z", { seq: 102 }),
+        makeLogRow("q-head-1", "2026-11-25T01:24:10Z", { seq: 101 }),
+        ...rowsOnCore.slice(0, 4),
+        makeLogRow("q-interior-scanned", new Date(baseMs - 35_000).toISOString(), { seq: 150 }),
+        ...rowsOnCore.slice(4, 20),
+        makeLogRow("q-interior-tail", new Date(baseMs - 195_000).toISOString(), { seq: 151 }),
+        ...rowsOnCore.slice(20),
+      ];
+
+      for (let step = 0; step < 8 && screen.queryByTestId("resync-pending"); step++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(200);
+        });
+      }
+      await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
+      expect(await screen.findByText("q-head-4.example", undefined, T)).toBeInTheDocument();
+      expect(await screen.findByText("q-interior-scanned.example", undefined, T)).toBeInTheDocument();
+      expect(await screen.findByText("q-interior-tail.example", undefined, T)).toBeInTheDocument();
+      // Every request honored frozen pinned bounds.
+      for (const call of reads().slice(beforeReconnect)) {
+        expect(call.query.get("from")).toBe("2026-11-25T01:00:00Z");
+        expect(call.query.get("to")).toBe("2026-11-25T01:25:00Z");
+      }
+      // Quiet period after completion triggers zero idle polling on the pinned route.
+      const callsAfterFresh = reads().length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(reads().length).toBe(callsAfterFresh);
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

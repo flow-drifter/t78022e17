@@ -92,6 +92,15 @@ interface SystemState {
 
 const states = new WeakMap<DemoState, SystemState>();
 
+/** Effective `alerts.evidence_per_alert` setting for `s` (Core default: 1000, min: 2). */
+export function getEvidencePerAlert(s: DemoState): number {
+  const st = states.get(s);
+  const rawSettings = st ? st.settings : (s.fixtures["/settings"] as { settings?: Rec } | undefined)?.settings;
+  const alerts = rawSettings?.alerts as Rec | undefined;
+  const limit = alerts?.evidence_per_alert;
+  return typeof limit === "number" && Number.isFinite(limit) && limit >= 2 ? Math.floor(limit) : 1000;
+}
+
 function system(s: DemoState): SystemState {
   let st = states.get(s);
   if (!st) {

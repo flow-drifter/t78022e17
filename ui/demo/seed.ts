@@ -3,6 +3,7 @@
 // queries, a held feed update, new feeds to review and open alerts. Times are relative to the
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
+import { initInvestigate } from "./investigate";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
 export function compareKeyDesc(a: string, b: string): number {
@@ -79,26 +80,19 @@ export interface DemoState {
   configSeq: number;
 }
 
-type LogInsertListener = (added: readonly LogRecord[], replaced: boolean) => void;
+type LogInsertListener = (added: readonly LogRecord[]) => void;
 
 interface LogWatcher {
   logs: LogRecord[];
-  knownIds: Set<string>;
-  ingestOrder: WeakMap<LogRecord, number>;
-  seq: number;
   listener?: LogInsertListener;
 }
 
 const logWatchers = new WeakMap<DemoState, LogWatcher>();
 
 function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
-  const stampAndNotify = (items: readonly LogRecord[]) => {
+  const notifyAdded = (items: readonly LogRecord[]) => {
     if (items.length === 0) return;
-    for (const r of items) {
-      watcher.knownIds.add(r.id);
-      watcher.ingestOrder.set(r, ++watcher.seq);
-    }
-    watcher.listener?.(items, false);
+    watcher.listener?.(items);
   };
   Object.defineProperties(arr, {
     push: {
@@ -106,7 +100,7 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
       writable: true,
       value(...items: LogRecord[]) {
         const res = Array.prototype.push.apply(arr, items);
-        stampAndNotify(items);
+        notifyAdded(items);
         return res;
       },
     },
@@ -115,7 +109,7 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
       writable: true,
       value(...items: LogRecord[]) {
         const res = Array.prototype.unshift.apply(arr, items);
-        stampAndNotify(items);
+        notifyAdded(items);
         return res;
       },
     },
@@ -127,7 +121,7 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
           deleteCount === undefined
             ? Array.prototype.splice.call(arr, start, arr.length)
             : Array.prototype.splice.apply(arr, [start, deleteCount, ...items]);
-        stampAndNotify(items);
+        notifyAdded(items);
         return res;
       },
     },
@@ -135,14 +129,26 @@ function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
   return arr;
 }
 
+function collectNewlyAssignedLogs(prev: readonly LogRecord[], next: readonly LogRecord[]): LogRecord[] {
+  if (next.length === 0) return [];
+  const prevIds = new Set<string>();
+  for (let i = 0; i < prev.length; i++) prevIds.add(prev[i].id);
+  const seen = new Set<string>();
+  const added: LogRecord[] = [];
+  for (let i = 0; i < next.length; i++) {
+    const r = next[i];
+    if (prevIds.has(r.id) || seen.has(r.id)) continue;
+    seen.add(r.id);
+    added.push(r);
+  }
+  return added;
+}
+
 function attachLogWatcher(state: DemoState): LogWatcher {
   const existing = logWatchers.get(state);
   if (existing) return existing;
   const watcher: LogWatcher = {
     logs: state.logs,
-    knownIds: new Set(state.logs.map((r) => r.id)),
-    ingestOrder: new WeakMap(),
-    seq: 0,
   };
   wrapLogsArray(watcher.logs, watcher);
   Object.defineProperty(state, "logs", {
@@ -150,14 +156,9 @@ function attachLogWatcher(state: DemoState): LogWatcher {
     configurable: true,
     get: () => watcher.logs,
     set: (next: LogRecord[]) => {
-      const added = next.filter((r) => !watcher.knownIds.has(r.id));
-      for (const r of next) watcher.knownIds.add(r.id);
-      if (added.length > 0) {
-        const batchSeq = ++watcher.seq;
-        for (const r of added) watcher.ingestOrder.set(r, batchSeq);
-      }
+      const added = collectNewlyAssignedLogs(watcher.logs, next);
       watcher.logs = wrapLogsArray(next, watcher);
-      watcher.listener?.(added, true);
+      if (added.length > 0) watcher.listener?.(added);
     },
   });
   logWatchers.set(state, watcher);
@@ -167,11 +168,6 @@ function attachLogWatcher(state: DemoState): LogWatcher {
 /** Registers an insertion-time listener for records added to `state.logs`. */
 export function observeDemoLogs(state: DemoState, listener: LogInsertListener): void {
   attachLogWatcher(state).listener = listener;
-}
-
-/** Monotonic insertion sequence for records added after initial seeding (0 for initial seed). */
-export function getLogIngestSeq(state: DemoState, record: LogRecord): number {
-  return logWatchers.get(state)?.ingestOrder.get(record) ?? 0;
 }
 
 export const iso = (ms: number) => new Date(ms).toISOString().replace("Z", "000Z");
@@ -447,5 +443,6 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
   attachLogWatcher(state);
+  initInvestigate(state, now);
   return state;
 }
