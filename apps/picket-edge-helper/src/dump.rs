@@ -308,7 +308,7 @@ struct ForeignCleanup {
     deleted: usize,
     failed: usize,
     first_error: Option<String>,
-    no_set: bool,
+    only_missing_set: bool,
 }
 
 /// Deletes omitted wider-prefix members with exact result-length accounting and bounded
@@ -320,7 +320,7 @@ fn delete_foreign_with(
     let mut deleted = 0usize;
     let mut failed = 0usize;
     let mut first_error: Option<String> = None;
-    let mut no_set = false;
+    let mut only_missing_set = true;
     let mut retries = 0usize;
 
     while !ops.is_empty() {
@@ -334,7 +334,7 @@ fn delete_foreign_with(
                 false
             }
             Some(Err(e)) if !e.is_transport() => {
-                no_set |= e.is_no_set();
+                only_missing_set &= e.is_no_set();
                 failed += 1;
                 first_error.get_or_insert_with(|| e.reason());
                 resolved += 1;
@@ -353,6 +353,7 @@ fn delete_foreign_with(
             break;
         }
         if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES {
+            only_missing_set = false;
             failed += ops.len();
             if let Some(reason) = transport_err {
                 first_error.get_or_insert(reason);
@@ -365,7 +366,7 @@ fn delete_foreign_with(
         deleted,
         failed,
         first_error,
-        no_set,
+        only_missing_set,
     }
 }
 
@@ -474,7 +475,7 @@ fn take<B: Backend + ?Sized>(b: &B, set: &'static str) -> Result<(Rows, ExpiryIn
                 "dump: failed to delete members with a wider prefix than Picket adds"
             );
             // A deletion can race with set replacement. Only a fresh header can confirm absence.
-            let code = if cleanup.no_set && matches!(b.ipset_header(set), Ok(None)) {
+            let code = if cleanup.only_missing_set && matches!(b.ipset_header(set), Ok(None)) {
                 error_code::NO_SET
             } else {
                 error_code::INTERNAL
@@ -1807,6 +1808,23 @@ mod tests {
         assert_eq!(short.deleted, 2);
         assert_eq!(short.failed, 2);
         assert_eq!(short.first_error.as_deref(), Some("short_batch"));
+        assert!(!short.only_missing_set);
+
+        let mixed = delete_foreign_with(dummy_ops.clone(), |_| {
+            vec![
+                Err(IpsetError::Kernel(1)),
+                Err(IpsetError::Kernel(2)),
+                Ok(()),
+                Ok(()),
+            ]
+        });
+        assert_eq!(mixed.failed, 2);
+        assert!(!mixed.only_missing_set);
+
+        let missing = delete_foreign_with(dummy_ops.clone(), |ops| {
+            vec![Err(IpsetError::Kernel(2)); ops.len()]
+        });
+        assert!(missing.only_missing_set);
 
         let over_err = delete_foreign_with(dummy_ops, |_| vec![Err(IpsetError::Kernel(1)); 10]);
         assert_eq!(over_err.deleted, 0);
