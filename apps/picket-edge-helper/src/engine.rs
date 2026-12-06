@@ -20,7 +20,7 @@ use picket_api::helper::{
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, SetOp};
-use crate::ipset::{CreateSpec, Elem, SetFamily, SetHeader, SetType};
+use crate::ipset::{CreateSpec, Elem, IpsetError, SetFamily, SetHeader, SetType};
 use crate::iptables::layout::{self, DNS6, FWD, Found, MON, Platform};
 use crate::iptables::model::Table;
 use crate::iptables::nat::{IfAddr, redirect_present};
@@ -198,6 +198,27 @@ fn compatible(h: &SetHeader, d: &SetDef) -> bool {
         && h.family == Some(d.family)
         && h.timeout.is_some() == d.timed()
         && h.maxelem.is_none_or(|m| m == d.maxelem)
+}
+
+/// Record the first batch failure and report whether any operation succeeded.
+fn record_static_results(
+    results: Vec<Result<(), IpsetError>>,
+    expected: usize,
+    failed: &mut Option<String>,
+) -> bool {
+    if results.len() != expected {
+        failed.get_or_insert_with(|| "short_batch".into());
+    }
+    let mut succeeded = false;
+    for result in results {
+        match result {
+            Ok(()) => succeeded = true,
+            Err(e) => {
+                failed.get_or_insert_with(|| e.reason());
+            }
+        }
+    }
+    succeeded
 }
 
 impl<B: Backend> Engine<B> {
@@ -557,82 +578,7 @@ impl<B: Backend> Engine<B> {
                 pending.push(format!("entries:{set}:{}", e.reason()));
                 continue;
             }
-            let mut adds: Vec<SetOp> = want
-                .difference(&have)
-                .map(|(ip, c)| SetOp {
-                    set,
-                    elem: Elem::net(*ip, *c),
-                    timeout: None,
-                })
-                .collect();
-            // Add before deleting so replacements that fit keep continuous allow/exempt coverage.
-            // If the set is at maxelem, retry only the additions rejected with set_full once
-            // deletions have freed space.
-            let mut failed: Option<String> = None;
-            let mut set_full_reason: Option<String> = None;
-            if !adds.is_empty() {
-                let mut res = self.b.ipset_add_ctl(&adds).into_iter();
-                adds.retain(|_| match res.next() {
-                    Some(Ok(())) => false,
-                    Some(Err(e)) if e.is_set_full() => {
-                        set_full_reason = Some(e.reason());
-                        true
-                    }
-                    Some(Err(e)) => {
-                        failed.get_or_insert_with(|| e.reason());
-                        false
-                    }
-                    None => {
-                        failed.get_or_insert_with(|| "short_batch".into());
-                        false
-                    }
-                });
-                if adds.is_empty() {
-                    adds.shrink_to_fit();
-                }
-            }
-            let dels: Vec<SetOp> = have
-                .difference(&want)
-                .map(|(ip, c)| SetOp {
-                    set,
-                    elem: Elem::net(*ip, *c),
-                    timeout: None,
-                })
-                .collect();
-            drop(want);
-            drop(have);
-            let mut freed = false;
-            if !dels.is_empty() {
-                let res = self.b.ipset_del_ctl(&dels);
-                if res.len() != dels.len() {
-                    failed.get_or_insert_with(|| "short_batch".into());
-                }
-                for r in res {
-                    match r {
-                        Ok(()) => freed = true,
-                        Err(e) => {
-                            failed.get_or_insert_with(|| e.reason());
-                        }
-                    }
-                }
-            }
-            drop(dels);
-            if !adds.is_empty() {
-                if freed {
-                    let res = self.b.ipset_add_ctl(&adds);
-                    if res.len() != adds.len() {
-                        failed.get_or_insert_with(|| "short_batch".into());
-                    }
-                    for r in res {
-                        if let Err(e) = r {
-                            failed.get_or_insert_with(|| e.reason());
-                        }
-                    }
-                } else {
-                    failed.get_or_insert_with(|| set_full_reason.unwrap_or_else(|| "set_full".into()));
-                }
-            }
-            if let Some(r) = failed {
+            if let Some(r) = self.update_static_members(set, want, have) {
                 pending.push(format!("entries:{set}:{r}"));
             } else if cut {
                 // More members than were read: the rest go at the next pass.
@@ -641,6 +587,58 @@ impl<B: Backend> Engine<B> {
                 self.static_checked.insert(set, now);
             }
         }
+    }
+
+    /// Add before deleting to keep coverage continuous. Retry capacity failures only if a
+    /// deletion made space, and preserve the first error that a retry cannot resolve.
+    fn update_static_members(
+        &self,
+        set: &'static str,
+        want: BTreeSet<(IpAddr, u8)>,
+        have: BTreeSet<(IpAddr, u8)>,
+    ) -> Option<String> {
+        let op = |&(ip, prefix)| SetOp {
+            set,
+            elem: Elem::net(ip, prefix),
+            timeout: None,
+        };
+        let mut adds: Vec<_> = want.difference(&have).map(op).collect();
+        let mut failed = None;
+        let mut capacity_error = None;
+        if !adds.is_empty() {
+            let mut results = self.b.ipset_add_ctl(&adds).into_iter();
+            adds.retain(|_| match results.next() {
+                Some(Ok(())) => false,
+                Some(Err(e)) if e.is_set_full() => {
+                    capacity_error = Some(e.reason());
+                    true
+                }
+                Some(Err(e)) => {
+                    failed.get_or_insert_with(|| e.reason());
+                    false
+                }
+                None => {
+                    failed.get_or_insert_with(|| "short_batch".into());
+                    false
+                }
+            });
+            if adds.is_empty() {
+                adds.shrink_to_fit();
+            }
+        }
+
+        let dels: Vec<_> = have.difference(&want).map(op).collect();
+        drop(want);
+        drop(have);
+        let freed =
+            !dels.is_empty() && record_static_results(self.b.ipset_del_ctl(&dels), dels.len(), &mut failed);
+        drop(dels);
+        if !adds.is_empty() && freed {
+            record_static_results(self.b.ipset_add_ctl(&adds), adds.len(), &mut failed);
+        } else if !adds.is_empty() {
+            return failed.or(capacity_error);
+        }
+        failed
     }
 
     fn check_nat(&mut self, now: Duration, force: bool, pending: &mut Vec<String>) {
