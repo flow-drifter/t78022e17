@@ -128,6 +128,28 @@ impl RetentionCx {
     }
 }
 
+/// What a hook that collects versions edges may still run, and their blobs, reads (#18):
+/// `core.db`, the blob files under the data directory, and the edges served (what they run or
+/// report keeping stays). `compiler::retention::BundleRetention` and
+/// `lookups::verdict_sets::SetRetention` hold one.
+#[derive(Clone)]
+pub struct Versions {
+    pub db: Db,
+    pub data_dir: std::path::PathBuf,
+    pub edges: crate::edges::Serving,
+}
+
+impl Versions {
+    /// Core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            db: state.db.clone(),
+            data_dir: state.data_dir.clone(),
+            edges: crate::edges::Serving::of(state),
+        }
+    }
+}
+
 /// A retention hook from another module: one bounded step per call.
 pub trait RetentionHook: Send + Sync + 'static {
     fn name(&self) -> &str;

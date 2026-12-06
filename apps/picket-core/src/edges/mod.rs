@@ -170,6 +170,24 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The edges core serves (#18): what a retention hook reads to keep what they run (the hub's
+/// edges and what the publisher serves each, or they report).
+#[derive(Clone)]
+pub struct Serving {
+    pub hub: Arc<hub::Hub>,
+    pub publisher: Arc<publish::Publisher>,
+}
+
+impl Serving {
+    /// Core's own.
+    pub fn of(state: &crate::state::AppState) -> Self {
+        Self {
+            hub: Arc::clone(&state.edges.hub),
+            publisher: Arc::clone(&state.edges.publisher),
+        }
+    }
+}
+
 /// Ages out edge data (storage.md §4): published configs and secrets envelopes no edge uses,
 /// unpinned and not current, the query-log window after they were last used; manifests past the
 /// window that are neither an edge's newest nor last served nor served while a pin of the edge
@@ -194,8 +212,7 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
 pub struct EdgesRetention {
     db: crate::db::Db,
     /// What edges are served now (their manifests, configs and envelopes stay).
-    hub: Arc<hub::Hub>,
-    publisher: Arc<publish::Publisher>,
+    edges: Serving,
     /// Where the boots' log partitions are.
     logs: crate::logs::LogStore,
     /// How far the pass's walk of the boots has got.
@@ -203,18 +220,11 @@ pub struct EdgesRetention {
 }
 
 impl EdgesRetention {
-    /// Over `core.db` (`db`), the edges `hub` and `publisher` serve, and the log partitions in
-    /// `logs`.
-    pub fn new(
-        db: crate::db::Db,
-        hub: Arc<hub::Hub>,
-        publisher: Arc<publish::Publisher>,
-        logs: crate::logs::LogStore,
-    ) -> Self {
+    /// Over `core.db` (`db`), the `edges` served, and the log partitions in `logs`.
+    pub fn new(db: crate::db::Db, edges: Serving, logs: crate::logs::LogStore) -> Self {
         Self {
             db,
-            hub,
-            publisher,
+            edges,
             logs,
             cursor: std::sync::Mutex::default(),
         }
@@ -224,8 +234,7 @@ impl EdgesRetention {
     pub fn of(state: &crate::state::AppState) -> Self {
         Self::new(
             state.db.clone(),
-            Arc::clone(&state.edges.hub),
-            Arc::clone(&state.edges.publisher),
+            Serving::of(state),
             state.logs.writer().store().clone(),
         )
     }
@@ -266,8 +275,8 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
-            for e in self.hub.edge_ids().iter() {
-                if let Some(p) = self.publisher.current(e) {
+            for e in self.edges.hub.edge_ids().iter() {
+                if let Some(p) = self.edges.publisher.current(e) {
                     current.push(p.id.clone());
                     current.push(p.config_id.clone());
                     current.extend(p.envelope.as_ref().map(|e| e.id.clone()));

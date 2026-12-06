@@ -1396,40 +1396,17 @@ async fn compaction(
 
 /// Retention of verdict-set versions and their blobs (module docs; as `compiler::retention` for
 /// bundle versions).
-pub struct SetRetention {
-    db: crate::db::Db,
-    /// Where the blob files are.
-    data_dir: std::path::PathBuf,
-    /// What edges are served and report keeping: those heads stay.
-    hub: std::sync::Arc<crate::edges::hub::Hub>,
-    publisher: std::sync::Arc<crate::edges::publish::Publisher>,
-}
+pub struct SetRetention(crate::retention::Versions);
 
 impl SetRetention {
-    /// Over `core.db` (`db`), the blobs under `data_dir`, and the edges `hub` and `publisher`
-    /// serve.
-    pub fn new(
-        db: crate::db::Db,
-        data_dir: std::path::PathBuf,
-        hub: std::sync::Arc<crate::edges::hub::Hub>,
-        publisher: std::sync::Arc<crate::edges::publish::Publisher>,
-    ) -> Self {
-        Self {
-            db,
-            data_dir,
-            hub,
-            publisher,
-        }
+    /// Over the verdict-set versions and blobs `v` names.
+    pub fn new(v: crate::retention::Versions) -> Self {
+        Self(v)
     }
 
-    /// With core's own edges.
+    /// With core's own.
     pub fn of(state: &AppState) -> Self {
-        Self::new(
-            state.db.clone(),
-            state.data_dir.clone(),
-            std::sync::Arc::clone(&state.edges.hub),
-            std::sync::Arc::clone(&state.edges.publisher),
-        )
+        Self::new(crate::retention::Versions::of(state))
     }
 }
 
@@ -1452,8 +1429,8 @@ impl crate::retention::RetentionHook for SetRetention {
             let now_s = crate::util::ts(&now);
             // Heads in manifests core serves now, and those online edges report keeping.
             let mut used: Vec<(String, String)> = Vec::new();
-            for e in self.hub.edge_ids() {
-                if let Some(p) = self.publisher.current(&e) {
+            for e in self.0.edges.hub.edge_ids() {
+                if let Some(p) = self.0.edges.publisher.current(&e) {
                     used.extend(
                         p.manifest
                             .verdict_sets
@@ -1461,7 +1438,7 @@ impl crate::retention::RetentionHook for SetRetention {
                             .map(|(p, h)| (p.clone(), h.clone())),
                     );
                 }
-                let live = self.hub.live(&e);
+                let live = self.0.edges.hub.live(&e);
                 for (p, hs) in live
                     .have
                     .verdict_sets
@@ -1471,9 +1448,9 @@ impl crate::retention::RetentionHook for SetRetention {
                     used.extend(hs.iter().map(|h| (p.clone(), h.clone())));
                 }
             }
-            let data_dir = self.data_dir.clone();
+            let data_dir = self.0.data_dir.clone();
             let more = self
-                .db
+                .0.db
                 .write(move |c| {
                     let tx = c.transaction()?;
                     tx.execute(

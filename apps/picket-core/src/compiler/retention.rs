@@ -36,40 +36,17 @@ use crate::scheduler::{BoxFuture, Step};
 use crate::state::AppState;
 
 /// The retention hook for bundle versions.
-pub struct BundleRetention {
-    db: crate::db::Db,
-    /// Where the blob files are.
-    data_dir: std::path::PathBuf,
-    /// What edges are served now: the heads their manifests name stay.
-    hub: std::sync::Arc<crate::edges::hub::Hub>,
-    publisher: std::sync::Arc<crate::edges::publish::Publisher>,
-}
+pub struct BundleRetention(crate::retention::Versions);
 
 impl BundleRetention {
-    /// Over `core.db` (`db`), the blobs under `data_dir`, and the edges `hub` and `publisher`
-    /// serve.
-    pub fn new(
-        db: crate::db::Db,
-        data_dir: std::path::PathBuf,
-        hub: std::sync::Arc<crate::edges::hub::Hub>,
-        publisher: std::sync::Arc<crate::edges::publish::Publisher>,
-    ) -> Self {
-        Self {
-            db,
-            data_dir,
-            hub,
-            publisher,
-        }
+    /// Over the bundle versions and blobs `v` names.
+    pub fn new(v: crate::retention::Versions) -> Self {
+        Self(v)
     }
 
-    /// With core's own edges.
+    /// With core's own.
     pub fn of(state: &AppState) -> Self {
-        Self::new(
-            state.db.clone(),
-            state.data_dir.clone(),
-            std::sync::Arc::clone(&state.edges.hub),
-            std::sync::Arc::clone(&state.edges.publisher),
-        )
+        Self::new(crate::retention::Versions::of(state))
     }
 }
 
@@ -223,9 +200,9 @@ impl RetentionHook for BundleRetention {
             let grace = crate::util::ts(&(now - BLOB_GRACE));
             let now_s = crate::util::ts(&now);
             let named = self.named_heads();
-            let data_dir = self.data_dir.clone();
+            let data_dir = self.0.data_dir.clone();
             let more = self
-                .db
+                .0.db
                 .write(move |c| {
                     let tx = c.transaction()?;
                     let reported = reported_heads(&tx)?;
@@ -276,8 +253,8 @@ impl BundleRetention {
     /// Heads named in the configs core serves now.
     fn named_heads(&self) -> Vec<(String, String)> {
         let mut named = Vec::new();
-        for e in self.hub.edge_ids() {
-            if let Some(p) = self.publisher.current(&e) {
+        for e in self.0.edges.hub.edge_ids() {
+            if let Some(p) = self.0.edges.publisher.current(&e) {
                 named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
             }
         }
