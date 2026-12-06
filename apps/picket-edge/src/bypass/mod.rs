@@ -1058,7 +1058,7 @@ impl Bypass {
                 if let Plan::Create(a) | Plan::Retime { new: a, .. } = p
                     && a.kind == AllowKind::Ip
                 {
-                    a.addresses.retain(|x| owned_by_or_unknown(edge, x, &m));
+                    drop_others_addresses(edge, a, &m, &edge.neighbours.snapshot());
                 }
             }
             let listed: std::collections::HashSet<FwKey> = plans

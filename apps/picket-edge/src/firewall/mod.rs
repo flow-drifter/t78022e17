@@ -576,9 +576,9 @@ pub struct FwClient {
     /// `inflight`), and never with `last_seen`.
     addr_owner: Mutex<HashMap<IpAddr, Mac>>,
     /// The device each address was last seen with, kept while the address is out of the
-    /// neighbour table ([`Self::owner_mac`]): what the watch records, and the owner a grant was
-    /// taken for while the table showed it (a move the watch missed is then still known).
-    /// Locked last, and never with `addr_owner`.
+    /// neighbour table ([`Self::owner_mac`]): what the watch records, and every owner a lookup
+    /// found in the table (a move the watch missed is then still known). Locked last, and never
+    /// with `addr_owner`.
     last_seen: Mutex<HashMap<IpAddr, Mac>>,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
@@ -995,13 +995,6 @@ impl FwClient {
                     stale |= dns_owner != Some(owner);
                     if !stale {
                         known.insert(ip, mac);
-                    }
-                    drop(known);
-                    // The answer's owner is the address's as last seen too ([`Self::owner_mac`]),
-                    // or a move the watch missed would leave the device the address left as its
-                    // owner once it ages out.
-                    if !stale {
-                        self.saw(ip, mac);
                     }
                 }
                 // An unreserved flight relied on the map's charge for the key. If that entry went
@@ -1732,23 +1725,14 @@ impl FwClient {
             // only once the grant is taken (a refused one says nothing about who holds the
             // address), and only where the table has the address as this device's: a grant
             // the helper then refuses leaves no owner the table never showed. Under the
-            // shadow lock, as a move's cleanup records owners.
-            // The address was seen with this device too, whatever the watch has recorded: a
-            // move it missed must not leave the device the address left as its last owner.
+            // shadow lock, as a move's cleanup records owners. (The ownership check above
+            // recorded the address as seen with this device: [`Self::owner_mac`].)
             if let Some(mac) = device_mac {
-                let seen: Vec<IpAddr> = keys
-                    .iter()
-                    .filter_map(|k| k.src)
-                    .filter(|ip| self.neighbours.mac_of(ip) == Some(mac))
-                    .collect();
-                {
-                    let mut owners = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
-                    for ip in &seen {
-                        owners.entry(*ip).or_insert(mac);
+                let mut owners = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
+                for ip in keys.iter().filter_map(|k| k.src) {
+                    if self.neighbours.mac_of(&ip) == Some(mac) {
+                        owners.entry(ip).or_insert(mac);
                     }
-                }
-                for ip in seen {
-                    self.saw(ip, mac);
                 }
             }
             keys.iter()
@@ -1782,27 +1766,49 @@ impl FwClient {
     }
 
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
-    /// with (`last_seen`, kept while the address is out of the table). An address that moved to
-    /// another device and then aged out of the table is still that device's: nothing may hand it
-    /// back to the device it left (edge-firewall.md §1). An address never seen in the table has
-    /// no owner. Takes the `last_seen` lock briefly (it is locked last).
+    /// with ([`Self::last_owner`], kept while the address is out of the table). An address that
+    /// moved to another device and then aged out of the table is still that device's: nothing
+    /// may hand it back to the device it left (edge-firewall.md §1). An address never seen in the
+    /// table has no owner. Every answer the table gives is recorded as a sighting, so whichever
+    /// path looks at an address while the table holds it (a grant, a replay, a re-time, a DNS
+    /// answer's ack) keeps its owner known after it ages out, a move the watch missed included.
     pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
-        self.owner_mac_in(&self.neighbours.snapshot(), ip)
+        let ip = ip.to_canonical();
+        match self.neighbours.mac_of(&ip) {
+            Some(mac) => {
+                self.saw_current(ip, mac);
+                Some(mac)
+            }
+            None => self.last_owner(&ip),
+        }
     }
 
     /// [`Self::owner_mac`] against a snapshot of the neighbour table (a caller deciding several
-    /// things from one snapshot).
+    /// things from one snapshot). Records no sighting: the snapshot can be older than the table.
     pub(crate) fn owner_mac_in(
         &self,
         map: &crate::neighbours::NeighbourMap,
         ip: &IpAddr,
     ) -> Option<crate::neighbours::Mac> {
         let ip = ip.to_canonical();
-        map.by_ip.get(&ip).copied().or_else(|| {
-            self.last_seen
+        map.by_ip.get(&ip).copied().or_else(|| self.last_owner(&ip))
+    }
+
+    /// The device an address out of the table was last seen with (`last_seen`), else the one
+    /// the neighbour watch last recorded for it (`addr_owner`: what is left once `last_seen`
+    /// was cleared at its bound). Takes the two locks one after the other, never together.
+    fn last_owner(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
+        let seen = self
+            .last_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(ip)
+            .copied();
+        seen.or_else(|| {
+            self.addr_owner
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&ip)
+                .get(ip)
                 .copied()
         })
     }
@@ -1818,6 +1824,23 @@ impl FwClient {
     /// table is.
     fn saw(&self, ip: IpAddr, mac: Mac) {
         let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        Self::record_sighting(&mut g, ip, mac);
+    }
+
+    /// [`Self::saw`] for an owner just read from the table, only while the table still has it:
+    /// checked under the `last_seen` lock, so a move that lands meanwhile, whose watch event
+    /// records the new owner after the table changes, is never overwritten by the older one.
+    fn saw_current(&self, ip: IpAddr, mac: Mac) {
+        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        if self.neighbours.mac_of(&ip) == Some(mac) {
+            Self::record_sighting(&mut g, ip, mac);
+        }
+    }
+
+    fn record_sighting(g: &mut HashMap<IpAddr, Mac>, ip: IpAddr, mac: Mac) {
+        if g.get(&ip) == Some(&mac) {
+            return;
+        }
         if g.len() > crate::neighbours::MAX_ADDRESSES && !g.contains_key(&ip) {
             g.clear();
         }
@@ -4589,7 +4612,11 @@ mod tests {
             None,
             "the refused grant recorded a as w's owner"
         );
-        assert_eq!(c.last_seen.lock().unwrap().get(&w), None);
+        assert_eq!(
+            c.last_seen.lock().unwrap().get(&w),
+            Some(&b),
+            "seen with the table's owner, never with the refused requester"
+        );
     }
 
     /// A grant taken while the table shows the address as the device's records it as seen with
@@ -4620,6 +4647,36 @@ mod tests {
             Some(&a),
             "the move is still a move"
         );
+    }
+
+    /// A replay that finds the address in the table as its allow's device's records it as seen
+    /// with that device: with the watch's event for a move lost, the device can still extend its
+    /// allow once the address ages out.
+    #[tokio::test]
+    async fn a_replay_on_an_address_whose_move_the_watch_missed_keeps_the_new_owner() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let (dst, dst2): (IpAddr, IpAddr) = (
+            "100.100.100.100".parse().unwrap(),
+            "100.100.100.101".parse().unwrap(),
+        );
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        // x moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(x, b)]);
+        let b_text = crate::neighbours::format_mac(&b);
+        let mut stored = crate::allows::tests::allow("b-1", picket_api::logs::AllowKind::Ip, 600);
+        stored.device = b_text.clone();
+        stored.source_addr = x.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![x.to_string()];
+        c.allows.upsert(stored).unwrap();
+        c.replay_allows();
+        c.neighbours.replace(&[]);
+        c.grant_allow(&b_text, &[x], dst2, 600).await.unwrap();
     }
 
     /// A DNS answer's entry, acked while the table shows the address as its device's, records
