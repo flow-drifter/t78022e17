@@ -578,6 +578,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
@@ -591,6 +592,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
 		rdcl_pvb_rc=0
 		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" || rdcl_pvb_rc=$?
+		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
@@ -600,7 +602,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 			return 1
 		fi
 	done
-	return 0
+	check_root_snapshots_coherent "$rdcl_display"
 }
 
 recover_dangling_current() { # cache-dir [out-manifest] [required-id]
@@ -1029,22 +1031,17 @@ remove_owned_file() { # path expected-id
 # Removes an invocation-owned staging directory inside the pinned `snapshots/` handle without
 # touching unrelated directories. Uses CWD `./snapshots` when still coherent (pure POSIX), and
 # falls back to `/proc/self/fd/9` when `snapshots/` was detached on Linux.
-remove_staging_via_fd9() { # name expected-id snaps-id
+remove_staging_via_fd9() ( # name expected-id snaps-id
 	rsf_name="$1"; rsf_id="$2"; rsf_snaps_id="$3"
-	[ -n "$rsf_name" ] && [ -n "$rsf_id" ] && [ -n "$rsf_snaps_id" ] || return 0
-	if [ ! -L "./$SNAPSHOTS_DIR" ] && [ -d "./$SNAPSHOTS_DIR" ] &&
-		[ "$(stat_id "./$SNAPSHOTS_DIR" || true)" = "$rsf_snaps_id" ]; then
-		remove_owned_dir "./$SNAPSHOTS_DIR/$rsf_name" "$rsf_id"
-		return 0
+	[ -n "$rsf_name" ] && [ -n "$rsf_id" ] && [ -n "$rsf_snaps_id" ] || exit 0
+	if ! { [ ! -L "./$SNAPSHOTS_DIR" ] && cd -P -- "./$SNAPSHOTS_DIR" 2>/dev/null &&
+		[ "$(stat_id . || true)" = "$rsf_snaps_id" ]; }; then
+		[ "$(fd_stat_id 9 || true)" = "$rsf_snaps_id" ] || exit 0
+		cd -P -- "/proc/self/fd/9" 2>/dev/null || exit 0
+		[ "$(stat_id . || true)" = "$rsf_snaps_id" ] || exit 0
 	fi
-	if [ "$(fd_stat_id 9 || true)" = "$rsf_snaps_id" ]; then
-		(
-			cd -P -- "/proc/self/fd/9" 2>/dev/null || exit 0
-			[ "$(stat_id . || true)" = "$rsf_snaps_id" ] || exit 0
-			remove_owned_dir "./$rsf_name" "$rsf_id"
-		)
-	fi
-}
+	remove_owned_dir "./$rsf_name" "$rsf_id"
+)
 
 cleanup_work() {
 	if [ -n "${staging_name:-}" ] && [ -n "${stage_snaps_id:-}" ]; then
