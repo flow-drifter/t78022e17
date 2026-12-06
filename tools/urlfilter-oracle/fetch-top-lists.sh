@@ -777,7 +777,7 @@ reclaim_interrupted_recovery_staging_locked() {
 		rirs_cand="./$SNAPSHOTS_DIR/$rirs_name"
 		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
 		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
-			remove_tree "$rirs_cand"
+			remove_tree "$rirs_cand" || return 1
 		fi
 	done <<-EOF
 		$listed_entries
@@ -1056,7 +1056,7 @@ list_safe_dir_entries() { # dir name-glob
 	[ -x "$lsde_dir" ] || return 1
 	lsde_rc=0
 	lsde_found=$(find -P "$lsde_dir" -maxdepth 1 \
-		'(' -path "$lsde_dir" -type d -exec printf 'dir\n' ';' ')' -o \
+		'(' -path "$lsde_dir" -type d -exec printf 'dir%.0s\n' {} + ')' -o \
 		'(' ! -path "$lsde_dir" \
 			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
 			-name "$lsde_glob" \
@@ -1150,12 +1150,13 @@ is_owned_recovery_staging_dir() { # snaps-dir basename
 	is_real_dir "$iors_dir" || return 1
 	[ -r "$iors_dir" ] && [ -x "$iors_dir" ] || return 2
 	iors_rc=0
+	# Batched -exec propagates a failed reporter through find’s exit status.
 	iors_out=$(find -P "$iors_dir" -maxdepth 1 \
-		'(' -path "$iors_dir" -type d -exec printf 'dir\n' ';' ')' -o \
+		'(' -path "$iors_dir" -type d -exec printf 'dir%.0s\n' {} + ')' -o \
 		'(' ! -path "$iors_dir" -type f \
 			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
 			-exec printf 'file\t%s\n' {} + ')' -o \
-		-exec printf 'bad\n' ';' 2>/dev/null) || iors_rc=$?
+		-exec printf 'bad%.0s\n' {} + 2>/dev/null) || iors_rc=$?
 	[ "$iors_rc" -eq 0 ] || return 2
 	iors_saw_dir=0
 	while IFS= read -r iors_line || [ -n "$iors_line" ]; do
@@ -1280,14 +1281,14 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 	pre_path="$pre_snaps/$pre_name"
 	case "$pre_kind" in
 	debris)
-		remove_tree "$pre_path"
+		remove_tree "$pre_path" || return 1
 		psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		;;
 	uncertain) ;;
 	hold)
 		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id" ||
 			has_word "$psl_kept_holds" "$pre_id"; then
-			remove_tree "$pre_path"
+			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path"; then
 			pre_hold_rc=0
@@ -1295,23 +1296,23 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if [ "$pre_hold_rc" -eq 0 ]; then
 				psl_kept_holds="${psl_kept_holds}${pre_id} "
 			elif [ "$pre_hold_rc" -eq 1 ]; then
-				remove_tree "$pre_path"
+				remove_tree "$pre_path" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			else
 				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
-			remove_tree "$pre_path"
+			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
 	replacing)
 		if is_live_verified_snapshot_cached "$pre_snaps" "$pre_id"; then
-			remove_tree "$pre_path"
+			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif has_word "$psl_full_backup_ids" "$pre_id"; then
 			if ! has_line "$psl_full_backup_names" "$pre_name"; then
-				remove_tree "$pre_path"
+				remove_tree "$pre_path" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			fi
 		elif has_line "$psl_uncertain_names" "$pre_name"; then
@@ -1319,7 +1320,7 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			# potentially complete backup rather than downgrading or deleting it.
 			:
 		elif has_word "$psl_kept_backups" "$pre_id"; then
-			remove_tree "$pre_path"
+			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path/old"; then
 			pre_vm_rc=0
@@ -1327,13 +1328,13 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if [ "$pre_vm_rc" -eq 0 ]; then
 				psl_kept_backups="${psl_kept_backups}${pre_id} "
 			elif [ "$pre_vm_rc" -eq 1 ]; then
-				remove_tree "$pre_path"
+				remove_tree "$pre_path" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			else
 				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
-			remove_tree "$pre_path"
+			remove_tree "$pre_path" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
@@ -1359,7 +1360,7 @@ prune_snapshots_locked() { # current-id display-snaps
 	fi
 	while IFS= read -r psl_tmp || [ -n "$psl_tmp" ]; do
 		[ -n "$psl_tmp" ] || continue
-		remove_tree "./$psl_tmp"
+		remove_tree "./$psl_tmp" || return 1
 	done <<-EOF
 		$listed_entries
 	EOF
@@ -1439,7 +1440,7 @@ prune_snapshots_locked() { # current-id display-snaps
 		[ -n "$psl_rec" ] || continue
 		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
 		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
-		prune_recovery_entry "$psl_snaps" "$psl_kind" "$psl_id" "$psl_name"
+		prune_recovery_entry "$psl_snaps" "$psl_kind" "$psl_id" "$psl_name" || return 1
 	done <<-EOF
 		$psl_classified
 	EOF
@@ -1470,7 +1471,7 @@ prune_snapshots_locked() { # current-id display-snaps
 		elif has_line "$psl_uncertain_names" "$psl_name" || [ "$psl_uncertain_slot" -eq 1 ]; then
 			continue
 		else
-			remove_tree "$psl_snaps/$psl_name"
+			remove_tree "$psl_snaps/$psl_name" || return 1
 		fi
 	done <<-EOF
 		$psl_classified
