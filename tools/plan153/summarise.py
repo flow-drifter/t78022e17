@@ -216,7 +216,8 @@ def item3(d):
     # The cold rounds' CPU came from /proc/self/stat ticks; count the medians that read zero.
     cpu = [statistics.median(lay["os_cold_probe"][k]["samples"]) for lay in c["layouts"]
            for k in lay["os_cold_probe"] if k.endswith("_cpu_us_per_probe_by_round")]
-    print(f"- cold-round CPU medians (tick-based) that read zero: {sum(1 for x in cpu if x == 0)} of {len(cpu)}")
+    clock = c.get("cpu_clock", "tick-based")
+    print(f"- cold-round CPU medians ({clock}) that read zero: {sum(1 for x in cpu if x == 0)} of {len(cpu)}")
     print()
 
 
