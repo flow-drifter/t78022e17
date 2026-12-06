@@ -1455,11 +1455,14 @@ fn strays(m: &Message, covered: &[(Name, RecordType)]) -> Vec<(Name, RecordType)
 }
 
 /// What decided a component's verdict, for the verdict's details: the proof errors hickory
-/// logged while judging it, and the response it judged.
+/// logged while judging it, the response it judged, and the signatures it saw (an EDE's
+/// timing is read from them, never from another component's).
 #[derive(Default)]
 struct Diag {
     kinds: Vec<String>,
     message: Option<Message>,
+    /// The signatures it saw: its range of the validation's [`Trace::rrsigs`].
+    sigs: Option<std::ops::Range<usize>>,
 }
 
 /// What hickory returned for a validation.
@@ -1796,6 +1799,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     .map(|mut g| std::mem::take(&mut *g))
                     .unwrap_or_default()
             };
+            let sigs_seen = || trace.lock().map(|t| t.rrsigs.len()).unwrap_or(0);
             let whole = handle.lookup(query.clone(), opts).first_answer().await;
             let fetched = match &logged_msg {
                 Some(_) => None,
@@ -1804,6 +1808,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             let whole_diag = Diag {
                 kinds: kinds(),
                 message: logged_msg.clone().or_else(|| fetched.clone()),
+                sigs: Some(0..sigs_seen()),
             };
             let Some(m) = logged_msg.as_ref().or(fetched.as_ref()) else {
                 return (Looked::Plain(whole), vec![whole_diag]);
@@ -1854,10 +1859,12 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     let mut results = Vec::with_capacity(asked.len());
                     let mut diags = Vec::with_capacity(asked.len());
                     for (q, message) in asked {
+                        let from = sigs_seen();
                         results.push(handle.lookup(q, opts).first_answer().await);
                         diags.push(Diag {
                             kinds: kinds(),
                             message,
+                            sigs: Some(from..sigs_seen()),
                         });
                     }
                     (Looked::Aliased(results), diags)
@@ -1947,24 +1954,27 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 .collect(),
             _ => vec![],
         };
+        // The deciding component's signatures; every one the validation saw when none decided.
+        let seen: &[SigSeen] = match &diag.sigs {
+            Some(r) => t.rrsigs.get(r.clone()).unwrap_or_default(),
+            None => &t.rrsigs,
+        };
         let named = kind.as_deref().and_then(unverified_rrset);
         let mut covering: Vec<&SigSeen> = match &named {
-            Some((n, ty)) => t
-                .rrsigs
+            Some((n, ty)) => seen
                 .iter()
                 .filter(|s| s.covered == *ty && s.owner == *n)
                 .collect(),
             None => vec![],
         };
         if covering.is_empty() {
-            covering = t
-                .rrsigs
+            covering = seen
                 .iter()
                 .filter(|s| bogus.iter().any(|(_, bt)| *bt == s.covered))
                 .collect();
         }
         let windows: Vec<SigWindow> = if covering.is_empty() {
-            t.rrsigs.iter().map(|s| s.window).collect()
+            seen.iter().map(|s| s.window).collect()
         } else {
             covering.iter().map(|s| s.window).collect()
         };
@@ -2006,7 +2016,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         // signature names is DNSKEY Missing (9); only keys without the Zone Key bit, No Zone Key
         // Bit Set (11) (RFC 8914 §4.10, §4.12).
         if v.ede == Some(6)
-            && let Some(sig) = covering.first().copied().or_else(|| t.rrsigs.first())
+            && let Some(sig) = covering.first().copied().or_else(|| seen.first())
             && let Some(keys) = t.dnskeys.get(&sig.signer)
         {
             let same_tag: Vec<bool> = keys

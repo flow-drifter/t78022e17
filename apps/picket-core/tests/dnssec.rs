@@ -1392,6 +1392,64 @@ async fn the_deciding_part_names_the_failure() {
     );
 }
 
+/// Issue #138: an EDE's timing comes from the deciding part's signatures only. `x.wp.test.` is
+/// a wildcard expanded one label below its parent (hickory 0.26.4 can't prove it: Bogus, EDE 6)
+/// to `gone.past.test.`, whose data signatures expired an hour ago. The wildcard decides either
+/// way; the target's expired signatures never turn its EDE into 7.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ede_is_timed_by_the_deciding_parts_signatures() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("x.wp.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let ago = |mins: i64| Timestamp::now() - jiff::SignedDuration::from_mins(mins);
+    let q = |at: Timestamp| s.q("x.wp.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    s.post(vec![a, q(ago(120)), q(ago(1))]).await;
+    s.run().await;
+    let r = s.results("x.wp.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    for (outcome, detail) in &r {
+        assert_eq!(outcome, "bogus", "{r:?}");
+        assert_eq!(detail["ede"], json!(6), "the wildcard's own EDE: {r:?}");
+        assert_ne!(detail["zone"], json!("past.test"), "{r:?}");
+    }
+}
+
+/// Issue #138: a result stored by an earlier validator isn't reused. `alias-unsigned.test.`'s
+/// NXDOMAIN, judged Secure before alias chains were split, is checked again: Insecure, so its
+/// negative cross-check runs. A result stored by this validator is reused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_of_an_earlier_validator_are_checked_again() {
+    let (s, f) = crosscheck_setup(true).await;
+    let wire = s.world.answer(&name("alias-unsigned.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let q = || s.q("alias-unsigned.test", "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({}));
+    let (rid, rat) = (id.clone(), ts(at));
+    s.c.state
+        .db
+        .write(move |c| {
+            c.execute(
+                "INSERT INTO dnssec_results(answer_id, received_at, qname, qtype, at, outcome, detail)
+                 VALUES (?1, ?2, 'alias-unsigned.test', 'A', ?2, 'secure', '{\"kind\":\"answer\"}')",
+                rusqlite::params![rid, rat],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    s.post(vec![a, q()]).await;
+    run_all(&s).await;
+    let r = s.results("alias-unsigned.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, "insecure", "{r:?}");
+    assert_eq!(r[1].1["validator"], json!(2), "{r:?}");
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["alias-unsigned.test"]);
+    // This validator's result is reused.
+    s.post(vec![q()]).await;
+    run_all(&s).await;
+    assert_eq!(s.results("alias-unsigned.test").await.len(), 2);
+}
+
 /// Issue #138 item 76: an answer RRset off the alias chain is judged as a part of its
 /// own, with the wildcard proof hickory asks of any expanded RRset: beside a valid aliased
 /// NXDOMAIN, a wildcard-expanded CNAME RRset with its NSEC proof is Secure; the same RRset
@@ -1561,6 +1619,163 @@ async fn legacy_items_are_cross_checked_only_when_unambiguous() {
     assert_eq!(d["upstream"]["rcode"], json!("NXDOMAIN"), "the record's stored rcode: {d}");
 }
 
+/// Issue #138 item 95: a queue item stored before negative candidates were gathered apart, with
+/// a single negative record, keeps that record as its candidate when another record joins: a
+/// positive one stays out of the cross-check, a SERVFAIL one joins it, each with its own
+/// client, rcode and answering upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_negative_record_keeps_its_check_when_others_join() {
+    let (s, _f) = crosscheck_setup(true).await;
+    let rec = |qname: &str, rcode: &str, device: &str| {
+        let decision = if rcode == "SERVFAIL" { "servfail" } else { "allow" };
+        let answers: &[&str] = if rcode == "NOERROR" { &["192.0.2.2"] } else { &[] };
+        s.q(qname, "A", rcode, decision, None, answers, json!({"truncated": true, "device": device}))
+    };
+    s.post(vec![
+        rec("legacy3.unsigned.test", "NXDOMAIN", "phone"),
+        rec("legacy4.unsigned.test", "NXDOMAIN", "phone"),
+    ])
+    .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "UPDATE dnssec_queue SET context_json = json_remove(context_json, '$.negative', '$.observed',
+                     '$.records[0].rcode', '$.records[0].nodata')",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    s.post(vec![
+        rec("legacy3.unsigned.test", "NOERROR", "laptop"),
+        rec("legacy4.unsigned.test", "SERVFAIL", "tv"),
+    ])
+    .await;
+    s.run().await;
+    for (qname, clients, rcodes) in [
+        ("legacy3.unsigned.test", json!(["phone"]), vec!["NXDOMAIN"]),
+        ("legacy4.unsigned.test", json!(["phone", "tv"]), vec!["NXDOMAIN", "SERVFAIL"]),
+    ] {
+        assert_eq!(s.outcome(qname).await, "insecure");
+        let ctx: String = s
+            .sql(&format!("SELECT context_json FROM crosscheck_queue WHERE qname = '{qname}'"))
+            .await;
+        let ctx: Value = serde_json::from_str(&ctx).unwrap();
+        assert_eq!(ctx["clients"], clients, "{qname}: {ctx}");
+        let seen: Vec<&str> = ctx["observed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["rcode"].as_str().unwrap())
+            .collect();
+        assert_eq!(seen, rcodes, "{qname}: {ctx}");
+    }
+}
+
+/// The world as core's chain resolver, which signals when `name` is asked and waits for the
+/// test before it answers; then answers as the world does.
+struct PauseOnce {
+    world: ZoneResolver,
+    name: hickory_proto::rr::Name,
+    asked: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+#[async_trait::async_trait]
+impl picket_core::dnssec::validator::ChainResolver for PauseOnce {
+    async fn query(
+        &self,
+        qname: &hickory_proto::rr::Name,
+        qtype: RecordType,
+    ) -> Result<Vec<u8>, picket_core::dnssec::validator::ResolveError> {
+        let signal = (*qname == self.name).then(|| self.asked.lock().unwrap().take()).flatten();
+        if let Some(signal) = signal {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if signal.send(tx).is_ok() {
+                rx.await.ok();
+            }
+        }
+        self.world.query(qname, qtype).await
+    }
+}
+
+/// Issue #138: a check that ends after its row was dropped and the row id given to other work
+/// changes nothing: the unrelated row, and a later row for the same check that waits for its own
+/// retry, stay as they are; no result is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_check_never_touches_a_row_that_reused_its_id() {
+    let s = Setup::new(None).await;
+    for (qname, replacement) in [
+        ("www.test", "unrelated"),
+        ("mail.test", "same check, a later row"),
+    ] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.c.state.dnssec.set_resolver(Arc::new(PauseOnce {
+            world: ZoneResolver(s.world.clone()),
+            name: name(&format!("{qname}.")),
+            asked: Mutex::new(Some(tx)),
+        }));
+        s.post(vec![s.q(qname, "A", "NOERROR", "allow", None, &["192.0.2.1"], json!({"truncated": true}))])
+            .await;
+        picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+        let st = s.c.state.clone();
+        let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
+        let resume = tokio::time::timeout(Duration::from_secs(60), rx).await.unwrap().unwrap();
+        // While the query is out: the row is dropped and its id given to other work, due later.
+        let later = ts(Timestamp::now() + jiff::SignedDuration::from_mins(30));
+        let first_seen = ts(Timestamp::now() + jiff::SignedDuration::from_secs(1));
+        let (q, unrelated, l, f) = (qname.to_string(), replacement == "unrelated", later.clone(), first_seen.clone());
+        s.c.state
+            .db
+            .write(move |c| {
+                let (id, edge): (i64, String) = c.query_row(
+                    "SELECT id, edge_id FROM dnssec_queue WHERE qname = ?1",
+                    [&q],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                c.execute("DELETE FROM dnssec_queue WHERE id = ?1", [id])?;
+                let qname = if unrelated { "other.test".to_string() } else { q.clone() };
+                c.execute(
+                    "INSERT INTO dnssec_queue(id, answer_id, received_at, wire, qname, qtype, first_seen, attempts, next_at,
+                                              context_json, kind, edge_id, stamped)
+                     VALUES (?1, NULL, NULL, NULL, ?2, 'A', ?3, 2, ?4, '{\"n\":1}', 'fallback', ?5, 1)",
+                    rusqlite::params![id, qname, f, l, edge],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        checking.await.unwrap();
+        assert!(s.results(qname).await.is_empty(), "{replacement}: no result");
+        let (n, attempts, next_at, ctx): (i64, i64, String, String) = s
+            .c
+            .state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT count(*), max(attempts), max(next_at), max(context_json) FROM dnssec_queue",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!((n, attempts, next_at.as_str(), ctx.as_str()), (1, 2, later.as_str(), "{\"n\":1}"), "{replacement}");
+        s.c.state
+            .db
+            .write(|c| {
+                c.execute("DELETE FROM dnssec_queue", [])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.metric("dnssec_fallback", &[]).await, 0.0, "no count for a check that changed nothing");
+}
+
 /// Issue #138 item 96: both spellings of the root share one fallback check and its result,
 /// including a result stored with `.` before the spellings were joined.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1576,13 +1791,13 @@ async fn both_spellings_of_the_root_share_one_check() {
     s.run().await;
     assert_eq!(s.results("").await.len(), 1, "the result is reused");
     assert_eq!(s.world.asked(".", "SOA"), 1);
-    // A result stored under `.` is reused for `""`.
+    // A result this validator stored under `.` is reused for `""`.
     s.c.state
         .db
         .write(|c| {
             c.execute(
                 "INSERT INTO dnssec_results(answer_id, received_at, qname, qtype, at, outcome, detail)
-                 VALUES (NULL, NULL, '.', 'NS', ?1, 'secure', '{}')",
+                 VALUES (NULL, NULL, '.', 'NS', ?1, 'secure', '{\"validator\":2}')",
                 [picket_api::time::format_micros(&Timestamp::now())],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -1729,6 +1944,145 @@ async fn the_negative_check_reports_each_negative_record_as_answered() {
         0,
         "the positive record's group isn't checked"
     );
+}
+
+/// A cross-check resolver that signals when the root is asked and waits for the test before it
+/// answers as `inner` does.
+struct PauseRoot {
+    inner: Arc<FakeResolver>,
+    asked: Mutex<Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+#[async_trait::async_trait]
+impl DnsServerClient for PauseRoot {
+    async fn query(&self, s: &DnsServer, query: &[u8], t: Duration) -> Result<Vec<u8>, DnsClientError> {
+        let root = Message::from_vec(query).is_ok_and(|q| q.queries[0].name().is_root());
+        let signal = root.then(|| self.asked.lock().unwrap().take()).flatten();
+        if let Some(signal) = signal {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if signal.send(tx).is_ok() {
+                rx.await.ok();
+            }
+        }
+        self.inner.query(s, query, t).await
+    }
+}
+
+/// Issue #138 item 96: the cross-check's items for the root, stored under both spellings, are
+/// one check with one query, before dispatch (two stored items) and during it (a `.` item that
+/// appears while the root is asked merges into the item being asked), with every record and the
+/// most attempts kept, and one `crosscheck_seen` row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cross_checks_root_items_are_one_check() {
+    use picket_core::dnssec::crosscheck;
+    let (s, f) = crosscheck_setup(true).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    s.c.state.dnssec.group.set_client(Arc::new(PauseRoot {
+        inner: f.clone(),
+        asked: Mutex::new(Some(tx)),
+    }));
+    let edge = s.edge.id.clone();
+    let rec = move |seq: i64, client: &str| picket_core::dnssec::queue::RecRef {
+        edge: edge.clone(),
+        boot: BOOT.into(),
+        seq,
+        client: client.into(),
+        group: Some("cloudflare".into()),
+        answered: Some(picket_core::config::shared::Identity::logged(
+            "cf-dot-1",
+            "1.1.1.1".parse().unwrap(),
+            Some("one.one.one.one"),
+            Some("cloudflare"),
+        )),
+        rcode: Some("NXDOMAIN".into()),
+        ..Default::default()
+    };
+    let admit = |qname: &'static str, r: picket_core::dnssec::queue::RecRef| {
+        s.c.state.db.write(move |c| {
+            let tx = c.transaction()?;
+            let mut sizes = crosscheck::Sizes::load(&tx)?;
+            let now = picket_api::time::format_micros(&Timestamp::now());
+            let flag = crosscheck::Flag {
+                check: crosscheck::Check::Negative,
+                qname,
+                qtype: "NS",
+                rcode: "NXDOMAIN",
+                addrs: vec![],
+                rec: r,
+                carried: None,
+            };
+            crosscheck::admit_in(&tx, &flag, &now, Some(""), &mut sizes)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    // As stored before: the root's item under `.`, and another under `""` with another client
+    // and attempts of its own.
+    admit("", rec(1, "c1")).await.unwrap();
+    let stamp = ts(Timestamp::now() - jiff::SignedDuration::from_secs(1));
+    s.c.state
+        .db
+        .write(move |c| {
+            c.execute("UPDATE crosscheck_queue SET qname = '.', stamped = 1, next_at = ?1", [&stamp])?;
+            c.execute("UPDATE crosscheck_seen SET qname = '.'", [])?;
+            c.execute(
+                "INSERT INTO crosscheck_seen(qname, qtype, at) VALUES ('', 'NS', '2000-01-01T00:00:00.000000Z')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
+                 SELECT '', qtype, \"check\", first_seen, 1, next_at,
+                        json_set(context_json, '$.clients', json('[\"c2\"]'), '$.records[0].client', 'c2', '$.records[0].seq', 2),
+                        edge_id, 1
+                 FROM crosscheck_queue WHERE qname = '.'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let st = s.c.state.clone();
+    let checking = tokio::spawn(async move { crosscheck::drain(&st).await.unwrap() });
+    let resume = tokio::time::timeout(Duration::from_secs(60), rx).await.unwrap().unwrap();
+    // While the root is asked: one item, both clients; then a `.` item appears and is admitted.
+    let clients = |ctx: &Value| {
+        let mut v: Vec<String> = ctx["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let ctx: String = s.sql("SELECT context_json FROM crosscheck_queue WHERE qname = ''").await;
+    let ctx: Value = serde_json::from_str(&ctx).unwrap();
+    assert_eq!(clients(&ctx), ["c1", "c2"], "{ctx}");
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 1);
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
+                 SELECT '.', qtype, \"check\", first_seen, 0, next_at,
+                        json_set(context_json, '$.clients', json('[\"c3\"]'), '$.records', json('[]')), edge_id, 1
+                 FROM crosscheck_queue WHERE qname = ''",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    admit(".", rec(4, "c4")).await.unwrap();
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 1);
+    let ctx: String = s.sql("SELECT context_json FROM crosscheck_queue WHERE qname = ''").await;
+    let ctx: Value = serde_json::from_str(&ctx).unwrap();
+    assert_eq!(clients(&ctx), ["c1", "c2", "c3", "c4"], "{ctx}");
+    resume.send(()).unwrap();
+    checking.await.unwrap();
+    assert_eq!(f.asked.lock().unwrap().as_slice(), [""], "one query for the root");
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 0);
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_seen WHERE qname IN ('', '.')").await, 1);
 }
 
 /// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge

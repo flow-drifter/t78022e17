@@ -225,6 +225,35 @@ impl Context {
         }
     }
 
+    /// Takes in everything another item for the same check gathered (issue #138: the root's
+    /// items stored under both spellings), within the same bounds.
+    fn absorb(&mut self, other: &Context) {
+        for r in &other.records {
+            self.join(r);
+        }
+        for e in &other.edges {
+            push(&mut self.edges, e);
+        }
+        for c in &other.clients {
+            push(&mut self.clients, c);
+        }
+        for g in &other.groups {
+            push(&mut self.groups, g);
+        }
+        self.answered.absorb(&other.answered);
+        for o in &other.observed {
+            if self.observed.len() < super::queue::MAX_NAMED && !self.observed.contains(o) {
+                self.observed.push(o.clone());
+            }
+        }
+        if self.rcode.is_empty() {
+            self.rcode = other.rcode.clone();
+        }
+        if self.addrs.is_empty() {
+            self.addrs = other.addrs.clone();
+        }
+    }
+
     /// Takes in what a DNSSEC item gathered beyond its example records: its edges, clients,
     /// groups and who answered.
     fn carry(&mut self, d: &DnssecContext) {
@@ -304,6 +333,9 @@ pub fn admit_in(
 ) -> rusqlite::Result<Admitted> {
     // Both spellings of the root share one check (issue #138), rows stored with `.` included.
     let qname = super::queue::work_name(f.qname);
+    if qname.is_empty() {
+        coalesce_roots_in(tx)?;
+    }
     let other = super::queue::stored_spelling(qname);
     let queued: Option<(String, Option<String>)> = tx
         .query_row(
@@ -370,6 +402,95 @@ pub fn admit_in(
         )?;
     }
     Ok(Admitted::Queued)
+}
+
+/// Merges the root's items stored under both spellings (issue #138: rows from before they shared
+/// one key), one per type, into one keyed as the root is now spelled: every record and who
+/// answered, the most attempts, the earliest due and first seen, unstamped if either was; and
+/// the root's `crosscheck_seen` rows into one, at the later time. One check, one query.
+pub fn coalesce_roots_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    type Row = (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        Option<String>,
+        String,
+        bool,
+    );
+    let rows: Vec<Row> = {
+        let mut st = tx.prepare(
+            "SELECT qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped
+             FROM crosscheck_queue WHERE qname IN ('', '.') ORDER BY qtype, qname",
+        )?;
+        st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut n = 0;
+    let qtypes: Vec<String> = {
+        let mut q: Vec<String> = rows.iter().map(|r| r.1.clone()).collect();
+        q.dedup();
+        q
+    };
+    for qtype in qtypes {
+        let mine: Vec<&Row> = rows.iter().filter(|r| r.1 == qtype).collect();
+        // Sorted by qname: the row already keyed `""`, if any, comes first and leads.
+        let Some(first) = mine.first() else { continue };
+        if mine.len() == 1 && first.0.is_empty() {
+            continue;
+        }
+        let mut c = Context::parse(first.6.as_deref());
+        let (mut first_seen, mut attempts, mut next_at, mut stamped) =
+            (first.3.clone(), first.4, first.5.clone(), first.8);
+        for r in mine.iter().skip(1) {
+            c.absorb(&Context::parse(r.6.as_deref()));
+            first_seen = first_seen.min(r.3.clone());
+            attempts = attempts.max(r.4);
+            next_at = next_at.min(r.5.clone());
+            stamped &= r.8;
+        }
+        tx.execute(
+            "DELETE FROM crosscheck_queue WHERE qname IN ('', '.') AND qtype = ?1",
+            [&qtype],
+        )?;
+        tx.execute(
+            "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
+             VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                qtype,
+                first.2,
+                first_seen,
+                attempts,
+                next_at,
+                serde_json::to_string(&c).unwrap_or_default(),
+                first.7,
+                stamped
+            ],
+        )?;
+        n += 1;
+    }
+    tx.execute(
+        "INSERT INTO crosscheck_seen(qname, qtype, at) SELECT '', qtype, max(at) FROM crosscheck_seen
+         WHERE qname = '.' GROUP BY qtype
+         ON CONFLICT(qname, qtype) DO UPDATE SET at = max(at, excluded.at)",
+        [],
+    )?;
+    tx.execute("DELETE FROM crosscheck_seen WHERE qname = '.'", [])?;
+    Ok(n)
 }
 
 /// Stamps the items admitted while the wall clock wasn't synchronised with `now`, and records
@@ -593,6 +714,7 @@ pub fn judge(check: Check, asked: &Asked, block_page: &[IpAddr]) -> &'static str
 }
 
 /// One queued item (its context is read again when it is applied: records may have joined).
+#[derive(Clone)]
 struct Item {
     qname: String,
     qtype: String,
@@ -690,6 +812,29 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     let now_s = crate::util::ts(&now);
     let limit = turn_items(cc.max_per_minute);
+    // The root's items under both spellings become one before any is dispatched (issue #138).
+    let roots: bool = state
+        .db
+        .read(|c| {
+            Ok::<_, anyhow::Error>(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM crosscheck_queue WHERE qname = '.')
+                     OR EXISTS(SELECT 1 FROM crosscheck_seen WHERE qname = '.')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    if roots {
+        state
+            .db
+            .write(|c| {
+                let tx = c.transaction()?;
+                coalesce_roots_in(&tx)?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await?;
+    }
     // Only stamped items (README §2 Clocks): one admitted before the wall clock was synchronised
     // waits until [`restamp_in`] gives it its times and its `crosscheck_seen` row, so its check
     // keeps the dedupe window (core.md §8) instead of running, and being forgotten, before.
@@ -796,12 +941,13 @@ async fn check_item(
 /// The item's gathered context as queued now (empty when it is no longer queued).
 async fn queued_context(st: &SharedState, it: &Item) -> anyhow::Result<Context> {
     let (q, t) = (it.qname.clone(), it.qtype.clone());
+    let other = super::queue::stored_spelling(super::queue::work_name(&q)).to_string();
     st.db
         .read(move |c| {
             Ok::<_, anyhow::Error>(
                 c.query_row(
-                    "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-                    params![q, t],
+                    "SELECT context_json FROM crosscheck_queue WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2",
+                    params![q, t, other],
                     |r| r.get::<_, Option<String>>(0),
                 )
                 .optional()?
@@ -863,6 +1009,21 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
             for (it, asked, by) in &results {
+                // The row as stored now: the root's item may have been re-keyed from `.` to `""`
+                // while it was asked (issue #138). An item no longer queued stores nothing.
+                let other = super::queue::stored_spelling(super::queue::work_name(&it.qname));
+                let Some(stored) = tx
+                    .query_row(
+                        "SELECT qname FROM crosscheck_queue WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2
+                         ORDER BY qname LIMIT 1",
+                        params![it.qname, it.qtype, other],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                else {
+                    continue;
+                };
+                let it = &Item { qname: stored, ..it.clone() };
                 if let Asked::Retry(..) = asked
                     && let Ok(attempt) = crate::queues::RetryBudget(MAX_ATTEMPTS).after_failure(it.attempts)
                 {

@@ -735,6 +735,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     restamp(state).await?;
     drop_old(state).await?;
+    coalesce_roots(state).await?;
     if !settings.dnssec.audit.enabled || state.scheduler.light.is_full() {
         return Ok(0);
     }
@@ -978,16 +979,16 @@ fn apply_one(
     v: &Verdict,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
-    // Items stored under both spellings of the root are one check: merged into this one before
-    // its verdict applies ([`queue::coalesce_root_in`]).
-    if it.answer_id.is_none() && queue::work_name(&it.qname).is_empty() {
-        queue::coalesce_root_in(tx, it.id, &it.qtype)?;
-    }
-    // The item as it stands now: a fallback record that joined while it was checked makes a
-    // SERVFAIL item a fallback item, which is retried ([`queue::kind_in`]).
+    // The item as it stands now, if its row is still this item (issue #138): an item dropped
+    // meanwhile, or whose row id now holds other work, changes nothing (no result, count,
+    // retry or rename). A fallback record that joined while it was checked makes a SERVFAIL
+    // item a fallback item, which is retried ([`queue::current_kind_in`]).
+    let Some(kind) = queue::current_kind_in(tx, it)? else {
+        return Ok(());
+    };
     let current;
-    let it = match queue::kind_in(tx, it.id)? {
-        Some(kind) if kind != it.kind || it.qname == "." => {
+    let it = match kind {
+        kind if kind != it.kind || it.qname == "." => {
             current = Item {
                 kind,
                 qname: queue::work_name(&it.qname).to_string(),
@@ -1060,6 +1061,7 @@ fn store_result(
     let detail = |ctx: &Context| {
         json!({
             "kind": it.kind.as_str(),
+            "validator": queue::VALIDATOR,
             "ede": v.ede,
             "proof": v.proof.as_deref().or(v.failed.as_deref()),
             "zone": v.zone,
@@ -1074,7 +1076,7 @@ fn store_result(
             "groups": ctx.groups,
         })
     };
-    let Some(ctx) = queue::finish_in(tx, it, outcome, detail, &cx.now_s)? else {
+    let Some(mut ctx) = queue::finish_in(tx, it, outcome, detail, &cx.now_s)? else {
         return Ok(());
     };
     *acc.stored.entry(outcome.as_str().to_string()).or_insert(0) += 1;
@@ -1451,6 +1453,35 @@ fn add_chain_evidence_in(
 
 /// Drops items older than the retention window (core.md §8), counting their records `dropped`
 /// (the counts commit with the drop, README §2 Restarts).
+/// Merges the root's items stored under both spellings before any is dispatched
+/// ([`queue::coalesce_roots_in`]), so two of them never run as two checks.
+async fn coalesce_roots(state: &SharedState) -> anyhow::Result<()> {
+    // Read first: the writer is taken only when there is something to merge.
+    let any: bool = state
+        .db
+        .read(|c| {
+            Ok::<_, anyhow::Error>(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dnssec_queue WHERE answer_id IS NULL AND qname IN ('', '.')
+                 GROUP BY qtype HAVING count(*) > 1 OR max(qname) = '.')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await?;
+    if !any {
+        return Ok(());
+    }
+    state
+        .db
+        .write(|c| {
+            let tx = c.transaction()?;
+            queue::coalesce_roots_in(&tx)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+}
+
 async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
     let window = state.settings().retention.query_logs.as_duration();
     let now = state.clock.now();

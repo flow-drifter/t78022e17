@@ -63,6 +63,11 @@ impl Kind {
     }
 }
 
+/// The validator whose results a record may take as its own (`detail.validator`): a result stored
+/// by an earlier one (before issue #138's alias chains and root names, say) is checked again, not
+/// reused.
+pub const VALIDATOR: i64 = 2;
+
 /// The name a check is keyed on (issue #138): the root as log text spells it (`""`), whichever
 /// spelling a record used, so both share one check, one result and one cross-check.
 pub fn work_name(qname: &str) -> &str {
@@ -342,21 +347,35 @@ impl Context {
         }
     }
 
-    /// The negative cross-check candidates among the records ([`Context::negative`]). A context
-    /// stored before they were gathered apart has none: its single record stands for itself
-    /// when that record was a candidate; with several records which were candidates can't be
-    /// told, and none is cross-checked.
-    pub fn negative_candidates(&self, qtype: &str) -> Option<&Context> {
-        match &self.negative {
-            Some(n) => Some(n),
-            None if self.n == 1
-                && self.observed.is_empty()
-                && negative_candidate(&self.rcode, qtype, self.nodata) =>
-            {
-                Some(self)
-            }
-            None => None,
+    /// Gives a context stored before negative candidates were gathered apart its candidates
+    /// (issue #138), when they can be told: a single record that was a candidate stands for
+    /// itself, with its rcode, NODATA, group and answering upstream as an observation. With
+    /// several records which were candidates can't be told, and none is made one. Called before
+    /// anything joins or merges, so a later record can't make a single one ambiguous.
+    pub fn materialize_legacy(&mut self, qtype: &str) {
+        if self.negative.is_some()
+            || self.n != 1
+            || !self.observed.is_empty()
+            || !negative_candidate(&self.rcode, qtype, self.nodata)
+        {
+            return;
         }
+        let mut neg = self.clone();
+        for r in &mut neg.records {
+            r.rcode.get_or_insert_with(|| self.rcode.clone());
+            r.nodata = self.nodata;
+        }
+        if let Some(r) = neg.records.first() {
+            Observed::add(&mut neg.observed, r);
+        }
+        self.negative = Some(Box::new(neg));
+    }
+
+    /// The negative cross-check candidates among the records ([`Context::negative`], a stored
+    /// context's included: [`Context::materialize_legacy`]).
+    pub fn negative_candidates(&mut self, qtype: &str) -> Option<&Context> {
+        self.materialize_legacy(qtype);
+        self.negative.as_deref()
     }
 
     pub fn parse(s: Option<&str>) -> Self {
@@ -471,8 +490,9 @@ pub fn admit_in(
         Kind::Answer => {
             let known: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT id, outcome FROM dnssec_results WHERE answer_id = ?1 AND received_at = ?2 ORDER BY id DESC LIMIT 1",
-                    params![a.answer_id, a.received_at],
+                    "SELECT id, outcome FROM dnssec_results WHERE answer_id = ?1 AND received_at = ?2
+                     AND json_extract(detail, '$.validator') = ?3 ORDER BY id DESC LIMIT 1",
+                    params![a.answer_id, a.received_at, VALIDATOR],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -502,8 +522,8 @@ pub fn admit_in(
                 let known: Option<(i64, String)> = tx
                     .query_row(
                         "SELECT id, outcome FROM dnssec_results WHERE answer_id IS NULL AND (qname = ?1 OR qname = ?4) AND qtype = ?2
-                         AND at >= ?3 ORDER BY at DESC LIMIT 1",
-                        params![qname, a.qtype, dedupe_from, stored_spelling(qname)],
+                         AND at >= ?3 AND json_extract(detail, '$.validator') = ?5 ORDER BY at DESC LIMIT 1",
+                        params![qname, a.qtype, dedupe_from, stored_spelling(qname), VALIDATOR],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -521,9 +541,10 @@ pub fn admit_in(
     };
     if let Some((id, ctx, kind)) = queued {
         let mut c = Context::parse(ctx.as_deref());
+        c.materialize_legacy(a.qtype);
         c.admit(a);
         // A fallback record keeps its retries when it joins a SERVFAIL item (never retried): the
-        // item becomes a fallback item, read again when its check ends ([`kind_in`]).
+        // item becomes a fallback item, read again when its check ends ([`current_kind_in`]).
         let kind = match (Kind::parse(&kind), a.kind) {
             (Kind::Servfail, Kind::Fallback) => Kind::Fallback,
             (k, _) => k,
@@ -610,6 +631,17 @@ pub fn take_old_in(tx: &Transaction<'_>, cutoff: &str, limit: usize) -> rusqlite
 /// #138: rows stored under both spellings before they shared one key), with all they gathered,
 /// and keys it as the root is now spelled ([`work_name`]). Returns whether anything changed.
 pub fn coalesce_root_in(tx: &Transaction<'_>, id: i64, qtype: &str) -> rusqlite::Result<bool> {
+    let Some((qname, ctx, kind)): Option<(String, Option<String>, String)> = tx
+        .query_row(
+            "SELECT qname, context_json, kind FROM dnssec_queue
+             WHERE id = ?1 AND answer_id IS NULL AND qname IN ('', '.') AND qtype = ?2",
+            params![id, qtype],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
     let others: Vec<(i64, Option<String>, String)> = {
         let mut st = tx.prepare(
             "SELECT id, context_json, kind FROM dnssec_queue
@@ -618,23 +650,16 @@ pub fn coalesce_root_in(tx: &Transaction<'_>, id: i64, qtype: &str) -> rusqlite:
         st.query_map(params![qtype, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let Some((qname, ctx, kind)): Option<(String, Option<String>, String)> = tx
-        .query_row(
-            "SELECT qname, context_json, kind FROM dnssec_queue WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-    else {
-        return Ok(false);
-    };
     if others.is_empty() && qname.is_empty() {
         return Ok(false);
     }
     let mut c = Context::parse(ctx.as_deref());
+    c.materialize_legacy(qtype);
     let mut kind = Kind::parse(&kind);
     for (other, octx, okind) in &others {
-        c.absorb(&Context::parse(octx.as_deref()));
+        let mut o = Context::parse(octx.as_deref());
+        o.materialize_legacy(qtype);
+        c.absorb(&o);
         // A fallback record anywhere keeps the merged item's retries.
         if Kind::parse(okind) == Kind::Fallback {
             kind = Kind::Fallback;
@@ -648,15 +673,50 @@ pub fn coalesce_root_in(tx: &Transaction<'_>, id: i64, qtype: &str) -> rusqlite:
     Ok(true)
 }
 
-/// Re-reads an item's kind (a fallback record that joined while it was checked makes a SERVFAIL
-/// item a fallback item); `None` when the item is no longer queued.
-pub fn kind_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Kind>> {
+/// The kind of the queued row that is still item `it` (issue #138): the same row id, first seen
+/// at the same time, for the same check (its answer and receive time, or its name in either
+/// spelling of the root and type). `None` when the row is gone or its id now holds other work
+/// (an id SQLite gave again after the row was dropped): then the item's verdict changes nothing.
+/// A SERVFAIL item a fallback record joined is a fallback item now.
+pub fn current_kind_in(tx: &Transaction<'_>, it: &Item) -> rusqlite::Result<Option<Kind>> {
+    let name = work_name(&it.qname);
     Ok(tx
-        .query_row("SELECT kind FROM dnssec_queue WHERE id = ?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT kind FROM dnssec_queue WHERE id = ?1 AND first_seen = ?2 AND qtype = ?3
+             AND ((?4 IS NULL AND answer_id IS NULL AND qname IN (?5, ?6))
+                  OR (answer_id = ?4 AND received_at IS ?7))",
+            params![
+                it.id,
+                it.first_seen,
+                it.qtype,
+                it.answer_id,
+                name,
+                stored_spelling(name),
+                it.received_at
+            ],
+            |r| r.get::<_, String>(0),
+        )
         .optional()?
         .map(|k| Kind::parse(&k)))
+}
+
+/// Merges the root's queued fallback and SERVFAIL items stored under both spellings, one per
+/// type ([`coalesce_root_in`]), before items are dispatched: one check, never two at once.
+/// Returns how many types were merged or re-keyed.
+pub fn coalesce_roots_in(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    let firsts: Vec<(String, i64)> = {
+        let mut st = tx.prepare(
+            "SELECT qtype, min(id) FROM dnssec_queue WHERE answer_id IS NULL AND qname IN ('', '.')
+             GROUP BY qtype HAVING count(*) > 1 OR max(qname) = '.'",
+        )?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut n = 0;
+    for (qtype, id) in firsts {
+        n += usize::from(coalesce_root_in(tx, id, &qtype)?);
+    }
+    Ok(n)
 }
 
 /// Re-reads an item's context (records may have joined while it was checked).
@@ -742,6 +802,112 @@ mod tests {
 
     fn ident(upstream: &str, ip: &str, operator: &str) -> Identity {
         Identity::logged(upstream, ip.parse().unwrap(), None, Some(operator))
+    }
+
+    /// A context as stored before negative candidates were gathered apart: `records` records,
+    /// the first record's rcode, no per-record rcode.
+    fn legacy(rcode: &str, clients: &[&str]) -> Context {
+        let mut c = Context {
+            rcode: rcode.into(),
+            ..Context::default()
+        };
+        for (i, client) in clients.iter().enumerate() {
+            let r = RecRef {
+                client: (*client).into(),
+                answered: Some(ident(&format!("u{i}"), "10.0.0.1", "lan")),
+                ..rec("e1", i64::try_from(i).unwrap())
+            };
+            c.join(&r, 0);
+        }
+        c
+    }
+
+    /// Issue #138: a stored single negative record becomes its context's candidate, with its
+    /// rcode, group and answering upstream; several records, or a positive one, give none.
+    #[test]
+    fn legacy_contexts_give_candidates_only_when_unambiguous() {
+        let mut one = legacy("NXDOMAIN", &["c1"]);
+        let neg = one.negative_candidates("A").unwrap();
+        assert_eq!(neg.clients, ["c1"]);
+        assert_eq!(neg.records[0].rcode.as_deref(), Some("NXDOMAIN"));
+        assert_eq!(
+            neg.observed,
+            [Observed {
+                group: Some("cloudflare".into()),
+                upstream: Some("u0".into()),
+                rcode: "NXDOMAIN".into(),
+                nodata: false,
+            }]
+        );
+        assert!(
+            legacy("NXDOMAIN", &["c1", "c2"])
+                .negative_candidates("A")
+                .is_none()
+        );
+        assert!(legacy("NOERROR", &["c1"]).negative_candidates("A").is_none());
+    }
+
+    /// Issue #138: two root items stored under both spellings, each a single legacy record, merge
+    /// with the negative one's candidacy kept apart from the positive one.
+    #[test]
+    fn merged_legacy_roots_keep_the_negative_record_apart() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TABLE dnssec_queue (id INTEGER PRIMARY KEY, answer_id TEXT, qname TEXT,
+                                        qtype TEXT, context_json TEXT, kind TEXT);",
+        )
+        .unwrap();
+        for (id, qname, ctx) in [
+            (1, "", legacy("NXDOMAIN", &["c1"])),
+            (2, ".", legacy("NOERROR", &["c2"])),
+        ] {
+            tx.execute(
+                "INSERT INTO dnssec_queue VALUES (?1, NULL, ?2, 'A', ?3, 'fallback')",
+                params![id, qname, ctx.json()],
+            )
+            .unwrap();
+        }
+        assert_eq!(coalesce_roots_in(&tx).unwrap(), 1);
+        let (n, qname, ctx): (i64, String, String) = tx
+            .query_row(
+                "SELECT count(*), max(qname), max(context_json) FROM dnssec_queue",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((n, qname.as_str()), (1, ""));
+        let c = Context::parse(Some(&ctx));
+        assert_eq!(c.clients, ["c1", "c2"]);
+        assert_eq!(c.n, 2);
+        let neg = c.negative.as_deref().unwrap();
+        assert_eq!(
+            (neg.clients.as_slice(), neg.n),
+            (["c1".to_string()].as_slice(), 1)
+        );
+        assert_eq!(neg.observed.len(), 1);
+    }
+
+    #[test]
+    fn root_coalescing_requires_the_current_row_to_match() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(
+            "CREATE TABLE dnssec_queue (id INTEGER PRIMARY KEY, answer_id TEXT, qname TEXT,
+                                        qtype TEXT, context_json TEXT, kind TEXT);
+             INSERT INTO dnssec_queue VALUES
+                 (1,NULL,'','A',NULL,'fallback'), (2,NULL,'ordinary.test','A',NULL,'fallback'),
+                 (3,NULL,'.','AAAA',NULL,'fallback'), (4,'wire','.','A',NULL,'answer');",
+        )
+        .unwrap();
+        for id in [2, 3, 4] {
+            assert!(!coalesce_root_in(&tx, id, "A").unwrap());
+        }
+        assert_eq!(
+            tx.query_row("SELECT COUNT(*) FROM dnssec_queue", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
     }
 
     #[test]
