@@ -940,14 +940,13 @@ impl PublicationObserver for WitnessObserver {
         let heap = GLOBAL.take_batch_and_reset();
         let rss_snap = self.rss.take_batch_and_reset();
 
-        let ran = edge.bundles.executed().ran;
         let pub_index = ran_len - 1;
-        let step_names = ran.get(pub_index).cloned().unwrap_or_default();
         let total_accounted = edge.bundles.accounted(edge).0;
 
         let batch_start_heap = cap.next_batch_start_heap;
         let batch_start_rss = cap.next_batch_start_rss_kib;
         if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
+            let step_names = edge.bundles.executed().ran.into_iter().nth(pub_index).unwrap_or_default();
             let trans = match b.versions() {
                 BundleVersion::Parts(p) => p.transition.len(),
                 BundleVersion::Plain(_) => 0,
@@ -996,10 +995,10 @@ impl PublicationObserver for WitnessObserver {
             cap.capturing = false;
             self.active.store(false, Ordering::Release);
         } else {
-            // Re-seed the next batch after observer bookkeeping so its small allocations stay out
-            // of the next batch's metrics.
-            cap.next_batch_start_heap = GLOBAL.reset_batch();
+            // Sampling RSS and dropping temporary observation data can change the allocator counters.
+            drop(rss_snap);
             cap.next_batch_start_rss_kib = self.rss.reset_batch();
+            cap.next_batch_start_heap = GLOBAL.reset_batch();
         }
         drop(cap);
         self.notify.notify_waiters();
