@@ -18,7 +18,10 @@
 //!   judged) is `409 not_waiting`.
 //! - **Discard** (`POST …/discard`) ends the wait: a held update becomes rejected (gate
 //!   `discarded`), a rejected one is marked so a gate change no longer judges it again; the
-//!   feed keeps what it had and its `feed_held` alert is resolved.
+//!   feed keeps what it had and its `feed_held` alert is resolved. It takes the feed for the
+//!   write, so while a run of the feed is in progress or queued it is `409 busy`; a retried
+//!   discard answers the row its first one saved, even then (a read: it neither waits for nor
+//!   takes the feed).
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
@@ -396,11 +399,26 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
     })
 }
 
+/// The feed's run `run` when a discard already ended its wait: what a retried discard answers.
+/// A read, so a run of the feed in progress doesn't hold it up.
+async fn discarded(s: &SharedState, feed: &str, run: i64) -> ApiResult<Option<RunRow>> {
+    let f = feed.to_string();
+    let row =
+        s.db.read(move |c| Ok::<_, anyhow::Error>(store::run_by_id(c, run)?.filter(|r| r.feed_id == f)))
+            .await?;
+    Ok(row.filter(|r| r.resolution.as_ref().is_some_and(|r| r.how == "discarded")))
+}
+
 /// `POST /feeds/{id}/runs/{run}/discard`: the run's row as it is now.
 pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow> {
     // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
     // update while it is discarded.
     if !s.feeds.try_take(feed) {
+        // A retried discard writes nothing: it answers the row its first one saved even while a
+        // run holds the feed (#115), as it does below when the feed is free.
+        if let Some(row) = discarded(s, feed, run).await? {
+            return Ok(row);
+        }
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "busy",

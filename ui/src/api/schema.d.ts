@@ -1493,7 +1493,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Discard the held or rejected update (#126): the feed keeps what it has, a gate change no longer judges it again, and feed_held is resolved; answers the run's row. 409 busy while a run of the feed is in progress, superseded when it is not the newest download, not_waiting for a run that does not wait */
+        /** Discard the held or rejected update (#126): the feed keeps what it has, a gate change no longer judges it again, and feed_held is resolved; answers the run's row, also to a retried discard (even while a run of the feed is in progress). 409 busy while a run of the feed is in progress, superseded when it is not the newest download, not_waiting for a run that does not wait */
         post: operations["discardFeedRun"];
         delete?: never;
         options?: never;
@@ -14298,7 +14298,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description busy, superseded or not_waiting */
+            /** @description busy (never for a retried discard), superseded or not_waiting */
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -474,8 +474,12 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!(row["resolution"]["how"], "discarded");
     assert!(get_json(&c, "/feeds/rj/status").await["pending_update"].is_null());
     assert_eq!(alert_state(&c, "feed_held:rj").await.as_deref(), Some("resolved"));
-    let (st, _) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
-    assert_eq!(st, StatusCode::OK);
+    let (st, again) = post(&c, &format!("/feeds/rj/runs/{id}/discard"), Value::Null).await;
+    assert_eq!(
+        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, None, Some("discarded")),
+        "a retried discard: {again}"
+    );
     // A discarded update waits for nothing: accepting it is `409 not_waiting`, never "a gate
     // judged the content".
     let (st, e) = post(&c, &path, json!({"blob": held["blob"]})).await;
@@ -490,6 +494,91 @@ async fn an_accept_another_gate_rejects_and_a_discard() {
     assert_eq!((st, row["gate"].as_str()), (StatusCode::OK, Some("discarded")), "{row}");
     let (st, e) = post(&c, &format!("/feeds/rj/runs/{id}/accept"), json!({"blob": held["blob"]})).await;
     assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")), "{e}");
+}
+
+/// #115: a retried discard answers the row its first discard saved even while a run holds the
+/// feed (here a check of its provider, held at its download), where it was `409 busy`. A first
+/// discard still waits for the run: `409 busy`, the update still held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retried_discard_answers_while_a_run_holds_the_feed() {
+    let body = Arc::new(Mutex::new(names("a", 200)));
+    let hold = Arc::new(Mutex::new(None::<tokio_util::sync::CancellationToken>));
+    let (b, h) = (body.clone(), hold.clone());
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        let text = b.lock().unwrap().clone();
+        match h.lock().unwrap().clone() {
+            Some(release) => Reply {
+                body: ReplyBody::Gated {
+                    chunk: text.into(),
+                    release,
+                },
+                ..Reply::ok("")
+            },
+            None => Reply::ok(text),
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    create_feed(
+        &c,
+        json!({"id": "rd", "name": "Rd", "provider": "http", "provider_config": {"url": format!("https://{HOST}/rd.txt")},
+               "format": "plain", "update_gates": {"max_change_ratio": 0.1, "min_change_allowance": 5, "reject_drop_ratio": null}}),
+    )
+    .await;
+    wait_until("the first run", || async {
+        runs(&c, "rd").await >= 1 && !c.state.feeds.is_busy("rd")
+    })
+    .await;
+    // 200 → 1 with the drop gate off: held by the change limit.
+    *body.lock().unwrap() = names("a", 1);
+    check_now(&c, "rd").await;
+    let held = newest_run(&c, "rd").await;
+    assert_eq!(held["status"], "held", "{held}");
+    let id = held["id"].as_i64().unwrap();
+    let path = format!("/feeds/rd/runs/{id}/discard");
+    type Hold = Mutex<Option<tokio_util::sync::CancellationToken>>;
+    // A check of the provider holds the feed until its download is released.
+    async fn holding(c: &Core, hold: &Hold) -> tokio_util::sync::CancellationToken {
+        let release = tokio_util::sync::CancellationToken::new();
+        *hold.lock().unwrap() = Some(release.clone());
+        common::feeds::check_provider(c, "rd").await;
+        wait_until("the check to hold the feed", || async { c.state.feeds.is_busy("rd") }).await;
+        release
+    }
+    async fn released(c: &Core, hold: &Hold, release: tokio_util::sync::CancellationToken) {
+        *hold.lock().unwrap() = None;
+        release.cancel();
+        wait_until("the check to end", || async {
+            !c.state.feeds.is_busy("rd") && !c.state.feeds.is_checking("rd")
+        })
+        .await;
+    }
+
+    // A first discard waits for the run in progress.
+    let release = holding(&c, &hold).await;
+    let (st, e) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, e["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("busy")), "{e}");
+    released(&c, &hold, release).await;
+    let run = get_json(&c, &format!("/feeds/rd/runs/{id}")).await["run"].clone();
+    assert_eq!((run["status"].as_str(), &run["resolution"]), (Some("held"), &Value::Null), "{run}");
+
+    let (st, first) = post(&c, &path, Value::Null).await;
+    assert_eq!((st, first["resolution"]["how"].as_str()), (StatusCode::OK, Some("discarded")), "{first}");
+    assert_eq!(alert_state(&c, "feed_held:rd").await.as_deref(), Some("resolved"));
+
+    // Retried while a run holds the feed: the row its first discard saved.
+    let release = holding(&c, &hold).await;
+    let (st, again) = post(&c, &path, Value::Null).await;
+    assert_eq!(
+        (st, again["error"]["code"].as_str(), again["resolution"]["how"].as_str()),
+        (StatusCode::OK, None, Some("discarded")),
+        "a retried discard while the feed is busy: {again}"
+    );
+    for k in ["id", "status", "gate", "resolution"] {
+        assert_eq!(again[k], first[k], "{k}: {again}");
+    }
+    assert!(c.state.feeds.is_busy("rd"), "the run still holds the feed");
+    released(&c, &hold, release).await;
 }
 
 /// #126: a rejected update is not accepted by hand.
