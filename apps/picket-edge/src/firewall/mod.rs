@@ -1146,12 +1146,15 @@ impl FwClient {
                 if stale {
                     confirmed = false;
                     result = OpResult::Failed("address_changed".into());
-                    // Under a dispute only this answer's own expiry goes: a dispute is no proof
-                    // of a move, and the key's other access stays ([`DISPUTED`]).
+                    // Under a dispute nothing already granted goes, this answer's device's earlier
+                    // grant included: a dispute is no proof of a move ([`DISPUTED`]). The kernel
+                    // is only brought back to what the map holds, without this answer.
+                    let disputed = current.is_some_and(|m| is_disputed(&m));
                     if let Some(mac) = current.filter(|m| !is_disputed(m)) {
                         self.reconcile_key(&mut sh, &mut follow, op.key, mac, false, true);
                     } else {
-                        if let Some(e) = sh.get(&op.key).copied()
+                        if !disputed
+                            && let Some(e) = sh.get(&op.key).copied()
                             && e.dns_owner == dns_owner
                         {
                             sh.set_exps(&op.key, 0, None, e.allow_exp, e.allow_owner, now);
@@ -5819,6 +5822,51 @@ mod tests {
         assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
         assert!(!dns_granted(&c, &k, &m), "m's answer is refused");
         assert!(c.holds_allow(&a_text, &k), "a's allow on the key stays");
+    }
+
+    /// A refresh refused under a dispute leaves the device's earlier grant on the key: only
+    /// new access is refused, and the kernel keeps the entry the map holds.
+    #[tokio::test]
+    async fn a_refresh_refused_under_a_dispute_keeps_the_earlier_grant() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let x = k.src.unwrap();
+        // m's grant on the key, while x is m's.
+        c.neighbours.replace(&[(x, m)]);
+        ensure_mac(&c, x, m, k.dst, 600).await;
+        assert!(dns_granted(&c, &k, &m));
+        // x moves to b (the watch's events lost), a lookup sees b, x leaves, and its departure
+        // is pushed out: the last sighting says b, the watch's record m.
+        c.neighbours.replace(&[(x, b)]);
+        assert_eq!(c.owner_mac(&x), Some(b));
+        c.neighbours.replace(&[]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert!(c.owner_mac(&x).is_some_and(|o| is_disputed(&o)));
+        // m refreshes; the entry isn't known to be in the kernel, so it waits for its own ack,
+        // which is refused.
+        c.shadow().unconfirm(&k);
+        let sent = ops_on(&f, &k).len();
+        ensure_mac(&c, x, m, k.dst, 3600).await;
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(dns_granted(&c, &k, &m), "m's earlier grant stays");
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k).len() > sent + 1).await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        assert!(ops_on(&f, &k).last().is_some_and(|(ensure, _)| *ensure));
     }
 
     /// A disputed address is no proof of a move: a stored allow's revoke of moved addresses
