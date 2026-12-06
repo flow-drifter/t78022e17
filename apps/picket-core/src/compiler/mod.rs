@@ -161,34 +161,34 @@ pub struct Pending {
 }
 
 /// What the compiler reaches (#18): its builds, its tiering dry runs and its warnings take this,
-/// not core's state. Assembled at start ([`BuildCx::of`]); what a commit sets off outside the
+/// not core's state. Its fields are the crate's: a context only comes from [`BuildCx::of`], so the
+/// lock it holds is always that of the core whose databases and directory it writes. Assembled at start ([`BuildCx::of`]); what a commit sets off outside the
 /// compiler goes through its [`publication::Publication`], and the edges are read only through
 /// [`publication::Served`].
 #[derive(Clone)]
 pub struct BuildCx {
-    pub db: crate::db::Db,
-    pub compiler: Arc<Compiler>,
+    pub(crate) db: crate::db::Db,
+    pub(crate) compiler: Arc<Compiler>,
     /// The bundles' key sets.
-    pub keys: keyset::Keys,
+    pub(crate) keys: keyset::Keys,
     /// The feed stores builds read.
-    pub entries: crate::entries::Entries,
-    pub config: crate::config::ConfigStore,
-    pub clock: Arc<crate::clock::Clock>,
-    pub alerts: crate::alerts::Alerts,
+    pub(crate) entries: crate::entries::Entries,
+    pub(crate) config: crate::config::ConfigStore,
+    pub(crate) clock: Arc<crate::clock::Clock>,
+    pub(crate) alerts: crate::alerts::Alerts,
     /// Where blob and staging files are.
-    pub data_dir: std::path::PathBuf,
+    pub(crate) data_dir: std::path::PathBuf,
     /// Where builds, dry runs and warning checks run.
-    pub heavy: crate::scheduler::HeavyLane,
+    pub(crate) heavy: crate::scheduler::HeavyLane,
     /// Builds' working sets count toward the free space kept ([`crate::retention`]).
-    pub retention: crate::retention::Retention,
+    pub(crate) retention: crate::retention::Retention,
     /// What edges are served now (overlay budgets).
-    pub served: Arc<dyn publication::Served>,
+    pub(crate) served: Arc<dyn publication::Served>,
     /// The query-log partitions a tiering dry run replays.
-    pub logs: crate::logs::LogStore,
+    pub(crate) logs: crate::logs::LogStore,
     /// The data directory's lock: held while anything that may still write holds the context
-    /// (a build stepped by hand, a failure's write queued behind others). Private, so a context
-    /// only comes from [`BuildCx::of`], with the lock of the core whose databases it writes.
-    lock: Arc<crate::instance::DataDirLock>,
+    /// (a build stepped by hand, a failure's write queued behind others).
+    pub(crate) lock: Arc<crate::instance::DataDirLock>,
 }
 
 impl BuildCx {
