@@ -712,21 +712,105 @@ enter_locked_snapshots_fd9() { # display-snaps
 	return 0
 }
 
-# Atomically updates `./current` inside the pinned original cache root (CWD = FD 7), checking
-# root-to-snapshots coherence before creating the temp symlink and immediately before `mv -T`.
-# Note: POSIX provides no multi-inode transaction across `./snapshots` and `./current`, so an
-# uncoordinated non-locking writer with write access to the root can still race the final rename,
-# but pinning CWD to FD 7 prevents ever writing into an unrelated root if `snapshots/` is moved.
-switch_current_coherent() { # rel-target display-snaps
-	scc_rel="$1"; scc_display="$2"
-	check_root_snapshots_coherent "$scc_display" || return 1
-	scc_tmp_link="./.current.new.$$"
-	ln -sfn -- "$scc_rel" "$scc_tmp_link" || return 1
-	if ! check_root_snapshots_coherent "$scc_display"; then
-		rm -f -- "$scc_tmp_link"
+# Enters the invocation's private staging directory inside locked/pinned FD 9, verifying root
+# coherence, FD 9 dev:ino, non-symlink staging path, and exact staging directory dev:ino.
+# Once entered in a subshell, all downloads, hashing, and manifest writes resolve against `.`
+# and remain pinned to the original staging inode even if `./snapshots` is replaced concurrently.
+enter_staging_dir_pinned() { # display-snaps
+	esdp_display="$1"
+	enter_locked_snapshots_fd9 "$esdp_display" || return 1
+	if [ -z "${staging_name:-}" ] || [ -z "${staging_dir_id:-}" ] ||
+		[ -L "./$staging_name" ] || ! cd -P -- "./$staging_name" 2>/dev/null; then
+		err "staged snapshot disappeared before download: $esdp_display/${staging_name:-}"
 		return 1
 	fi
-	mv -T -- "$scc_tmp_link" "./$CURRENT_LINK"
+	if [ "$(stat_id . || true)" != "$staging_dir_id" ]; then
+		err "staged snapshot changed before download: $esdp_display/$staging_name"
+		return 1
+	fi
+	return 0
+}
+
+# Renames `src` to exact target `dst` via `mv -T` (never nesting inside an existing directory)
+# and verifies the exact destination dev:ino against `src`'s pre-rename dev:ino (`rename_src_id`).
+# When `allow-replace` is 0 (default), refuses if `dst` already exists before moving.
+# Returns 0 on clean move, 1 if the rename committed to `dst` despite non-zero `mv` status,
+# or 2 if `dst` did not receive `src`.
+rename_exact_checked() { # src dst [allow-replace] [quiet]
+	rec_src="$1"; rec_dst="$2"; rec_allow_replace="${3:-0}"; rec_quiet="${4:-0}"
+	rename_src_id=$(stat_id "$rec_src" || true)
+	if [ -z "$rename_src_id" ]; then
+		return 2
+	fi
+	if [ "$rec_allow_replace" -eq 0 ] && { [ -e "$rec_dst" ] || [ -L "$rec_dst" ]; }; then
+		return 2
+	fi
+	if [ "$rec_quiet" -eq 1 ]; then
+		if mv -T -- "$rec_src" "$rec_dst" 2>/dev/null; then
+			return 0
+		fi
+	elif mv -T -- "$rec_src" "$rec_dst"; then
+		return 0
+	fi
+	rec_dst_id=$(stat_id "$rec_dst" || true)
+	if [ "$rec_dst_id" = "$rename_src_id" ]; then
+		return 1
+	fi
+	return 2
+}
+
+# Formats `stage_snaps_id` (`dev:ino`) into a filename-safe tag `dev_ino` so each exclusively
+# locked `snapshots/` inode uses its own root-level `.current.new.<dev>_<ino>` slot. Publishers
+# on the same FD 9 inode are serialized by `flock -x 9` (preventing orphan accumulation), while
+# concurrent publishers after directory replacement use disjoint slots and never unlink each other.
+snaps_id_tag() { # dev:ino
+	printf '%s_%s\n' "${1%%:*}" "${1#*:}"
+}
+
+clear_current_tmp_vars() {
+	current_tmp_link=""
+	current_tmp_link_id=""
+}
+
+# Atomically updates `./current` inside the pinned original cache root (CWD = FD 7), checking
+# root-to-snapshots coherence before creating the per-FD-9 temp symlink and immediately before
+# `mv -T`. Sets `current_switch_committed=1` if `./current` received our exact symlink inode
+# (including when `mv -T` reported a non-zero exit status), or `0` otherwise.
+switch_current_coherent() { # rel-target display-snaps
+	scc_rel="$1"; scc_display="$2"
+	current_switch_committed=0
+	check_root_snapshots_coherent "$scc_display" || return 1
+	scc_tag=$(snaps_id_tag "$stage_snaps_id")
+	scc_tmp_link="./.current.new.$scc_tag"
+	if [ -L "$scc_tmp_link" ]; then
+		rm -f -- "$scc_tmp_link" || return 1
+	elif [ -e "$scc_tmp_link" ]; then
+		err "refusing to overwrite non-symlink $scc_tmp_link"
+		return 1
+	fi
+	ln -s -- "$scc_rel" "$scc_tmp_link" || return 1
+	current_tmp_link="$scc_tmp_link"
+	current_tmp_link_id=$(stat_id "$scc_tmp_link" || true)
+	if [ -z "$current_tmp_link_id" ] || ! check_root_snapshots_coherent "$scc_display"; then
+		remove_owned_symlink "$current_tmp_link" "$current_tmp_link_id"
+		clear_current_tmp_vars
+		return 1
+	fi
+	scc_mv_rc=0
+	rename_exact_checked "$scc_tmp_link" "./$CURRENT_LINK" 1 || scc_mv_rc=$?
+	if [ "$scc_mv_rc" -eq 0 ]; then
+		clear_current_tmp_vars
+		current_switch_committed=1
+		return 0
+	elif [ "$scc_mv_rc" -eq 1 ]; then
+		clear_current_tmp_vars
+		current_switch_committed=1
+		err "could not confirm atomic update of ./$CURRENT_LINK"
+		return 1
+	fi
+	remove_owned_symlink "$current_tmp_link" "$current_tmp_link_id"
+	clear_current_tmp_vars
+	return 1
 }
 
 # Restores directory permissions only (never regular or hard-linked files) before removing a tree.
@@ -748,9 +832,26 @@ discard_pruning_dir() {
 	clear_pruning_dir_vars
 }
 
+# Finalizes an empty protocol-owned `.pruning.XXXXXX` directory containing only its marker.
+# If `rmdir` fails after unlinking `.picket-pruning`, restores the marker so a subsequent retry
+# retains recoverable proof of ownership while caller-created unmarked directories stay untouched.
+remove_empty_pruning_dir() { # pruning-dir
+	repd_dir="$1"
+	if ! list_safe_dir_entries "$repd_dir" '*' || [ "$listed_entries" != "${PRUNING_MARKER_NAME}${nl}" ]; then
+		return 1
+	fi
+	[ -w "$repd_dir" ] || chmod u+rwx -- "$repd_dir" 2>/dev/null || true
+	rm -f -- "$repd_dir/$PRUNING_MARKER_NAME" || return 1
+	if rmdir -- "$repd_dir"; then
+		return 0
+	fi
+	printf '%s\n' "$PRUNING_MARKER_LINE" > "$repd_dir/$PRUNING_MARKER_NAME" 2>/dev/null || true
+	return 1
+}
+
 # Finishes removing a verified owned `.pruning.XXXXXX` directory: removes any detached child
 # tree first (keeping `.picket-pruning` intact if child removal fails or is interrupted), then
-# removes the marker file and rmdirs the container.
+# finalizes the empty container while preserving ownership proof if `rmdir` fails.
 finish_pruning_dir() { # pruning-dir
 	fpd_dir="$1"
 	if ! list_safe_dir_entries "$fpd_dir" '*'; then
@@ -764,8 +865,7 @@ finish_pruning_dir() { # pruning-dir
 	done <<-EOF
 		$listed_entries
 	EOF
-	rm -f -- "$fpd_dir/$PRUNING_MARKER_NAME" || return 1
-	rmdir -- "$fpd_dir" || return 1
+	remove_empty_pruning_dir "$fpd_dir"
 }
 
 # Atomically detaches a doomed managed directory under `snaps` into a protocol-owned
@@ -793,9 +893,11 @@ detach_and_remove_snapshot_dir() { # snaps-dir basename
 	fi
 	# From this point the marker owns recovery, even if mv renames and then reports failure.
 	clear_pruning_dir_vars
-	if ! mv -- "$dars_path" "$dars_dir/$dars_name" 2>/dev/null; then
-		if list_safe_dir_entries "$dars_dir" '*' && [ "$listed_entries" = "${PRUNING_MARKER_NAME}${nl}" ]; then
-			rm -f -- "$dars_dir/$PRUNING_MARKER_NAME" && rmdir -- "$dars_dir"
+	dars_mv_rc=0
+	rename_exact_checked "$dars_path" "$dars_dir/$dars_name" 0 1 || dars_mv_rc=$?
+	if [ "$dars_mv_rc" -ne 0 ]; then
+		if [ "$dars_mv_rc" -eq 2 ]; then
+			remove_empty_pruning_dir "$dars_dir" || true
 		fi
 		err "could not detach $dars_path for pruning"
 		return 1
@@ -827,6 +929,7 @@ promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display
 		clear_staging_vars
 		clear_recovery_staging_vars
 		clear_pruning_dir_vars
+		clear_current_tmp_vars
 		captured_manifest=""
 		captured_manifest_id=""
 		enter_locked_snapshots_fd9 "$pvb_display" || exit 2
@@ -882,7 +985,17 @@ promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display
 	(
 		enter_locked_snapshots_fd9 "$pvb_display" || exit 2
 		[ "$(stat_id "./$recovery_staging_name" || true)" = "$recovery_staging_id" ] || exit 1
-		mv -- "./$recovery_staging_name" "./$pvb_want_id"
+		pvb_r_rc=0
+		rename_exact_checked "./$recovery_staging_name" "./$pvb_want_id" 0 || pvb_r_rc=$?
+		if [ "$pvb_r_rc" -eq 0 ]; then
+			exit 0
+		elif [ "$pvb_r_rc" -eq 1 ]; then
+			err "could not confirm recovery promotion for snapshot $pvb_want_id"
+			exit 2
+		elif [ -e "./$pvb_want_id" ] || [ -L "./$pvb_want_id" ]; then
+			exit 2
+		fi
+		exit 1
 	) || pvb_mv_rc=$?
 	if [ "$pvb_mv_rc" -eq 0 ]; then
 		clear_recovery_staging_vars
@@ -980,6 +1093,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 				clear_staging_vars
 				clear_recovery_staging_vars
 				clear_pruning_dir_vars
+				clear_current_tmp_vars
 				captured_manifest=""
 				captured_manifest_id=""
 				enter_locked_snapshots_fd9 "$rdcl_display" || exit 1
@@ -1008,6 +1122,7 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 		clear_staging_vars
 		clear_recovery_staging_vars
 		clear_pruning_dir_vars
+		clear_current_tmp_vars
 		reset_cand_lock_chain
 		reset_enclosing_lock_vars
 		captured_manifest=""
@@ -1641,6 +1756,7 @@ prune_snapshots_fd9_anchored() ( # current-id display-snaps
 	clear_staging_vars
 	clear_recovery_staging_vars
 	clear_pruning_dir_vars
+	clear_current_tmp_vars
 	captured_manifest=""
 	captured_manifest_id=""
 	enter_locked_snapshots_fd9 "$psl_display" || exit 1
@@ -1764,24 +1880,19 @@ prune_snapshots_fd9_anchored() ( # current-id display-snaps
 )
 
 # Bounds retained recovery debris, reclaims interrupted recovery/pruning scratch, and applies
-# `keep` retention to distinct snapshot IDs (always retaining `current-id`). Cleans root-level
-# `./.current.new.*` temp links on pinned root FD 7 and anchors all `snapshots/` operations to
-# locked FD 9, verifying root-to-snapshots coherence before and after.
+# `keep` retention to distinct snapshot IDs (always retaining `current-id`). Cleans only this
+# FD 9 inode's own root-level `./.current.new.<dev>_<ino>` symlink on pinned root FD 7 (never
+# sweeping concurrent replacement publishers' temp links) and anchors all `snapshots/` operations
+# to locked FD 9, verifying root-to-snapshots coherence before and after.
 # Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
 prune_snapshots_locked() { # current-id display-snaps
 	psl_top_id="$1"; psl_top_display="$2"
 	check_root_snapshots_coherent "$psl_top_display" || return 1
 
-	if ! list_safe_dir_entries "." '.current.new.*'; then
-		err "could not list cache root for $psl_top_display"
-		return 1
+	psl_cur_tmp="./.current.new.$(snaps_id_tag "$stage_snaps_id")"
+	if [ -L "$psl_cur_tmp" ]; then
+		rm -f -- "$psl_cur_tmp" || return 1
 	fi
-	while IFS= read -r psl_tmp || [ -n "$psl_tmp" ]; do
-		[ -n "$psl_tmp" ] || continue
-		remove_tree "./$psl_tmp" || return 1
-	done <<-EOF
-		$listed_entries
-	EOF
 
 	prune_snapshots_fd9_anchored "$psl_top_id" "$psl_top_display" || return 1
 	check_root_snapshots_coherent "$psl_top_display"
@@ -1799,7 +1910,7 @@ clear_staging_vars() {
 # replacement cache at `$dir` and verifies staged snapshot bytes before any recovery mutation.
 publish() { # staging-dir [expected-id] [required-id]
 	pub_staging="$1"; pub_want_id="${2:-}"; pub_required_id="${3:-}"
-	pub_snaps_display="$dir/$SNAPSHOTS_DIR"
+	pub_snaps_display="${stage_snaps_display:-$dir/$SNAPSHOTS_DIR}"
 	pub_staging_name=$(basename -- "$pub_staging")
 	if [ -z "${stage_root_id:-}" ] || [ -z "${stage_snaps_id:-}" ]; then
 		die "publish called without pinned staging parent"
@@ -1841,8 +1952,13 @@ publish() { # staging-dir [expected-id] [required-id]
 			pub_d_id=$(stat -L -c "$STAT_ID_FMT" -- "./$pub_id" 2>/dev/null || true)
 			printf 'damaged\t%s\n' "$pub_d_id"
 		else
-			mv -- "./$pub_staging_name" "./$pub_id" || exit 1
-			printf 'installed\n'
+			pub_inst_rc=0
+			rename_exact_checked "./$pub_staging_name" "./$pub_id" 0 || pub_inst_rc=$?
+			if [ "$pub_inst_rc" -eq 0 ]; then
+				printf 'installed\n'
+			else
+				die "could not publish snapshot $pub_id"
+			fi
 		fi
 	) || exit 1
 
@@ -1877,22 +1993,38 @@ publish() { # staging-dir [expected-id] [required-id]
 			) || exit 1
 			pub_hold_name="${pub_hold_res%%"$tab"*}"
 			pub_hold_id="${pub_hold_res#*"$tab"}"
-			switch_current_coherent "$SNAPSHOTS_DIR/$pub_hold_name" "$pub_snaps_display" || {
-				remove_staging_via_fd9 "$pub_hold_name" "$pub_hold_id" "$stage_snaps_id"
+			if ! switch_current_coherent "$SNAPSHOTS_DIR/$pub_hold_name" "$pub_snaps_display"; then
+				if [ "$current_switch_committed" -eq 0 ] &&
+					readlink_to "./$CURRENT_LINK" && [ "$link_target" != "$SNAPSHOTS_DIR/$pub_hold_name" ]; then
+					remove_staging_via_fd9 "$pub_hold_name" "$pub_hold_id" "$stage_snaps_id"
+				fi
 				exit 1
-			}
+			fi
 		fi
 		(
 			enter_locked_snapshots_fd9 "$pub_snaps_display" || exit 1
 			pub_replace_dir=$(mktemp -d "./.replacing.$pub_id.XXXXXX") || exit 1
 			[ -d "./$pub_id" ] && [ ! -L "./$pub_id" ] && chmod u+rwx -- "./$pub_id" 2>/dev/null || true
-			if ! mv -- "./$pub_id" "$pub_replace_dir/old"; then
-				remove_tree "$pub_replace_dir"; die "could not replace damaged snapshot $pub_id"
+			pub_bk_rc=0
+			rename_exact_checked "./$pub_id" "$pub_replace_dir/old" 0 || pub_bk_rc=$?
+			if [ "$pub_bk_rc" -eq 1 ]; then
+				die "could not confirm moving damaged snapshot $pub_id; backup retained at $pub_snaps_display/${pub_replace_dir#./}/old"
+			elif [ "$pub_bk_rc" -ne 0 ]; then
+				rmdir -- "$pub_replace_dir" 2>/dev/null || true
+				die "could not replace damaged snapshot $pub_id"
 			fi
-			if mv -- "./$pub_staging_name" "./$pub_id"; then
+			pub_sw_rc=0
+			rename_exact_checked "./$pub_staging_name" "./$pub_id" 0 || pub_sw_rc=$?
+			if [ "$pub_sw_rc" -eq 0 ]; then
 				exit 0
-			elif mv -- "$pub_replace_dir/old" "./$pub_id" 2>/dev/null; then
-				remove_tree "$pub_replace_dir"; die "could not publish snapshot $pub_id (restored previous snapshot)"
+			elif [ "$pub_sw_rc" -eq 1 ]; then
+				die "could not confirm publish of snapshot $pub_id; backup retained at $pub_snaps_display/${pub_replace_dir#./}/old"
+			fi
+			pub_rb_rc=0
+			rename_exact_checked "$pub_replace_dir/old" "./$pub_id" 0 1 || pub_rb_rc=$?
+			if [ "$pub_rb_rc" -eq 0 ] || [ "$pub_rb_rc" -eq 1 ]; then
+				rmdir -- "$pub_replace_dir" 2>/dev/null || true
+				die "could not publish snapshot $pub_id (restored previous snapshot)"
 			else
 				die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_snaps_display/${pub_replace_dir#./}/old"
 			fi
@@ -1911,12 +2043,14 @@ publish() { # staging-dir [expected-id] [required-id]
 	release_enclosing_locks
 	stage_root_id=""
 	stage_snaps_id=""
+	stage_snaps_display=""
 	echo "snapshot $pub_id is current: $pub_snaps_display/$pub_id"
 }
 
 # The exit trap owns only paths allocated by this invocation and verified by dev:ino.
 stage_root_id=
 stage_snaps_id=
+stage_snaps_display=
 staging=
 staging_name=
 staging_dir_id=
@@ -1925,6 +2059,8 @@ recovery_staging_id=
 recovery_staging_snaps_id=
 pruning_dir_name=
 pruning_dir_id=
+current_tmp_link=
+current_tmp_link_id=
 captured_manifest=
 captured_manifest_id=
 
@@ -1944,6 +2080,15 @@ remove_owned_file() { # path expected-id
 	rof_cur_id=$(stat_id "$rof_path") || return 0
 	[ "$rof_cur_id" = "$rof_id" ] || return 0
 	rm -f -- "$rof_path"
+}
+
+remove_owned_symlink() { # path expected-id
+	ros_path="$1"; ros_id="$2"
+	[ -n "$ros_path" ] && [ -n "$ros_id" ] || return 0
+	[ -L "$ros_path" ] || return 0
+	ros_cur_id=$(stat_id "$ros_path" || true)
+	[ "$ros_cur_id" = "$ros_id" ] || return 0
+	rm -f -- "$ros_path"
 }
 
 # Removes an invocation-owned staging directory inside the pinned `snapshots/` handle without
@@ -1971,6 +2116,12 @@ cleanup_work() {
 	fi
 	discard_recovery_staging
 	discard_pruning_dir
+	if [ -n "${current_tmp_link:-}" ] && [ -n "${current_tmp_link_id:-}" ]; then
+		if [ "$(stat_id . || true)" = "${stage_root_id:-}" ]; then
+			remove_owned_symlink "$current_tmp_link" "$current_tmp_link_id"
+		fi
+		clear_current_tmp_vars
+	fi
 	if [ -n "${captured_manifest:-}" ]; then
 		remove_owned_file "$captured_manifest" "$captured_manifest_id"
 	fi
@@ -2002,9 +2153,11 @@ stage() {
 	staging_name="${st_res%%"$tab"*}"
 	staging_dir_id="${st_res#*"$tab"}"
 	staging="./$SNAPSHOTS_DIR/$staging_name"
+	stage_snaps_display="$st_snaps_display"
 	if [ -z "$staging_dir_id" ] || ! check_root_snapshots_coherent "$st_snaps_display"; then
 		remove_staging_via_fd9 "$staging_name" "$staging_dir_id" "$stage_snaps_id"
 		clear_staging_vars
+		stage_snaps_display=""
 		exec 9>&-; exec 7>&-; release_enclosing_locks
 		exit 1
 	fi
@@ -2013,37 +2166,47 @@ stage() {
 
 fetch_all() {
 	stage
-	fa_fetched=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	fa_rows=""; fa_id_input=""
-	while read -r fa_name fa_src || [ -n "${fa_name:-}" ]; do
-		[ -n "$fa_name" ] || continue
-		case "$fa_src" in
-		github:*)
-			fa_pinned=$(pin "$fa_src"); fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
-			get "$fa_url" "$staging/$fa_name"
-			;;
-		*)
-			fa_url="$fa_src"; get "$fa_url" "$staging/$fa_name"
-			fa_rev=$(header_version "$staging/$fa_name")
-			;;
-		esac
-		[ -s "$staging/$fa_name" ] || die "$fa_name is empty"
-		stream_sha_and_bytes "$staging/$fa_name" || die "could not hash $fa_name"
-		fa_bytes="$stream_bytes"
-		fa_sum="$stream_sha"
-		fa_rows="${fa_rows}${fa_name}${tab}${fa_bytes}${tab}${fa_sum}${tab}${fa_url}${tab}${fa_rev}${nl}"
-		fa_id_input="${fa_id_input}${fa_sum}  ${fa_name}${nl}"
-		printf '%s\t%s lines\t%s\n' "$fa_name" "$(wc -l < "$staging/$fa_name" | tr -d ' ')" "$fa_rev"
-	done <<-EOF
-		$LISTS
-	EOF
-	fa_id=$(snapshot_id "$fa_id_input") || die "could not compute snapshot id for fetched lists"
-	{
-		printf '# picket top-lists snapshot %s\n' "$fa_id"
-		printf '# fetched %s\n' "$fa_fetched"
-		printf '# name\tbytes\tsha256\turl\trevision\n'
-		printf '%s' "$fa_rows"
-	} > "$staging/$MANIFEST_NAME"
+	fa_out=$(
+		enter_staging_dir_pinned "$stage_snaps_display" || exit 1
+		fa_fetched=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+		fa_rows=""; fa_id_input=""
+		while read -r fa_name fa_src || [ -n "${fa_name:-}" ]; do
+			[ -n "$fa_name" ] || continue
+			case "$fa_src" in
+			github:*)
+				fa_pinned=$(pin "$fa_src"); fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
+				get "$fa_url" "./$fa_name"
+				;;
+			*)
+				fa_url="$fa_src"; get "$fa_url" "./$fa_name"
+				fa_rev=$(header_version "./$fa_name")
+				;;
+			esac
+			[ -s "./$fa_name" ] || die "$fa_name is empty"
+			stream_sha_and_bytes "./$fa_name" || die "could not hash $fa_name"
+			fa_bytes="$stream_bytes"
+			fa_sum="$stream_sha"
+			fa_rows="${fa_rows}${fa_name}${tab}${fa_bytes}${tab}${fa_sum}${tab}${fa_url}${tab}${fa_rev}${nl}"
+			fa_id_input="${fa_id_input}${fa_sum}  ${fa_name}${nl}"
+			printf '%s\t%s lines\t%s\n' "$fa_name" "$(wc -l < "./$fa_name" | tr -d ' ')" "$fa_rev"
+		done <<-EOF
+			$LISTS
+		EOF
+		fa_id=$(snapshot_id "$fa_id_input") || die "could not compute snapshot id for fetched lists"
+		{
+			printf '# picket top-lists snapshot %s\n' "$fa_id"
+			printf '# fetched %s\n' "$fa_fetched"
+			printf '# name\tbytes\tsha256\turl\trevision\n'
+			printf '%s' "$fa_rows"
+		} > "./$MANIFEST_NAME"
+		printf 'id:%s\n' "$fa_id"
+	) || exit 1
+	fa_id="${fa_out##*"${nl}id:"}"
+	if [ "$fa_id" = "$fa_out" ]; then
+		fa_id="${fa_out#id:}"
+	else
+		printf '%s\n' "${fa_out%"${nl}id:"*}"
+	fi
 	publish "$staging" "$fa_id"
 	trap - EXIT
 }
@@ -2653,6 +2816,7 @@ reproduce() { # manifest
 			clear_staging_vars
 			clear_recovery_staging_vars
 			clear_pruning_dir_vars
+			clear_current_tmp_vars
 			reset_cand_lock_chain
 			reset_enclosing_lock_vars
 			stage_root_id=""
@@ -2714,26 +2878,29 @@ reproduce() { # manifest
 	rep_expected_id="$validated_manifest_id"
 	rep_manifest_rows="$validated_rows"
 	stage
-	rep_moved=0
-	while IFS= read -r rep_line || [ -n "$rep_line" ]; do
-		[ -n "$rep_line" ] || continue
-		split_manifest_row "$rep_line" || die "bad manifest row in $rep_arg: $rep_line"
-		get "$row_url" "$staging/$row_name"
-		stream_sha_and_bytes "$staging/$row_name" || die "could not hash $row_name"
-		rep_actual_sum="$stream_sha"
-		rep_actual_bytes="$stream_bytes"
-		if [ "$rep_actual_sum" = "$row_sum" ] && [ "$rep_actual_bytes" = "$row_bytes" ]; then
-			echo "$row_name: same bytes ($row_rev)"
-		elif [ "$rep_actual_sum" = "$row_sum" ]; then
-			echo "$row_name: size differs from the manifest (expected $row_bytes, got $rep_actual_bytes)"; rep_moved=1
-		else
-			echo "$row_name: upstream changed since the manifest ($row_rev, $row_url)"; rep_moved=1
-		fi
-	done <<-EOF
-		$rep_manifest_rows
-	EOF
-	[ "$rep_moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
-	cat < "$captured_manifest" > "$staging/$MANIFEST_NAME"
+	(
+		enter_staging_dir_pinned "$stage_snaps_display" || exit 1
+		rep_moved=0
+		while IFS= read -r rep_line || [ -n "$rep_line" ]; do
+			[ -n "$rep_line" ] || continue
+			split_manifest_row "$rep_line" || die "bad manifest row in $rep_arg: $rep_line"
+			get "$row_url" "./$row_name"
+			stream_sha_and_bytes "./$row_name" || die "could not hash $row_name"
+			rep_actual_sum="$stream_sha"
+			rep_actual_bytes="$stream_bytes"
+			if [ "$rep_actual_sum" = "$row_sum" ] && [ "$rep_actual_bytes" = "$row_bytes" ]; then
+				echo "$row_name: same bytes ($row_rev)"
+			elif [ "$rep_actual_sum" = "$row_sum" ]; then
+				echo "$row_name: size differs from the manifest (expected $row_bytes, got $rep_actual_bytes)"; rep_moved=1
+			else
+				echo "$row_name: upstream changed since the manifest ($row_rev, $row_url)"; rep_moved=1
+			fi
+		done <<-EOF
+			$rep_manifest_rows
+		EOF
+		[ "$rep_moved" -eq 0 ] || die "not reproducible: a list changed upstream or did not match the manifest (the previous snapshot stays current)"
+		cat < "$captured_manifest" > "./$MANIFEST_NAME"
+	) || exit 1
 	remove_owned_file "$captured_manifest" "$captured_manifest_id"
 	captured_manifest=""
 	captured_manifest_id=""

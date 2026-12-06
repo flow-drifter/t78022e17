@@ -1985,8 +1985,9 @@ mod manifest_tests {
             assert!(!root.join(".publish.lock").exists());
         }
 
-        fn spawn_shell(
+        fn spawn_with_shell(
             &self,
+            shell: &str,
             cache: &Path,
             bin: &Path,
             cwd: Option<&Path>,
@@ -1998,7 +1999,7 @@ mod manifest_tests {
             let mut path = std::ffi::OsString::from(bin.as_os_str());
             path.push(":");
             path.push(std::env::var_os("PATH").unwrap_or_default());
-            let mut cmd = std::process::Command::new("sh");
+            let mut cmd = std::process::Command::new(shell);
             cmd.arg(script)
                 .args(args)
                 .env("PICKET_TOP_LISTS_DIR", cache)
@@ -2012,6 +2013,17 @@ mod manifest_tests {
                 cmd.env(k, v);
             }
             std::thread::spawn(move || cmd.output().unwrap())
+        }
+
+        fn spawn_shell(
+            &self,
+            cache: &Path,
+            bin: &Path,
+            cwd: Option<&Path>,
+            env: &[(&str, &str)],
+            args: &[&str],
+        ) -> std::thread::JoinHandle<std::process::Output> {
+            self.spawn_with_shell("sh", cache, bin, cwd, env, args)
         }
 
         fn wait_for_path(path: &Path, label: &str) {
@@ -10814,6 +10826,914 @@ mod manifest_tests {
                 &swap_touch_bin,
             );
             run_nested_locking_and_original_manifest_parity(&rig, shell_bin, label, &ids, &manifests);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_make_hold_copy_failure_preserves_current(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        fail_hold_bin: &Path,
+    ) {
+        let cache = rig.tmp.path().join(format!("hold-copy-fail-{label}"));
+        let snaps = cache.join("snapshots");
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &cache,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::write(snaps.join(&ids[0]).join("easylist.txt"), b"damaged\n").unwrap();
+
+        let ln_hit = rig.tmp.path().join(format!("hold-ln-hit-{label}"));
+        let cp_hit = rig.tmp.path().join(format!("hold-cp-hit-{label}"));
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(fail_hold_bin),
+            &[
+                ("HOLD_LN_HIT", ln_hit.to_str().unwrap()),
+                ("HOLD_CP_HIT", cp_hit.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(ln_hit.exists(), "[{label}] hold ln stub did not fire");
+        assert!(cp_hit.exists(), "[{label}] hold cp stub did not fire");
+        assert!(
+            !out.status.success(),
+            "[{label}] reproduce falsely succeeded when make_hold_copy failed"
+        );
+        assert_eq!(
+            std::fs::read_link(cache.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0])),
+            "[{label}] current switched to incomplete hold after make_hold_copy failure"
+        );
+        assert!(
+            matching_entries(&snaps, ".hold.").is_empty(),
+            "[{label}] failed incomplete hold directory leaked"
+        );
+        assert!(
+            matching_entries(&snaps, ".replacing.").is_empty(),
+            "[{label}] unexpected .replacing.* created after hold copy failure"
+        );
+
+        let retry = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            retry.status.success(),
+            "[{label}] retry repair after make_hold_copy failure failed: {}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(cache.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0]))
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &cache.join("current"), &ids[0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_ambiguous_committed_hold_and_backup_renames(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        commit_fail_mv_bin: &Path,
+    ) {
+        // 1a) `mv -T` switching `./current` to `.hold` commits on disk then exits non-zero:
+        //     `publish` must detect exact symlink inode and preserve the selected hold.
+        let c_hold = rig.tmp.path().join(format!("ambig-hold-mv-{label}"));
+        let snaps_h = c_hold.join("snapshots");
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &c_hold,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::write(snaps_h.join(&ids[0]).join("easylist.txt"), b"damaged\n").unwrap();
+
+        let hit_cur = rig.tmp.path().join(format!("ambig-cur-hit-{label}"));
+        let out_cur = rig.run_with_shell(
+            shell_bin,
+            &c_hold,
+            Some(commit_fail_mv_bin),
+            &[
+                ("COMMIT_FAIL_MODE", "current"),
+                ("COMMIT_FAIL_HIT", hit_cur.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            hit_cur.exists(),
+            "[{label}] current commit-fail mv stub did not fire"
+        );
+        assert!(!out_cur.status.success());
+        let cur_link = std::fs::read_link(c_hold.join("current")).unwrap();
+        let cur_str = cur_link.to_string_lossy();
+        assert!(
+            cur_str.starts_with(&format!("snapshots/.hold.{}.", ids[0])),
+            "[{label}] expected current to point at committed hold, got {cur_str}"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_hold.join("current"), &ids[0]);
+        assert!(matching_entries(&c_hold, ".current.new.").is_empty());
+
+        let retry_cur = rig.run_with_shell(
+            shell_bin,
+            &c_hold,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            retry_cur.status.success(),
+            "[{label}] retry after committed hold-switch failure failed: {}",
+            String::from_utf8_lossy(&retry_cur.stderr)
+        );
+        assert_eq!(
+            std::fs::read_link(c_hold.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0]))
+        );
+        assert!(matching_entries(&snaps_h, ".hold.").is_empty());
+        assert!(matching_entries(&snaps_h, ".replacing.").is_empty());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_hold.join("current"), &ids[0]);
+
+        // 1b) `mv -T` moving damaged non-current `old` into `.replacing.<id>/old` commits then
+        //     exits non-zero: must preserve the sole recoverable backup instead of removing it.
+        let c_bk = rig.tmp.path().join(format!("ambig-bk-mv-{label}"));
+        let snaps_bk = c_bk.join("snapshots");
+        for m in &manifests[0..2] {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c_bk,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+        }
+        std::fs::write(snaps_bk.join(&ids[0]).join("easylist.txt"), b"damaged\n").unwrap();
+        let hit_bk = rig.tmp.path().join(format!("ambig-bk-hit-{label}"));
+        let out_bk = rig.run_with_shell(
+            shell_bin,
+            &c_bk,
+            Some(commit_fail_mv_bin),
+            &[
+                ("COMMIT_FAIL_MODE", "backup"),
+                ("COMMIT_FAIL_HIT", hit_bk.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            hit_bk.exists(),
+            "[{label}] backup commit-fail mv stub did not fire"
+        );
+        assert!(!out_bk.status.success());
+        assert!(!snaps_bk.join(&ids[0]).exists());
+        let reps = matching_entries(&snaps_bk, &format!(".replacing.{}.", ids[0]));
+        assert_eq!(reps.len(), 1, "[{label}] sole recoverable backup was deleted");
+        assert_eq!(
+            std::fs::read(reps[0].join("old").join(MANIFEST_NAME)).unwrap(),
+            std::fs::read(&manifests[0]).unwrap(),
+            "[{label}] retained backup manifest damaged"
+        );
+        let retry_bk = rig.run_with_shell(
+            shell_bin,
+            &c_bk,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            retry_bk.status.success(),
+            "[{label}] retry after committed backup-move failure failed: {}",
+            String::from_utf8_lossy(&retry_bk.stderr)
+        );
+        assert!(matching_entries(&snaps_bk, ".replacing.").is_empty());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_bk.join("current"), &ids[0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_root_current_temp_isolation_and_no_orphan_accumulation(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        // 2a) Concurrent replacement publisher's live `.current.new.<repl_tag>` and caller's
+        //     `.current.new.caller` survive original publisher's `prune_snapshots_locked`.
+        let orig_bin = rig.tmp.path().join(format!("cur-iso-orig-bin-{label}"));
+        std::fs::create_dir_all(&orig_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), orig_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &orig_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/mv \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "if [ \"$last\" = \"./current\" ] && [ ! -f \"$SWAPPED_SIG\" ]; then\n",
+                "  /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                "  /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "  : > \"$SWAPPED_SIG\"\n",
+                "  i=0\n",
+                "  while [ ! -f \"$ORIG_GO\" ]; do i=$((i + 1)); [ \"$i\" -lt 1000 ] || exit 1; sleep 0.01; done\n",
+                "fi\n",
+            ),
+        );
+
+        let repl_bin = rig.tmp.path().join(format!("cur-iso-repl-bin-{label}"));
+        std::fs::create_dir_all(&repl_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), repl_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &repl_bin.join("ln"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/ln \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  ./.current.new.*)\n",
+                "    if [ ! -f \"$REPL_LINK_READY\" ]; then\n",
+                "      printf '%s\\n' \"$last\" > \"$REPL_LINK_READY\"\n",
+                "      i=0\n",
+                "      while [ ! -f \"$REPL_GO\" ]; do i=$((i + 1)); [ \"$i\" -lt 1000 ] || exit 1; sleep 0.01; done\n",
+                "    fi ;;\n",
+                "esac\n",
+            ),
+        );
+
+        let cache = rig.tmp.path().join(format!("cur-iso-cache-{label}"));
+        let live_snaps = seed_abc_with_unrelated_sibling(rig, shell_bin, &cache, ids, manifests);
+        let caller_dir = cache.join(".current.new.caller");
+        std::fs::create_dir_all(&caller_dir).unwrap();
+        std::fs::write(caller_dir.join("keep.txt"), b"caller-keep\n").unwrap();
+
+        let repl_cache = rig.tmp.path().join(format!("cur-iso-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+        let orig_dst = cache.join("snapshots.orig");
+        let swapped_sig = rig.tmp.path().join(format!("cur-iso-swapped-{label}"));
+        let orig_go = rig.tmp.path().join(format!("cur-iso-orig-go-{label}"));
+        let repl_ready = rig.tmp.path().join(format!("cur-iso-repl-ready-{label}"));
+        let repl_go = rig.tmp.path().join(format!("cur-iso-repl-go-{label}"));
+
+        let t_orig = rig.spawn_with_shell(
+            shell_bin,
+            &cache,
+            &orig_bin,
+            None,
+            &[
+                ("SWAPPED_SIG", swapped_sig.to_str().unwrap()),
+                ("ORIG_GO", orig_go.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+
+        ShellRig::wait_for_path(&swapped_sig, "orig publisher snapshots swap");
+
+        let t_repl = rig.spawn_with_shell(
+            shell_bin,
+            &cache,
+            &repl_bin,
+            None,
+            &[
+                ("REPL_LINK_READY", repl_ready.to_str().unwrap()),
+                ("REPL_GO", repl_go.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[2].to_str().unwrap()],
+        );
+
+        ShellRig::wait_for_path(&repl_ready, "replacement publisher live .current.new link");
+        let repl_link_rel = std::fs::read_to_string(&repl_ready).unwrap().trim().to_string();
+        let repl_link_path = cache.join(repl_link_rel.trim_start_matches("./"));
+        assert!(
+            std::fs::symlink_metadata(&repl_link_path).is_ok(),
+            "[{label}] replacement live temp link missing before original prune"
+        );
+
+        std::fs::write(&orig_go, b"go").unwrap();
+        let orig_out = t_orig.join().unwrap();
+        assert!(!orig_out.status.success());
+        assert!(
+            String::from_utf8_lossy(&orig_out.stderr)
+                .contains("snapshots directory detached from original cache root"),
+            "[{label}] unexpected stderr: {}",
+            String::from_utf8_lossy(&orig_out.stderr)
+        );
+        assert!(
+            std::fs::symlink_metadata(&repl_link_path).is_ok(),
+            "[{label}] original publisher unlinked replacement publisher's live .current.new link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(caller_dir.join("keep.txt")).unwrap(),
+            "caller-keep\n",
+            "[{label}] caller .current.new.caller directory was removed"
+        );
+
+        std::fs::write(&repl_go, b"go").unwrap();
+        let repl_out = t_repl.join().unwrap();
+        assert!(
+            repl_out.status.success(),
+            "[{label}] replacement publisher failed after original prune: {}",
+            String::from_utf8_lossy(&repl_out.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &cache.join("current"), &ids[2]);
+        assert!(
+            std::fs::symlink_metadata(&repl_link_path).is_err(),
+            "[{label}] replacement temp link remained after mv -T"
+        );
+        assert_eq!(
+            std::fs::read_to_string(caller_dir.join("keep.txt")).unwrap(),
+            "caller-keep\n"
+        );
+
+        // 2b) Repeated SIGKILL between `ln -s` and `mv -T` reuses the single per-FD-9 slot
+        //     without orphan accumulation, and the next successful publish removes it cleanly.
+        let kill_ln_bin = rig.tmp.path().join(format!("kill-ln-bin-{label}"));
+        std::fs::create_dir_all(&kill_ln_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), kill_ln_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &kill_ln_bin.join("ln"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/ln \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  ./.current.new.*) kill -KILL \"$PPID\" ;;\n",
+                "esac\n",
+            ),
+        );
+        let c_orb = rig.tmp.path().join(format!("cur-no-orphan-{label}"));
+        for round in 0..3 {
+            let k_out = rig.run_with_shell(
+                shell_bin,
+                &c_orb,
+                Some(&kill_ln_bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()],
+            );
+            assert!(!k_out.status.success());
+            assert_eq!(
+                matching_entries(&c_orb, ".current.new.").len(),
+                1,
+                "[{label}] orphan .current.new.* accumulated on SIGKILL round {round}"
+            );
+        }
+        let recover_orb = rig.run_with_shell(
+            shell_bin,
+            &c_orb,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            recover_orb.status.success(),
+            "[{label}] recovery after repeated SIGKILL failed: {}",
+            String::from_utf8_lossy(&recover_orb.stderr)
+        );
+        assert!(
+            matching_entries(&c_orb, ".current.new.").is_empty(),
+            "[{label}] .current.new.* not reclaimed after recovery"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_orb.join("current"), &ids[0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_staging_pinned_across_mid_download_snapshots_swap(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        let swap_curl_bin = rig.tmp.path().join(format!("swap-curl-bin-{label}"));
+        std::fs::create_dir_all(&swap_curl_bin).unwrap();
+        ShellRig::write_exec(
+            &swap_curl_bin.join("curl"),
+            &format!(
+                concat!(
+                    "#!/bin/sh\nset -eu\n",
+                    "\"{}\" \"$@\"\n",
+                    "if [ ! -f \"$DL_SWAP_HIT\" ]; then\n",
+                    "  st_base=$(basename \"$(pwd -P)\")\n",
+                    "  printf '%s\\n' \"$st_base\" > \"$DL_SWAP_HIT\"\n",
+                    "  /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                    "  /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                    "  /usr/bin/mkdir -p \"$LIVE_SNAPS/$st_base\"\n",
+                    "  printf 'repl-only\\n' > \"$LIVE_SNAPS/$st_base/repl-sentinel.txt\"\n",
+                    "fi\n",
+                ),
+                rig.bin.join("curl").display()
+            ),
+        );
+
+        let cache = rig.tmp.path().join(format!("dl-pin-cache-{label}"));
+        let live_snaps = cache.join("snapshots");
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &cache,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let repl_cache = rig.tmp.path().join(format!("dl-pin-repl-{label}"));
+        let repl_src = seed_replacement_abcd_snaps(rig, shell_bin, &repl_cache, ids, manifests);
+        let orig_dst = cache.join("snapshots.orig");
+        let hit = rig.tmp.path().join(format!("dl-pin-hit-{label}"));
+
+        let out = rig.run_with_shell(
+            shell_bin,
+            &cache,
+            Some(&swap_curl_bin),
+            &[
+                ("DL_SWAP_HIT", hit.to_str().unwrap()),
+                ("LIVE_SNAPS", live_snaps.to_str().unwrap()),
+                ("ORIG_SNAPS_DST", orig_dst.to_str().unwrap()),
+                ("REPL_SNAPS_SRC", repl_src.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[1].to_str().unwrap()],
+        );
+        assert!(hit.exists(), "[{label}] mid-download swap hook did not fire");
+        assert!(
+            !out.status.success(),
+            "[{label}] publish falsely succeeded after mid-download snapshots/ replacement"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("snapshots directory detached from original cache root"),
+            "[{label}] unexpected stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let st_base = std::fs::read_to_string(&hit).unwrap().trim().to_string();
+        let repl_decoy = live_snaps.join(&st_base);
+        let decoy_entries: Vec<String> = std::fs::read_dir(&repl_decoy)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            decoy_entries,
+            vec!["repl-sentinel.txt".to_string()],
+            "[{label}] downloads or manifest leaked into replacement snapshots/{st_base}: {decoy_entries:?}"
+        );
+        assert!(
+            matching_entries(&orig_dst, ".staging.").is_empty(),
+            "[{label}] original staging directory was not cleaned via FD 9"
+        );
+        assert_replacement_abcd_untouched(rig, shell_bin, label, &live_snaps, ids);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_exact_target_rename_and_postcondition_anti_nesting(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        commit_fail_mv_bin: &Path,
+    ) {
+        use std::os::unix::fs::symlink;
+
+        // 4a) Damaged-snapshot repair where `mv -T ./$staging ./$pub_id` commits then exits 1:
+        //     must NOT attempt rollback that could nest `old` inside `./$pub_id/old`.
+        let c_rep = rig.tmp.path().join(format!("anti-nest-rep-{label}"));
+        let snaps_r = c_rep.join("snapshots");
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &c_rep,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::write(snaps_r.join(&ids[0]).join("easylist.txt"), b"damaged\n").unwrap();
+
+        let hit_inst = rig.tmp.path().join(format!("anti-nest-inst-hit-{label}"));
+        let out_inst = rig.run_with_shell(
+            shell_bin,
+            &c_rep,
+            Some(commit_fail_mv_bin),
+            &[
+                ("COMMIT_FAIL_MODE", "target_id"),
+                ("TARGET_ID", ids[0].as_str()),
+                ("COMMIT_FAIL_HIT", hit_inst.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            hit_inst.exists(),
+            "[{label}] install commit-fail mv stub did not fire"
+        );
+        assert!(!out_inst.status.success());
+        assert!(
+            !snaps_r.join(&ids[0]).join("old").exists(),
+            "[{label}] rollback nested old/ inside newly installed snapshot"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps_r.join(&ids[0]), &ids[0]);
+        assert_eq!(
+            matching_entries(&snaps_r, &format!(".replacing.{}.", ids[0])).len(),
+            1,
+            "[{label}] backup dir missing after ambiguous install failure"
+        );
+
+        let retry_rep = rig.run_with_shell(
+            shell_bin,
+            &c_rep,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            retry_rep.status.success(),
+            "[{label}] retry after ambiguous install failed: {}",
+            String::from_utf8_lossy(&retry_rep.stderr)
+        );
+        assert!(matching_entries(&snaps_r, ".hold.").is_empty());
+        assert!(matching_entries(&snaps_r, ".replacing.").is_empty());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_rep.join("current"), &ids[0]);
+
+        // 4b) Dangling-current recovery with TWO verified backups where `mv -T` promoting the
+        //     first backup commits then exits 1: must NOT loop to second backup or nest a
+        //     `.staging.recover.*` dir inside `./<id_A>`.
+        let c_rec = rig.tmp.path().join(format!("anti-nest-rec-{label}"));
+        let snaps_rec = c_rec.join("snapshots");
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &c_rec,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let bk_hold = snaps_rec.join(format!(".hold.{}.bk1", ids[0]));
+        let bk_rep_old = snaps_rec.join(format!(".replacing.{}.bk2", ids[0])).join("old");
+        std::fs::create_dir_all(&bk_hold).unwrap();
+        std::fs::create_dir_all(&bk_rep_old).unwrap();
+        for entry in std::fs::read_dir(snaps_rec.join(&ids[0])).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), bk_hold.join(entry.file_name())).unwrap();
+            std::fs::copy(entry.path(), bk_rep_old.join(entry.file_name())).unwrap();
+        }
+        std::fs::remove_dir_all(snaps_rec.join(&ids[0])).unwrap();
+        std::fs::remove_file(c_rec.join("current")).unwrap();
+        symlink(format!("snapshots/{}", ids[0]), c_rec.join("current")).unwrap();
+
+        let hit_rec = rig.tmp.path().join(format!("anti-nest-rec-hit-{label}"));
+        let out_rec = rig.run_with_shell(
+            shell_bin,
+            &c_rec,
+            Some(commit_fail_mv_bin),
+            &[
+                ("COMMIT_FAIL_MODE", "target_id"),
+                ("TARGET_ID", ids[0].as_str()),
+                ("COMMIT_FAIL_HIT", hit_rec.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[1].to_str().unwrap()],
+        );
+        assert!(
+            hit_rec.exists(),
+            "[{label}] recovery commit-fail mv stub did not fire"
+        );
+        assert!(!out_rec.status.success());
+        assert!(
+            matching_entries(&snaps_rec.join(&ids[0]), ".staging.").is_empty(),
+            "[{label}] second recovery promotion nested .staging.recover.* inside snapshot A"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps_rec.join(&ids[0]), &ids[0]);
+
+        let retry_rec = rig.run_with_shell(
+            shell_bin,
+            &c_rec,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[1].to_str().unwrap()],
+        );
+        assert!(
+            retry_rec.status.success(),
+            "[{label}] retry after ambiguous recovery promotion failed: {}",
+            String::from_utf8_lossy(&retry_rec.stderr)
+        );
+        assert!(matching_entries(&snaps_rec, ".hold.").is_empty());
+        assert!(matching_entries(&snaps_rec, ".replacing.").is_empty());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps_rec.join(&ids[0]), &ids[0]);
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_rec.join("current"), &ids[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_rmdir_failure_retains_marker_and_preserves_unmarked_dirs(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+        rmdir_bins: (&Path, &Path),
+    ) {
+        let (fail_rmdir_bin, fail_mv_and_rmdir_bin) = rmdir_bins;
+
+        // 5a) `rmdir` fails at end of `finish_pruning_dir`: protocol container retains its
+        //     `.picket-pruning` marker and is cleanly reclaimed on retry, while caller's empty
+        //     unmarked `.pruning.caller` and populated `.pruning.keep01` stay untouched.
+        let c1 = rig.tmp.path().join(format!("rmdir-fail-fin-{label}"));
+        let snaps1 = seed_abc_with_unrelated_sibling(rig, shell_bin, &c1, ids, manifests);
+        let caller_empty = snaps1.join(".pruning.caller");
+        let caller_keep = snaps1.join(".pruning.keep01");
+        std::fs::create_dir_all(&caller_empty).unwrap();
+        std::fs::create_dir_all(&caller_keep).unwrap();
+        std::fs::write(caller_keep.join("keep.txt"), b"caller-file\n").unwrap();
+
+        let hit1 = rig.tmp.path().join(format!("rmdir-hit-1-{label}"));
+        let out1 = rig.run_with_shell(
+            shell_bin,
+            &c1,
+            Some(fail_rmdir_bin),
+            &[("RMDIR_HIT", hit1.to_str().unwrap())],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(
+            hit1.exists(),
+            "[{label}] finish_pruning_dir rmdir stub did not fire"
+        );
+        assert!(!out1.status.success());
+        assert!(!snaps1.join(&ids[0]).exists());
+        let proto1: Vec<PathBuf> = matching_entries(&snaps1, ".pruning.")
+            .into_iter()
+            .filter(|p| p != &caller_empty && p != &caller_keep)
+            .collect();
+        assert_eq!(
+            proto1.len(),
+            1,
+            "[{label}] expected 1 marked protocol pruning dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proto1[0].join(".picket-pruning")).unwrap(),
+            "# picket top-lists pruning\n",
+            "[{label}] rmdir failure lost .picket-pruning ownership marker"
+        );
+        assert!(caller_empty.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(caller_keep.join("keep.txt")).unwrap(),
+            "caller-file\n"
+        );
+
+        for pass in ["retry", "idempotent"] {
+            let r = rig.run_with_shell(
+                shell_bin,
+                &c1,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                r.status.success(),
+                "[{label}/{pass}] retry after rmdir failure failed: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            assert!(
+                !proto1[0].exists(),
+                "[{label}/{pass}] marked .pruning.* not reclaimed"
+            );
+            assert!(
+                caller_empty.is_dir(),
+                "[{label}/{pass}] caller empty unmarked .pruning.caller was deleted"
+            );
+            assert_eq!(
+                std::fs::read_to_string(caller_keep.join("keep.txt")).unwrap(),
+                "caller-file\n"
+            );
+            for keep_id in &ids[1..4] {
+                assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps1.join(keep_id), keep_id);
+            }
+        }
+
+        // 5b) `mv -T` fails without moving AND `rmdir` ALSO fails during empty-container cleanup
+        //     in `detach_and_remove_snapshot_dir`: marker is retained so retry cleans BOTH the
+        //     empty protocol container and expired A while preserving caller unmarked dirs.
+        let c2 = rig.tmp.path().join(format!("rmdir-fail-det-{label}"));
+        let snaps2 = seed_abc_with_unrelated_sibling(rig, shell_bin, &c2, ids, manifests);
+        let caller_empty2 = snaps2.join(".pruning.caller");
+        std::fs::create_dir_all(&caller_empty2).unwrap();
+
+        let mv_hit2 = rig.tmp.path().join(format!("rmdir-mv-hit-2-{label}"));
+        let rm_hit2 = rig.tmp.path().join(format!("rmdir-rm-hit-2-{label}"));
+        let out2 = rig.run_with_shell(
+            shell_bin,
+            &c2,
+            Some(fail_mv_and_rmdir_bin),
+            &[
+                ("TARGET_A", ids[0].as_str()),
+                ("DETACH_FAIL_HIT", mv_hit2.to_str().unwrap()),
+                ("RMDIR_HIT", rm_hit2.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(mv_hit2.exists(), "[{label}] detach mv fail stub did not fire");
+        assert!(
+            rm_hit2.exists(),
+            "[{label}] detach cleanup rmdir fail stub did not fire"
+        );
+        assert!(!out2.status.success());
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps2.join(&ids[0]), &ids[0]);
+        let proto2: Vec<PathBuf> = matching_entries(&snaps2, ".pruning.")
+            .into_iter()
+            .filter(|p| p != &caller_empty2)
+            .collect();
+        assert_eq!(proto2.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(proto2[0].join(".picket-pruning")).unwrap(),
+            "# picket top-lists pruning\n"
+        );
+
+        let retry2 = rig.run_with_shell(
+            shell_bin,
+            &c2,
+            Some(&rig.bin),
+            &[],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(
+            retry2.status.success(),
+            "[{label}] retry after detach+rmdir failure failed: {}",
+            String::from_utf8_lossy(&retry2.stderr)
+        );
+        assert!(!proto2[0].exists());
+        assert!(!snaps2.join(&ids[0]).exists());
+        assert!(caller_empty2.is_dir());
+        for keep_id in &ids[1..4] {
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &snaps2.join(keep_id), keep_id);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ambiguous_renames_staging_pinning_current_isolation_and_rmdir_recovery() {
+        let rig = ShellRig::new("rename-stage-rmdir-hardening");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+
+        let fail_hold_bin = rig.tmp.path().join("fail-hold-bin");
+        std::fs::create_dir_all(&fail_hold_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_hold_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &fail_hold_bin.join("ln"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.hold.*/easylist.txt|.hold.*/easylist.txt)\n",
+                "    : > \"$HOLD_LN_HIT\"\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/ln \"$@\"\n",
+            ),
+        );
+        ShellRig::write_exec(
+            &fail_hold_bin.join("cp"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.hold.*/easylist.txt|.hold.*/easylist.txt)\n",
+                "    : > \"$HOLD_CP_HIT\"\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/cp \"$@\"\n",
+            ),
+        );
+
+        let commit_fail_mv_bin = rig.tmp.path().join("commit-fail-mv-bin");
+        std::fs::create_dir_all(&commit_fail_mv_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), commit_fail_mv_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &commit_fail_mv_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/mv \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"${COMMIT_FAIL_MODE:-}\" in\n",
+                "  current)\n",
+                "    if [ \"$last\" = \"./current\" ] && [ ! -f \"$COMMIT_FAIL_HIT\" ]; then\n",
+                "      : > \"$COMMIT_FAIL_HIT\"\n",
+                "      exit 1\n",
+                "    fi ;;\n",
+                "  backup)\n",
+                "    case \"$last\" in\n",
+                "      */.replacing.*/old|.replacing.*/old)\n",
+                "        if [ ! -f \"$COMMIT_FAIL_HIT\" ]; then\n",
+                "          : > \"$COMMIT_FAIL_HIT\"\n",
+                "          exit 1\n",
+                "        fi ;;\n",
+                "    esac ;;\n",
+                "  target_id)\n",
+                "    if [ \"$last\" = \"./$TARGET_ID\" ] && [ ! -f \"$COMMIT_FAIL_HIT\" ]; then\n",
+                "      : > \"$COMMIT_FAIL_HIT\"\n",
+                "      exit 1\n",
+                "    fi ;;\n",
+                "esac\n",
+            ),
+        );
+
+        let fail_rmdir_bin = rig.tmp.path().join("fail-rmdir-bin");
+        std::fs::create_dir_all(&fail_rmdir_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_rmdir_bin.join("curl")).unwrap();
+        let rmdir_stub = concat!(
+            "#!/bin/sh\nset -eu\n",
+            "for last in \"$@\"; do :; done\n",
+            "case \"$last\" in\n",
+            "  */.pruning.*|.pruning.*)\n",
+            "    if [ ! -f \"$RMDIR_HIT\" ]; then\n",
+            "      : > \"$RMDIR_HIT\"\n",
+            "      exit 1\n",
+            "    fi ;;\n",
+            "esac\n",
+            "exec /usr/bin/rmdir \"$@\"\n",
+        );
+        ShellRig::write_exec(&fail_rmdir_bin.join("rmdir"), rmdir_stub);
+
+        let fail_mv_and_rmdir_bin = rig.tmp.path().join("fail-mv-rmdir-bin");
+        std::fs::create_dir_all(&fail_mv_and_rmdir_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_mv_and_rmdir_bin.join("curl")).unwrap();
+        ShellRig::write_exec(&fail_mv_and_rmdir_bin.join("rmdir"), rmdir_stub);
+        ShellRig::write_exec(
+            &fail_mv_and_rmdir_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.pruning.*/\"$TARGET_A\")\n",
+                "    : > \"$DETACH_FAIL_HIT\"\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            run_make_hold_copy_failure_preserves_current(
+                &rig,
+                shell_bin,
+                label,
+                &ids,
+                &manifests,
+                &fail_hold_bin,
+            );
+            run_ambiguous_committed_hold_and_backup_renames(
+                &rig,
+                shell_bin,
+                label,
+                &ids,
+                &manifests,
+                &commit_fail_mv_bin,
+            );
+            run_root_current_temp_isolation_and_no_orphan_accumulation(
+                &rig, shell_bin, label, &ids, &manifests,
+            );
+            run_staging_pinned_across_mid_download_snapshots_swap(&rig, shell_bin, label, &ids, &manifests);
+            run_exact_target_rename_and_postcondition_anti_nesting(
+                &rig,
+                shell_bin,
+                label,
+                &ids,
+                &manifests,
+                &commit_fail_mv_bin,
+            );
+            run_rmdir_failure_retains_marker_and_preserves_unmarked_dirs(
+                &rig,
+                shell_bin,
+                label,
+                &ids,
+                &manifests,
+                (&fail_rmdir_bin, &fail_mv_and_rmdir_bin),
+            );
         }
     }
 }
