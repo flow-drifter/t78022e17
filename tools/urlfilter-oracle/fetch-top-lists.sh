@@ -1106,11 +1106,13 @@ discard_recovery_staging() {
 	clear_recovery_staging_vars
 }
 
-# Copies regular manifest and list files from `src-rel` (inside locked FD 9) into a private
-# `.staging.recover.XXXXXX` directory anchored to FD 9, verifies that immutable copy against
-# `expected-id`, optionally copies its exact verified manifest to `out-manifest`, checks root FD 7
-# coherence, and moves the verified directory to `./<expected-id>` anchored to FD 9.
-# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
+# Captures and validates `src-rel/MANIFEST.tsv` ONCE outside the cache (`$scratch_dir`) against
+# `expected-id` and `require-https` BEFORE creating any `.staging.recover.*` directory or writing
+# any files in the cache. Only after validation succeeds does it copy those exact validated
+# manifest bytes plus regular list files into a private `.staging.recover.XXXXXX` directory
+# anchored to FD 9, verify the complete copy, optionally copy its validated manifest to
+# `out-manifest`, check root FD 7 coherence, and move it to `./<expected-id>` anchored to FD 9.
+# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked FD 7 + `./snapshots` FD 9.
 promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display-snaps] [mtime-ref-rel] [require-https]
 	pvb_src_rel="$1"; pvb_want_id="$2"; pvb_out_manifest="${3:-}"; pvb_display="${4:-$SNAPSHOTS_DIR}"; pvb_mtime_ref_rel="${5:-}"; pvb_require_https="${6:-0}"
 	check_root_snapshots_coherent "$pvb_display" || return 2
@@ -1122,53 +1124,49 @@ promote_verified_backup_locked() { # src-rel expected-id [out-manifest] [display
 		clear_current_tmp_vars
 		captured_manifest=""
 		captured_manifest_id=""
+		pvb_manifest_copy=""
+		pvb_mk=""
+		trap 'rm -f -- "${pvb_manifest_copy:-}"; [ -n "${pvb_mk:-}" ] && rm -rf -- "$pvb_mk"' EXIT
 		enter_locked_snapshots_fd9 "$pvb_display" || exit 2
-		pvb_mk=$(mktemp -d "./.staging.recover.XXXXXX") || exit 1
-		pvb_mk_name="${pvb_mk#./}"
 		pvb_src="./$pvb_src_rel"
-		if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
-			! cat < "$pvb_src/$MANIFEST_NAME" > "$pvb_mk/$MANIFEST_NAME" 2>/dev/null; then
-			rm -rf -- "$pvb_mk"
+		pvb_manifest_copy=$(mktemp_manifest) || exit 2
+		pvb_cap_rc=0
+		capture_and_validate_manifest "$pvb_src/$MANIFEST_NAME" "$pvb_require_https" "$pvb_want_id" "$pvb_manifest_copy" "$pvb_display/$pvb_src_rel/$MANIFEST_NAME" 2>/dev/null || pvb_cap_rc=$?
+		if [ "$pvb_cap_rc" -ne 0 ]; then
 			exit 1
 		fi
+		pvb_mk=$(mktemp -d "./.staging.recover.XXXXXX") || exit 1
+		pvb_mk_name="${pvb_mk#./}"
+		if ! cat < "$pvb_manifest_copy" > "$pvb_mk/$MANIFEST_NAME" 2>/dev/null; then
+			exit 1
+		fi
+		rm -f -- "$pvb_manifest_copy"
+		pvb_manifest_copy=""
 		while IFS= read -r pvb_entry || [ -n "$pvb_entry" ]; do
 			[ -n "$pvb_entry" ] || continue
 			pvb_name="${pvb_entry%% *}"
 			if ! check_regular_file "$pvb_src/$pvb_name" "$pvb_name" 2>/dev/null ||
 				! cat < "$pvb_src/$pvb_name" > "$pvb_mk/$pvb_name" 2>/dev/null; then
-				rm -rf -- "$pvb_mk"
 				exit 1
 			fi
 		done <<-EOF
 			$LISTS
 		EOF
 		if ! ( verify_dir "$pvb_mk" "$pvb_want_id" ) >/dev/null 2>&1; then
-			rm -rf -- "$pvb_mk"
 			exit 1
 		fi
-		if [ "$pvb_require_https" -eq 1 ]; then
-			pvb_https_rc=0
-			( validate_manifest_snapshot "$pvb_mk/$MANIFEST_NAME" "$pvb_display/$pvb_src_rel/$MANIFEST_NAME" 1 "$pvb_want_id" ) >/dev/null 2>&1 || pvb_https_rc=$?
-			if [ "$pvb_https_rc" -ne 0 ]; then
-				rm -rf -- "$pvb_mk"
-				[ "$pvb_https_rc" -eq 2 ] && exit 2
-				exit 1
-			fi
-		fi
 		if [ -n "$pvb_out_manifest" ] && ! cat < "$pvb_mk/$MANIFEST_NAME" > "$pvb_out_manifest" 2>/dev/null; then
-			rm -rf -- "$pvb_mk"
 			exit 1
 		fi
 		if [ -n "$pvb_mtime_ref_rel" ] && ! touch -m -r "./$pvb_mtime_ref_rel" -- "$pvb_mk" 2>/dev/null; then
-			rm -rf -- "$pvb_mk"
 			err "could not preserve backup mtime from $pvb_mtime_ref_rel"
 			exit 2
 		fi
 		pvb_mk_id=$(stat_id "$pvb_mk" || true)
 		if [ -z "$pvb_mk_id" ]; then
-			rm -rf -- "$pvb_mk"
 			exit 1
 		fi
+		trap - EXIT
 		emit_pair "$pvb_mk_name" "$pvb_mk_id"
 	) || pvb_stage_rc=$?
 	[ "$pvb_stage_rc" -eq 0 ] || return "$pvb_stage_rc"

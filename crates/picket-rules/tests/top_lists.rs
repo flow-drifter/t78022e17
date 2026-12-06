@@ -12492,8 +12492,27 @@ fi
         std::fs::write(seed_a_dir.join(MANIFEST_NAME), &http_manifest).unwrap();
         assert_rust_and_shell_verify_ok(rig, shell_bin, label, &seed_a_dir, &ids[0]);
 
+        // Spy `mktemp` that records if `.staging.recover.*` is ever allocated inside the cache
+        // before HTTPS validation rejects an ineligible backup manifest.
+        let no_staging_bin = rig.tmp.path().join(format!("cr3-nostage-bin-{label}"));
+        std::fs::create_dir_all(&no_staging_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), no_staging_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &no_staging_bin.join("mktemp"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    *.staging.recover.*) : > \"$STAGING_CREATED_FLAG\" ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/mktemp \"$@\"\n",
+            ),
+        );
+
         // Test BOTH `current/MANIFEST.tsv` AND `snapshots/<id_A>/MANIFEST.tsv` paths (with both
-        // `.hold` and `.replacing` verified non-HTTPS backups) without mutating the named cache.
+        // `.hold` and `.replacing` verified non-HTTPS backups) without creating `.staging.recover.*`
+        // or mutating the named cache.
         for (case_tag, use_hold, via_current, cur_points_b) in [
             ("current-hold", true, true, false),
             ("current-replacing", false, true, false),
@@ -12545,17 +12564,26 @@ fi
                 snaps.join(&ids[0]).join(MANIFEST_NAME)
             };
 
+            let staging_flag = rig.tmp.path().join(format!("cr3-stg-{case_tag}-{label}"));
             std::fs::write(&rig.curl_log, b"").unwrap();
             let out = rig.run_with_shell(
                 shell_bin,
                 &cache,
-                Some(&rig.bin),
-                &[],
+                Some(&no_staging_bin),
+                &[("STAGING_CREATED_FLAG", staging_flag.to_str().unwrap())],
                 &["reproduce", arg_path.to_str().unwrap()],
             );
             assert!(
                 !out.status.success(),
                 "[{label}/{case_tag}] reproduce accepted non-HTTPS backup manifest"
+            );
+            assert!(
+                !staging_flag.exists(),
+                "[{label}/{case_tag}] reproduce created .staging.recover.* before HTTPS check"
+            );
+            assert!(
+                matching_entries(&snaps, ".staging.recover.").is_empty(),
+                "[{label}/{case_tag}] .staging.recover.* present in cache after ineligible reproduce"
             );
             assert!(
                 std::fs::read_to_string(&rig.curl_log).unwrap().is_empty(),
@@ -12604,6 +12632,473 @@ fi
     }
 
     #[cfg(target_os = "linux")]
+    fn run_final_hold_to_named_switch_regressions(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        use std::os::unix::fs::symlink;
+
+        // `mv` stub that lets the earlier `named -> .hold` switch succeed normally, then swaps
+        // `snapshots/` right before the FINAL `.hold -> named` switch on `./current`.
+        let final_mv_bin = rig.tmp.path().join(format!("final-hold-mv-bin-{label}"));
+        std::fs::create_dir_all(&final_mv_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), final_mv_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &final_mv_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "if [ \"$last\" = \"./current\" ] && [ ! -f \"$FINAL_SWAP_HIT\" ]; then\n",
+                "  cur_now=$(/usr/bin/readlink ./current 2>/dev/null || true)\n",
+                "  case \"$cur_now\" in\n",
+                "    snapshots/.hold.*)\n",
+                "      : > \"$FINAL_SWAP_HIT\"\n",
+                "      /usr/bin/mv -- \"$LIVE_SNAPS\" \"$ORIG_SNAPS_DST\"\n",
+                "      /usr/bin/mv -- \"$REPL_SNAPS_SRC\" \"$LIVE_SNAPS\"\n",
+                "      /usr/bin/mv \"$@\"\n",
+                "      if [ -n \"${NEWER_CURRENT_TARGET:-}\" ]; then\n",
+                "        /usr/bin/ln -sfn -- \"$NEWER_CURRENT_TARGET\" \"./.ext.newer\"\n",
+                "        /usr/bin/mv -T -- \"./.ext.newer\" \"./current\"\n",
+                "      fi\n",
+                "      exit 0 ;;\n",
+                "  esac\n",
+                "fi\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+
+        let seed_damaged_a = |name: &str| {
+            let c = rig.tmp.path().join(format!("fh-{name}-{label}"));
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &c,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifests[0].to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            std::fs::write(
+                c.join("snapshots").join(&ids[0]).join("easylist.txt"),
+                b"damaged-before-repair\n",
+            )
+            .unwrap();
+            c
+        };
+
+        // A) Replacement has valid matching `snapshots/A` (former `.hold` absent): keeps
+        //    `current -> snapshots/A`, fails closed on detachment, default `verify` passes,
+        //    and retry from `current/MANIFEST.tsv` succeeds cleanly.
+        let c_ok = seed_damaged_a("valid");
+        let r_ok = rig.tmp.path().join(format!("fh-valid-repl-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &r_ok,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let hit_ok = rig.tmp.path().join(format!("fh-valid-hit-{label}"));
+        let out_ok = rig.run_with_shell(
+            shell_bin,
+            &c_ok,
+            Some(&final_mv_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_ok.to_str().unwrap()),
+                ("LIVE_SNAPS", c_ok.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_ok.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_ok.join("snapshots").to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(
+            hit_ok.exists(),
+            "[{label}] final .hold->named swap hook did not fire"
+        );
+        assert!(!out_ok.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_ok.stderr)
+                .contains("snapshots directory detached from original cache root")
+        );
+        assert_eq!(
+            std::fs::read_link(c_ok.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[0])),
+            "[{label}] final repair switch rolled back to missing .hold instead of keeping valid snapshots/A"
+        );
+        let def_ver = rig.run_with_shell(shell_bin, &c_ok, None, &[], &["verify"]);
+        assert!(
+            def_ver.status.success(),
+            "[{label}] default verify failed after keeping valid snapshots/A: {}",
+            String::from_utf8_lossy(&def_ver.stderr)
+        );
+        assert_eq!(
+            verify_snapshot_checked(&c_ok.join("current")),
+            Ok(Some(ids[0].clone()))
+        );
+        let retry_cur = rig.run_with_shell(
+            shell_bin,
+            &c_ok,
+            Some(&rig.bin),
+            &[],
+            &[
+                "reproduce",
+                c_ok.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            retry_cur.status.success(),
+            "[{label}] retry from current/MANIFEST.tsv failed: {}",
+            String::from_utf8_lossy(&retry_cur.stderr)
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_ok.join("current"), &ids[0]);
+
+        // B) Wrong-ID snapshot at `snapshots/<id_A>` in replacement (contains valid B's files):
+        //    must NOT keep wrong-ID destination; rolls back to `.hold` and fails default `verify`.
+        let c_wrong = seed_damaged_a("wrongid");
+        let r_wrong = rig.tmp.path().join(format!("fh-wrongid-repl-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &r_wrong,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[1].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        std::fs::rename(
+            r_wrong.join("snapshots").join(&ids[1]),
+            r_wrong.join("snapshots").join(&ids[0]),
+        )
+        .unwrap();
+        let hit_wrong = rig.tmp.path().join(format!("fh-wrongid-hit-{label}"));
+        let out_wrong = rig.run_with_shell(
+            shell_bin,
+            &c_wrong,
+            Some(&final_mv_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_wrong.to_str().unwrap()),
+                ("LIVE_SNAPS", c_wrong.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_wrong.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_wrong.join("snapshots").to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(hit_wrong.exists());
+        assert!(!out_wrong.status.success());
+        let wrong_link = std::fs::read_link(c_wrong.join("current")).unwrap();
+        assert!(
+            wrong_link
+                .to_string_lossy()
+                .starts_with(&format!("snapshots/.hold.{}.", ids[0])),
+            "[{label}] wrong-ID replacement was kept instead of rolling back: {}",
+            wrong_link.display()
+        );
+        assert!(
+            !rig.run_with_shell(shell_bin, &c_wrong, None, &[], &["verify"])
+                .status
+                .success()
+        );
+
+        // C) Symlink destination at `snapshots/<id_A>` in replacement pointing to an external
+        //    valid A directory: must NOT keep symlink destination; rolls back to `.hold`.
+        let c_sym = seed_damaged_a("symlink");
+        let ext_a = rig.tmp.path().join(format!("fh-symlink-ext-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &ext_a,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let r_sym_snaps = rig.tmp.path().join(format!("fh-symlink-repl-snaps-{label}"));
+        std::fs::create_dir_all(&r_sym_snaps).unwrap();
+        symlink(ext_a.join("snapshots").join(&ids[0]), r_sym_snaps.join(&ids[0])).unwrap();
+        let hit_sym = rig.tmp.path().join(format!("fh-symlink-hit-{label}"));
+        let out_sym = rig.run_with_shell(
+            shell_bin,
+            &c_sym,
+            Some(&final_mv_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_sym.to_str().unwrap()),
+                ("LIVE_SNAPS", c_sym.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_sym.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_sym_snaps.to_str().unwrap()),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(hit_sym.exists());
+        assert!(!out_sym.status.success());
+        let sym_link = std::fs::read_link(c_sym.join("current")).unwrap();
+        assert!(
+            sym_link
+                .to_string_lossy()
+                .starts_with(&format!("snapshots/.hold.{}.", ids[0])),
+            "[{label}] symlink destination at snapshots/<id> was kept: {}",
+            sym_link.display()
+        );
+        assert!(
+            !rig.run_with_shell(shell_bin, &c_sym, None, &[], &["verify"])
+                .status
+                .success()
+        );
+
+        // D) Newer valid `current -> snapshots/C` installed right after final `.hold -> named`
+        //    `mv -T`: rollback sees a different inode and leaves `current -> snapshots/C` alone.
+        let c_newer = seed_damaged_a("newer");
+        let r_newer = rig.tmp.path().join(format!("fh-newer-repl-{label}"));
+        for m in [&manifests[0], &manifests[2]] {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    &r_newer,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+        }
+        let hit_newer = rig.tmp.path().join(format!("fh-newer-hit-{label}"));
+        let out_newer = rig.run_with_shell(
+            shell_bin,
+            &c_newer,
+            Some(&final_mv_bin),
+            &[
+                ("FINAL_SWAP_HIT", hit_newer.to_str().unwrap()),
+                ("LIVE_SNAPS", c_newer.join("snapshots").to_str().unwrap()),
+                ("ORIG_SNAPS_DST", c_newer.join("snapshots.orig").to_str().unwrap()),
+                ("REPL_SNAPS_SRC", r_newer.join("snapshots").to_str().unwrap()),
+                ("NEWER_CURRENT_TARGET", &format!("snapshots/{}", ids[2])),
+            ],
+            &["reproduce", manifests[0].to_str().unwrap()],
+        );
+        assert!(hit_newer.exists());
+        assert!(!out_newer.status.success());
+        assert_eq!(
+            std::fs::read_link(c_newer.join("current")).unwrap(),
+            PathBuf::from(format!("snapshots/{}", ids[2])),
+            "[{label}] newer current was overwritten after final .hold->named swap"
+        );
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_newer.join("current"), &ids[2]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_pre_staging_manifest_capture_interruption_and_source_change(
+        rig: &ShellRig,
+        shell_bin: &str,
+        label: &str,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let https_manifest = std::fs::read_to_string(&manifests[0]).unwrap();
+        let http_manifest = https_manifest.replacen("https://", "http://", 1);
+        let http_file = rig.tmp.path().join(format!("prestage-http-{label}.tsv"));
+        std::fs::write(&http_file, &http_manifest).unwrap();
+
+        let seed_a = rig.tmp.path().join(format!("prestage-seed-a-{label}"));
+        assert!(
+            rig.run_with_shell(
+                shell_bin,
+                &seed_a,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[0].to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        let seed_a_dir = seed_a.join("snapshots").join(&ids[0]);
+
+        // 1) SIGKILL during outside-cache HTTPS manifest validation of an HTTP-only backup (for
+        //    BOTH `current/MANIFEST.tsv` AND `snapshots/<id_A>/MANIFEST.tsv`): leaves ZERO
+        //    `.staging.recover.*` directories in the cache, zero mutations, zero downloads.
+        let kill_iconv_bin = rig.tmp.path().join(format!("prestage-kill-iconv-{label}"));
+        std::fs::create_dir_all(&kill_iconv_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), kill_iconv_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &kill_iconv_bin.join("iconv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "if [ ! -f \"$KILL_HIT\" ]; then\n",
+                "  : > \"$KILL_HIT\"\n",
+                "  kill -KILL \"$PPID\"\n",
+                "fi\n",
+                "exec /usr/bin/iconv \"$@\"\n",
+            ),
+        );
+        for (tag, via_current) in [("kill-current", true), ("kill-named", false)] {
+            let c_kill = rig.tmp.path().join(format!("prestage-{tag}-{label}"));
+            let snaps_k = c_kill.join("snapshots");
+            let bk_old = snaps_k
+                .join(format!(".replacing.{}.httpkill", ids[0]))
+                .join("old");
+            std::fs::create_dir_all(&bk_old).unwrap();
+            for entry in std::fs::read_dir(&seed_a_dir).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), bk_old.join(entry.file_name())).unwrap();
+            }
+            std::fs::write(bk_old.join(MANIFEST_NAME), &http_manifest).unwrap();
+            symlink(format!("snapshots/{}", ids[0]), c_kill.join("current")).unwrap();
+
+            let kill_hit = rig.tmp.path().join(format!("prestage-kill-hit-{tag}-{label}"));
+            let arg = if via_current {
+                c_kill.join("current").join(MANIFEST_NAME)
+            } else {
+                snaps_k.join(&ids[0]).join(MANIFEST_NAME)
+            };
+            std::fs::write(&rig.curl_log, b"").unwrap();
+            let out_k = rig.run_with_shell(
+                shell_bin,
+                &c_kill,
+                Some(&kill_iconv_bin),
+                &[("KILL_HIT", kill_hit.to_str().unwrap())],
+                &["reproduce", arg.to_str().unwrap()],
+            );
+            assert!(kill_hit.exists(), "[{label}/{tag}] iconv kill hook did not fire");
+            assert!(!out_k.status.success());
+            assert!(
+                matching_entries(&snaps_k, ".staging.recover.").is_empty(),
+                "[{label}/{tag}] SIGKILL during manifest validation left .staging.recover.* in cache"
+            );
+            assert!(!snaps_k.join(&ids[0]).exists());
+            assert!(std::fs::read_to_string(&rig.curl_log).unwrap().is_empty());
+            assert_rust_and_shell_verify_ok(rig, shell_bin, label, &bk_old, &ids[0]);
+        }
+
+        // 2) Changed source manifest right after outside-cache capture/validation (`https -> http`
+        //    before `.staging.recover.*` copies it): promoted snapshot and reproduced snapshot
+        //    MUST contain the exact validated `https://` bytes, never the mutated `http://` source.
+        let mutate_src_bin = rig.tmp.path().join(format!("prestage-mutsrc-bin-{label}"));
+        std::fs::create_dir_all(&mutate_src_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), mutate_src_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &mutate_src_bin.join("mktemp"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    *.staging.recover.*)\n",
+                "      if [ ! -f \"$MUTATE_HIT\" ]; then\n",
+                "        : > \"$MUTATE_HIT\"\n",
+                "        /usr/bin/cp -- \"$MUTATE_CONTENT\" \"$MUTATE_TARGET\"\n",
+                "      fi ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/mktemp \"$@\"\n",
+            ),
+        );
+
+        let c_mut = rig.tmp.path().join(format!("prestage-mut-manifest-{label}"));
+        let snaps_m = c_mut.join("snapshots");
+        let bk_m_old = snaps_m.join(format!(".replacing.{}.srcrace", ids[0])).join("old");
+        std::fs::create_dir_all(&bk_m_old).unwrap();
+        for entry in std::fs::read_dir(&seed_a_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), bk_m_old.join(entry.file_name())).unwrap();
+        }
+        symlink(format!("snapshots/{}", ids[0]), c_mut.join("current")).unwrap();
+        let mut_hit = rig.tmp.path().join(format!("prestage-mut-hit-{label}"));
+        let out_m = rig.run_with_shell(
+            shell_bin,
+            &c_mut,
+            Some(&mutate_src_bin),
+            &[
+                ("MUTATE_HIT", mut_hit.to_str().unwrap()),
+                ("MUTATE_CONTENT", http_file.to_str().unwrap()),
+                ("MUTATE_TARGET", bk_m_old.join(MANIFEST_NAME).to_str().unwrap()),
+            ],
+            &[
+                "reproduce",
+                c_mut.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            mut_hit.exists(),
+            "[{label}] source-manifest mutation hook did not fire"
+        );
+        assert!(
+            out_m.status.success(),
+            "[{label}] reproduce failed after source manifest mutated post-capture: {}",
+            String::from_utf8_lossy(&out_m.stderr)
+        );
+        let promoted_manifest = std::fs::read_to_string(snaps_m.join(&ids[0]).join(MANIFEST_NAME)).unwrap();
+        assert_eq!(
+            promoted_manifest, https_manifest,
+            "[{label}] promoted snapshot did not keep exact validated HTTPS manifest bytes"
+        );
+        assert!(!promoted_manifest.contains("http://"));
+        assert_rust_and_shell_verify_ok(rig, shell_bin, label, &c_mut.join("current"), &ids[0]);
+
+        // 3) Corrupted source list file right after outside-cache manifest capture: `verify_dir`
+        //    against the validated manifest rejects the tampered list copy, cleans up
+        //    `.staging.recover.*`, and never promotes corrupted bytes.
+        let bad_list = rig.tmp.path().join(format!("prestage-badlist-{label}.txt"));
+        std::fs::write(&bad_list, b"corrupted-mid-capture\n").unwrap();
+        let fail_curl_mut_bin = rig.tmp.path().join(format!("prestage-badlist-bin-{label}"));
+        std::fs::create_dir_all(&fail_curl_mut_bin).unwrap();
+        std::fs::copy(mutate_src_bin.join("mktemp"), fail_curl_mut_bin.join("mktemp")).unwrap();
+        ShellRig::write_exec(&fail_curl_mut_bin.join("curl"), "#!/bin/sh\nexit 1\n");
+
+        let c_bad = rig.tmp.path().join(format!("prestage-mut-list-{label}"));
+        let snaps_b = c_bad.join("snapshots");
+        let bk_b_old = snaps_b
+            .join(format!(".replacing.{}.listrace", ids[0]))
+            .join("old");
+        std::fs::create_dir_all(&bk_b_old).unwrap();
+        for entry in std::fs::read_dir(&seed_a_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), bk_b_old.join(entry.file_name())).unwrap();
+        }
+        symlink(format!("snapshots/{}", ids[0]), c_bad.join("current")).unwrap();
+        let bad_hit = rig.tmp.path().join(format!("prestage-badlist-hit-{label}"));
+        let out_b = rig.run_with_shell(
+            shell_bin,
+            &c_bad,
+            Some(&fail_curl_mut_bin),
+            &[
+                ("MUTATE_HIT", bad_hit.to_str().unwrap()),
+                ("MUTATE_CONTENT", bad_list.to_str().unwrap()),
+                ("MUTATE_TARGET", bk_b_old.join("easylist.txt").to_str().unwrap()),
+            ],
+            &[
+                "reproduce",
+                c_bad.join("current").join(MANIFEST_NAME).to_str().unwrap(),
+            ],
+        );
+        assert!(
+            bad_hit.exists(),
+            "[{label}] source-list corruption hook did not fire"
+        );
+        assert!(!out_b.status.success());
+        assert!(
+            !snaps_b.join(&ids[0]).exists(),
+            "[{label}] corrupted list copy was promoted to snapshots/<id>"
+        );
+        assert!(
+            matching_entries(&snaps_b, ".staging.recover.").is_empty(),
+            "[{label}] failed recovery staging leaked after corrupted list copy"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn publication_selection_protocol_inconclusive_backup_and_https_precheck() {
         let rig = ShellRig::new("pub-protocol-inconclusive-https");
@@ -12611,10 +13106,14 @@ fi
 
         for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
             run_publication_protocol_competing_and_external_swaps(&rig, shell_bin, label, &ids, &manifests);
+            run_final_hold_to_named_switch_regressions(&rig, shell_bin, label, &ids, &manifests);
             run_inconclusive_replacing_lookup_preserves_backup_and_reclaims_debris(
                 &rig, shell_bin, label, &ids, &manifests,
             );
             run_reproduce_enforces_https_before_mutating_dangling_backup(
+                &rig, shell_bin, label, &ids, &manifests,
+            );
+            run_pre_staging_manifest_capture_interruption_and_source_change(
                 &rig, shell_bin, label, &ids, &manifests,
             );
         }
