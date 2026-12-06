@@ -725,6 +725,60 @@ pub enum Seeding {
 #[error("{0}")]
 pub struct HelperIncompatible(pub String);
 
+/// One queued fast-path backend operation captured by [`ManualFastBackend`] in offline unit tests.
+#[cfg(test)]
+pub(crate) struct ManualFastOp {
+    op: Op,
+    client: Arc<FwClient>,
+}
+
+#[cfg(test)]
+impl ManualFastOp {
+    pub(crate) fn is_ensure(&self) -> bool {
+        self.op.kind == OpKind::Ensure
+    }
+
+    pub(crate) fn is_delete(&self) -> bool {
+        self.op.kind == OpKind::Delete
+    }
+
+    pub(crate) fn key(&self) -> FwKey {
+        self.op.key
+    }
+
+    pub(crate) fn timeout_s(&self) -> u64 {
+        u64::from(self.op.timeout_s)
+    }
+
+    pub(crate) fn ack_ok(self) {
+        self.client.complete(self.op, &OpResult::Ok);
+    }
+}
+
+/// Offline in-memory fast-queue backend receiver for deterministic barrier-based unit tests.
+#[cfg(test)]
+pub(crate) struct ManualFastBackend {
+    rx: mpsc::Receiver<Op>,
+    client: Arc<FwClient>,
+}
+
+#[cfg(test)]
+impl ManualFastBackend {
+    pub(crate) async fn recv(&mut self) -> Option<ManualFastOp> {
+        self.rx.recv().await.map(|op| ManualFastOp {
+            op,
+            client: Arc::clone(&self.client),
+        })
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<ManualFastOp, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(|op| ManualFastOp {
+            op,
+            client: Arc::clone(&self.client),
+        })
+    }
+}
+
 /// Holds back the running config's `apply` while a config without the helper takes over
 /// ([`FwClient::prepare`]). The control session re-sends the running rules whenever its `apply`
 /// is due again (a wake from [`FwClient::config_active`] it took late, a new connection); one
@@ -886,6 +940,33 @@ impl FwClient {
             .values()
             .filter(|e| e.exp() > now && e.unconfirmed)
             .count()
+    }
+
+    /// Enables an offline manual fast-queue backend for unit tests (no Unix sockets or helper
+    /// process): activates `cfg`'s view, marks the firewall needed and connected, and returns a
+    /// [`ManualFastBackend`] yielding queued ops so tests can deterministically barrier on helper
+    /// acks, inspect emitted backend ops, and assert shadow state.
+    #[cfg(test)]
+    pub(crate) fn enable_manual_backend_for_test(
+        self: &Arc<Self>,
+        cfg: &EdgeConfig,
+    ) -> Option<ManualFastBackend> {
+        self.set_needed(true);
+        self.view.store(Arc::new(View::of(cfg)));
+        self.fast_up.store(true, Relaxed);
+        let rx = self.fast_rx.lock().unwrap_or_else(|p| p.into_inner()).take()?;
+        Some(ManualFastBackend {
+            rx,
+            client: Arc::clone(self),
+        })
+    }
+
+    /// Returns a live key's shadow `allow_exp` (monotonic seconds), or `None` if absent/expired
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn shadow_allow_exp_for_test(&self, key: &FwKey) -> Option<u64> {
+        let now = self.now_s();
+        self.shadow().live(key, now).map(|e| e.allow_exp)
     }
 
     fn set_needed(&self, on: bool) {

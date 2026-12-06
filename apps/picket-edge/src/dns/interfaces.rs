@@ -427,8 +427,14 @@ enum Freshness {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Freshness state and monotonic deadlines published together with `table` and `report`.
+    /// Freshness state and monotonic deadlines published together with `table`, `last_success_ms`,
+    /// and `report`.
     freshness: Freshness,
+    /// Elapsed ms since `clock`'s origin of the most recent successful publication of usable
+    /// interface data, or `None` before any refresh has succeeded. Stored inside `State` so
+    /// overdue or failed attempts never mutate `last_success_ms` and readers always see a single
+    /// coherent snapshot.
+    last_success_ms: Option<u64>,
     /// True when the latest read omitted at least one distinct local address beyond
     /// `MAX_ENTRIES`, tracked separately from inventory report truncation so temporary allows
     /// fail closed while local membership is uncertain.
@@ -441,6 +447,25 @@ struct State {
     report: Option<Arc<InterfaceReport>>,
     /// Counts changes to `report`.
     generation: u64,
+}
+
+struct PreparedRefresh {
+    table: Arc<Table>,
+    items: Vec<Interface>,
+    report_truncated: bool,
+    local_addrs_truncated: bool,
+}
+
+fn prepare_refresh(dump: Dump) -> PreparedRefresh {
+    let (items, inv_truncated) = inventory(&dump.links, &dump.addrs);
+    let report_truncated = inv_truncated || dump.report_truncated || dump.local_addrs_truncated;
+    let table = Arc::new(dump.table.with_broadcasts());
+    PreparedRefresh {
+        table,
+        items,
+        report_truncated,
+        local_addrs_truncated: dump.local_addrs_truncated,
+    }
 }
 
 impl State {
@@ -512,17 +537,14 @@ fn mark_existing_report_unavailable(
 }
 
 pub struct Interfaces {
-    /// Single coherent atomic snapshot of freshness/deadlines, local-address truncation flag,
-    /// last-known table, reported inventory, and inventory generation so readers never observe
-    /// torn state across refresh start, success, failure, timeout, or cancellation.
+    /// Single coherent atomic snapshot of freshness/deadlines, `last_success_ms`, local-address
+    /// truncation flag, last-known table, reported inventory, and inventory generation so readers
+    /// never observe torn state across refresh start, success, failure, timeout, or cancellation.
     state: ArcSwap<State>,
     clock: Monotonic,
     /// Elapsed ms since `clock`'s origin of the most recent refresh attempt (successful or
     /// failed), or [`NEVER_MS`] before any attempt. Rate-limits on-demand refreshes.
     last_attempt_ms: AtomicU64,
-    /// Elapsed ms since `clock`'s origin of the most recent successful read of usable data, or
-    /// [`NEVER_MS`] before any success. Tracked independently of `last_attempt_ms`.
-    last_success_ms: AtomicU64,
     /// True while a refresh attempt is actively in flight.
     refreshing: AtomicBool,
     refresh_now: Notify,
@@ -538,7 +560,6 @@ impl Interfaces {
             state: ArcSwap::from_pointee(State::default()),
             clock,
             last_attempt_ms: AtomicU64::new(NEVER_MS),
-            last_success_ms: AtomicU64::new(NEVER_MS),
             refreshing: AtomicBool::new(false),
             refresh_now: Notify::new(),
         })
@@ -568,7 +589,6 @@ impl Interfaces {
         let now = self.clock.elapsed_ms();
         let valid_until_ms = now.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
         let table = Arc::new(t.with_broadcasts());
-        self.last_success_ms.store(now, Release);
         self.last_attempt_ms.store(now, Release);
         self.state.rcu(|cur| {
             Arc::new(State {
@@ -576,6 +596,7 @@ impl Interfaces {
                     valid_until_ms,
                     in_flight_deadline_ms: None,
                 },
+                last_success_ms: Some(now),
                 local_addrs_truncated,
                 table: Arc::clone(&table),
                 report: cur.report.clone(),
@@ -598,17 +619,13 @@ impl Interfaces {
                 table.nets.push((net.trunc(), index));
             }
         }
-        let now = self.clock.elapsed_ms();
-        self.apply_refresh_at(
-            Dump {
-                table,
-                links,
-                addrs,
-                report_truncated: false,
-                local_addrs_truncated: false,
-            },
-            now,
-        );
+        self.apply_refresh(Dump {
+            table,
+            links,
+            addrs,
+            report_truncated: false,
+            local_addrs_truncated: false,
+        });
     }
 
     /// The inventory to report (#125) together with its [`ReportStamp`] from one coherent state
@@ -646,6 +663,7 @@ impl Interfaces {
             };
             Arc::new(State {
                 freshness: cur.freshness,
+                last_success_ms: cur.last_success_ms,
                 local_addrs_truncated: cur.local_addrs_truncated,
                 table: Arc::clone(&cur.table),
                 report,
@@ -659,7 +677,6 @@ impl Interfaces {
         let now = self.clock.elapsed_ms();
         let valid_until_ms = now.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
         let table = Arc::new(t.with_broadcasts());
-        self.last_success_ms.store(now, Release);
         self.last_attempt_ms.store(now, Release);
         self.state.rcu(|cur| {
             Arc::new(State {
@@ -667,6 +684,7 @@ impl Interfaces {
                     valid_until_ms,
                     in_flight_deadline_ms: None,
                 },
+                last_success_ms: Some(now),
                 local_addrs_truncated: false,
                 table: Arc::clone(&table),
                 report: cur.report.clone(),
@@ -687,6 +705,7 @@ impl Interfaces {
                         in_flight_deadline_ms.map_or(deadline_ms, |d| d.min(deadline_ms)),
                     ),
                 },
+                last_success_ms: cur.last_success_ms,
                 local_addrs_truncated: cur.local_addrs_truncated,
                 table: Arc::clone(&cur.table),
                 report: cur.report.clone(),
@@ -699,6 +718,7 @@ impl Interfaces {
                     mark_existing_report_unavailable(cur.report.as_ref(), cur.generation);
                 Arc::new(State {
                     freshness: Freshness::Unavailable,
+                    last_success_ms: cur.last_success_ms,
                     local_addrs_truncated: cur.local_addrs_truncated,
                     table: Arc::clone(&cur.table),
                     report,
@@ -721,6 +741,7 @@ impl Interfaces {
                         mark_existing_report_unavailable(cur.report.as_ref(), cur.generation);
                     Arc::new(State {
                         freshness: Freshness::Unavailable,
+                        last_success_ms: cur.last_success_ms,
                         local_addrs_truncated: cur.local_addrs_truncated,
                         table: Arc::clone(&cur.table),
                         report,
@@ -735,6 +756,7 @@ impl Interfaces {
                             valid_until_ms: valid_until_ms.min(deadline_ms),
                             in_flight_deadline_ms: None,
                         },
+                        last_success_ms: cur.last_success_ms,
                         local_addrs_truncated: cur.local_addrs_truncated,
                         table: Arc::clone(&cur.table),
                         report: cur.report.clone(),
@@ -763,6 +785,7 @@ impl Interfaces {
             let (report, generation) = updated_inv.unwrap_or_else(|| (cur.report.clone(), cur.generation));
             Arc::new(State {
                 freshness: Freshness::Unavailable,
+                last_success_ms: cur.last_success_ms,
                 local_addrs_truncated: cur.local_addrs_truncated,
                 table: Arc::clone(&cur.table),
                 report,
@@ -771,37 +794,98 @@ impl Interfaces {
         });
     }
 
-    fn apply_refresh_at(&self, dump: Dump, now_ms: u64) {
-        self.last_success_ms.store(now_ms, Release);
-        self.last_attempt_ms.store(now_ms, Release);
-        let (items, inv_truncated) = inventory(&dump.links, &dump.addrs);
-        let report_truncated = inv_truncated || dump.report_truncated || dump.local_addrs_truncated;
-        let table = Arc::new(dump.table.with_broadcasts());
-        let valid_until_ms = now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
+    /// Publishes a prepared refresh atomically only if the monotonic clock at the publication
+    /// boundary (re-checked on every `ArcSwap::rcu` attempt/retry) is still within `deadline_ms`.
+    /// If overdue at publication, transitions directly to `Freshness::Unavailable` while keeping
+    /// the prior table, local-address uncertainty, and `last_success_ms` intact so overdue data
+    /// can never reopen admission or reset usable-data age.
+    fn try_publish_refresh_with_hook(
+        &self,
+        prepared: &PreparedRefresh,
+        started_ms: u64,
+        deadline_ms: Option<u64>,
+        timeout_ms: u64,
+        mut on_rcu_attempt: impl FnMut(usize),
+    ) -> anyhow::Result<()> {
+        let mut attempt = 0usize;
+        let mut published_at: Option<u64> = None;
+        let mut overdue_at: u64 = 0;
         self.state.rcu(|cur| {
+            let now_ms = self.clock.elapsed_ms();
+            let this_attempt = attempt;
+            attempt = attempt.saturating_add(1);
+            if deadline_ms.is_some_and(|d| now_ms > d) {
+                published_at = None;
+                overdue_at = now_ms;
+                let updated_inv = next_inventory(cur.report.as_ref(), cur.generation, None);
+                let next = if cur.freshness == Freshness::Unavailable && updated_inv.is_none() {
+                    Arc::clone(cur)
+                } else {
+                    let (report, generation) =
+                        updated_inv.unwrap_or_else(|| (cur.report.clone(), cur.generation));
+                    Arc::new(State {
+                        freshness: Freshness::Unavailable,
+                        last_success_ms: cur.last_success_ms,
+                        local_addrs_truncated: cur.local_addrs_truncated,
+                        table: Arc::clone(&cur.table),
+                        report,
+                        generation,
+                    })
+                };
+                on_rcu_attempt(this_attempt);
+                return next;
+            }
+            published_at = Some(now_ms);
+            let valid_until_ms = now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE));
             let (report, generation) = next_inventory(
                 cur.report.as_ref(),
                 cur.generation,
-                Some((items.clone(), report_truncated)),
+                Some((prepared.items.clone(), prepared.report_truncated)),
             )
             .unwrap_or_else(|| (cur.report.clone(), cur.generation));
-            Arc::new(State {
+            let next = Arc::new(State {
                 freshness: Freshness::Fresh {
                     valid_until_ms,
                     in_flight_deadline_ms: None,
                 },
-                local_addrs_truncated: dump.local_addrs_truncated,
-                table: Arc::clone(&table),
+                last_success_ms: Some(now_ms),
+                local_addrs_truncated: prepared.local_addrs_truncated,
+                table: Arc::clone(&prepared.table),
                 report,
                 generation,
-            })
+            });
+            on_rcu_attempt(this_attempt);
+            next
         });
+        if let Some(published_ms) = published_at {
+            self.last_attempt_ms.store(published_ms, Release);
+            Ok(())
+        } else {
+            self.last_attempt_ms.store(overdue_at, Release);
+            anyhow::bail!(
+                "interface dump finished late ({} ms > {} ms deadline)",
+                overdue_at.saturating_sub(started_ms),
+                timeout_ms
+            );
+        }
+    }
+
+    fn try_publish_refresh_prepared(
+        &self,
+        prepared: &PreparedRefresh,
+        started_ms: u64,
+        deadline_ms: u64,
+        timeout_ms: u64,
+    ) -> anyhow::Result<()> {
+        self.try_publish_refresh_with_hook(prepared, started_ms, Some(deadline_ms), timeout_ms, |_| {})
     }
 
     #[cfg(test)]
     fn apply_refresh(&self, dump: Dump) {
-        let now = self.clock.elapsed_ms();
-        self.apply_refresh_at(dump, now);
+        let prepared = prepare_refresh(dump);
+        if let Err(e) = self.try_publish_refresh_with_hook(&prepared, 0, None, 0, |_| {}) {
+            unreachable!("unbounded test refresh publication failed: {e}");
+        }
     }
 
     /// Captures one consistent point-in-time snapshot of the interface state for multi-step
@@ -831,10 +915,12 @@ impl Interfaces {
     }
 
     /// Time elapsed since the most recent successful read of usable interface data, or `None`
-    /// before any refresh has succeeded. Failed refresh attempts do not reset this age.
+    /// before any refresh has succeeded. Failed or overdue refresh attempts do not reset this age.
     pub fn last_success_age(&self) -> Option<Duration> {
-        let last = self.last_success_ms.load(Acquire);
-        (last != NEVER_MS).then(|| Duration::from_millis(self.clock.elapsed_ms().saturating_sub(last)))
+        let last = self.state.load().last_success_ms?;
+        Some(Duration::from_millis(
+            self.clock.elapsed_ms().saturating_sub(last),
+        ))
     }
 
     fn on_demand_ready(&self) -> bool {
@@ -946,14 +1032,26 @@ impl Interfaces {
         self.run_with(dump_kernel, || tokio::time::sleep(REFRESH)).await
     }
 
-    async fn run_with<F, Fut, W, Wait>(
+    async fn run_with<F, Fut, W, Wait>(self: Arc<Self>, fetch: F, next_periodic: W) -> anyhow::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Dump>>,
+        W: FnMut() -> Wait,
+        Wait: std::future::Future<Output = ()>,
+    {
+        self.run_with_prepare(fetch, prepare_refresh, next_periodic).await
+    }
+
+    async fn run_with_prepare<F, Fut, P, W, Wait>(
         self: Arc<Self>,
         mut fetch: F,
+        mut prepare: P,
         mut next_periodic: W,
     ) -> anyhow::Result<()>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<Dump>>,
+        P: FnMut(Dump) -> PreparedRefresh,
         W: FnMut() -> Wait,
         Wait: std::future::Future<Output = ()>,
     {
@@ -986,31 +1084,34 @@ impl Interfaces {
             self.last_attempt_ms.store(started_ms, Release);
             let outcome = match fetch().await {
                 Ok(dump) => {
-                    let finished_ms = self.clock.elapsed_ms();
-                    if finished_ms > deadline_ms {
+                    let fetched_ms = self.clock.elapsed_ms();
+                    if fetched_ms > deadline_ms {
                         Err(anyhow::anyhow!(
                             "interface dump finished late ({} ms > {} ms deadline)",
-                            finished_ms.saturating_sub(started_ms),
+                            fetched_ms.saturating_sub(started_ms),
                             timeout_ms
                         ))
                     } else {
-                        Ok((dump, finished_ms))
+                        // Prepare inventory sorting and broadcast generation first, then re-check
+                        // the deadline right at the atomic `ArcSwap::rcu` publication boundary
+                        // (including any RCU retry) so overdue preparation never reopens admission
+                        // or mutates `last_success_ms`.
+                        let prepared = prepare(dump);
+                        self.try_publish_refresh_prepared(&prepared, started_ms, deadline_ms, timeout_ms)
                     }
                 }
                 Err(e) => Err(e),
             };
             match outcome {
-                Ok((dump, finished_ms)) => {
-                    // Atomically publish the new table, cleared in-flight deadline, fresh
-                    // validity window, and updated inventory report in one `State` swap.
-                    self.apply_refresh_at(dump, finished_ms);
+                Ok(()) => {
                     clear.completed = true;
                     warned = false;
                 }
                 Err(e) => {
                     // Atomically transition restricted-listener mappings and the reported
                     // inventory to `Unavailable`, discarding late results so stale mappings
-                    // can never reopen during swaps.
+                    // can never reopen during swaps while keeping prior table, exclusions, and
+                    // `last_success_ms` intact.
                     self.mark_unavailable();
                     clear.completed = true;
                     if !warned {
@@ -7201,5 +7302,199 @@ mod tests {
         assert!(!ifs2.available());
         assert!(!ifs2.report().unwrap().available);
         assert_eq!(ifs2.name_of(2), None);
+    }
+
+    #[tokio::test]
+    async fn publication_deadline_checked_after_preparation_and_on_rcu_retry_preserves_prior_state() {
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let wan4: IpAddr = "192.168.5.1".parse().unwrap();
+        let overdue4: IpAddr = "10.88.0.1".parse().unwrap();
+        let retry_overdue4: IpAddr = "10.99.0.1".parse().unwrap();
+
+        // 1. Deterministic clock advancement during inventory/broadcast preparation inside
+        // `run_with_prepare`:
+        // - Round 1 (t = 0): succeeds (`br0`, `lan4`).
+        // - Round 2 (t = 3_000ms, deadline = 8_000ms): `fetch` finishes at t = 7_500ms, then
+        //   preparation advances clock by +500ms to EXACT deadline (t = 8_000ms) -> succeeds!
+        // - Round 3 (t = 11_000ms, deadline = 16_000ms): `fetch` finishes at t = 15_500ms (before
+        //   deadline!), then preparation advances clock by +501ms to t = 16_001ms (1ms PAST
+        //   deadline!) -> refused at publication boundary; never reopens admission; keeps prior
+        //   table (`wan0`), prior exclusions (`is_local`, `is_local_broadcast`,
+        //   `interface_for_client`, `local_addrs_uncertain`), prior report items (marked
+        //   unavailable), and prior `last_success_ms`!
+        let ifs = Interfaces::with_manual_clock();
+        let round = Arc::new(AtomicU64::new(0));
+        let periodic = Arc::new(Notify::new());
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let r_fetch = Arc::clone(&round);
+        let ifs_fetch = Arc::clone(&ifs);
+        let r_prep = Arc::clone(&round);
+        let ifs_prep = Arc::clone(&ifs);
+        let p = Arc::clone(&periodic);
+        let task = tokio::spawn(Arc::clone(&ifs).run_with_prepare(
+            move || {
+                let n = r_fetch.fetch_add(1, Relaxed);
+                let ifs_fetch = Arc::clone(&ifs_fetch);
+                async move {
+                    match n {
+                        0 => Ok(dump_for(vec![link(2, "br0")], vec![(lan4, 24, 2)])),
+                        1 => {
+                            // Finish fetch 500ms before DUMP_TIMEOUT.
+                            ifs_fetch.clock.advance(Duration::from_millis(4_500));
+                            let mut d = dump_for(vec![link(5, "wan0")], vec![(wan4, 24, 5)]);
+                            d.local_addrs_truncated = true;
+                            Ok(d)
+                        }
+                        _ => {
+                            // Finish fetch 500ms before DUMP_TIMEOUT.
+                            ifs_fetch.clock.advance(Duration::from_millis(4_500));
+                            Ok(dump_for(vec![link(9, "overdue0")], vec![(overdue4, 24, 9)]))
+                        }
+                    }
+                }
+            },
+            move |dump| {
+                let n = r_prep.load(Relaxed);
+                let prepared = prepare_refresh(dump);
+                match n {
+                    // Round 2: preparation lands at exact deadline (t = 8_000ms).
+                    2 => ifs_prep.clock.advance(Duration::from_millis(500)),
+                    // Round 3: preparation crosses 1ms past deadline (t = 16_001ms).
+                    3 => ifs_prep.clock.advance(Duration::from_millis(501)),
+                    _ => {}
+                }
+                prepared
+            },
+            move || {
+                done_tx.send(()).ok();
+                let p = Arc::clone(&p);
+                async move { p.notified().await }
+            },
+        ));
+
+        // Round 1 at t = 0: clean publication.
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs.last_success_age(), Some(Duration::ZERO));
+
+        // Round 2 at t = 3_000ms -> fetch finishes at 7_500ms, prepare finishes at exact deadline
+        // 8_000ms: publication MUST succeed and update `last_success_ms` to 8_000ms.
+        ifs.clock.advance(Duration::from_secs(3));
+        periodic.notify_one();
+        done_rx.recv().await.unwrap();
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(5).as_deref(), Some("wan0"));
+        assert_eq!(ifs.name_of(2), None);
+        assert!(ifs.local_addrs_uncertain());
+        assert_eq!(ifs.last_success_age(), Some(Duration::ZERO));
+        assert!(ifs.report().unwrap().available);
+        assert_eq!(ifs.report().unwrap().items[0].name, "wan0");
+
+        // Round 3 at t = 11_000ms -> fetch finishes at 15_500ms (within deadline!), prepare
+        // finishes at 16_001ms (1ms past deadline!): publication MUST be refused at the publication
+        // boundary without reopening admission or mutating prior table/exclusions/`last_success`.
+        ifs.clock.advance(Duration::from_secs(3));
+        periodic.notify_one();
+        done_rx.recv().await.unwrap();
+        assert!(!ifs.available());
+        assert!(!ifs.snapshot().available());
+        assert_eq!(ifs.name_of(5), None);
+        assert_eq!(ifs.name_of(9), None);
+        assert_eq!(ifs.interface_of(overdue4), None);
+        // Overdue dump must NOT replace prior table or defensive exclusions!
+        assert!(!ifs.is_local(overdue4));
+        assert!(ifs.is_local(wan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 5, 255)));
+        assert_eq!(
+            ifs.interface_for_client("192.168.5.42".parse().unwrap())
+                .as_deref(),
+            Some("wan0")
+        );
+        assert!(
+            ifs.local_addrs_uncertain(),
+            "prior local-address uncertainty must be preserved on overdue refusal"
+        );
+        // `last_success_age` must reflect Round 2 (t = 8_000ms -> age = 8_001ms), NOT Round 3!
+        assert_eq!(ifs.last_success_age(), Some(Duration::from_millis(8_001)));
+        assert_eq!(ifs.last_attempt_age(), Some(Duration::ZERO));
+        let rep = ifs.report().unwrap();
+        assert!(!rep.available);
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(rep.items[0].name, "wan0");
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        // 2. Deterministic `ArcSwap::rcu` retry crossing the deadline boundary:
+        // Start with a healthy table at t = 0 (`br0`, `lan4`, `local_addrs_truncated = true`),
+        // begin an in-flight refresh at t = 3_000ms (`deadline = 8_000ms`), advance clock to
+        // exact deadline `t = 8_000ms`, then force an RCU retry where attempt 0 sees
+        // `t = 8_000ms <= deadline` but before CAS completes a concurrent state update runs and
+        // clock advances +1ms to `t = 8_001ms > deadline`. Attempt 1 (retry) MUST observe overdue
+        // state, refuse publication, transition to `Unavailable`, and preserve prior table,
+        // exclusions, and `last_success_ms`!
+        let ifs_rcu = Interfaces::with_manual_clock();
+        let mut init_dump = dump_for(vec![link(2, "br0")], vec![(lan4, 24, 2)]);
+        init_dump.local_addrs_truncated = true;
+        ifs_rcu.apply_refresh(init_dump);
+        assert!(ifs_rcu.available());
+        assert_eq!(ifs_rcu.last_success_age(), Some(Duration::ZERO));
+
+        ifs_rcu.clock.advance(Duration::from_secs(3));
+        let started_ms = ifs_rcu.clock.elapsed_ms();
+        let timeout_ms = picket_api::duration::as_millis_u64(DUMP_TIMEOUT);
+        let deadline_ms = started_ms + timeout_ms;
+        ifs_rcu.begin_refresh(started_ms, deadline_ms);
+        ifs_rcu.clock.advance(DUMP_TIMEOUT); // exact deadline: t = 8_000ms
+
+        let prepared = prepare_refresh(dump_for(vec![link(11, "retry0")], vec![(retry_overdue4, 24, 11)]));
+        let mut rcu_attempts = 0usize;
+        let err = ifs_rcu
+            .try_publish_refresh_with_hook(&prepared, started_ms, Some(deadline_ms), timeout_ms, |attempt| {
+                rcu_attempts += 1;
+                if attempt == 0 {
+                    // Advance clock 1ms past deadline AND swap `state` concurrently so
+                    // attempt 0's CAS fails and `ArcSwap::rcu` must retry!
+                    ifs_rcu.clock.advance(Duration::from_millis(1));
+                    ifs_rcu.state.rcu(|cur| {
+                        Arc::new(State {
+                            freshness: cur.freshness,
+                            last_success_ms: cur.last_success_ms,
+                            local_addrs_truncated: cur.local_addrs_truncated,
+                            table: Arc::clone(&cur.table),
+                            report: cur.report.clone(),
+                            generation: cur.generation,
+                        })
+                    });
+                }
+            })
+            .expect_err("RCU retry past deadline must refuse overdue publication");
+        assert!(
+            err.to_string().contains("deadline"),
+            "unexpected overdue error: {err}"
+        );
+        assert!(
+            rcu_attempts >= 2,
+            "expected at least 2 RCU attempts, saw {rcu_attempts}"
+        );
+        assert!(!ifs_rcu.available());
+        assert!(!ifs_rcu.snapshot().available());
+        assert_eq!(ifs_rcu.name_of(2), None);
+        assert_eq!(ifs_rcu.name_of(11), None);
+        assert!(!ifs_rcu.is_local(retry_overdue4));
+        assert!(ifs_rcu.is_local(lan4));
+        assert!(ifs_rcu.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        assert!(ifs_rcu.local_addrs_uncertain());
+        assert_eq!(
+            ifs_rcu.last_success_age(),
+            Some(Duration::from_millis(8_001)),
+            "overdue RCU retry must preserve prior last_success_ms"
+        );
+        let rcu_rep = ifs_rcu.report().unwrap();
+        assert!(!rcu_rep.available);
+        assert_eq!(rcu_rep.items.len(), 1);
+        assert_eq!(rcu_rep.items[0].name, "br0");
     }
 }
