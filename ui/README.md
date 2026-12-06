@@ -194,8 +194,8 @@ shows up in the UI after this step without UI code.
   provider check, the light lane). A report can be missed (a reconnect, `lagged`, a `job`
   event's `dropped`), and those re-read the statuses: a held report of a running job ends once a
   status read sent after it arrived says the job isn't running (`api/order.ts` orders reports and
-  reads). Build now follows its build from the click, so events that come before the request's
-  answer count, and a status read after the answer that shows no build ends it.
+  reads). Build now follows the accepted request and reads its recorded outcome, including when
+  the event stream reconnects or the compiler finishes before the page sees a running job.
 - Import… sends feed settings only for a file that declares none (core refuses, `422` naming the
   field, one that differs from an export's) and shows core's issues in the dialog.
 - Every `limit` the UI sends is a constant inside core's bounds (core 07acc1c refuses one outside

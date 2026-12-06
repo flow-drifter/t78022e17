@@ -236,6 +236,19 @@ describe("following a change", () => {
     expect(here.result.current).toBeNull();
   });
 
+  it("delivers a displayed save's effects while a second write is reserved", () => {
+    const key = "bundle:office";
+    const here = renderHook(() => useFollow(key));
+    const effects = { builds: ["office"], build_revisions: { office: "v1:2" }, edges: [], none: false };
+    act(() => {
+      const saved = startFollow(key, { what: "Settings saved", pendingWrite: true });
+      const pending = reserveFollow(key);
+      followEffects(key, effects, saved);
+      endFollow(key, pending);
+    });
+    expect(here.result.current).toMatchObject({ what: "Settings saved", pendingWrite: false, effects });
+  });
+
   it("reserves follow ownership on action start so stale late commits cannot replace a newer writer and failed writes preserve an earlier displayed follow", () => {
     const here = renderHook(() => useFollow("profile:kids"));
     let priorId = 0;

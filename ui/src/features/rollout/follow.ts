@@ -91,7 +91,7 @@ export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & 
 export function followEffects(key: string, effects: Follow["effects"] | null | undefined, id?: number) {
   const f = follows.get(key);
   if (!f) return;
-  if (id !== undefined && (f.id !== id || owners.get(key) !== id)) return;
+  if (id !== undefined && f.id !== id) return;
   if (!effects && !f.pendingWrite) return;
   follows.set(key, { ...f, ...(effects ? { effects } : {}), pendingWrite: false });
   emit();
