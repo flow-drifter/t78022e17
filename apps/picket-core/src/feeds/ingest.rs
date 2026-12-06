@@ -326,8 +326,7 @@ impl ParseFailed {
         use std::io::ErrorKind::{InvalidData, InvalidInput};
         let msg = format!("cannot read the file: {e}");
         if e.get_ref()
-            .and_then(|r| r.downcast_ref::<crate::blobs::DigestMismatch>())
-            .is_some()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<crate::blobs::DigestMismatch>)
         {
             Self::DigestMismatch(msg)
         } else if crate::store::io_lost(e) || matches!(e.kind(), InvalidData | InvalidInput) {
@@ -568,15 +567,13 @@ impl<R: std::io::Read> std::io::Read for Progress<R> {
                 }
                 self.failed = true;
                 let mut audit = self.audit.borrow_mut();
-                if e.get_ref()
-                    .and_then(|r| r.downcast_ref::<crate::blobs::DigestMismatch>())
-                    .is_some()
-                {
-                    audit
-                        .mismatch
-                        .get_or_insert_with(|| format!("cannot read the file: {e}"));
-                } else if audit.io_err.is_none() {
-                    audit.io_err = Some(ParseFailed::read(&e));
+                match ParseFailed::read(&e) {
+                    ParseFailed::DigestMismatch(msg) => {
+                        audit.mismatch.get_or_insert(msg);
+                    }
+                    failure => {
+                        audit.io_err.get_or_insert(failure);
+                    }
                 }
                 Err(e)
             }
@@ -766,50 +763,11 @@ where
     if let Some(e) = failed {
         return Err(e.into());
     }
-    let mut misp_type = None;
-    if params.format == crate::config::model::FeedFormat::MispWarninglist {
-        // The list's type, and its `picket_first_seen` dates (feeds.md §4): each dates the
-        // staged entries written as its value, the earliest winning. Open/read/digest failures
-        // propagate; only a JSON syntax error on a verified malformed document yields no metadata.
-        let type_reader = open().map_err(|e| {
-            audit
-                .borrow_mut()
-                .take_err()
-                .unwrap_or_else(|| ParseFailed::read(&e))
-        })?;
-        let type_res = super::misp::list_type(type_reader);
-        audit.borrow_mut().verify_all_passes()?;
-        misp_type = match type_res {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
-            Err(e) => return Err(ParseFailed::read(&e)),
-        };
-
-        let mut stage_err: Option<String> = None;
-        let dates_reader = open().map_err(|e| {
-            audit
-                .borrow_mut()
-                .take_err()
-                .unwrap_or_else(|| ParseFailed::read(&e))
-        })?;
-        let dates_res = super::misp::first_seen(dates_reader, |k, d| {
-            let date =
-                picket_rules::formats::parse_rfc3339(d.trim()).map(|t| t.min(run_time).as_microsecond());
-            stage.push_date(&k, date).map_err(|e| {
-                stage_err = Some(e.to_string());
-                std::io::Error::other("cannot stage a date")
-            })
-        });
-        audit.borrow_mut().verify_all_passes()?;
-        if let Some(e) = stage_err {
-            return Err(format!("cannot stage the file's dates: {e}").into());
-        }
-        match dates_res {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
-            Err(e) => return Err(ParseFailed::read(&e)),
-        }
-    }
+    let misp_type = if params.format == crate::config::model::FeedFormat::MispWarninglist {
+        stage_misp_metadata(&mut open, &audit, &mut stage, run_time)?
+    } else {
+        None
+    };
     let collapse = stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
@@ -820,6 +778,52 @@ where
         drops,
         misp_type,
     })
+}
+
+/// Stages first-seen dates and reads the list type. Only a syntax error on verified
+/// input can yield missing metadata.
+fn stage_misp_metadata<R: std::io::BufRead>(
+    mut open_reader: impl FnMut() -> std::io::Result<R>,
+    audit: &std::cell::RefCell<ReadAudit>,
+    stage: &mut Stage,
+    run_time: Timestamp,
+) -> std::result::Result<Option<String>, ParseFailed> {
+    let mut open = || {
+        open_reader().map_err(|e| {
+            audit
+                .borrow_mut()
+                .take_err()
+                .unwrap_or_else(|| ParseFailed::read(&e))
+        })
+    };
+    let type_reader = open()?;
+    let type_res = super::misp::list_type(type_reader);
+    audit.borrow_mut().verify_all_passes()?;
+    let misp_type = match type_res {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(e) => return Err(ParseFailed::read(&e)),
+    };
+
+    let mut stage_err: Option<String> = None;
+    let dates_reader = open()?;
+    let dates_res = super::misp::first_seen(dates_reader, |k, d| {
+        let date = picket_rules::formats::parse_rfc3339(d.trim()).map(|t| t.min(run_time).as_microsecond());
+        stage.push_date(&k, date).map_err(|e| {
+            stage_err = Some(e.to_string());
+            std::io::Error::other("cannot stage a date")
+        })
+    });
+    audit.borrow_mut().verify_all_passes()?;
+    if let Some(e) = stage_err {
+        return Err(format!("cannot stage the file's dates: {e}").into());
+    }
+    match dates_res {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {}
+        Err(e) => return Err(ParseFailed::read(&e)),
+    }
+    Ok(misp_type)
 }
 
 fn cut(s: &str, max: usize) -> String {
