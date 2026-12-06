@@ -36,6 +36,7 @@ fi
 # Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.
 sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
 dev_root="${PLAN153_DEV_DIR:-/dev}"
+sys_fs_btrfs="${PLAN153_SYS_FS_BTRFS_DIR:-/sys/fs/btrfs}"
 if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
   echo "ERROR: physical block device counter unreadable at $sys_block/$block_dev/stat" >&2
   exit 1
@@ -62,10 +63,27 @@ fi
 
 # Verify BEFORE claiming out_arg that work_dir resides on a real block filesystem backed solely
 # by the single physical whole disk /dev/$block_dev (whole disk, direct partition, stacked device,
-# or partition on a stacked device), not tmpfs, a multi-disk dm/md array, or an unrelated disk.
+# partition on a stacked device, or fully enumerated single-disk Btrfs), not tmpfs, a multi-disk
+# dm/md/Btrfs array, an unprovable multi-device filesystem (e.g. ZFS/bcachefs), or an unrelated disk.
 mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
 mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
-storage_meta=$(python3 "$validator" check-storage "$mount_src" "$mount_fstype" "$block_dev" --sys-block "$sys_block" --dev-root "$dev_root")
+mount_uuid=$(findmnt -n -o UUID --target "$work_dir" 2>/dev/null || true)
+mount_opts=$(findmnt -n -o OPTIONS --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $4; exit}' /proc/mounts)
+check_storage_args=(
+  "$mount_src"
+  "$mount_fstype"
+  "$block_dev"
+  --sys-block "$sys_block"
+  --dev-root "$dev_root"
+  --sys-fs-btrfs "$sys_fs_btrfs"
+)
+if [[ -n $mount_uuid ]]; then
+  check_storage_args+=(--fs-uuid "$mount_uuid")
+fi
+if [[ -n $mount_opts ]]; then
+  check_storage_args+=(--mount-options "$mount_opts")
+fi
+storage_meta=$(python3 "$validator" check-storage "${check_storage_args[@]}")
 nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
 
 # A run's results stand alone: the output directory must not exist yet, and the run claims it

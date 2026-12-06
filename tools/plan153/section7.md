@@ -432,31 +432,40 @@ predate these fixes):
   (holding config fetches while arming) and records only publications that advance `executed.ran`
   for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
   version refreshes such as the storage follower's.
-- **`heap_verify` and `live_window` plan inputs, live-heap tracking, and RSS observations.**
-  `edge_heap_measure.rs` now reads the runtime's own `ObjectPlan` via `BundleManager::last_plan`
-  (`testkit`) instead of calling `plan_object` with default inputs, and `verify_revert_publications`
-  resolves `fail_batch_index` from that captured runtime plan so it stays consistent with
-  `planned_batches`. Live heap tracking replaces 500 µs polling with `tools/plan153/peak-alloc`
-  (`PeakAlloc`, a linearizable spinlock-serialized global allocator wrapper over
-  `std::alloc::System`, explicitly excluded from root workspace membership alongside
-  `tools/plan153/proc-cpu`), capturing exact Rust-owned live heap bytes, whole-window high-water
-  mark, and causal per-batch `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation
-  (out-of-place system `realloc` copies remain allocator-internal and are observed via OS RSS).
-  Inside `WitnessObserver::published` and `SharedRss` (including the 500 µs background `RssSampler`
-  thread), all observer and `/proc` sampling bookkeeping runs inside per-thread
-  `PeakAlloc::without_tracking` scopes (const-initialized TLS, panic-safe, leaving concurrent edge
-  worker threads tracked normally). `PeakAlloc` stores an inline ownership tag immediately before
-  every user pointer (O(1), zero auxiliary ownership map or recursive allocations) so allocations
-  created inside `without_tracking` remain untracked even if resized or freed in another scope or
-  thread, while real product allocations remain tracked even if resized or freed during observer
-  bookkeeping; witness lookups read cold page files via a read-only `FilePages` wrapper so they
-  never mutate `edge.metrics.cold`. Target config staging (`prepare_activation`) and `RssSampler`
-  startup/warm-up run strictly before BOTH `rss.start_window()` and `GLOBAL.start_window()` (with
-  the replaced `MockCore` manifest retained until after capture stops, eliminating pre-activation
-  config-gate disposal from the measured window). Consequently, neither callback scratch
-  (`executed.ran`, `rss_snap`, `cap.snaps`), background `/proc/self/status` reads, nor test-driver
-  staging perturbs activation-wide `global_peak_bytes` or quiet/retained exact reserve checks, and
-  `GLOBAL.take_batch_and_reset()` transitions batches atomically with no inter-batch blind window.
+- **`heap_verify` and `live_window` plan inputs, out-of-process mock core, live-heap tracking, and
+  RSS observations.** `edge_heap_measure.rs` isolates `MockCore` in a dedicated child OS process
+  (`IsolatedMockCore`, communicating over a private Unix control socket) so serving multi-MiB
+  bundle blobs and TLS/HTTP/WS buffers induces zero mock-server tracked heap (`PeakAlloc`) or OS
+  RSS (`VmRSS`/`VmHWM`) in the measured `picket-edge` process. It captures the runtime's own
+  `ObjectPlan` via `PublicationObserver::planned` (`testkit`) strictly inside
+  `GLOBAL.without_tracking`, returning `true` so `BundleManager` skips its testkit-only
+  `self.last_plan` clone on the tracked heap while real product `plan_object` construction remains
+  tracked; `verify_revert_publications` resolves `fail_batch_index` from that captured runtime plan
+  so it stays consistent with `planned_batches`. Live heap tracking replaces 500 µs polling with
+  `tools/plan153/peak-alloc` (`PeakAlloc`, a linearizable spinlock-serialized global allocator
+  wrapper over `std::alloc::System`, explicitly excluded from root workspace membership alongside
+  `tools/plan153/proc-cpu`; its exact-byte unit tests run on isolated `PeakAlloc` instances and its
+  `#[global_allocator]` exact-byte suite runs in a dedicated single-test integration binary so
+  ordinary parallel `cargo test` with default output capture has zero libtest worker noise),
+  capturing exact Rust-owned live heap bytes, whole-window high-water mark, and causal per-batch
+  `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation (out-of-place system `realloc` copies
+  remain allocator-internal and are observed via OS RSS). Inside `WitnessObserver` (`planned` and
+  `published`) and `SharedRss` (including the 500 µs background `RssSampler` thread), all observer
+  and `/proc` sampling bookkeeping runs inside per-thread `PeakAlloc::without_tracking` scopes
+  (const-initialized TLS, panic-safe, leaving concurrent edge worker threads tracked normally).
+  `PeakAlloc` stores an inline ownership tag immediately before every user pointer (O(1), zero
+  auxiliary ownership map or recursive allocations) so allocations created inside `without_tracking`
+  remain untracked even if resized or freed in another scope or thread, while real product
+  allocations remain tracked even if resized or freed during observer bookkeeping; witness lookups
+  read cold page files via a read-only `FilePages` wrapper so they never mutate `edge.metrics.cold`.
+  Target config staging (`prepare_activation`, held in the child `IsolatedMockCore` process) and
+  `RssSampler` startup/warm-up run strictly before BOTH `rss.start_window()` and
+  `GLOBAL.start_window()`, and `publish_and_notify` triggers the child swap with zero parent heap
+  allocations or deallocations. Consequently, neither mock-server blob serving, testkit `last_plan`
+  cloning, callback scratch (`executed.ran`, `rss_snap`, `cap.snaps`), background
+  `/proc/self/status` reads, nor test-driver staging perturbs activation-wide `global_peak_bytes`,
+  per-batch live-heap peaks, or OS RSS, and `GLOBAL.take_batch_and_reset()` transitions batches
+  atomically with no inter-batch blind window.
   For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
   calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
   causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
@@ -492,10 +501,14 @@ predate these fixes):
   `PLAN153_REPEATS`, and a readable physical `/sys/block/<block_dev>/stat` counter up front before
   claiming the work lock, and verifies workload-filesystem -> single physical backing-disk lineage
   (`verify_campaign.py check-storage`, proving `/dev/<block_dev>` is a single physical whole disk
-  with no slaves and that the work directory's mounted source — direct path, udev/LVM/md/mapper
-  alias, whole disk, direct partition, stacked device, or partition on a stacked device — resolves
-  exclusively to `/dev/<block_dev>` rather than `tmpfs`, a multi-disk `dm`/`md` array, or an
-  unrelated disk) before claiming the output directory; verifies and runs all four binaries (adding
+  with no slaves, enumerating every Btrfs member device under `/sys/fs/btrfs/<fsid>/devices`
+  without writing volume UUIDs to `machine.txt`, refusing unenumerable/degraded Btrfs, refusing
+  unprovable multi-device filesystems such as `zfs`/`bcachefs` and external `logdev=`/`rtdev=`/
+  `journal_dev=` options, and proving that the work directory's mounted source — direct path,
+  udev/LVM/md/mapper alias, whole disk, direct partition, stacked device, partition on a stacked
+  device, or every member of a same-disk Btrfs filesystem — resolves exclusively to
+  `/dev/<block_dev>` rather than `tmpfs`, a multi-disk `dm`/`md`/Btrfs array, or an unrelated disk)
+  before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
   `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture and `PLAN153_REPEATS` up
@@ -517,9 +530,11 @@ predate these fixes):
   sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt` and all four
   live-edge logs, validates runner architecture across `machine.txt` and every artifact (requiring
   `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a single physical
-  whole-disk `block_dev`, verified source/parent/single-disk storage lineage (rejecting mismatched
-  direct sources such as `/dev/sda1` claimed as an NVMe partition, multi-disk `dm`/`md` arrays, and
-  `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters (`% 512 == 0` and
+  whole-disk `block_dev`, verified source/parent/member single-disk storage lineage (requiring
+  `storage_fs_members` and `btrfs_members:` chains for `btrfs`, refusing unenumerated Btrfs,
+  multi-disk `dm`/`md`/Btrfs arrays, unprovable multi-device filesystems such as `zfs`/`bcachefs`,
+  mismatched direct sources such as `/dev/sda1` claimed as an NVMe partition, and `tmpfs`), and
+  sector-aligned positive `block_dev_host_write_bytes` counters (`% 512 == 0` and
   `% storage_logical_block_size == 0`) on every active write window of `compaction_ssd_x86.json`
   for `unifi-arm64`.
 

@@ -134,6 +134,14 @@ pub trait PublicationObserver: std::fmt::Debug + Send + Sync {
     /// may read pages here, or run queries through the DNS pipeline on `edge` (the state just
     /// stored is the one they load; the object-level gate of #153 §3.11 does this).
     fn published(&self, edge: &Edge, state: &ActiveState);
+
+    /// Runs synchronously when preflight produces an [`plan::object::ObjectPlan`] for `object_id`.
+    ///
+    /// Return `true` when the observer consumes the plan itself so `BundleManager` skips the
+    /// testkit-only `self.last_plan` clone on the tracked heap.
+    fn planned(&self, _object_id: &str, _plan: &plan::object::ObjectPlan) -> bool {
+        false
+    }
 }
 
 /// Knobs tests shorten.
@@ -3000,8 +3008,15 @@ impl BundleManager {
             };
             #[cfg(feature = "testkit")]
             {
-                *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some((t.object_id.clone(), object.clone()));
+                let consumed = self
+                    .tuning
+                    .observe
+                    .as_ref()
+                    .is_some_and(|observer| observer.planned(&t.object_id, &object));
+                if !consumed {
+                    *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((t.object_id.clone(), object.clone()));
+                }
             }
             *self.executed.lock().unwrap_or_else(|p| p.into_inner()) =
                 executed::Executed::of(&t.object_id, &object);

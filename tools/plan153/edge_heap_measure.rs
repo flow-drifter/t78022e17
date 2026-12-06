@@ -15,7 +15,12 @@
 //!   importing stale `VmHWM` on any `clear_refs` failure, and reports observed RSS values and
 //!   observational relations only — emitting no definitive RSS coverage verdict (`null`) rather
 //!   than issuing false passes or false failures.
-//! - Uses `PublicationObserver` (`Tuning.bundles.observe`), `edge.bundles.last_plan()`, and
+//! - Isolates `MockCore` in a dedicated child OS process (`IsolatedMockCore`) so serving multi-MiB
+//!   bundle blobs and TLS/HTTP/WS buffers induces zero mock-server heap or OS RSS in the measured
+//!   `picket-edge` process.
+//! - Uses `PublicationObserver` (`Tuning.bundles.observe` — both `published` and `planned`,
+//!   capturing the runtime `ObjectPlan` inside `GLOBAL.without_tracking` so the testkit-only
+//!   `BundleManager::last_plan` clone never allocates on the tracked heap) and
 //!   `edge.bundles.executed()` to prove:
 //!   1. Layered activation genuinely attaches and serves `overrides.bin` on intermediate publications
 //!      (`Bundle::layer_bytes() > 0`, `BundleParts.transition.len() == 2`),
@@ -25,7 +30,7 @@
 //!      refreshes such as the storage follower's), and the sampler/test wait synchronizes with
 //!      the publisher's last callback before stopping capture or reading peaks,
 //!   5. Aligned whole-activation AND per-batch boundary live heap / RSS / accounted-memory checks
-//!      against the runtime's own `ObjectPlan` (`edge.bundles.last_plan()`) across tight,
+//!      against the runtime's own `ObjectPlan` (`WitnessObserver::planned`) across tight,
 //!      intermediate (128 MiB), and UniFi-default (384 MiB) budgets,
 //!   6. Exact mid-activation revert verification (`verify_revert_publications`) proving how many
 //!      forward shard-swap batches published before 404, how many reverse `"revert ..."` batches ran,
@@ -850,6 +855,7 @@ struct CaptureState {
     final_rss_reset_error: Option<String>,
     next_batch_start_heap: isize,
     next_batch_start_rss_kib: u64,
+    last_plan: Option<(String, ObjectPlan)>,
     snaps: Vec<PubSnapshot>,
 }
 
@@ -860,6 +866,7 @@ struct ObservedCapture {
     final_peak_rss_kib: Option<u64>,
     final_rss_window_hwm_backed: bool,
     final_rss_reset_error: Option<String>,
+    last_plan: Option<(String, ObjectPlan)>,
     snaps: Vec<PubSnapshot>,
 }
 
@@ -896,54 +903,461 @@ impl picket_bundle::page::PageReader for ReadOnlyPages<'_> {
     }
 }
 
-/// Pre-split target config staged before RSS/heap baselines while `MockCore` still serves the
-/// previous config, so Edge cannot fetch `o2` prematurely and no `config_gate` receiver is held or
-/// dropped across the measured window.
-struct PreparedActivation {
-    object_id: String,
-    manifest: Vec<u8>,
-    config_id: String,
+const MOCK_CORE_CTL_ENV: &str = "PLAN153_MOCK_CORE_CTL_SOCK";
+
+struct IsolatedCtl {
+    writer: std::os::unix::net::UnixStream,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
 }
 
-/// Keeps the staged `object_id` and replaced `MockCore` manifest/config_id alive until after
-/// capture stops so swapping in `o2` performs zero allocations and zero deallocations inside
-/// the measured window.
-struct ReplacedMockConfig {
-    _object_id: String,
-    _manifest: Option<Vec<u8>>,
-    _config_id: Option<String>,
+/// Runs `support::MockCore` inside a separate child OS process (re-execing this test binary's
+/// `isolated_mock_core_child_process` ignored helper) and controls it over a private Unix domain
+/// socket so serving multi-MiB bundle blobs, TLS 1.3 sessions, and hyper buffers induces zero
+/// mock-server tracked heap (`PeakAlloc`) or OS RSS (`VmRSS`/`VmHWM`) in the measured Edge process.
+struct IsolatedMockCore {
+    _dir: tempfile::TempDir,
+    child: std::process::Child,
+    ctl: Mutex<IsolatedCtl>,
+    pid: u32,
+    url: String,
+    fingerprint: String,
 }
 
-fn prepare_activation(core: &support::MockCore, cfg: &Value) -> PreparedActivation {
-    let (manifest, config_id, config_bytes) = support::split_config(cfg);
-    let object_id = picket_api::ids::object_id(&manifest);
-    core.with(|s| {
-        s.by_id.insert(config_id.clone(), config_bytes);
-    });
-    PreparedActivation {
-        object_id,
-        manifest,
-        config_id,
+impl IsolatedMockCore {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let exe = std::env::current_exe().expect("resolve current_exe for isolated MockCore");
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mock-core.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "isolated_mock_core_child_process",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MOCK_CORE_CTL_ENV, &sock_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("spawn isolated MockCore child process");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        panic!("isolated MockCore child exited early before connecting: {status}");
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for isolated MockCore child to connect"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept isolated MockCore control socket: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
+
+        let writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut ready_line = String::new();
+        reader.read_line(&mut ready_line).unwrap();
+        let ready: Value = serde_json::from_str(ready_line.trim()).unwrap_or_else(|e| {
+            panic!("invalid isolated MockCore ready banner {ready_line:?}: {e}")
+        });
+        let pid = ready["pid"].as_u64().unwrap() as u32;
+        assert_ne!(
+            pid,
+            std::process::id(),
+            "isolated MockCore must run in a distinct OS process"
+        );
+        let url = ready["url"].as_str().unwrap().to_owned();
+        let fingerprint = ready["fingerprint"].as_str().unwrap().to_owned();
+
+        Self {
+            _dir: dir,
+            child,
+            ctl: Mutex::new(IsolatedCtl { writer, reader }),
+            pid,
+            url,
+            fingerprint,
+        }
+    }
+
+    fn rpc(&self, header: &Value, payloads: &[&[u8]]) -> Value {
+        use std::io::{BufRead, Write};
+
+        let mut ctl = self.ctl.lock().unwrap();
+        let mut req = serde_json::to_vec(header).unwrap();
+        req.push(b'\n');
+        ctl.writer.write_all(&req).unwrap();
+        for p in payloads {
+            ctl.writer.write_all(p).unwrap();
+        }
+        ctl.writer.flush().unwrap();
+
+        let mut line = String::new();
+        let n = ctl.reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "isolated MockCore control socket closed unexpectedly");
+        let resp: Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| {
+            panic!("invalid isolated MockCore response {line:?}: {e}")
+        });
+        assert_eq!(
+            resp["ok"].as_bool(),
+            Some(true),
+            "isolated MockCore RPC failed: {resp}"
+        );
+        resp
+    }
+
+    fn put_object(&self, key: &str, bytes: &[u8]) {
+        self.rpc(
+            &json!({"op": "put_object", "key": key, "len": bytes.len()}),
+            &[bytes],
+        );
+    }
+
+    fn set_config(&self, cfg: &Value) -> String {
+        let bytes = serde_json::to_vec(cfg).unwrap();
+        let resp = self.rpc(
+            &json!({"op": "set_config", "len": bytes.len()}),
+            &[&bytes],
+        );
+        resp["object_id"].as_str().unwrap().to_owned()
+    }
+
+    fn stage_config(&self, object_id: &str, config_id: &str, manifest: &[u8], config_bytes: &[u8]) {
+        self.rpc(
+            &json!({
+                "op": "stage_config",
+                "object_id": object_id,
+                "config_id": config_id,
+                "manifest_len": manifest.len(),
+                "config_len": config_bytes.len(),
+            }),
+            &[manifest, config_bytes],
+        );
+    }
+
+    /// Triggers the staged config swap + WebSocket `changed` broadcast strictly inside the child
+    /// `MockCore` process using only static/stack buffers inside `GLOBAL.without_tracking`, so
+    /// activating `o2` performs zero heap allocations and zero deallocations in the measured Edge
+    /// process.
+    fn activate_staged(&self) {
+        GLOBAL.without_tracking(|| {
+            use std::io::{Read, Write};
+
+            let mut ctl = self.ctl.lock().unwrap();
+            assert!(
+                ctl.reader.buffer().is_empty(),
+                "isolated MockCore reader had unexpected buffered bytes"
+            );
+            ctl.writer
+                .write_all(b"{\"op\":\"activate_staged\"}\n")
+                .unwrap();
+            ctl.writer.flush().unwrap();
+
+            let mut reply = [0u8; 64];
+            let mut len = 0usize;
+            let raw_rx = ctl.reader.get_mut();
+            loop {
+                assert!(
+                    len < reply.len(),
+                    "isolated MockCore activate_staged reply exceeded stack buffer"
+                );
+                let mut b = [0u8; 1];
+                raw_rx.read_exact(&mut b).unwrap();
+                reply[len] = b[0];
+                len += 1;
+                if b[0] == b'\n' {
+                    break;
+                }
+            }
+            assert_eq!(
+                &reply[..len],
+                b"{\"ok\":true}\n",
+                "isolated MockCore activate_staged failed: {:?}",
+                String::from_utf8_lossy(&reply[..len])
+            );
+        });
+    }
+
+    fn remove_object(&self, key: &str) -> bool {
+        let resp = self.rpc(&json!({"op": "remove_object", "key": key}), &[]);
+        resp["removed"].as_bool().unwrap()
+    }
+
+    fn has_object(&self, key: &str) -> bool {
+        let resp = self.rpc(&json!({"op": "has_object", "key": key}), &[]);
+        resp["present"].as_bool().unwrap()
+    }
+
+    fn missing_objects(&self, keys: &BTreeSet<String>) -> Vec<String> {
+        let list: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let resp = self.rpc(&json!({"op": "missing_objects", "keys": list}), &[]);
+        resp["missing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn object_gets(&self) -> BTreeMap<String, u32> {
+        let resp = self.rpc(&json!({"op": "object_gets"}), &[]);
+        resp["gets"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().unwrap() as u32))
+            .collect()
+    }
+
+    fn clear_objects(&self) {
+        self.rpc(&json!({"op": "clear"}), &[]);
     }
 }
 
-impl PreparedActivation {
-    fn publish_and_notify(self, core: &support::MockCore) -> ReplacedMockConfig {
-        let object_id = self.object_id;
-        let manifest = self.manifest;
-        let config_id = self.config_id;
-        let (prev_manifest, prev_config_id) = core.with(|s| {
-            (
-                s.config.replace(manifest),
-                s.config_id.replace(config_id),
-            )
-        });
-        GLOBAL.without_tracking(|| core.changed(&object_id));
-        ReplacedMockConfig {
-            _object_id: object_id,
-            _manifest: prev_manifest,
-            _config_id: prev_config_id,
+impl Drop for IsolatedMockCore {
+    fn drop(&mut self) {
+        use std::io::Write;
+
+        if let Ok(mut ctl) = self.ctl.lock() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort child process shutdown on drop"
+            )]
+            {
+                let _ = ctl.writer.write_all(b"{\"op\":\"shutdown\"}\n");
+                let _ = ctl.writer.flush();
+                let _ = ctl.writer.shutdown(std::net::Shutdown::Both);
+            }
         }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort child process kill/reap on drop"
+                    )]
+                    {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn write_edge_json_for_core(path: &std::path::Path, core: &IsolatedMockCore, extra: Value) {
+    let mut v = json!({
+        "updates_enabled": false,
+        "core_url": core.url,
+        "core_key": core.fingerprint,
+    });
+    if let (Some(m), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, x) in e {
+            m.insert(k.clone(), x.clone());
+        }
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+fn publish_isolated(core: &IsolatedMockCore, head: &Head, store: &Store) -> String {
+    let (bytes, id) = head.to_blob();
+    core.put_object(&format!("bundles/{}/heads/{id}.json", head.bundle), &bytes);
+    for (k, v) in store {
+        core.put_object(&format!("blobs/{k}"), v);
+    }
+    id
+}
+
+/// Child-process helper launched by [`IsolatedMockCore::start`] via `current_exe()`.
+///
+/// No-op unless `PLAN153_MOCK_CORE_CTL_SOCK` is set so manual `--ignored` runs stay safe.
+#[test]
+#[ignore]
+fn isolated_mock_core_child_process() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Some(sock_path) = std::env::var_os(MOCK_CORE_CTL_ENV) else {
+        return;
+    };
+    let stream = UnixStream::connect(&sock_path).expect("connect to IsolatedMockCore parent");
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let core = rt.block_on(support::MockCore::start());
+
+    let banner = serde_json::to_string(&json!({
+        "pid": std::process::id(),
+        "url": core.url(),
+        "fingerprint": core.id.fingerprint,
+    }))
+    .unwrap();
+    writeln!(writer, "{banner}").unwrap();
+    writer.flush().unwrap();
+
+    let mut staged: Option<(String, Vec<u8>, String)> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let cmd: Value = serde_json::from_str(line.trim()).unwrap();
+        let op = cmd["op"].as_str().unwrap();
+        let reply = match op {
+            "put_object" => {
+                let key = cmd["key"].as_str().unwrap().to_owned();
+                let len = cmd["len"].as_u64().unwrap() as usize;
+                let mut bytes = vec![0u8; len];
+                reader.read_exact(&mut bytes).unwrap();
+                core.with(|s| {
+                    s.objects.insert(key, bytes);
+                });
+                json!({"ok": true})
+            }
+            "set_config" => {
+                let len = cmd["len"].as_u64().unwrap() as usize;
+                let mut bytes = vec![0u8; len];
+                reader.read_exact(&mut bytes).unwrap();
+                let cfg: Value = serde_json::from_slice(&bytes).unwrap();
+                let object_id = core.set_config(&cfg);
+                json!({"ok": true, "object_id": object_id})
+            }
+            "stage_config" => {
+                let object_id = cmd["object_id"].as_str().unwrap().to_owned();
+                let config_id = cmd["config_id"].as_str().unwrap().to_owned();
+                let manifest_len = cmd["manifest_len"].as_u64().unwrap() as usize;
+                let config_len = cmd["config_len"].as_u64().unwrap() as usize;
+                let mut manifest = vec![0u8; manifest_len];
+                let mut config_bytes = vec![0u8; config_len];
+                reader.read_exact(&mut manifest).unwrap();
+                reader.read_exact(&mut config_bytes).unwrap();
+                core.with(|s| {
+                    s.by_id.insert(config_id.clone(), config_bytes);
+                });
+                staged = Some((object_id, manifest, config_id));
+                json!({"ok": true})
+            }
+            "activate_staged" => {
+                let (object_id, manifest, config_id) =
+                    staged.take().expect("activate_staged without staged config");
+                core.with(|s| {
+                    s.config = Some(manifest);
+                    s.config_id = Some(config_id);
+                });
+                core.changed(&object_id);
+                json!({"ok": true})
+            }
+            "remove_object" => {
+                let key = cmd["key"].as_str().unwrap();
+                let removed = core.with(|s| s.objects.remove(key).is_some());
+                json!({"ok": true, "removed": removed})
+            }
+            "has_object" => {
+                let key = cmd["key"].as_str().unwrap();
+                let present = core.with(|s| s.objects.contains_key(key));
+                json!({"ok": true, "present": present})
+            }
+            "missing_objects" => {
+                let keys = cmd["keys"].as_array().unwrap();
+                let missing: Vec<String> = core.with(|s| {
+                    keys.iter()
+                        .filter_map(|v| v.as_str())
+                        .filter(|k| !s.objects.contains_key(*k))
+                        .map(str::to_owned)
+                        .collect()
+                });
+                json!({"ok": true, "missing": missing})
+            }
+            "object_gets" => {
+                let gets: BTreeMap<String, u32> = core.with(|s| {
+                    s.object_gets
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect()
+                });
+                json!({"ok": true, "gets": gets})
+            }
+            "clear" => {
+                staged = None;
+                core.with(|s| {
+                    s.objects.clear();
+                    s.by_id.clear();
+                });
+                json!({"ok": true})
+            }
+            "shutdown" => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort shutdown ack before child exit"
+                )]
+                {
+                    let _ = writeln!(writer, "{{\"ok\":true}}");
+                    let _ = writer.flush();
+                }
+                break;
+            }
+            other => panic!("unknown isolated MockCore op: {other}"),
+        };
+        let encoded = serde_json::to_string(&reply).unwrap();
+        if writeln!(writer, "{encoded}").is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+    drop(core);
+    rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+/// Pre-split target config staged inside the out-of-process [`IsolatedMockCore`] before RSS/heap
+/// baselines while `MockCore` still serves the previous config, so Edge cannot fetch `o2`
+/// prematurely and activating `o2` allocates/frees zero bytes in the measured process.
+struct PreparedActivation {
+    object_id: String,
+}
+
+fn prepare_activation(core: &IsolatedMockCore, cfg: &Value) -> PreparedActivation {
+    let (manifest, config_id, config_bytes) = support::split_config(cfg);
+    let object_id = picket_api::ids::object_id(&manifest);
+    core.stage_config(&object_id, &config_id, &manifest, &config_bytes);
+    PreparedActivation { object_id }
+}
+
+impl PreparedActivation {
+    fn publish_and_notify(&self, core: &IsolatedMockCore) {
+        core.activate_staged();
     }
 }
 
@@ -977,6 +1391,7 @@ impl WitnessObserver {
                 final_rss_reset_error: None,
                 next_batch_start_heap: 0,
                 next_batch_start_rss_kib: 0,
+                last_plan: None,
                 snaps: Vec::new(),
             }),
             notify: Notify::new(),
@@ -996,6 +1411,7 @@ impl WitnessObserver {
             g.final_rss_reset_error = None;
             g.next_batch_start_heap = start_heap;
             g.next_batch_start_rss_kib = start_rss_kib;
+            g.last_plan = None;
             g.snaps.clear();
             g.capturing = true;
             self.ignored_while_armed.store(0, Ordering::Relaxed);
@@ -1025,6 +1441,7 @@ impl WitnessObserver {
                 final_peak_rss_kib: g.final_peak_rss_kib,
                 final_rss_window_hwm_backed: g.final_rss_window_hwm_backed,
                 final_rss_reset_error: g.final_rss_reset_error.take(),
+                last_plan: g.last_plan.take(),
                 snaps: std::mem::take(&mut g.snaps),
             }
         })
@@ -1040,6 +1457,23 @@ impl std::fmt::Debug for WitnessObserver {
 }
 
 impl PublicationObserver for WitnessObserver {
+    fn planned(&self, object_id: &str, plan: &ObjectPlan) -> bool {
+        // Consume the runtime `ObjectPlan` inside `GLOBAL.without_tracking` and return `true` so
+        // `BundleManager` skips the testkit-only `self.last_plan` clone on the tracked heap while
+        // real product `plan_object` construction remains fully tracked.
+        GLOBAL.without_tracking(|| {
+            if !self.active.load(Ordering::Acquire) {
+                return;
+            }
+            let mut g = self.capture.lock().unwrap();
+            if !g.capturing || object_id != g.target_object {
+                return;
+            }
+            g.last_plan = Some((object_id.to_owned(), plan.clone()));
+        });
+        true
+    }
+
     fn published(&self, edge: &Edge, state: &ActiveState) {
         // Keep ALL observer bookkeeping (ignored-refresh checks, `/proc/self/status` reads,
         // `executed.ran` clones, witness lookup scratch, and `cap.snaps` storage) strictly outside
@@ -1261,18 +1695,18 @@ async fn verify_layers_batches_and_reserve() {
             Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
         })
         .await;
-        let core = support::MockCore::start().await;
+        let core = IsolatedMockCore::start();
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("edge.json");
         let data = tmp.path().join("data");
         let run = tmp.path().join("run");
-        support::write_edge_json(&config, Some(&core), json!({}));
+        write_edge_json_for_core(&config, &core, json!({}));
 
-        let id1 = publish(&core, &b1.head, &b1.blobs);
-        let id2 = publish(&core, h2, blobs2);
+        let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+        let id2 = publish_isolated(&core, h2, blobs2);
         let mut comp_ids: Vec<(String, String, Head)> = Vec::new();
         for (cname, cb) in &comps {
-            let cid = publish(&core, &cb.head, &cb.blobs);
+            let cid = publish_isolated(&core, &cb.head, &cb.blobs);
             comp_ids.push((cname.clone(), cid, cb.head.clone()));
         }
         let make_cfg = |head_id: &str| {
@@ -1351,16 +1785,17 @@ async fn verify_layers_batches_and_reserve() {
             .memory_usage();
         drop(active_before);
 
-        // Stage `o2` before baselines while `MockCore` still serves `o1`, and start/synchronize
-        // `RssSampler` strictly BEFORE BOTH `rss.start_window()` and `GLOBAL.start_window()` so
-        // neither sampler startup nor config-gate disposal can perturb exact baselines.
+        // Stage `o2` inside the out-of-process `IsolatedMockCore` before baselines while
+        // `MockCore` still serves `o1`, and start/synchronize `RssSampler` strictly BEFORE BOTH
+        // `rss.start_window()` and `GLOBAL.start_window()` so neither sampler startup nor mock
+        // config staging can perturb exact baselines.
         let prepared = prepare_activation(&core, &make_cfg(&id2));
         let o2 = prepared.object_id.clone();
         let sampler = RssSampler::start(Arc::clone(&rss));
         let start_rss = rss.start_window();
         let start_heap = GLOBAL.start_window();
         observer.arm(&o2, true, start_heap, start_rss);
-        let replaced_cfg = prepared.publish_and_notify(&core);
+        prepared.publish_and_notify(&core);
 
         assert!(
             support::wait_until(T, || {
@@ -1378,7 +1813,7 @@ async fn verify_layers_batches_and_reserve() {
 
         sampler.finish();
         let obs_capture = observer.stop_and_take();
-        drop(replaced_cfg);
+        drop(prepared);
         let final_peak_heap = obs_capture.final_peak_heap;
         let final_peak_rss = obs_capture.final_peak_rss_kib;
         let final_rss_window_hwm_backed = obs_capture.final_rss_window_hwm_backed;
@@ -1389,15 +1824,19 @@ async fn verify_layers_batches_and_reserve() {
         let peak_rss = final_peak_rss
             .unwrap_or_else(|| panic!("{case_name}: final callback did not record peak_rss"));
 
-        // Use the runtime's own `ObjectPlan` (planned from live `Start` inputs: outside, waitable,
-        // pinned lingering, verdict sets, cold_ok, leftover), never fabricated default inputs.
-        let (plan_object_id, planned) = running
-            .edge
-            .bundles
-            .last_plan()
-            .unwrap_or_else(|| panic!("{case_name}: runtime did not record an ObjectPlan"));
+        // Use the runtime's own `ObjectPlan` captured via `WitnessObserver::planned` inside
+        // `GLOBAL.without_tracking` (proving testkit `BundleManager::last_plan` stayed `None` and
+        // never cloned on the tracked heap).
+        assert!(
+            running.edge.bundles.last_plan().is_none(),
+            "{case_name}: testkit BundleManager::last_plan must be skipped when WitnessObserver::planned consumes it"
+        );
+        let (plan_object_id, planned) = obs_capture
+            .last_plan
+            .as_ref()
+            .unwrap_or_else(|| panic!("{case_name}: observer did not capture runtime ObjectPlan"));
         assert_eq!(
-            plan_object_id, o2,
+            plan_object_id, &o2,
             "{case_name}: runtime last_plan object mismatch"
         );
         let max_planned_batch_delta = planned
@@ -1683,10 +2122,7 @@ async fn verify_layers_batches_and_reserve() {
         }));
 
         running.shutdown().await;
-        core.with(|s| {
-            s.objects.clear();
-            s.by_id.clear();
-        });
+        core.clear_objects();
     }
 
     println!(
@@ -1796,18 +2232,18 @@ async fn verify_revert_publications() {
                     Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
                 })
                 .await;
-                let core = support::MockCore::start().await;
+                let core = IsolatedMockCore::start();
                 let tmp = tempfile::tempdir().unwrap();
                 let config = tmp.path().join("edge.json");
                 let data = tmp.path().join("data");
                 let run = tmp.path().join("run");
-                support::write_edge_json(&config, Some(&core), json!({}));
+                write_edge_json_for_core(&config, &core, json!({}));
 
-                let id1 = publish(&core, &b1.head, &b1.blobs);
-                let id2 = publish(&core, target_head, target_blobs);
+                let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+                let id2 = publish_isolated(&core, target_head, target_blobs);
                 let mut comp_ids: Vec<(String, String)> = Vec::new();
                 for (cname, cb) in &comps {
-                    let cid = publish(&core, &cb.head, &cb.blobs);
+                    let cid = publish_isolated(&core, &cb.head, &cb.blobs);
                     comp_ids.push((cname.clone(), cid));
                 }
                 let make_cfg = |head_id: &str| {
@@ -1881,9 +2317,10 @@ async fn verify_revert_publications() {
 
                 // Remove planned later-batch shard blob to force mid-activation revert!
                 let fail_key = format!("blobs/{fail_blob}");
-                core.with(|s| {
-                    assert!(s.objects.remove(&fail_key).is_some(), "{label}: missing {fail_key}");
-                });
+                assert!(
+                    core.remove_object(&fail_key),
+                    "{label}: missing {fail_key}"
+                );
 
                 // Unconditional check: EVERY old blob (target + ALL companions) + old target head
                 // + ALL old companion heads!
@@ -1901,28 +2338,20 @@ async fn verify_revert_publications() {
                 for (cname, cid) in &comp_ids {
                     all_old_keys.insert(format!("bundles/{cname}/heads/{cid}.json"));
                 }
-                core.with(|s| {
-                    for k in &all_old_keys {
-                        assert!(
-                            s.objects.contains_key(k),
-                            "{label}: old object key missing from mock core: {k}"
-                        );
-                    }
-                });
+                let missing_old = core.missing_objects(&all_old_keys);
+                assert!(
+                    missing_old.is_empty(),
+                    "{label}: old object keys missing from isolated mock core: {missing_old:?}"
+                );
 
-                let gets_before: BTreeMap<String, u32> = core.with(|s| {
-                    s.object_gets
-                        .iter()
-                        .map(|(k, v)| (k.clone(), *v))
-                        .collect()
-                });
+                let gets_before = core.object_gets();
 
                 let prepared = prepare_activation(&core, &make_cfg(&id2));
                 let o2 = prepared.object_id.clone();
                 let start_rss = rss.start_window();
                 let start_heap = GLOBAL.start_window();
                 observer.arm(&o2, false, start_heap, start_rss);
-                let replaced_cfg = prepared.publish_and_notify(&core);
+                prepared.publish_and_notify(&core);
                 assert!(
                     support::wait_until(T, || {
                         let c = running.edge.bundles.counts();
@@ -1946,18 +2375,21 @@ async fn verify_revert_publications() {
                     running.edge.bundles.counts()
                 );
                 let revert_obs = observer.stop_and_take();
-                drop(replaced_cfg);
+                drop(prepared);
                 let revert_captured = &revert_obs.snaps;
 
-                let (plan_object_id, runtime_plan) = running
-                    .edge
-                    .bundles
-                    .last_plan()
-                    .unwrap_or_else(|| panic!("{label}: runtime did not record an ObjectPlan"));
-                assert_eq!(plan_object_id, o2, "{label}: runtime last_plan object mismatch");
+                assert!(
+                    running.edge.bundles.last_plan().is_none(),
+                    "{label}: testkit BundleManager::last_plan must be skipped when WitnessObserver::planned consumes it"
+                );
+                let (plan_object_id, runtime_plan) = revert_obs
+                    .last_plan
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}: observer did not capture runtime ObjectPlan"));
+                assert_eq!(plan_object_id, &o2, "{label}: runtime last_plan object mismatch");
 
                 let fail_batch_idx =
-                    resolve_fail_batch_index(&runtime_plan, "b", fail_shard_num).unwrap_or_else(
+                    resolve_fail_batch_index(runtime_plan, "b", fail_shard_num).unwrap_or_else(
                         || {
                             panic!(
                                 "{label}: runtime ObjectPlan does not schedule failed hot shard {fail_shard_num}; batches={:?}",
@@ -2012,48 +2444,45 @@ async fn verify_revert_publications() {
                 }
 
                 // Verify unconditional ZERO fetches of ANY old blob or head!
-                let (old_fetches, old_detail, fail_404_gets, new_200_distinct, new_200_total) =
-                    core.with(|s| {
-                        let mut old_f = 0u32;
-                        let mut detail = Vec::new();
-                        for k in &all_old_keys {
-                            let d = s
-                                .object_gets
-                                .get(k)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(gets_before.get(k).copied().unwrap_or(0));
-                            if d > 0 {
-                                old_f += d;
-                                detail.push((k.clone(), d));
-                            }
-                        }
-                        let f404 = s
-                            .object_gets
-                            .get(&fail_key)
+                let gets_after = core.object_gets();
+                let (old_fetches, old_detail, fail_404_gets, new_200_distinct, new_200_total) = {
+                    let mut old_f = 0u32;
+                    let mut detail = Vec::new();
+                    for k in &all_old_keys {
+                        let d = gets_after
+                            .get(k)
                             .copied()
                             .unwrap_or(0)
-                            .saturating_sub(gets_before.get(&fail_key).copied().unwrap_or(0));
-                        let mut n200_d = 0u32;
-                        let mut n200_t = 0u32;
-                        for k in target_blobs.keys() {
-                            if b1.blobs.contains_key(k) || k == &fail_blob {
-                                continue;
-                            }
-                            let key = format!("blobs/{k}");
-                            let d = s
-                                .object_gets
-                                .get(&key)
-                                .copied()
-                                .unwrap_or(0)
-                                .saturating_sub(gets_before.get(&key).copied().unwrap_or(0));
-                            if d > 0 {
-                                n200_d += 1;
-                                n200_t += d;
-                            }
+                            .saturating_sub(gets_before.get(k).copied().unwrap_or(0));
+                        if d > 0 {
+                            old_f += d;
+                            detail.push((k.clone(), d));
                         }
-                        (old_f, detail, f404, n200_d, n200_t)
-                    });
+                    }
+                    let f404 = gets_after
+                        .get(&fail_key)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(gets_before.get(&fail_key).copied().unwrap_or(0));
+                    let mut n200_d = 0u32;
+                    let mut n200_t = 0u32;
+                    for k in target_blobs.keys() {
+                        if b1.blobs.contains_key(k) || k == &fail_blob {
+                            continue;
+                        }
+                        let key = format!("blobs/{k}");
+                        let d = gets_after
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_sub(gets_before.get(&key).copied().unwrap_or(0));
+                        if d > 0 {
+                            n200_d += 1;
+                            n200_t += d;
+                        }
+                    }
+                    (old_f, detail, f404, n200_d, n200_t)
+                };
                 assert_eq!(
                     old_fetches, 0,
                     "{label}: unconditional old-object fetch check FAILED! detail={old_detail:?}"
@@ -2123,10 +2552,7 @@ async fn verify_revert_publications() {
                 }));
 
                 running.shutdown().await;
-                core.with(|s| {
-                    s.objects.clear();
-                    s.by_id.clear();
-                });
+                core.clear_objects();
             }
         }
     }
@@ -2169,16 +2595,16 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
         Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
     })
     .await;
-    let core = support::MockCore::start().await;
+    let core = IsolatedMockCore::start();
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("edge.json");
     let data = tmp.path().join("data");
     let run = tmp.path().join("run");
-    support::write_edge_json(&config, Some(&core), json!({}));
+    write_edge_json_for_core(&config, &core, json!({}));
 
-    let id1 = publish(&core, &b1.head, &b1.blobs);
-    let id2 = publish(&core, &h2, &blobs2);
-    let cid = publish(&core, &comp.head, &comp.blobs);
+    let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+    let id2 = publish_isolated(&core, &h2, &blobs2);
+    let cid = publish_isolated(&core, &comp.head, &comp.blobs);
 
     let make_cfg = |head_id: &str| {
         json!({
@@ -2254,7 +2680,7 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
         "background follow_locations refresh_versions before o2 must be ignored"
     );
     assert_eq!(observer.captured_len(), 0);
-    let replaced_cfg = prepared.publish_and_notify(&core);
+    prepared.publish_and_notify(&core);
 
     assert!(
         support::wait_until(T, || {
@@ -2271,7 +2697,7 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
     running.edge.bundles.follow_locations(&running.edge).await;
     sampler.finish();
     let reg_obs = observer.stop_and_take();
-    drop(replaced_cfg);
+    drop(prepared);
     let peak_heap = reg_obs
         .final_peak_heap
         .expect("final callback must record peak_heap");
@@ -2282,12 +2708,15 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
     assert!(peak_heap >= start_heap);
     assert!(peak_rss >= start_rss);
 
-    let (plan_obj, planned) = running
-        .edge
-        .bundles
-        .last_plan()
-        .expect("runtime must record ObjectPlan");
-    assert_eq!(plan_obj, o2);
+    assert!(
+        running.edge.bundles.last_plan().is_none(),
+        "testkit BundleManager::last_plan must be skipped when WitnessObserver::planned consumes it"
+    );
+    let (plan_obj, planned) = reg_obs
+        .last_plan
+        .as_ref()
+        .expect("observer must capture runtime ObjectPlan");
+    assert_eq!(plan_obj, &o2);
     let executed = running.edge.bundles.executed();
     assert_eq!(executed.object, o2);
     assert_eq!(executed.ran, executed.approved);
@@ -2324,14 +2753,12 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
     assert_eq!(observer.captured_len(), 0);
     let _ = observer.stop_and_take();
 
-    // Also verify the companion head key is present in MockCore where revert checks look for it.
+    // Also verify the companion head key is present in isolated MockCore where revert checks look for it.
     let comp_head_key = format!("bundles/comp0/heads/{cid}.json");
-    core.with(|s| {
-        assert!(
-            s.objects.contains_key(&comp_head_key),
-            "companion head key missing: {comp_head_key}"
-        );
-    });
+    assert!(
+        core.has_object(&comp_head_key),
+        "companion head key missing: {comp_head_key}"
+    );
 
     running.shutdown().await;
 }
@@ -2636,17 +3063,17 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
             Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
         })
         .await;
-        let core = support::MockCore::start().await;
+        let core = IsolatedMockCore::start();
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("edge.json");
         let data = tmp.path().join("data");
         let run = tmp.path().join("run");
-        support::write_edge_json(&config, Some(&core), json!({}));
+        write_edge_json_for_core(&config, &core, json!({}));
 
-        let aid1 = publish(&core, &a1.head, &a1.blobs);
-        let aid2 = publish(&core, &ah2, &ablobs2);
-        let bid1 = publish(&core, &b1.head, &b1.blobs);
-        let bid2 = publish(&core, &bh2, &bblobs2);
+        let aid1 = publish_isolated(&core, &a1.head, &a1.blobs);
+        let aid2 = publish_isolated(&core, &ah2, &ablobs2);
+        let bid1 = publish_isolated(&core, &b1.head, &b1.blobs);
+        let bid2 = publish_isolated(&core, &bh2, &bblobs2);
         let make_cfg = |a_head: &str, b_head: &str| {
             let mut bundles = serde_json::Map::new();
             bundles.insert(long_a.clone(), json!(a_head));
@@ -2699,8 +3126,9 @@ fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
             running.edge.convergence.load()
         );
 
-        let o2 = core.set_config(&make_cfg(&aid2, &bid2));
-        core.changed(&o2);
+        let prepared = prepare_activation(&core, &make_cfg(&aid2, &bid2));
+        let o2 = prepared.object_id.clone();
+        prepared.publish_and_notify(&core);
         assert!(
             support::wait_until(T, || {
                 let a = running.edge.active();
@@ -3033,14 +3461,10 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
 
     // --- Part 1: Pre-baseline staging + RssSampler readiness must NOT understate 8,192 B ---
     // Exercises the exact `prepare_activation` -> `RssSampler::start` -> `rss.start_window()` ->
-    // `GLOBAL.start_window()` -> `publish_and_notify` path on a live `MockCore` (current_thread
-    // runtime so no unrelated background thread allocates during the exact 0 B / 8,192 B check).
+    // `GLOBAL.start_window()` -> `publish_and_notify` path against an out-of-process
+    // `IsolatedMockCore` (zero mock-server threads or allocations in the measured process).
     {
-        let rt_ctrl = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let core_ctrl = rt_ctrl.block_on(support::MockCore::start());
+        let core_ctrl = IsolatedMockCore::start();
         let mk = |tag: &str| {
             json!({
                 "edge": {"id": "e-01", "name": tag, "platform": "debian"},
@@ -3057,16 +3481,16 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         let _o1 = core_ctrl.set_config(&mk("ctrl-v1"));
         let rss = Arc::new(SharedRss::new());
 
-        // 1a. Quiet case: zero negative drop (no config-gate disposal inside window) & zero peak.
+        // 1a. Quiet case: zero negative drop & zero peak on out-of-process `activate_staged`.
         let prepared_q = prepare_activation(&core_ctrl, &mk("ctrl-v2"));
         let sampler_q = RssSampler::start(Arc::clone(&rss));
         let _start_r_q = rss.start_window();
         let start_h_q = GLOBAL.start_window();
-        let replaced_q = prepared_q.publish_and_notify(&core_ctrl);
+        prepared_q.publish_and_notify(&core_ctrl);
         std::thread::sleep(Duration::from_millis(10));
         let q_stats = GLOBAL.take_batch_and_reset();
         sampler_q.finish();
-        drop(replaced_q);
+        drop(prepared_q);
         assert_eq!(
             q_stats.min_bytes, start_h_q,
             "quiet pre-baseline staging dipped below baseline: start={start_h_q} stats={q_stats:?}"
@@ -3083,14 +3507,14 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         let sampler_r = RssSampler::start(Arc::clone(&rss));
         let _start_r_r = rss.start_window();
         let start_h_r = GLOBAL.start_window();
-        let replaced_r = prepared_r.publish_and_notify(&core_ctrl);
+        prepared_r.publish_and_notify(&core_ctrl);
         let retained_8k = vec![0x5Au8; 8192];
         std::hint::black_box(&retained_8k);
         std::thread::sleep(Duration::from_millis(10));
         let r_stats = GLOBAL.take_batch_and_reset();
         sampler_r.finish();
         drop(retained_8k);
-        drop(replaced_r);
+        drop(prepared_r);
         assert_eq!(
             r_stats.min_bytes, start_h_r,
             "retained 8 KiB case dipped below baseline: start={start_h_r} stats={r_stats:?}"
@@ -3104,7 +3528,6 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         assert_eq!(r_stats.max_rise_bytes, 8192);
 
         drop(core_ctrl);
-        rt_ctrl.shutdown_timeout(Duration::from_secs(5));
     }
 
     // --- Part 2: Real cold+hot Edge activation path + cold-counter ownership preservation ---
@@ -3160,16 +3583,16 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
             Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
         })
         .await;
-        let core = support::MockCore::start().await;
+        let core = IsolatedMockCore::start();
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("edge.json");
         let data = tmp.path().join("data");
         let run = tmp.path().join("run");
-        support::write_edge_json(&config, Some(&core), json!({}));
+        write_edge_json_for_core(&config, &core, json!({}));
 
-        let id1 = publish(&core, &b1.head, &b1.blobs);
-        let id2 = publish(&core, &h2, &blobs2);
-        let id3 = publish(&core, &h3, &blobs3);
+        let id1 = publish_isolated(&core, &b1.head, &b1.blobs);
+        let id2 = publish_isolated(&core, &h2, &blobs2);
+        let id3 = publish_isolated(&core, &h3, &blobs3);
         let make_cfg = |head_id: &str| {
             json!({
                 "edge": {"id": "e-01", "name": "real-cold-obs", "platform": "debian"},
@@ -3269,7 +3692,7 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         let start_rss2 = rss.start_window();
         let start_heap2 = GLOBAL.start_window();
         observer.arm(&o2, true, start_heap2, start_rss2);
-        let replaced2 = prepared2.publish_and_notify(&core);
+        prepared2.publish_and_notify(&core);
 
         assert!(
             support::wait_until(T, || {
@@ -3283,9 +3706,17 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         );
         sampler2.finish();
         let cap2 = observer.stop_and_take();
-        drop(replaced2);
+        drop(prepared2);
 
-        let (_, plan2) = running.edge.bundles.last_plan().unwrap();
+        assert!(
+            running.edge.bundles.last_plan().is_none(),
+            "testkit BundleManager::last_plan must stay None when WitnessObserver::planned is installed"
+        );
+        let (plan_obj2, plan2) = cap2
+            .last_plan
+            .as_ref()
+            .expect("WitnessObserver::planned must capture v2 runtime ObjectPlan");
+        assert_eq!(plan_obj2, &o2);
         assert_eq!(cap2.snaps.len(), plan2.batches.len());
         assert!(cap2.snaps.len() >= 2);
         assert!(
@@ -3339,7 +3770,7 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         observer.arm(&o3, true, start_heap3, start_rss3);
         let retained_64k = vec![0x3Cu8; 64 * 1024];
         std::hint::black_box(&retained_64k);
-        let replaced3 = prepared3.publish_and_notify(&core);
+        prepared3.publish_and_notify(&core);
 
         assert!(
             support::wait_until(T, || {
@@ -3354,7 +3785,15 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         sampler3.finish();
         let cap3 = observer.stop_and_take();
         drop(retained_64k);
-        drop(replaced3);
+        drop(prepared3);
+        assert!(
+            running.edge.bundles.last_plan().is_none(),
+            "testkit BundleManager::last_plan must stay None on v2->v3"
+        );
+        assert_eq!(
+            cap3.last_plan.as_ref().map(|(id, _)| id.as_str()),
+            Some(o3.as_str())
+        );
         assert!(
             cap3.final_peak_heap.unwrap() - start_heap3 >= 64 * 1024,
             "actual observed Edge activation missed 64 KiB retained allocation: delta={}",
@@ -3464,5 +3903,318 @@ fn actual_observed_edge_path_preserves_baselines_cold_counters_and_8kib_retained
         GLOBAL.live_bytes(),
         live_before_tracked_cold,
         "dropping tracked cold Edge counters must return GLOBAL.live_bytes() to exact baseline"
+    );
+}
+
+#[test]
+fn isolated_mock_core_4mib_fetch_and_untracked_plan_controls() {
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+
+    #[derive(Debug)]
+    struct AcceptMockServer;
+    impl ServerCertVerifier for AcceptMockServer {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    // --- Part 1: Paired A/B control for 4 MiB blob serving (out-of-process `IsolatedMockCore` vs
+    //     in-process `support::MockCore`) ---
+    // Serving a 4 MiB blob in-process via `support::MockCore` (`s.objects.get(key).cloned()`)
+    // induces >= 4 MiB (~4.29 MB) tracked heap peak + OS RSS in the measured process without Edge
+    // doing anything. With `IsolatedMockCore` in a child OS process, streaming the exact same
+    // 4 MiB blob over TLS 1.3 keeps parent `PeakAlloc` peak < 512 KiB and RSS delta < 2 MiB.
+    const BLOB_LEN: usize = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..BLOB_LEN)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8)
+        .collect();
+    let expected_hash = blake3::hash(&payload);
+
+    let measure_streaming_fetch = |addr: String| -> (usize, blake3::Hash, u64, u64) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(async {
+            let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+            let params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            let cert = params.self_signed(&kp).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptMockServer))
+                .with_client_auth_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der())),
+                )
+                .unwrap();
+            tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+            let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            let tls = connector
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                .max_buf_size(64 * 1024)
+                .handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            let conn_task = tokio::spawn(async move {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "test client HTTP/1.1 connection closes when sender drops"
+                )]
+                let _ = conn.await;
+            });
+
+            // Warm the keep-alive TLS + HTTP/1.1 session before opening the measured window.
+            let warm_req = http::Request::builder()
+                .method("GET")
+                .uri("/objects/blobs/warmup")
+                .header(http::header::HOST, "localhost")
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let warm_resp = sender.send_request(warm_req).await.unwrap();
+            assert_eq!(warm_resp.status(), 200);
+            let warm_body = warm_resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&warm_body[..], b"plan153-warmup!!");
+
+            let rss = Arc::new(SharedRss::new());
+            let sampler = RssSampler::start(Arc::clone(&rss));
+            let start_rss = rss.start_window();
+            let start_heap = GLOBAL.start_window();
+
+            let req = http::Request::builder()
+                .method("GET")
+                .uri("/objects/blobs/control-4mib")
+                .header(http::header::HOST, "localhost")
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let mut body = resp.into_body();
+            let mut hasher = blake3::Hasher::new();
+            let mut total = 0usize;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.unwrap();
+                if let Some(chunk) = frame.data_ref() {
+                    total += chunk.len();
+                    hasher.update(chunk);
+                }
+            }
+
+            let heap_stats = GLOBAL.take_batch_and_reset();
+            let rss_stats = rss.take_batch_and_reset();
+            sampler.finish();
+            drop(sender);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test client connection task completes on sender drop"
+            )]
+            let _ = conn_task.await;
+
+            (
+                total,
+                hasher.finalize(),
+                (heap_stats.peak_bytes - start_heap).max(0) as u64,
+                rss_stats.peak_rss_kib.saturating_sub(start_rss) * 1024,
+            )
+        });
+        rt.shutdown_timeout(Duration::from_secs(5));
+        res
+    };
+
+    // 1a. Out-of-process `IsolatedMockCore`:
+    let core = IsolatedMockCore::start();
+    assert_ne!(core.pid, std::process::id());
+    core.put_object("blobs/warmup", b"plan153-warmup!!");
+    core.put_object("blobs/control-4mib", &payload);
+    let iso_addr = core
+        .url
+        .strip_prefix("https://")
+        .expect("core url must be https://")
+        .to_owned();
+    let (got_bytes, got_hash, fetch_heap_peak, fetch_rss_delta) = measure_streaming_fetch(iso_addr);
+    drop(core);
+
+    assert_eq!(got_bytes, BLOB_LEN);
+    assert_eq!(got_hash, expected_hash);
+    assert!(
+        fetch_heap_peak < 512 * 1024,
+        "4 MiB blob fetch from IsolatedMockCore inflated parent PeakAlloc to {fetch_heap_peak} B (expected < 512 KiB)"
+    );
+    assert!(
+        fetch_rss_delta < 2 * 1024 * 1024,
+        "4 MiB blob fetch from IsolatedMockCore inflated parent RSS by {fetch_rss_delta} B (expected < 2 MiB)"
+    );
+
+    // 1b. Paired in-process `support::MockCore` control (proves the defect IsolatedMockCore fixes):
+    let inproc_heap_peak = {
+        let rt_srv = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let inproc = rt_srv.block_on(support::MockCore::start());
+        inproc.with(|s| {
+            s.objects
+                .insert("blobs/warmup".into(), b"plan153-warmup!!".to_vec());
+            s.objects.insert("blobs/control-4mib".into(), payload);
+        });
+        let inproc_addr = inproc
+            .url()
+            .strip_prefix("https://")
+            .unwrap()
+            .to_owned();
+        let (b, h, peak, _rss) = measure_streaming_fetch(inproc_addr);
+        assert_eq!(b, BLOB_LEN);
+        assert_eq!(h, expected_hash);
+        drop(inproc);
+        rt_srv.shutdown_timeout(Duration::from_secs(5));
+        peak
+    };
+    assert!(
+        inproc_heap_peak >= BLOB_LEN as u64,
+        "paired in-process MockCore control expected >= 4 MiB tracked heap peak, got {inproc_heap_peak} B"
+    );
+
+    // --- Part 2: `WitnessObserver::planned` excludes testkit `ObjectPlan` clone (~7+ KB) while
+    //     real product `plan_object` construction remains fully tracked ---
+    // Runs strictly single-threaded after Tokio shutdown so exact 0 B checks have zero noise.
+    let v1_lines: Vec<String> = (0..320u32)
+        .map(|i| format!("||plan-ctrl-old-{i:04}.plan153.example^"))
+        .collect();
+    let v2_lines: Vec<String> = (0..320u32)
+        .map(|i| format!("||plan-ctrl-new-{i:04}.plan153.example^"))
+        .collect();
+    let refs1: Vec<&str> = v1_lines.iter().map(String::as_str).collect();
+    let refs2: Vec<&str> = v2_lines.iter().map(String::as_str).collect();
+    let b1 = build_sharded("b", &refs1, None, 2);
+    let (h2, _blobs2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &refs2,
+        None,
+        1,
+    );
+    let (b1_id, b1_loaded) = load_mem_bundle(&b1.head, &b1.blobs);
+    let runtime_plan = plan_transition(&b1_id, &b1_loaded, &b1.head, &h2, &[], 64, false, true);
+
+    let plan_clone_bytes = {
+        let before = GLOBAL.live_bytes();
+        let cloned = runtime_plan.clone();
+        std::hint::black_box(&cloned);
+        let delta = GLOBAL.live_bytes() - before;
+        drop(cloned);
+        delta
+    };
+    assert!(
+        plan_clone_bytes >= 6 * 1024,
+        "expected multi-shard ObjectPlan clone >= 6 KiB to exercise testkit last_plan copy, got {plan_clone_bytes} B"
+    );
+
+    // 2a. `WitnessObserver::planned` consumes the plan inside `GLOBAL.without_tracking` -> exact 0 B!
+    let rss_noop = Arc::new(SharedRss::with_io(
+        Box::new(|| (10_000, 10_000)),
+        Box::new(|| Ok(())),
+    ));
+    let obs = WitnessObserver::new("b".into(), vec![], rss_noop);
+    let live_before = GLOBAL.live_bytes();
+    let w_start = GLOBAL.start_window();
+    obs.arm("obj-plan-ctrl", true, w_start, 10_000);
+    assert!(
+        obs.planned("obj-plan-ctrl", &runtime_plan),
+        "WitnessObserver::planned must return true so BundleManager skips testkit self.last_plan"
+    );
+    let obs_stats = GLOBAL.take_batch_and_reset();
+    let obs_cap = obs.stop_and_take();
+    assert_eq!(
+        obs_stats.peak_bytes - w_start,
+        0,
+        "WitnessObserver::planned leaked tracked heap peak: {obs_stats:?}"
+    );
+    assert_eq!(obs_stats.max_rise_bytes, 0);
+    assert_eq!(obs_stats.end_bytes, w_start);
+    let (cap_id, cap_plan) = obs_cap
+        .last_plan
+        .as_ref()
+        .expect("WitnessObserver::planned must retain runtime ObjectPlan");
+    assert_eq!(cap_id, "obj-plan-ctrl");
+    assert_eq!(cap_plan.batches.len(), runtime_plan.batches.len());
+    drop(obs_cap);
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before,
+        "dropping WitnessObserver::planned capture drifted GLOBAL.live_bytes()"
+    );
+
+    // 2b. Real product `plan_object` construction remains fully tracked (>= `plan_clone_bytes`)!
+    let prod_start = GLOBAL.start_window();
+    let prod_plan = plan_transition(&b1_id, &b1_loaded, &b1.head, &h2, &[], 64, false, true);
+    std::hint::black_box(&prod_plan);
+    let prod_stats = GLOBAL.take_batch_and_reset();
+    drop(prod_plan);
+    assert!(
+        prod_stats.peak_bytes - prod_start >= plan_clone_bytes,
+        "real product plan_object allocation was suppressed: peak_delta={} expected>={plan_clone_bytes}",
+        prod_stats.peak_bytes - prod_start
+    );
+    assert_eq!(
+        GLOBAL.live_bytes(),
+        live_before,
+        "dropping real product ObjectPlan must return GLOBAL.live_bytes() to exact baseline"
+    );
+
+    // Print diagnostics strictly AFTER all exact `GLOBAL.live_bytes()` checks so libtest capture
+    // buffering cannot perturb exact-byte assertions.
+    eprintln!(
+        "isolated mock control: 4 MiB fetch inproc PeakAlloc={inproc_heap_peak} B vs isolated PeakAlloc={fetch_heap_peak} B (RSS_delta={fetch_rss_delta} B); ObjectPlan clone={plan_clone_bytes} B excluded by WitnessObserver::planned (0 B tracked)"
     );
 }

@@ -480,12 +480,97 @@ mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::hint::black_box;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
+    use std::sync::{Arc, Barrier};
     use std::time::Instant;
 
-    #[global_allocator]
-    static GLOBAL: PeakAlloc = PeakAlloc::new();
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Safe owned buffer allocated directly from an isolated `Arc<PeakAlloc>` instance.
+    ///
+    /// Running the unit tests against isolated `PeakAlloc` instances (instead of installing a
+    /// process-global `#[global_allocator]` shared with libtest's parallel worker threads, stdout
+    /// capture buffers, and panic hooks) guarantees deterministic exact-byte assertions under
+    /// ordinary parallel `cargo test`, while `tests/global_exact.rs` verifies the real
+    /// `#[global_allocator]` hook in its own single-test integration binary.
+    struct PeakBuf {
+        alloc: Arc<PeakAlloc>,
+        ptr: *mut u8,
+        len: usize,
+        align: usize,
+    }
+
+    // SAFETY: `PeakBuf` uniquely owns the memory block allocated from `PeakAlloc` / `System`.
+    unsafe impl Send for PeakBuf {}
+
+    impl PeakBuf {
+        fn alloc(alloc: &Arc<PeakAlloc>, len: usize, fill: u8) -> Self {
+            Self::alloc_aligned(alloc, len, 1, fill)
+        }
+
+        fn alloc_aligned(alloc: &Arc<PeakAlloc>, len: usize, align: usize, fill: u8) -> Self {
+            assert!(len > 0);
+            let layout = Layout::from_size_align(len, align).unwrap();
+            // SAFETY: Non-zero valid layout allocated directly on `PeakAlloc`.
+            let ptr = unsafe { alloc.alloc(layout) };
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % align, 0);
+            // SAFETY: `ptr` is valid for `len` writable bytes.
+            unsafe {
+                std::ptr::write_bytes(ptr, fill, len);
+            }
+            Self {
+                alloc: Arc::clone(alloc),
+                ptr,
+                len,
+                align,
+            }
+        }
+
+        fn alloc_zeroed_aligned(alloc: &Arc<PeakAlloc>, len: usize, align: usize) -> Self {
+            assert!(len > 0);
+            let layout = Layout::from_size_align(len, align).unwrap();
+            // SAFETY: Non-zero valid layout allocated directly on `PeakAlloc`.
+            let ptr = unsafe { alloc.alloc_zeroed(layout) };
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % align, 0);
+            Self {
+                alloc: Arc::clone(alloc),
+                ptr,
+                len,
+                align,
+            }
+        }
+
+        fn realloc_to(&mut self, new_len: usize, fill: u8) {
+            assert!(new_len > 0);
+            let old_layout = Layout::from_size_align(self.len, self.align).unwrap();
+            // SAFETY: `self.ptr` was allocated by `self.alloc` with `old_layout`.
+            let new_ptr = unsafe { self.alloc.realloc(self.ptr, old_layout, new_len) };
+            assert!(!new_ptr.is_null());
+            assert_eq!(new_ptr as usize % self.align, 0);
+            if new_len > self.len {
+                // SAFETY: `new_ptr` is valid for `new_len` writable bytes.
+                unsafe {
+                    std::ptr::write_bytes(new_ptr.add(self.len), fill, new_len - self.len);
+                }
+            }
+            self.ptr = new_ptr;
+            self.len = new_len;
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `self.ptr` is valid and initialized for `self.len` bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for PeakBuf {
+        fn drop(&mut self) {
+            let layout = Layout::from_size_align(self.len, self.align).unwrap();
+            // SAFETY: `self.ptr` was allocated by `self.alloc` with `layout`.
+            unsafe {
+                self.alloc.dealloc(self.ptr, layout);
+            }
+        }
+    }
 
     fn brute_force_max_rise(history: &[isize]) -> isize {
         let mut best = 0isize;
@@ -499,7 +584,6 @@ mod tests {
 
     #[test]
     fn tracker_enforces_causal_rise_across_interleaved_realloc_and_dealloc() {
-        let _guard = TEST_LOCK.lock().unwrap();
         // Exact interleaving scenario: growth to +50, then free -80 (trough at -30), then small
         // growth +30 (back to 0). A non-linearized tracker that pairs earlier `cur` (+50) with
         // later `min` (-30) would falsely compute max_rise = 80; causal max_rise must be 50.
@@ -532,7 +616,6 @@ mod tests {
 
     #[test]
     fn tracker_matches_bruteforce_oracle_over_adversarial_traces() {
-        let _guard = TEST_LOCK.lock().unwrap();
         let mut t = PeakTracker::new();
         t.on_alloc(500);
         let mut seed = 0x5eed_cafe_1234_5678u64;
@@ -576,151 +659,136 @@ mod tests {
 
     #[test]
     fn catches_brief_transient_spike_and_isolates_batches() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let start = GLOBAL.start_window();
+        let alloc = Arc::new(PeakAlloc::new());
+        let start = alloc.start_window();
+        assert_eq!(start, 0);
         {
-            let spike = black_box(vec![1u8; 4 * 1024 * 1024]);
-            assert_eq!(spike.len(), 4 * 1024 * 1024);
+            let spike = black_box(PeakBuf::alloc(&alloc, 4 * 1024 * 1024, 1));
+            assert_eq!(spike.as_slice().len(), 4 * 1024 * 1024);
         }
-        let b1 = GLOBAL.take_batch_and_reset();
-        assert!(
-            b1.peak_bytes - start >= 4 * 1024 * 1024,
-            "batch 1 missed 4 MiB brief spike: start={start} b1={b1:?}"
-        );
-        assert!(
-            b1.max_rise_bytes >= 4 * 1024 * 1024,
-            "batch 1 max_rise missed 4 MiB spike: b1={b1:?}"
-        );
-        assert!(
-            b1.global_peak_bytes - start >= 4 * 1024 * 1024,
-            "global_peak missed 4 MiB spike: start={start} b1={b1:?}"
-        );
+        let b1 = alloc.take_batch_and_reset();
+        assert_eq!(b1.end_bytes, 0);
+        assert_eq!(b1.min_bytes, 0);
+        assert_eq!(b1.peak_bytes - start, 4 * 1024 * 1024);
+        assert_eq!(b1.max_rise_bytes, 4 * 1024 * 1024);
+        assert_eq!(b1.global_peak_bytes - start, 4 * 1024 * 1024);
 
-        let b2_start = GLOBAL.reset_batch();
+        let b2_start = alloc.reset_batch();
+        assert_eq!(b2_start, 0);
         {
-            let small = black_box(vec![2u8; 64 * 1024]);
-            assert_eq!(small.len(), 64 * 1024);
+            let small = black_box(PeakBuf::alloc(&alloc, 64 * 1024, 2));
+            assert_eq!(small.as_slice().len(), 64 * 1024);
         }
-        let b2 = GLOBAL.take_batch_and_reset();
-        assert!(
-            b2.peak_bytes - b2_start >= 64 * 1024,
-            "batch 2 missed 64 KiB spike: b2_start={b2_start} b2={b2:?}"
-        );
-        assert!(
-            b2.peak_bytes - b2_start < 1024 * 1024,
-            "batch 1 spike leaked into batch 2: b2_start={b2_start} b2={b2:?}"
-        );
-        assert!(
-            b2.max_rise_bytes < 1024 * 1024,
-            "batch 1 rise leaked into batch 2: b2={b2:?}"
-        );
+        let b2 = alloc.take_batch_and_reset();
+        assert_eq!(b2.end_bytes, 0);
+        assert_eq!(b2.peak_bytes - b2_start, 64 * 1024);
+        assert_eq!(b2.max_rise_bytes, 64 * 1024);
+        assert_eq!(b2.global_peak_bytes - start, 4 * 1024 * 1024);
     }
 
     #[test]
     fn tracks_realloc_growth_and_shrink_and_trough_to_peak() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        let held = black_box(vec![0u8; 2 * 1024 * 1024]);
-        let start = GLOBAL.start_window();
+        let alloc = Arc::new(PeakAlloc::new());
+        let held = black_box(PeakBuf::alloc(&alloc, 2 * 1024 * 1024, 0));
+        let start = alloc.start_window();
+        assert_eq!(start, 2 * 1024 * 1024);
         drop(held);
-        let mut v = Vec::with_capacity(128 * 1024);
-        v.resize(3 * 1024 * 1024, 7u8);
-        let _ = black_box(&v);
-        v.truncate(64 * 1024);
-        v.shrink_to_fit();
+        let mut v = PeakBuf::alloc(&alloc, 128 * 1024, 5);
+        v.realloc_to(3 * 1024 * 1024, 7);
+        let _ = black_box(v.as_slice());
+        v.realloc_to(64 * 1024, 9);
+        assert!(v.as_slice().iter().all(|&b| b == 5));
         drop(v);
-        let stats = GLOBAL.take_batch_and_reset();
-        assert!(
-            start - stats.min_bytes >= 2 * 1024 * 1024,
-            "trough not observed: start={start} stats={stats:?}"
-        );
-        assert!(
-            stats.max_rise_bytes >= 3 * 1024 * 1024,
-            "trough-to-peak rise missed 3 MiB growth: stats={stats:?}"
-        );
-        assert!(
-            stats.peak_bytes - start >= 1024 * 1024 - 64 * 1024,
-            "net peak missed: start={start} stats={stats:?}"
-        );
+        let stats = alloc.take_batch_and_reset();
+        assert_eq!(stats.end_bytes, 0);
+        assert_eq!(start - stats.min_bytes, 2 * 1024 * 1024);
+        assert_eq!(stats.max_rise_bytes, 3 * 1024 * 1024);
+        assert_eq!(stats.peak_bytes - start, 1024 * 1024);
+        assert_eq!(stats.global_peak_bytes, 3 * 1024 * 1024);
     }
 
     #[test]
     fn barrier_synchronized_closure_never_misses_peak_or_bleeds_across_batches() {
-        let _guard = TEST_LOCK.lock().unwrap();
         const SPIKE: usize = 2 * 1024 * 1024;
+        let alloc = Arc::new(PeakAlloc::new());
         let round_start = Arc::new(Barrier::new(2));
         let round_done = Arc::new(Barrier::new(2));
+        let alloc_w = Arc::clone(&alloc);
         let rs = Arc::clone(&round_start);
         let rd = Arc::clone(&round_done);
         let worker = std::thread::spawn(move || {
             for _ in 0..40 {
                 rs.wait();
                 // Grow via realloc and immediately drop right before batch closure.
-                let mut v = Vec::with_capacity(64 * 1024);
-                v.resize(SPIKE, 0xA5);
-                let _ = black_box(&v);
+                let mut v = PeakBuf::alloc(&alloc_w, 64 * 1024, 0xA5);
+                v.realloc_to(SPIKE, 0xA5);
+                let _ = black_box(v.as_slice());
                 drop(v);
                 rd.wait();
             }
         });
 
-        let _ = GLOBAL.start_window();
+        let _ = alloc.start_window();
         for round in 0..40 {
-            let b_start = GLOBAL.reset_batch();
+            let b_start = alloc.reset_batch();
             round_start.wait();
             round_done.wait();
-            let closed = GLOBAL.take_batch_and_reset();
-            assert!(
-                closed.peak_bytes - b_start >= SPIKE as isize,
-                "round {round}: closed batch missed 2 MiB realloc spike: start={b_start} closed={closed:?}"
+            let closed = alloc.take_batch_and_reset();
+            assert_eq!(
+                closed.peak_bytes - b_start,
+                SPIKE as isize,
+                "round {round}: closed batch missed exact 2 MiB realloc spike: start={b_start} closed={closed:?}"
             );
-            assert!(
-                closed.max_rise_bytes >= SPIKE as isize,
-                "round {round}: closed batch max_rise missed spike: closed={closed:?}"
+            assert_eq!(
+                closed.max_rise_bytes, SPIKE as isize,
+                "round {round}: closed batch max_rise missed exact spike: closed={closed:?}"
             );
-            // Quiet batch immediately after closure must see zero residual bleed from the spike.
-            let quiet_start = GLOBAL.reset_batch();
-            let quiet = GLOBAL.take_batch_and_reset();
-            assert!(
-                quiet.peak_bytes - quiet_start < 256 * 1024,
+            // Quiet batch immediately after closure must see exact zero residual bleed.
+            let quiet_start = alloc.reset_batch();
+            let quiet = alloc.take_batch_and_reset();
+            assert_eq!(
+                quiet.peak_bytes - quiet_start,
+                0,
                 "round {round}: spike bled into quiet batch: quiet_start={quiet_start} quiet={quiet:?}"
             );
-            assert!(
-                quiet.max_rise_bytes < 256 * 1024,
+            assert_eq!(
+                quiet.max_rise_bytes, 0,
                 "round {round}: rise bled into quiet batch: quiet={quiet:?}"
             );
         }
         worker.join().unwrap();
+        assert_eq!(alloc.live_bytes(), 0);
     }
 
     #[test]
     fn concurrent_alloc_realloc_dealloc_and_epoch_closures_preserve_invariants() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let alloc = Arc::new(PeakAlloc::new());
         let stop = Arc::new(AtomicBool::new(false));
         let start_barrier = Arc::new(Barrier::new(5));
         let mut threads = Vec::new();
         for tid in 0..4usize {
+            let a = Arc::clone(&alloc);
             let s = Arc::clone(&stop);
             let b = Arc::clone(&start_barrier);
             threads.push(std::thread::spawn(move || {
                 b.wait();
                 let mut i = 0usize;
                 while !s.load(Ordering::Relaxed) {
-                    let mut v = Vec::with_capacity(128 + (tid * 64));
-                    v.resize(4096 + ((i & 7) * 2048), (tid as u8).wrapping_add(1));
-                    let _ = black_box(&v);
-                    v.truncate(256);
-                    v.shrink_to_fit();
+                    let mut v = PeakBuf::alloc(&a, 128 + (tid * 64), (tid as u8).wrapping_add(1));
+                    v.realloc_to(4096 + ((i & 7) * 2048), (tid as u8).wrapping_add(1));
+                    let _ = black_box(v.as_slice());
+                    v.realloc_to(256, 0);
                     drop(v);
                     i = i.wrapping_add(1);
                 }
             }));
         }
 
-        let _ = GLOBAL.start_window();
+        let _ = alloc.start_window();
         start_barrier.wait();
         let mut prev_global = isize::MIN;
         for epoch in 0..250 {
-            let stats = GLOBAL.take_batch_and_reset();
+            let stats = alloc.take_batch_and_reset();
             assert!(
                 stats.min_bytes <= stats.end_bytes && stats.end_bytes <= stats.peak_bytes,
                 "epoch {epoch}: ordering violated: {stats:?}"
@@ -745,11 +813,12 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
+        assert_eq!(alloc.live_bytes(), 0);
     }
 
     #[test]
     fn reports_allocator_overhead_single_and_multi_thread() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let alloc = Arc::new(PeakAlloc::new());
         let layout = Layout::from_size_align(256, 8).unwrap();
         const N_SINGLE: usize = 100_000;
 
@@ -768,9 +837,9 @@ mod tests {
         for _ in 0..N_SINGLE {
             // SAFETY: Valid non-zero layout allocated and immediately freed on `PeakAlloc`.
             unsafe {
-                let p = black_box(GLOBAL.alloc(layout));
+                let p = black_box(alloc.alloc(layout));
                 assert!(!p.is_null());
-                GLOBAL.dealloc(p, layout);
+                alloc.dealloc(p, layout);
             }
         }
         let peak_ns = t1.elapsed().as_nanos() as f64 / N_SINGLE as f64;
@@ -783,15 +852,16 @@ mod tests {
             let mut hs = Vec::new();
             for _ in 0..THREADS {
                 let bb = Arc::clone(&b);
+                let a = Arc::clone(&alloc);
                 hs.push(std::thread::spawn(move || {
                     bb.wait();
                     for _ in 0..N_MT {
                         // SAFETY: Valid non-zero layout allocated and immediately freed.
                         unsafe {
                             if use_peak {
-                                let p = black_box(GLOBAL.alloc(layout));
+                                let p = black_box(a.alloc(layout));
                                 assert!(!p.is_null());
-                                GLOBAL.dealloc(p, layout);
+                                a.dealloc(p, layout);
                             } else {
                                 let p = black_box(System.alloc(layout));
                                 assert!(!p.is_null());
@@ -810,6 +880,7 @@ mod tests {
         };
         let sys_mt_ns = run_mt(false);
         let peak_mt_ns = run_mt(true);
+        assert_eq!(alloc.live_bytes(), 0);
 
         eprintln!(
             "peak-alloc overhead (256B alloc+dealloc pair): single System={sys_ns:.1}ns PeakAlloc={peak_ns:.1}ns (+{:.1}ns); 4-thread System={sys_mt_ns:.1}ns PeakAlloc={peak_mt_ns:.1}ns (+{:.1}ns)",
@@ -820,21 +891,22 @@ mod tests {
 
     #[test]
     fn without_tracking_excludes_current_thread_nests_restores_on_panic_and_tracks_other_threads() {
-        let _g = TEST_LOCK.lock().unwrap();
-        let start = GLOBAL.start_window();
+        let alloc = Arc::new(PeakAlloc::new());
+        let start = alloc.start_window();
+        assert_eq!(start, 0);
 
-        // 1. Nested `without_tracking` allocates, reallocs, and drops 64 KiB + 2 KiB without
+        // 1. Nested `without_tracking` allocates, reallocs, and drops 64 KiB + 16 KiB without
         //    perturbing `live`, `global_peak`, or any per-batch metric.
-        GLOBAL.without_tracking(|| {
-            let mut v = Vec::<u8>::with_capacity(2 * 1024);
-            v.resize(64 * 1024, 0x5A);
-            GLOBAL.without_tracking(|| {
-                let inner = vec![0xA5u8; 16 * 1024];
-                black_box(&inner);
+        alloc.without_tracking(|| {
+            let mut v = PeakBuf::alloc(&alloc, 2 * 1024, 0x5A);
+            v.realloc_to(64 * 1024, 0x5A);
+            alloc.without_tracking(|| {
+                let inner = PeakBuf::alloc(&alloc, 16 * 1024, 0xA5);
+                black_box(inner.as_slice());
             });
-            black_box(&v);
+            black_box(v.as_slice());
         });
-        let quiet = GLOBAL.take_batch_and_reset();
+        let quiet = alloc.take_batch_and_reset();
         assert_eq!(quiet.end_bytes, start);
         assert_eq!(quiet.min_bytes, start);
         assert_eq!(quiet.peak_bytes, start);
@@ -842,97 +914,106 @@ mod tests {
         assert_eq!(quiet.global_peak_bytes, start);
 
         // 2. Panic inside `without_tracking` restores tracking cleanly via RAII guard, AND
-        //    dropping the caught panic payload OUTSIDE `without_tracking` leaves `live_bytes`
-        //    exact because the payload retained its `TAG_UNTRACKED` inline ownership tag.
-        let res = std::panic::catch_unwind(|| {
-            GLOBAL.without_tracking(|| {
-                let scratch = vec![1u8; 32 * 1024];
-                black_box(&scratch);
-                panic!("expected unwind inside without_tracking");
+        //    dropping a suppressed buffer carried out via `panic_any` OUTSIDE `without_tracking`
+        //    leaves `live_bytes` exact because the allocation kept its `TAG_UNTRACKED` prefix.
+        let alloc_p = Arc::clone(&alloc);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            alloc_p.without_tracking(|| {
+                let scratch = PeakBuf::alloc(&alloc_p, 32 * 1024, 1);
+                black_box(scratch.as_slice());
+                let payload = PeakBuf::alloc(&alloc_p, 12 * 1024, 2);
+                std::panic::panic_any(payload);
             });
-        });
+        }));
         assert!(res.is_err());
         drop(res);
-        assert_eq!(GLOBAL.live_bytes(), start);
+        assert_eq!(alloc.live_bytes(), start);
 
         // Subsequent tracked allocation on the same thread MUST be observed in full.
-        let post_panic = GLOBAL.start_window();
-        let tracked = vec![0x33u8; 64 * 1024];
-        black_box(&tracked);
-        let after_panic = GLOBAL.take_batch_and_reset();
+        let post_panic = alloc.start_window();
+        let tracked = PeakBuf::alloc(&alloc, 64 * 1024, 0x33);
+        black_box(tracked.as_slice());
+        let after_panic = alloc.take_batch_and_reset();
         drop(tracked);
         assert_eq!(after_panic.peak_bytes - post_panic, 64 * 1024);
         assert_eq!(after_panic.max_rise_bytes, 64 * 1024);
         assert_eq!(after_panic.global_peak_bytes - post_panic, 64 * 1024);
-        assert_eq!(GLOBAL.live_bytes(), start);
+        assert_eq!(alloc.live_bytes(), start);
 
         // 3. Cross-scope and cross-thread ownership preservation:
         //    (a) Suppressed 64 KiB alloc returned OUT of `without_tracking`, resized via realloc
         //        (grow to 128 KiB, shrink to 16 KiB) outside suppression, and freed on another
-        //        thread outside suppression MUST NOT cause negative `-65536` drift or any peak!
-        let cross_start = GLOBAL.start_window();
-        let mut suppressed_buf = GLOBAL.without_tracking(|| vec![0x42u8; 64 * 1024]);
-        suppressed_buf.resize(128 * 1024, 0x24);
-        suppressed_buf.truncate(16 * 1024);
-        suppressed_buf.shrink_to_fit();
-        assert_eq!(suppressed_buf.len(), 16 * 1024);
-        assert!(suppressed_buf.iter().all(|&b| b == 0x42));
-        // Drop on the same thread outside `without_tracking`: zero perturbation.
+        //        thread outside suppression MUST NOT cause negative `-65536` drift or any peak.
+        let cross_start = alloc.start_window();
+        let mut suppressed_buf = alloc.without_tracking(|| PeakBuf::alloc(&alloc, 64 * 1024, 0x42));
+        suppressed_buf.realloc_to(128 * 1024, 0x24);
+        suppressed_buf.realloc_to(16 * 1024, 0x00);
+        assert_eq!(suppressed_buf.as_slice().len(), 16 * 1024);
+        assert!(suppressed_buf.as_slice().iter().all(|&b| b == 0x42));
         drop(suppressed_buf);
-        let suppressed_buf_2 = GLOBAL.without_tracking(|| vec![0x99u8; 64 * 1024]);
-        let cross_drop_stats = GLOBAL.take_batch_and_reset();
+        let suppressed_buf_2 = alloc.without_tracking(|| PeakBuf::alloc(&alloc, 64 * 1024, 0x99));
+        let cross_drop_stats = alloc.take_batch_and_reset();
         assert_eq!(cross_drop_stats.end_bytes, cross_start);
         assert_eq!(cross_drop_stats.min_bytes, cross_start);
         assert_eq!(cross_drop_stats.peak_bytes, cross_start);
         assert_eq!(cross_drop_stats.max_rise_bytes, 0);
         assert_eq!(cross_drop_stats.global_peak_bytes, cross_start);
-        // Drop on another thread outside `without_tracking`: still zero drift.
         let t_drop = std::thread::spawn(move || {
-            black_box(&suppressed_buf_2);
+            black_box(suppressed_buf_2.as_slice());
             drop(suppressed_buf_2);
         });
         t_drop.join().unwrap();
-        assert_eq!(GLOBAL.live_bytes(), cross_start);
+        assert_eq!(alloc.live_bytes(), cross_start);
 
         //    (b) Tracked 64 KiB product alloc resized (grow to 128 KiB) and freed INSIDE
-        //        `without_tracking` MUST still preserve full product tracking and exact 0 B drift!
-        let prod_start = GLOBAL.start_window();
-        let mut prod_buf = vec![0x11u8; 64 * 1024];
-        black_box(&prod_buf);
-        GLOBAL.without_tracking(|| {
-            prod_buf.resize(128 * 1024, 0x22);
-            black_box(&prod_buf);
+        //        `without_tracking` (on both main and another thread) MUST preserve full product
+        //        tracking and exact 0 B drift.
+        let prod_start = alloc.start_window();
+        let mut prod_buf = PeakBuf::alloc(&alloc, 64 * 1024, 0x11);
+        black_box(prod_buf.as_slice());
+        alloc.without_tracking(|| {
+            prod_buf.realloc_to(128 * 1024, 0x22);
+            black_box(prod_buf.as_slice());
             drop(prod_buf);
         });
-        let prod_stats = GLOBAL.take_batch_and_reset();
+        let prod_stats = alloc.take_batch_and_reset();
         assert_eq!(prod_stats.end_bytes, prod_start);
         assert_eq!(prod_stats.min_bytes, prod_start);
         assert_eq!(prod_stats.peak_bytes - prod_start, 128 * 1024);
         assert_eq!(prod_stats.max_rise_bytes, 128 * 1024);
         assert_eq!(prod_stats.global_peak_bytes - prod_start, 128 * 1024);
 
+        let prod_mt_start = alloc.start_window();
+        let mut prod_mt_buf = PeakBuf::alloc(&alloc, 64 * 1024, 0x12);
+        let alloc_mt = Arc::clone(&alloc);
+        let t_prod = std::thread::spawn(move || {
+            alloc_mt.without_tracking(|| {
+                prod_mt_buf.realloc_to(96 * 1024, 0x34);
+                black_box(prod_mt_buf.as_slice());
+                drop(prod_mt_buf);
+            });
+        });
+        t_prod.join().unwrap();
+        let prod_mt_stats = alloc.take_batch_and_reset();
+        assert_eq!(prod_mt_stats.end_bytes, prod_mt_start);
+        assert_eq!(prod_mt_stats.peak_bytes - prod_mt_start, 96 * 1024);
+        assert_eq!(prod_mt_stats.max_rise_bytes, 96 * 1024);
+
         //    (c) High-alignment `alloc_zeroed` (64 B and 4096 B) both tracked and untracked:
         //        user memory is strictly zeroed, properly aligned, and tracked by exact `layout.size()`.
         for align in [64usize, 4096usize] {
-            let layout = Layout::from_size_align(8192, align).unwrap();
-            let a_start = GLOBAL.start_window();
-            let p_tracked = unsafe { GLOBAL.alloc_zeroed(layout) };
-            assert!(!p_tracked.is_null());
-            assert_eq!(p_tracked as usize % align, 0);
-            let slice_t = unsafe { std::slice::from_raw_parts(p_tracked, layout.size()) };
-            assert!(slice_t.iter().all(|&b| b == 0));
-            let p_untracked = GLOBAL.without_tracking(|| unsafe { GLOBAL.alloc_zeroed(layout) });
-            assert!(!p_untracked.is_null());
-            assert_eq!(p_untracked as usize % align, 0);
-            let slice_u = unsafe { std::slice::from_raw_parts(p_untracked, layout.size()) };
-            assert!(slice_u.iter().all(|&b| b == 0));
-            let a_stats = GLOBAL.take_batch_and_reset();
+            let a_start = alloc.start_window();
+            let p_tracked = PeakBuf::alloc_zeroed_aligned(&alloc, 8192, align);
+            assert!(p_tracked.as_slice().iter().all(|&b| b == 0));
+            let p_untracked = alloc.without_tracking(|| PeakBuf::alloc_zeroed_aligned(&alloc, 8192, align));
+            assert!(p_untracked.as_slice().iter().all(|&b| b == 0));
+            let a_stats = alloc.take_batch_and_reset();
             assert_eq!(a_stats.peak_bytes - a_start, 8192);
             assert_eq!(a_stats.end_bytes - a_start, 8192);
             // Free untracked outside suppression and tracked inside suppression: exact return to `a_start`.
-            unsafe { GLOBAL.dealloc(p_untracked, layout) };
-            GLOBAL.without_tracking(|| unsafe { GLOBAL.dealloc(p_tracked, layout) });
-            assert_eq!(GLOBAL.live_bytes(), a_start);
+            drop(p_untracked);
+            alloc.without_tracking(|| drop(p_tracked));
+            assert_eq!(alloc.live_bytes(), a_start);
         }
 
         // 4. Concurrent thread running `without_tracking` does NOT mask a tracked worker thread,
@@ -943,12 +1024,13 @@ mod tests {
         let e2 = Arc::clone(&b_enter);
         let a2 = Arc::clone(&b_alloc);
         let d2 = Arc::clone(&b_done);
+        let alloc_obs = Arc::clone(&alloc);
 
         let observer_thread = std::thread::spawn(move || {
-            GLOBAL.without_tracking(|| {
+            alloc_obs.without_tracking(|| {
                 e2.wait();
-                let scratch = vec![0x77u8; 128 * 1024];
-                black_box(&scratch);
+                let scratch = PeakBuf::alloc(&alloc_obs, 128 * 1024, 0x77);
+                black_box(scratch.as_slice());
                 a2.wait();
                 d2.wait();
                 drop(scratch);
@@ -956,11 +1038,11 @@ mod tests {
         });
 
         b_enter.wait();
-        let w_start = GLOBAL.start_window();
+        let w_start = alloc.start_window();
         b_alloc.wait();
-        let worker_buf = vec![0x22u8; 32 * 1024];
-        black_box(&worker_buf);
-        let w_stats = GLOBAL.take_batch_and_reset();
+        let worker_buf = PeakBuf::alloc(&alloc, 32 * 1024, 0x22);
+        black_box(worker_buf.as_slice());
+        let w_stats = alloc.take_batch_and_reset();
         drop(worker_buf);
         b_done.wait();
         observer_thread.join().unwrap();
@@ -968,5 +1050,6 @@ mod tests {
         assert_eq!(w_stats.peak_bytes - w_start, 32 * 1024);
         assert_eq!(w_stats.max_rise_bytes, 32 * 1024);
         assert_eq!(w_stats.global_peak_bytes - w_start, 32 * 1024);
+        assert_eq!(alloc.live_bytes(), 0);
     }
 }

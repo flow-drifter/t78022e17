@@ -40,6 +40,30 @@ VALID_ARCHS = ("x86_64", "aarch64")
 SECTOR_BYTES = 512
 U64_MAX = (1 << 64) - 1
 
+# Linux block filesystems that store all data/metadata on a single backing block device
+# (unless mounted with external log/journal/realtime device options, checked separately).
+SINGLE_DEVICE_BLOCK_FSTYPES = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "f2fs",
+        "jfs",
+        "reiserfs",
+        "nilfs2",
+        "vfat",
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "udf",
+    }
+)
+# Native multi-device-capable filesystems whose full member set can be enumerated from sysfs.
+# Any other multi-device or unrecognized filesystem (e.g. zfs, bcachefs, ceph) is refused.
+MULTI_DEVICE_ENUMERATED_FSTYPES = frozenset({"btrfs"})
+EXTERNAL_BLOCK_MOUNT_OPTS = ("logdev=", "rtdev=", "journal_dev=")
+
 # Non-disk / virtual / network filesystems that cannot back physical block-device SSD accounting.
 VIRTUAL_NON_BLOCK_FSTYPES = frozenset(
     {
@@ -306,7 +330,210 @@ def _check_block_fstype(fstype, context):
         raise ValidationError(
             f"{context}: non-block / virtual filesystem {fstype!r} cannot back physical block-device writes"
         )
+    if ft not in SINGLE_DEVICE_BLOCK_FSTYPES and ft not in MULTI_DEVICE_ENUMERATED_FSTYPES:
+        raise ValidationError(
+            f"{context}: unprovable or multi-device filesystem topology {fstype!r}; "
+            "cannot prove single physical backing disk"
+        )
     return ft
+
+
+def _check_external_mount_options(mount_options, context):
+    if not mount_options:
+        return
+    for raw_opt in str(mount_options).split(","):
+        opt = raw_opt.strip()
+        low = opt.lower()
+        for prefix in EXTERNAL_BLOCK_MOUNT_OPTS:
+            if low.startswith(prefix):
+                raise ValidationError(
+                    f"{context}: external block device mount option {opt!r} makes "
+                    "single physical backing disk topology unprovable"
+                )
+
+
+def _check_fs_uuid_name(fs_uuid, context):
+    if not isinstance(fs_uuid, str) or not fs_uuid or "/" in fs_uuid or fs_uuid in (".", ".."):
+        raise ValidationError(f"{context}: invalid filesystem UUID {fs_uuid!r}")
+    if any(ch.isspace() for ch in fs_uuid):
+        raise ValidationError(f"{context}: invalid filesystem UUID {fs_uuid!r}")
+    return fs_uuid
+
+
+def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
+    """Enumerate every member block device of a mounted Btrfs filesystem from sysfs.
+
+    Fail closed whenever `/sys/fs/btrfs` is unavailable, ambiguous, empty, or reports a degraded
+    / missing device in `devinfo/*/missing` or fewer entries in `devices/` than `devinfo/`.
+    """
+    sys_fs_btrfs = Path(sys_fs_btrfs_dir)
+    if not sys_fs_btrfs.is_dir():
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: {sys_fs_btrfs} is missing or unreadable"
+        )
+
+    def _read_fsid_devices(fsid_dir):
+        devices_dir = fsid_dir / "devices"
+        if not devices_dir.is_dir():
+            return None
+        try:
+            devs = sorted(p.name for p in devices_dir.iterdir())
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: unreadable btrfs devices directory {devices_dir}: {exc}"
+            ) from exc
+        if not devs:
+            raise ValidationError(
+                f"{context}: unprovable btrfs member topology: {devices_dir} lists no member devices"
+            )
+        for d in devs:
+            _check_block_dev_name(d, f"{context}:btrfs_member")
+
+        devinfo_dir = fsid_dir / "devinfo"
+        if devinfo_dir.is_dir():
+            try:
+                devinfo_entries = sorted(
+                    (p for p in devinfo_dir.iterdir() if p.is_dir() and p.name.isdigit()),
+                    key=lambda p: int(p.name),
+                )
+            except OSError as exc:
+                raise ValidationError(
+                    f"{context}: unreadable btrfs devinfo directory {devinfo_dir}: {exc}"
+                ) from exc
+            for d_entry in devinfo_entries:
+                missing_file = d_entry / "missing"
+                if missing_file.exists():
+                    try:
+                        missing_val = missing_file.read_text().strip()
+                    except OSError as exc:
+                        raise ValidationError(
+                            f"{context}: unreadable btrfs devinfo missing flag {missing_file}: {exc}"
+                        ) from exc
+                    if missing_val != "0":
+                        raise ValidationError(
+                            f"{context}: degraded btrfs filesystem has missing member device "
+                            f"(devid {d_entry.name}, missing={missing_val!r}); topology unprovable"
+                        )
+            if len(devinfo_entries) > len(devs):
+                raise ValidationError(
+                    f"{context}: btrfs devinfo lists {len(devinfo_entries)} devices but "
+                    f"devices/ exposes only {len(devs)}; topology unprovable"
+                )
+        return devs
+
+    if fs_uuid is not None and str(fs_uuid).strip():
+        clean_uuid = _check_fs_uuid_name(str(fs_uuid).strip(), context)
+        fsid_dir = sys_fs_btrfs / clean_uuid
+        devs = _read_fsid_devices(fsid_dir)
+        if devs is None:
+            raise ValidationError(
+                f"{context}: unprovable btrfs member topology: {fsid_dir / 'devices'} not found"
+            )
+        if mount_dev not in devs:
+            raise ValidationError(
+                f"{context}: btrfs filesystem members {devs!r} do not include mount device {mount_dev!r}"
+            )
+        return devs
+
+    try:
+        candidates = sorted(sys_fs_btrfs.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: unreadable btrfs sysfs directory {sys_fs_btrfs}: {exc}"
+        ) from exc
+
+    matched = []
+    for entry in candidates:
+        if not entry.is_dir():
+            continue
+        devices_dir = entry / "devices"
+        if not devices_dir.is_dir():
+            continue
+        try:
+            names = {p.name for p in devices_dir.iterdir()}
+        except OSError as exc:
+            raise ValidationError(
+                f"{context}: unreadable btrfs devices directory {devices_dir}: {exc}"
+            ) from exc
+        if mount_dev in names:
+            matched.append(entry)
+
+    if not matched:
+        raise ValidationError(
+            f"{context}: unprovable btrfs member topology: mount device {mount_dev!r} "
+            f"not found under {sys_fs_btrfs}/*/devices"
+        )
+    if len(matched) > 1:
+        raise ValidationError(
+            f"{context}: ambiguous btrfs member topology: mount device {mount_dev!r} "
+            f"matched {len(matched)} filesystems under {sys_fs_btrfs}; provide --fs-uuid"
+        )
+    devs = _read_fsid_devices(matched[0])
+    assert devs is not None
+    return devs
+
+
+def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
+    """Prove single kernel block device `dev_name` terminates exclusively on `block_dev`."""
+    dev_sys = sys_block / block_dev
+    if dev_name == block_dev:
+        return "whole_disk", f"whole_disk:{block_dev}->{block_dev}"
+    if _is_partition_of(dev_name, block_dev) and (dev_sys / dev_name).is_dir():
+        return "partition", f"partition:{dev_name}->{block_dev}"
+
+    chains = []
+
+    def _walk(cur_dev, path_so_far):
+        cur_slaves_dir = sys_block / cur_dev / "slaves"
+        entries = (
+            sorted(p.name for p in cur_slaves_dir.iterdir())
+            if cur_slaves_dir.is_dir()
+            else []
+        )
+        if entries:
+            for slave in entries:
+                if slave in path_so_far:
+                    raise ValidationError(
+                        f"{ctx}: cycle detected in block device slaves at {slave!r}"
+                    )
+                _walk(slave, path_so_far + [slave])
+            return
+
+        parent = _find_partition_parent(cur_dev, sys_block)
+        if parent is not None:
+            if parent in path_so_far:
+                raise ValidationError(
+                    f"{ctx}: cycle detected in block device parents at {parent!r}"
+                )
+            if parent == block_dev:
+                chains.append("->".join(path_so_far + [block_dev]))
+                return
+            _walk(parent, path_so_far + [parent])
+            return
+
+        if cur_dev == block_dev:
+            chains.append("->".join(path_so_far))
+            return
+        raise ValidationError(
+            f"{ctx}: workload chain {'->'.join(path_so_far)} terminates on "
+            f"unrelated block device {cur_dev!r} (expected single backing disk {block_dev!r})"
+        )
+
+    has_slaves = (sys_block / dev_name / "slaves").is_dir() and any(
+        (sys_block / dev_name / "slaves").iterdir()
+    )
+    parent0 = _find_partition_parent(dev_name, sys_block)
+    if not has_slaves and parent0 is None:
+        raise ValidationError(
+            f"{ctx}: workload device /dev/{dev_name} ({ft}) is not /dev/{block_dev}, "
+            f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
+        )
+    _walk(dev_name, [dev_name])
+    if not chains:
+        raise ValidationError(
+            f"{ctx}: stacked device /dev/{dev_name} has no underlying physical slaves"
+        )
+    return "stacked_device", "stacked_device:" + ",".join(chains)
 
 
 def _strip_mount_subvol(mount_source):
@@ -402,6 +629,9 @@ def resolve_storage_lineage(
     *,
     sys_block_dir="/sys/block",
     dev_root="/dev",
+    sys_fs_btrfs_dir="/sys/fs/btrfs",
+    fs_uuid=None,
+    mount_options=None,
 ):
     """Verify that `mount_source` (`mount_fstype`) is backed solely by physical disk `block_dev`.
 
@@ -410,14 +640,20 @@ def resolve_storage_lineage(
          `logical_block_size`, not a partition, not a virtual/stacked device, zero `slaves`).
       2. `mount_source` resolves to a real block device (supporting direct paths, `/dev/disk/by-*`,
          `/dev/mapper/*`, `/dev/<vg>/<lv>`, `/dev/md/*`, `/dev/block/<maj>:<min>`, and `[subvol]`
-         suffixes).
-      3. Walking partition parents and stacked `slaves/` terminates exclusively on `block_dev`
-         (accepting whole disk, direct partition, single/multi-layer stacked devices, and valid
-         partitions on stacked devices; rejecting `tmpfs`, unrelated disks, and multi-disk arrays).
+         suffixes) with no external log/journal/realtime block device mount options.
+      3. For `btrfs`, enumerates EVERY filesystem member under `/sys/fs/btrfs/<fsid>/devices`
+         (refusing missing, unreadable, empty, ambiguous, or degraded/missing-device topologies),
+         and proves EVERY member device terminates exclusively on `block_dev`. Other multi-device
+         or unrecognized filesystems (e.g. `zfs`, `bcachefs`) are refused fail-closed.
+      4. Walking partition parents and stacked `slaves/` terminates exclusively on `block_dev`
+         (accepting whole disk, direct partition, single/multi-layer stacked devices, valid
+         partitions on stacked devices, and single/multi-member same-disk btrfs; rejecting
+         `tmpfs`, unrelated disks, multi-disk arrays, and cross-disk btrfs).
     """
     ctx = f"storage({mount_source!r} on {block_dev!r})"
     _check_physical_whole_disk_name(block_dev, ctx)
     ft = _check_block_fstype(mount_fstype, ctx)
+    _check_external_mount_options(mount_options, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
         raise ValidationError(f"{ctx}: missing or empty mount source")
     stripped_src = _strip_mount_subvol(mount_source)
@@ -511,69 +747,22 @@ def resolve_storage_lineage(
 
     _check_block_dev_name(mount_dev, f"{ctx}:resolved_mount_dev")
 
-    if mount_dev == block_dev:
-        lineage = f"whole_disk:{block_dev}->{block_dev}"
-    elif _is_partition_of(mount_dev, block_dev) and (dev_sys / mount_dev).is_dir():
-        lineage = f"partition:{mount_dev}->{block_dev}"
-    else:
-        # Stacked block device (dm-*, md*, LVM, LUKS) OR partition on a stacked device (e.g. md0p1,
-        # dm-0p1): walk both `slaves/` and sysfs partition parents and prove EVERY leaf terminates
-        # on the single physical backing disk `block_dev`.
-        chains = []
-
-        def _walk(cur_dev, path_so_far):
-            cur_slaves_dir = sys_block / cur_dev / "slaves"
-            entries = (
-                sorted(p.name for p in cur_slaves_dir.iterdir())
-                if cur_slaves_dir.is_dir()
-                else []
-            )
-            if entries:
-                for slave in entries:
-                    if slave in path_so_far:
-                        raise ValidationError(
-                            f"{ctx}: cycle detected in block device slaves at {slave!r}"
-                        )
-                    _walk(slave, path_so_far + [slave])
-                return
-
-            parent = _find_partition_parent(cur_dev, sys_block)
-            if parent is not None:
-                if parent in path_so_far:
-                    raise ValidationError(
-                        f"{ctx}: cycle detected in block device parents at {parent!r}"
-                    )
-                if parent == block_dev:
-                    chains.append("->".join(path_so_far + [block_dev]))
-                    return
-                _walk(parent, path_so_far + [parent])
-                return
-
-            if cur_dev == block_dev:
-                chains.append("->".join(path_so_far))
-                return
-            raise ValidationError(
-                f"{ctx}: workload chain {'->'.join(path_so_far)} terminates on "
-                f"unrelated block device {cur_dev!r} (expected single backing disk {block_dev!r})"
-            )
-
-        # `mount_dev` itself must have either slaves or a partition parent (reject bare unrelated
-        # whole disks like `/dev/sda` or sysfs non-device names like `/dev/queue`).
-        has_slaves = (sys_block / mount_dev / "slaves").is_dir() and any(
-            (sys_block / mount_dev / "slaves").iterdir()
+    if ft == "btrfs":
+        member_devs = _enumerate_btrfs_members(
+            mount_dev,
+            sys_fs_btrfs_dir=sys_fs_btrfs_dir,
+            fs_uuid=fs_uuid,
+            context=ctx,
         )
-        parent0 = _find_partition_parent(mount_dev, sys_block)
-        if not has_slaves and parent0 is None:
-            raise ValidationError(
-                f"{ctx}: workload device /dev/{mount_dev} ({ft}) is not /dev/{block_dev}, "
-                f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
-            )
-        _walk(mount_dev, [mount_dev])
-        if not chains:
-            raise ValidationError(
-                f"{ctx}: stacked device /dev/{mount_dev} has no underlying physical slaves"
-            )
-        lineage = "stacked_device:" + ",".join(chains)
+        member_lineages = []
+        for mdev in member_devs:
+            _, mlin = _resolve_single_device_lineage(mdev, block_dev, sys_block, ft, ctx)
+            member_lineages.append(mlin)
+        fs_members_str = ",".join(f"/dev/{mdev}" for mdev in member_devs)
+        lineage = "btrfs_members:" + ";".join(member_lineages)
+    else:
+        _, lineage = _resolve_single_device_lineage(mount_dev, block_dev, sys_block, ft, ctx)
+        fs_members_str = None
 
     # Guarantee online output strictly satisfies the offline validator contract too.
     _validate_offline_storage_lineage(
@@ -583,6 +772,7 @@ def resolve_storage_lineage(
         f"/dev/{mount_dev}",
         lineage,
         ctx,
+        fs_members=fs_members_str,
     )
 
     return {
@@ -592,7 +782,95 @@ def resolve_storage_lineage(
         "block_dev": block_dev,
         "logical_block_size": lbs,
         "lineage": lineage,
+        "fs_members": fs_members_str,
     }
+
+
+def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_lineage, context):
+    if ":" not in block_lineage:
+        raise ValidationError(
+            f"{context}: malformed storage_block_lineage {block_lineage!r}"
+        )
+    kind, chains_str = block_lineage.split(":", 1)
+    chains = [c.strip() for c in chains_str.split(",") if c.strip()]
+    if not chains:
+        raise ValidationError(
+            f"{context}: empty chain in storage_block_lineage {block_lineage!r}"
+        )
+    if kind == "whole_disk":
+        if chains != [f"{block_dev}->{block_dev}"] or resolved_dev != block_dev:
+            raise ValidationError(
+                f"{context}: whole_disk lineage {block_lineage!r} inconsistent with "
+                f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
+            )
+        return kind
+    if kind == "partition":
+        if (
+            len(chains) != 1
+            or chains[0] != f"{resolved_dev}->{block_dev}"
+            or not _is_partition_of(resolved_dev, block_dev)
+        ):
+            raise ValidationError(
+                f"{context}: partition lineage {block_lineage!r} inconsistent with "
+                f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
+            )
+        return kind
+    if kind == "stacked_device":
+        if resolved_dev == block_dev or _is_partition_of(resolved_dev, block_dev):
+            raise ValidationError(
+                f"{context}: stacked_device lineage {block_lineage!r} is inconsistent with "
+                f"non-stacked resolved device {resolved_dev!r}"
+            )
+        if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
+            raise ValidationError(
+                f"{context}: stacked_device resolved device {resolved_dev!r} is not a "
+                "recognized stacked device or partition of a stacked device"
+            )
+        for chain in chains:
+            nodes = [n.strip() for n in chain.split("->")]
+            if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
+                raise ValidationError(
+                    f"{context}: stacked_device chain {chain!r} must start at "
+                    f"{resolved_dev!r} and terminate at {block_dev!r}"
+                )
+            if len(set(nodes)) != len(nodes):
+                raise ValidationError(
+                    f"{context}: stacked_device chain {chain!r} contains a cycle"
+                )
+            for n in nodes:
+                _check_block_dev_name(n, f"{context}:storage_block_lineage")
+            # Validate every transition in the chain:
+            # - A partition of a stacked device (e.g. md0p1, dm-0p1) must step directly to its
+            #   exact parent stacked device (`md0`, `dm-0`).
+            # - A partition of `block_dev` (e.g. nvme0n1p2) may appear ONLY at `nodes[-2]`,
+            #   stepping directly to `block_dev`.
+            # - Every other non-final node must be a whole stacked device (`dm-*`, `md*`, etc.).
+            for idx in range(len(nodes) - 1):
+                cur = nodes[idx]
+                nxt = nodes[idx + 1]
+                part_m = STACKED_PART_DEV_RE.match(cur)
+                if part_m is not None:
+                    expected_parent = part_m.group(1)
+                    if nxt != expected_parent:
+                        raise ValidationError(
+                            f"{context}: stacked partition {cur!r} in chain {chain!r} must "
+                            f"step directly to its stacked parent {expected_parent!r}, got {nxt!r}"
+                        )
+                elif idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
+                    if nxt != block_dev:
+                        raise ValidationError(
+                            f"{context}: partition {cur!r} in chain {chain!r} must terminate "
+                            f"at {block_dev!r}"
+                        )
+                elif STACKED_WHOLE_DEV_RE.match(cur):
+                    continue
+                else:
+                    raise ValidationError(
+                        f"{context}: stacked_device chain {chain!r} node {cur!r} is neither a "
+                        f"stacked device, a stacked partition, nor a partition of {block_dev!r}"
+                    )
+        return kind
+    raise ValidationError(f"{context}: unknown storage_block_lineage kind {kind!r}")
 
 
 def _validate_offline_storage_lineage(
@@ -602,9 +880,11 @@ def _validate_offline_storage_lineage(
     mount_resolved,
     block_lineage,
     context,
+    *,
+    fs_members=None,
 ):
     _check_physical_whole_disk_name(block_dev, context)
-    _check_block_fstype(mount_fstype, context)
+    ft = _check_block_fstype(mount_fstype, context)
     stripped_src = _strip_mount_subvol(mount_source)
     if not stripped_src.startswith("/dev/"):
         raise ValidationError(
@@ -623,98 +903,78 @@ def _validate_offline_storage_lineage(
     else:
         resolved_dev = src_tail
 
+    if ft == "btrfs":
+        if mount_resolved is None:
+            raise ValidationError(
+                f"{context}: btrfs filesystem requires storage_mount_resolved"
+            )
+        if not fs_members or not str(fs_members).strip():
+            raise ValidationError(
+                f"{context}: btrfs filesystem requires enumerated storage_fs_members "
+                "to prove single-disk topology"
+            )
+        if not block_lineage or not block_lineage.startswith("btrfs_members:"):
+            raise ValidationError(
+                f"{context}: btrfs filesystem requires storage_block_lineage='btrfs_members:...' "
+                f"covering all enumerated members, got {block_lineage!r}"
+            )
+        raw_members = [m.strip() for m in str(fs_members).split(",")]
+        if not raw_members or any(not m.startswith("/dev/") for m in raw_members):
+            raise ValidationError(
+                f"{context}: malformed storage_fs_members {fs_members!r}"
+            )
+        member_devs = [
+            _check_block_dev_name(m[len("/dev/"):], f"{context}:storage_fs_members")
+            for m in raw_members
+        ]
+        if len(set(member_devs)) != len(member_devs) or member_devs != sorted(member_devs):
+            raise ValidationError(
+                f"{context}: storage_fs_members must be unique and sorted, got {fs_members!r}"
+            )
+        if resolved_dev not in member_devs:
+            raise ValidationError(
+                f"{context}: storage_mount_resolved='/dev/{resolved_dev}' is not listed in "
+                f"storage_fs_members={fs_members!r}"
+            )
+        member_lineages = [
+            part.strip()
+            for part in block_lineage[len("btrfs_members:"):].split(";")
+            if part.strip()
+        ]
+        if len(member_lineages) != len(member_devs):
+            raise ValidationError(
+                f"{context}: btrfs_members lineage count ({len(member_lineages)}) does not match "
+                f"storage_fs_members count ({len(member_devs)})"
+            )
+        mount_kind = None
+        for mdev, mlin in zip(member_devs, member_lineages):
+            mkind = _validate_single_member_offline_lineage(
+                mdev, block_dev, mlin, f"{context}:btrfs_member({mdev})"
+            )
+            if mdev == resolved_dev:
+                mount_kind = mkind
+        assert mount_kind is not None
+        _check_mount_source_matches_resolved(stripped_src, resolved_dev, mount_kind, context)
+        return
+
+    if fs_members is not None and str(fs_members).strip():
+        raise ValidationError(
+            f"{context}: unexpected storage_fs_members={fs_members!r} for non-btrfs filesystem {ft!r}"
+        )
+
     if block_lineage is not None:
-        if ":" not in block_lineage:
+        if block_lineage.startswith("btrfs_members:"):
             raise ValidationError(
-                f"{context}: malformed storage_block_lineage {block_lineage!r}"
+                f"{context}: btrfs_members lineage is only valid for btrfs, not {ft!r}"
             )
-        kind, chains_str = block_lineage.split(":", 1)
-        chains = [c.strip() for c in chains_str.split(",") if c.strip()]
-        if not chains:
+        kind = _validate_single_member_offline_lineage(
+            resolved_dev, block_dev, block_lineage, context
+        )
+        if kind == "stacked_device" and mount_resolved is None:
             raise ValidationError(
-                f"{context}: empty chain in storage_block_lineage {block_lineage!r}"
+                f"{context}: stacked_device lineage requires storage_mount_resolved"
             )
-        if kind == "whole_disk":
-            if chains != [f"{block_dev}->{block_dev}"] or resolved_dev != block_dev:
-                raise ValidationError(
-                    f"{context}: whole_disk lineage {block_lineage!r} inconsistent with "
-                    f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
-                )
-            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
-        elif kind == "partition":
-            if (
-                len(chains) != 1
-                or chains[0] != f"{resolved_dev}->{block_dev}"
-                or not _is_partition_of(resolved_dev, block_dev)
-            ):
-                raise ValidationError(
-                    f"{context}: partition lineage {block_lineage!r} inconsistent with "
-                    f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
-                )
-            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
-        elif kind == "stacked_device":
-            if mount_resolved is None:
-                raise ValidationError(
-                    f"{context}: stacked_device lineage requires storage_mount_resolved"
-                )
-            if resolved_dev == block_dev or _is_partition_of(resolved_dev, block_dev):
-                raise ValidationError(
-                    f"{context}: stacked_device lineage {block_lineage!r} is inconsistent with "
-                    f"non-stacked resolved device {resolved_dev!r}"
-                )
-            if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
-                raise ValidationError(
-                    f"{context}: stacked_device resolved device {resolved_dev!r} is not a "
-                    "recognized stacked device or partition of a stacked device"
-                )
-            _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
-            for chain in chains:
-                nodes = [n.strip() for n in chain.split("->")]
-                if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
-                    raise ValidationError(
-                        f"{context}: stacked_device chain {chain!r} must start at "
-                        f"{resolved_dev!r} and terminate at {block_dev!r}"
-                    )
-                if len(set(nodes)) != len(nodes):
-                    raise ValidationError(
-                        f"{context}: stacked_device chain {chain!r} contains a cycle"
-                    )
-                for n in nodes:
-                    _check_block_dev_name(n, f"{context}:storage_block_lineage")
-                # Validate every transition in the chain:
-                # - A partition of a stacked device (e.g. md0p1, dm-0p1) must step directly to its
-                #   exact parent stacked device (`md0`, `dm-0`).
-                # - A partition of `block_dev` (e.g. nvme0n1p2) may appear ONLY at `nodes[-2]`,
-                #   stepping directly to `block_dev`.
-                # - Every other non-final node must be a whole stacked device (`dm-*`, `md*`, etc.).
-                for idx in range(len(nodes) - 1):
-                    cur = nodes[idx]
-                    nxt = nodes[idx + 1]
-                    part_m = STACKED_PART_DEV_RE.match(cur)
-                    if part_m is not None:
-                        expected_parent = part_m.group(1)
-                        if nxt != expected_parent:
-                            raise ValidationError(
-                                f"{context}: stacked partition {cur!r} in chain {chain!r} must "
-                                f"step directly to its stacked parent {expected_parent!r}, got {nxt!r}"
-                            )
-                    elif idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
-                        if nxt != block_dev:
-                            raise ValidationError(
-                                f"{context}: partition {cur!r} in chain {chain!r} must terminate "
-                                f"at {block_dev!r}"
-                            )
-                    elif STACKED_WHOLE_DEV_RE.match(cur):
-                        continue
-                    else:
-                        raise ValidationError(
-                            f"{context}: stacked_device chain {chain!r} node {cur!r} is neither a "
-                            f"stacked device, a stacked partition, nor a partition of {block_dev!r}"
-                        )
-        else:
-            raise ValidationError(
-                f"{context}: unknown storage_block_lineage kind {kind!r}"
-            )
+        _check_mount_source_matches_resolved(stripped_src, resolved_dev, kind, context)
     else:
         # Without explicit stacked lineage, mount source itself must be the block device or a
         # direct Linux partition of it (rejecting unrelated devices like /dev/sda1 or /dev/nvme0n10).
@@ -2666,6 +2926,11 @@ def validate_machine_txt(
                 if kv.get("storage_block_lineage") and kv["storage_block_lineage"][0].strip()
                 else None
             )
+            fs_members = (
+                kv["storage_fs_members"][0].strip()
+                if kv.get("storage_fs_members") and kv["storage_fs_members"][0].strip()
+                else None
+            )
             _validate_offline_storage_lineage(
                 mount_src,
                 mount_fs,
@@ -2673,6 +2938,7 @@ def validate_machine_txt(
                 mount_resolved,
                 block_lineage,
                 ctx,
+                fs_members=fs_members,
             )
     return edge_sha, parsed_block_dev, logical_block_size
 
@@ -2926,6 +3192,9 @@ def main(argv=None):
     p_stor.add_argument("block_dev")
     p_stor.add_argument("--sys-block", default="/sys/block")
     p_stor.add_argument("--dev-root", default="/dev")
+    p_stor.add_argument("--sys-fs-btrfs", default="/sys/fs/btrfs")
+    p_stor.add_argument("--fs-uuid", default=None)
+    p_stor.add_argument("--mount-options", default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -2962,11 +3231,16 @@ def main(argv=None):
                 args.block_dev,
                 sys_block_dir=args.sys_block,
                 dev_root=args.dev_root,
+                sys_fs_btrfs_dir=args.sys_fs_btrfs,
+                fs_uuid=args.fs_uuid,
+                mount_options=args.mount_options,
             )
             print(f"storage_mount_source={info['mount_source']}")
             print(f"storage_mount_resolved={info['mount_resolved']}")
             print(f"storage_mount_fstype={info['mount_fstype']}")
             print(f"storage_logical_block_size={info['logical_block_size']}")
+            if info["fs_members"] is not None:
+                print(f"storage_fs_members={info['fs_members']}")
             print(f"storage_block_lineage={info['lineage']}")
     except ValidationError as exc:
         print(f"ERROR: campaign validation failed: {exc}", file=sys.stderr)
