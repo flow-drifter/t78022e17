@@ -61,7 +61,7 @@ use serde_json::json;
 
 use super::candidate::{ConfigParts, sinkhole_ip};
 use super::group::{Asking, Failure};
-use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, RecRef};
+use super::queue::{Answered, Context as DnssecContext, Item as DnssecItem, Observed, RecRef};
 use super::validator::Limiter;
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
@@ -192,6 +192,10 @@ pub struct Context {
     /// Who answered every record that joined, not only the examples.
     #[serde(default)]
     pub answered: Answered,
+    /// What each upstream answered the records that joined, bound to its group (issue #138):
+    /// a negative check reports every rcode its records saw, per group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<Observed>,
 }
 
 fn push(v: &mut Vec<String>, s: &str) {
@@ -215,6 +219,7 @@ impl Context {
             push(&mut self.groups, g);
         }
         self.answered.join(r);
+        Observed::add(&mut self.observed, r);
         if self.records.len() < super::queue::MAX_RECORDS {
             self.records.push(r.clone());
         }
@@ -233,6 +238,11 @@ impl Context {
             push(&mut self.groups, g);
         }
         self.answered.absorb(&d.answered);
+        for o in &d.observed {
+            if self.observed.len() < super::queue::MAX_NAMED && !self.observed.contains(o) {
+                self.observed.push(o.clone());
+            }
+        }
     }
 
     fn parse(s: Option<&str>) -> Self {
@@ -292,14 +302,17 @@ pub fn admit_in(
     seen_from: Option<&str>,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
-    let queued: Option<Option<String>> = tx
+    // Both spellings of the root share one check (issue #138), rows stored with `.` included.
+    let qname = super::queue::work_name(f.qname);
+    let other = super::queue::stored_spelling(qname);
+    let queued: Option<(String, Option<String>)> = tx
         .query_row(
-            "SELECT context_json FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2",
-            params![f.qname, f.qtype],
-            |r| r.get(0),
+            "SELECT qname, context_json FROM crosscheck_queue WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2",
+            params![qname, f.qtype, other],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(ctx) = queued {
+    if let Some((stored, ctx)) = queued {
         let mut c = Context::parse(ctx.as_deref());
         c.join(&f.rec);
         if let Some(d) = f.carried {
@@ -307,18 +320,19 @@ pub fn admit_in(
         }
         tx.execute(
             "UPDATE crosscheck_queue SET context_json = ?3 WHERE qname = ?1 AND qtype = ?2",
-            params![f.qname, f.qtype, serde_json::to_string(&c).unwrap_or_default()],
+            params![stored, f.qtype, serde_json::to_string(&c).unwrap_or_default()],
         )?;
         return Ok(Admitted::Joined);
     }
     if let Some(seen_from) = seen_from {
         let seen: Option<String> = tx
             .query_row(
-                "SELECT at FROM crosscheck_seen WHERE qname = ?1 AND qtype = ?2",
-                params![f.qname, f.qtype],
+                "SELECT max(at) FROM crosscheck_seen WHERE (qname = ?1 OR qname = ?3) AND qtype = ?2",
+                params![qname, f.qtype, other],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+            .flatten();
         if seen.is_some_and(|at| at.as_str() >= seen_from) {
             return Ok(Admitted::Seen);
         }
@@ -339,7 +353,7 @@ pub fn admit_in(
         "INSERT INTO crosscheck_queue(qname, qtype, \"check\", first_seen, attempts, next_at, context_json, edge_id, stamped)
          VALUES (?1, ?2, ?3, ?4, 0, ?4, ?5, ?6, ?7)",
         params![
-            f.qname,
+            qname,
             f.qtype,
             f.check.as_str(),
             now,
@@ -352,7 +366,7 @@ pub fn admit_in(
         tx.execute(
             "INSERT INTO crosscheck_seen(qname, qtype, at) VALUES (?1, ?2, ?3)
              ON CONFLICT(qname, qtype) DO UPDATE SET at = excluded.at",
-            params![f.qname, f.qtype, now],
+            params![qname, f.qtype, now],
         )?;
     }
     Ok(Admitted::Queued)
@@ -1010,13 +1024,27 @@ fn raise_disagreement(
             .filter(|r| r.group.as_deref().unwrap_or("") == g)
             .map(|r| r.client.clone())
             .collect();
+        // What this group's upstreams answered (issue #138): the first rcode stands for the
+        // group, every one is listed with the upstream that answered it.
+        let observed: Vec<&Observed> = ctx
+            .observed
+            .iter()
+            .filter(|o| o.group.as_deref().unwrap_or("") == g)
+            .collect();
+        let rcode = observed.first().map_or(ctx.rcode.as_str(), |o| o.rcode.as_str());
+        let mut rcodes: Vec<&str> = Vec::new();
+        for o in &observed {
+            if !rcodes.contains(&o.rcode.as_str()) {
+                rcodes.push(&o.rcode);
+            }
+        }
         let details = json!({
             "check": it.check.as_str(),
             "name": it.qname,
             "qtype": it.qtype,
             "domain": domain,
             "upstream_group": g,
-            "upstream": {"rcode": ctx.rcode, "addresses": ctx.addrs},
+            "upstream": {"rcode": rcode, "rcodes": rcodes, "observed": observed, "addresses": ctx.addrs},
             "resolver": {"rcode": a.rcode, "addresses": a.addrs, "ede": a.ede, "server": server},
             "edges": ctx.edges,
             "clients": clients,
@@ -1027,7 +1055,7 @@ fn raise_disagreement(
             crate::util::sanitize_for_message(&it.qname, 128),
             it.qtype,
             if it.check == Check::Negative {
-                ctx.rcode.as_str()
+                rcode
             } else {
                 "a sinkhole address"
             },

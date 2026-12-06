@@ -487,6 +487,8 @@ fn admit_record(
         group: up.as_ref().and_then(|u| u.group.clone()),
         profile: r.profile.clone(),
         answered: up.as_ref().and_then(candidate::UpstreamRef::answered),
+        rcode: Some(r.rcode.clone()),
+        nodata: candidate::nodata(r),
     };
     let kind = match class {
         Class::NotAnswer => return Ok(()),
@@ -1046,22 +1048,24 @@ fn store_result(
         .first()
         .map(|a| a.group.clone())
         .or_else(|| cx.group.map(str::to_string));
-    let detail = json!({
-        "kind": it.kind.as_str(),
-        "ede": v.ede,
-        "proof": v.proof.as_deref().or(v.failed.as_deref()),
-        "zone": v.zone,
-        "group": group,
-        "answered_by": v.answered,
-        "rcode": v.rcode,
-        "attempts": attempts,
-        "requests": v.requests,
-        "reused": v.reused,
-        "edges": it.ctx.edges,
-        "clients": it.ctx.clients,
-        "groups": it.ctx.groups,
-    });
-    let Some(ctx) = queue::finish_in(tx, it, outcome, &detail, &cx.now_s)? else {
+    let detail = |ctx: &Context| {
+        json!({
+            "kind": it.kind.as_str(),
+            "ede": v.ede,
+            "proof": v.proof.as_deref().or(v.failed.as_deref()),
+            "zone": v.zone,
+            "group": group,
+            "answered_by": v.answered,
+            "rcode": v.rcode,
+            "attempts": attempts,
+            "requests": v.requests,
+            "reused": v.reused,
+            "edges": ctx.edges,
+            "clients": ctx.clients,
+            "groups": ctx.groups,
+        })
+    };
+    let Some(ctx) = queue::finish_in(tx, it, outcome, detail, &cx.now_s)? else {
         return Ok(());
     };
     *acc.stored.entry(outcome.as_str().to_string()).or_insert(0) += 1;

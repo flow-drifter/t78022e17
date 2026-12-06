@@ -63,6 +63,18 @@ impl Kind {
     }
 }
 
+/// The name a check is keyed on (issue #138): the root as log text spells it (`""`), whichever
+/// spelling a record used, so both share one check, one result and one cross-check.
+pub fn work_name(qname: &str) -> &str {
+    if qname == "." { "" } else { qname }
+}
+
+/// The other spelling a row stored before [`work_name`] may hold for `name` (the root as `.`);
+/// `name` itself for every other name.
+pub fn stored_spelling(name: &str) -> &str {
+    if name.is_empty() { "." } else { name }
+}
+
 /// One record joining an item.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecRef {
@@ -80,6 +92,43 @@ pub struct RecRef {
     /// The upstream that answered it, as its edge logged it (`None` when the record doesn't say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<Identity>,
+    /// The rcode it logged, and whether its answer was NODATA (issue #138: what the negative
+    /// cross-check reports for this record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nodata: bool,
+}
+
+/// What one upstream answered the records of a check (issue #138): its group, the upstream as
+/// its edge logged it (`None` for an answer the edge made itself), the rcode and NODATA. A check
+/// keeps at most [`MAX_NAMED`] of these, the first seen.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub rcode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nodata: bool,
+}
+
+impl Observed {
+    /// Adds what `r` observed to `list`, once, within the bound; records without an rcode add
+    /// nothing.
+    pub fn add(list: &mut Vec<Observed>, r: &RecRef) {
+        let Some(rcode) = &r.rcode else { return };
+        let o = Observed {
+            group: r.group.clone(),
+            upstream: r.answered.as_ref().map(|a| a.upstream.clone()),
+            rcode: rcode.clone(),
+            nodata: r.nodata,
+        };
+        if list.len() < MAX_NAMED && !list.contains(&o) {
+            list.push(o);
+        }
+    }
 }
 
 /// Who answered an item's records (core.md §8 "Cross-check of unsigned answers"): kept apart
@@ -177,6 +226,9 @@ pub struct Context {
     /// and answering upstreams. Its `rcode` and `nodata` are the first such record's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative: Option<Box<Context>>,
+    /// The negative candidates' answers, each bound to its group and upstream ([`Observed`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed: Vec<Observed>,
 }
 
 fn push_named(v: &mut Vec<String>, s: &str) {
@@ -198,8 +250,14 @@ impl Context {
                         ..Context::default()
                     })
                 })
-                .join(&a.rec, a.ts_ms);
+                .observe(&a.rec, a.ts_ms);
         }
+    }
+
+    /// Adds a negative candidate: as [`Context::join`], and what it observed.
+    fn observe(&mut self, r: &RecRef, ts_ms: i64) {
+        Observed::add(&mut self.observed, r);
+        self.join(r, ts_ms);
     }
 
     /// Adds one record (idempotent for a record already listed among the examples).
@@ -340,6 +398,7 @@ pub fn admit_in(
     dedupe_from: Option<&str>,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
+    let qname = work_name(a.qname);
     let queued: Option<(i64, Option<String>, String)> = match a.kind {
         Kind::Answer => {
             let known: Option<(i64, String)> = tx
@@ -364,8 +423,8 @@ pub fn admit_in(
         Kind::Fallback | Kind::Servfail => {
             let q = tx
                 .query_row(
-                    "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
-                    params![a.qname, a.qtype],
+                    "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id IS NULL AND (qname = ?1 OR qname = ?3) AND qtype = ?2",
+                    params![qname, a.qtype, stored_spelling(qname)],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -374,9 +433,9 @@ pub fn admit_in(
             {
                 let known: Option<(i64, String)> = tx
                     .query_row(
-                        "SELECT id, outcome FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
-                         ORDER BY at DESC LIMIT 1",
-                        params![a.qname, a.qtype, dedupe_from],
+                        "SELECT id, outcome FROM dnssec_results WHERE answer_id IS NULL AND (qname = ?1 OR qname = ?4) AND qtype = ?2
+                         AND at >= ?3 ORDER BY at DESC LIMIT 1",
+                        params![qname, a.qtype, dedupe_from, stored_spelling(qname)],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -423,7 +482,7 @@ pub fn admit_in(
             a.answer_id,
             a.received_at,
             a.wire,
-            a.qname,
+            qname,
             a.qtype,
             now,
             c.json(),
@@ -507,7 +566,7 @@ pub fn finish_in(
     tx: &Transaction<'_>,
     it: &Item,
     outcome: Outcome,
-    detail: &serde_json::Value,
+    detail: impl FnOnce(&Context) -> serde_json::Value,
     now: &str,
 ) -> rusqlite::Result<Option<Context>> {
     let Some(ctx) = context_in(tx, it.id)? else {
@@ -522,7 +581,7 @@ pub fn finish_in(
             it.qtype,
             now,
             outcome.as_str(),
-            detail.to_string()
+            detail(&ctx).to_string()
         ],
     )?;
     tx.execute("DELETE FROM dnssec_queue WHERE id = ?1", [it.id])?;
@@ -567,8 +626,7 @@ mod tests {
             ts: String::new(),
             client: format!("10.0.0.{seq}"),
             group: Some("cloudflare".into()),
-            profile: None,
-            answered: None,
+            ..RecRef::default()
         }
     }
 

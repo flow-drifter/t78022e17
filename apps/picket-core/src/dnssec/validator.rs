@@ -35,7 +35,9 @@
 //!   ([`Shape`]): each alias at its own owner as a positive answer (a DNAME, not the unsigned
 //!   CNAME synthesised from it; a wildcard-expanded alias with its zone's proof), then the
 //!   target's data or denial as a response of its own, with the target zone's authority
-//!   records; the worst part is the verdict. Every part is checked as of the response's time
+//!   records; after hickory's judgement of the whole response (its response-wide checks
+//!   stand, and answer RRsets no part stands for count as it judged them), the worst part is
+//!   the verdict. Every part is checked as of the response's time
 //!   (a logged answer's `received_at`, a fallback answer's arrival). NXDOMAIN beside data of
 //!   the question's type is never Secure; a loop or more than [`MAX_ALIAS_HOPS`] aliases is
 //!   Indeterminate.
@@ -1082,21 +1084,34 @@ struct Hop {
 enum Shape {
     /// hickory judges the response as it is: no alias, or a CNAME chain ending in data.
     Plain,
-    /// An alias chain judged part by part ([`parts`]): each alias at its own owner, then the
-    /// target's data, or its denial, as a response of its own. hickory judges a response by its
-    /// question's name: it would take a CNAME at the name as the whole answer, check a target's
-    /// NSEC records against the question's name, and fail a DNAME's unsigned synthesised CNAME.
+    /// An alias chain judged part by part ([`parts`]), after hickory's judgement of the whole
+    /// response: each alias at its own owner, then the chain's end as a response of its own.
+    /// hickory judges a response by its question's name: it would take a CNAME at the name as
+    /// the whole answer, check a target's NSEC records against the question's name, and fail a
+    /// DNAME's unsigned synthesised CNAME.
     Aliased {
         hops: Vec<Hop>,
-        target: Name,
-        /// The chain ends in data (a chain through a DNAME); else in a denial.
-        data: bool,
+        end: End,
+        /// The answer section's RRsets the parts stand for, (owner, type): the aliases, the
+        /// CNAMEs a DNAME authenticates, and the data at the end.
+        covered: Vec<(Name, RecordType)>,
     },
     /// NXDOMAIN whose name, or the end of its alias chain, holds data of the question's type:
     /// the rcode denies what the answer holds. Judged as hickory judges it, never Secure.
     Contradicts(&'static str),
     /// An alias chain not followed to its end: a loop, or more than [`MAX_ALIAS_HOPS`] aliases.
     Unfollowed(&'static str),
+}
+
+/// How an aliased chain ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum End {
+    /// Data of the question's type at this name (a chain through a DNAME).
+    Data(Name),
+    /// This name's denial (NXDOMAIN or NODATA).
+    Denial(Name),
+    /// The question's own answer is a CNAME the DNAME hop synthesises (a CNAME question).
+    Synthesised,
 }
 
 /// A DNAME record's target (hickory reads DNAME as an unknown type; RFC 6672 §2.5: its target
@@ -1123,60 +1138,95 @@ fn substitute(name: &Name, owner: &Name, target: &Name) -> Option<Name> {
     Some(n.to_lowercase())
 }
 
+/// The CNAME at `name` in `m`'s answer section: its target.
+fn cname_at(m: &Message, name: &Name) -> Option<Name> {
+    m.answers.iter().find_map(|r| match &r.data {
+        RData::CNAME(t) if r.name.to_lowercase() == *name => Some(t.0.to_lowercase()),
+        _ => None,
+    })
+}
+
+/// The closest DNAME above `name` in `m`'s answer section: the name it rewrites `name` to, and
+/// its owner.
+fn dname_above(m: &Message, name: &Name) -> Option<(Name, Name)> {
+    m.answers
+        .iter()
+        .filter_map(|r| {
+            let owner = r.name.to_lowercase();
+            let t = dname_target(r)?;
+            (owner != *name && owner.zone_of(name)).then_some((owner, t))
+        })
+        .max_by_key(|(owner, _)| owner.num_labels())
+        .and_then(|(owner, t)| Some((substitute(name, &owner, &t)?, owner)))
+}
+
+const CONTRADICTS: &str = "NXDOMAIN with an answer of the question's type";
+
 /// Follows `m`'s alias chain from the question's name (module docs, [`Shape`]).
 fn shape(query: &Query, m: &Message) -> Shape {
     let qtype = query.query_type();
     let nx = m.metadata.response_code == ResponseCode::NXDomain;
-    if matches!(qtype, RecordType::CNAME | RecordType::ANY)
-        || !(nx || m.metadata.response_code == ResponseCode::NoError)
-    {
+    if qtype == RecordType::ANY || !(nx || m.metadata.response_code == ResponseCode::NoError) {
         return Shape::Plain;
+    }
+    let mut name = query.name().to_lowercase();
+    // A CNAME question: the CNAME at the name is its answer, followed no further. A DNAME above
+    // the name that rewrites it to the CNAME's target authenticates it (RFC 6672 §5.3.3).
+    if qtype == RecordType::CNAME {
+        let Some(target) = cname_at(m, &name) else {
+            return Shape::Plain;
+        };
+        if nx {
+            return Shape::Contradicts(CONTRADICTS);
+        }
+        return match dname_above(m, &name) {
+            Some((s, owner)) if s == target => Shape::Aliased {
+                covered: vec![(owner.clone(), RecordType::DNAME), (name, RecordType::CNAME)],
+                hops: vec![Hop {
+                    owner,
+                    rtype: RecordType::DNAME,
+                }],
+                end: End::Synthesised,
+            },
+            _ => Shape::Plain,
+        };
     }
     let data_at = |n: &Name| {
         m.answers
             .iter()
             .any(|r| r.record_type() == qtype && r.name.to_lowercase() == *n)
     };
-    let mut name = query.name().to_lowercase();
     let mut seen = vec![name.clone()];
     let mut hops: Vec<Hop> = Vec::new();
+    let mut covered: Vec<(Name, RecordType)> = Vec::new();
     loop {
         if data_at(&name) {
             if nx {
-                return Shape::Contradicts("NXDOMAIN with an answer of the question's type");
+                return Shape::Contradicts(CONTRADICTS);
             }
             if hops.iter().any(|h| h.rtype == RecordType::DNAME) {
+                covered.push((name.clone(), qtype));
                 return Shape::Aliased {
                     hops,
-                    target: name,
-                    data: true,
+                    end: End::Data(name),
+                    covered,
                 };
             }
             return Shape::Plain;
         }
-        let cname = m.answers.iter().find_map(|r| match &r.data {
-            RData::CNAME(t) if r.name.to_lowercase() == name => Some(t.0.to_lowercase()),
-            _ => None,
-        });
-        // The closest DNAME above the name, and the name it rewrites the name to.
-        let dname = m
-            .answers
-            .iter()
-            .filter_map(|r| {
-                let owner = r.name.to_lowercase();
-                let t = dname_target(r)?;
-                (owner != name && owner.zone_of(&name)).then_some((owner, t))
-            })
-            .max_by_key(|(owner, _)| owner.num_labels())
-            .and_then(|(owner, t)| Some((substitute(&name, &owner, &t)?, owner)));
-        let (next, hop) = match (cname, dname) {
-            (Some(t), Some((s, owner))) if t == s => (
-                t,
-                Hop {
-                    owner,
-                    rtype: RecordType::DNAME,
-                },
-            ),
+        let cname = cname_at(m, &name);
+        let (next, hop) = match (cname, dname_above(m, &name)) {
+            (Some(t), Some((s, owner))) if t == s => {
+                // The synthesised CNAME stands on its DNAME.
+                covered.push((name.clone(), RecordType::CNAME));
+                (
+                    t,
+                    Hop {
+                        owner,
+                        rtype: RecordType::DNAME,
+                    },
+                )
+            }
             (Some(t), _) => (
                 t,
                 Hop {
@@ -1201,6 +1251,7 @@ fn shape(query: &Query, m: &Message) -> Shape {
         }
         seen.push(next.clone());
         if !hops.contains(&hop) {
+            covered.push((hop.owner.clone(), hop.rtype));
             hops.push(hop);
         }
         name = next;
@@ -1210,8 +1261,8 @@ fn shape(query: &Query, m: &Message) -> Shape {
     } else {
         Shape::Aliased {
             hops,
-            target: name,
-            data: false,
+            end: End::Denial(name),
+            covered,
         }
     }
 }
@@ -1326,8 +1377,8 @@ fn denial_part(m: &Message, target: &Name, qtype: RecordType, class: DNSClass) -
     p
 }
 
-/// The questions and responses an aliased chain is judged by: each alias, then the target.
-fn parts(query: &Query, m: &Message, hops: &[Hop], target: &Name, data: bool) -> Option<Vec<Part>> {
+/// The questions and responses an aliased chain is judged by: each alias, then its end.
+fn parts(query: &Query, m: &Message, hops: &[Hop], end: &End) -> Option<Vec<Part>> {
     let class = query.query_class();
     let mut out = Vec::with_capacity(hops.len() + 1);
     for h in hops {
@@ -1338,10 +1389,10 @@ fn parts(query: &Query, m: &Message, hops: &[Hop], target: &Name, data: bool) ->
             target: false,
         });
     }
-    let r = if data {
-        positive_part(m, target, query.query_type(), class)
-    } else {
-        denial_part(m, target, query.query_type(), class)
+    let r = match end {
+        End::Data(t) => positive_part(m, t, query.query_type(), class),
+        End::Denial(t) => denial_part(m, t, query.query_type(), class),
+        End::Synthesised => return Some(out),
     };
     out.push(Part {
         question: r.queries.first()?.clone(),
@@ -1351,18 +1402,43 @@ fn parts(query: &Query, m: &Message, hops: &[Hop], target: &Name, data: bool) ->
     Some(out)
 }
 
+/// The worst outcome of the answer section's RRsets no part stands for, as hickory judged the
+/// whole response (as [`outcome_of`] folds the answer section of a plain response).
+fn uncovered_outcome(
+    whole: &Result<DnsResponse, NetError>,
+    covered: &[(Name, RecordType)],
+) -> Option<Outcome> {
+    let m: &Message = match whole {
+        Ok(m) => m,
+        Err(NetError::Dns(DnsError::Nsec { response, .. })) => response,
+        Err(_) => return None,
+    };
+    m.answers
+        .iter()
+        .filter(|r| r.record_type() != RecordType::RRSIG)
+        .filter(|r| !covered.contains(&(r.name.to_lowercase(), r.record_type())))
+        .map(|r| Outcome::of(r.proof))
+        .reduce(Outcome::worse)
+}
+
 /// What hickory returned for a validation.
 enum Looked {
     Plain(Result<DnsResponse, NetError>),
-    /// An aliased chain's parts, in order: each alias, then the target ([`Shape::Aliased`]).
-    Aliased(Vec<Result<DnsResponse, NetError>>),
+    /// An aliased chain ([`Shape::Aliased`]): hickory's judgement of the whole response, the
+    /// worst outcome of its answer RRsets no part stands for, and each part's, in order.
+    Aliased {
+        whole: Result<DnsResponse, NetError>,
+        uncovered: Option<Outcome>,
+        parts: Vec<Result<DnsResponse, NetError>>,
+    },
     Contradicts(Result<DnsResponse, NetError>, &'static str),
     Unfollowed(&'static str),
 }
 
 impl Looked {
     /// The outcome, its error text, and the result the verdict's details are read from: an
-    /// aliased chain's first part with the worst outcome.
+    /// aliased chain's first part with the worst outcome (the whole response for RRsets no part
+    /// stands for).
     fn verdict(self) -> (Option<Outcome>, Option<String>, Result<DnsResponse, NetError>) {
         match self {
             Self::Plain(r) => {
@@ -1378,8 +1454,18 @@ impl Looked {
                 Some(why.into()),
                 Err(NetError::from(why.to_string())),
             ),
-            Self::Aliased(results) => {
-                let judged: Vec<(Option<Outcome>, Option<String>)> = results.iter().map(outcome_of).collect();
+            Self::Aliased {
+                whole,
+                uncovered,
+                parts,
+            } => {
+                let mut judged: Vec<(Option<Outcome>, Option<String>)> =
+                    parts.iter().map(outcome_of).collect();
+                let mut results = parts;
+                if let Some(o) = uncovered {
+                    judged.push((Some(o), None));
+                    results.push(whole);
+                }
                 let pick = judged.iter().position(|(o, _)| o.is_none()).or_else(|| {
                     let worst = judged.iter().filter_map(|(o, _)| *o).reduce(Outcome::worse)?;
                     judged.iter().position(|(o, _)| *o == Some(worst))
@@ -1644,7 +1730,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         Subject::Logged { query, wire } => (query.clone(), Some(Arc::new((query, wire.to_vec()))), None),
         Subject::Fallback { query } => (query.clone(), None, Some(query)),
     };
-    // A logged answer's shape is known before any lookup; a fallback answer's once it came.
+    // A logged answer's alias chain is read from its wire, a fallback answer's once it came.
     let logged_msg = logged.as_ref().and_then(|l| Message::from_vec(&l.1).ok());
     let trace = Arc::new(Mutex::new(Trace::default()));
     let waits = Arc::new(RateWaits::default());
@@ -1661,32 +1747,32 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         DnssecDnsHandle::with_trust_anchor(adapter, shared.anchors.clone()).validation_cache_size(64);
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
-    // An aliased chain is judged part by part ([`Shape::Aliased`]): the response's own lookup
-    // only fetches a fallback answer.
+    // hickory judges the whole response first (its response-wide checks, a fallback answer's
+    // fetch); an aliased chain is then judged part by part ([`Shape::Aliased`]).
     let fut = {
         let (handle, query, trace) = (&handle, query.clone(), trace.clone());
         async move {
-            let pre = logged_msg.as_ref().map(|m| shape(&query, m));
-            let first = match &pre {
-                Some(Shape::Aliased { .. } | Shape::Unfollowed(_)) => None,
-                _ => Some(handle.lookup(query.clone(), opts).first_answer().await),
-            };
+            let whole = handle.lookup(query.clone(), opts).first_answer().await;
             let fetched = match &logged_msg {
                 Some(_) => None,
                 None => trace.lock().ok().and_then(|t| t.original.clone()),
             };
             let Some(m) = logged_msg.as_ref().or(fetched.as_ref()) else {
-                return Looked::Plain(first.unwrap_or_else(|| Err(NetError::from("no answer"))));
+                return Looked::Plain(whole);
             };
-            let first = || first.unwrap_or_else(|| Err(NetError::from("no answer")));
-            match pre.unwrap_or_else(|| shape(&query, m)) {
-                Shape::Plain => Looked::Plain(first()),
-                Shape::Contradicts(why) => Looked::Contradicts(first(), why),
+            // A response hickory refused as a whole (a foreign class, say) stays refused.
+            if matches!(&whole, Err(e) if !matches!(e, NetError::Dns(DnsError::Nsec { .. }))) {
+                return Looked::Plain(whole);
+            }
+            match shape(&query, m) {
+                Shape::Plain => Looked::Plain(whole),
+                Shape::Contradicts(why) => Looked::Contradicts(whole, why),
                 Shape::Unfollowed(why) => Looked::Unfollowed(why),
-                Shape::Aliased { hops, target, data } => {
-                    let Some(parts) = parts(&query, m, &hops, &target, data) else {
+                Shape::Aliased { hops, end, covered } => {
+                    let Some(parts) = parts(&query, m, &hops, &end) else {
                         return Looked::Plain(Err(NetError::from("the alias chain can't be written")));
                     };
+                    let uncovered = uncovered_outcome(&whole, &covered);
                     let questions: Vec<Query> = parts.iter().map(|p| p.question.clone()).collect();
                     if let Ok(mut d) = derived.lock() {
                         *d = parts;
@@ -1695,7 +1781,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     for q in questions {
                         results.push(handle.lookup(q, opts).first_answer().await);
                     }
-                    Looked::Aliased(results)
+                    Looked::Aliased {
+                        whole,
+                        uncovered,
+                        parts: results,
+                    }
                 }
             }
         }
@@ -1961,6 +2051,12 @@ mod tests {
             let (q, m) = msg(qname, qtype, rcode, answers);
             shape(&q, &m)
         };
+        // An aliased chain's parts and the RRsets they stand for.
+        let aliased = |s: Shape| match s {
+            Shape::Aliased { hops, end, covered } => (hops, end, covered),
+            other => panic!("not aliased: {other:?}"),
+        };
+        let cov = |o: &str, t: RecordType| (n(o), t);
         // Data at the name, or at the end of a CNAME chain: hickory's own judgement.
         assert_eq!(shape_of("a.test.", TA, NoError, vec![a("a.test.")]), Shape::Plain);
         assert_eq!(
@@ -1972,16 +2068,44 @@ mod tests {
             ),
             Shape::Plain
         );
-        // No alias, any rcode hickory judges, or a CNAME question.
+        // No alias, or any rcode hickory judges.
         assert_eq!(shape_of("a.test.", TA, NXDomain, vec![]), Shape::Plain);
         assert_eq!(
             shape_of("a.test.", TA, ServFail, vec![cname("a.test.", "b.test.")]),
             Shape::Plain
         );
+        // A CNAME question: its CNAME is the answer (hickory's judgement), unless a DNAME above
+        // synthesised it; NXDOMAIN beside it is a contradiction.
         assert_eq!(
             shape_of("a.test.", TC, NoError, vec![cname("a.test.", "b.test.")]),
             Shape::Plain
         );
+        assert_eq!(
+            aliased(shape_of(
+                "x.d.test.",
+                TC,
+                NoError,
+                vec![dname("d.test.", "o.test."), cname("x.d.test.", "x.o.test.")]
+            )),
+            (
+                vec![hop("d.test.", TD)],
+                End::Synthesised,
+                vec![cov("d.test.", TD), cov("x.d.test.", TC)]
+            )
+        );
+        assert_eq!(
+            shape_of(
+                "x.d.test.",
+                TC,
+                NoError,
+                vec![dname("d.test.", "o.test."), cname("x.d.test.", "elsewhere.test.")]
+            ),
+            Shape::Plain
+        );
+        assert!(matches!(
+            shape_of("a.test.", TC, NXDomain, vec![cname("a.test.", "b.test.")]),
+            Shape::Contradicts(_)
+        ));
         // A chain ending without data: each alias, then the target's denial.
         assert_eq!(
             shape_of(
@@ -1992,8 +2116,8 @@ mod tests {
             ),
             Shape::Aliased {
                 hops: vec![hop("a.test.", TC), hop("b.test.", TC)],
-                target: n("c.test."),
-                data: false
+                end: End::Denial(n("c.test.")),
+                covered: vec![cov("a.test.", TC), cov("b.test.", TC)],
             }
         );
         // The rcode contradicts the data.
@@ -2018,7 +2142,10 @@ mod tests {
                 NoError,
                 vec![cname("a.test.", "b.test."), a("b.test.")]
             ),
-            Shape::Aliased { data: false, .. }
+            Shape::Aliased {
+                end: End::Denial(_),
+                ..
+            }
         ));
         // A DNAME authenticates the CNAME synthesised from it; a CNAME that doesn't follow it is
         // judged at its own owner; a DNAME without its CNAME still rewrites the name.
@@ -2031,8 +2158,8 @@ mod tests {
             ),
             Shape::Aliased {
                 hops: vec![hop("d.test.", TD)],
-                target: n("x.o.test."),
-                data: false
+                end: End::Denial(n("x.o.test.")),
+                covered: vec![cov("x.d.test.", TC), cov("d.test.", TD)],
             }
         );
         assert_eq!(
@@ -2044,8 +2171,8 @@ mod tests {
             ),
             Shape::Aliased {
                 hops: vec![hop("x.d.test.", TC)],
-                target: n("elsewhere.test."),
-                data: false
+                end: End::Denial(n("elsewhere.test.")),
+                covered: vec![cov("x.d.test.", TC)],
             }
         );
         assert_eq!(
@@ -2057,8 +2184,8 @@ mod tests {
             ),
             Shape::Aliased {
                 hops: vec![hop("d.test.", TD)],
-                target: n("x.o.test."),
-                data: true
+                end: End::Data(n("x.o.test.")),
+                covered: vec![cov("d.test.", TD), cov("x.o.test.", TA)],
             }
         );
         // The chain is followed through MAX_ALIAS_HOPS aliases and ends there; one more is not
@@ -2069,9 +2196,9 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         match shape_of("h0.test.", TA, NXDomain, chain(MAX_ALIAS_HOPS)) {
-            Shape::Aliased { hops, target, .. } => {
+            Shape::Aliased { hops, end, .. } => {
                 assert_eq!(hops.len(), MAX_ALIAS_HOPS);
-                assert_eq!(target, n(&format!("h{MAX_ALIAS_HOPS}.test.")));
+                assert_eq!(end, End::Denial(n(&format!("h{MAX_ALIAS_HOPS}.test."))));
             }
             other => panic!("{other:?}"),
         }
@@ -2153,19 +2280,35 @@ mod tests {
     /// has it; a part without a verdict leaves none; a contradicted denial is never Secure.
     #[test]
     fn aliased_verdicts_take_the_worst_part() {
-        let (o, _, r) = Looked::Aliased(vec![
-            judged(&[Proof::Secure]),
-            judged(&[Proof::Bogus]),
-            judged(&[Proof::Insecure]),
-            judged(&[Proof::Bogus, Proof::Bogus]),
-        ])
+        let aliased =
+            |parts: Vec<Result<DnsResponse, NetError>>, uncovered: Option<Outcome>| Looked::Aliased {
+                whole: judged(&[Proof::Secure, Proof::Secure, Proof::Secure]),
+                uncovered,
+                parts,
+            };
+        let (o, _, r) = aliased(
+            vec![
+                judged(&[Proof::Secure]),
+                judged(&[Proof::Bogus]),
+                judged(&[Proof::Insecure]),
+                judged(&[Proof::Bogus, Proof::Bogus]),
+            ],
+            None,
+        )
         .verdict();
         assert_eq!(o, Some(Outcome::Bogus));
         assert_eq!(r.unwrap().answers.len(), 1, "the first Bogus part");
-        let (o, _, _) = Looked::Aliased(vec![judged(&[Proof::Secure]), judged(&[Proof::Insecure])]).verdict();
+        let (o, _, _) = aliased(vec![judged(&[Proof::Secure]), judged(&[Proof::Insecure])], None).verdict();
         assert_eq!(o, Some(Outcome::Insecure));
-        let (o, e, _) =
-            Looked::Aliased(vec![Err(NetError::from("timed out")), judged(&[Proof::Bogus])]).verdict();
+        // An answer RRset no part stands for counts as hickory judged it in the whole response.
+        let (o, _, r) = aliased(vec![judged(&[Proof::Secure])], Some(Outcome::Bogus)).verdict();
+        assert_eq!(o, Some(Outcome::Bogus));
+        assert_eq!(r.unwrap().answers.len(), 3, "read from the whole response");
+        let (o, e, _) = aliased(
+            vec![Err(NetError::from("timed out")), judged(&[Proof::Bogus])],
+            None,
+        )
+        .verdict();
         assert_eq!((o, e.as_deref()), (None, Some("timed out")));
         let (o, _, _) = Looked::Contradicts(judged(&[Proof::Secure]), "x").verdict();
         assert_eq!(o, Some(Outcome::Bogus));
@@ -2173,6 +2316,21 @@ mod tests {
         assert_eq!(o, Some(Outcome::Insecure));
         let (o, _, _) = Looked::Unfollowed("x").verdict();
         assert_eq!(o, Some(Outcome::Indeterminate));
+        // What the parts don't stand for: an answer RRset off the chain, judged in the whole.
+        let mut m = Message::new(1, MessageType::Response, OpCode::Query);
+        let mut alias = cname("a.test.", "b.test.");
+        alias.proof = Proof::Secure;
+        let mut stray = a("c.test.");
+        stray.proof = Proof::Bogus;
+        m.answers = vec![alias, stray];
+        let whole = DnsResponse::from_message(m).map_err(|e| NetError::from(e.to_string()));
+        let covered = [(n("a.test."), RecordType::CNAME)];
+        assert_eq!(uncovered_outcome(&whole, &covered), Some(Outcome::Bogus));
+        assert_eq!(
+            uncovered_outcome(&whole, &[covered[0].clone(), (n("c.test."), RecordType::A)]),
+            None
+        );
+        assert_eq!(uncovered_outcome(&Err(NetError::from("refused")), &covered), None);
     }
 
     #[test]

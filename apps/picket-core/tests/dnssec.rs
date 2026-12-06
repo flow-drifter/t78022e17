@@ -406,6 +406,9 @@ async fn signed_answers_through_aliases_are_judged_part_by_part() {
         ("a wildcard expanded one label down (hickory: fails closed)", "x.wild.test", "A", "bogus"),
         ("a DNAME to an NXDOMAIN in another zone", "gone.dn.test", "A", "secure"),
         ("a DNAME to data in another zone", "www.dn.test", "A", "secure"),
+        ("a CNAME question a DNAME answers (its CNAME synthesised)", "x.dn.test", "CNAME", "secure"),
+        ("a CNAME question", "alias-nx.test", "CNAME", "secure"),
+        ("a CNAME question a wildcard answers", "a.b.wild.test", "CNAME", "secure"),
         ("an empty non-terminal's NODATA", "ent.test", "A", "secure"),
         ("an empty non-terminal's NODATA behind a CNAME", "alias-ent.test", "A", "secure"),
         ("a NODATA whose bitmap spans windows 0, 4 and 255", "bits.test", "AAAA", "secure"),
@@ -1362,6 +1365,40 @@ async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
     assert_eq!((kind.as_str(), attempts, n), ("fallback", 1, 2));
 }
 
+/// Issue #138 item 96: both spellings of the root share one fallback check and its result,
+/// including a result stored with `.` before the spellings were joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_spellings_of_the_root_share_one_check() {
+    let s = Setup::new(None).await;
+    let fallback = |qname: &str, qtype: &str| s.q(qname, qtype, "NOERROR", "allow", None, &[], json!({"truncated": true}));
+    s.post(vec![fallback("", "SOA"), fallback(".", "SOA")]).await;
+    s.run().await;
+    assert_eq!(s.results("").await.len(), 1, "one check, one result");
+    assert!(s.results(".").await.is_empty());
+    assert_eq!(s.world.asked(".", "SOA"), 1);
+    s.post(vec![fallback(".", "SOA")]).await;
+    s.run().await;
+    assert_eq!(s.results("").await.len(), 1, "the result is reused");
+    assert_eq!(s.world.asked(".", "SOA"), 1);
+    // A result stored under `.` is reused for `""`.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO dnssec_results(answer_id, received_at, qname, qtype, at, outcome, detail)
+                 VALUES (NULL, NULL, '.', 'NS', ?1, 'secure', '{}')",
+                [picket_api::time::format_micros(&Timestamp::now())],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    s.post(vec![fallback("", "NS")]).await;
+    s.run().await;
+    assert_eq!(s.world.asked(".", "NS"), 0, "the stored result is reused");
+    assert_eq!(s.results("").await.len(), 1, "no new result");
+}
+
 /// Issue #138 item 96: a Bogus verdict for the root keys its `dnssec_bogus` alert on `.`, and a
 /// later record that takes the known result, written either way, joins that alert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1400,6 +1437,77 @@ async fn a_bogus_root_answer_raises_and_joins_the_roots_alert() {
     for c in ["tablet", "phone", "laptop"] {
         assert!(clients.contains(&c), "reused verdicts join the alert: {d}");
     }
+}
+
+/// Issue #138 item 95: the negative cross-check of a shared fallback check reports each negative
+/// record with the upstream that answered it and the rcode it logged, per group: records that
+/// joined, a record that took the stored result, and none of the positive records (their
+/// clients, groups and upstreams stay out of the check and its alert).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_negative_check_reports_each_negative_record_as_answered() {
+    let (s, f) = crosscheck_setup(true).await;
+    f.answers
+        .lock()
+        .unwrap()
+        .insert("mix.unsigned.test".into(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+    let up = |group: &str, upstream: &str, ip: &str, operator: &str| {
+        json!({"group": group, "upstream": upstream, "ms": 3, "cached": false, "stale": false,
+               "ip": ip, "tls_host": "dns.example", "operator": operator})
+    };
+    let rec = |rcode: &str, decision: &str, device: &str, upstream: Value| {
+        let answers: &[&str] = if rcode == "NOERROR" { &["192.0.2.2"] } else { &[] };
+        s.q("mix.unsigned.test", "A", rcode, decision, None, answers, json!({"truncated": true, "device": device, "upstream": upstream}))
+    };
+    s.post(vec![
+        // A positive record through the checker's own operator: not a negative candidate, so it
+        // neither joins the check nor makes the checker dependent.
+        rec("NOERROR", "allow", "laptop", up("quad9-group", "q9-a", "9.9.9.9", "quad9")),
+        rec("SERVFAIL", "servfail", "phone", up("cloudflare", "cf-dot-2", "1.0.0.1", "cloudflare")),
+        rec("NXDOMAIN", "allow", "tv", up("cloudflare", "cf-dot-3", "1.1.1.2", "cloudflare")),
+    ])
+    .await;
+    s.run().await;
+    assert_eq!(s.outcome("mix.unsigned.test").await, "insecure");
+    // A later SERVFAIL takes the stored result and joins the queued check.
+    s.post(vec![rec("SERVFAIL", "servfail", "watch", up("cloudflare", "cf-dot-4", "1.0.0.2", "cloudflare"))])
+        .await;
+    s.run().await;
+    let ctx: String = s
+        .sql("SELECT context_json FROM crosscheck_queue WHERE qname = 'mix.unsigned.test'")
+        .await;
+    let ctx: Value = serde_json::from_str(&ctx).unwrap();
+    assert_eq!(ctx["clients"], json!(["phone", "tv", "watch"]), "{ctx}");
+    assert_eq!(ctx["groups"], json!(["cloudflare"]), "{ctx}");
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["mix.unsigned.test"]);
+    let details: String = s
+        .sql("SELECT details_json FROM alerts WHERE dedupe_key = 'upstream_disagrees:unsigned.test:cloudflare'")
+        .await;
+    let d: Value = serde_json::from_str(&details).unwrap();
+    assert_eq!(d["clients"], json!(["phone", "tv", "watch"]), "{d}");
+    assert_eq!(d["upstream"]["rcode"], json!("SERVFAIL"), "{d}");
+    assert_eq!(d["upstream"]["rcodes"], json!(["SERVFAIL", "NXDOMAIN"]), "{d}");
+    let observed: Vec<(String, String)> = d["upstream"]["observed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["upstream"].as_str().unwrap().into(), o["rcode"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("cf-dot-2".to_string(), "SERVFAIL".to_string()),
+            ("cf-dot-3".into(), "NXDOMAIN".into()),
+            ("cf-dot-4".into(), "SERVFAIL".into()),
+        ],
+        "{d}"
+    );
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE dedupe_key LIKE 'upstream_disagrees:%:quad9-group'")
+            .await,
+        0,
+        "the positive record's group isn't checked"
+    );
 }
 
 /// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge
@@ -2412,6 +2520,7 @@ async fn results_are_stored_as_validations_end() {
         s.world.answer(&name("www.expired.test."), RecordType::A),
         at,
     );
+    let mut joining = lines[1].clone();
     lines.extend(s.logged(
         "www.test",
         "A",
@@ -2426,6 +2535,10 @@ async fn results_are_stored_as_validations_end() {
         .await
         .unwrap();
     let stored = common::edge::eventually(|| async { s.results("www.test").await.len() == 1 }).await;
+    joining["seq"] = json!(s.next());
+    joining["device"] = json!("second-client");
+    s.post(vec![joining]).await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     hold.release.add_permits(1 << 20);
     task.await.unwrap();
     assert!(
@@ -2435,6 +2548,8 @@ async fn results_are_stored_as_validations_end() {
     assert_eq!(s.outcome("www.test").await, "secure");
     picket_core::dnssec::drain(&s.c.state).await.unwrap();
     assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    let results = s.results("www.expired.test").await;
+    assert_eq!(results[0].1["clients"], json!(["tablet", "second-client"]));
 }
 
 // ---------------------------------------------------------------------------------------------

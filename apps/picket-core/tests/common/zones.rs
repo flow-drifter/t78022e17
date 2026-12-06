@@ -494,9 +494,9 @@ impl World {
         }
         // The name, or an empty non-terminal above names that exist.
         let exists = all.iter().any(|r| qname.zone_of(&r.name));
-        if follow && !exists {
+        if hops > 0 && !exists {
             // A DNAME above the name (RFC 6672): its signed RRset and the unsigned CNAME
-            // synthesised from it.
+            // synthesised from it, followed unless the question is that CNAME.
             if let Some((owner, target)) = all
                 .iter()
                 .filter(|r| r.name != *qname && r.name.zone_of(qname))
@@ -511,6 +511,10 @@ impl World {
                 to.set_fqdn(true);
                 let mut answers = Self::rrset(z, &all, &owner, RecordType::DNAME);
                 answers.push(rec(qname, RData::CNAME(CNAME(to.clone()))));
+                if !follow {
+                    m.answers = answers;
+                    return m;
+                }
                 return self.chained(m, answers, vec![], &to, qtype, hops);
             }
             // A wildcard at the closest encloser (RFC 4592), expanded with its signature (whose
