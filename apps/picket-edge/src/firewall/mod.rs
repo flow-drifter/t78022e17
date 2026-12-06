@@ -423,6 +423,17 @@ impl Answer<'_> {
     }
 }
 
+/// A covered key's refresh ([`FwClient::refresh_covered`]): the expiry the answer wants, the
+/// margin that makes it worth sending, the answer's device, and whether the answer checked the
+/// address against the neighbour table.
+#[derive(Clone, Copy)]
+struct Refresh {
+    desired: u64,
+    hyst: u64,
+    dns_owner: Option<u64>,
+    checked: bool,
+}
+
 struct Flight {
     tx: watch::Sender<Option<FlightResult>>,
     /// The latest DNS expiry an answer waiting on it wants: the entry gets it once the ack lands
@@ -1423,6 +1434,41 @@ impl FwClient {
     /// key's flight (the one already out, or a new one) in `a.waits`. What keeps the key from
     /// the answer goes into `a.failed`. Returns whether the device's grant may follow the key
     /// (the entry is within its share and the set's room).
+    /// [`Self::key_step`] for a key the kernel is known to hold (`e`): its DNS expiry extended,
+    /// the refresh sent fire-and-forget, unless it holds long enough already. A refresh is new
+    /// access: an address out of the table (one the answer didn't check against it) whose
+    /// records disagree ([`DISPUTED`]) gets none, and what the key holds stays.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shadow map, the queue and the answer's state are held by the caller"
+    )]
+    fn refresh_covered(
+        &self,
+        sh: &mut Shadow,
+        q: &mut Outbox<'_>,
+        a: &mut Answer<'_>,
+        k: FwKey,
+        ip: IpAddr,
+        e: shadow::Entry,
+        r: Refresh,
+    ) -> bool {
+        if e.dns_exp + r.hyst >= r.desired {
+            return true;
+        }
+        if !r.checked
+            && k.src
+                .is_some_and(|src| self.last_owner(&src).is_some_and(|m| is_disputed(&m)))
+        {
+            a.failed.push((ip, FwRefusal::AddressChanged));
+            return false;
+        }
+        sh.upsert_dns(k, r.desired, e.owner, r.dns_owner, a.now);
+        if r.desired > e.exp() {
+            q.ensure(sh, k, r.desired - a.now);
+        }
+        true
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the two locks' contents, the queue and the answer's state are held by the caller across every key"
@@ -1486,15 +1532,13 @@ impl FwClient {
                         || e.held(a.until(ttl))
                         || !a.requires(self, ip)) =>
             {
-                if e.dns_exp + hyst >= desired {
-                    return true;
-                }
-                sh.upsert_dns(k, desired, e.owner, dns_owner, now);
-                if desired > e.exp() {
-                    // The refresh, fire-and-forget.
-                    q.ensure(sh, k, desired - now);
-                }
-                true
+                let refresh = Refresh {
+                    desired,
+                    hyst,
+                    dns_owner,
+                    checked: seen.is_some(),
+                };
+                self.refresh_covered(sh, q, a, k, ip, e, refresh)
             }
             _ => {
                 if let Some(f) = inf.get_mut(&k) {
@@ -5872,6 +5916,39 @@ mod tests {
         pause.notify_one();
         assert!(c.holds_allow(&m_text, &keys[0]), "m's earlier allow is back");
         assert_eq!(c.live_exp(&keys[0]), Some(before));
+    }
+
+    /// A covered key's refresh on an address out of the table whose records disagree is refused,
+    /// and the key keeps the expiry it had.
+    #[tokio::test]
+    async fn a_covered_refresh_under_a_dispute_is_refused() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let x = k.src.unwrap();
+        c.neighbours.replace(&[(x, m)]);
+        ensure_mac(&c, x, m, k.dst, 60).await;
+        let before = c.live_exp(&k).unwrap();
+        c.neighbours.replace(&[(x, b)]);
+        assert_eq!(c.owner_mac(&x), Some(b));
+        c.neighbours.replace(&[]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            c.neighbours.apply(&[
+                crate::neighbours::Change::Upsert {
+                    ip,
+                    mac: [0x02, 0, 0, 0, 0, 9],
+                },
+                crate::neighbours::Change::Remove { ip },
+            ]);
+        }
+        assert!(c.owner_mac(&x).is_some_and(|o| is_disputed(&o)));
+        let sent = ops_on(&f, &k).len();
+        ensure_mac(&c, x, m, k.dst, 3600).await;
+        assert_eq!(c.live_exp(&k), Some(before), "the key keeps its expiry");
+        assert_eq!(ops_on(&f, &k).len(), sent, "no refresh sent");
     }
 
     /// A refresh refused under a dispute leaves the device's earlier grant on the key: only
