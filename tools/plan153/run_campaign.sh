@@ -7,6 +7,18 @@ set -euo pipefail
 
 out_arg=${1:?output directory, which must not exist yet}
 work_dir=$(mkdir -p "${2:?scratch directory}" && cd "$2" && pwd)
+# Validate host architecture and repeat count up front before claiming the work lock or output dir.
+arch=$(uname -m)
+case "$arch" in
+  x86_64) runner_kind="hosted-x86" ;;
+  aarch64) runner_kind="hosted-arm64" ;;
+  *) echo "ERROR: unsupported runner architecture '$arch' (expected x86_64 or aarch64)" >&2; exit 1 ;;
+esac
+export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
+  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  exit 1
+}
 # One run at a time in a work directory: its cargo targets, feeds and their temporary files are
 # shared by whatever runs there, so a second run waits for none of it and fails at once, before
 # it claims anything.
@@ -145,11 +157,6 @@ export PLAN153_PSL="$repo/apps/picket-core/data/public_suffix_list.dat"
 export PLAN153_EDGE_BIN="$EDGE_BIN"
 export PLAN153_EDGE_SHA256="$EDGE_PROD_SHA256"
 export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit"
-export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
-[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
-  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
-  exit 1
-}
 # Always run the full 9-variant live matrix (never drop the 4 companion variants if caller set it).
 export PLAN153_SKIP_COMPANIONS=0
 # The live-edge harnesses' storage, in this run's scratch: never a directory the caller's
@@ -158,18 +165,23 @@ export PLAN153_SSD_DIR="$scratch/edge_ssd"
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and
 # passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,
-# well-formed artifact/schema matrix before proceeding.
+# well-formed `--schema current` artifact/schema matrix for this runner architecture before proceeding.
 run_exact_test() {
   local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
   python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$log_path" \
+    --schema current \
+    --arch "$arch" \
     --repeats "$PLAN153_REPEATS"
 }
 
 verify_json_output() {
   local artifact_kind=$1 json_path=$2
   shift 2
-  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$json_path" "$@"
+  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$json_path" \
+    --schema current \
+    --arch "$arch" \
+    "$@"
 }
 
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
@@ -204,9 +216,7 @@ echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault 
 run_exact_test "$LIVE_BIN" activations_counts_campaign "$stage/activations_counts.log" activations_counts
 
 # Item 3 is an ARM measurement: on aarch64 the cold probe runs too, on the same pinned keys.
-runner_kind="hosted-x86"
-if [[ $(uname -m) == aarch64 ]]; then
-  runner_kind="hosted-arm64"
+if [[ $arch == aarch64 ]]; then
   echo "=== Step 11: Item 3 (cold probe, legacy against front-coded pages) ==="
   "$BUNDLE_BIN" arm-cold-probe \
     "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$scratch/probe" \
@@ -215,8 +225,9 @@ if [[ $(uname -m) == aarch64 ]]; then
   rm -rf "$scratch/probe"
 fi
 
-# Final end-to-end semantic check of the entire staged directory before anything is published.
+# Final end-to-end strict publication gate check of the entire staged directory before publishing.
 python3 "$scripts/verify_campaign.py" stage "$stage" \
+  --schema current \
   --runner "$runner_kind" \
   --repeats "$PLAN153_REPEATS" \
   --rounds 15 \

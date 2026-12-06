@@ -3,17 +3,18 @@
 //!   updates live heap, whole-activation high-water mark, and per-batch min/peak/causal
 //!   trough-to-peak rise on every allocation (catching brief spikes missed by 500 us polling and
 //!   preventing cross-batch boundary races).
-//! - Accurately separates exact live-heap accounting from lower-bound RSS observations:
-//!   `PeakAlloc` gives exact Rust-owned live heap bytes, while Linux `/proc/self/status` `VmRSS`
-//!   and `VmHWM` (even after successful `/proc/self/clear_refs` `5` resets) can still understate
-//!   instantaneous physical RSS due to per-thread lazy `rss_stat` counter batching and reset
-//!   windows. `SharedRss` reads every baseline strictly *before* calling `clear_refs` (so no
-//!   pre-baseline RSS drop can manufacture a phantom causal rise), folds intervening `VmHWM` into
-//!   whole-activation `global_peak_rss_kib` before resetting for the next batch (so observer-gap
-//!   spikes are not dropped), latches to sampled-only without importing stale `VmHWM` on any
-//!   `clear_refs` failure, and treats all RSS reserve checks as temporally ordered lower bounds
-//!   (`false` if observed excess already exceeds reserve, `null`/unproven otherwise — never
-//!   claiming a proven RSS coverage pass).
+//! - Accurately separates exact live-heap accounting from sampled RSS observations:
+//!   `PeakAlloc` gives exact Rust-owned live heap bytes (`true`/`false` reserve verdicts), while
+//!   Linux `/proc/self/status` `VmRSS` and `VmHWM` deltas (even with `/proc/self/clear_refs` `5`
+//!   resets) have unquantified endpoint error: per-thread lazy `rss_stat` counter batching,
+//!   allocator retention, background memory activity, and reset windows can both overstate and
+//!   understate true activation RSS growth. `SharedRss` reads every baseline strictly *before*
+//!   calling `clear_refs` (so no pre-baseline RSS drop can manufacture a phantom causal rise),
+//!   folds intervening `VmHWM` into whole-activation `global_peak_rss_kib` before resetting for
+//!   the next batch (so observer-gap spikes are not dropped), latches to sampled-only without
+//!   importing stale `VmHWM` on any `clear_refs` failure, and reports observed RSS values and
+//!   observational relations only — emitting no definitive RSS coverage verdict (`null`) rather
+//!   than issuing false passes or false failures.
 //! - Uses `PublicationObserver` (`Tuning.bundles.observe`), `edge.bundles.last_plan()`, and
 //!   `edge.bundles.executed()` to prove:
 //!   1. Layered activation genuinely attaches and serves `overrides.bin` on intermediate publications
@@ -109,34 +110,27 @@ fn reset_vm_hwm() -> std::io::Result<()> {
     std::fs::write("/proc/self/clear_refs", b"5\n")
 }
 
-/// Evaluates whether `reserve_bytes` covers `excess_bytes` given whether the excess measurement
-/// is a proven upper bound or a temporally ordered lower-bound observation:
-/// - Upper bound (`true`, e.g. linearized `PeakAlloc` Rust live heap): `Some(true)` if
-///   `<= reserve`, `Some(false)` if `> reserve`.
-/// - Lower bound (`false`, all `/proc/self/status` RSS `VmHWM` + 500 us sampled observations):
-///   `Some(false)` if temporally ordered observed excess already exceeds `reserve` (disproved),
-///   else `None` (unproven, because `VmHWM` per-thread counter batching or polling gaps can still
-///   understate true instantaneous RSS).
-fn reserve_verdict_for_bound(
-    excess_bytes: i64,
-    reserve_bytes: u64,
-    is_upper_bound: bool,
-) -> Option<bool> {
-    let reserve = reserve_bytes as i64;
-    if excess_bytes > reserve {
-        Some(false)
-    } else if is_upper_bound {
-        Some(true)
-    } else {
-        None
-    }
+/// Evaluates whether `reserve_bytes` covers `excess_bytes` for an exact linearized Rust
+/// live-heap measurement (`PeakAlloc`).
+fn exact_live_heap_reserve_verdict(excess_bytes: i64, reserve_bytes: u64) -> bool {
+    excess_bytes <= reserve_bytes as i64
 }
 
-fn rss_evidence_status(excess_bytes: i64, reserve_bytes: u64) -> &'static str {
+/// Sampled `/proc/self/status` `VmRSS` / `VmHWM` deltas have unquantified endpoint error
+/// (per-thread lazy `rss_stat` batching, allocator retention, and background memory activity can
+/// both overstate and understate true activation RSS growth), so they cannot support a definitive
+/// reserve coverage pass (`true`) or failure (`false`).
+fn sampled_rss_reserve_verdict(_excess_bytes: i64, _reserve_bytes: u64) -> Option<bool> {
+    None
+}
+
+/// Descriptive observational relation between a sampled `/proc` RSS excess and `reserve_bytes`.
+/// Observational only — never a definitive reserve coverage verdict.
+fn rss_observed_relation(excess_bytes: i64, reserve_bytes: u64) -> &'static str {
     if excess_bytes > reserve_bytes as i64 {
-        "exceeded_reserve_observed"
+        "observed_above_reserve"
     } else {
-        "within_reserve_unproven"
+        "observed_within_reserve"
     }
 }
 
@@ -145,15 +139,15 @@ struct BatchRssStats {
     end_rss_kib: u64,
     sampled_min_rss_kib: u64,
     /// Temporally ordered peak RSS observed in this batch (`max(sampled_peak, VmHWM)` when
-    /// `batch_hwm_backed == true`, else 500 us sampled peak). Always a lower bound on true
-    /// instantaneous RSS (never proves reserve coverage).
+    /// `batch_hwm_backed == true`, else 500 us sampled peak). Observational only: `/proc` RSS
+    /// deltas can both overstate and understate true activation growth.
     peak_rss_kib: u64,
-    /// Temporally ordered lower-bound observation of per-batch trough-to-peak rise
+    /// Temporally ordered observation of per-batch trough-to-peak rise
     /// (`max(sampled_rise, hwm - batch_start)` when `batch_hwm_backed`, else `sampled_rise`).
-    /// Always a lower bound (never proves coverage).
-    max_rise_rss_lower_bound_kib: u64,
+    /// Observational only (no definitive reserve verdict).
+    max_rise_rss_observed_kib: u64,
     /// Temporally ordered peak RSS across the continuous activation window `[start_window, now]`
-    /// (including `VmHWM` folded before any observer-gap reset). Always a lower bound on true RSS.
+    /// (including `VmHWM` folded before any observer-gap reset). Observational only.
     global_peak_rss_kib: u64,
     /// True iff `clear_refs` succeeded after this batch's baseline read (and never failed earlier
     /// in this window), so kernel `VmHWM` was folded into `peak_rss_kib`.
@@ -257,9 +251,10 @@ struct SharedRssInner {
 ///    `batch_hwm_valid = false` for the rest of the window so subsequent batches never import
 ///    stale `VmHWM`.
 /// 4. Even with successful `clear_refs` resets, Linux's per-thread lazy `rss_stat` counter
-///    batching (`TASK_RSS_EVENTS_THRESH`) means `VmHWM` can still understate true instantaneous
-///    RSS; all RSS observations remain temporally ordered lower bounds (capable of disproving
-///    reserve coverage, never proving it).
+///    batching (`TASK_RSS_EVENTS_THRESH`), allocator retention, and background memory activity
+///    mean `/proc/self/status` `VmRSS`/`VmHWM` deltas can both overstate and understate true
+///    activation RSS growth; all RSS outputs are observational only and emit no definitive
+///    reserve coverage verdict (`null`).
 struct SharedRss {
     inner: Mutex<SharedRssInner>,
 }
@@ -327,7 +322,7 @@ impl SharedRss {
             g.state.peak_rss_kib = g.state.peak_rss_kib.max(hwm_r);
             // `batch_start_rss_kib` was read strictly before `clear_refs`, so `hwm_r` occurred
             // strictly after `batch_start_rss_kib` and `hwm_r - batch_start_rss_kib` is a
-            // temporally ordered causal rise (a lower bound on true trough-to-peak rise).
+            // temporally ordered observed rise (still subject to `/proc` endpoint error).
             let causal_hwm_rise = hwm_r.saturating_sub(g.state.batch_start_rss_kib);
             g.state.max_rise_rss_kib = g.state.max_rise_rss_kib.max(causal_hwm_rise);
         }
@@ -335,7 +330,7 @@ impl SharedRss {
             end_rss_kib: cur_r,
             sampled_min_rss_kib: g.state.min_rss_kib,
             peak_rss_kib: g.state.peak_rss_kib,
-            max_rise_rss_lower_bound_kib: g.state.max_rise_rss_kib,
+            max_rise_rss_observed_kib: g.state.max_rise_rss_kib,
             global_peak_rss_kib: g.state.global_peak_rss_kib,
             batch_hwm_backed,
             window_hwm_backed,
@@ -806,7 +801,7 @@ struct PubSnapshot {
     pub_rss_kib: u64,
     batch_min_rss_kib: u64,
     batch_peak_rss_kib: u64,
-    batch_max_rise_rss_lower_bound_kib: u64,
+    batch_max_rise_rss_observed_kib: u64,
     batch_rss_hwm_backed: bool,
 }
 
@@ -978,7 +973,7 @@ impl PublicationObserver for WitnessObserver {
                 pub_rss_kib: rss_snap.end_rss_kib,
                 batch_min_rss_kib: rss_snap.sampled_min_rss_kib,
                 batch_peak_rss_kib: rss_snap.peak_rss_kib,
-                batch_max_rise_rss_lower_bound_kib: rss_snap.max_rise_rss_lower_bound_kib,
+                batch_max_rise_rss_observed_kib: rss_snap.max_rise_rss_observed_kib,
                 batch_rss_hwm_backed: rss_snap.batch_hwm_backed,
             });
         }
@@ -1334,11 +1329,11 @@ async fn verify_layers_batches_and_reserve() {
         let mut per_batch_json = Vec::new();
         let mut max_joining_heap_excess_from_min: Option<i64> = None;
         let mut max_joining_rss_excess_from_boundary: Option<i64> = None;
-        let mut max_joining_rss_excess_from_min_lb: Option<i64> = None;
+        let mut max_joining_rss_excess_from_min_obs: Option<i64> = None;
         let mut all_joining_rss_hwm_backed = true;
         let mut max_all_batch_heap_excess_from_min = i64::MIN;
         let mut max_all_batch_rss_excess_from_boundary = i64::MIN;
-        let mut max_all_batch_rss_excess_from_min_lb = i64::MIN;
+        let mut max_all_batch_rss_excess_from_min_obs = i64::MIN;
 
         for (i, (b, obs)) in planned.batches.iter().zip(captured.iter()).enumerate() {
             assert_eq!(
@@ -1353,18 +1348,18 @@ async fn verify_layers_batches_and_reserve() {
             let heap_delta_from_min = obs.batch_max_rise_heap_bytes.max(0) as u64;
             let rss_delta_from_boundary =
                 obs.batch_peak_rss_kib.saturating_sub(obs.batch_start_rss_kib) * 1024;
-            let rss_delta_from_min_lb = obs.batch_max_rise_rss_lower_bound_kib * 1024;
+            let rss_delta_from_min_obs = obs.batch_max_rise_rss_observed_kib * 1024;
             let heap_excess_from_min = heap_delta_from_min as i64 - plan_batch_delta as i64;
             let heap_excess_from_boundary = heap_delta_from_boundary as i64 - plan_batch_delta as i64;
-            let rss_excess_from_min_lb = rss_delta_from_min_lb as i64 - plan_batch_delta as i64;
+            let rss_excess_from_min_obs = rss_delta_from_min_obs as i64 - plan_batch_delta as i64;
             let rss_excess_from_boundary = rss_delta_from_boundary as i64 - plan_batch_delta as i64;
 
             max_all_batch_heap_excess_from_min =
                 max_all_batch_heap_excess_from_min.max(heap_excess_from_min);
             max_all_batch_rss_excess_from_boundary =
                 max_all_batch_rss_excess_from_boundary.max(rss_excess_from_boundary);
-            max_all_batch_rss_excess_from_min_lb =
-                max_all_batch_rss_excess_from_min_lb.max(rss_excess_from_min_lb);
+            max_all_batch_rss_excess_from_min_obs =
+                max_all_batch_rss_excess_from_min_obs.max(rss_excess_from_min_obs);
             if is_joining {
                 all_joining_rss_hwm_backed &= obs.batch_rss_hwm_backed;
                 max_joining_heap_excess_from_min = Some(
@@ -1375,9 +1370,9 @@ async fn verify_layers_batches_and_reserve() {
                     max_joining_rss_excess_from_boundary
                         .map_or(rss_excess_from_boundary, |v| v.max(rss_excess_from_boundary)),
                 );
-                max_joining_rss_excess_from_min_lb = Some(
-                    max_joining_rss_excess_from_min_lb
-                        .map_or(rss_excess_from_min_lb, |v| v.max(rss_excess_from_min_lb)),
+                max_joining_rss_excess_from_min_obs = Some(
+                    max_joining_rss_excess_from_min_obs
+                        .map_or(rss_excess_from_min_obs, |v| v.max(rss_excess_from_min_obs)),
                 );
             }
 
@@ -1411,37 +1406,37 @@ async fn verify_layers_batches_and_reserve() {
                 "batch_peak_rss_kib": obs.batch_peak_rss_kib,
                 "pub_end_rss_kib": obs.pub_rss_kib,
                 "batch_rss_vm_hwm_backed": obs.batch_rss_hwm_backed,
-                "batch_rss_from_boundary_bound_kind": if obs.batch_rss_hwm_backed {
-                    "kernel_vm_hwm_and_500us_lower_bound"
+                "batch_rss_from_boundary_measurement_kind": if obs.batch_rss_hwm_backed {
+                    "proc_status_vm_hwm_and_500us_observed"
                 } else {
-                    "sampled_500us_lower_bound"
+                    "proc_status_500us_sampled_observed"
                 },
-                "batch_rss_from_min_bound_kind": "sampled_500us_lower_bound",
+                "batch_rss_from_min_measurement_kind": "proc_status_500us_sampled_observed",
                 "batch_rss_delta_from_boundary_bytes": rss_delta_from_boundary,
-                "batch_rss_delta_from_min_lower_bound_bytes": rss_delta_from_min_lb,
+                "batch_rss_delta_from_min_observed_bytes": rss_delta_from_min_obs,
                 "batch_rss_excess_vs_planned_delta_from_boundary_bytes": rss_excess_from_boundary,
-                "batch_rss_excess_vs_planned_delta_from_min_lower_bound_bytes": rss_excess_from_min_lb,
-                "batch_rss_from_boundary_evidence_status": rss_evidence_status(
+                "batch_rss_excess_vs_planned_delta_from_min_observed_bytes": rss_excess_from_min_obs,
+                "batch_rss_from_boundary_observed_relation_to_reserve": rss_observed_relation(
                     rss_excess_from_boundary,
                     planned.reserve,
                 ),
-                "batch_rss_from_min_evidence_status": rss_evidence_status(
-                    rss_excess_from_min_lb,
+                "batch_rss_from_min_observed_relation_to_reserve": rss_observed_relation(
+                    rss_excess_from_min_obs,
                     planned.reserve,
                 ),
-                "reserve_covers_batch_heap_excess_from_min": heap_excess_from_min <= planned.reserve as i64,
-                // Both RSS comparisons are temporally ordered lower bounds (`VmHWM` lazy counter
-                // batching and 500 us polling can still understate instantaneous RSS): `false` if
-                // already exceeded, `null` (unproven) otherwise.
-                "reserve_covers_batch_rss_excess_from_boundary": reserve_verdict_for_bound(
+                "reserve_covers_batch_heap_excess_from_min": exact_live_heap_reserve_verdict(
+                    heap_excess_from_min,
+                    planned.reserve,
+                ),
+                // Sampled `/proc/self/status` RSS deltas can both overstate and understate true
+                // activation growth: emit no definitive RSS coverage verdict (`null`).
+                "reserve_covers_batch_rss_excess_from_boundary": sampled_rss_reserve_verdict(
                     rss_excess_from_boundary,
                     planned.reserve,
-                    false,
                 ),
-                "reserve_covers_batch_rss_excess_from_min": reserve_verdict_for_bound(
-                    rss_excess_from_min_lb,
+                "reserve_covers_batch_rss_excess_from_min": sampled_rss_reserve_verdict(
+                    rss_excess_from_min_obs,
                     planned.reserve,
-                    false,
                 ),
             }));
         }
@@ -1462,28 +1457,27 @@ async fn verify_layers_batches_and_reserve() {
             delta_live_heap as i64 - plan_peak_above_activation_start as i64;
         let excess_rss_vs_activation_plan =
             delta_rss_bytes as i64 - plan_peak_above_activation_start as i64;
-        // Even with continuous `VmHWM` resets, Linux's per-thread lazy `rss_stat` batching means
-        // `/proc/self/status` RSS is a temporally ordered lower bound (disproves coverage if
-        // already exceeded, never proves coverage).
+        // Sampled `/proc/self/status` RSS deltas have unquantified endpoint error (can both
+        // overstate and understate true activation growth): emit no definitive coverage verdict.
         let reserve_covers_activation_rss =
-            reserve_verdict_for_bound(excess_rss_vs_activation_plan, planned.reserve, false);
+            sampled_rss_reserve_verdict(excess_rss_vs_activation_plan, planned.reserve);
 
         report_rows.push(json!({
             "case": case_name,
             "plan_source": "runtime_plan_object",
-            "heap_measurement": "allocator_high_water_mark",
+            "heap_measurement": "linearizable_allocator_exact_rust_live_bytes",
             "rss_vm_hwm_window_backed": final_rss_window_hwm_backed,
             "rss_vm_hwm_reset_error": final_rss_reset_error,
-            "activation_rss_bound_kind": if final_rss_window_hwm_backed {
-                "kernel_vm_hwm_and_500us_lower_bound"
+            "activation_rss_measurement_kind": if final_rss_window_hwm_backed {
+                "proc_status_vm_hwm_and_500us_observed"
             } else {
-                "sampled_500us_lower_bound"
+                "proc_status_500us_sampled_observed"
             },
-            "activation_rss_evidence_status": rss_evidence_status(
+            "activation_rss_observed_relation_to_reserve": rss_observed_relation(
                 excess_rss_vs_activation_plan,
                 planned.reserve,
             ),
-            "activation_rss_observed_within_reserve": excess_rss_vs_activation_plan <= planned.reserve as i64,
+            "activation_rss_verdict_note": "unbounded_proc_rss_endpoint_error_no_definitive_verdict",
             "budget_mib": tight_mib,
             "plan_all_at_once": planned.all_at_once,
             "plan_start_bytes": planned.start,
@@ -1513,7 +1507,10 @@ async fn verify_layers_batches_and_reserve() {
             "peak_live_heap_bytes": peak_heap,
             "delta_live_heap_bytes": delta_live_heap,
             "excess_live_heap_vs_activation_plan_peak_bytes": excess_live_heap_vs_activation_plan,
-            "reserve_covers_activation_live_heap_excess": excess_live_heap_vs_activation_plan <= planned.reserve as i64,
+            "reserve_covers_activation_live_heap_excess": exact_live_heap_reserve_verdict(
+                excess_live_heap_vs_activation_plan,
+                planned.reserve,
+            ),
             "start_rss_kib": start_rss,
             "peak_rss_kib": peak_rss,
             "delta_rss_bytes": delta_rss_bytes,
@@ -1521,24 +1518,22 @@ async fn verify_layers_batches_and_reserve() {
             "reserve_covers_activation_rss_excess": reserve_covers_activation_rss,
             "max_all_batch_heap_excess_from_min_bytes": max_all_batch_heap_excess_from_min,
             "max_all_batch_rss_excess_from_boundary_bytes": max_all_batch_rss_excess_from_boundary,
-            "max_all_batch_rss_excess_from_min_lower_bound_bytes": max_all_batch_rss_excess_from_min_lb,
+            "max_all_batch_rss_excess_from_min_observed_bytes": max_all_batch_rss_excess_from_min_obs,
             "max_joining_batch_heap_excess_from_min_bytes": max_joining_heap_excess_from_min,
             "max_joining_batch_rss_excess_from_boundary_bytes": max_joining_rss_excess_from_boundary,
-            "max_joining_batch_rss_excess_from_min_lower_bound_bytes": max_joining_rss_excess_from_min_lb,
+            "max_joining_batch_rss_excess_from_min_observed_bytes": max_joining_rss_excess_from_min_obs,
             "joining_batches_all_rss_hwm_backed": has_joining_batch && all_joining_rss_hwm_backed,
-            "reserve_covers_joining_batch_heap_excess": max_joining_heap_excess_from_min.map(|v| v <= planned.reserve as i64),
-            "joining_batch_rss_from_boundary_evidence_status": max_joining_rss_excess_from_boundary
-                .map(|v| rss_evidence_status(v, planned.reserve)),
-            "joining_batch_rss_from_min_evidence_status": max_joining_rss_excess_from_min_lb
-                .map(|v| rss_evidence_status(v, planned.reserve)),
-            // Both per-batch RSS comparisons are temporally ordered lower bounds (`false` when
-            // already exceeded, `null`/unproven otherwise).
-            "reserve_covers_joining_batch_rss_excess_from_boundary": max_joining_rss_excess_from_boundary.and_then(|v| {
-                reserve_verdict_for_bound(v, planned.reserve, false)
-            }),
-            "reserve_covers_joining_batch_rss_excess_from_min": max_joining_rss_excess_from_min_lb.and_then(|v| {
-                reserve_verdict_for_bound(v, planned.reserve, false)
-            }),
+            "reserve_covers_joining_batch_heap_excess": max_joining_heap_excess_from_min
+                .map(|v| exact_live_heap_reserve_verdict(v, planned.reserve)),
+            "joining_batch_rss_from_boundary_observed_relation_to_reserve": max_joining_rss_excess_from_boundary
+                .map(|v| rss_observed_relation(v, planned.reserve)),
+            "joining_batch_rss_from_min_observed_relation_to_reserve": max_joining_rss_excess_from_min_obs
+                .map(|v| rss_observed_relation(v, planned.reserve)),
+            // Sampled `/proc/self/status` RSS deltas emit no definitive coverage verdict (`null`).
+            "reserve_covers_joining_batch_rss_excess_from_boundary": max_joining_rss_excess_from_boundary
+                .and_then(|v| sampled_rss_reserve_verdict(v, planned.reserve)),
+            "reserve_covers_joining_batch_rss_excess_from_min": max_joining_rss_excess_from_min_obs
+                .and_then(|v| sampled_rss_reserve_verdict(v, planned.reserve)),
             "per_batch_observations": per_batch_json,
         }));
 
@@ -2294,7 +2289,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b0_benign.peak_rss_kib, 20_000);
     assert_eq!(b0_benign.peak_rss_kib.saturating_sub(start_r), 0);
     assert_eq!(
-        b0_benign.max_rise_rss_lower_bound_kib, 0,
+        b0_benign.max_rise_rss_observed_kib, 0,
         "benign pre-reset drop fabricated a phantom causal rise: {b0_benign:?}"
     );
     assert_eq!(b0_benign.global_peak_rss_kib, 20_000);
@@ -2320,7 +2315,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b1_benign.peak_rss_kib, 25_000);
     assert_eq!(b1_benign.peak_rss_kib.saturating_sub(b1_start), 0);
     assert_eq!(
-        b1_benign.max_rise_rss_lower_bound_kib, 0,
+        b1_benign.max_rise_rss_observed_kib, 0,
         "benign pre-reset drop at reset_batch fabricated a phantom rise: {b1_benign:?}"
     );
     assert_eq!(
@@ -2356,7 +2351,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b0.reset_error, None);
     assert_eq!(b0.peak_rss_kib, 50_000);
     assert_eq!(b0.global_peak_rss_kib, 50_000);
-    assert_eq!(b0.max_rise_rss_lower_bound_kib, 40_000);
+    assert_eq!(b0.max_rise_rss_observed_kib, 40_000);
 
     rss.sample();
     let b1 = rss.take_batch_and_reset();
@@ -2374,7 +2369,7 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
         "stale VmHWM 50_000 leaked into batch 1: {b1:?}"
     );
     assert_eq!(b1.sampled_min_rss_kib, 12_000);
-    assert_eq!(b1.max_rise_rss_lower_bound_kib, 8_000);
+    assert_eq!(b1.max_rise_rss_observed_kib, 8_000);
 
     // --- 3. clear_refs failure inside `reset_batch()` still preserves prior observer-gap HWM
     //        and blocks stale HWM in batch 1 ---
@@ -2417,14 +2412,302 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
         "valid observer-gap VmHWM 34_000 before failed reset must still be preserved in global peak"
     );
 
-    // --- 4. Verdict & evidence labels: RSS lower bounds disprove on excess, never prove pass ---
-    assert_eq!(reserve_verdict_for_bound(100, 100, true), Some(true));
-    assert_eq!(reserve_verdict_for_bound(101, 100, true), Some(false));
-    assert_eq!(reserve_verdict_for_bound(100, 100, false), None);
-    assert_eq!(reserve_verdict_for_bound(-50, 100, false), None);
-    assert_eq!(reserve_verdict_for_bound(101, 100, false), Some(false));
-    assert_eq!(rss_evidence_status(100, 100), "within_reserve_unproven");
-    assert_eq!(rss_evidence_status(101, 100), "exceeded_reserve_observed");
+    // --- 4. Exact live-heap verdicts vs non-definitive sampled `/proc` RSS observations ---
+    assert!(exact_live_heap_reserve_verdict(100, 100));
+    assert!(!exact_live_heap_reserve_verdict(101, 100));
+    assert!(exact_live_heap_reserve_verdict(-50, 100));
+    // Sampled `/proc` RSS emits NO definitive coverage verdict (neither `true` nor `false`)
+    // regardless of whether observed excess is within or above the reserve.
+    assert_eq!(sampled_rss_reserve_verdict(100, 100), None);
+    assert_eq!(sampled_rss_reserve_verdict(-50, 100), None);
+    assert_eq!(sampled_rss_reserve_verdict(101, 100), None);
+    assert_eq!(rss_observed_relation(100, 100), "observed_within_reserve");
+    assert_eq!(rss_observed_relation(-50, 100), "observed_within_reserve");
+    assert_eq!(rss_observed_relation(101, 100), "observed_above_reserve");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_callback_boundary_preserves_retained_64kib_batch_delta() {
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    // Build two small multi-shard bundles with max-length valid `safe_name`s (<= 128 bytes) so
+    // `executed.ran` occupies ~62+ KiB on the heap when cloned by `WitnessObserver::published`.
+    let long_a = format!("a{}", "x".repeat(126));
+    let long_b = format!("b{}", "y".repeat(126));
+    let make_pair = |tag: &str| {
+        let lines_v1: Vec<String> = (0..320u32)
+            .map(|i| format!("||cb-{tag}-old-{i:04}.plan153.example^"))
+            .chain([format!("@@||cb-{tag}-allow-v1.plan153.example^")])
+            .collect();
+        let lines_v2: Vec<String> = (0..320u32)
+            .map(|i| format!("||cb-{tag}-new-{i:04}.plan153.example^"))
+            .chain([format!("@@||cb-{tag}-allow-v2.plan153.example^")])
+            .collect();
+        (lines_v1, lines_v2)
+    };
+    let (a_v1_lines, a_v2_lines) = make_pair("a");
+    let (b_v1_lines, b_v2_lines) = make_pair("b");
+    let a_refs1: Vec<&str> = a_v1_lines.iter().map(String::as_str).collect();
+    let a_refs2: Vec<&str> = a_v2_lines.iter().map(String::as_str).collect();
+    let b_refs1: Vec<&str> = b_v1_lines.iter().map(String::as_str).collect();
+    let b_refs2: Vec<&str> = b_v2_lines.iter().map(String::as_str).collect();
+
+    let a1 = build_sharded(&long_a, &a_refs1, None, 2);
+    let (ah2, ablobs2, _, _) = incremental(
+        &a1.head,
+        &a1.blobs,
+        &a1.hot_keys,
+        &a1.cold_keys,
+        &a_refs2,
+        None,
+        1,
+    );
+    let b1 = build_sharded(&long_b, &b_refs1, None, 2);
+    let (bh2, bblobs2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &b_refs2,
+        None,
+        1,
+    );
+
+    let up = FakeUpstream::plain(|m, _| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+    })
+    .await;
+    let core = support::MockCore::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("edge.json");
+    let data = tmp.path().join("data");
+    let run = tmp.path().join("run");
+    support::write_edge_json(&config, Some(&core), json!({}));
+
+    let aid1 = publish(&core, &a1.head, &a1.blobs);
+    let aid2 = publish(&core, &ah2, &ablobs2);
+    let bid1 = publish(&core, &b1.head, &b1.blobs);
+    let bid2 = publish(&core, &bh2, &bblobs2);
+    let make_cfg = |a_head: &str, b_head: &str| {
+        let mut bundles = serde_json::Map::new();
+        bundles.insert(long_a.clone(), json!(a_head));
+        bundles.insert(long_b.clone(), json!(b_head));
+        json!({
+            "edge": {"id": "e-01", "name": "cb-boundary", "platform": "debian"},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+            "default_profile": "default",
+            "profiles": {"default": {"upstream_group": "g", "block": [long_a, long_b], "block_response": {"type": "nxdomain", "ttl": 10}}},
+            "upstreams": {"up1": plain_upstream(&up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": Value::Object(bundles),
+            "logging": {"spool_after_s": 1},
+            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+        })
+    };
+
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    t.bundles.step_by_step = true;
+    t.firewall.socket = run.join("no-helper.sock");
+
+    let o1 = core.set_config(&make_cfg(&aid1, &bid1));
+    let running = service::start(
+        Options {
+            config: Some(config),
+            data_dir: Some(data),
+            runtime_dir: run,
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o1.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v1 did not load; conv={:?}",
+        running.edge.convergence.load()
+    );
+
+    let o2 = core.set_config(&make_cfg(&aid2, &bid2));
+    core.changed(&o2);
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o2.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v2 did not converge; conv={:?}",
+        running.edge.convergence.load()
+    );
+
+    let ran_heap_bytes = {
+        let before = GLOBAL.live_bytes();
+        let ran = running.edge.bundles.executed().ran;
+        let delta = GLOBAL.live_bytes() - before;
+        eprintln!(
+            "callback boundary test: executed.ran len={} heap_bytes={delta}",
+            ran.len()
+        );
+        assert!(
+            ran.len() >= 256,
+            "expected >= 256 step_by_step batches so executed.ran is ~62 KiB, got {}",
+            ran.len()
+        );
+        drop(ran);
+        delta
+    };
+    assert!(
+        ran_heap_bytes >= 56 * 1024,
+        "expected executed.ran heap footprint >= 56 KiB to exercise boundary release, got {ran_heap_bytes} B"
+    );
+
+    let active = running.edge.active();
+    let witness_labels = vec![
+        b"cb-a-allow-v2".to_vec(),
+        b"plan153".to_vec(),
+        b"example".to_vec(),
+    ];
+
+    // --- Part A: `executed.ran` (~62+ KiB) must drop strictly BEFORE `GLOBAL.reset_batch()` ---
+    // Previously, keeping `let ran = edge.bundles.executed().ran;` live across `GLOBAL.reset_batch()`
+    // dropped ~62 KiB on callback return and masked a subsequent 64 KiB retained allocation down to ~2 KiB.
+    let rss_clean = Arc::new(SharedRss::with_io(
+        Box::new(|| (10_000, 10_000)),
+        Box::new(|| Ok(())),
+    ));
+    let obs_a = WitnessObserver::new(long_a.clone(), witness_labels.clone(), Arc::clone(&rss_clean));
+    let start_h_a = GLOBAL.start_window();
+    let start_r_a = rss_clean.start_window();
+    obs_a.arm(&o2, false, start_h_a, start_r_a);
+    obs_a.published(&running.edge, &active);
+
+    let retained_a = vec![0x5Au8; 64 * 1024];
+    std::hint::black_box(&retained_a);
+    obs_a.capture.lock().unwrap().last_ran_len = 0;
+    obs_a.published(&running.edge, &active);
+    let (_, _, _, _, snaps_a) = obs_a.stop_and_take();
+    drop(retained_a);
+
+    assert_eq!(snaps_a.len(), 2);
+    let delta_a = snaps_a[1].batch_peak_heap_bytes - snaps_a[1].batch_start_heap_bytes;
+    let trough_a = snaps_a[1].batch_start_heap_bytes - snaps_a[1].batch_min_heap_bytes;
+    eprintln!(
+        "callback boundary Part A (executed.ran): delta_a={delta_a} B trough_a={trough_a} B max_rise={}",
+        snaps_a[1].batch_max_rise_heap_bytes
+    );
+    assert!(
+        delta_a >= 64 * 1024,
+        "batch 1 missed retained 64 KiB increase (got {delta_a} B; ran_heap_bytes={ran_heap_bytes} B): {:?}",
+        snaps_a[1]
+    );
+    assert!(
+        trough_a < 8 * 1024,
+        "observer executed.ran temporary dropped after GLOBAL.reset_batch() (trough={trough_a} B): {:?}",
+        snaps_a[1]
+    );
+    assert!(
+        snaps_a[1].batch_max_rise_heap_bytes >= 64 * 1024,
+        "batch 1 causal rise missed retained 64 KiB increase: {:?}",
+        snaps_a[1]
+    );
+
+    // --- Part B: `drop(rss_snap)` (62 KiB error string) AND `self.rss.reset_batch()` (62 KiB temp
+    //     read buffer) must both finish strictly BEFORE `GLOBAL.reset_batch()` ---
+    let reset_calls = Arc::new(AtomicUsize::new(0));
+    let reset_calls_cb = Arc::clone(&reset_calls);
+    let rss_heavy = Arc::new(SharedRss::with_io(
+        Box::new(|| {
+            // Simulates a heap allocation made and dropped during `/proc/self/status` reads inside
+            // `self.rss.reset_batch()`.
+            let scratch = vec![0x11u8; 62 * 1024];
+            std::hint::black_box(&scratch);
+            drop(scratch);
+            (10_000, 10_000)
+        }),
+        Box::new(move || {
+            let n = reset_calls_cb.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                // Fails on `start_window()`, storing a 62 KiB `reset_error` String cloned into
+                // every `rss_snap` returned by `take_batch_and_reset()`.
+                Err(io::Error::other("e".repeat(62 * 1024)))
+            } else {
+                Ok(())
+            }
+        }),
+    ));
+    let obs_b = WitnessObserver::new(long_a, witness_labels, Arc::clone(&rss_heavy));
+    let start_h_b = GLOBAL.start_window();
+    let start_r_b = rss_heavy.start_window();
+    obs_b.arm(&o2, false, start_h_b, start_r_b);
+
+    // Batch 0 -> arms batch 1 (quiet: zero allocations between batch 0 and batch 1).
+    obs_b.published(&running.edge, &active);
+    obs_b.capture.lock().unwrap().last_ran_len = 0;
+    obs_b.published(&running.edge, &active);
+
+    // Batch 1 -> arms batch 2 (retains 64 KiB between batch 1 and batch 2).
+    let retained_b = vec![0xA5u8; 64 * 1024];
+    std::hint::black_box(&retained_b);
+    obs_b.capture.lock().unwrap().last_ran_len = 0;
+    obs_b.published(&running.edge, &active);
+
+    let (_, _, _, _, snaps_b) = obs_b.stop_and_take();
+    drop(retained_b);
+    drop(active);
+
+    assert_eq!(snaps_b.len(), 3);
+    // Quiet batch 1 must NOT see a fake +62 KiB spike from `self.rss.reset_batch()` or a fake
+    // -62 KiB trough from `drop(rss_snap)` / `executed.ran`.
+    let quiet_spike_b = snaps_b[1].batch_peak_heap_bytes - snaps_b[1].batch_start_heap_bytes;
+    let quiet_trough_b = snaps_b[1].batch_start_heap_bytes - snaps_b[1].batch_min_heap_bytes;
+    let delta_b = snaps_b[2].batch_peak_heap_bytes - snaps_b[2].batch_start_heap_bytes;
+    let trough_b = snaps_b[2].batch_start_heap_bytes - snaps_b[2].batch_min_heap_bytes;
+    eprintln!(
+        "callback boundary Part B (rss_snap+reset_batch): quiet_spike={quiet_spike_b} B quiet_trough={quiet_trough_b} B delta_b={delta_b} B trough_b={trough_b} B"
+    );
+    assert!(
+        quiet_spike_b < 8 * 1024,
+        "self.rss.reset_batch() leaked a fake spike ({quiet_spike_b} B) into quiet batch 1: {:?}",
+        snaps_b[1]
+    );
+    assert!(
+        quiet_trough_b < 8 * 1024,
+        "observer temporaries dropped after GLOBAL.reset_batch() (trough={quiet_trough_b} B): {:?}",
+        snaps_b[1]
+    );
+
+    // Retained-64 KiB batch 2 must report the full >= 64 KiB increase, NOT ~2 KiB.
+    assert!(
+        delta_b >= 64 * 1024,
+        "batch 2 missed retained 64 KiB increase (got {delta_b} B): {:?}",
+        snaps_b[2]
+    );
+    assert!(
+        trough_b < 8 * 1024,
+        "batch 2 had unexpected post-reset trough ({trough_b} B): {:?}",
+        snaps_b[2]
+    );
+    assert!(
+        snaps_b[2].batch_max_rise_heap_bytes >= 64 * 1024,
+        "batch 2 causal rise missed retained 64 KiB increase: {:?}",
+        snaps_b[2]
+    );
+
+    running.shutdown().await;
 }
 
 #[test]

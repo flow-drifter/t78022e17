@@ -16,6 +16,29 @@
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
+out_arg=${2:?output directory, which must not exist yet}
+block_dev=${3:-nvme0n1}
+# Validate runner architecture, repeat count, and physical block device before claiming the lock or out_dir.
+arch=$(uname -m)
+if [[ $arch != aarch64 ]]; then
+  echo "ERROR: run_unifi_arm.sh requires aarch64, got '$arch'" >&2
+  exit 1
+fi
+export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
+  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  exit 1
+}
+if [[ -z $block_dev || $block_dev == */* || $block_dev == "." || $block_dev == ".." ]]; then
+  echo "ERROR: invalid block device name '$block_dev' (expected plain name like nvme0n1)" >&2
+  exit 1
+fi
+# Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.
+sys_block="${PLAN153_SYS_BLOCK_DIR:-/sys/block}"
+if [[ ! -r "$sys_block/$block_dev/stat" ]]; then
+  echo "ERROR: physical block device counter unreadable at $sys_block/$block_dev/stat" >&2
+  exit 1
+fi
 # One run at a time in a work directory: its cargo targets, feeds and their temporary files are
 # shared by whatever runs there, so a second run waits for none of it and fails at once, before
 # it claims anything.
@@ -38,11 +61,9 @@ fi
 
 # A run's results stand alone: the output directory must not exist yet, and the run claims it
 # with a plain mkdir, which only one run can win. It stays empty until the run ends (below).
-out_arg=${2:?output directory, which must not exist yet}
 mkdir -p "$(dirname "$out_arg")"
 mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
 out_dir=$(cd "$out_arg" && pwd)
-block_dev=${3:-nvme0n1}
 
 export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$work_dir/public_suffix_list.dat"
@@ -53,11 +74,6 @@ stage="$scratch/out"
 mkdir "$stage"
 trap 'rm -rf "$scratch"' EXIT
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
-export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
-[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
-  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
-  exit 1
-}
 export PLAN153_SKIP_COMPANIONS=0
 
 # Copies `name` from staging into the run's scratch and checks it against `digest`: the copy is
@@ -98,9 +114,9 @@ mkdir -p "$PLAN153_SSD_DIR" "$scratch/probe_ssd" "$scratch/compaction_ssd"
 # Collect sanitized machine & storage metadata (no hostnames, no volume UUIDs).
 mount_src=$(findmnt -n -o SOURCE --target "$work_dir" 2>/dev/null || df -P "$work_dir" | awk 'NR==2{print $1}')
 mount_fstype=$(findmnt -n -o FSTYPE --target "$work_dir" 2>/dev/null || awk -v src="$mount_src" '$1==src{print $3; exit}' /proc/mounts)
-nvme_model=$(tr -s ' ' < "/sys/block/$block_dev/device/model" 2>/dev/null | sed 's/^ //;s/ $//' || echo unknown)
-nvme_size_gib=$(awk '{printf "%.1f", $1 * 512 / 1073741824}' "/sys/block/$block_dev/size" 2>/dev/null || echo unknown)
-nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/null || echo unknown)
+nvme_model=$(tr -s ' ' < "$sys_block/$block_dev/device/model" 2>/dev/null | sed 's/^ //;s/ $//' || echo unknown)
+nvme_size_gib=$(awk '{printf "%.1f", $1 * 512 / 1073741824}' "$sys_block/$block_dev/size" 2>/dev/null || echo unknown)
+nvme_logical_bs=$(cat "$sys_block/$block_dev/queue/logical_block_size" 2>/dev/null || echo unknown)
 
 {
   echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -123,17 +139,23 @@ nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/nu
 
 # Runs one libtest test by exact name and semantically validates that libtest actually ran and
 # passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,
-# well-formed artifact/schema matrix before proceeding.
+# well-formed `--schema current` artifact/schema matrix for aarch64 before proceeding.
 run_exact_test() {
   local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
-  python3 "$validator" artifact "$artifact_kind" "$log_path" --repeats "$PLAN153_REPEATS"
+  python3 "$validator" artifact "$artifact_kind" "$log_path" \
+    --schema current \
+    --arch aarch64 \
+    --repeats "$PLAN153_REPEATS"
 }
 
 verify_json_output() {
   local artifact_kind=$1 json_path=$2
   shift 2
-  python3 "$validator" artifact "$artifact_kind" "$json_path" "$@"
+  python3 "$validator" artifact "$artifact_kind" "$json_path" \
+    --schema current \
+    --arch aarch64 \
+    "$@"
 }
 
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
@@ -154,7 +176,7 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
   --block-dev "$block_dev" \
   --write-ssd 1 \
   > "$stage/compaction_ssd_x86.json"
-verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json"
+verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json" --block-dev "$block_dev"
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
@@ -188,9 +210,11 @@ run_exact_test "$scratch/plan153_edge_live" overrides_batches_and_revert "$stage
 echo "=== [ARM] Step 8: Item 7 ARM/NVMe status.activations counts ==="
 run_exact_test "$scratch/plan153_edge_live" activations_counts_campaign "$stage/activations_counts.log" activations_counts
 
-# Final end-to-end semantic check of the entire staged directory before anything is published.
+# Final end-to-end strict publication gate check of the entire staged directory before publishing.
 python3 "$validator" stage "$stage" \
+  --schema current \
   --runner unifi-arm64 \
+  --block-dev "$block_dev" \
   --repeats "$PLAN153_REPEATS" \
   --rounds 15 \
   --inpage-rounds 15 \

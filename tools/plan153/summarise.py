@@ -120,12 +120,17 @@ def item1(d):
     print("#### Item 1 - BATCH_RESERVE against RSS, live window\n")
     body = []
     for v, rs in by.items():
-        rep = [r for r in rs if r["reserve_covers_activation_rss_excess"] is not None]
+        rep = [r for r in rs if r.get("excess_rss_vs_activation_plan_peak_bytes") is not None]
         if not rep:
             continue
-        short = [r for r in rep if r["reserve_covers_activation_rss_excess"] is False]
+        verdicts = [r for r in rep if r.get("reserve_covers_activation_rss_excess") is not None]
+        if verdicts:
+            short = [r for r in verdicts if r["reserve_covers_activation_rss_excess"] is False]
+            short_col = f"{len(short)} of {len(verdicts)}"
+        else:
+            short_col = "-"
         body.append([
-            f"`{v}`", f"{len(short)} of {len(rep)}", mr([r["batch_reserve_bytes"] for r in rep]),
+            f"`{v}`", short_col, mr([r["batch_reserve_bytes"] for r in rep]),
             mr([r["excess_rss_vs_activation_plan_peak_bytes"] for r in rep]),
         ])
     table(["variant", "reps short of it", RESERVE, "RSS over the plan's peak B"], body)
@@ -143,7 +148,7 @@ def item1(d):
 
 
 def item2(d):
-    c = json.load(open(d / "compaction_ssd_x86.json"))
+    c = json.loads((d / "compaction_ssd_x86.json").read_text())
     h = c["history"]
     print(f"#### Item 2 - compaction over {h['revisions']} revisions, {h['span_days']:.1f} days\n")
     # The overlay budget is the total the bundles share: 4 MiB over 4 bundles is 1 MiB each.
@@ -191,7 +196,7 @@ def item3(d):
     p = d / "arm_cold_probe.json"
     if not p.exists():
         return
-    c = json.load(open(p))
+    c = json.loads(p.read_text())
     print("#### Item 3 - cold probe\n")
     body = []
     for lay in c["layouts"]:
@@ -228,7 +233,7 @@ def item3(d):
 
 
 def item4(d):
-    c = json.load(open(d / "ip_deltas.json"))
+    c = json.loads((d / "ip_deltas.json").read_text())
     print(f"#### Item 4 - IP range deltas ({c['rounds']} rounds)\n")
     body = []
     for case in c["cases"]:
@@ -247,7 +252,7 @@ def item4(d):
 
 
 def item5(d):
-    c = json.load(open(d / RICH))
+    c = json.loads((d / RICH).read_text())
     print(f"#### Item 5 - rich rules ({c['rounds']} rounds)\n")
     table(["fixture", "rich rules", "rich.json B", "charged B", "charged / json", "parse wall ms",
            "peak live alloc B", "allocations"], [
@@ -275,7 +280,7 @@ def item5(d):
 
 
 def item6(d):
-    c = json.load(open(d / RICH))
+    c = json.loads((d / RICH).read_text())
     print("#### Item 6 - overrides.bin and the layer\n")
     table(["bundle", "compiled keys", "overrides.bin B", "layer RAM B", "override keys",
            "pattern cost B"], [

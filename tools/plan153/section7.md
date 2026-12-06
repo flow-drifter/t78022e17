@@ -432,27 +432,33 @@ predate these fixes):
   (holding config fetches while arming) and records only publications that advance `executed.ran`
   for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
   version refreshes such as the storage follower's.
-- **`heap_verify` plan inputs, live-heap tracking, and RSS bounds.** `edge_heap_measure.rs` now
-  reads the runtime's own `ObjectPlan` via `BundleManager::last_plan` (`testkit`) instead of
-  calling `plan_object` with default inputs, and `verify_revert_publications` resolves
-  `fail_batch_index` from that captured runtime plan so it stays consistent with `planned_batches`.
-  Live heap tracking replaces 500 µs polling with `tools/plan153/peak-alloc` (`PeakAlloc`, a
-  linearizable spinlock-serialized global allocator wrapper over `std::alloc::System`, explicitly
-  excluded from root workspace membership alongside `tools/plan153/proc-cpu`), capturing exact
-  Rust-owned live heap bytes, whole-window high-water mark, and causal per-batch
-  `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation (out-of-place system `realloc` copies
-  remain allocator-internal and are observed via OS RSS). For RSS, `SharedRss` serializes reads
-  under its mutex, reads every baseline strictly **before** calling `/proc/self/clear_refs` (`5`)
-  (so a pre-baseline RSS drop cannot manufacture a phantom causal rise), folds intervening `VmHWM`
-  into activation-window `global_peak_rss_kib` before resetting for the next batch (so spikes
-  during observer bookkeeping are not dropped), and checks every `clear_refs` reset (permanently
-  degrading the remainder of the window to sampled-only without importing stale `VmHWM` and
-  recording the error on failure). Because Linux's per-thread lazy `rss_stat` counter batching and
-  500 µs polling can still understate true instantaneous RSS even after a successful reset, all RSS
-  reserve checks (`activation`, per-batch `from_boundary`, and per-batch `from_min`) are explicitly
-  labeled as temporally ordered lower bounds: they disprove coverage (`false` /
-  `exceeded_reserve_observed`) when observed excess already exceeds the reserve, and report `null`
-  (`within_reserve_unproven`, rendered as `-` by `summarise.py`) rather than a false pass otherwise.
+- **`heap_verify` and `live_window` plan inputs, live-heap tracking, and RSS observations.**
+  `edge_heap_measure.rs` now reads the runtime's own `ObjectPlan` via `BundleManager::last_plan`
+  (`testkit`) instead of calling `plan_object` with default inputs, and `verify_revert_publications`
+  resolves `fail_batch_index` from that captured runtime plan so it stays consistent with
+  `planned_batches`. Live heap tracking replaces 500 µs polling with `tools/plan153/peak-alloc`
+  (`PeakAlloc`, a linearizable spinlock-serialized global allocator wrapper over
+  `std::alloc::System`, explicitly excluded from root workspace membership alongside
+  `tools/plan153/proc-cpu`), capturing exact Rust-owned live heap bytes, whole-window high-water
+  mark, and causal per-batch `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation
+  (out-of-place system `realloc` copies remain allocator-internal and are observed via OS RSS).
+  Inside `WitnessObserver::published`, temporary observer allocations (`executed.ran`, `rss_snap`,
+  and `self.rss.reset_batch()`) are released strictly **before** `GLOBAL.reset_batch()` starts the
+  next batch so post-callback drops cannot mask a retained heap increase in the following batch.
+  For RSS, `SharedRss` serializes reads under its mutex, reads every baseline strictly **before**
+  calling `/proc/self/clear_refs` (`5`) (so a pre-baseline RSS drop cannot manufacture a phantom
+  causal rise), folds intervening `VmHWM` into activation-window `global_peak_rss_kib` before
+  resetting for the next batch (so spikes during observer bookkeeping are not dropped), and checks
+  every `clear_refs` reset (permanently degrading the remainder of the window to sampled-only
+  without importing stale `VmHWM` and recording the error on failure). Because Linux's per-thread
+  lazy `rss_stat` counter batching, polling gaps, query-cache growth, and allocator retention leave
+  sampled `/proc/<pid>/status` `VmRSS`/`VmHWM` deltas with unquantified endpoint error that can
+  both **overstate** and **understate** true activation RSS growth, neither `edge_heap_measure.rs`
+  nor `edge_live_measure.rs` emits a definitive RSS coverage verdict (`true` or `false`): both
+  report observed RSS values and observational relations (`observed_within_reserve` /
+  `observed_above_reserve`) with `null` in all `reserve_covers_*_rss_*` fields (rendered as `-` by
+  `summarise.py`), keeping exact linearized `PeakAlloc` Rust live-heap verdicts (`true`/`false`)
+  clearly distinct.
 - **`heap_verify` last callback.** `verify_layers_batches_and_reserve` waits until `WitnessObserver`
   has finished the final target commit callback (which freezes the activation's final peaks and
   stops capture) before stopping the RSS sampler and reading peaks; `verify_revert_publications`
@@ -469,16 +475,28 @@ predate these fixes):
   (`RunScratchDir`, removed on drop) inside the directory it is given, never deleting or
   overwriting pre-existing sibling files when run standalone; `edge_live_measure.rs` similarly uses
   exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
-- **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`).** `run_unifi_arm.sh` is at parity
-  with `run_campaign.sh`: verifies and runs all four binaries (adding `plan153_edge_heap` for
-  `heap_verify` and `revert_verify`), requires `fincore` and `python3`, stages exact `summarise.py`
-  filenames, and publishes them atomically with `machine.txt` last. Both runners unconditionally
-  export `PLAN153_SKIP_COMPANIONS=0` (so an inherited `PLAN153_SKIP_COMPANIONS=1` cannot drop the
-  four companion variants), verify production `picket-edge` has no `testkit`,
-  `PublicationObserver`, `plan153_peak_alloc`, or `plan153_proc_cpu` symbols, and run
-  `tools/plan153/verify_campaign.py` after every step and across the whole staging directory before
-  publishing `machine.txt` (parsing JSON strictly, rejecting `libtest` zero-match/wrong-test
-  outputs, and enforcing complete variant/case/layout/repeat matrices for the active runner).
+- **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`) and strict publication gate.**
+  `run_unifi_arm.sh` is at parity with `run_campaign.sh`: validates `aarch64` architecture,
+  `PLAN153_REPEATS`, and a readable physical `/sys/block/<block_dev>/stat` counter up front before
+  claiming the work lock or output directory; verifies and runs all four binaries (adding
+  `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
+  stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
+  `run_campaign.sh` similarly validates `x86_64` or `aarch64` architecture and `PLAN153_REPEATS` up
+  front. Both runners unconditionally export `PLAN153_SKIP_COMPANIONS=0` (so an inherited
+  `PLAN153_SKIP_COMPANIONS=1` cannot drop the four companion variants), verify production
+  `picket-edge` has no `testkit`, `PublicationObserver`, `plan153_peak_alloc`, or
+  `plan153_proc_cpu` symbols, and run `tools/plan153/verify_campaign.py` in strict
+  `--schema current` mode after every step and across the whole staging directory before publishing
+  `machine.txt`. The `--schema current` gate (kept separate from explicit `--schema legacy-archive`
+  used only for historical `2026-12-05` runs) parses JSON strictly, rejects `libtest`
+  zero-match/wrong-test/ignored outputs, checks full stream-to-summary equivalence (`LIVE_ROW` vs
+  `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs `OVERRIDES_REVERT_SUMMARY.cases`), enforces
+  every producer/consumer field (`window_p99_us`, per-repeat sample arrays, per-variant budgets and
+  paired companion counts, `clock_getcpuclockid`, runtime `ObjectPlan` provenance, non-`null` exact
+  live-heap verdicts and `null` sampled RSS verdicts), validates runner architecture across
+  `machine.txt` and every artifact (requiring `arm_cold_probe.json` on `aarch64` and rejecting it
+  on `x86_64`), and requires matching physical `block_dev` and positive `block_dev_host_write_bytes`
+  counters on every active write window of `compaction_ssd_x86.json` for `unifi-arm64`.
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those

@@ -62,6 +62,24 @@ use serde_json::{Map, Value, json};
 
 const MIB: u64 = 1 << 20;
 
+/// Sampled `/proc/<pid>/status` `VmRSS` deltas (1 ms polling) have unquantified endpoint error
+/// (per-thread lazy `rss_stat` batching, polling gaps, live query-cache growth, and allocator
+/// retention can both understate and overstate true activation RSS growth), so the live harness
+/// never emits a definitive `true` or `false` reserve coverage verdict.
+fn live_rss_reserve_verdict(_excess_bytes: i64, _reserve_bytes: u64) -> Option<bool> {
+    None
+}
+
+/// Descriptive observational relation between sampled live RSS excess and `reserve_bytes`.
+/// Observational only — never a definitive reserve coverage verdict.
+fn live_rss_observed_relation(excess_bytes: i64, reserve_bytes: u64) -> &'static str {
+    if excess_bytes > reserve_bytes as i64 {
+        "observed_above_reserve"
+    } else {
+        "observed_within_reserve"
+    }
+}
+
 fn edge_bin() -> String {
     std::env::var("PLAN153_EDGE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_picket-edge").to_owned())
 }
@@ -1644,6 +1662,7 @@ async fn live_window() {
                 plan_peak_above_start,
                 excess_rss_vs_act_plan,
                 reserve_covers_act,
+                rss_obs_relation,
                 planned_batches_val,
             ) = if let Some(pl) = plan_opt {
                 let (md, mp, pas, _, sc, hj) = plan_summary_json(pl);
@@ -1659,11 +1678,12 @@ async fn live_window() {
                     Some(mp),
                     Some(pas),
                     Some(ex),
-                    Some(ex <= pl.reserve as i64),
+                    live_rss_reserve_verdict(ex, pl.reserve),
+                    Some(live_rss_observed_relation(ex, pl.reserve)),
                     Some(planned_batches_json(pl)),
                 )
             } else {
-                (None, None, None, None, None, None, None, None, None, None, None, None)
+                (None, None, None, None, None, None, None, None, None, None, None, None, None)
             };
 
             let row = json!({
@@ -1692,6 +1712,9 @@ async fn live_window() {
                 "delta_rss_kib": peak_rss_kib.saturating_sub(activation_start_rss_kib),
                 "delta_rss_bytes": delta_rss_bytes,
                 "excess_rss_vs_activation_plan_peak_bytes": excess_rss_vs_act_plan,
+                "rss_measurement_kind": "proc_status_1ms_sampled_observed",
+                "rss_observed_relation_to_reserve": rss_obs_relation,
+                "rss_verdict_note": "unbounded_proc_rss_endpoint_error_no_definitive_verdict",
                 "reserve_covers_activation_rss_excess": reserve_covers_act,
                 "update_ms": elapsed.as_secs_f64() * 1000.0,
                 "window_cpu_ms": edge_cpu_ticks as f64 / hz * 1000.0,
@@ -2943,4 +2966,16 @@ async fn regression_live_child_process_cpu_clock_and_ssd_scratch_isolation() {
     };
     assert!(!created_ssd.exists(), "ssd tempdir must be removed on drop");
     assert_eq!(std::fs::read(&keep_file).unwrap(), b"keep-me");
+}
+
+#[test]
+fn live_rss_sampling_emits_no_definitive_reserve_verdict() {
+    // 1 ms `/proc/<pid>/status` polling can both understate brief peaks and overstate activation
+    // growth, so neither within-reserve nor above-reserve observations emit `Some(true)`/`Some(false)`.
+    assert_eq!(live_rss_reserve_verdict(-500, 100), None);
+    assert_eq!(live_rss_reserve_verdict(100, 100), None);
+    assert_eq!(live_rss_reserve_verdict(101, 100), None);
+    assert_eq!(live_rss_observed_relation(-500, 100), "observed_within_reserve");
+    assert_eq!(live_rss_observed_relation(100, 100), "observed_within_reserve");
+    assert_eq!(live_rss_observed_relation(101, 100), "observed_above_reserve");
 }
