@@ -1002,6 +1002,72 @@ async fn a_file_save_is_the_file_as_it_is() {
     wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
 }
 
+/// #136: a save or an append that waits for its feed's save lock while the feed is deleted, or
+/// deleted and created again with its id, publishes nothing: `404` for a feed that is gone,
+/// `409` for the new one, which keeps no file; no `manual_files` row is left for the deleted id
+/// and the refused file's blob is never registered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
+    let c = core_with(None, None).await;
+    let text = "late.example\n";
+    let b3 = blake3::hash(text.as_bytes()).to_hex().to_string();
+    for (append, again) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("append {append}, created again {again}");
+        let feed = json!({"id": "g", "name": "G", "provider": "manual", "format": "plain"});
+        create_feed(&c, feed.clone()).await;
+        let lock = c.state.feeds.save_lock("g");
+        let held = lock.lock().await;
+        let write = async {
+            if append {
+                ui(&c, Method::POST, "/feeds/g/file/lines")
+                    .json(&json!({"lines": ["late.example"]}))
+                    .send()
+                    .await
+                    .unwrap()
+            } else {
+                put_file(&c, "g", text, None).await
+            }
+        };
+        let race = async {
+            // The write was accepted and its body read: it waits for the lock (the map's
+            // reference, this test's and the write's).
+            let l = &lock;
+            wait_until("the write to wait for the save lock", || async move {
+                Arc::strong_count(l) == 3
+            })
+            .await;
+            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
+            if again {
+                create_feed(&c, feed.clone()).await;
+            }
+            drop(held);
+        };
+        let (r, ()) = tokio::join!(write, race);
+        let st = r.status();
+        let body = r.text().await.unwrap();
+        let want = if again { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND };
+        assert_eq!(st, want, "{case}: {body}");
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", "g").await,
+            0,
+            "{case}"
+        );
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &b3).await,
+            0,
+            "{case}: the refused file is never registered"
+        );
+        wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
+        if again {
+            let r = ui(&c, Method::GET, "/feeds/g/file").send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{case}: the new feed has no file");
+            let r = ui(&c, Method::DELETE, "/feeds/g").json(&json!({})).send().await.unwrap();
+            assert!(r.status().is_success(), "{case}: {}", r.text().await.unwrap());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_feed_saves_appends_and_limits() {
     let c = core_with(None, Some(json!({"feeds": {"max_download_mib": 1}}))).await;

@@ -1351,10 +1351,20 @@ pub async fn import(
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),
                     e => SaveError::Other(anyhow::anyhow!("{e}")),
                 })?;
+            // The feed just created, with no file yet: its publication is refused if it was
+            // deleted (and created again) or saved meanwhile (`manual::still_current`).
+            let i2 = id.clone();
+            let base = manual::Base {
+                source_gen: state
+                    .db
+                    .read(move |c| Ok::<_, anyhow::Error>(super::store::source_gen(c, &i2)?))
+                    .await?,
+                blob: None,
+            };
             state.feeds.reload(state).await;
             let lock = state.feeds.save_lock(&id);
             let _g = lock.lock().await;
-            let r = manual::store_and_check(state, &id, made.file, None, actor).await?;
+            let r = manual::store_and_check(state, &id, made.file, None, base, actor).await?;
             Ok(Imported {
                 feed: id,
                 created: true,
@@ -1390,7 +1400,9 @@ pub async fn import(
             }
             let lock = state.feeds.save_lock(&feed);
             let _g = lock.lock().await;
-            let current = manual::file_info(state, &feed).await?;
+            let (current, base) = manual::read_current(state, &feed).await?;
+            // Published only into the feed the import was checked against.
+            let base = manual::Base { source_gen, ..base };
             match (&current, &base_version) {
                 (None, None) => {}
                 (Some(c), Some(b)) if &c.version == b => {}
@@ -1446,7 +1458,7 @@ pub async fn import(
                 .await
                 .map_err(|e| anyhow::anyhow!("the merge failed: {e}"))??
             };
-            let r = manual::store_and_check(state, &feed, file, current, actor).await?;
+            let r = manual::store_and_check(state, &feed, file, current, base, actor).await?;
             Ok(Imported {
                 feed,
                 created: false,
@@ -1480,14 +1492,14 @@ enum Refused {
     BytesFull,
 }
 
-/// A merge into a provider feed (feeds.md §4): it waits for the feed's run in progress, then, in
-/// one transaction, checks that the feed is still the one the import was checked against (no
-/// deletion, re-creation or source edit: its source generation; the same format,
-/// `format_options` and MISP list type) and that the import fits the waiting imports' bounds
-/// (README §2 Bounded: [`MAX_WAITING_IMPORTS_PER_FEED`], [`MAX_WAITING_IMPORT_CAPS`]; else `503`,
-/// nothing stored), stores its file as a blob and records it as a pending import
-/// (`feed_imports`) — so an accepted import survives a full heavy lane and a restart — and queues
-/// its run. Its run deletes the record when stored; deleting the feed deletes it too.
+/// A merge into a provider feed (feeds.md §4): it compresses the import's file, waits for the
+/// feed's run in progress, then, in one transaction, checks that the feed is still the one the
+/// import was checked against (no deletion, re-creation or source edit: its source generation;
+/// the same format, `format_options` and MISP list type) and that the import fits the waiting
+/// imports' bounds (README §2 Bounded: [`MAX_WAITING_IMPORTS_PER_FEED`],
+/// [`MAX_WAITING_IMPORT_CAPS`]; else `503`, nothing stored), stores its file as a blob and
+/// records it as a pending import (`feed_imports`) — so an accepted import survives a full heavy
+/// lane and a restart — and queues its run. Its run deletes the record when stored; deleting the feed deletes it too.
 async fn merge_provider(
     state: &SharedState,
     def: &FeedDef,
@@ -1495,6 +1507,9 @@ async fn merge_provider(
     binding: super::store::ImportBinding,
     made: Made,
 ) -> Result<Imported, SaveError> {
+    // The file's gzip form first, on a blocking thread, holding neither the feed nor the core
+    // database writer: the transaction below only renames it into the blob store.
+    let mut file = made.file.compressed().await.map_err(anyhow::Error::from)?;
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
     loop {
         if state.feeds.acquire_for_import(&def.id) {
@@ -1510,7 +1525,6 @@ async fn merge_provider(
         state: Some(state.clone()),
         feed: def.id.clone(),
     };
-    let mut file = made.file;
     let data_dir = state.data_dir.clone();
     let feed = def.id.clone();
     let b2 = binding.clone();

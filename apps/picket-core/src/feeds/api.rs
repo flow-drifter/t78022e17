@@ -978,7 +978,9 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         E::Invalid(m) => ApiError::unprocessable(m),
         E::Issues(issues) => ApiError::from(crate::error::CoreError::Validation(issues)),
         E::Syntax(m) => ApiError::bad_request(m),
-        e @ E::Conflict { .. } => ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string()),
+        e @ (E::Conflict { .. } | E::Replaced) => {
+            ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string())
+        }
         e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
         e @ E::Encoding(_) => ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

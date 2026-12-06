@@ -11,6 +11,12 @@
 //! - The `base_version` query parameter must be the file's current `version`, and is left out
 //!   only while the feed has no file (the first save); any other is `409`. Saves to one feed run
 //!   one at a time.
+//! - **The transaction that publishes a new file checks it is still due** ([`still_current`]):
+//!   the feed is still the manual feed the request was accepted for (its source generation: a
+//!   feed deleted and created again with its id is another one, `409`; a deleted one is `404`)
+//!   and its file still the one the write read (`409`). A refused file is neither stored nor
+//!   registered, so a deletion or re-creation during a save leaves no `manual_files` row or blob
+//!   reference behind and never gives the new feed the old one's file.
 //! - A save identical to the feed's file makes no run. Otherwise the blob is stored and
 //!   `manual_files` replaced in one transaction (whatever the run's outcome later), then the
 //!   feed's run starts at once with `version` = the file's version and `updated_at` = the save
@@ -63,6 +69,10 @@ pub enum SaveError {
     /// `base_version` isn't the file's current version.
     #[error("the file changed since it was read (version {current}); reload it and save again")]
     Conflict { current: String },
+    /// The feed was deleted and created again with its id while the write was in progress
+    /// (`409`).
+    #[error("the feed was deleted and created again while the file was saved; reload it and save again")]
+    Replaced,
     #[error("the file would be larger than the download size cap ({0} bytes)")]
     TooLarge(u64),
     #[error("Content-Encoding {0:?} isn't supported (gzip or none)")]
@@ -99,31 +109,69 @@ pub struct FileInfo {
     pub blake3: String,
 }
 
+/// What a write of a manual feed's file was checked against, checked again in the transaction
+/// that publishes the new file ([`still_current`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Base {
+    /// The feed's source generation when the request was accepted: a feed deleted and created
+    /// again with its id has another (`feeds::store::new_source_gen`).
+    pub(crate) source_gen: Option<i64>,
+    /// Its `manual_files` blob when the write read the file under the save lock: none before
+    /// the first save. A row whose text is missing counts too ([`file_info`] reports no file).
+    pub(crate) blob: Option<String>,
+}
+
 /// The feed's current file, if it has one.
 pub async fn file_info(state: &SharedState, feed: &str) -> anyhow::Result<Option<FileInfo>> {
+    Ok(read_current(state, feed).await?.0)
+}
+
+/// The feed's current file ([`file_info`]) and, read with it, what a write of it is checked
+/// against.
+pub(crate) async fn read_current(
+    state: &SharedState,
+    feed: &str,
+) -> anyhow::Result<(Option<FileInfo>, Base)> {
     let f = feed.to_string();
-    let row = state
+    let (row, source_gen) = state
         .db
         .read(move |c| {
+            let source_gen = super::store::source_gen(c, &f)?;
             let Some((b, v, at)) = super::store::manual_file(c, &f)? else {
-                return Ok(None);
+                return Ok((None, source_gen));
             };
             let size = crate::blobs::info(c, &b)?.map(|(_, size, _)| size);
-            Ok::<_, anyhow::Error>(size.map(|size| (b, v, at, size)))
+            Ok::<_, anyhow::Error>((Some((b, v, at, size)), source_gen))
         })
         .await?;
     let Some((b, v, at, size)) = row else {
-        return Ok(None);
+        return Ok((
+            None,
+            Base {
+                source_gen,
+                blob: None,
+            },
+        ));
+    };
+    let base = Base {
+        source_gen,
+        blob: Some(b.clone()),
+    };
+    let Some(size) = size else {
+        return Ok((None, base));
     };
     if !crate::blobs::try_has_text(&state.data_dir, &b)? {
-        return Ok(None);
+        return Ok((None, base));
     }
-    Ok(Some(FileInfo {
-        version: v,
-        saved_at: at,
-        size,
-        blake3: b,
-    }))
+    Ok((
+        Some(FileInfo {
+            version: v,
+            saved_at: at,
+            size,
+            blake3: b,
+        }),
+        base,
+    ))
 }
 
 pub(crate) async fn check_manual(
@@ -434,8 +482,9 @@ pub async fn save(
 ) -> Result<SaveResult, SaveError> {
     check_manual(state, feed).await?;
     // A stale or missing base_version is refused before the body is read; it is checked again
-    // under the feed's lock, where it counts.
-    check_base(file_info(state, feed).await?.as_ref(), base_version.as_deref())?;
+    // under the feed's lock, and the publishing transaction checks the file is still that one.
+    let (current, accepted) = read_current(state, feed).await?;
+    check_base(current.as_ref(), base_version.as_deref())?;
     let (max, _) = caps(state);
     let body_max = file_body_cap(max);
     let gzip = gzip_of(encoding)?;
@@ -456,9 +505,13 @@ pub async fn save(
     })
     .await
     .map_err(|e| anyhow::anyhow!("the save failed: {e}"))??;
-    let current = file_info(state, feed).await?;
+    let (current, base) = read_current(state, feed).await?;
     check_base(current.as_ref(), base_version.as_deref())?;
-    store_and_check(state, feed, file, current, actor).await
+    let base = Base {
+        source_gen: accepted.source_gen,
+        ..base
+    };
+    store_and_check(state, feed, file, current, base, actor).await
 }
 
 /// A save's `base_version` against the feed's file: the file's version, or none while it has
@@ -493,12 +546,18 @@ pub async fn append(
     }
     let (max, body_max) = caps(state);
     let gzip = gzip_of(encoding)?;
+    // The feed the lines are for: one deleted and created again meanwhile doesn't get them.
+    let (_, accepted) = read_current(state, feed).await?;
     let mut upload = admit(state, body_max)?;
     // The whole body first, outside the feed's lock (README §2 Bounded).
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
     let _g = lock.lock().await;
-    let current = file_info(state, feed).await?;
+    let (current, base) = read_current(state, feed).await?;
+    let base = Base {
+        source_gen: accepted.source_gen,
+        ..base
+    };
     let staging = state.data_dir.join("staging");
     let f = feed.to_string();
     let cur = current.clone();
@@ -556,7 +615,7 @@ pub async fn append(
             version: current.map(|c| c.version).unwrap_or_default(),
             changed: false,
         }),
-        Some(file) => store_and_check(state, feed, file, current, actor).await,
+        Some(file) => store_and_check(state, feed, file, current, base, actor).await,
     }
 }
 
@@ -586,12 +645,57 @@ fn after(prev: Option<Timestamp>, now: Timestamp) -> Timestamp {
     }
 }
 
-/// Stores a new file (unless identical), replaces `manual_files`, and starts its run.
+/// Whether a write checked against `base` may still publish `feed`'s new file, inside the
+/// transaction that publishes it, before anything is stored: the feed exists (else `404`), is
+/// still the manual feed of the source generation the request was accepted for (no deletion
+/// and re-creation with its id, no purge of a deleted one waiting; else [`SaveError::Replaced`]),
+/// and its `manual_files` row still names the blob the write read (else `409` with the current
+/// version).
+pub(crate) fn still_current(
+    tx: &rusqlite::Transaction<'_>,
+    feed: &str,
+    base: &Base,
+) -> rusqlite::Result<Result<(), SaveError>> {
+    use rusqlite::OptionalExtension;
+    let manual: Option<bool> = tx
+        .query_row(
+            "SELECT provider_id IS NULL FROM feeds WHERE id = ?1",
+            [feed],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match manual {
+        None => return Ok(Err(SaveError::NotFound(feed.to_string()))),
+        Some(false) => return Ok(Err(SaveError::Replaced)),
+        Some(true) => {}
+    }
+    if !super::store::source_current(tx, feed, base.source_gen)? {
+        return Ok(Err(SaveError::Replaced));
+    }
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT blob, version FROM manual_files WHERE feed_id = ?1",
+            [feed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if row.as_ref().map(|(b, _)| b) != base.blob.as_ref() {
+        return Ok(Err(SaveError::Conflict {
+            current: row.map(|(_, v)| v).unwrap_or_default(),
+        }));
+    }
+    Ok(Ok(()))
+}
+
+/// Stores a new file (unless identical), replaces `manual_files`, and starts its run, unless
+/// the publishing transaction finds the write's `base` no longer current ([`still_current`]):
+/// then nothing is stored, and the staged file goes.
 pub(crate) async fn store_and_check(
     state: &SharedState,
     feed: &str,
     file: StagedFile,
     current: Option<FileInfo>,
+    base: Base,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
     if let Some(c) = &current
@@ -615,6 +719,9 @@ pub(crate) async fn store_and_check(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            if let Err(e) = still_current(&tx, &f, &base)? {
+                return Ok(Err(e));
+            }
             crate::blobs::store_staged(&data_dir, &mut file)?;
             crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size)?;
             let at = next_saved_at(&tx, &f)?;
@@ -632,15 +739,81 @@ pub(crate) async fn store_and_check(
                 &serde_json::json!({"op": "update", "file": "saved", "version": v, "size": size}),
             )?;
             tx.commit()?;
-            Ok::<_, anyhow::Error>(at)
+            Ok::<_, anyhow::Error>(Ok(at))
         })
-        .await?;
+        .await??;
     state.feeds.trigger_manual(state, feed);
     Ok(SaveResult {
         version,
         saved_at: Some(saved_at),
         changed: true,
     })
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::{Base, SaveError, still_current};
+
+    /// #136: the transaction that publishes a manual feed's file checks the feed is still the
+    /// manual feed of the generation the write was accepted for, and its file the one it read.
+    #[test]
+    fn a_file_is_published_only_into_the_feed_and_file_it_was_checked_against() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        crate::config::system::ensure(&tx, d.path()).unwrap();
+        let feed = "canaries";
+        crate::feeds::store::new_source_gen(&tx, feed).unwrap();
+        let read = |tx: &rusqlite::Transaction<'_>| Base {
+            source_gen: crate::feeds::store::source_gen(tx, feed).unwrap(),
+            blob: crate::feeds::store::manual_file(tx, feed)
+                .unwrap()
+                .map(|(b, _, _)| b),
+        };
+        let check = |tx: &rusqlite::Transaction<'_>, base: &Base| still_current(tx, feed, base).unwrap();
+        let base = read(&tx);
+        assert!(base.source_gen.is_some() && base.blob.is_some());
+        assert!(matches!(check(&tx, &base), Ok(())));
+
+        // Another file meanwhile: 409 naming its version; a first save finds one too.
+        let version = crate::config::store::write_manual_file(&tx, d.path(), feed, b"x.example\n").unwrap();
+        match check(&tx, &base) {
+            Err(SaveError::Conflict { current }) => assert_eq!(current, version),
+            other => panic!("{other:?}"),
+        }
+        let first = Base {
+            blob: None,
+            ..read(&tx)
+        };
+        assert!(matches!(check(&tx, &first), Err(SaveError::Conflict { .. })));
+
+        // Deleted and created again with its id: another source generation.
+        let base = read(&tx);
+        crate::feeds::store::new_source_gen(&tx, feed).unwrap();
+        assert!(matches!(check(&tx, &base), Err(SaveError::Replaced)));
+
+        // A purge of a deleted feed with its id waits.
+        let base = read(&tx);
+        crate::feeds::purge::schedule_in(&tx, feed).unwrap();
+        assert!(matches!(check(&tx, &base), Err(SaveError::Replaced)));
+        tx.execute("DELETE FROM feed_purges WHERE feed_id = ?1", [feed])
+            .unwrap();
+        assert!(matches!(check(&tx, &base), Ok(())));
+
+        // A provider feed with the id is never given a manual file.
+        tx.execute(
+            "UPDATE feeds SET provider_id = 'p', file = 'f' WHERE id = ?1",
+            [feed],
+        )
+        .unwrap();
+        assert!(matches!(check(&tx, &base), Err(SaveError::Replaced)));
+
+        // Deleted: 404.
+        tx.execute("DELETE FROM feeds WHERE id = ?1", [feed]).unwrap();
+        assert!(matches!(check(&tx, &base), Err(SaveError::NotFound(f)) if f == feed));
+    }
 }
 
 #[cfg(test)]

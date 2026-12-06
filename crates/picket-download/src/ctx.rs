@@ -507,7 +507,7 @@ impl StagedFile {
 
     /// Writes the gzip form of a staged file next to it (blocking): what the blob store keeps
     /// of a feed's file. Done before the writer takes the file, so [`Self::publish`] only
-    /// renames. Nothing for a stored blob.
+    /// renames (it refuses a staged file without it). Nothing for a stored blob.
     pub fn compress(&mut self) -> std::io::Result<()> {
         if self.gz.is_some() {
             return Ok(());
@@ -534,14 +534,18 @@ impl StagedFile {
 
     /// Give the host the compressed file to publish. Both staging files remain
     /// owned here until the host has finished with them.
+    ///
+    /// A staged file must be compressed first ([`Self::compressed`]): the host publishes inside
+    /// its database writer, which never compresses, so one that wasn't is refused (nothing is
+    /// placed; dropping it removes it).
     pub fn publish(&mut self, place: impl FnOnce(&str, &Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
         if !self.is_staged() {
             return Ok(());
         }
-        self.compress()?;
-        if let Some(gz) = &self.gz {
-            place(&self.blake3, &gz.path)?;
-        }
+        let Some(gz) = &self.gz else {
+            anyhow::bail!("a staged file is published only once compressed");
+        };
+        place(&self.blake3, &gz.path)?;
         self.gz.take();
         if let Some(path) = self.take_temp_path() {
             std::fs::remove_file(path)?;
