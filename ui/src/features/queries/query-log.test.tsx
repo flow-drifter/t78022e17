@@ -1184,7 +1184,8 @@ describe("live and paused", () => {
     }
   });
 
-  it("clears a failed focus refresh when reconnect returns identical cached pages", async () => {
+  it("clears a failed focus refresh when reconnect returns identical cached pages", async ({ onTestFinished }) => {
+    onTestFinished(() => focusManager.setFocused(undefined));
     const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
     const row = (id: string, age: number) => ({
       ...template, id, qname: `${id}.example`, ts: new Date(Date.now() - age).toISOString(),
