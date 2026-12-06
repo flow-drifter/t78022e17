@@ -1136,32 +1136,98 @@ where
     Ok(collector.truncated)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ipv6Support {
+    /// Kernel registered `AF_INET6` sockets, so `PF_INET6` rtnetlink (`inet6_dump_ifaddr`) is
+    /// registered too: `RTM_GETADDR(AF_INET6)` must return only `AF_INET6` records.
+    Supported,
+    /// Kernel explicitly lacks `AF_INET6` (`EAFNOSUPPORT`/`EPROTONOSUPPORT`, e.g.
+    /// `ipv6.disable=1` or `CONFIG_IPV6=n`): skip `RTM_GETADDR(AF_INET6)` so Linux does not
+    /// dispatch it through `PF_UNSPEC` `rtnl_dump_all` (which would also dump non-IP families).
+    Unsupported,
+    /// Capability check was blocked or transient (`EPERM`/`EACCES`/`EMFILE`/etc.): still query
+    /// `RTM_GETADDR(AF_INET6)`, and accept Linux's `PF_UNSPEC` `rtnl_dump_all` IPv4-only fallback
+    /// only when every returned record is strictly valid `AF_INET` (zero `AF_INET6` mixed in)
+    /// and the dump completes cleanly to `NLMSG_DONE(0)`.
+    Unknown,
+}
+
+fn classify_ipv6_probe<T>(res: Result<T, rustix::io::Errno>) -> Ipv6Support {
+    match res {
+        Ok(_) => Ipv6Support::Supported,
+        Err(rustix::io::Errno::AFNOSUPPORT | rustix::io::Errno::PROTONOSUPPORT) => Ipv6Support::Unsupported,
+        Err(_) => Ipv6Support::Unknown,
+    }
+}
+
+fn probe_ipv6_support() -> Ipv6Support {
+    classify_ipv6_probe(rustix::net::socket_with(
+        rustix::net::AddressFamily::INET6,
+        rustix::net::SocketType::DGRAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    ))
+}
+
 async fn collect_address_family<S, U>(
     stream: S,
     unsolicited: &mut U,
     what: &str,
     expected_family: AddressFamily,
     expected_req: &NetlinkMessage<RouteNetlinkMessage>,
+    allow_v4_fallback: bool,
     collector: &mut AddrCollector<'_>,
 ) -> anyhow::Result<DumpOutcome>
 where
     S: Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
     U: Stream<Item = (NetlinkMessage<RouteNetlinkMessage>, SocketAddr)> + Unpin,
 {
-    collect_dump(
+    let mut saw_requested_family = false;
+    let mut saw_v4_fallback = false;
+    let outcome = collect_dump(
         stream,
         unsolicited,
         what,
         Some(expected_req),
         |inner| match inner {
-            RouteNetlinkMessage::NewAddress(a) => collector.record(&a, expected_family),
+            RouteNetlinkMessage::NewAddress(a) => {
+                if allow_v4_fallback
+                    && expected_family == AddressFamily::Inet6
+                    && a.header.family == AddressFamily::Inet
+                {
+                    if saw_requested_family {
+                        anyhow::bail!("{what} dump mixed AF_INET fallback and AF_INET6 records");
+                    }
+                    // Linux without a PF_INET6 handler dispatches `AF_INET6 RTM_GETADDR`
+                    // through `PF_UNSPEC` `rtnl_dump_all`, returning ordinary IPv4 records.
+                    // Validate each record strictly as `AF_INET` without re-inserting it (the
+                    // `AF_INET` dump already collected IPv4).
+                    parse_address_for_family(&a, AddressFamily::Inet)?;
+                    saw_v4_fallback = true;
+                    Ok(())
+                } else {
+                    if saw_v4_fallback {
+                        anyhow::bail!(
+                            "{what} dump mixed AF_INET fallback and {:?} records",
+                            a.header.family
+                        );
+                    }
+                    collector.record(&a, expected_family)?;
+                    saw_requested_family = true;
+                    Ok(())
+                }
+            }
             other => anyhow::bail!("{what} dump returned unexpected message: {other:?}"),
         },
     )
-    .await
+    .await?;
+    Ok(match outcome {
+        DumpOutcome::Completed if saw_v4_fallback => DumpOutcome::UnsupportedFamily,
+        other => other,
+    })
 }
 
-async fn dump_on_socket<S>(socket: S) -> anyhow::Result<Dump>
+async fn dump_on_socket_with_ipv6<S>(socket: S, ipv6: Ipv6Support) -> anyhow::Result<Dump>
 where
     S: AsyncSocket + Send + 'static,
 {
@@ -1201,21 +1267,44 @@ where
             truncated: false,
         };
         let mut supported_families = 0usize;
-        for (family, what) in [
-            (AddressFamily::Inet, "IPv4 address"),
-            (AddressFamily::Inet6, "IPv6 address"),
-        ] {
-            let req = address_dump_request(family);
-            let addrs = handle.request(req.clone(), kernel)?;
+        let v4_req = address_dump_request(AddressFamily::Inet);
+        let v4_addrs = handle.request(v4_req.clone(), kernel)?;
+        if matches!(
+            collect_address_family(
+                v4_addrs,
+                &mut unsolicited,
+                "IPv4 address",
+                AddressFamily::Inet,
+                &v4_req,
+                false,
+                &mut collector,
+            )
+            .await?,
+            DumpOutcome::Completed
+        ) {
+            supported_families += 1;
+        }
+        if ipv6 != Ipv6Support::Unsupported {
+            let v6_req = address_dump_request(AddressFamily::Inet6);
+            let v6_addrs = handle.request(v6_req.clone(), kernel)?;
             if matches!(
-                collect_address_family(addrs, &mut unsolicited, what, family, &req, &mut collector).await?,
+                collect_address_family(
+                    v6_addrs,
+                    &mut unsolicited,
+                    "IPv6 address",
+                    AddressFamily::Inet6,
+                    &v6_req,
+                    ipv6 == Ipv6Support::Unknown,
+                    &mut collector,
+                )
+                .await?,
                 DumpOutcome::Completed
             ) {
                 supported_families += 1;
             }
         }
         if supported_families == 0 {
-            anyhow::bail!("kernel rejected both IPv4 and IPv6 address dumps as unsupported");
+            anyhow::bail!("kernel rejected all attempted IP address dumps as unsupported");
         }
         collector.truncated
     };
@@ -1227,9 +1316,18 @@ where
     })
 }
 
+#[cfg(test)]
+async fn dump_on_socket<S>(socket: S) -> anyhow::Result<Dump>
+where
+    S: AsyncSocket + Send + 'static,
+{
+    dump_on_socket_with_ipv6(socket, Ipv6Support::Supported).await
+}
+
 async fn dump_kernel() -> anyhow::Result<Dump> {
     let socket = StrictSocket::new(NETLINK_ROUTE)?;
-    tokio::time::timeout(DUMP_TIMEOUT, dump_on_socket(socket))
+    let ipv6 = probe_ipv6_support();
+    tokio::time::timeout(DUMP_TIMEOUT, dump_on_socket_with_ipv6(socket, ipv6))
         .await
         .map_err(|_| anyhow::anyhow!("interface dump timed out"))?
 }
@@ -1924,6 +2022,7 @@ mod tests {
             "IPv4 address",
             AddressFamily::Inet,
             &v4_req,
+            false,
             &mut collector,
         )
         .await?;
@@ -1966,6 +2065,7 @@ mod tests {
             "IPv4 address",
             AddressFamily::Inet,
             &v4_req,
+            false,
             &mut collector,
         )
         .await?;
@@ -1976,6 +2076,7 @@ mod tests {
             "IPv6 address",
             AddressFamily::Inet6,
             &v6_req,
+            false,
             &mut collector,
         )
         .await?;
@@ -2312,6 +2413,25 @@ mod tests {
                         Box::new(links) as ExchangeFn,
                         Box::new(v4) as ExchangeFn,
                         Box::new(v6) as ExchangeFn,
+                    ]),
+                    ready_recvs: std::collections::VecDeque::new(),
+                    recv_waker: None,
+                }),
+                probe: probe.clone(),
+            };
+            (BoundedSocket::with_limit(sock, MAX_DATAGRAM_BYTES), probe)
+        }
+
+        fn scripted_v4_only_with_probe(
+            links: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+            v4: impl FnOnce(u32) -> Vec<FakeRecv> + Send + 'static,
+        ) -> (BoundedSocket<Self>, FakeSocketProbe) {
+            let probe = FakeSocketProbe::default();
+            let sock = Self {
+                state: std::sync::Mutex::new(FakeSocketState {
+                    exchanges: std::collections::VecDeque::from([
+                        Box::new(links) as ExchangeFn,
+                        Box::new(v4) as ExchangeFn,
                     ]),
                     ready_recvs: std::collections::VecDeque::new(),
                     recv_waker: None,
@@ -3477,6 +3597,304 @@ mod tests {
         assert_eq!(over.addrs.len(), MAX_ENTRIES);
         assert_eq!(over.table.addrs.len(), MAX_ENTRIES);
         assert!(over.truncated);
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_hosts_handle_disabled_ipv6_and_pf_unspec_fallback_without_weakening_validation() {
+        use rtnetlink::packet_core::NLM_F_MULTIPART;
+
+        // 1. Deterministic classification of the AF_INET6 capability probe.
+        assert_eq!(classify_ipv6_probe(Ok(())), Ipv6Support::Supported);
+        assert_eq!(
+            classify_ipv6_probe::<()>(Err(rustix::io::Errno::AFNOSUPPORT)),
+            Ipv6Support::Unsupported
+        );
+        assert_eq!(
+            classify_ipv6_probe::<()>(Err(rustix::io::Errno::PROTONOSUPPORT)),
+            Ipv6Support::Unsupported
+        );
+        for err in [
+            rustix::io::Errno::PERM,
+            rustix::io::Errno::ACCESS,
+            rustix::io::Errno::MFILE,
+        ] {
+            assert_eq!(classify_ipv6_probe::<()>(Err(err)), Ipv6Support::Unknown);
+        }
+
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let ppp_local: IpAddr = "10.0.0.1".parse().unwrap();
+        let ppp_peer: IpAddr = "10.0.0.2".parse().unwrap();
+        let lan6: IpAddr = "fd00::1".parse().unwrap();
+
+        let clean_links = |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(link_nlmsg(4, "ppp0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let v4_and_ptp = move |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(
+                    addr_nlmsg(
+                        4,
+                        32,
+                        vec![
+                            AddressAttribute::Address(ppp_peer),
+                            AddressAttribute::Local(ppp_local),
+                        ],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+
+        // 2. Normal Linux host with `ipv6.disable=1` / `CONFIG_IPV6=n` (`Ipv6Support::Unsupported`):
+        // sends ONLY GetLink + GetAddress(AF_INET), never triggering `PF_UNSPEC` `rtnl_dump_all`.
+        let (sock, probe) = FakeNetlinkSocket::scripted_v4_only_with_probe(clean_links, v4_and_ptp);
+        let dump = dump_on_socket_with_ipv6(sock, Ipv6Support::Unsupported)
+            .await
+            .expect("IPv4-only host with disabled IPv6 succeeds");
+        {
+            let sent = probe.sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "must skip AF_INET6 dump when IPv6 is unsupported");
+            assert!(matches!(sent[0], RouteNetlinkMessage::GetLink(_)));
+            assert!(matches!(
+                &sent[1],
+                RouteNetlinkMessage::GetAddress(a) if a.header.family == AddressFamily::Inet
+            ));
+        }
+        assert!(!dump.truncated);
+        assert_eq!(dump.addrs.len(), 2);
+        let ifs = Interfaces::new();
+        ifs.apply_refresh(dump);
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(lan4).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(ppp_local).as_deref(), Some("ppp0"));
+        assert_eq!(ifs.interface_of(ppp_peer), None);
+        assert_eq!(ifs.interface_for_client(ppp_peer).as_deref(), Some("ppp0"));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+
+        // If AF_INET also returns unsupported when IPv6 is skipped, must fail closed.
+        let afnosupp = -rustix::io::Errno::AFNOSUPPORT.raw_os_error();
+        let (sock, _) = FakeNetlinkSocket::scripted_v4_only_with_probe(clean_links, move |seq| {
+            vec![FakeRecv::Datagram(encode_nlmsg(
+                kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet, true, &[]),
+                seq,
+            ))]
+        });
+        assert!(
+            dump_on_socket_with_ipv6(sock, Ipv6Support::Unsupported)
+                .await
+                .is_err(),
+            "must fail when IPv6 is skipped and IPv4 is also unsupported"
+        );
+
+        // 3. Realistic Linux v6.12 `PF_UNSPEC` `rtnl_dump_all` fallback when IPv6 capability probe
+        // was blocked (`Ipv6Support::Unknown`): AF_INET6 RTM_GETADDR returns ordinary IPv4 + PtP
+        // records + clean NLMSG_DONE(0). Preserves the successful IPv4 inventory without duplicating
+        // entries or marking restricted listeners unavailable.
+        let (sock, probe) = FakeNetlinkSocket::scripted_with_probe(clean_links, v4_and_ptp, v4_and_ptp);
+        let dump = dump_on_socket_with_ipv6(sock, Ipv6Support::Unknown)
+            .await
+            .expect("PF_UNSPEC rtnl_dump_all IPv4 fallback succeeds cleanly");
+        {
+            let sent = probe.sent.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            assert!(matches!(
+                &sent[2],
+                RouteNetlinkMessage::GetAddress(a) if a.header.family == AddressFamily::Inet6
+            ));
+        }
+        assert!(!dump.truncated);
+        assert_eq!(
+            dump.addrs.len(),
+            2,
+            "fallback IPv4 records must not double-count inventory"
+        );
+        assert_eq!(dump.table.addrs.len(), 2);
+        let ifs_fallback = Interfaces::new();
+        ifs_fallback.apply_refresh(dump);
+        assert!(ifs_fallback.available());
+        assert_eq!(ifs_fallback.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs_fallback.interface_of(lan4).as_deref(), Some("br0"));
+        assert_eq!(ifs_fallback.interface_of(ppp_local).as_deref(), Some("ppp0"));
+        assert_eq!(ifs_fallback.interface_of(ppp_peer), None);
+        assert_eq!(
+            ifs_fallback.interface_for_client(ppp_peer).as_deref(),
+            Some("ppp0")
+        );
+        assert!(ifs_fallback.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+
+        // Ordinary dual-stack under `Ipv6Support::Unknown` still collects both IPv4 and IPv6.
+        let dump = dump_on_socket_with_ipv6(
+            FakeNetlinkSocket::scripted(clean_links, v4_and_ptp, move |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(
+                        addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                        seq,
+                    ),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            }),
+            Ipv6Support::Unknown,
+        )
+        .await
+        .expect("dual-stack succeeds under Ipv6Support::Unknown");
+        assert_eq!(dump.table.addrs.get(&lan4), Some(&2));
+        assert_eq!(dump.table.addrs.get(&lan6), Some(&2));
+
+        // 4. Fail-closed checks on ambiguous/malformed data under `Ipv6Support::Unknown`:
+        let unknown_failures: Vec<(&str, ExchangeFn)> = vec![
+            (
+                "mixed AF_INET then AF_INET6 in AF_INET6 dump",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "mixed AF_INET6 then AF_INET in AF_INET6 dump",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_INET fallback record carrying IPv6 IFA_ADDRESS",
+                Box::new(move |seq| {
+                    let mut bad = addr_msg(2, 24, vec![AddressAttribute::Address(lan6)]);
+                    bad.header.family = AddressFamily::Inet;
+                    let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad));
+                    nl.header.flags = NLM_F_MULTIPART;
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(nl, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "malformed AF_INET fallback record with prefix_len > 32",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 33, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_UNSPEC record inside AF_INET6 fallback dump",
+                Box::new(move |seq| {
+                    let mut bad = addr_msg(2, 24, vec![AddressAttribute::Local(lan4)]);
+                    bad.header.family = AddressFamily::Unspec;
+                    let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(bad));
+                    nl.header.flags = NLM_F_MULTIPART;
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(nl, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "interrupted AF_INET fallback dump (NLM_F_DUMP_INTR)",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART | NLM_F_DUMP_INTR), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "ENOBUFS during AF_INET fallback before clean DONE",
+                Box::new(move |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        )),
+                        FakeRecv::Enobufs,
+                        FakeRecv::Datagram(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq)),
+                    ]
+                }),
+            ),
+            (
+                "EOF before DONE during AF_INET fallback",
+                Box::new(move |seq| {
+                    vec![
+                        FakeRecv::Datagram(encode_nlmsg(
+                            addr_nlmsg(2, 24, vec![AddressAttribute::Local(lan4)], NLM_F_MULTIPART),
+                            seq,
+                        )),
+                        FakeRecv::IoError(io::ErrorKind::BrokenPipe),
+                    ]
+                }),
+            ),
+        ];
+        for (label, v6_fn) in unknown_failures {
+            let (sock, _) = FakeNetlinkSocket::scripted_with_probe(clean_links, v4_and_ptp, v6_fn);
+            assert!(
+                dump_on_socket_with_ipv6(sock, Ipv6Support::Unknown)
+                    .await
+                    .is_err(),
+                "must fail closed on {label}"
+            );
+        }
+
+        // If AF_INET was unsupported and AF_INET6 only returned AF_INET fallback, fail closed.
+        assert!(
+            dump_on_socket_with_ipv6(
+                FakeNetlinkSocket::scripted(
+                    clean_links,
+                    move |seq| {
+                        vec![FakeRecv::Datagram(encode_nlmsg(
+                            kernel_addr_error_nlmsg(afnosupp, seq, AddressFamily::Inet, true, &[]),
+                            seq,
+                        ))]
+                    },
+                    v4_and_ptp,
+                ),
+                Ipv6Support::Unknown,
+            )
+            .await
+            .is_err(),
+            "must fail closed if IPv4 was unsupported and IPv6 only returned IPv4 fallback"
+        );
     }
 
     #[tokio::test]
