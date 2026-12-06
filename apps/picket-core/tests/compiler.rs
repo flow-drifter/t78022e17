@@ -438,6 +438,8 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
         ts
     };
 
+    // Creating the bundle can start its first build.
+    let t0 = pin(0);
     manual_feed(&c, "ip-age", json!({"format": "plain"})).await;
     put_entity(
         &c,
@@ -448,7 +450,6 @@ async fn ip_shard_bases_rebuild_by_age_on_the_builds_own_clock() {
     .await;
 
     // Day 0: create initial bases for v4/20 and v6 (our untouched-old shards).
-    let t0 = pin(0);
     let mut rules = String::from("20.0.0.0/24\n2001:db8::/48\n");
     save(&c, "ip-age", &rules).await;
     let _ = build(&c, "ip-age-b").await.unwrap();
