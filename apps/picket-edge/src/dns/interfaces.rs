@@ -931,7 +931,11 @@ fn is_matching_unsupported_family_error(
     let Some(tail) = err.header.strip_prefix(expected_echo) else {
         return false;
     };
-    tail.is_empty() || (outer.flags & NLM_F_ACK_TLVS != 0 && valid_ack_tlvs(tail))
+    ack_tail_valid(outer.flags, tail)
+}
+
+fn ack_tail_valid(flags: u16, tail: &[u8]) -> bool {
+    tail.is_empty() || (flags & NLM_F_ACK_TLVS != 0 && valid_ack_tlvs(tail))
 }
 
 struct LinkCollector<'a> {
@@ -1114,6 +1118,9 @@ where
                 drain_unsolicited(unsolicited, what)?;
                 if done.code != 0 {
                     anyhow::bail!("{what} dump failed on NLMSG_DONE (code {})", done.code);
+                }
+                if !ack_tail_valid(header.flags, &done.extended_ack) {
+                    anyhow::bail!("{what} dump ended with invalid extended acknowledgement attributes");
                 }
                 done_ok = true;
                 break;
@@ -2242,6 +2249,24 @@ mod tests {
             addrs: held,
             truncated: links_truncated || addrs_truncated,
         })
+    }
+
+    #[tokio::test]
+    async fn dump_completion_checks_extended_ack_framing() {
+        for (flags, tail, valid) in [
+            (0, vec![], true),
+            (NLM_F_ACK_TLVS, vec![4, 0, 1, 0], true),
+            (0, vec![4, 0, 1, 0], false),
+            (NLM_F_ACK_TLVS, vec![1], false),
+        ] {
+            let mut terminal = done_nlmsg(0, flags);
+            let NetlinkPayload::Done(done) = &mut terminal.payload else {
+                unreachable!()
+            };
+            done.extended_ack = tail;
+            let dump = collect_dump_streams(vec![terminal], vec![done_nlmsg(0, 0)]).await;
+            assert_eq!(dump.is_ok(), valid);
+        }
     }
 
     #[tokio::test]
