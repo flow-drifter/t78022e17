@@ -2,15 +2,17 @@
 //! with urlfilter "on the top lists"; rules.md §3; review round 1, R16): the real AdGuard DNS
 //! filter, EasyList, HaGeZi Pro and TIF and FireHOL level 1, fetched by
 //! `tools/urlfilter-oracle/fetch-top-lists.sh` as one snapshot into a cache directory
-//! (`PICKET_TOP_LISTS_DIR`, default `~/.cache/picket/top-lists`, whose `current` link names the
-//! snapshot; or a snapshot directory itself), never committed. The snapshot's `MANIFEST.tsv` is
-//! validated before any list file is opened, the snapshot directory is pinned once, and each list
-//! is hashed on the exact bytes passed to the parity comparison so a result names the bytes it was
-//! measured on (decision 0013). Each list is one bundle, read as an `adblock` feed (FireHOL too:
-//! this measures AdGuard parity of that reading; Picket's preset reads it as `plain`, whose
-//! indicators aren't AdGuard rules), checked on names sampled from its own rules (each key, a
-//! subdomain of it, a pattern's literal in a name), the corpus names, and answer addresses.
-//! Exclusions are urlfilter_parity.rs's.
+//! The snapshot's `MANIFEST.tsv` is validated before any list file is opened, the snapshot
+//! directory is pinned once (via a shared `snapshots/` lock and portable descriptor-relative
+//! `openat`/`statat` opens on Unix, without requiring `/proc/self/fd`, and without directory locks
+//! on non-Unix or standalone caches), and each list is hashed on the exact bytes passed to the
+//! parity comparison so a result names the bytes it was measured on (decision 0013). Cooperative
+//! publishers serialize on the `snapshots/` lock; once converged, open directory and file handles
+//! remain coherent across whole-cache renames. Each list is one bundle, read as an `adblock` feed
+//! (FireHOL too: this measures AdGuard parity of that reading; Picket's preset reads it as
+//! `plain`, whose indicators aren't AdGuard rules), checked on names sampled from its own rules
+//! (each key, a subdomain of it, a pattern's literal in a name), the corpus names, and answer
+//! addresses. Exclusions are urlfilter_parity.rs's.
 //!
 //! Runs when `PICKET_URLFILTER_ORACLE` is set and a list is present; skipped otherwise, and says so.
 //! A live run (`PICKET_PARITY_LIVE=1`, PARITY.md §8) fails instead when the oracle, the manifest or
@@ -149,20 +151,9 @@ impl SharedCacheLock {
 }
 
 #[cfg(unix)]
-fn fd_dir_path(file: &std::fs::File, expected_dev_ino: (u64, u64), allow_proc_fd: bool) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    use std::os::unix::io::AsRawFd;
-
-    if !allow_proc_fd {
-        return None;
-    }
-    let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    let meta = std::fs::metadata(&path).ok()?;
-    (meta.file_type().is_dir() && (meta.dev(), meta.ino()) == expected_dev_ino).then_some(path)
-}
-
-#[cfg(unix)]
 fn acquire_shared_lock_on_dir(lock_dir: &Path) -> Result<Option<SharedCacheLock>, String> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt;
 
     let meta = match std::fs::symlink_metadata(lock_dir) {
@@ -176,7 +167,28 @@ fn acquire_shared_lock_on_dir(lock_dir: &Path) -> Result<Option<SharedCacheLock>
             lock_dir.display()
         ));
     }
-    let file = std::fs::File::open(lock_dir).map_err(|e| format!("opening {}: {e}", lock_dir.display()))?;
+    let fd = match rustix::fs::open(
+        lock_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP | Errno::MLINK | Errno::NOTDIR) => {
+            return Err(format!(
+                "{} must be a directory, not a symlink",
+                lock_dir.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "opening {}: {}",
+                lock_dir.display(),
+                std::io::Error::from(e)
+            ));
+        }
+    };
+    let file = std::fs::File::from(fd);
     let fmeta = file
         .metadata()
         .map_err(|e| format!("inspecting {}: {e}", lock_dir.display()))?;
@@ -225,11 +237,18 @@ impl ResolvedDir {
     }
 }
 
+#[cfg(unix)]
+enum DirHandle {
+    /// Open directory descriptor for portable `openat`/`statat` opens without `/proc/self/fd`.
+    Fd(std::fs::File),
+    /// Standalone path fallback when a non-managed entry cannot be opened as a readable directory.
+    Path,
+}
+
 struct AnchoredDir {
     display_dir: PathBuf,
-    read_dir: PathBuf,
     #[cfg(unix)]
-    _pinned_dir: Option<std::fs::File>,
+    handle: DirHandle,
 }
 
 enum AnchoredTarget {
@@ -284,59 +303,134 @@ fn resolve_snapshot_dir(root: &Path) -> Result<ResolvedDir, String> {
 }
 
 #[cfg(unix)]
-fn parent_snapshots_matches_lock(lock_fd: &Path, lock_dev_ino: (u64, u64)) -> bool {
+fn file_matches_dir_dev_ino(file: &std::fs::File, expected_dev_ino: (u64, u64)) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    std::fs::symlink_metadata(lock_fd.join("..").join("snapshots")).is_ok_and(|meta| {
-        !meta.file_type().is_symlink()
-            && meta.file_type().is_dir()
-            && (meta.dev(), meta.ino()) == lock_dev_ino
-    })
+    file.metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir() && (meta.dev(), meta.ino()) == expected_dev_ino)
 }
 
 #[cfg(unix)]
-fn lock_relative_path(
+fn open_dir_step(
+    base: &std::fs::File,
+    seg: &std::ffi::OsStr,
+    follow_symlink: bool,
+    display: &Path,
+) -> Result<Option<std::fs::File>, String> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    if !follow_symlink {
+        flags |= OFlags::NOFOLLOW;
+    }
+    match rustix::fs::openat(base, seg, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => Ok(None),
+        Err(e) => Err(format!(
+            "opening {}: {}",
+            display.display(),
+            std::io::Error::from(e)
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn parent_snapshots_matches_lock(parent_fd: &std::fs::File, lock_dev_ino: (u64, u64)) -> bool {
+    use rustix::fs::{Mode, OFlags};
+
+    let Ok(fd) = rustix::fs::openat(
+        parent_fd,
+        "snapshots",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    file_matches_dir_dev_ino(&std::fs::File::from(fd), lock_dev_ino)
+}
+
+#[cfg(unix)]
+fn rel_entry_exists_under(lock_fd: &std::fs::File, rel: &Path) -> bool {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+
+    let comps: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if comps.is_empty() || comps.len() != rel.components().count() {
+        return false;
+    }
+    let (&last, parents) = comps.split_last().unwrap();
+    let mut cur_owned: Option<std::fs::File> = None;
+    for &seg in parents {
+        let base = cur_owned.as_ref().unwrap_or(lock_fd);
+        let Ok(fd) = rustix::fs::openat(
+            base,
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        cur_owned = Some(std::fs::File::from(fd));
+    }
+    let base = cur_owned.as_ref().unwrap_or(lock_fd);
+    rustix::fs::statat(base, last, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+}
+
+#[cfg(unix)]
+fn open_managed_dir_under_lock(
     lock: &SharedCacheLock,
     dir: &Path,
-    allow_proc_fd: bool,
-) -> Result<Option<PathBuf>, String> {
-    let Some(lock_fd) = fd_dir_path(&lock.file, lock.dev_ino, allow_proc_fd) else {
-        return Err(format!(
-            "cannot bind managed snapshot {} to lock descriptor {}: /proc/self/fd directory traversal unavailable",
-            dir.display(),
-            lock.dir.display()
-        ));
-    };
+    expected_dev_ino: (u64, u64),
+) -> Result<Option<std::fs::File>, String> {
     if dir == lock.dir {
-        return Ok(Some(lock_fd));
+        if lock.dev_ino != expected_dev_ino {
+            return Ok(None);
+        }
+        let Some(file) = open_dir_step(&lock.file, std::ffi::OsStr::new("."), true, dir)? else {
+            return Ok(None);
+        };
+        return Ok(file_matches_dir_dev_ino(&file, expected_dev_ino).then_some(file));
     }
     if let Ok(rel) = dir.strip_prefix(&lock.dir) {
-        let mut cur = lock_fd.clone();
-        let mut saw_component = false;
+        let mut cur_owned: Option<std::fs::File> = None;
         for comp in rel.components() {
             let std::path::Component::Normal(seg) = comp else {
                 return Ok(None);
             };
-            cur = cur.join(seg);
-            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            let base = cur_owned.as_ref().unwrap_or(&lock.file);
+            let Some(next) = open_dir_step(base, seg, false, dir)? else {
                 return Ok(None);
             };
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Ok(None);
-            }
-            saw_component = true;
+            cur_owned = Some(next);
         }
-        if saw_component {
-            return Ok(Some(cur));
-        }
+        return Ok(cur_owned.filter(|f| file_matches_dir_dev_ino(f, expected_dev_ino)));
     }
     if lock.dir.parent() == Some(dir) {
-        return Ok(parent_snapshots_matches_lock(&lock_fd, lock.dev_ino).then(|| lock_fd.join("..")));
+        let Some(parent) = open_dir_step(&lock.file, std::ffi::OsStr::new(".."), true, dir)? else {
+            return Ok(None);
+        };
+        if !parent_snapshots_matches_lock(&parent, lock.dev_ino) {
+            return Ok(None);
+        }
+        return Ok(file_matches_dir_dev_ino(&parent, expected_dev_ino).then_some(parent));
     }
     if dir.parent() == lock.dir.parent() && dir.file_name().is_some_and(|n| n == "current") {
-        return Ok(
-            parent_snapshots_matches_lock(&lock_fd, lock.dev_ino).then(|| lock_fd.join("..").join("current"))
-        );
+        let Some(parent) = open_dir_step(&lock.file, std::ffi::OsStr::new(".."), true, dir)? else {
+            return Ok(None);
+        };
+        if !parent_snapshots_matches_lock(&parent, lock.dev_ino) {
+            return Ok(None);
+        }
+        let Some(cur) = open_dir_step(&parent, std::ffi::OsStr::new("current"), false, dir)? else {
+            return Ok(None);
+        };
+        return Ok(file_matches_dir_dev_ino(&cur, expected_dev_ino).then_some(cur));
     }
     Err(format!(
         "cannot bind managed snapshot target {} to lock directory {}",
@@ -346,36 +440,21 @@ fn lock_relative_path(
 }
 
 #[cfg(unix)]
-fn pin_dir_fd(
-    candidate: &Path,
-    expected_dev_ino: (u64, u64),
-    allow_proc_fd: bool,
-) -> Option<(PathBuf, Option<std::fs::File>)> {
-    use std::os::unix::fs::MetadataExt;
+fn open_standalone_dir_handle(path: &Path, expected_dev_ino: (u64, u64)) -> DirHandle {
+    use rustix::fs::{Mode, OFlags};
 
-    let meta = if candidate.file_name().is_some() {
-        std::fs::symlink_metadata(candidate).ok()?
-    } else {
-        std::fs::metadata(candidate).ok()?
+    let Ok(fd) = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return DirHandle::Path;
     };
-    if meta.file_type().is_symlink()
-        || !meta.file_type().is_dir()
-        || (meta.dev(), meta.ino()) != expected_dev_ino
-    {
-        return None;
-    }
-    match std::fs::File::open(candidate) {
-        Ok(file) => {
-            let fmeta = file.metadata().ok()?;
-            if !fmeta.file_type().is_dir() || (fmeta.dev(), fmeta.ino()) != expected_dev_ino {
-                return None;
-            }
-            let read_dir = fd_dir_path(&file, expected_dev_ino, allow_proc_fd)
-                .unwrap_or_else(|| candidate.to_path_buf());
-            Some((read_dir, Some(file)))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some((candidate.to_path_buf(), None)),
-        Err(_) => None,
+    let file = std::fs::File::from(fd);
+    if file_matches_dir_dev_ino(&file, expected_dev_ino) {
+        DirHandle::Fd(file)
+    } else {
+        DirHandle::Path
     }
 }
 
@@ -383,63 +462,31 @@ fn pin_dir_fd(
 fn anchor_resolved_target(
     held_lock: Option<&SharedCacheLock>,
     resolved: ResolvedDir,
-    allow_proc_fd: bool,
 ) -> Result<Option<AnchoredTarget>, String> {
     match resolved {
         ResolvedDir::Absent(dir) => {
-            if let Some(lock) = held_lock {
-                let Some(lock_fd) = fd_dir_path(&lock.file, lock.dev_ino, allow_proc_fd) else {
-                    return Err(format!(
-                        "cannot bind managed snapshot {} to lock descriptor {}: /proc/self/fd directory traversal unavailable",
-                        dir.display(),
-                        lock.dir.display()
-                    ));
-                };
-                if let Ok(rel) = dir.strip_prefix(&lock.dir)
-                    && std::fs::symlink_metadata(lock_fd.join(rel)).is_ok()
-                {
-                    return Ok(None);
-                }
+            if let Some(lock) = held_lock
+                && let Ok(rel) = dir.strip_prefix(&lock.dir)
+                && rel_entry_exists_under(&lock.file, rel)
+            {
+                return Ok(None);
             }
             Ok(Some(AnchoredTarget::Absent(dir)))
         }
         ResolvedDir::Existing { path, dev_ino } => {
             if let Some(lock) = held_lock {
-                if path == lock.dir {
-                    if lock.dev_ino != dev_ino {
-                        return Ok(None);
-                    }
-                    let Some(read_dir) = fd_dir_path(&lock.file, lock.dev_ino, allow_proc_fd) else {
-                        return Err(format!(
-                            "cannot bind managed snapshot {} to lock descriptor {}: /proc/self/fd directory traversal unavailable",
-                            path.display(),
-                            lock.dir.display()
-                        ));
-                    };
-                    return Ok(Some(AnchoredTarget::Existing(AnchoredDir {
-                        display_dir: path,
-                        read_dir,
-                        _pinned_dir: None,
-                    })));
-                }
-                let Some(candidate) = lock_relative_path(lock, &path, allow_proc_fd)? else {
-                    return Ok(None);
-                };
-                let Some((read_dir, pinned)) = pin_dir_fd(&candidate, dev_ino, allow_proc_fd) else {
+                let Some(dir_file) = open_managed_dir_under_lock(lock, &path, dev_ino)? else {
                     return Ok(None);
                 };
                 return Ok(Some(AnchoredTarget::Existing(AnchoredDir {
                     display_dir: path,
-                    read_dir,
-                    _pinned_dir: pinned,
+                    handle: DirHandle::Fd(dir_file),
                 })));
             }
-            let (read_dir, pinned) =
-                pin_dir_fd(&path, dev_ino, allow_proc_fd).unwrap_or_else(|| (path.clone(), None));
+            let handle = open_standalone_dir_handle(&path, dev_ino);
             Ok(Some(AnchoredTarget::Existing(AnchoredDir {
                 display_dir: path,
-                read_dir,
-                _pinned_dir: pinned,
+                handle,
             })))
         }
     }
@@ -449,14 +496,12 @@ fn anchor_resolved_target(
 fn anchor_resolved_target(
     _held_lock: Option<&SharedCacheLock>,
     resolved: ResolvedDir,
-    _allow_proc_fd: bool,
 ) -> Result<Option<AnchoredTarget>, String> {
     match resolved {
         ResolvedDir::Absent(dir) => Ok(Some(AnchoredTarget::Absent(dir))),
-        ResolvedDir::Existing { path } => Ok(Some(AnchoredTarget::Existing(AnchoredDir {
-            display_dir: path.clone(),
-            read_dir: path,
-        }))),
+        ResolvedDir::Existing { path } => {
+            Ok(Some(AnchoredTarget::Existing(AnchoredDir { display_dir: path })))
+        }
     }
 }
 
@@ -495,6 +540,55 @@ fn is_valid_manifest_url(url: &str) -> bool {
     !url.is_empty() && !url.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
+#[cfg(unix)]
+fn open_regular_file_at(
+    dir_fd: &std::fs::File,
+    name: &str,
+    display_path: &Path,
+) -> Result<std::fs::File, String> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let st = rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("{}: {}", display_path.display(), std::io::Error::from(e)))?;
+    let ft = FileType::from_raw_mode(st.st_mode);
+    if ft == FileType::Symlink {
+        return Err(format!(
+            "{} must be a regular file, not a symlink",
+            display_path.display()
+        ));
+    }
+    if ft != FileType::RegularFile {
+        return Err(format!("{} is not a regular file", display_path.display()));
+    }
+    let fd = match rustix::fs::openat(
+        dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP | Errno::MLINK) => {
+            return Err(format!(
+                "{} must be a regular file, not a symlink",
+                display_path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!("{}: {}", display_path.display(), std::io::Error::from(e)));
+        }
+    };
+    let fst = rustix::fs::fstat(&fd)
+        .map_err(|e| format!("{}: {}", display_path.display(), std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile {
+        return Err(format!("{} is not a regular file", display_path.display()));
+    }
+    if (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino) {
+        return Err(format!("{} changed while opening", display_path.display()));
+    }
+    Ok(std::fs::File::from(fd))
+}
+
 /// Checks via `symlink_metadata` that `path` is a regular file (never a symlink, dangling symlink,
 /// FIFO, directory, or device) before opening it, and re-checks the opened descriptor.
 fn open_regular_file(path: &Path, display_path: &Path) -> Result<std::fs::File, String> {
@@ -523,6 +617,53 @@ fn open_regular_file(path: &Path, display_path: &Path) -> Result<std::fs::File, 
         }
     }
     Ok(file)
+}
+
+enum EntryState {
+    Missing,
+    Symlink,
+    Regular,
+    Other,
+}
+
+fn inspect_entry(dir: &AnchoredDir, name: &str) -> Result<EntryState, String> {
+    let display_path = dir.display_dir.join(name);
+    #[cfg(unix)]
+    if let DirHandle::Fd(dir_fd) = &dir.handle {
+        use rustix::fs::{AtFlags, FileType};
+        use rustix::io::Errno;
+
+        return match rustix::fs::statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(EntryState::Missing),
+            Err(e) => Err(format!(
+                "inspecting {}: {}",
+                display_path.display(),
+                std::io::Error::from(e)
+            )),
+            Ok(st) => Ok(match FileType::from_raw_mode(st.st_mode) {
+                FileType::Symlink => EntryState::Symlink,
+                FileType::RegularFile => EntryState::Regular,
+                _ => EntryState::Other,
+            }),
+        };
+    }
+    let path = dir.display_dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(EntryState::Missing),
+        Err(e) => Err(format!("inspecting {}: {e}", display_path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => Ok(EntryState::Symlink),
+        Ok(meta) if meta.file_type().is_file() => Ok(EntryState::Regular),
+        Ok(_) => Ok(EntryState::Other),
+    }
+}
+
+fn open_regular_entry(dir: &AnchoredDir, name: &str) -> Result<std::fs::File, String> {
+    let display_path = dir.display_dir.join(name);
+    #[cfg(unix)]
+    if let DirHandle::Fd(dir_fd) = &dir.handle {
+        return open_regular_file_at(dir_fd, name, &display_path);
+    }
+    open_regular_file(&dir.display_dir.join(name), &display_path)
 }
 
 /// Parses and validates UTF-8 `MANIFEST.tsv` contents without opening any list file on disk.
@@ -611,27 +752,26 @@ fn parse_manifest(text: &str) -> Result<VerifiedManifest, String> {
     Ok(VerifiedManifest { id, entries })
 }
 
-/// Loads and validates `MANIFEST.tsv` from `read_dir` (anchored to any held directory descriptor)
-/// before any list file is opened. Returns `Ok(None)` strictly when `MANIFEST.tsv` does not exist
-/// (`NotFound`), never for a dangling symlink, symlink, FIFO, directory, or non-UTF-8 file.
-fn load_manifest(read_dir: &Path, display_dir: &Path) -> Result<Option<VerifiedManifest>, String> {
-    let manifest_path = read_dir.join(MANIFEST_NAME);
-    let display_path = display_dir.join(MANIFEST_NAME);
-    match std::fs::symlink_metadata(&manifest_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("inspecting {}: {e}", display_path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => {
+/// Loads and validates `MANIFEST.tsv` from `dir` (descriptor-relative via `statat`/`openat` on
+/// Unix, without `/proc/self/fd`) before any list file is opened. Returns `Ok(None)` strictly when
+/// `MANIFEST.tsv` does not exist (`NotFound`), never for a dangling symlink, symlink, FIFO,
+/// directory, or non-UTF-8 file.
+fn load_manifest(dir: &AnchoredDir) -> Result<Option<VerifiedManifest>, String> {
+    let display_path = dir.display_dir.join(MANIFEST_NAME);
+    match inspect_entry(dir, MANIFEST_NAME)? {
+        EntryState::Missing => return Ok(None),
+        EntryState::Symlink => {
             return Err(format!(
                 "{} must be a regular file, not a symlink",
                 display_path.display()
             ));
         }
-        Ok(meta) if !meta.file_type().is_file() => {
+        EntryState::Other => {
             return Err(format!("{} is not a regular file", display_path.display()));
         }
-        Ok(_) => {}
+        EntryState::Regular => {}
     }
-    let mut file = open_regular_file(&manifest_path, &display_path)?;
+    let mut file = open_regular_entry(dir, MANIFEST_NAME)?;
     let mut raw = Vec::new();
     file.read_to_end(&mut raw)
         .map_err(|e| format!("reading {}: {e}", display_path.display()))?;
@@ -751,26 +891,23 @@ fn open_snapshot_with_hooks(
 }
 
 fn open_manifested_files(
-    read_dir: &Path,
-    display_dir: &Path,
+    dir: &AnchoredDir,
     manifest: &VerifiedManifest,
 ) -> Result<BTreeMap<&'static str, std::fs::File>, String> {
     let mut files = BTreeMap::new();
     for entry in &manifest.entries {
         let &list_name = LISTS.iter().find(|&&l| l == entry.name).unwrap();
-        let path = read_dir.join(list_name);
-        let display_path = display_dir.join(list_name);
-        let file = open_regular_file(&path, &display_path)?;
+        let file = open_regular_entry(dir, list_name)?;
         let meta = file.metadata().map_err(|e| {
             format!(
                 "{list_name}, listed in {}/{MANIFEST_NAME}: {e}",
-                display_dir.display()
+                dir.display_dir.display()
             )
         })?;
         if meta.len().to_string() != entry.bytes {
             return Err(format!(
                 "{list_name} isn't the file {MANIFEST_NAME} records in {} (run fetch-top-lists.sh verify)",
-                display_dir.display()
+                dir.display_dir.display()
             ));
         }
         files.insert(list_name, file);
@@ -779,8 +916,7 @@ fn open_manifested_files(
 }
 
 fn open_unmanifested_files(
-    read_dir: &Path,
-    display_dir: &Path,
+    dir: &AnchoredDir,
 ) -> (
     BTreeMap<&'static str, std::fs::File>,
     BTreeMap<&'static str, String>,
@@ -788,14 +924,12 @@ fn open_unmanifested_files(
     let mut files = BTreeMap::new();
     let mut errors = BTreeMap::new();
     for &list in LISTS {
-        let path = read_dir.join(list);
-        let display_path = display_dir.join(list);
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        match inspect_entry(dir, list) {
+            Ok(EntryState::Missing) => {}
             Err(e) => {
-                errors.insert(list, format!("inspecting {}: {e}", display_path.display()));
+                errors.insert(list, e);
             }
-            Ok(_) => match open_regular_file(&path, &display_path) {
+            Ok(_) => match open_regular_entry(dir, list) {
                 Ok(file) => {
                     files.insert(list, file);
                 }
@@ -814,7 +948,6 @@ fn try_converged_anchor(
     held_lock: &Option<SharedCacheLock>,
     needed_dir: &Path,
     resolved: Result<ResolvedDir, String>,
-    allow_proc_fd: bool,
 ) -> Result<Option<AnchoredTarget>, String> {
     let Some(lock) = held_lock.as_ref() else {
         return Ok(None);
@@ -823,20 +956,19 @@ fn try_converged_anchor(
         return Ok(None);
     }
     let resolved_dir = resolved?;
-    anchor_resolved_target(Some(lock), resolved_dir, allow_proc_fd)
+    anchor_resolved_target(Some(lock), resolved_dir)
 }
 
 fn acquire_converged_snapshot_lock_with(
     root_or_dir: &Path,
     resolve_current: bool,
     supports_dir_lock: bool,
-    allow_proc_fd: bool,
     mut on_lock_step: impl FnMut(usize, Option<&Path>),
 ) -> Result<(Option<SharedCacheLock>, AnchoredTarget), String> {
     if !supports_dir_lock {
         on_lock_step(0, None);
         let resolved_dir = resolve_target_dir(root_or_dir, resolve_current)?;
-        let anchored = anchor_resolved_target(None, resolved_dir, allow_proc_fd)?
+        let anchored = anchor_resolved_target(None, resolved_dir)?
             .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
         return Ok((None, anchored));
     }
@@ -848,11 +980,11 @@ fn acquire_converged_snapshot_lock_with(
     for step in 1..=MAX_LOCK_DISCOVERY_ROUNDS {
         let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
             drop(held_lock);
-            let anchored = anchor_resolved_target(None, resolved?, allow_proc_fd)?
+            let anchored = anchor_resolved_target(None, resolved?)?
                 .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
             return Ok((None, anchored));
         };
-        if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved, allow_proc_fd)? {
+        if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved)? {
             return Ok((held_lock, anchored));
         }
         drop(held_lock);
@@ -863,11 +995,11 @@ fn acquire_converged_snapshot_lock_with(
 
     let Some(needed_dir) = needed_lock_dir(&resolved, root_or_dir) else {
         drop(held_lock);
-        let anchored = anchor_resolved_target(None, resolved?, allow_proc_fd)?
+        let anchored = anchor_resolved_target(None, resolved?)?
             .ok_or_else(|| format!("resolving {} changed while opening", root_or_dir.display()))?;
         return Ok((None, anchored));
     };
-    if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved, allow_proc_fd)? {
+    if let Some(anchored) = try_converged_anchor(&held_lock, &needed_dir, resolved)? {
         return Ok((held_lock, anchored));
     }
     Err(format!(
@@ -881,17 +1013,11 @@ fn open_snapshot_with_mode_and_hooks(
     root_or_dir: &Path,
     resolve_current: bool,
     supports_dir_lock: bool,
-    allow_proc_fd: bool,
     on_lock_step: impl FnMut(usize, Option<&Path>),
     after_discovery: impl FnOnce(),
 ) -> Result<OpenedSnapshot, String> {
-    let (held_lock, anchored) = acquire_converged_snapshot_lock_with(
-        root_or_dir,
-        resolve_current,
-        supports_dir_lock,
-        allow_proc_fd,
-        on_lock_step,
-    )?;
+    let (held_lock, anchored) =
+        acquire_converged_snapshot_lock_with(root_or_dir, resolve_current, supports_dir_lock, on_lock_step)?;
     after_discovery();
     let anchored_dir = match anchored {
         AnchoredTarget::Existing(dir) => dir,
@@ -906,13 +1032,10 @@ fn open_snapshot_with_mode_and_hooks(
         }
     };
     let (display_dir, manifest, files, unmanifested_errors) = {
-        let manifest = load_manifest(&anchored_dir.read_dir, &anchored_dir.display_dir)?;
+        let manifest = load_manifest(&anchored_dir)?;
         let (files, unmanifested_errors) = match &manifest {
-            Some(m) => (
-                open_manifested_files(&anchored_dir.read_dir, &anchored_dir.display_dir, m)?,
-                BTreeMap::new(),
-            ),
-            None => open_unmanifested_files(&anchored_dir.read_dir, &anchored_dir.display_dir),
+            Some(m) => (open_manifested_files(&anchored_dir, m)?, BTreeMap::new()),
+            None => open_unmanifested_files(&anchored_dir),
         };
         (anchored_dir.display_dir, manifest, files, unmanifested_errors)
     };
@@ -935,7 +1058,6 @@ fn open_snapshot_with_step_hook(
         root_or_dir,
         resolve_current,
         cfg!(unix),
-        true,
         on_lock_step,
         after_discovery,
     )
@@ -5173,7 +5295,6 @@ mod manifest_tests {
                 target,
                 resolve_current,
                 false,
-                false,
                 |step, locked| {
                     steps.push((step, locked.map(Path::to_path_buf)));
                 },
@@ -5192,50 +5313,160 @@ mod manifest_tests {
 
         let absent = cache.join("snapshots").join("missing");
         let opened_absent =
-            open_snapshot_with_mode_and_hooks(&absent, false, false, false, |_, _| {}, || {}).unwrap();
+            open_snapshot_with_mode_and_hooks(&absent, false, false, |_, _| {}, || {}).unwrap();
         assert!(opened_absent.manifest.is_none());
         assert!(opened_absent.files.is_empty());
+    }
 
-        // On Unix without `/proc/self/fd` directory traversal (`supports_dir_lock = true`,
-        // `allow_proc_fd = false`), managed caches must fail closed clearly instead of falling
-        // back to unbound pathnames, while standalone caches continue to succeed.
-        #[cfg(unix)]
-        {
-            for (target, resolve_current) in [
-                (&cache, true),
-                (&current, false),
-                (&snap, false),
-                (&absent, false),
-            ] {
-                let err =
-                    open_snapshot_with_mode_and_hooks(target, resolve_current, true, false, |_, _| {}, || {})
-                        .err()
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "managed open without /proc/self/fd must fail closed for {}",
-                                target.display()
-                            )
-                        });
-                assert!(
-                    err.contains("/proc/self/fd directory traversal unavailable"),
-                    "unexpected no-proc-fd error for {}: {err}",
-                    target.display()
-                );
-            }
-            let mut st_opened =
-                open_snapshot_with_mode_and_hooks(&standalone, true, true, false, |_, _| {}, || {})
-                    .expect("standalone cache must still open without /proc/self/fd");
-            assert_eq!(
-                st_opened.manifest.as_ref().map(|m| m.id.as_str()),
-                Some(id.as_str())
-            );
+    #[cfg(unix)]
+    #[test]
+    fn portable_unix_descriptor_relative_reads_succeed_without_procfs() {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new("unix-openat-noprocs");
+        let standalone = tmp.path().join("standalone");
+        let rows = write_fixture_files(&standalone, "s1");
+        let (id, manifest_text) = build_manifest(&rows, None, true, true);
+        std::fs::write(standalone.join(MANIFEST_NAME), &manifest_text).unwrap();
+
+        let assert_verified = |mut opened: OpenedSnapshot| {
+            assert_eq!(opened.manifest.as_ref().map(|m| m.id.as_str()), Some(id.as_str()));
             for &list in LISTS {
                 assert!(matches!(
-                    st_opened.take_list_text(list, true).unwrap(),
+                    opened.take_list_text(list, true).unwrap(),
                     LoadedList::Text(_)
                 ));
             }
+        };
+
+        // 1) Positive managed reads across all documented layouts using pure `rustix::fs::openat`
+        //    (no `/proc/self/fd`), including readable read-only `0555` caches, nested `current`,
+        //    legacy flat root with `snapshots/`, and real directory named `current`.
+        let ro_cache = tmp.path().join("ro-managed");
+        let ro_snap = ro_cache.join("snapshots").join(&id);
+        let _ = write_fixture_files(&ro_snap, "s1");
+        std::fs::write(ro_snap.join(MANIFEST_NAME), &manifest_text).unwrap();
+        symlink(format!("snapshots/{id}"), ro_cache.join("current")).unwrap();
+        for p in [&ro_snap, &ro_cache.join("snapshots"), &ro_cache, &standalone] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
+        let ro_res = [
+            open_snapshot(&ro_cache, true),
+            open_snapshot(&ro_cache.join("current"), false),
+            open_snapshot(&ro_snap, false),
+            open_snapshot(&standalone, true),
+        ];
+        for p in [&ro_cache, &ro_cache.join("snapshots"), &ro_snap, &standalone] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for res in ro_res {
+            assert_verified(res.expect("readable 0555 cache must open via openat"));
+        }
+
+        // Legacy flat root alongside `snapshots/` and real dir `current` beside `snapshots/`.
+        let legacy = tmp.path().join("legacy-with-snaps");
+        std::fs::create_dir_all(legacy.join("snapshots")).unwrap();
+        let _ = write_fixture_files(&legacy, "s1");
+        std::fs::write(legacy.join(MANIFEST_NAME), &manifest_text).unwrap();
+        assert_verified(open_snapshot(&legacy, true).unwrap());
+
+        let real_cur = tmp.path().join("real-cur");
+        std::fs::create_dir_all(real_cur.join("snapshots")).unwrap();
+        let _ = write_fixture_files(&real_cur.join("current"), "s1");
+        std::fs::write(real_cur.join("current").join(MANIFEST_NAME), &manifest_text).unwrap();
+        assert_verified(open_snapshot(&real_cur, true).unwrap());
+
+        // 2) Rename/replace between selection (`after_discovery`) and opening (`load_manifest` +
+        //    list opens) for both direct `snapshots/<id>` and nested `snapshots/nested/<id>`
+        //    through `current`: descriptor-relative `openat` stays bound to the locked cache.
+        for nested in [false, true] {
+            let label = if nested { "nested" } else { "direct" };
+            let live = tmp.path().join(format!("rename-{label}"));
+            let moved = tmp.path().join(format!("rename-{label}.old"));
+            let decoy = tmp.path().join(format!("rename-{label}.decoy"));
+            for (root, corrupt) in [(&live, false), (&decoy, true)] {
+                let target = if nested {
+                    root.join("snapshots").join("nested").join(&id)
+                } else {
+                    root.join("snapshots").join(&id)
+                };
+                let _ = write_fixture_files(&target, "s1");
+                std::fs::write(target.join(MANIFEST_NAME), &manifest_text).unwrap();
+                if corrupt {
+                    std::fs::write(target.join("easylist.txt"), b"corrupt-decoy\n").unwrap();
+                }
+                let link_target = if nested {
+                    format!("snapshots/nested/{id}")
+                } else {
+                    format!("snapshots/{id}")
+                };
+                symlink(link_target, root.join("current")).unwrap();
+            }
+            let opened = open_snapshot_with_all_hooks(
+                &live,
+                true,
+                || {},
+                || {},
+                || {
+                    std::fs::rename(&live, &moved).unwrap();
+                    std::fs::rename(&decoy, &live).unwrap();
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: openat failed after post-selection rename: {e}"));
+            assert_verified(opened);
+            assert!(verify_snapshot_checked(&live.join("current")).is_err());
+        }
+
+        // 3) Descriptor-relative `open_regular_file_at` enforces regular-file and symlink checks
+        //    against the pinned FD even after the directory is renamed and replaced at its path.
+        let check_dir = tmp.path().join("fd-regular-check");
+        let check_moved = tmp.path().join("fd-regular-check.old");
+        std::fs::create_dir_all(check_dir.join("subdir")).unwrap();
+        std::fs::write(check_dir.join("real.txt"), b"real\n").unwrap();
+        symlink("real.txt", check_dir.join("sym.txt")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(check_dir.join("pipe.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let dir_fd = std::fs::File::from(
+            rustix::fs::open(
+                &check_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        std::fs::rename(&check_dir, &check_moved).unwrap();
+        std::fs::create_dir_all(&check_dir).unwrap();
+        for name in ["sym.txt", "subdir", "pipe.txt"] {
+            std::fs::write(check_dir.join(name), b"decoy-regular\n").unwrap();
+        }
+        assert!(
+            open_regular_file_at(&dir_fd, "sym.txt", &check_dir.join("sym.txt"))
+                .err()
+                .unwrap()
+                .contains("must be a regular file, not a symlink")
+        );
+        assert!(
+            open_regular_file_at(&dir_fd, "subdir", &check_dir.join("subdir"))
+                .err()
+                .unwrap()
+                .contains("is not a regular file")
+        );
+        assert!(
+            open_regular_file_at(&dir_fd, "pipe.txt", &check_dir.join("pipe.txt"))
+                .err()
+                .unwrap()
+                .contains("is not a regular file")
+        );
+        let mut real_f = open_regular_file_at(&dir_fd, "real.txt", &check_dir.join("real.txt")).unwrap();
+        let mut buf = String::new();
+        real_f.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "real\n");
     }
 
     #[cfg(target_os = "linux")]

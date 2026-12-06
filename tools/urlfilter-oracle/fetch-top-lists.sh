@@ -23,6 +23,13 @@
 # one), and `reproduce` reports when upstream has moved on. The snapshot id is the first 16 hex
 # digits of the SHA-256 of the manifest's "<sha256>  <name>" lines, so it names the bytes, not the
 # time.
+#
+# Concurrency & handle binding: cooperative readers (`verify`, `reproduce`, and Rust `top_lists.rs`)
+# take a shared `flock` on `snapshots/` while publishers serialize on an exclusive `flock` on the
+# same directory, pinning the original cache root (FD 7) and `snapshots/` (FD 9) from staging
+# through publish and cleanup. Whole-cache renames stay coherent against the pinned root/lock
+# handles; detaching or replacing `snapshots/` under the root fails closed (subject to POSIX having
+# no multi-inode transaction spanning `./snapshots` and the final `./current` rename).
 set -eu
 unset CDPATH
 LC_ALL=C
