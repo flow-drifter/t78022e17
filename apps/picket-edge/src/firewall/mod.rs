@@ -2129,6 +2129,12 @@ impl FwClient {
                 .map(|k| {
                     let old = sh.live(k, now).copied();
                     let cur = old.map(|e| e.dns_exp).unwrap_or(0);
+                    // Never below the device's own allow on the key: another allow of the
+                    // device for the same IP can hold it longer (a store can hold both).
+                    let own = old
+                        .filter(|e| e.allow_owner == Some(owner))
+                        .map_or(0, |e| e.allow_exp);
+                    let allow_exp = allow_exp.max(own);
                     let t = timeout_s(cur.max(allow_exp).saturating_sub(now));
                     sh.upsert(*k, 0, Some(allow_exp), owner, now);
                     sh.unconfirm(k);
@@ -2618,25 +2624,39 @@ impl FwClient {
         let mut out = Outbox::new(self);
         {
             let mut sh = self.shadow();
+            // Each key takes the latest end among the allows that cover it, whatever their
+            // order: two allows of a device for one IP share its keys.
+            let mut want: HashMap<FwKey, (u64, u64)> = HashMap::new();
             for a in allows {
-                if a.kind != picket_api::logs::AllowKind::Ip || a.expires_at <= now_wall {
+                if a.kind != picket_api::logs::AllowKind::Ip {
                     continue;
                 }
-                let left = u64::try_from((a.expires_at - now_wall).as_secs())
-                    .unwrap_or(0)
-                    .max(1);
+                // Whole seconds left, none for an allow with less than one (its entry would
+                // outlive it).
+                let Some(left) = u64::try_from((a.expires_at - now_wall).as_secs())
+                    .ok()
+                    .filter(|&s| s >= 1)
+                else {
+                    continue;
+                };
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
                 for k in crate::bypass::allow_keys(&a) {
                     if k.src.is_some_and(|ip| !self.holds(owner, &ip)) {
                         continue;
                     }
-                    let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
-                    sh.upsert(k, 0, Some(allow_exp), owner, now);
-                    if cur < allow_exp {
-                        sh.unconfirm(&k);
-                        out.ensure(&mut sh, k, allow_exp.saturating_sub(now));
+                    let w = want.entry(k).or_insert((allow_exp, owner));
+                    if allow_exp > w.0 {
+                        *w = (allow_exp, owner);
                     }
+                }
+            }
+            for (k, (allow_exp, owner)) in want {
+                let cur = sh.live(&k, now).map(|e| e.exp()).unwrap_or(0);
+                sh.upsert(k, 0, Some(allow_exp), owner, now);
+                if cur < allow_exp {
+                    sh.unconfirm(&k);
+                    out.ensure(&mut sh, k, allow_exp.saturating_sub(now));
                 }
             }
         }

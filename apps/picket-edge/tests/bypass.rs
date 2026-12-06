@@ -2110,6 +2110,231 @@ async fn a_refusal_names_its_own_entry_among_allows_sharing_a_target() {
     e.r.shutdown().await;
 }
 
+/// This device's stored IP allow `id` for `target`, on its address, ending `secs` from now.
+fn stored_ip_allow(id: &str, target: &str, secs: i64) -> picket_edge::allows::StoredAllow {
+    let now = Timestamp::now();
+    picket_edge::allows::StoredAllow {
+        allow_id: id.into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: "127.0.0.1".into(),
+        device_name: None,
+        source_addr: "127.0.0.1".into(),
+        target: target.into(),
+        subdomains: None,
+        block_id: None,
+        profile: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: vec!["127.0.0.1".into()],
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_secs(secs),
+        extra: Default::default(),
+    }
+}
+
+/// Two stored allows of one device for one IP share its firewall keys (a store can hold both)
+/// (#134): a key takes the latest end among the allows that stand: at load, whatever their
+/// order; after a change that shortens or ends either of them; after a batch that ends one and
+/// extends the other, in either order; after a failed grant rolls a batch back; and when one is
+/// extended to less than the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allows_sharing_keys_keep_the_latest_end_among_them() {
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = refuse_gate(
+        h.path.clone(),
+        d.run.join("refuse.sock"),
+        vec!["9.9.9.9".parse().unwrap()],
+    );
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(gate),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let timeout_of = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let near = |target: &str, secs: u32| {
+        let target = target.to_owned();
+        move || timeout_of(&target).is_some_and(|t| t <= secs && t + 60 >= secs)
+    };
+    // Each case's pair, `long` (1800 s) and `short` (600 s), loaded (replayed into the
+    // firewall) with `long` first or `short` first.
+    let load = |n: u8, long_first: bool| {
+        let target = format!("203.0.113.{n}");
+        let (long, short) = (
+            stored_ip_allow(&format!("a-00000000{n:02x}01"), &target, 1800),
+            stored_ip_allow(&format!("a-00000000{n:02x}02"), &target, 600),
+        );
+        let order = if long_first {
+            [&long, &short]
+        } else {
+            [&short, &long]
+        };
+        for a in order {
+            edge.allows.upsert(a.clone()).unwrap();
+        }
+        edge.fw.replay_allows();
+        (target, long.allow_id, short.allow_id)
+    };
+    let patch = |body: Value| e.ext("PATCH", Some(body));
+    // At load, either order: the long one's end.
+    let (t1, _, short1) = load(11, true);
+    let (t2, long2, short2) = load(12, false);
+    assert!(wait_until(T, near(&t1, 1800)).await, "{:?}", timeout_of(&t1));
+    assert!(wait_until(T, near(&t2, 1800)).await, "{:?}", timeout_of(&t2));
+    // Shortening the short one, then revoking it: the long one's end stays.
+    let (st, v) = patch(json!([{"allow_id": short1, "expires_at": now() + 120}])).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(wait_until(T, near(&t1, 1800)).await, "{:?}", timeout_of(&t1));
+    let (st, v) = patch(json!([{"allow_id": short1, "expires_at": now() - 1}])).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(wait_until(T, near(&t1, 1800)).await, "{:?}", timeout_of(&t1));
+    // Shortening the long one below the short one, then revoking it: the short one's end.
+    let (st, v) = patch(json!([{"allow_id": long2, "expires_at": now() + 120}])).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(wait_until(T, near(&t2, 600)).await, "{:?}", timeout_of(&t2));
+    let (st, v) = patch(json!([{"allow_id": long2, "expires_at": now() - 1}])).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(wait_until(T, near(&t2, 600)).await, "{:?}", timeout_of(&t2));
+    let (st, v) = patch(json!([{"allow_id": short2, "expires_at": now() - 1}])).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        wait_until(T, || timeout_of(&t2).is_none()).await,
+        "the last one's end"
+    );
+    // One batch ends the long one (by its IP: it was loaded first) and extends the short one,
+    // in either order: the extension's end.
+    for (n, extend_first) in [(13, false), (14, true)] {
+        let (t, _, short) = load(n, true);
+        assert!(wait_until(T, near(&t, 1800)).await, "{:?}", timeout_of(&t));
+        let revoke = json!({"ip": t, "expires_at": now() - 1});
+        let extend = json!({"allow_id": short, "expires_at": now() + 900});
+        let body = if extend_first {
+            json!([extend, revoke])
+        } else {
+            json!([revoke, extend])
+        };
+        let (st, v) = patch(body).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(wait_until(T, near(&t, 900)).await, "{n}: {:?}", timeout_of(&t));
+    }
+    // A batch extending the short one past the long one, with a grant the helper refuses: the
+    // batch is undone, and the key is back at the long one's end.
+    let (t, _, short) = load(15, false);
+    assert!(wait_until(T, near(&t, 1800)).await, "{:?}", timeout_of(&t));
+    let before = edge.allows.list();
+    let (st, v) = patch(json!([
+        {"allow_id": short, "expires_at": now() + 2400},
+        {"ip": "9.9.9.9", "expires_at": now() + 600},
+    ]))
+    .await;
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(edge.allows.list(), before);
+    assert!(wait_until(T, near(&t, 1800)).await, "{:?}", timeout_of(&t));
+    // Extending the short one to less than the long one: the long one's end stays.
+    let (t, _, short) = load(16, true);
+    assert!(wait_until(T, near(&t, 1800)).await, "{:?}", timeout_of(&t));
+    let (st, v) = patch(json!([{"allow_id": short, "expires_at": now() + 900}])).await;
+    assert_eq!(st, 200, "{v}");
+    // The grant was acked before the answer: the helper holds what it will.
+    assert!(near(&t, 1800)(), "{:?}", timeout_of(&t));
+    e.r.shutdown().await;
+}
+
+/// Each grant's lifetime is reckoned when it is made (#134): a later grant of a batch, made
+/// after an earlier one's ack waited while the clock moved on (a fake clock here), gets what is
+/// left of its allow then, not what was left when the request came. One whose end came
+/// meanwhile isn't made: the request is refused at its entry, and what was granted is undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_takes_what_is_left_of_its_allow_when_it_is_made() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let timeout_of = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(_, d, _)| *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    // The first grant's ack waits while the clock moves on 300 s.
+    let skew_while_held = |secs: i64| {
+        let (edge, gate) = (Arc::clone(&edge), &gate);
+        async move {
+            assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
+            edge.bypass.clock_skew_s.store(secs, Ordering::SeqCst);
+            gate.hold.send_replace(false);
+        }
+    };
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
+    let ((st, v), ()) = tokio::join!(
+        e.ext(
+            "PATCH",
+            Some(json!([
+                {"ip": "203.0.113.21", "expires_at": now() + 600},
+                {"ip": "203.0.113.22", "expires_at": now() + 600},
+            ])),
+        ),
+        skew_while_held(300)
+    );
+    assert_eq!(st, 200, "{v}");
+    let (first, second) = (timeout_of("203.0.113.21"), timeout_of("203.0.113.22"));
+    assert!(first.is_some_and(|t| (540..=600).contains(&t)), "{first:?}");
+    assert!(second.is_some_and(|t| (240..=300).contains(&t)), "{second:?}");
+    // The second allow's end (100 s) comes while the first grant's ack waits (200 s).
+    edge.bypass.clock_skew_s.store(0, Ordering::SeqCst);
+    let before = edge.allows.list();
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
+    let ((st, v), ()) = tokio::join!(
+        e.ext(
+            "PATCH",
+            Some(json!([
+                {"ip": "203.0.113.23", "expires_at": now() + 600},
+                {"ip": "203.0.113.24", "expires_at": now() + 100},
+            ])),
+        ),
+        skew_while_held(200)
+    );
+    edge.bypass.clock_skew_s.store(0, Ordering::SeqCst);
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(edge.allows.list(), before);
+    assert!(
+        wait_until(T, || timeout_of("203.0.113.23").is_none()).await,
+        "the first grant wasn't undone"
+    );
+    assert!(timeout_of("203.0.113.24").is_none());
+    e.r.shutdown().await;
+}
+
 /// A device with no address in an IP's family has nothing there an IP allow could lift (#134
 /// item 84): the extension's PTR probe for such an IP misses, and a request naming one is
 /// refused, 503 `firewall` at its index, before any of the request's grants reaches the helper.
