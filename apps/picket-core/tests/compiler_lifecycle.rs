@@ -503,3 +503,362 @@ async fn a_follow_up_the_full_queue_refused_is_resubmitted() {
         BuildEvent::Built { .. }
     ));
 }
+
+/// #144 item 17: `is_idle`, `idle`, and `settled` wait across the interval between a config
+/// subscriber receiving a change and queuing its work, and `settled` flushes dirty bundles even
+/// when a feed ingest marks them right as the heavy lane goes idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_cover_subscriber_reaction_interval_and_dirty_handoff() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c).await;
+    let h1 = with_bundle(&c).await;
+    settled(&c).await;
+
+    // Hold the compiler config subscriber after it receives the config change and before it
+    // registers the dry run or queues work on the heavy lane.
+    let (at_sub_tx, at_sub) = tokio::sync::oneshot::channel::<()>();
+    let (release_sub, sub_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_dry_run_register(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_sub_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = sub_released.await;
+    }));
+
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f", "tier": "cold"}]}),
+    )
+    .await;
+    tokio::time::timeout(common::wait::LIMIT, at_sub)
+        .await
+        .expect("compiler subscriber reaches dry-run registration pause")
+        .unwrap();
+
+    // At this exact point the queues themselves are empty, yet the subscriber has received the
+    // generation and has not queued its work or acknowledged it yet.
+    assert!(c.state.compiler.idle(), "compiler queue is still empty");
+    assert!(c.state.scheduler.heavy.idle(), "heavy lane is still idle");
+    assert!(
+        !common::wait::is_idle(&c.state),
+        "is_idle must stay false while a subscriber is mid-reaction"
+    );
+    assert!(
+        !common::wait::is_settled(&c.state),
+        "is_settled must stay false while a subscriber is mid-reaction"
+    );
+
+    // Pin the real `settled(&c)` waiter before releasing the subscriber; it must stay pending
+    // while the subscriber is held and only resolve after the queued dry run, split build and
+    // edge render all finish.
+    let mut settled_fut = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must not return while a subscriber is between receiving a change and queuing work"
+    );
+
+    // Also hold the resulting split build at commit so the heavy lane stays busy after the dry
+    // run requests the split; concurrently sampling `is_idle` across the subscriber enqueue and
+    // acknowledgment must never see `true` before the split build commits.
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_idle = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_idle);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_idle(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_sub.send(()).unwrap();
+    reached(at_commit).await;
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !saw_false_idle.load(Ordering::Acquire),
+        "is_idle must never return true between subscriber enqueue, acknowledgment, dry run and split build"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must still wait while the split build is held at commit"
+    );
+
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), settled_fut)
+        .await
+        .expect("settled() finishes after split build commits");
+    assert!(common::wait::is_settled(&c.state));
+    let model = c.state.config.model().await.unwrap();
+    let spec = picket_core::compiler::spec::Spec::of(model.bundles.get("b").unwrap(), &model);
+    let row = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_row(db, "b")?))
+        .await
+        .unwrap()
+        .expect("bundle built");
+    assert_eq!(
+        row.definition_hash, spec.def_hash,
+        "split build completed before settled() returned"
+    );
+    assert_ne!(row.head_id.as_deref(), Some(h1.as_str()));
+
+    // Dirty-set hand-off: hold the heavy lane, queue a manual feed save (without waiting for
+    // ingest yet, so the ingest job waits behind the barrier and marks `b` dirty right before
+    // heavy goes idle), then start `settled(&c)` before releasing the barrier. `settled(&c)` must
+    // flush the dirty bundle, build it and wait for edge publish.
+    let (_, file) = get(&c, "/feeds/f/file").await;
+    let base = file["version"].as_str().map(str::to_string);
+    let (h_in_tx, h_in) = tokio::sync::oneshot::channel::<()>();
+    let (h_out, h_wait) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold-before-dirty", Priority::P0, move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = h_in_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = h_wait.await;
+            Ok(())
+        });
+    tokio::time::timeout(Duration::from_secs(30), h_in)
+        .await
+        .expect("heavy barrier running")
+        .unwrap();
+
+    use common::FileSave;
+    let r = ui(&c, Method::PUT, "/feeds/f/file")
+        .base_version(&base)
+        .header("content-type", "text/plain")
+        .body("||a.example^\n||dirty-settled.example^\n")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    // Wait deterministically for the manual save's ingest job to be admitted behind our barrier
+    // before checking `settled()` and releasing the barrier.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("manual ingest job queued behind barrier", || async {
+            c.state
+                .scheduler
+                .heavy
+                .queue_view(Some("feed_ingest"))
+                .waiting
+                .iter()
+                .any(|j| j.target == "f")
+        }),
+    )
+    .await
+    .expect("manual feed ingest queued");
+    assert!(!common::wait::is_settled(&c.state));
+    let mut dirty_settled = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut dirty_settled)
+            .await
+            .is_err(),
+        "settled() must wait while ingest is held behind the heavy-lane barrier"
+    );
+    h_out.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), dirty_settled)
+        .await
+        .expect("settled() finishes after dirty flush, build and publish");
+
+    let head = build_row(&c, "b").await.unwrap().1.expect("new head");
+    let (bundle, pages, _) = load(&c, &head);
+    assert_eq!(
+        decide(&bundle, &pages, &Q::name("dirty-settled.example")),
+        "block",
+        "settled() waited for dirty flush and bundle build"
+    );
+    assert!(c.state.feeds.dirty().idle());
+    assert!(c.state.edges.publisher.idle());
+}
+
+/// #144 item 17: `PurgeJob` completes its successful hand-off (`purge_done`, `config.model()`,
+/// and `dirty().mark(...)`) while the heavy job is still running, so holding the gap right before
+/// `config.model()` / `dirty().mark()` keeps `is_idle`, `is_settled`, and `settled()` waiting
+/// continuously through the resulting dirty flush, rebuild, and edge render.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settled_waits_across_purge_handoff_before_dirty_mark() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c).await;
+    let h1 = with_bundle(&c).await;
+    settled(&c).await;
+    {
+        let (bundle, pages, _) = load(&c, &h1);
+        assert_eq!(decide(&bundle, &pages, &Q::name("a.example")), "block");
+    }
+
+    // Hold `PurgeJob` after `finish()` and `purge_done()` and before `config.model()` /
+    // `dirty().mark(...)`.
+    let (at_handoff_tx, at_handoff) = tokio::sync::oneshot::channel::<()>();
+    let (release_handoff, handoff_released) = tokio::sync::oneshot::channel::<()>();
+    c.state.feeds.pause_next_purge_handoff(Box::pin(async move {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = at_handoff_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test synchronization channel where peer may already have exited"
+        )]
+        let _ = handoff_released.await;
+    }));
+
+    // Schedule a purge for `f` (as deleting and recreating the feed id with an empty file does).
+    let run: i64 = c
+        .state
+        .db
+        .write(|db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM manual_files WHERE feed_id = 'f'", [])?;
+            picket_core::feeds::purge::schedule_in(&tx, "f")?;
+            let run: i64 = tx.query_row("SELECT run_id FROM feed_purges WHERE feed_id = 'f'", [], |r| {
+                r.get(0)
+            })?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(run)
+        })
+        .await
+        .unwrap();
+    c.state.scheduler.heavy.submit(
+        Priority::P1,
+        Box::new(picket_core::feeds::purge::PurgeJob::new(
+            c.state.clone(),
+            "f",
+            run,
+        )),
+    );
+
+    tokio::time::timeout(Duration::from_secs(30), at_handoff)
+        .await
+        .expect("PurgeJob reaches hand-off pause before dirty.mark")
+        .unwrap();
+
+    // At this exact point the purge transaction committed and `purge_done` ran, while
+    // `dirty.mark` has not run yet and the compiler has no build queued. The heavy lane must
+    // still report busy so waiters cannot return early.
+    let purges_left: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_purges WHERE feed_id = 'f'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(purges_left, 0, "purge transaction already committed");
+    assert!(
+        c.state.feeds.dirty().pending().is_empty(),
+        "dirty.mark not run yet"
+    );
+    assert!(c.state.compiler.idle(), "compiler has no build yet");
+    assert!(
+        !c.state.scheduler.heavy.idle(),
+        "heavy lane stays busy across PurgeJob hand-off"
+    );
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    let mut purge_settled = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut purge_settled)
+            .await
+            .is_err(),
+        "settled() must wait across the PurgeJob hand-off before dirty.mark"
+    );
+
+    // Hold the rebuild triggered by the purge's dirty mark at commit and continuously sample
+    // `is_settled` across releasing the purge hand-off: it must never read true in between.
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_settled = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_settled);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_settled(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_handoff.send(()).unwrap();
+    // Drive `purge_settled` while waiting for the rebuild to reach commit (since `settled()`
+    // flushes the dirty set to start the build immediately instead of waiting 10 s).
+    let (commit_reached, settled_early) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), at_commit) => {
+            res.expect("rebuild reaches commit").unwrap();
+            (true, false)
+        }
+        () = &mut purge_settled => (false, true),
+    };
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !settled_early && commit_reached,
+        "settled() must not return before the purge-triggered rebuild commits"
+    );
+    assert!(
+        !saw_false_settled.load(Ordering::Acquire),
+        "is_settled must never read true across PurgeJob -> dirty.mark -> flush -> build hand-off"
+    );
+
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), purge_settled)
+        .await
+        .expect("settled() finishes after purge rebuild and edge publish");
+
+    let h2 = build_row(&c, "b").await.unwrap().1.expect("rebuilt head");
+    assert_ne!(h2, h1, "bundle rebuilt after purge");
+    let (bundle, pages, _) = load(&c, &h2);
+    assert_eq!(
+        decide(&bundle, &pages, &Q::name("a.example")),
+        "none",
+        "purged feed rules cleared before settled() returned"
+    );
+    assert!(c.state.feeds.dirty().idle());
+    assert!(c.state.edges.publisher.idle());
+}

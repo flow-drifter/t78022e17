@@ -26,12 +26,36 @@ pub trait BuildSink: Send + Sync + 'static {
     fn build(&self, bundle: &str, feeds: Vec<String>);
 }
 
+#[derive(Default)]
+struct DirtyState {
+    pending: BTreeMap<String, BTreeSet<String>>,
+    /// Active `flush()` or debounce callbacks handing removed bundles to the build sink: while
+    /// non-zero, a bundle has left `pending` but may not have reached the compiler yet.
+    dispatching: usize,
+}
+
+struct DispatchFinish {
+    state: Arc<Mutex<DirtyState>>,
+    activity: Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Drop for DispatchFinish {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.dispatching = s.dispatching.saturating_sub(1);
+        }
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
 /// The dirty bundles and their debouncer.
 #[derive(Clone)]
 pub struct Dirty {
-    pending: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
+    state: Arc<Mutex<DirtyState>>,
     sink: Arc<ArcSwapOption<Box<dyn BuildSink>>>,
     debounce: Debouncer<String>,
+    /// Bumped whenever `pending` or `dispatching` changes ([`Dirty::activity`]).
+    activity: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl Default for Dirty {
@@ -42,23 +66,33 @@ impl Default for Dirty {
 
 impl Dirty {
     pub fn new(delay: Duration, max_wait: Duration) -> Self {
-        let pending: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>> = Arc::default();
+        let state: Arc<Mutex<DirtyState>> = Arc::default();
         let sink: Arc<ArcSwapOption<Box<dyn BuildSink>>> = Arc::default();
-        let (p2, s2) = (pending.clone(), sink.clone());
+        let activity = Arc::new(tokio::sync::watch::Sender::new(0));
+        let (st2, s2, act2) = (state.clone(), sink.clone(), activity.clone());
         let debounce = Debouncer::with_max_wait(delay, max_wait, move |bundle: String| {
             let Some(sink) = s2.load_full() else {
                 tracing::debug!(bundle = %bundle, "bundle dirty; no compiler registered yet");
                 return;
             };
-            let feeds = p2.lock().ok().and_then(|mut m| m.remove(&bundle));
+            let feeds = st2.lock().ok().and_then(|mut s| {
+                let feeds = s.pending.remove(&bundle)?;
+                s.dispatching += 1;
+                Some(feeds)
+            });
             if let Some(feeds) = feeds {
+                let _finish = DispatchFinish {
+                    state: st2.clone(),
+                    activity: act2.clone(),
+                };
                 sink.build(&bundle, feeds.into_iter().collect());
             }
         });
         Self {
-            pending,
+            state,
             sink,
             debounce,
+            activity,
         }
     }
 
@@ -69,9 +103,9 @@ impl Dirty {
     pub fn set_sink(&self, sink: Box<dyn BuildSink>) {
         self.sink.store(Some(Arc::new(sink)));
         let bundles: Vec<String> = self
-            .pending
+            .state
             .lock()
-            .map(|m| m.keys().cloned().collect())
+            .map(|s| s.pending.keys().cloned().collect())
             .unwrap_or_default();
         for b in bundles {
             self.debounce.trigger(b);
@@ -80,27 +114,50 @@ impl Dirty {
 
     /// Marks `bundles` dirty because `feed` changed. Bounded by the number of bundles.
     pub fn mark(&self, bundles: &[String], feed: &str) {
-        for b in bundles {
-            if let Ok(mut m) = self.pending.lock() {
-                let feeds = m.entry(b.clone()).or_default();
+        if bundles.is_empty() {
+            return;
+        }
+        if let Ok(mut s) = self.state.lock() {
+            for b in bundles {
+                let feeds = s.pending.entry(b.clone()).or_default();
                 if feeds.len() < 4096 {
                     feeds.insert(feed.to_string());
                 }
             }
+        }
+        for b in bundles {
             if !self.debounce.trigger(b.clone()) {
                 tracing::warn!(bundle = %b, "too many dirty bundles at once");
             }
         }
+        self.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// The bundles waiting for a build, with the feeds that changed.
     pub fn pending(&self) -> BTreeMap<String, BTreeSet<String>> {
-        self.pending.lock().map(|m| m.clone()).unwrap_or_default()
+        self.state.lock().map(|s| s.pending.clone()).unwrap_or_default()
+    }
+
+    /// True when no bundle waits in the dirty set and none is being handed off to the build sink.
+    pub fn idle(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.pending.is_empty() && s.dispatching == 0)
+            .unwrap_or(true)
+    }
+
+    /// Changes whenever what [`Dirty::pending`] or [`Dirty::idle`] reports may have changed.
+    pub fn activity(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.activity.subscribe()
     }
 
     /// Takes a bundle's pending mark (a compiler that builds on its own schedule).
     pub fn take(&self, bundle: &str) -> Option<BTreeSet<String>> {
-        self.pending.lock().ok().and_then(|mut m| m.remove(bundle))
+        let taken = self.state.lock().ok().and_then(|mut s| s.pending.remove(bundle));
+        if taken.is_some() {
+            self.activity.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        taken
     }
 
     /// Hands every pending bundle to the compiler now, without waiting for its quiet time (tests
@@ -109,10 +166,23 @@ impl Dirty {
     pub fn flush(&self) {
         let Some(sink) = self.sink.load_full() else { return };
         let pending = self
-            .pending
+            .state
             .lock()
-            .map(|mut m| std::mem::take(&mut *m))
+            .map(|mut s| {
+                let taken = std::mem::take(&mut s.pending);
+                if !taken.is_empty() {
+                    s.dispatching += 1;
+                }
+                taken
+            })
             .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let _finish = DispatchFinish {
+            state: self.state.clone(),
+            activity: self.activity.clone(),
+        };
         for (bundle, feeds) in pending {
             sink.build(&bundle, feeds.into_iter().collect());
         }
@@ -213,5 +283,49 @@ mod tests {
         // Its timer runs out later and finds nothing more to hand over.
         tokio::time::sleep(Duration::from_secs(11)).await;
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    /// #144 item 17: `Dirty::idle()` stays false while a bundle is being handed off to the build
+    /// sink (either via `flush()` or the debounce timer), and `activity()` bumps on mark and end.
+    #[tokio::test(start_paused = true)]
+    async fn idle_stays_false_during_sink_dispatch_and_activity_signals_changes() {
+        struct InspectSink {
+            dirty: Dirty,
+            saw_idle_during_build: Arc<Mutex<Vec<bool>>>,
+        }
+        impl BuildSink for InspectSink {
+            fn build(&self, _bundle: &str, _feeds: Vec<String>) {
+                self.saw_idle_during_build.lock().unwrap().push(self.dirty.idle());
+            }
+        }
+
+        let d = Dirty::new(Duration::from_secs(10), Duration::from_secs(30));
+        let saw_idle = Arc::new(Mutex::new(Vec::new()));
+        d.set_sink(Box::new(InspectSink {
+            dirty: d.clone(),
+            saw_idle_during_build: saw_idle.clone(),
+        }));
+        let mut act = d.activity();
+        act.borrow_and_update();
+        assert!(d.idle());
+
+        // `flush()` hand-off keeps `idle()` false until the sink returns.
+        d.mark(&["b1".into()], "f1");
+        assert!(!d.idle());
+        assert!(act.has_changed().unwrap(), "mark bumps activity");
+        act.borrow_and_update();
+        d.flush();
+        assert!(d.idle());
+        assert!(act.has_changed().unwrap(), "flush end bumps activity");
+        act.borrow_and_update();
+
+        // Debounced hand-off keeps `idle()` false until the sink returns.
+        d.mark(&["b2".into()], "f2");
+        assert!(!d.idle());
+        act.borrow_and_update();
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(d.idle());
+        assert!(act.has_changed().unwrap(), "debounce end bumps activity");
+        assert_eq!(*saw_idle.lock().unwrap(), vec![false, false]);
     }
 }

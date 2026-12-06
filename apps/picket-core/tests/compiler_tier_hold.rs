@@ -123,3 +123,232 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
         "nothing registered, run or released"
     );
 }
+
+/// #144 item 15: proposal registration, dry-run start fallback and completion/failure timestamps
+/// all use core's clock, so controlled-clock runs hold for exactly `DRY_RUN_HOLD` whether the
+/// manual clock is ahead of or behind host time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controlled_clock_places_tier_hold_release_and_dry_run_timestamps() {
+    use std::time::Duration;
+
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::BuildCx;
+    use picket_core::compiler::spec::Spec;
+    use picket_core::compiler::tier::{self, DRY_RUN_HOLD, DryRunJob};
+    use picket_core::scheduler::{HeavyJob, Priority, Step};
+
+    let future: Timestamp = "2030-06-01T12:00:00Z".parse().unwrap();
+    let time = ManualTime::starting_at(future);
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::wait::park_analysis(&c).await;
+    common::settled(&c).await;
+
+    manual_feed(&c, "f-cold", json!({})).await;
+    save(&c, "f-cold", "||a.example^\n||b.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-cold"}]}),
+    )
+    .await;
+    build(&c, "b1").await.expect("initial hot head");
+    common::settled(&c).await;
+
+    let spec_of = |c: &common::Core| {
+        let st = c.state.clone();
+        async move {
+            let model = st.config.model().await.unwrap();
+            Spec::of(model.bundles.get("b1").unwrap(), &model)
+        }
+    };
+    let dry_run_row = |c: &common::Core| {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(|db| Ok::<_, anyhow::Error>(tier::last_dry_run(db, "b1")?))
+                .await
+                .unwrap()
+        }
+    };
+
+    // Hold the heavy lane so `submit_dry_runs` registers the proposal via `register()` while the
+    // queued `DryRunJob` waits behind our blocker.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let (unblock_tx, unblock) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "hold-dry-run", Priority::P0, move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = entered_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = unblock.await;
+            Ok(())
+        });
+    tokio::time::timeout(common::wait::LIMIT, entered)
+        .await
+        .expect("blocker starts on heavy lane")
+        .unwrap();
+
+    // Case 1: manual clock ahead of host time. Under host time `register()` would have stamped
+    // the past, releasing the hold immediately instead of waiting DRY_RUN_HOLD.
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("compiler to register the cold proposal", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+
+    let row = dry_run_row(&c).await.expect("proposal registered");
+    assert_eq!(row.status, "running");
+    assert_eq!(row.started_at, c.state.clock.now_ts());
+
+    let spec = spec_of(&c).await;
+    let cx = BuildCx::of(&c.state);
+    time.advance(DRY_RUN_HOLD - Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, spec.clone()).await.unwrap();
+    assert_ne!(eff.def_hash, spec.def_hash, "still held 1 s before DRY_RUN_HOLD");
+
+    time.advance(Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, spec.clone()).await.unwrap();
+    assert_eq!(eff.def_hash, spec.def_hash, "released at DRY_RUN_HOLD");
+
+    // Case 2: manual clock behind host time. Under host time `register()` would have stamped
+    // the future, so advancing DRY_RUN_HOLD would never release the hold.
+    let past: Timestamp = "2025-01-15T12:00:00Z".parse().unwrap();
+    time.step_wall(past - time.now());
+    assert_eq!(time.now(), past);
+
+    // Moving all feeds back to hot is a tier change after the cold split was released.
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f-cold", "tier": "hot"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("compiler to register the hot proposal", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+
+    let row = dry_run_row(&c).await.expect("hot proposal registered");
+    assert_eq!(row.status, "running");
+    assert_eq!(row.started_at, c.state.clock.now_ts());
+
+    let hot_spec = spec_of(&c).await;
+    time.advance(DRY_RUN_HOLD - Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, hot_spec.clone()).await.unwrap();
+    assert_ne!(eff.def_hash, hot_spec.def_hash, "still held on past clock");
+
+    time.advance(Duration::from_secs(1));
+    let eff = tier::effective_spec(&cx, hot_spec.clone()).await.unwrap();
+    assert_eq!(
+        eff.def_hash, hot_spec.def_hash,
+        "released on past clock at DRY_RUN_HOLD"
+    );
+
+    // Release the blocker and settle before exercising `start_run` and `dry_run_step` directly.
+    unblock_tx.send(()).unwrap();
+    common::settled(&c).await;
+
+    // Case 3: `DryRunJob::step` starting without a prior `register()` row uses core's clock for
+    // both `started_at` (fallback in `start_run`) and `finished_at` (done and failed paths).
+    c.state.compiler.set_dry_runs_paused(true);
+    c.state.compiler.set_step_rows(Some(1));
+
+    // Seed two logged block keys in the manual clock's current hour so the dry run takes >1 step.
+    let at = time.now();
+    let hour = picket_core::logs::partition::hour_start(&at);
+    let store = c.state.logs.writer().store().clone();
+    {
+        let p = store.open(&hour, true).unwrap().unwrap();
+        let ts_s = picket_core::util::ts(&at);
+        for (seq, key) in [(1i64, "a.example"), (2, "b.example")] {
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, bundle, decision, rule_key, match_kind)
+                     VALUES ('e1', 'boot1', ?1, ?2, 'b1', 'block', ?3, 'exact')",
+                    rusqlite::params![seq, ts_s, key],
+                )
+                .unwrap();
+        }
+    }
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM tier_dry_runs WHERE bundle_id = 'b1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let start_ts = c.state.clock.now_ts();
+    let mut job = DryRunJob::new(cx.clone(), hot_spec.clone());
+    assert_eq!(job.step().await.unwrap(), Step::More);
+    let mid = dry_run_row(&c).await.expect("running dry run row");
+    assert_eq!(mid.status, "running");
+    assert_eq!(mid.started_at, start_ts, "start_run fallback uses core's clock");
+    assert_eq!(mid.finished_at, None);
+
+    time.advance(Duration::from_secs(120));
+    let finish_ts = c.state.clock.now_ts();
+    while job.step().await.unwrap() == Step::More {}
+    let done = dry_run_row(&c).await.expect("finished dry run row");
+    assert_eq!(done.status, "done");
+    assert_eq!(done.started_at, start_ts);
+    assert_eq!(
+        done.finished_at.as_deref(),
+        Some(finish_ts.as_str()),
+        "done finished_at uses core's clock"
+    );
+
+    // Failed dry-run step also stamps `finished_at` from core's clock.
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM tier_dry_runs WHERE bundle_id = 'b1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let part_path = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|(h, _)| *h == hour)
+        .expect("seeded partition path")
+        .1;
+    std::fs::write(&part_path, b"not a sqlite database").unwrap();
+
+    time.advance(Duration::from_secs(60));
+    let fail_ts = c.state.clock.now_ts();
+    let mut failing = DryRunJob::new(cx, hot_spec);
+    assert_eq!(failing.step().await.unwrap(), Step::Done);
+    let failed = dry_run_row(&c).await.expect("failed dry run row");
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.started_at, fail_ts);
+    assert_eq!(
+        failed.finished_at.as_deref(),
+        Some(fail_ts.as_str()),
+        "failed finished_at uses core's clock"
+    );
+}

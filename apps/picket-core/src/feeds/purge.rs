@@ -163,16 +163,37 @@ impl PurgeJob {
             })
             .await
     }
+    /// Completes a successful purge's hand-off while the heavy job is still running: frees the
+    /// feed id (`purge_done`) and marks every bundle naming it dirty before the heavy lane clears
+    /// `running`, so idle/settled waiters never observe an idle gap before `dirty.mark`.
+    async fn handoff(&self) {
+        self.state.feeds.purge_done(&self.state, &self.feed);
+        #[cfg(feature = "testkit")]
+        if let Some(pause) = self.state.feeds.take_purge_handoff_pause() {
+            pause.await;
+        }
+        // The bundles naming the id read it at the purge from now on (its store closed): they
+        // build again (bundles.md §2; `compiler::spec::snapshot`).
+        if let Ok(model) = self.state.config.model().await {
+            let bundles: Vec<String> = model
+                .bundles
+                .values()
+                .filter(|b| b.feeds.iter().any(|f| f.feed == self.feed))
+                .map(|b| b.id.clone())
+                .collect();
+            if !bundles.is_empty() {
+                self.state.feeds.dirty().mark(&bundles, &self.feed);
+            }
+        }
+    }
 }
 
 impl Drop for PurgeJob {
     fn drop(&mut self) {
-        let (state, feed, run, done) = (
-            self.state.clone(),
-            std::mem::take(&mut self.feed),
-            self.run,
-            self.done,
-        );
+        if self.done {
+            return;
+        }
+        let (state, feed, run) = (self.state.clone(), std::mem::take(&mut self.feed), self.run);
         let Ok(h) = tokio::runtime::Handle::try_current() else {
             return; // shutting down: the next start resumes the purge
         };
@@ -180,23 +201,6 @@ impl Drop for PurgeJob {
             return; // likewise: the lane closed at shutdown
         }
         h.spawn(async move {
-            if done {
-                state.feeds.purge_done(&state, &feed);
-                // The bundles naming the id read it at the purge from now on (its store
-                // closed): they build again (bundles.md §2; `compiler::spec::snapshot`).
-                if let Ok(model) = state.config.model().await {
-                    let bundles: Vec<String> = model
-                        .bundles
-                        .values()
-                        .filter(|b| b.feeds.iter().any(|f| f.feed == feed))
-                        .map(|b| b.id.clone())
-                        .collect();
-                    if !bundles.is_empty() {
-                        state.feeds.dirty().mark(&bundles, &feed);
-                    }
-                }
-                return;
-            }
             // Failed (or dropped by a full queue): the feed id stays busy and the purge is tried
             // again, never skipped (a feed created again must not inherit a partial set).
             tokio::select! {
@@ -221,6 +225,7 @@ impl HeavyJob for PurgeJob {
             self.finish().await?;
             self.done = true;
             tracing::info!(feed = %self.feed, run = self.run, "retired a deleted feed's data");
+            self.handoff().await;
             Ok(Step::Done)
         })
     }

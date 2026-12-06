@@ -507,6 +507,10 @@ pub struct Feeds {
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
+    /// Awaited by the next successful [`purge::PurgeJob`] after `purge_done` and before reading
+    /// the model / marking dependent bundles dirty (tests).
+    #[cfg(feature = "testkit")]
+    purge_handoff_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
 }
 
 /// The bundled catalogue, for unit tests; a running core uses the catalogue it was started
@@ -566,6 +570,8 @@ impl Feeds {
             sqs: sqs::Tasks::default(),
             maintain: Arc::default(),
             reloading: Arc::default(),
+            #[cfg(feature = "testkit")]
+            purge_handoff_pause: Mutex::new(None),
         }
     }
 
@@ -759,6 +765,25 @@ impl Feeds {
         tokio::sync::oneshot::Sender<()>,
     ) {
         self.sqs.pause_once(point)
+    }
+
+    /// Awaits `pause` in the next successful [`purge::PurgeJob`] after `purge_done` and before
+    /// reading the configuration model and marking dependent bundles dirty (tests).
+    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_purge_handoff(&self, pause: futures_util::future::BoxFuture<'static, ()>) {
+        *self
+            .purge_handoff_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_purge_handoff_pause(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        self.purge_handoff_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// True while a check of the provider is in progress.

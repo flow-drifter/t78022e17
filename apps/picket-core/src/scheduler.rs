@@ -421,6 +421,19 @@ impl HeavyLane {
         self.inner.queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
+    /// True when no job is queued or running. Takes the queue lock then the stats lock (the same
+    /// order as [`Self::pick`] and [`Self::queue_view`]) so an observer never pairs an empty
+    /// queue before a requeue or follow-up submission with `running == None` after a step ends.
+    pub fn idle(&self) -> bool {
+        let Ok(q) = self.inner.queue.lock() else {
+            return true;
+        };
+        let Ok(s) = self.inner.stats.lock() else {
+            return q.is_empty();
+        };
+        q.is_empty() && s.running.is_none()
+    }
+
     pub fn stats(&self) -> HeavyStats {
         self.inner.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -650,11 +663,16 @@ impl HeavyLane {
             let ended = match r {
                 Ok(Step::More) => (!self.requeue(entry)).then_some("superseded"),
                 Ok(Step::Done) => {
+                    // Drop the finished job before clearing `running`, so any Drop guard (such
+                    // as `RunGuard` clearing a build mark and resubmitting merged requests)
+                    // finishes before the lane reports idle.
+                    drop(entry);
                     self.bump(|s| s.completed += 1);
                     tracing::debug!(job = %label, ms = picket_api::duration::as_millis_u64(started.elapsed()), "heavy job done");
                     Some("ok")
                 }
                 Err(e) => {
+                    drop(entry);
                     self.bump(|s| s.failed += 1);
                     tracing::warn!(job = %label, error = %format!("{e:#}"), "heavy job failed");
                     Some("failed")
@@ -1964,6 +1982,106 @@ mod tests {
         .await
         .expect("the lane signals the job's end");
         assert_eq!(log.lock().unwrap().len(), 3);
+        stop.cancel();
+        worker.await.unwrap();
+    }
+
+    /// #144 item 17: `HeavyLane::idle()` takes queue and stats locks together and finished jobs
+    /// drop before `running` clears, so an observer never sees `idle() == true` across a
+    /// multi-step requeue or a follow-up submitted in `Drop`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_stays_false_across_requeues_and_drop_followups() {
+        struct DropFollowUp {
+            lane: HeavyLane,
+            remaining: usize,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl HeavyJob for DropFollowUp {
+            fn kind(&self) -> &str {
+                "chain"
+            }
+            fn target(&self) -> &str {
+                "t"
+            }
+            fn step(&mut self) -> BoxFuture<'_, anyhow::Result<Step>> {
+                Box::pin(async move {
+                    if self.remaining > 1 {
+                        self.remaining -= 1;
+                        Ok(Step::More)
+                    } else {
+                        Ok(Step::Done)
+                    }
+                })
+            }
+        }
+
+        impl Drop for DropFollowUp {
+            fn drop(&mut self) {
+                if self.remaining == 1 {
+                    let started = Arc::clone(&self.started);
+                    let release = Arc::clone(&self.release);
+                    self.lane
+                        .submit_fn("followup", "t", Priority::P0, move || async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(())
+                        });
+                }
+            }
+        }
+
+        let lane = HeavyLane::new(100, Duration::from_secs(600));
+        let followup_started = Arc::new(Notify::new());
+        let release_followup = Arc::new(Notify::new());
+        lane.submit(
+            Priority::P0,
+            Box::new(DropFollowUp {
+                lane: lane.clone(),
+                remaining: 50,
+                started: Arc::clone(&followup_started),
+                release: Arc::clone(&release_followup),
+            }),
+        );
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn(lane.clone().run(stop.clone()));
+        let sampling_stop = Arc::new(AtomicBool::new(false));
+        let saw_false_idle = Arc::new(AtomicBool::new(false));
+        let obs_lane = lane.clone();
+        let obs_stop = Arc::clone(&sampling_stop);
+        let obs_bad = Arc::clone(&saw_false_idle);
+        let observer = std::thread::spawn(move || {
+            while !obs_stop.load(Ordering::Acquire) {
+                if obs_lane.idle() {
+                    obs_bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(30), followup_started.notified())
+            .await
+            .expect("follow-up job starts");
+        sampling_stop.store(true, Ordering::Release);
+        observer.join().unwrap();
+        assert!(
+            !saw_false_idle.load(Ordering::Acquire),
+            "idle() must stay false across Step::More requeues and Drop follow-up submission"
+        );
+        release_followup.notify_one();
+        let mut activity = lane.activity();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                activity.borrow_and_update();
+                if lane.idle() {
+                    return;
+                }
+                activity.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("lane becomes idle after follow-up ends");
         stop.cancel();
         worker.await.unwrap();
     }

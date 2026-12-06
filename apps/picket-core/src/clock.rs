@@ -27,8 +27,8 @@
 //! without waiting. Code that still reads the system time keeps running in real time beside it.
 //! So only paths that read both their deadlines and "now" through the clock can be driven.
 //! So far those are the compiler's failure retries, the times its builds and failures record,
-//! and the time a proposed tier split's dry run and release are decided at (#158). Other paths
-//! move over as their tests need it.
+//! bundle retention's cutoffs and stamps, and the time a proposed tier split's dry run and
+//! release are decided at (#158, #130, #144). Other paths move over as their tests need it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

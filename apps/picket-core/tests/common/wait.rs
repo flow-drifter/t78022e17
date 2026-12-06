@@ -27,10 +27,10 @@
 //!
 //! **Manual time.** Start a core with `StartOptions { time: Some(ManualTime::new()), .. }` (or
 //! [`super::start_core_at`]). The compiler's failure retries, the times its builds and failures
-//! record and its tier dry runs' decisions then follow that clock: `m.advance(RETRY_AFTER)`
-//! makes a retry due at once. Everything else still runs in real time, including the feeds' 10 s
-//! dirty-set debounce, the heavy lane's aging and the edge publisher. `picket_core::clock` lists
-//! what follows the clock.
+//! record, bundle retention and its tier dry runs' timestamps and decisions then follow that
+//! clock: `m.advance(RETRY_AFTER)` makes a retry due at once. Everything else still runs in real
+//! time, including the feeds' 10 s dirty-set debounce, the heavy lane's aging and the edge
+//! publisher. `picket_core::clock` lists what follows the clock.
 
 use std::future::Future;
 use std::time::Duration;
@@ -54,6 +54,7 @@ pub struct Signals {
     config: watch::Receiver<u64>,
     feeds_seen: watch::Receiver<u64>,
     edges_seen: watch::Receiver<u64>,
+    dirty: watch::Receiver<u64>,
 }
 
 impl Signals {
@@ -66,6 +67,7 @@ impl Signals {
             config: state.config.subscribe(),
             feeds_seen: state.feeds.config_seen().subscribe(),
             edges_seen: state.edges.config_seen.subscribe(),
+            dirty: state.feeds.dirty().activity(),
         }
     }
 
@@ -85,6 +87,7 @@ impl Signals {
                 self.config.borrow_and_update();
                 self.feeds_seen.borrow_and_update();
                 self.edges_seen.borrow_and_update();
+                self.dirty.borrow_and_update();
                 if check().await {
                     return;
                 }
@@ -95,6 +98,7 @@ impl Signals {
                     r = self.config.changed() => gone(r),
                     r = self.feeds_seen.changed() => gone(r),
                     r = self.edges_seen.changed() => gone(r),
+                    r = self.dirty.changed() => gone(r),
                 }
             }
         })
@@ -120,7 +124,7 @@ fn gone(r: Result<(), watch::error::RecvError>) {
 pub fn pending(s: &SharedState) -> String {
     let h = s.scheduler.heavy.stats();
     format!(
-        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; dirty bundles {:?}; edge publisher idle: {}",
+        "compiler {:?}; heavy lane running {:?}, {} queued; configuration generation {}, acted on by the compiler {}, the feeds {}, the edges {}; dirty bundles {:?} (idle: {}); edge publisher idle: {}",
         s.compiler.pending(),
         h.running,
         s.scheduler.heavy.depth(),
@@ -129,22 +133,79 @@ pub fn pending(s: &SharedState) -> String {
         s.feeds.config_seen().get(),
         s.edges.config_seen.get(),
         s.feeds.dirty().pending().keys().collect::<Vec<_>>(),
+        s.feeds.dirty().idle(),
         s.edges.publisher.idle(),
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdleEpoch {
+    config: u64,
+    compiler: u64,
+    heavy: u64,
+    feeds_seen: u64,
+    edges_seen: u64,
+}
+
+fn idle_epoch(s: &SharedState) -> IdleEpoch {
+    IdleEpoch {
+        config: *s.config.subscribe().borrow(),
+        compiler: *s.compiler.activity().borrow(),
+        heavy: *s.scheduler.heavy.activity().borrow(),
+        feeds_seen: s.feeds.config_seen().get(),
+        edges_seen: s.edges.config_seen.get(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettledEpoch {
+    idle: IdleEpoch,
+    publisher: u64,
+    dirty: u64,
+}
+
+fn settled_epoch(s: &SharedState) -> SettledEpoch {
+    SettledEpoch {
+        idle: idle_epoch(s),
+        publisher: *s.edges.publisher.activity().borrow(),
+        dirty: *s.feeds.dirty().activity().borrow(),
+    }
+}
+
 /// True when no build is requested, queued or running, the heavy lane is empty and idle, and the
-/// compiler, the feeds and the edges have acted on the current configuration. Each of them
-/// reacts to a commit in its own task, so without their marks a check right after a commit
-/// could pass before they queued the work it sets off.
+/// compiler, the feeds and the edges have acted on the current configuration. Each subscriber
+/// queues the work a commit sets off before marking that generation seen, so acknowledgments are
+/// checked before the queues and the signal epoch is verified unchanged afterwards so a torn
+/// sample across a commit, acknowledgment or hand-off never passes as idle.
 pub fn is_idle(s: &SharedState) -> bool {
-    let generation = *s.config.subscribe().borrow();
-    s.compiler.idle()
-        && s.scheduler.heavy.depth() == 0
-        && s.scheduler.heavy.stats().running.is_none()
-        && s.compiler.config_seen() >= generation
-        && s.feeds.config_seen().get() >= generation
-        && s.edges.config_seen.get() >= generation
+    let before = idle_epoch(s);
+    if s.compiler.config_seen() < before.config
+        || s.feeds.config_seen().get() < before.config
+        || s.edges.config_seen.get() < before.config
+    {
+        return false;
+    }
+    if !s.compiler.idle() || !s.scheduler.heavy.idle() {
+        return false;
+    }
+    idle_epoch(s) == before
+}
+
+/// True when [`is_idle`] holds, no bundle waits in or is leaving the feeds' dirty set, and the
+/// edge publisher is idle — all sampled consistently across signal epochs.
+pub fn is_settled(s: &SharedState) -> bool {
+    let before = settled_epoch(s);
+    if s.compiler.config_seen() < before.idle.config
+        || s.feeds.config_seen().get() < before.idle.config
+        || s.edges.config_seen.get() < before.idle.config
+    {
+        return false;
+    }
+    if !s.feeds.dirty().idle() || !s.compiler.idle() || !s.scheduler.heavy.idle() || !s.edges.publisher.idle()
+    {
+        return false;
+    }
+    settled_epoch(s) == before
 }
 
 /// Pauses the log analysis loop and waits until it has parked. `set_paused` alone leaves a turn
@@ -186,13 +247,36 @@ pub async fn settled(c: &Core) {
         .until("core's startup work to settle", || {
             let s = s.clone();
             async move {
+                let before = settled_epoch(&s);
+                if s.compiler.config_seen() < before.idle.config
+                    || s.feeds.config_seen().get() < before.idle.config
+                    || s.edges.config_seen.get() < before.idle.config
+                {
+                    return false;
+                }
                 let dirty = s.feeds.dirty();
                 if !dirty.pending().is_empty() {
                     // The compiler's request wakes the wait.
                     dirty.flush();
                     return false;
                 }
-                is_idle(&s) && s.edges.publisher.idle()
+                if !dirty.idle()
+                    || !s.compiler.idle()
+                    || !s.scheduler.heavy.idle()
+                    || !s.edges.publisher.idle()
+                {
+                    return false;
+                }
+                // Re-check dirty after heavy/compiler/publisher: a feed run could have marked
+                // a bundle dirty right before the heavy lane went idle.
+                if !dirty.pending().is_empty() {
+                    dirty.flush();
+                    return false;
+                }
+                if !dirty.idle() {
+                    return false;
+                }
+                settled_epoch(&s) == before
             }
         })
         .await;
