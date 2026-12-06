@@ -1371,7 +1371,7 @@ impl FwClient {
             // so a move the watch missed doesn't leave the device it left as the owner the ack
             // is checked against should the address age out before it.
             seen = Some((current, at));
-            self.note_sighting(src, current, at);
+            self.note_sighting(inf, src, current, at);
             // The neighbour table can learn a MAC before maintenance handles its
             // `Gained`: an unowned (seeded) entry is adopted on first discovery here
             // too, as [`Self::neighbour_event`] would, but never after a known move.
@@ -1982,16 +1982,28 @@ impl FwClient {
     /// Records on the query path that an answer saw `ip` with `mac` in the observation `at`, so
     /// the ack of another answer's key on the same address, to another destination, finds it
     /// ([`Self::ack_owner`]). Never over a later observation, and without allocating: a recorded
-    /// address is updated in place, and a new one takes the room the map keeps spare (none left
-    /// only after more new addresses than that between two records off the query path).
-    fn note_sighting(&self, ip: IpAddr, mac: Mac, at: u64) {
-        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(e) = g.get_mut(&ip) {
-            if e.1 < at {
-                *e = (mac, at);
+    /// address is updated in place, and a new one takes the room the map keeps spare. With no
+    /// room (more new addresses than that between two records off the query path, or the map
+    /// at its bound), the observation goes to the address's other flights in `inflight` instead,
+    /// whose acks are the ones that could still miss it.
+    fn note_sighting(&self, inflight: &mut HashMap<FwKey, Flight>, ip: IpAddr, mac: Mac, at: u64) {
+        {
+            let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(e) = g.get_mut(&ip) {
+                if e.1 < at {
+                    *e = (mac, at);
+                }
+                return;
             }
-        } else if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
-            g.insert(ip, (mac, at));
+            if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
+                g.insert(ip, (mac, at));
+                return;
+            }
+        }
+        for (_, f) in inflight.iter_mut().filter(|(k, _)| k.src == Some(ip)) {
+            if f.seen.is_none_or(|(_, since)| since < at) {
+                f.seen = Some((mac, at));
+            }
         }
     }
 
@@ -5377,6 +5389,54 @@ mod tests {
             dns_granted(&c, &k2, &m),
             "m's answer, checked later while ip was m's"
         );
+    }
+
+    /// As above with the last-seen record at its bound and the address in it for neither
+    /// answer, so neither observation can be recorded there: the later one goes to the earlier
+    /// answer's flight instead, and its ack is still refused.
+    #[tokio::test]
+    async fn a_later_answers_observation_reaches_an_earlier_flight_at_the_bound() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let (k1, k2) = (
+            pkey("192.168.1.50", "100.100.100.100"),
+            pkey("192.168.1.50", "100.100.100.101"),
+        );
+        let ip = k1.src.unwrap();
+        c.neighbours.replace(&[(ip, b)]);
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 {
+            c.saw(
+                IpAddr::from((0x0a00_0000 | i).to_be_bytes()),
+                [0x02, 0, 0, 0, 0, 9],
+            );
+        }
+        assert!(c.last_seen.lock().unwrap().len() > crate::neighbours::MAX_ADDRESSES);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let first = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, b, k1.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || !ops_on(&f, &k1).is_empty()).await);
+        // ip moves to m; the watch's event for it never arrives.
+        c.neighbours.replace(&[(ip, m)]);
+        let second = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, m, k2.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k2)).await);
+        assert!(!c.last_seen.lock().unwrap().contains_key(&ip));
+        c.neighbours.replace(&[]);
+        pause.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert!(
+            !dns_granted(&c, &k1, &b),
+            "b's grant on the address m was seen with since"
+        );
+        assert!(dns_granted(&c, &k2, &m));
     }
 
     /// A lookup that finds a move in the table (the watch's event lost) while an answer is
