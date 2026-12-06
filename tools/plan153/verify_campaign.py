@@ -349,12 +349,14 @@ def _check_block_fstype(fstype, context):
     return ft
 
 
-def _check_external_mount_options(mount_options, context):
+def _check_mount_options(mount_options, ft, context):
     if not mount_options:
         return
     for raw_opt in str(mount_options).split(","):
         opt = raw_opt.strip()
         low = opt.lower()
+        if ft in EXT_BLOCK_FSTYPES and low.startswith("sb="):
+            raise ValidationError(f"{context}: cannot verify an alternate superblock")
         for prefix in EXTERNAL_BLOCK_MOUNT_OPTS:
             if low.startswith(prefix):
                 # Emit only the option key prefix (never the option value, which may contain a
@@ -749,7 +751,7 @@ def _check_fs_evidence(ft, fs_evidence, context, *, member_count=None):
         allowed = (f"{ft}_journal:none",) if ft == "ext2" else (f"{ft}_journal:internal", f"{ft}_journal:none")
         if ev not in allowed:
             raise ValidationError(
-                f"{context}: invalid storage_fs_evidence={ev!r} for {ft} "
+                f"{context}: invalid storage_fs_evidence for {ft} "
                 f"(expected one of {allowed!r})"
             )
         return
@@ -757,7 +759,7 @@ def _check_fs_evidence(ft, fs_evidence, context, *, member_count=None):
         expected = f"btrfs_devinfo:complete_healthy_{member_count}"
         if ev != expected:
             raise ValidationError(
-                f"{context}: invalid storage_fs_evidence={ev!r} for btrfs "
+                f"{context}: invalid storage_fs_evidence for btrfs "
                 f"(expected {expected!r})"
             )
         return
@@ -802,7 +804,7 @@ def resolve_storage_lineage(
     ctx = f"storage(block_dev=/dev/{block_dev})"
     _check_physical_whole_disk_name(block_dev, ctx)
     ft = _check_block_fstype(mount_fstype, ctx)
-    _check_external_mount_options(mount_options, ctx)
+    _check_mount_options(mount_options, ft, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
         raise ValidationError(f"{ctx}: missing or empty mount source")
     stripped_src = _strip_mount_subvol(mount_source)
@@ -3022,6 +3024,8 @@ def validate_machine_txt(
     for line in text.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
+            if k.startswith("storage_") and k in kv:
+                raise ValidationError(f"{ctx}: duplicate storage field")
             kv.setdefault(k, []).append(v)
 
     required_keys = ["date_utc", "product_sha", "uname", "edge_prod_sha256", "edge_prod_features"]

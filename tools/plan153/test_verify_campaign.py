@@ -2503,7 +2503,7 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         "block_dev": "nvme0n1",
                         "mount_source": "/dev/nvme0n1p1",
                         "mount_resolved": "/dev/nvme0n1p1",
-                        "fs_evidence": "ext4_journal:external",
+                        "fs_evidence": "FAKE-INVALID-EVIDENCE",
                         "block_lineage": "partition:nvme0n1p1->nvme0n1",
                     },
                     "invalid storage_fs_evidence",
@@ -2683,6 +2683,13 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
                         vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
                     self.assertNotIn("FAKE-", str(cm.exception))
+
+            st = _build_current_fixture(root / "duplicate_storage", runner="unifi-arm64")
+            with (st / "machine.txt").open("a") as machine:
+                machine.write("storage_mount_source=/dev/disk/by-uuid/FAKE-DUPLICATE\n")
+            with self.assertRaisesRegex(vc.ValidationError, "duplicate storage field") as caught:
+                vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
+            self.assertNotIn("FAKE-", str(caught.exception))
 
             # Sector granularity refusals (non-512B and non-4Kn)!
             u_bad_sec = _build_current_fixture(root / "u_bad_sec", runner="unifi-arm64", block_dev="nvme0n1")
@@ -3410,6 +3417,18 @@ fi
                 },
                 "nvme0n1",
                 "uses an external journal",
+            ),
+            (
+                "ext4_alternate_superblock",
+                {"mount_source": "/dev/nvme0n1p1", "mount_options": "rw,sb=8193"},
+                "nvme0n1",
+                "alternate superblock",
+            ),
+            (
+                "invalid_disk_argument",
+                {},
+                "/dev/disk/by-id/FAKE-DISK",
+                "invalid block device name",
             ),
             (
                 "ext4_external_journal_path_opt",

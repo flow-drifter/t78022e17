@@ -30,7 +30,7 @@ export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
   exit 1
 }
 if [[ -z $block_dev || $block_dev == */* || $block_dev == "." || $block_dev == ".." ]]; then
-  echo "ERROR: invalid block device name '$block_dev' (expected plain name like nvme0n1)" >&2
+  echo "ERROR: invalid block device name (expected a kernel name such as nvme0n1)" >&2
   exit 1
 fi
 # Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.
@@ -81,9 +81,8 @@ check_storage_args=(
 if [[ -n $mount_uuid ]]; then
   check_storage_args+=(--fs-uuid "$mount_uuid")
 fi
-if [[ -n $mount_opts ]]; then
-  check_storage_args+=(--mount-options "$mount_opts")
-fi
+[[ -n $mount_opts ]] || { echo "ERROR: cannot determine storage mount options" >&2; exit 1; }
+check_storage_args+=(--mount-options "$mount_opts")
 storage_meta=$(python3 "$validator" check-storage "${check_storage_args[@]}")
 nvme_logical_bs=$(printf '%s\n' "$storage_meta" | awk -F= '$1=="storage_logical_block_size"{print $2; exit}')
 
