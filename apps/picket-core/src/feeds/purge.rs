@@ -176,16 +176,18 @@ impl Drop for PurgeJob {
         }
         let (state, feed, run) = (self.state.clone(), std::mem::take(&mut self.feed), self.run);
         let Ok(h) = tokio::runtime::Handle::try_current() else {
+            state.feeds.clear_on_shutdown(&feed);
             return; // shutting down: the next start resumes the purge
         };
         if state.scheduler.heavy.is_closed() {
+            state.feeds.clear_on_shutdown(&feed);
             return; // likewise: the lane closed at shutdown
         }
         h.spawn(async move {
             // Failed (or dropped by a full queue): the feed id stays busy and the purge is tried
             // again, never skipped (a feed created again must not inherit a partial set).
             tokio::select! {
-                _ = state.shutdown.cancelled() => {}
+                _ = state.shutdown.cancelled() => state.feeds.clear_on_shutdown(&feed),
                 _ = tokio::time::sleep(RETRY) => super::queue_purge(&state, &feed, run),
             }
         });

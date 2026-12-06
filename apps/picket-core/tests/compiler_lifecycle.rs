@@ -1764,3 +1764,697 @@ async fn waiters_wait_for_compiler_key_damage_callback_until_rebuild_admission()
     .await
     .expect("Compiler::idle clears cleanly when on_damage finishes during shutdown");
 }
+
+/// #144 item 17: `Feeds::release` chooses the next deferred obligation and updates `busy` and
+/// queued admin accepts (`running: false -> true`) atomically under one lock, so no observer can
+/// see `busy == false`, `accept_pending == None`, `is_idle`, or `is_settled` across hand-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_hands_off_pending_accept_atomically_without_free_gap() {
+    use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    const HOST: &str = "lists.example";
+    let names =
+        |prefix: &str, n: usize| -> String { (0..n).map(|i| format!("{prefix}{i}.example\n")).collect() };
+
+    type CheckGate = Arc<Mutex<Option<(Arc<Notify>, CancellationToken)>>>;
+    let body = Arc::new(Mutex::new(names("a", 50)));
+    let gate: CheckGate = Arc::default();
+    let body_srv = Arc::clone(&body);
+    let gate_srv = Arc::clone(&gate);
+    let srv = TestServer::start(&[HOST], move |_seen: &Seen| {
+        let text = body_srv.lock().unwrap().clone();
+        if let Some((hit, release)) = gate_srv.lock().unwrap().take() {
+            hit.notify_one();
+            return Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: ReplyBody::Gated {
+                    chunk: bytes::Bytes::from(text),
+                    release,
+                },
+            };
+        }
+        Reply::ok(text)
+    })
+    .await;
+
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: srv.http_options(),
+            ..Default::default()
+        },
+    )
+    .await;
+    common::wait::park_analysis(&c).await;
+    settled(&c).await;
+
+    common::feeds::create_feed(
+        &c,
+        json!({
+            "id": "f-acc",
+            "name": "Accept Feed",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/acc.txt")},
+            "format": "plain",
+            "update_gates": {"max_change_ratio": 0.1, "min_change_allowance": 2, "confirm_after": "1h"}
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-acc",
+        json!({"id": "b-acc", "name": "b-acc", "feeds": [{"feed": "f-acc"}]}),
+    )
+    .await;
+    common::feeds::wait_until("initial provider run stored", || async {
+        runs(&c, "f-acc").await >= 1 && !c.state.feeds.is_busy("f-acc") && !c.state.feeds.is_checking("f-acc")
+    })
+    .await;
+    settled(&c).await;
+
+    // Trigger a large change so run #2 ends `held`.
+    *body.lock().unwrap() = names("b", 50);
+    common::feeds::check_now(&c, "f-acc").await;
+    settled(&c).await;
+    let (_, runs_json) = get(&c, "/feeds/f-acc/runs?limit=1").await;
+    let held = runs_json["items"][0].clone();
+    assert_eq!(held["status"], "held", "{held}");
+    let held_id = held["id"].as_i64().unwrap();
+    let held_blob = held["blob"].as_str().unwrap().to_string();
+
+    // Hold `f-acc` busy with a gated provider check returning the same held body (within
+    // `confirm_after`, so releasing the gate submits no ingest job and drops `Held` -> `release`).
+    let hit = Arc::new(Notify::new());
+    let release_check = CancellationToken::new();
+    *gate.lock().unwrap() = Some((Arc::clone(&hit), release_check.clone()));
+    let chk = common::feeds::check_provider(&c, "f-acc").await;
+    assert_eq!(chk["result"], "started", "{chk}");
+    tokio::time::timeout(Duration::from_secs(30), hit.notified())
+        .await
+        .expect("provider check reached gated HTTP response");
+    assert!(c.state.feeds.is_busy("f-acc"));
+    assert!(c.state.scheduler.heavy.idle());
+
+    // Queue an admin accept while the provider check holds `f-acc`.
+    let accept_resp = ui(&c, Method::POST, &format!("/feeds/f-acc/runs/{held_id}/accept"))
+        .json(&json!({"blob": held_blob}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accept_resp.status(), reqwest::StatusCode::OK);
+    let accept_out: serde_json::Value = accept_resp.json().await.unwrap();
+    assert_eq!(accept_out["state"], "queued", "{accept_out}");
+    let queued = c
+        .state
+        .feeds
+        .accept_pending("f-acc")
+        .expect("queued accept recorded");
+    assert_eq!(queued.run, held_id);
+    assert!(!queued.running);
+    assert!(!c.state.feeds.submissions_idle());
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    // Hold the heavy lane behind a P0 barrier so the handed-off `feed_accept` stays queued and we
+    // can inspect its running state before it completes.
+    let (at_barrier_tx, at_barrier) = tokio::sync::oneshot::channel::<()>();
+    let (release_barrier, barrier_released) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test_barrier", "accept", Priority::P0, move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = at_barrier_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = barrier_released.await;
+            Ok(())
+        });
+    tokio::time::timeout(Duration::from_secs(30), at_barrier)
+        .await
+        .expect("P0 barrier started on heavy lane")
+        .unwrap();
+
+    let stop_obs = Arc::new(AtomicBool::new(false));
+    let saw_free_gap = Arc::new(AtomicBool::new(false));
+    let saw_missing_accept = Arc::new(AtomicBool::new(false));
+    let saw_idle_gap = Arc::new(AtomicBool::new(false));
+    let observer = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_obs);
+        let free_gap = Arc::clone(&saw_free_gap);
+        let missing_accept = Arc::clone(&saw_missing_accept);
+        let idle_gap = Arc::clone(&saw_idle_gap);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if !st.feeds.is_busy("f-acc") {
+                    free_gap.store(true, Ordering::Release);
+                }
+                if st.feeds.accept_pending("f-acc").is_none() {
+                    missing_accept.store(true, Ordering::Release);
+                }
+                if common::wait::is_idle(&st) || common::wait::is_settled(&st) {
+                    idle_gap.store(true, Ordering::Release);
+                }
+            }
+        })
+    };
+
+    release_check.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("feed_accept queued behind barrier", || async {
+            c.state
+                .scheduler
+                .heavy
+                .queue_view(Some("feed_accept"))
+                .waiting
+                .iter()
+                .any(|j| j.target == "f-acc")
+        }),
+    )
+    .await
+    .expect("release handed pending accept off to heavy lane");
+    stop_obs.store(true, Ordering::Release);
+    observer.join().unwrap();
+
+    assert!(
+        !saw_free_gap.load(Ordering::Acquire),
+        "Feeds::release must never drop busy to false before handing off pending accept"
+    );
+    assert!(
+        !saw_missing_accept.load(Ordering::Acquire),
+        "Feeds::release must flip queued accept to running in place without an accept_pending == None gap"
+    );
+    assert!(
+        !saw_idle_gap.load(Ordering::Acquire),
+        "waiters must never observe is_idle or is_settled across pending accept hand-off"
+    );
+    let running = c
+        .state
+        .feeds
+        .accept_pending("f-acc")
+        .expect("accept still visible while queued behind barrier");
+    assert_eq!(running.run, held_id);
+    assert!(running.running, "accept transitioned in place to running == true");
+    assert!(c.state.feeds.is_busy("f-acc"));
+
+    release_barrier.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() completes after admin accept and bundle rebuild");
+    assert!(c.state.feeds.accept_pending("f-acc").is_none());
+    assert!(!c.state.feeds.is_busy("f-acc"));
+    assert!(c.state.feeds.submissions_idle());
+    let (_, run_after) = get(&c, &format!("/feeds/f-acc/runs/{held_id}")).await;
+    assert_eq!(run_after["run"]["status"], "accepted", "{run_after}");
+    let head = build_row(&c, "b-acc").await.unwrap().1.expect("rebuilt head");
+    let (bundle, pages, _) = load(&c, &head);
+    assert_eq!(decide(&bundle, &pages, &Q::name("b0.example")), "block");
+}
+
+/// #144 item 17: `resume_imports` called while a provider check holds the feed must retain the
+/// resumed-import obligation and submission accounting until actual admission, no-work release, or
+/// shutdown cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiters_wait_for_resumed_import_while_provider_check_holds_feed() {
+    use picket_core::modules::download::testkit::{Reply, ReplyBody, Seen, TestServer};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    const HOST: &str = "lists.example";
+
+    type CheckGate = Arc<Mutex<Option<(Arc<Notify>, CancellationToken)>>>;
+    let gate: CheckGate = Arc::default();
+    let gate_srv = Arc::clone(&gate);
+    let srv = TestServer::start(&[HOST], move |_seen: &Seen| {
+        if let Some((hit, release)) = gate_srv.lock().unwrap().take() {
+            hit.notify_one();
+            return Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: ReplyBody::Gated {
+                    chunk: bytes::Bytes::from_static(b"live.example\n"),
+                    release,
+                },
+            };
+        }
+        Reply::ok("live.example\n")
+    })
+    .await;
+
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: srv.http_options(),
+            ..Default::default()
+        },
+    )
+    .await;
+    common::wait::park_analysis(&c).await;
+    settled(&c).await;
+
+    common::feeds::create_feed(
+        &c,
+        json!({
+            "id": "f-imp",
+            "name": "Import Feed",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/imp.txt")},
+            "format": "plain",
+            "modes": {"dns": {"mode": "aggregate"}}
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b-imp",
+        json!({"id": "b-imp", "name": "b-imp", "feeds": [{"feed": "f-imp"}]}),
+    )
+    .await;
+    common::feeds::wait_until("initial provider run stored", || async {
+        runs(&c, "f-imp").await >= 1 && !c.state.feeds.is_busy("f-imp") && !c.state.feeds.is_checking("f-imp")
+    })
+    .await;
+    settled(&c).await;
+
+    let start_gated_check = || {
+        let c = &c;
+        let gate = Arc::clone(&gate);
+        async move {
+            let hit = Arc::new(Notify::new());
+            let release = CancellationToken::new();
+            *gate.lock().unwrap() = Some((Arc::clone(&hit), release.clone()));
+            let body = common::feeds::check_provider(c, "f-imp").await;
+            assert_eq!(body["result"], "started", "{body}");
+            tokio::time::timeout(Duration::from_secs(30), hit.notified())
+                .await
+                .expect("provider check reached gated HTTP response");
+            assert!(c.state.feeds.is_busy("f-imp"));
+            assert!(c.state.scheduler.heavy.idle());
+            release
+        }
+    };
+    let seed_pending_import = |content: &'static [u8]| {
+        let st = c.state.clone();
+        async move {
+            let dir = st.data_dir.clone();
+            let now = st.clock.now_ts();
+            st.db
+                .write(move |conn| {
+                    use rusqlite::OptionalExtension;
+                    let tx = conn.transaction()?;
+                    let blob =
+                        picket_core::blobs::put(&tx, &dir, picket_core::blobs::kind::DOWNLOAD, content)?;
+                    let source_gen: Option<i64> = tx
+                        .query_row(
+                            "SELECT source_gen FROM feed_state WHERE feed_id = 'f-imp'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    tx.execute(
+                        "INSERT INTO feed_imports(feed_id, blob, source_gen, params_json, at)
+                         VALUES ('f-imp', ?1, ?2, ?3, ?4)",
+                        rusqlite::params![
+                            blob,
+                            source_gen,
+                            r#"{"format":"plain","format_options":{},"misp_type":null}"#,
+                            now
+                        ],
+                    )?;
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. Admitted path: resume_imports_now while provider check holds `f-imp`.
+    let release_check = start_gated_check().await;
+    seed_pending_import(b"imported.example\n").await;
+    picket_core::feeds::resume_imports_now(&c.state).await;
+
+    assert!(c.state.scheduler.heavy.idle());
+    assert!(c.state.compiler.idle());
+    assert!(c.state.feeds.dirty().idle());
+    assert!(c.state.edges.publisher.idle());
+    assert!(c.state.feeds.is_busy("f-imp"));
+    assert!(
+        !c.state.feeds.submissions_idle(),
+        "resumed import obligation must remain tracked while provider check holds feed"
+    );
+    assert!(!common::wait::is_idle(&c.state));
+    assert!(!common::wait::is_settled(&c.state));
+
+    let mut idle_fut = std::pin::pin!(idle(&c));
+    let mut settled_fut = std::pin::pin!(settled(&c));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut idle_fut)
+            .await
+            .is_err(),
+        "idle() must wait while resumed import waits for provider check release"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut settled_fut)
+            .await
+            .is_err(),
+        "settled() must wait while resumed import waits for provider check release"
+    );
+
+    c.state.feeds.dirty().set_debounce_paused(true);
+    let (at_commit, release_commit) = hold_next_commit(&c);
+    let stop_sampling = Arc::new(AtomicBool::new(false));
+    let saw_false_settled = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let st = c.state.clone();
+        let stop = Arc::clone(&stop_sampling);
+        let bad = Arc::clone(&saw_false_settled);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                if common::wait::is_settled(&st) {
+                    bad.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        })
+    };
+
+    release_check.cancel();
+    tokio::time::timeout(Duration::from_secs(30), &mut idle_fut)
+        .await
+        .expect("idle() completes after provider check releases and resumed import finishes");
+    let (left, import_runs): (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            let left: i64 = db.query_row("SELECT count(*) FROM feed_imports WHERE feed_id = 'f-imp'", [], |r| {
+                r.get(0)
+            })?;
+            let runs: i64 = db.query_row(
+                "SELECT count(*) FROM feed_runs WHERE feed_id = 'f-imp' AND kind = 'import' AND status = 'accepted'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok::<_, anyhow::Error>((left, runs))
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "resumed import row consumed before idle() resolved");
+    assert_eq!(
+        import_runs, 1,
+        "resumed import run accepted before idle() resolved"
+    );
+    assert!(!c.state.feeds.dirty().idle());
+    assert!(!common::wait::is_settled(&c.state));
+
+    let (commit_reached, settled_early) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30), at_commit) => {
+            res.expect("import-triggered rebuild reaches commit").unwrap();
+            (true, false)
+        }
+        () = &mut settled_fut => (false, true),
+    };
+    stop_sampling.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    assert!(
+        !settled_early && commit_reached,
+        "settled() must wait across resumed import -> dirty flush -> bundle rebuild commit"
+    );
+    assert!(
+        !saw_false_settled.load(Ordering::Acquire),
+        "is_settled must never read true across provider check -> release -> resumed import -> build"
+    );
+
+    c.state.feeds.dirty().set_debounce_paused(false);
+    release_commit.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), settled_fut)
+        .await
+        .expect("settled() completes after rebuild commits and publishes");
+    {
+        let head = build_row(&c, "b-imp").await.unwrap().1.expect("rebuilt head");
+        let (bundle, pages, _) = load(&c, &head);
+        assert_eq!(decide(&bundle, &pages, &Q::name("imported.example")), "block");
+    }
+    assert!(c.state.feeds.submissions_idle());
+    assert!(!c.state.feeds.is_busy("f-imp"));
+    common::feeds::wait_until("provider check task finished", || async {
+        !c.state.feeds.is_checking("f-imp")
+    })
+    .await;
+
+    // 2. No-work path: if the durable import disappears before release runs it, the obligation
+    // drops cleanly without stranding waiters.
+    let release_empty = start_gated_check().await;
+    seed_pending_import(b"removed.example\n").await;
+    picket_core::feeds::resume_imports_now(&c.state).await;
+    assert!(!c.state.feeds.submissions_idle());
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM feed_imports WHERE feed_id = 'f-imp'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    release_empty.cancel();
+    tokio::time::timeout(Duration::from_secs(30), idle(&c))
+        .await
+        .expect("idle() resolves after no-work resumed import releases");
+    tokio::time::timeout(Duration::from_secs(30), settled(&c))
+        .await
+        .expect("settled() resolves after no-work resumed import releases");
+    assert!(c.state.feeds.submissions_idle());
+    assert!(!c.state.feeds.is_busy("f-imp"));
+    common::feeds::wait_until("no-work provider check finished", || async {
+        !c.state.feeds.is_checking("f-imp")
+    })
+    .await;
+
+    // 3. Shutdown path: cancelling shutdown while `pending_import` waits on a held provider check
+    // releases both the busy flag and submission accounting cleanly.
+    let held_until_shutdown = start_gated_check().await;
+    seed_pending_import(b"shutdown.example\n").await;
+    picket_core::feeds::resume_imports_now(&c.state).await;
+    assert!(!c.state.feeds.submissions_idle());
+
+    c.state.shutdown.cancel();
+    c.state.scheduler.heavy.close();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c.state).until("pending_import drains on shutdown", || async {
+            c.state.feeds.submissions_idle()
+                && !c.state.feeds.is_busy("f-imp")
+                && c.state.scheduler.heavy.idle()
+        }),
+    )
+    .await
+    .expect("pending_import obligation cleared cleanly on shutdown");
+    held_until_shutdown.cancel();
+}
+
+/// #144 item 17: shutting down while a queued ingest (with a `queued_save` waiting behind it) or
+/// a queued key-damage `BuildJob` sits in the heavy lane before its first step must clear both
+/// `Feeds` deferred submission accounting and `Compiler` queued/requested state without stranding
+/// waiters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_discards_queued_ingest_and_damage_rebuild_without_stranding_waiters() {
+    use common::FileSave;
+    use std::time::Duration;
+
+    // Part A: queued `IngestJob` with a second manual save recorded in `f.queued_save` discarded
+    // when `heavy.close()` empties the queue before the ingest starts.
+    let c1 = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c1).await;
+    let _h1 = with_bundle(&c1).await;
+    settled(&c1).await;
+
+    let (at_b1_tx, at_b1) = tokio::sync::oneshot::channel::<()>();
+    let (release_b1, b1_released) = tokio::sync::oneshot::channel::<()>();
+    c1.state.scheduler.heavy.submit_fn(
+        "test_barrier",
+        "save-shutdown",
+        Priority::P0,
+        move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = at_b1_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = b1_released.await;
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), at_b1)
+        .await
+        .expect("barrier 1 started")
+        .unwrap();
+
+    let (_, f1) = get(&c1, "/feeds/f/file").await;
+    let base1 = f1["version"].as_str().map(str::to_string);
+    let r1 = ui(&c1, Method::PUT, "/feeds/f/file")
+        .base_version(&base1)
+        .header("content-type", "text/plain")
+        .body("||a.example^\n||queued-one.example^\n")
+        .send()
+        .await
+        .unwrap();
+    assert!(r1.status().is_success(), "{}", r1.text().await.unwrap());
+    let save1: serde_json::Value = r1.json().await.unwrap();
+    let base2 = save1["version"].as_str().map(str::to_string);
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c1.state).until("save 1 ingest queued behind barrier", || async {
+            c1.state
+                .scheduler
+                .heavy
+                .queue_view(Some("feed_ingest"))
+                .waiting
+                .iter()
+                .any(|j| j.target == "f")
+                && c1.state.feeds.submissions_idle()
+        }),
+    )
+    .await
+    .expect("save 1 admitted to heavy queue while barrier holds lane");
+    assert!(c1.state.feeds.is_busy("f"));
+
+    // Save 2 arrives while `f` is busy and records `f.queued_save`.
+    let r2 = ui(&c1, Method::PUT, "/feeds/f/file")
+        .base_version(&base2)
+        .header("content-type", "text/plain")
+        .body("||a.example^\n||queued-two.example^\n")
+        .send()
+        .await
+        .unwrap();
+    assert!(r2.status().is_success(), "{}", r2.text().await.unwrap());
+    assert!(
+        !c1.state.feeds.submissions_idle(),
+        "save 2 recorded queued_save guard while save 1 waits in heavy queue"
+    );
+
+    // Close the heavy lane while barrier 1 still runs, discarding save 1's queued `IngestJob`.
+    c1.state.shutdown.cancel();
+    c1.state.scheduler.heavy.close();
+    release_b1.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c1.state).until(
+            "queued ingest and queued_save clear on shutdown",
+            || async {
+                c1.state.feeds.submissions_idle()
+                    && !c1.state.feeds.is_busy("f")
+                    && c1.state.scheduler.heavy.idle()
+            },
+        ),
+    )
+    .await
+    .expect("discarded queued ingest clears queued_save and busy state on shutdown");
+
+    // Part B: queued key-damage `BuildJob` discarded before its first step when `heavy.close()`
+    // empties the queue during shutdown must clear `Compiler` queued and requested state.
+    let c2 = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::park_analysis(&c2).await;
+    let _h2 = with_bundle(&c2).await;
+    settled(&c2).await;
+
+    let (at_b2_tx, at_b2) = tokio::sync::oneshot::channel::<()>();
+    let (release_b2, b2_released) = tokio::sync::oneshot::channel::<()>();
+    c2.state.scheduler.heavy.submit_fn(
+        "test_barrier",
+        "damage-shutdown",
+        Priority::P0,
+        move || async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = at_b2_tx.send(());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test synchronization channel where peer may already have exited"
+            )]
+            let _ = b2_released.await;
+            Ok(())
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(30), at_b2)
+        .await
+        .expect("barrier 2 started")
+        .unwrap();
+
+    assert!(c2.state.keys.registry().mark_damaged("b", "pre-shutdown damage"));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c2.state).until("damage BuildJob queued before first step", || async {
+            let p = c2.state.compiler.pending();
+            c2.state
+                .scheduler
+                .heavy
+                .queue_view(Some("bundle_build"))
+                .waiting
+                .iter()
+                .any(|j| j.target == "b")
+                && p.queued.iter().any(|b| b == "b")
+                && p.running.is_empty()
+                && !c2.state.compiler.idle()
+        }),
+    )
+    .await
+    .expect("damage rebuild BuildJob queued behind barrier before its first step");
+
+    c2.state.shutdown.cancel();
+    c2.state.scheduler.heavy.close();
+    release_b2.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        common::wait::Signals::of(&c2.state)
+            .until("discarded damage BuildJob clears compiler state", || async {
+                c2.state.compiler.idle() && c2.state.scheduler.heavy.idle()
+            }),
+    )
+    .await
+    .expect("discarded pre-first-step BuildJob clears Compiler::idle on shutdown");
+    let pending = c2.state.compiler.pending();
+    assert!(
+        pending.running.is_empty(),
+        "running empty after shutdown: {pending:?}"
+    );
+    assert!(
+        pending.queued.is_empty(),
+        "queued empty after shutdown: {pending:?}"
+    );
+    assert!(
+        pending.requested.is_empty(),
+        "requested empty after shutdown: {pending:?}"
+    );
+}

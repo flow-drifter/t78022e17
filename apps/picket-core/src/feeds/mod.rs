@@ -33,7 +33,7 @@
 //! step 1; each file is judged against its own `last`). A trigger edit takes effect at once: the
 //! trigger's next time and the feeds' asks are re-derived ([`Feeds::reload`]). Accepted imports
 //! into provider feeds wait durably in `feed_imports` and run when the feed is free
-//! ([`Feeds::resume_import`]). Config edits that need a re-ingest or a re-gate are derived from durable state (the
+//! ([`Feeds::resume_import_held`]). Config edits that need a re-ingest or a re-gate are derived from durable state (the
 //! parameters stored on the latest applied run, and on the newest held or rejected one), so a
 //! restart never loses one.
 //!
@@ -268,8 +268,10 @@ struct FeedRt {
     /// ("Check now" and a nudge wait the same way).
     owed: Option<Cause>,
     /// Accepted imports wait in `feed_imports` (feeds.md §4): when the feed is freed, the oldest
-    /// one's run starts ([`Feeds::resume_import`]).
+    /// one's run starts ([`Feeds::resume_import_held`]).
     imports: bool,
+    /// A resumed import waits for the busy feed to be freed (`(retry, guard)`).
+    pending_import: Option<(bool, SubmissionGuard)>,
     /// The import whose run was queued last: still pending when the feed is freed again, its run
     /// failed or couldn't be queued, and it waits for `import_retry`.
     import_last: Option<i64>,
@@ -444,8 +446,8 @@ fn schedule_retry_delay(attempts: u32) -> jiff::SignedDuration {
 #[derive(Default)]
 struct DueWork {
     providers: Vec<(String, Cause)>,
-    manual: Vec<String>,
-    imports: Vec<String>,
+    manual: Vec<(String, SubmissionGuard)>,
+    imports: Vec<(String, SubmissionGuard)>,
     schedule_retries: Vec<(String, u64)>,
     next: Option<Timestamp>,
 }
@@ -872,34 +874,37 @@ impl Feeds {
         self.submissions.activity()
     }
 
-    /// Queues a scheduled purge directly through [`Feeds::submit_purge`] without triggering a
-    /// config change notification (tests).
+    /// Queues a scheduled purge directly through [`mark_purge`] and [`queue_purge`] without
+    /// triggering a config change notification (tests).
     #[doc(hidden)]
     #[cfg(feature = "testkit")]
     pub fn queue_pending_purge(&self, state: &SharedState, feed: &str, run: i64) {
-        self.submit_purge(state, feed, run);
+        let start = self
+            .with(|i| {
+                mark_purge(
+                    i.feeds.entry(feed.to_string()).or_default(),
+                    run,
+                    &self.submissions,
+                )
+            })
+            .unwrap_or(false);
+        if start {
+            queue_purge(state, feed, run);
+        }
     }
 
-    /// Spawns `manual::run` while holding a [`SubmissionGuard`] acquired before `tokio::spawn`
-    /// so waiters observe the pending submission until admission, no-work, error, shutdown, or drop.
-    fn spawn_manual(&self, state: &SharedState, feed: String) {
+    /// Spawns `manual::run` for a feed already marked busy while holding a [`SubmissionGuard`]
+    /// acquired under `Feeds.inner` so waiters observe the pending submission until admission,
+    /// no-work, error, shutdown, or drop.
+    fn spawn_manual_held(&self, state: &SharedState, feed: String, guard: SubmissionGuard) {
         if state.scheduler.heavy.is_closed() {
-            self.with(|i| {
-                if let Some(f) = i.feeds.get_mut(&feed) {
-                    f.busy = false;
-                }
-            });
+            self.clear_on_shutdown(&feed);
             return;
         }
         let Ok(h) = tokio::runtime::Handle::try_current() else {
-            self.with(|i| {
-                if let Some(f) = i.feeds.get_mut(&feed) {
-                    f.busy = false;
-                }
-            });
+            self.clear_on_shutdown(&feed);
             return;
         };
-        let guard = self.submissions.begin();
         let s = state.clone();
         h.spawn(async move {
             let _guard = guard;
@@ -907,21 +912,49 @@ impl Feeds {
         });
     }
 
-    /// Spawns [`Feeds::resume_import`] while holding a [`SubmissionGuard`] acquired before
-    /// `tokio::spawn` so waiters observe the pending submission until admission, no-work, error,
-    /// shutdown, or drop.
-    fn spawn_resume_import(&self, state: &SharedState, feed: String, retry: bool) {
+    /// Spawns [`Feeds::resume_import_held`] for a feed already marked busy while holding a
+    /// [`SubmissionGuard`] acquired under `Feeds.inner` so waiters observe the pending submission
+    /// until admission, no-work, error, shutdown, or drop.
+    fn spawn_resume_import_held(
+        &self,
+        state: &SharedState,
+        feed: String,
+        retry: bool,
+        guard: SubmissionGuard,
+    ) {
         if state.scheduler.heavy.is_closed() {
+            self.clear_on_shutdown(&feed);
             return;
         }
         let Ok(h) = tokio::runtime::Handle::try_current() else {
+            self.clear_on_shutdown(&feed);
             return;
         };
-        let guard = self.submissions.begin();
         let s = state.clone();
         h.spawn(async move {
             let _guard = guard;
-            s.feeds.resume_import(&s, &feed, retry).await;
+            s.feeds.resume_import_held(&s, &feed, retry).await;
+        });
+    }
+
+    /// Clears a feed's in-memory busy mark and deferred obligations when a queued or running job
+    /// is discarded during shutdown (`heavy.is_closed()`): nothing more will be queued, and the
+    /// next startup recovers any durable state (`feed_purges`, `feed_imports`, `manual_files`).
+    pub(crate) fn clear_on_shutdown(&self, feed: &str) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed) {
+                f.busy = false;
+                f.purging = None;
+                f.rebuilding = false;
+                f.queued_save = None;
+                f.pending_reingest = None;
+                f.pending_regate = None;
+                f.pending_purge = None;
+                f.pending_rebuild = None;
+                f.accept = None;
+                f.pending_accept = None;
+                f.pending_import = None;
+            }
         });
     }
 
@@ -1468,23 +1501,6 @@ impl Feeds {
         started
     }
 
-    /// Queues the purge of a deleted feed's data ([`purge`]) once the feed id is free; a feed
-    /// created again with that id waits for it.
-    pub(crate) fn submit_purge(&self, state: &SharedState, feed: &str, run: i64) {
-        let start = self
-            .with(|i| {
-                mark_purge(
-                    i.feeds.entry(feed.to_string()).or_default(),
-                    run,
-                    &self.submissions,
-                )
-            })
-            .unwrap_or(false);
-        if start {
-            queue_purge(state, feed, run);
-        }
-    }
-
     /// A purge ended: the feed id is free, unless another deletion asked for a newer purge. A
     /// feed created again with the id is a new feed (a manual one runs its start check).
     pub(crate) fn purge_done(&self, state: &SharedState, feed: &str) {
@@ -1512,105 +1528,185 @@ impl Feeds {
         }
     }
 
-    /// Frees a busy feed and starts what waited for it: a purge, a queued save, and a re-ingest
-    /// or re-gate an edit asked for meanwhile (re-derived from the stored runs, so a run that
-    /// already used the new parameters isn't repeated).
+    /// Frees a busy feed and starts what waited for it: a purge, a rebuild, an admin accept, a
+    /// pending import, a queued save, and a re-ingest or re-gate an edit asked for meanwhile
+    /// (re-derived from the stored runs, so a run that already used the new parameters isn't
+    /// repeated). Choosing the next obligation and updating `busy` happen under one lock so no
+    /// concurrent caller can observe a free gap or steal the feed before the chosen follow-up
+    /// starts.
     pub(crate) fn release(&self, state: &SharedState, feed: &str) {
-        let purge = self
-            .with(|i| {
-                let f = i.feeds.get_mut(feed)?;
-                f.rebuilding = false;
-                let pending = f.pending_purge.take()?;
-                f.busy = false;
-                Some(pending)
-            })
-            .flatten();
-        if let Some((run, _guard)) = purge {
-            self.submit_purge(state, feed, run);
+        if state.scheduler.heavy.is_closed() {
+            self.clear_on_shutdown(feed);
             return;
         }
-        // A damaged store is rebuilt before anything else of the feed runs: until then its
-        // runs fail. The feed stays busy.
-        let rebuild = self
-            .with(|i| {
-                let f = i.feeds.get_mut(feed)?;
-                let guard = f.pending_rebuild.take().filter(|_| f.def.is_some());
-                f.rebuilding = guard.is_some();
-                guard
-            })
-            .flatten();
-        if let Some(_guard) = rebuild {
-            rebuild::submit(state, feed);
-            return;
+        enum Next {
+            None,
+            Purge {
+                run: i64,
+                guard: SubmissionGuard,
+            },
+            Rebuild {
+                guard: SubmissionGuard,
+            },
+            Accept {
+                run: i64,
+                blob: String,
+                guard: Option<SubmissionGuard>,
+            },
+            ResumeImport {
+                retry: bool,
+                guard: SubmissionGuard,
+            },
+            Manual {
+                owed: Option<(String, Cause)>,
+                guard: SubmissionGuard,
+            },
+            Free {
+                owed: Option<(String, Cause)>,
+                save: Option<SubmissionGuard>,
+                reingest: Option<SubmissionGuard>,
+                regate: Option<SubmissionGuard>,
+            },
         }
-        let accept = self
-            .with(|i| {
-                let f = i.feeds.get_mut(feed)?;
-                let req = f.accept.take().filter(|a| !a.running && f.def.is_some());
-                let guard = f.pending_accept.take();
-                req.map(|a| (a, guard))
-            })
-            .flatten();
-        let (save, reingest, regate, owed) = self
+        let next = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
-                    return (None, None, None, None);
+                    return Next::None;
                 };
-                f.busy = false;
+                f.rebuilding = false;
+                if f.accept.as_ref().is_some_and(|a| a.running) {
+                    f.accept = None;
+                    f.pending_accept = None;
+                }
+                if let Some((run, guard)) = f.pending_purge.take() {
+                    f.busy = true;
+                    f.purging = Some(run);
+                    return Next::Purge { run, guard };
+                }
+                // A damaged store is rebuilt before anything else of the feed runs: until then its
+                // runs fail. The feed stays busy.
+                if let Some(guard) = f.pending_rebuild.take().filter(|_| f.def.is_some()) {
+                    f.busy = true;
+                    f.rebuilding = true;
+                    return Next::Rebuild { guard };
+                }
+                if let Some(a) = f.accept.as_mut() {
+                    if f.def.is_some() {
+                        a.running = true;
+                        let run = a.run;
+                        let blob = a.blob.clone();
+                        let guard = f.pending_accept.take();
+                        f.busy = true;
+                        return Next::Accept { run, blob, guard };
+                    }
+                    f.accept = None;
+                    f.pending_accept = None;
+                }
                 if f.def.is_none() {
                     // A deleted feed: nothing waits for it any more.
+                    f.busy = false;
                     i.feeds.remove(feed);
-                    return (None, None, None, None);
+                    return Next::None;
+                }
+                if let Some((retry, guard)) = f.pending_import.take() {
+                    f.busy = true;
+                    return Next::ResumeImport { retry, guard };
+                }
+                if f.imports && f.import_retry.is_none() {
+                    f.busy = true;
+                    let guard = self.submissions.begin();
+                    return Next::ResumeImport { retry: false, guard };
                 }
                 let owed = f
                     .owed
                     .take()
                     .and_then(|c| Some((f.def.as_ref()?.provider.clone()?, c)));
-                (
-                    f.queued_save.take(),
-                    f.pending_reingest.take(),
-                    f.pending_regate.take(),
+                let save = f.queued_save.take();
+                let reingest = f.pending_reingest.take();
+                let regate = f.pending_regate.take();
+                if reingest.is_none()
+                    && regate.is_none()
+                    && let Some(guard) = save
+                {
+                    if f.def.as_ref().is_some_and(|d| d.is_manual() && d.enabled) {
+                        f.busy = true;
+                        f.manual_retry = None;
+                        return Next::Manual { owed, guard };
+                    }
+                    f.busy = false;
+                    return Next::Free {
+                        owed,
+                        save: None,
+                        reingest: None,
+                        regate: None,
+                    };
+                }
+                f.busy = false;
+                Next::Free {
                     owed,
-                )
+                    save,
+                    reingest,
+                    regate,
+                }
             })
-            .unwrap_or((None, None, None, None));
-        if let Some((provider, cause)) = owed {
-            // Its run is stored: the check that left it out catches it up (feeds.md §3 step 1).
-            self.want_now(&provider, cause);
-        }
-        let imports = self
-            .with(|i| {
-                i.feeds
-                    .get(feed)
-                    .is_some_and(|f| f.imports && f.import_retry.is_none() && f.def.is_some())
-            })
-            .unwrap_or(false);
-        if imports {
-            self.spawn_resume_import(state, feed.to_string(), false);
-        }
-        if let Some((a, _guard)) = accept {
-            self.start_accept(state, feed, a.run, a.blob);
-        }
-        if reingest.is_some() || regate.is_some() {
-            if !state.scheduler.heavy.is_closed()
-                && let Ok(h) = tokio::runtime::Handle::try_current()
-            {
-                let (s, f) = (state.clone(), feed.to_string());
-                h.spawn(async move {
-                    let (_g_reingest, _g_regate, _g_save) = (reingest, regate, save);
-                    if _g_reingest.is_some() {
-                        s.feeds.maybe_reingest(&s, &f).await;
-                    }
-                    if _g_regate.is_some() {
-                        s.feeds.maybe_regate(&s, &f).await;
-                    }
-                    if _g_save.is_some() {
-                        let _ = s.feeds.trigger_manual(&s, &f);
-                    }
-                });
+            .unwrap_or(Next::None);
+        match next {
+            Next::None => {}
+            Next::Purge { run, guard: _guard } => {
+                queue_purge(state, feed, run);
+                return;
             }
-        } else if let Some(_guard) = save {
-            let _ = self.trigger_manual(state, feed);
+            Next::Rebuild { guard: _guard } => {
+                rebuild::submit(state, feed);
+                return;
+            }
+            Next::Accept {
+                run,
+                blob,
+                guard: _guard,
+            } => {
+                self.submit(state, feed, Work::Accept { run_id: run, blob });
+                return;
+            }
+            Next::ResumeImport { retry, guard } => {
+                self.spawn_resume_import_held(state, feed.to_string(), retry, guard);
+                return;
+            }
+            Next::Manual { owed, guard } => {
+                if let Some((provider, cause)) = owed {
+                    self.want_now(&provider, cause);
+                }
+                self.spawn_manual_held(state, feed.to_string(), guard);
+            }
+            Next::Free {
+                owed,
+                save,
+                reingest,
+                regate,
+            } => {
+                if let Some((provider, cause)) = owed {
+                    // Its run is stored: the check that left it out catches it up (feeds.md §3 step 1).
+                    self.want_now(&provider, cause);
+                }
+                if (reingest.is_some() || regate.is_some())
+                    && !state.scheduler.heavy.is_closed()
+                    && let Ok(h) = tokio::runtime::Handle::try_current()
+                {
+                    let (s, f) = (state.clone(), feed.to_string());
+                    h.spawn(async move {
+                        let (_g_reingest, _g_regate, _g_save) = (reingest, regate, save);
+                        if _g_reingest.is_some() {
+                            s.feeds.maybe_reingest(&s, &f).await;
+                        }
+                        if _g_regate.is_some() {
+                            s.feeds.maybe_regate(&s, &f).await;
+                        }
+                        if _g_save.is_some() {
+                            let _ = s.feeds.trigger_manual(&s, &f);
+                        }
+                    });
+                }
+            }
         }
         self.claims.wake.notify_one();
     }
@@ -1770,33 +1866,33 @@ impl Feeds {
     pub fn trigger_manual(&self, state: &SharedState, feed: &str) -> Triggered {
         let decision = self.with(|i| {
             let Some(f) = i.feeds.get_mut(feed) else {
-                return Triggered::Unknown;
+                return (Triggered::Unknown, None);
             };
             let Some(def) = &f.def else {
-                return Triggered::Unknown;
+                return (Triggered::Unknown, None);
             };
             if !def.is_manual() {
-                return Triggered::Unknown;
+                return (Triggered::Unknown, None);
             }
             if !def.enabled {
                 // A disabled feed gets no runs; its saves are kept and ingested when it is
                 // enabled again.
-                return Triggered::Disabled;
+                return (Triggered::Disabled, None);
             }
             if f.busy {
                 f.queued_save.get_or_insert_with(|| self.submissions.begin());
-                return Triggered::Queued;
+                return (Triggered::Queued, None);
             }
             f.busy = true;
             f.manual_retry = None;
-            Triggered::Started
+            (Triggered::Started, Some(self.submissions.begin()))
         });
         match decision {
-            Some(Triggered::Started) => {
-                self.spawn_manual(state, feed.to_string());
+            Some((Triggered::Started, Some(guard))) => {
+                self.spawn_manual_held(state, feed.to_string(), guard);
                 Triggered::Started
             }
-            Some(other) => other,
+            Some((other, _)) => other,
             None => Triggered::Unknown,
         }
     }
@@ -1910,7 +2006,9 @@ impl Feeds {
                     blob: blob.clone(),
                     running,
                 });
-                if !running {
+                if running {
+                    f.pending_accept = None;
+                } else {
                     f.pending_accept.get_or_insert_with(|| self.submissions.begin());
                 }
                 f.busy = true;
@@ -1964,13 +2062,10 @@ impl Feeds {
         });
     }
 
-    /// Starts the run of the feed's oldest pending import once the feed is free (feeds.md §4): at
-    /// start, when the feed is freed, or at `import_retry` (`retry`) after a run of it failed or
-    /// couldn't be queued, which waits a minute instead of retrying at once.
-    pub(crate) async fn resume_import(&self, state: &SharedState, feed: &str, retry: bool) {
-        if !self.try_acquire(feed) {
-            return; // freed later, it comes back here
-        }
+    /// Starts the run of the feed's oldest pending import for a feed the caller already holds
+    /// busy (feeds.md §4): at start, when the feed is freed, or at `import_retry` (`retry`) after
+    /// a run of it failed or couldn't be queued, which waits a minute instead of retrying at once.
+    pub(crate) async fn resume_import_held(&self, state: &SharedState, feed: &str, retry: bool) {
         let f = feed.to_string();
         let row = state
             .db
@@ -2089,13 +2184,35 @@ impl Feeds {
                 }
             }
             for (id, f) in i.feeds.iter_mut() {
-                if f.def.is_none() || f.busy {
+                if f.def.is_none() {
+                    continue;
+                }
+                if f.busy {
+                    match f.import_retry {
+                        Some(r) if r <= now => {
+                            f.import_retry = None;
+                            match &mut f.pending_import {
+                                Some((retry, _)) => *retry = true,
+                                None => f.pending_import = Some((true, self.submissions.begin())),
+                            }
+                        }
+                        Some(r) => next = Some(next.map_or(r, |n| n.min(r))),
+                        None => {}
+                    }
                     continue;
                 }
                 match f.import_retry {
                     Some(r) if r <= now => {
                         f.import_retry = None;
-                        imports.push(id.clone());
+                        f.busy = true;
+                        imports.push((id.clone(), self.submissions.begin()));
+                        if f.def.as_ref().is_some_and(|d| d.is_manual() && d.enabled)
+                            && f.manual_retry.is_some_and(|m| m <= now)
+                        {
+                            f.manual_retry = None;
+                            f.queued_save.get_or_insert_with(|| self.submissions.begin());
+                        }
+                        continue;
                     }
                     Some(r) => next = Some(next.map_or(r, |n| n.min(r))),
                     None => {}
@@ -2108,15 +2225,15 @@ impl Feeds {
                     Some(r) if r <= now => {
                         f.busy = true;
                         f.manual_retry = None;
-                        manual.push(id.clone());
+                        manual.push((id.clone(), self.submissions.begin()));
                     }
                     Some(r) => next = Some(next.map_or(r, |n| n.min(r))),
                     None => {}
                 }
             }
             due.sort_by(|a, b| a.0.cmp(&b.0));
-            manual.sort();
-            imports.sort();
+            manual.sort_by(|a, b| a.0.cmp(&b.0));
+            imports.sort_by(|a, b| a.0.cmp(&b.0));
             schedule_retries.sort();
             DueWork {
                 providers: due,
@@ -2436,6 +2553,10 @@ impl Feeds {
                         f.pending_rebuild = None;
                         f.accept = None;
                         f.pending_accept = None;
+                        f.pending_import = None;
+                        f.imports = false;
+                        f.import_last = None;
+                        f.import_retry = None;
                     }
                 } else {
                     i.feeds.remove(k);
@@ -3156,11 +3277,13 @@ impl JobGuard {
 impl Drop for JobGuard {
     fn drop(&mut self) {
         let Some(state) = self.state.take() else { return };
+        let feed = std::mem::take(&mut self.feed);
         if state.scheduler.heavy.is_closed() {
-            // Shutting down: nothing more is queued; the next start forgets an open run.
+            // Shutting down: nothing more is queued; clear in-memory busy/deferred obligations so
+            // shutdown waiters are never stranded while the next start forgets any open run.
+            state.feeds.clear_on_shutdown(&feed);
             return;
         }
-        let feed = std::mem::take(&mut self.feed);
         let forget = if self.done { None } else { self.run };
         // Without a runtime the process is shutting down: the next start forgets an open run.
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -3175,6 +3298,8 @@ impl Drop for JobGuard {
                 }
                 state.feeds.release(&state, &feed);
             });
+        } else {
+            state.feeds.clear_on_shutdown(&feed);
         }
     }
 }
@@ -3298,15 +3423,29 @@ async fn resume_imports(state: &SharedState) {
             vec![]
         });
     for feed in feeds {
-        state.feeds.with(|i| {
-            if let Some(f) = i.feeds.get_mut(&feed) {
+        let start = state
+            .feeds
+            .with(|i| {
+                let f = i.feeds.get_mut(&feed)?;
+                f.def.as_ref()?;
                 // As at a start: nothing in memory about earlier attempts.
                 f.imports = true;
                 f.import_last = None;
                 f.import_retry = None;
-            }
-        });
-        state.feeds.spawn_resume_import(state, feed, false);
+                if f.busy {
+                    // Retain the resumed-import obligation while a provider check or running job
+                    // holds the feed so `release` starts it and waiters observe it continuously.
+                    f.pending_import
+                        .get_or_insert_with(|| (false, state.feeds.submissions.begin()));
+                    return None;
+                }
+                f.busy = true;
+                Some(state.feeds.submissions.begin())
+            })
+            .flatten();
+        if let Some(guard) = start {
+            state.feeds.spawn_resume_import_held(state, feed, false, guard);
+        }
     }
 }
 
@@ -3340,14 +3479,14 @@ pub fn check_turn(state: &SharedState) -> Duration {
         let s = state.clone();
         tokio::spawn(async move { s.feeds.retry_schedule_persist(&s, &provider, claim_id).await });
     }
-    for feed in work.imports {
-        state.feeds.spawn_resume_import(state, feed, true);
+    for (feed, guard) in work.imports {
+        state.feeds.spawn_resume_import_held(state, feed, true, guard);
     }
     for (provider, cause) in work.providers {
         spawn_check(state, &provider, cause);
     }
-    for feed in work.manual {
-        state.feeds.spawn_manual(state, feed);
+    for (feed, guard) in work.manual {
+        state.feeds.spawn_manual_held(state, feed, guard);
     }
     work.next
         .map(|n| std::time::Duration::try_from(n - state.clock.now()).unwrap_or(Duration::ZERO))

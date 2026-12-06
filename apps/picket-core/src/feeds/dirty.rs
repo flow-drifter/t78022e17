@@ -56,9 +56,10 @@ pub struct Dirty {
     debounce: Debouncer<String>,
     /// Bumped whenever `pending` or `dispatching` changes ([`Dirty::activity`]).
     activity: Arc<tokio::sync::watch::Sender<u64>>,
-    /// When true, `mark` records bundles in `pending` without arming the debounce timer (tests
-    /// controlling when `flush()` hands dirty bundles to the compiler).
-    #[cfg(feature = "testkit")]
+    /// When true, `mark` records bundles in `pending` without arming the debounce timer and any
+    /// already-armed debounce timer skips removing pending entries (tests controlling when
+    /// `flush()` hands dirty bundles to the compiler).
+    #[cfg(any(test, feature = "testkit"))]
     debounce_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -73,6 +74,10 @@ impl Dirty {
         let state: Arc<Mutex<DirtyState>> = Arc::default();
         let sink: Arc<ArcSwapOption<Box<dyn BuildSink>>> = Arc::default();
         let activity = Arc::new(tokio::sync::watch::Sender::new(0));
+        #[cfg(any(test, feature = "testkit"))]
+        let debounce_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(any(test, feature = "testkit"))]
+        let paused2 = Arc::clone(&debounce_paused);
         let (st2, s2, act2) = (state.clone(), sink.clone(), activity.clone());
         let debounce = Debouncer::with_max_wait(delay, max_wait, move |bundle: String| {
             let Some(sink) = s2.load_full() else {
@@ -80,6 +85,10 @@ impl Dirty {
                 return;
             };
             let feeds = st2.lock().ok().and_then(|mut s| {
+                #[cfg(any(test, feature = "testkit"))]
+                if paused2.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
                 let feeds = s.pending.remove(&bundle)?;
                 s.dispatching += 1;
                 Some(feeds)
@@ -97,8 +106,8 @@ impl Dirty {
             sink,
             debounce,
             activity,
-            #[cfg(feature = "testkit")]
-            debounce_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "testkit"))]
+            debounce_paused,
         }
     }
 
@@ -131,9 +140,9 @@ impl Dirty {
                 }
             }
         }
-        #[cfg(feature = "testkit")]
+        #[cfg(any(test, feature = "testkit"))]
         let skip_debounce = self.debounce_paused.load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(feature = "testkit"))]
+        #[cfg(not(any(test, feature = "testkit")))]
         let skip_debounce = false;
         if !skip_debounce {
             for b in bundles {
@@ -145,24 +154,30 @@ impl Dirty {
         self.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// Pauses or resumes the debounce timer on [`Dirty::mark`] so tests can keep marked bundles
-    /// in `pending` until explicitly handed off by [`Dirty::flush`]. Resuming re-arms the
-    /// debouncer for any bundles still pending.
+    /// Pauses or resumes the debounce timer on [`Dirty::mark`] and already-armed debounce
+    /// callbacks so tests can keep marked bundles in `pending` until explicitly handed off by
+    /// [`Dirty::flush`]. Resuming re-arms the debouncer for any bundles still pending.
     #[doc(hidden)]
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn set_debounce_paused(&self, paused: bool) {
-        self.debounce_paused
-            .store(paused, std::sync::atomic::Ordering::Release);
-        if !paused {
-            let bundles: Vec<String> = self
-                .state
-                .lock()
-                .map(|s| s.pending.keys().cloned().collect())
-                .unwrap_or_default();
-            for b in bundles {
-                if !self.debounce.trigger(b.clone()) {
-                    tracing::warn!(bundle = %b, "too many dirty bundles at once");
+        // Synchronize with `state` so an in-flight timer callback either completes before the
+        // pause takes effect or observes `paused == true` before touching `pending`.
+        let to_arm: Vec<String> = self
+            .state
+            .lock()
+            .map(|s| {
+                self.debounce_paused
+                    .store(paused, std::sync::atomic::Ordering::Release);
+                if paused {
+                    Vec::new()
+                } else {
+                    s.pending.keys().cloned().collect()
                 }
+            })
+            .unwrap_or_default();
+        for b in to_arm {
+            if !self.debounce.trigger(b.clone()) {
+                tracing::warn!(bundle = %b, "too many dirty bundles at once");
             }
         }
     }
@@ -361,5 +376,50 @@ mod tests {
         assert!(d.idle());
         assert!(act.has_changed().unwrap(), "debounce end bumps activity");
         assert_eq!(*saw_idle.lock().unwrap(), vec![false, false]);
+    }
+
+    /// Already-armed debounce timers must honor `set_debounce_paused(true)` before removing a
+    /// later mark for the same bundle, and resuming re-arms dispatch for remaining pending marks.
+    #[tokio::test(start_paused = true)]
+    async fn armed_debounce_timer_honors_pause_for_later_mark() {
+        let d = Dirty::new(Duration::from_secs(10), Duration::from_secs(30));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        d.set_sink(Box::new(Recorder(got.clone())));
+
+        // Arm the 10 s timer for `b`, clear the first mark, pause debounce, and add a later mark
+        // before the original 10 s timer fires.
+        d.mark(&["b".into()], "f1");
+        d.flush();
+        assert_eq!(got.lock().unwrap().len(), 1);
+        assert!(d.idle());
+
+        d.set_debounce_paused(true);
+        d.mark(&["b".into()], "f2");
+        assert!(!d.idle());
+
+        // Let the already-armed 10 s timer expire: it must not remove or dispatch the later mark.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(
+            got.lock().unwrap().len(),
+            1,
+            "already-armed timer must not dispatch while debounce is paused"
+        );
+        assert!(
+            d.pending().get("b").is_some_and(|fs| fs.contains("f2")),
+            "later mark stays in pending while debounce is paused"
+        );
+        assert!(!d.idle());
+
+        // Resuming re-arms the debouncer and dispatches the pending mark.
+        d.set_debounce_paused(false);
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(d.idle());
+        assert_eq!(
+            got.lock().unwrap().clone(),
+            vec![
+                ("b".to_string(), vec!["f1".to_string()]),
+                ("b".to_string(), vec!["f2".to_string()]),
+            ]
+        );
     }
 }

@@ -630,6 +630,18 @@ impl Compiler {
             .unwrap_or(false)
     }
 
+    /// Clears a bundle's queued and requested bookkeeping when its queued [`build::BuildJob`] is
+    /// discarded during shutdown (`heavy.is_closed()`), so `Compiler::idle` is not left wedged on
+    /// an undrainable request.
+    pub(crate) fn discard_on_shutdown(&self, bundle: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.queued.remove(bundle);
+            g.requests.remove(bundle);
+            g.priorities.remove(bundle);
+        }
+        self.touch();
+    }
+
     /// True when no build runs or waits and no key-damage callback awaits rebuild admission
     /// (tests).
     pub fn idle(&self) -> bool {
@@ -658,11 +670,15 @@ impl Drop for RunGuard {
                 .heavy
                 .submit(p, Box::new(build::BuildJob::new(cx.clone(), &self.bundle)));
             // A full heavy queue refused it: not queued, so the sweep resubmits the request
-            // (#168).
+            // (#168). If the lane is closed (shutdown), drop the undrainable request too.
             if r == Submitted::Dropped
                 && let Ok(mut g) = cx.compiler.inner.lock()
             {
                 g.queued.remove(&self.bundle);
+                if cx.heavy.is_closed() {
+                    g.requests.remove(&self.bundle);
+                    g.priorities.remove(&self.bundle);
+                }
             }
         }
         cx.compiler.touch();
