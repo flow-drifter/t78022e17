@@ -2431,13 +2431,24 @@ mod manifest_tests {
     #[test]
     fn a_failed_list_transfer_never_publishes_its_output() {
         let rig = ShellRig::new("failed-list-transfer");
-        ShellRig::write_exec(&rig.bin.join("git"), "#!/bin/sh\nprintf '%040d\\tref\\n' 1\n");
+        ShellRig::write_exec(
+            &rig.bin.join("git"),
+            "#!/bin/sh\nprintf '%040d\\tref\\n' 1\nexit \"${GIT_EXIT:-0}\"\n",
+        );
         ShellRig::write_exec(
             &rig.bin.join("curl"),
             r#"#!/bin/sh
 set -eu
-while [ "$1" != -o ]; do shift; done
+globoff=no
+while [ "$1" != -o ]; do
+    if [ "$1" = --globoff ]; then globoff=yes; fi
+    shift
+done
 name=${3##*/}
+case "$name" in '{missing,easylist.txt}')
+    [ "$globoff" = no ] || exit 22
+    name=easylist.txt
+esac
 if [ "$name" = "${FAIL_LIST:-}" ] && [ "${PARTIAL:-}" = yes ]; then
     printf 'truncated\n' > "$2"
 else
@@ -2471,6 +2482,24 @@ fi
                 assert!(
                     !output.status.success(),
                     "{shell} {args:?} accepted failed transfer of {name}"
+                );
+                assert_eq!(std::fs::read_link(&current).unwrap(), prior);
+                assert_eq!(std::fs::read_dir(cache.join("snapshots")).unwrap().count(), 1);
+                rig.assert_verify_agrees(shell, &current, true);
+            }
+            let glob_manifest = rig.tmp.path().join(format!("{shell}-literal-url.tsv"));
+            let input = std::fs::read_to_string(&manifest).unwrap();
+            let literal = input.replace("/easylist/easylist.txt", "/easylist/{missing,easylist.txt}");
+            assert_ne!(input, literal);
+            std::fs::write(&glob_manifest, literal).unwrap();
+            for (args, git_exit) in [
+                (vec!["fetch"], "1"),
+                (vec!["reproduce", glob_manifest.to_str().unwrap()], "0"),
+            ] {
+                assert!(
+                    !run(&cache, &[("TAG", "next"), ("GIT_EXIT", git_exit)], &args)
+                        .status
+                        .success()
                 );
                 assert_eq!(std::fs::read_link(&current).unwrap(), prior);
                 assert_eq!(std::fs::read_dir(cache.join("snapshots")).unwrap().count(), 1);

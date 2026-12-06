@@ -69,7 +69,7 @@ emit_pair() { ep_a="$1"; ep_b="$2"; printf '%s\t%s\n' "$ep_a" "$ep_b"; }
 
 get() {
 	get_url="$1"; get_out="$2"
-	curl -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$get_out" "$get_url"
+	curl --globoff -fsSL --proto '=https' --retry 2 --max-time 300 --max-filesize 104857600 -o "$get_out" "$get_url"
 }
 
 file_bytes() {
@@ -308,8 +308,10 @@ pin() { # github:owner/repo/branch/path -> "url<TAB>revision"
 	pin_owner="${pin_rest%%/*}"; pin_rest="${pin_rest#*/}"
 	pin_repo="${pin_rest%%/*}"; pin_rest="${pin_rest#*/}"
 	pin_branch="${pin_rest%%/*}"; pin_path="${pin_rest#*/}"
-	pin_commit=$(git ls-remote "https://github.com/$pin_owner/$pin_repo" "refs/heads/$pin_branch" | cut -f1) ||
+	pin_line=$(git ls-remote "https://github.com/$pin_owner/$pin_repo" "refs/heads/$pin_branch") ||
 		die "could not resolve $pin_owner/$pin_repo@$pin_branch to a commit"
+	case "$pin_line" in *"$nl"*) die "multiple refs for $pin_owner/$pin_repo@$pin_branch" ;; esac
+	pin_commit=${pin_line%%"$tab"*}
 	is_hex_len "$pin_commit" 40 || die "unexpected commit id for $pin_owner/$pin_repo: $pin_commit"
 	printf 'https://raw.githubusercontent.com/%s/%s/%s/%s\tgit %s\n' "$pin_owner" "$pin_repo" "$pin_commit" "$pin_path" "$pin_commit"
 }
@@ -2174,7 +2176,8 @@ fetch_all() {
 			[ -n "$fa_name" ] || continue
 			case "$fa_src" in
 			github:*)
-				fa_pinned=$(pin "$fa_src"); fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
+				fa_pinned=$(pin "$fa_src") || exit 1
+				fa_url="${fa_pinned%%	*}"; fa_rev="${fa_pinned#*	}"
 				get "$fa_url" "./$fa_name" || exit 1
 				;;
 			*)
