@@ -1491,7 +1491,6 @@ fn provider_import_refusal(
     source_gen: Option<i64>,
     binding: &super::store::ImportBinding,
     size: u64,
-    max_bytes: u64,
 ) -> rusqlite::Result<Option<SaveError>> {
     if !super::store::source_current(c, feed, source_gen)? || !reads_as(c, feed, binding)? {
         return Ok(Some(SaveError::Conflict {
@@ -1516,6 +1515,19 @@ fn provider_import_refusal(
         rusqlite::params![feed, source_gen],
         |r| r.get(0),
     )?;
+    // Read the limit in the same snapshot as the queued bytes. A settings change can
+    // commit between the admission check and publication of the compressed file.
+    let stored_limit: Option<String> = c
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'feeds.max_download_mib'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let limit_mib = stored_limit
+        .and_then(|s| serde_json::from_str::<u32>(&s).ok())
+        .unwrap_or_else(|| crate::settings::FeedsSettings::default().max_download_mib);
+    let max_bytes = u64::from(limit_mib) * 1024 * 1024 * MAX_WAITING_IMPORT_CAPS;
     if crate::util::nonneg(held).saturating_add(size) > max_bytes {
         return Ok(Some(SaveError::Busy(
             "imports waiting for their runs already hold the disk space they may use",
@@ -1556,22 +1568,13 @@ async fn merge_provider(
     let data_dir = state.data_dir.clone();
     let feed = def.id.clone();
     let b2 = binding.clone();
-    let (cap, _) = manual::caps(state);
-    let max_bytes = cap.saturating_mul(MAX_WAITING_IMPORT_CAPS);
     let size = made.file.size();
     let lookup_feed = feed.clone();
     let refused = state
         .db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
-            Ok::<_, anyhow::Error>(provider_import_refusal(
-                &tx,
-                &lookup_feed,
-                source_gen,
-                &b2,
-                size,
-                max_bytes,
-            )?)
+            Ok::<_, anyhow::Error>(provider_import_refusal(&tx, &lookup_feed, source_gen, &b2, size)?)
         })
         .await?;
     if let Some(why) = refused {
@@ -1602,8 +1605,7 @@ async fn merge_provider(
                 let _upload = upload;
                 let mut file = file;
                 let tx = c.transaction()?;
-                if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size, max_bytes)?
-                {
+                if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size)? {
                     return Ok::<_, anyhow::Error>(Err(why));
                 }
                 tx.execute(

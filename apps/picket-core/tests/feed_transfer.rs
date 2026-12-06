@@ -1254,6 +1254,15 @@ async fn a_provider_feed_holds_one_waiting_import_and_deleting_it_drops_that_imp
     gate.notify_one();
 }
 
+async fn set_download_limit(c: &Core, mib: u32) {
+    let reply = ui(c, Method::PUT, "/settings")
+        .json(&json!({"feeds": {"max_download_mib": mib}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK, "{}", reply.text().await.unwrap());
+}
+
 /// Q7 (README §2 Bounded): accepted imports waiting for their runs hold at most four download
 /// caps of blobs in all (`feeds.max_download_mib` 1 here: 4 MiB); an import past that is
 /// refused (`503`) and stores nothing.
@@ -1295,6 +1304,25 @@ async fn waiting_imports_are_bounded_in_bytes() {
         } else {
             assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "import {i}: {v}");
             assert_eq!(v["error"]["code"], "busy", "{v}");
+
+            // A higher limit admits the same upload to compression. Lowering it before
+            // publication must preserve the four queued rows and release the new upload.
+            set_download_limit(&c, 4).await;
+            let (admitted, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportBeforeCompression);
+            let lower_limit = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), admitted)
+                    .await
+                    .expect("the higher limit admitted the import")
+                    .unwrap();
+                set_download_limit(&c, 1).await;
+                resume.send(()).unwrap();
+            };
+            let ((st, body), ()) = tokio::join!(
+                import(&c, "/feeds/agg5/import?mode=merge", file.into_bytes()),
+                lower_limit
+            );
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"]["code"], "busy", "{body}");
         }
     }
     assert_eq!(pending_imports(&c).await, 4);
