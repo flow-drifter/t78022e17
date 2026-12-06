@@ -127,6 +127,10 @@ pub struct RawServer {
     /// The upstream this server is (read-only; core sets it for a shared group's members).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<String>,
+    /// The proxy its connections tunnel through (read-only; core sets it for the members of a
+    /// shared group with a route, #66). Only `dot` and `doh` servers take one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -460,6 +464,9 @@ fn server(top: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
     } else {
         None
     };
+    if s.proxy.is_some() && !encrypted {
+        return Err("proxy: only dot and doh servers go through a proxy".into());
+    }
     let label = if port == default_port(t) {
         s.ip.to_string()
     } else {
@@ -474,6 +481,7 @@ fn server(top: UpstreamProtocol, s: &RawServer) -> Result<Server, String> {
             mozilla_roots: s.mozilla_roots && trust_store.is_some(),
             trust_store,
             path,
+            proxy: s.proxy.clone(),
         },
         label,
     })

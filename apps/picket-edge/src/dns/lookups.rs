@@ -43,14 +43,35 @@ use crate::logs::{LogProducer, placeholder_header};
 /// Most DNS servers one provider keeps transports for (providers.md §5: 1–8 servers).
 const MAX_SERVERS: usize = 16;
 
-/// A provider's DNS server client: the upstream transports, one per server it names.
+/// A provider's DNS server client: the upstream transports, one per server it names. A server
+/// with a proxy (a member of a group with a route, #66) is dialed through the edge's route for
+/// that proxy, never directly.
+/// A server's transport by its endpoint and the proxy it is dialed through.
+type Transports = HashMap<(Endpoint, Option<String>), Arc<Transport>>;
+
 #[derive(Default)]
 pub struct EdgeDnsClient {
-    transports: Mutex<HashMap<Endpoint, Arc<Transport>>>,
+    transports: Mutex<Transports>,
+    routes: Option<Arc<super::upstream::route::Routes>>,
 }
 
 impl EdgeDnsClient {
+    /// Dialing routed servers through `routes`.
+    pub fn routed(routes: Option<Arc<super::upstream::route::Routes>>) -> Self {
+        Self {
+            transports: Mutex::default(),
+            routes,
+        }
+    }
+
     fn transport(&self, server: &DnsServer) -> Result<Arc<Transport>, DnsClientError> {
+        let route =
+            match &server.proxy {
+                None => None,
+                Some(p) => Some(self.routes.as_ref().and_then(|r| r.slot(p)).ok_or_else(|| {
+                    DnsClientError::Connect(format!("proxy {p} isn't in the edge's config"))
+                })?),
+            };
         let ep = Endpoint {
             protocol: server.transport,
             ip: server.ip,
@@ -60,13 +81,15 @@ impl EdgeDnsClient {
             mozilla_roots: server.mozilla_roots,
             path: server.path.clone(),
         };
+        let key = (ep, server.proxy.clone());
         let mut g = self.transports.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(t) = g.get(&ep) {
+        if let Some(t) = g.get(&key) {
             return Ok(Arc::clone(t));
         }
-        let t = Transport::new(&ep).map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
+        let t = Transport::routed(&key.0, route)
+            .map_err(|e| DnsClientError::Connect(crate::diag::cap_chain(&e)))?;
         if g.len() < MAX_SERVERS {
-            g.insert(ep, Arc::clone(&t));
+            g.insert(key, Arc::clone(&t));
         }
         Ok(t)
     }
@@ -216,7 +239,7 @@ impl EdgeConnections {
             made.insert(provider.to_owned(), Arc::downgrade(&http));
             Connections {
                 http,
-                dns: Arc::new(EdgeDnsClient::default()),
+                dns: Arc::new(EdgeDnsClient::routed(me.names.routes())),
             }
         })
     }

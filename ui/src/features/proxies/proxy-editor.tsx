@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useSaveEntity } from "@/api/queries";
+import { useEdges, useSaveEntity } from "@/api/queries";
 import { errorMessage } from "@/api/errors";
 import type { ProxyDef } from "@/api/types";
 import { Field } from "@/components/patterns/field";
@@ -7,6 +7,8 @@ import { IdSelect } from "@/components/patterns/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { Checkbox } from "@/components/ui/checkbox";
+import { SafeText } from "@/components/patterns/text";
 import { Input } from "@/components/ui/input";
 import { IdField, useDerivedId } from "@/features/lists/id-field";
 import { SecretField, TextOrSecretField } from "@/features/secrets/secret-fields";
@@ -27,8 +29,30 @@ function validatePlainUsername(username: string, protocol: NonNullable<ProxyDef[
   return undefined;
 }
 
+type Reach = NonNullable<ProxyDef["reachable_from"]>;
+type EdgeChoice = "none" | "all" | "listed";
+
+/** Where a proxy can be reached from, as its form edits it (#66). New proxies: core alone. */
+function initialReach(saved: ProxyDef | undefined): { core: boolean; edges: EdgeChoice; listed: string[] } {
+  const r: Reach | undefined = saved?.reachable_from;
+  const edges = r?.edges;
+  if (edges === "all") return { core: r?.core ?? true, edges: "all", listed: [] };
+  const listed = Array.isArray(edges) ? edges : [];
+  return { core: r?.core ?? true, edges: listed.length ? "listed" : "none", listed };
+}
+
+/** The `reachable_from` a form's choices save. */
+export function reachOf(core: boolean, edges: EdgeChoice, listed: string[]): Reach {
+  return { core, edges: edges === "all" ? "all" : edges === "listed" ? listed : [] };
+}
+
 export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: ProxyDef; onSaved: (proxy: ProxyDef) => void; onClose: () => void }>) {
   const save = useSaveEntity("proxies");
+  const edgeList = useEdges();
+  const reach0 = initialReach(saved);
+  const [reachCore, setReachCore] = React.useState(reach0.core);
+  const [reachEdges, setReachEdges] = React.useState<EdgeChoice>(reach0.edges);
+  const [reachListed, setReachListed] = React.useState<string[]>(reach0.listed);
   const [name, setName] = React.useState(saved?.name ?? "");
   const id = useDerivedId("proxy", name, saved?.id);
   const [protocol, setProtocol] = React.useState<NonNullable<ProxyDef["protocol"]>>(saved?.protocol ?? "socks5");
@@ -48,7 +72,7 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
     event.preventDefault();
     event.stopPropagation();
     if (!address.trim()) return;
-    const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol };
+    const body: ProxyDef = { name: name.trim(), id: id.id, address: address.trim(), protocol, reachable_from: reachOf(reachCore, reachEdges, reachListed) };
     if (protocol === "https" && tlsName.trim()) body.tls_server_name = tlsName.trim();
     // Only an HTTPS proxy has a certificate of its own to check (core refuses a store on the others).
     if (protocol === "https" && trustStore) body.trust_store = trustStore;
@@ -83,7 +107,38 @@ export function ProxyEditor({ saved, onSaved, onClose }: Readonly<{ saved?: Prox
               {(c) => <Input {...c} className="font-mono" required placeholder={{socks5: "192.0.2.10:1080", http: "192.0.2.10:3128", https: "192.0.2.10:8443"}[protocol]} value={address} onChange={(e) => setAddress(e.target.value)} />}
             </Field>
           </div>
-          <p className="text-small text-muted-foreground">Use an IPv4 or bracketed IPv6 address and port reachable from core.</p>
+          <p className="text-small text-muted-foreground">Use an IPv4 or bracketed IPv6 address and port, the same from everywhere that reaches it.</p>
+          <fieldset className="grid gap-1.5" aria-describedby="proxy-reach-help">
+            <legend className="mb-1 text-body font-medium">Reachable from</legend>
+            <p id="proxy-reach-help" className="text-small text-muted-foreground">
+              Where this address can be reached. A save that would use the proxy somewhere outside this is refused, naming what uses it.
+            </p>
+            <label className="flex items-center gap-2 text-body">
+              <Checkbox checked={reachCore} onCheckedChange={(c) => setReachCore(c === true)} aria-label="Core" />
+              Core
+            </label>
+            <Field label="Edges">{(c) => <IdSelect {...c} value={reachEdges}
+              options={[{ value: "none", label: "No edge" }, { value: "all", label: "Every edge" }, { value: "listed", label: "Chosen edges" }]}
+              onChange={(v) => { if (v === "none" || v === "all" || v === "listed") setReachEdges(v); }} />}</Field>
+            {reachEdges === "listed" && (
+              <ul aria-label="Edges that reach it" className="divide-y rounded-md border">
+                {(edgeList.data ?? []).map((e) => {
+                  const eid = e.id ?? "";
+                  const on = reachListed.includes(eid);
+                  return (
+                    <li key={eid} className="px-3 py-1.5">
+                      <label className="flex items-center gap-2 text-body">
+                        <Checkbox checked={on} aria-label={e.name || eid}
+                          onCheckedChange={(c) => setReachListed(c === true ? [...reachListed, eid] : reachListed.filter((x) => x !== eid))} />
+                        <SafeText>{e.name || eid}</SafeText>
+                      </label>
+                    </li>
+                  );
+                })}
+                {edgeList.data?.length === 0 && <li className="px-3 py-1.5 text-small text-muted-foreground">No edge is added yet.</li>}
+              </ul>
+            )}
+          </fieldset>
           {protocol === "https" &&
             <Field label="TLS server name" help="The name on the proxy's certificate. Leave blank to verify the IP address.">
               {(c) => <Input {...c} placeholder="proxy.example.com" autoComplete="off" spellCheck={false} value={tlsName} onChange={(e) => setTlsName(e.target.value)} />}

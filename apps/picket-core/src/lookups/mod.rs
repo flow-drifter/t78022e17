@@ -444,6 +444,7 @@ fn lane_limit(p: &LookupProviderDef) -> usize {
 fn lookup_http_options(state: &AppState) -> crate::modules::download::client::HttpOptions {
     let mut o = state.feeds.base_http_options();
     o.resolver = state.config.core_resolver();
+    o.routes = Some(state.config.routes().book());
     o.max_redirects = 0;
     o
 }

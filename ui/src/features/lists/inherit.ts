@@ -189,7 +189,7 @@ export const UPSTREAM_LAYERS: Layers = {
  * leaves preset members out by slot.
  */
 export const GROUP_LAYERS: Layers = {
-  managed: ["id", "name", "preset", "members", "proxy"],
+  managed: ["id", "name", "preset", "members"],
   sent: ["id", "name", "preset"],
   // `exclude` names the preset's slots: another preset's slots of the same name are other members.
   together: ["preset", "exclude"],

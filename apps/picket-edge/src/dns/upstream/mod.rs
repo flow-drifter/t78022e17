@@ -283,8 +283,16 @@ impl Upstream {
         id: &str,
         cfg: &UpstreamCfg,
         metrics: &Metrics,
-        route: Option<Arc<route::RouteSlot>>,
+        route: Option<(&str, Arc<route::RouteSlot>)>,
     ) -> anyhow::Result<Arc<Self>> {
+        // A routed member's counters are its route's own (#66): `<upstream>@<group>` in the
+        // heartbeat's `upstream` map, so its RTT, errors and invalid answers never mix with the
+        // same upstream reached directly or through another group.
+        let counters = match &route {
+            None => metrics.upstream.get(id),
+            Some((group, _)) => metrics.upstream.get(&format!("{id}@{group}")),
+        };
+        let route = route.map(|(_, slot)| slot);
         let ep = Endpoint {
             protocol: cfg.protocol,
             ip: cfg.ip,
@@ -302,7 +310,7 @@ impl Upstream {
             rtt: RttStats::new(),
             breaker: Breaker::new(),
             inflight: AtomicU32::new(0),
-            counters: metrics.upstream.get(id),
+            counters,
         }))
     }
 
@@ -533,7 +541,12 @@ impl UpstreamPool {
                             .filter(|o| o.cfg == direct.cfg && o.proxy.as_deref() == Some(slot.id()));
                         let made = match kept {
                             Some(o) => Ok(Arc::clone(o)),
-                            None => Upstream::new(uid, &direct.cfg, &self.metrics, Some(Arc::clone(slot))),
+                            None => Upstream::new(
+                                uid,
+                                &direct.cfg,
+                                &self.metrics,
+                                Some((gid.as_str(), Arc::clone(slot))),
+                            ),
                         };
                         match made {
                             Ok(up) => {

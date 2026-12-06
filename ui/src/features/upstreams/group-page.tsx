@@ -26,7 +26,7 @@ import { Input } from "@/components/ui/input";
 import { AttentionCallout } from "@/components/patterns/attention";
 import { StaleEntity } from "@/api/errors";
 import { qk, useDeleteEntity, useEntities, useEntity, useSaveEntity, useSettings } from "@/api/queries";
-import type { LookupProviderDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import type { LookupProviderDef, ProxyDef, ResolvedView, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { GROUP_STRATEGY, UPSTREAM_PROTOCOL, label, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { endFollow } from "@/features/rollout/follow";
@@ -40,6 +40,7 @@ import { MAX_ASKED_MEMBERS, consumersFrom, encryptedGroupProblem, groupTransport
 import { UsedBy, useDelete } from "@/features/network/used-by";
 import { MAX_PRESET_GROUP_ID, OWNED_SEP, getGroupResolved, resolveGroupDraft, useDraftView, useGroupPresets, useGroupResolved, usePresetMembers, type PresetMember } from "./data";
 import { PresetLink, presetLayerLink } from "@/features/presets/preset-link";
+import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { UPSTREAMS_FOLLOW } from "./upstream-page";
 
 export const groupFollowKey = (id: string) => `upstream-group:${id}`;
@@ -50,14 +51,14 @@ export const SYSTEM_GROUP = "cloudflare";
 type Strategy = NonNullable<UpstreamGroupDef["strategy"]>;
 
 /** The settings a group inherits (from Picket's defaults or its preset) and can set itself. */
-type Live = "strategy" | "optimistic";
+type Live = "strategy" | "optimistic" | "proxy";
 
 interface GroupValues {
   id: string;
   name: string;
   preset: PresetRef | null;
-  /** The settings set here; the others inherit. */
-  own: Partial<Record<Live, Strategy | boolean>>;
+  /** The settings set here; the others inherit. `proxy`: a proxy's id, or null for an explicit direct route. */
+  own: Partial<Record<Live, boolean | string | null>>;
   /** Its own upstreams, after the preset's members. */
   upstreams: string[];
   /** The preset's members it leaves out, by slot. */
@@ -72,6 +73,7 @@ const LABELS = {
   upstreams: "Your own upstreams",
   exclude: "Members from the preset",
   optimistic: "Answer from an expired cache entry while refreshing it",
+  proxy: "Route",
 } satisfies Record<string, string>;
 
 const START: GroupValues = { id: "", name: "", preset: null, own: {}, upstreams: [], exclude: [] };
@@ -80,8 +82,10 @@ const START: GroupValues = { id: "", name: "", preset: null, own: {}, upstreams:
 function valuesOf(view: ResolvedView): GroupValues {
   const stored = isPlain(view.stored) ? view.stored : {};
   const own: GroupValues["own"] = {};
-  if (typeof stored.strategy === "string") own.strategy = stored.strategy as Strategy;
+  if (typeof stored.strategy === "string") own.strategy = stored.strategy;
   if (typeof stored.optimistic === "boolean") own.optimistic = stored.optimistic;
+  // Stored `null` is an explicit direct route; left out, the group inherits its route (#66).
+  if (Object.hasOwn(stored, "proxy") && (typeof stored.proxy === "string" || stored.proxy === null)) own.proxy = stored.proxy;
   return {
     id: typeof stored.id === "string" ? stored.id : "",
     name: typeof stored.name === "string" ? stored.name : "",
@@ -129,21 +133,24 @@ function presetError(v: GroupValues, presets: PresetInfo[] | undefined): string 
 }
 
 /** The group's upstreams: at least one (unless its preset's members are still being read), all of one kind. */
-function upstreamsError(v: GroupValues, all: UpstreamDef[] | undefined, members: PresetMember[]): string | null {
+function upstreamsError(v: GroupValues, all: UpstreamDef[] | undefined, members: PresetMember[], proxy: unknown): string | null {
   const ids = effectiveIds(v, members);
   const known = withMembers(all, members);
+  if (typeof proxy === "string" && known && ids.some((id) => { const p = known.find((u) => u.id === id)?.protocol; return p === "udp" || p === "tcp"; })) {
+    return "A group with a proxy takes encrypted upstreams only (DNS over TLS, DNS over HTTPS): the proxy could read and change plain answers. Remove the plain ones, or choose a direct route.";
+  }
   if (ids.length === 0 && !(v.preset && members.length === 0)) return v.preset ? "Every member of the preset is left out: include one, or add an upstream of your own." : "A group needs at least one upstream.";
   if (known && groupTransport(ids, known) === "mixed") return "A group's upstreams are all encrypted (DNS over TLS, DNS over HTTPS) or all plain. Remove the ones of the other kind.";
   return null;
 }
 
-function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined, members: PresetMember[], presets: PresetInfo[] | undefined): Record<string, string> {
+function validate(v: GroupValues, isNew: boolean, all: UpstreamDef[] | undefined, members: PresetMember[], presets: PresetInfo[] | undefined, proxy: unknown = v.own.proxy): Record<string, string> {
   // In the order the form shows them (the error summary lists them so).
   const found: Record<string, string | null> = {
     name: v.name.trim() === "" ? "Give the group a name: profiles and forward zones choose it by this." : null,
     id: isNew ? idError(v.id, !!v.preset) : null,
     preset: presetError(v, presets),
-    upstreams: upstreamsError(v, all, members),
+    upstreams: upstreamsError(v, all, members, proxy),
   };
   return Object.fromEntries(Object.entries(found).filter((e): e is [string, string] => e[1] !== null));
 }
@@ -611,7 +618,7 @@ function GroupInherits({ v, view, source, isSet, children }: { v: GroupValues; v
       view={source ?? view}
       own="This group"
       what="group"
-      setLabels={(["strategy", "optimistic"] as const).filter((k) => isSet(k)).map((k) => LABELS[k])}
+      setLabels={(["strategy", "optimistic", "proxy"] as const).filter((k) => isSet(k)).map((k) => LABELS[k])}
       preset={presetLayerLink("group")}
       problem={
         problem ? (
@@ -702,6 +709,9 @@ export function GroupForm({
   const live = liveFields<Live>({ own: v.own, onChange: (own) => form.set("own", own as GroupValues["own"]), view: source, layers: GROUP_LAYERS });
   const strategy = (live.value("strategy") as Strategy | undefined) ?? "fastest";
   const optimistic = (live.value("optimistic") as boolean | undefined) ?? true;
+  const proxyId = (live.value("proxy") as string | null | undefined) ?? null;
+  const proxies = useEntities("proxies");
+  const proxyDef = proxies.data?.find((p) => p.id === proxyId);
   const system = saved?.id === SYSTEM_GROUP;
   const del = useGroupDelete(saved, !!presetRefOf(view?.stored), { namers, queries }, () => {
     guard.allowNext();
@@ -779,6 +789,28 @@ export function GroupForm({
           </FormSection>
         )}
         {!compact && (
+          <FormSection title="Route" tally={live.tally(["proxy"])}>
+            <SettingField
+              label={LABELS.proxy}
+              help="How every consumer of the group reaches its upstreams: directly, or through a saved proxy, to each upstream's own address with its own certificate check. Edges forwarding queries, core's resolver, the cross-check, the DNSSEC audit and DNS lookup providers all follow it."
+              provenance={live.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
+              onReset={() => live.reset("proxy")}
+              live
+              {...form.field("proxy")}
+            >
+              {(control) => (
+                <ProxyPicker
+                  {...control}
+                  value={proxyId}
+                  onChange={(p) => live.set("proxy", p)}
+                  purpose="Use a saved proxy for this group's upstreams, or connect directly. The proxy never vouches for an upstream: each keeps its own certificate check."
+                />
+              )}
+            </SettingField>
+            <RouteNotes proxy={proxyDef} ids={ids} known={known} />
+          </FormSection>
+        )}
+        {!compact && (
           <FormSection title="Advanced" advanced inherits tally={live.tally(["optimistic"])} notes={live.isSet("optimistic") ? [{ label: LABELS.optimistic, value: optimistic ? "on" : "off" }] : []}>
             <SettingField
               label={LABELS.optimistic}
@@ -801,6 +833,26 @@ export function GroupForm({
       </FormShell>
       {del.dialogs}
     </>
+  );
+}
+
+/**
+ * What a group's route means for its members (#66): DoT through an HTTP or HTTPS proxy may be
+ * refused (many allow CONNECT only to port 443), and nothing falls back to a direct connection.
+ */
+export function RouteNotes({ proxy, ids, known }: { proxy: ProxyDef | undefined; ids: string[]; known: UpstreamDef[] | undefined }) {
+  if (!proxy) return null;
+  const dot = (known ?? []).filter((u) => ids.includes(u.id ?? "") && u.protocol === "dot");
+  const httpProxy = proxy.protocol === "http" || proxy.protocol === "https";
+  return (
+    <div className="space-y-1 text-small">
+      {httpProxy && dot.length > 0 && (
+        <p role="note" data-warning="proxy-dot-port" className="text-attention-foreground">
+          {dot.map((u) => u.name || u.id).join(", ")} {dot.length === 1 ? "uses" : "use"} DNS over TLS (port {dot[0]?.port ?? 853}). Many HTTP proxies allow tunnels only to port 443, so DNS over TLS may be refused through this proxy while DNS over HTTPS works.
+        </p>
+      )}
+      <p className="text-muted-foreground">If the proxy can't be reached, the group's queries fail: nothing connects directly instead.</p>
+    </div>
   );
 }
 

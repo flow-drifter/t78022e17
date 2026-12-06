@@ -98,7 +98,15 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     let Resolver::Group(r) = &m.settings.resolver else {
         return None;
     };
-    let (order, members) = match (m.upstream_groups.get(&r.group), complete_members(m, &r.group)) {
+    Some(resolver_group(m, &r.group))
+}
+
+/// Upstream group `id` as core resolves names through it (core's resolver, or a lookup
+/// provider's `dns_group`, #66): its members, all DoT or DoH, in its order, and its route. A
+/// group that is gone, too large or holds a plain member has no member, so no client builds and
+/// nothing falls back to the host's resolver.
+pub fn resolver_group(m: &Model, id: &str) -> ResolverGroup {
+    let (order, members) = match (m.upstream_groups.get(id), complete_members(m, id)) {
         (Some(g), Some(members)) => {
             let resolved: Option<Vec<ResolverUpstream>> =
                 members.into_iter().map(|u| resolver_upstream(m, u)).collect();
@@ -116,16 +124,65 @@ pub fn core_resolver(m: &Model) -> Option<ResolverGroup> {
     } else {
         members
     };
-    Some(ResolverGroup {
-        id: r.group.clone(),
+    ResolverGroup {
+        id: id.to_owned(),
         order,
         members,
+        route: group_route(m, id),
+    }
+}
+
+/// A group's route as core's clients take it (#66): the proxy and the identity of its
+/// definition. The dialer is attached where core's clients are built (`ConfigStore`), so a
+/// group's route without one fails every connection.
+pub fn group_route(m: &Model, group: &str) -> Option<picket_download::client::resolver::GroupRoute> {
+    let proxy = m.upstream_groups.get(group)?.proxy.clone()?;
+    Some(picket_download::client::resolver::GroupRoute {
+        identity: m
+            .proxies
+            .get(&proxy)
+            .map_or_else(|| "missing".to_owned(), |p| proxy_identity(m, p)),
+        proxy,
+        dial: None,
     })
+}
+
+/// What identifies a proxy's definition as its consumers connect through it: a hash of its
+/// protocol, address, TLS identity, trust (the store's certificates) and credential references.
+/// An edit of any of them is a new identity; a credential value's rotation isn't (it is read
+/// when core dials).
+pub fn proxy_identity(m: &Model, p: &super::model::ProxyDef) -> String {
+    let trust = super::trust::roots_of(m, p.trust_store.as_deref());
+    let bytes = serde_json::to_vec(&json!({
+        "protocol": p.protocol,
+        "address": p.address.to_string(),
+        "tls_server_name": p.tls_server_name,
+        "authentication": p.authentication,
+        "trust": trust.pem,
+        "mozilla_roots": trust.mozilla_roots,
+    }))
+    .unwrap_or_default();
+    let hex = blake3::hash(&bytes).to_hex();
+    picket_api::ids::short_id(hex.as_str()).to_owned()
+}
+
+/// A proxy as core dials it (#66): its definition, its trust store as certificates, and the
+/// identity of both ([`proxy_identity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyRef {
+    pub def: super::model::ProxyDef,
+    pub trust: super::trust::Roots,
+    pub identity: String,
 }
 
 /// An upstream as a server the cross-check, the DNSSEC audit or a `dns` provider asks, its trust
 /// store resolved to its certificates and flag.
 pub fn dns_server(m: &Model, u: &UpstreamDef) -> DnsServer {
+    dns_server_via(m, u, None)
+}
+
+/// An upstream as a server, reached through `proxy` when its group has a route (#66).
+pub fn dns_server_via(m: &Model, u: &UpstreamDef, proxy: Option<&str>) -> DnsServer {
     let encrypted = u.protocol.is_encrypted();
     let trust = if encrypted {
         super::trust::roots_of(m, u.trust_store.as_deref())
@@ -141,6 +198,7 @@ pub fn dns_server(m: &Model, u: &UpstreamDef) -> DnsServer {
         mozilla_roots: trust.mozilla_roots,
         path: (u.protocol == UpstreamProtocol::Doh)
             .then(|| u.path.clone().unwrap_or_else(|| DEFAULT_DOH_PATH.into())),
+        proxy: proxy.filter(|_| encrypted).map(str::to_owned),
     }
 }
 
@@ -155,9 +213,9 @@ pub struct CoreMember {
 }
 
 impl CoreMember {
-    /// The route its queries take: `direct` until groups carry a route (#66).
-    pub fn route(&self) -> &'static str {
-        "direct"
+    /// The route its queries take: its group's proxy (#66), or `direct`.
+    pub fn route(&self) -> &str {
+        self.server.proxy.as_deref().unwrap_or("direct")
     }
 }
 
@@ -174,13 +232,14 @@ pub struct CoreGroup {
 /// [`MAX_CORE_GROUP_MEMBERS`]; otherwise no member at all, so nothing is asked and nothing falls
 /// back to another path.
 pub fn core_group(m: &Model, id: &str) -> CoreGroup {
+    let proxy = m.upstream_groups.get(id).and_then(|g| g.proxy.as_deref());
     let members: Option<Vec<CoreMember>> = complete_members(m, id).and_then(|ms| {
         ms.into_iter()
             .map(|u| {
                 u.protocol.is_encrypted().then(|| CoreMember {
                     upstream: u.id.clone(),
                     operator: u.operator.clone().unwrap_or_default(),
-                    server: dns_server(m, u),
+                    server: dns_server_via(m, u, proxy),
                     identity: Identity::of(u),
                 })
             })
@@ -210,8 +269,9 @@ pub fn dnssec(m: &Model) -> CoreGroup {
 /// every profile's group and of every group a profile's forward zones name (the answers the
 /// cross-check judges come from these).
 pub fn forwarding_upstreams(m: &Model) -> BTreeMap<String, BTreeSet<String>> {
-    // The groups every edge's config carries for forwarding: the same set the renderer uses.
-    let groups = crate::edges::render::edge_groups(m);
+    // The groups every edge's config carries for forwarding: the same set the renderer uses
+    // (a lookup provider's `dns_group` resolves its names; it forwards no query).
+    let groups = crate::edges::render::forwarding_groups(m);
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for g in &groups {
         if let Some(def) = m.upstream_groups.get(g) {
@@ -261,10 +321,11 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
             "upstream group {group:?} mixes plain and encrypted upstreams"
         ));
     }
+    let proxy = def.and_then(|d| d.proxy.as_deref());
     let servers: Vec<Value> = members
         .iter()
         .map(|u| {
-            let s = dns_server(m, u);
+            let s = dns_server_via(m, u, proxy);
             let mut v = json!({
                 "upstream": u.id,
                 "transport": u.protocol,
@@ -282,6 +343,10 @@ pub fn runtime_lookup_config(m: &Model, p: &LookupProviderDef) -> Result<Value, 
             }
             if s.mozilla_roots {
                 v["mozilla_roots"] = json!(true);
+            }
+            // The group's route (#66): each side dials the member through it.
+            if let Some(p) = s.proxy {
+                v["proxy"] = json!(p);
             }
             v
         })
@@ -380,6 +445,10 @@ pub struct Refs {
     pub block_page_ips: Vec<std::net::IpAddr>,
     /// The web port's allow lists, expanded from the networks they name (`config::networks`).
     pub allow: super::networks::AllowLists,
+    /// Every group as core resolves names through it (a lookup provider's `dns_group`, #66).
+    pub resolver_groups: BTreeMap<String, ResolverGroup>,
+    /// Every proxy as core dials it (#66): what a route's connections read when they open.
+    pub proxies: BTreeMap<String, ProxyRef>,
     /// Read from core.db. Until then (`Refs::default()`) core's resolver is a group with no
     /// member, which builds no client: nothing falls back to the host's resolver.
     pub loaded: bool,
@@ -399,6 +468,25 @@ pub fn refs(m: &Model) -> Refs {
             .map(|u| (u.id.clone(), Identity::of(u)))
             .collect(),
         block_page_ips: block_page_ips(m),
+        resolver_groups: m
+            .upstream_groups
+            .keys()
+            .map(|id| (id.clone(), resolver_group(m, id)))
+            .collect(),
+        proxies: m
+            .proxies
+            .values()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    ProxyRef {
+                        def: p.clone(),
+                        trust: super::trust::roots_of(m, p.trust_store.as_deref()),
+                        identity: proxy_identity(m, p),
+                    },
+                )
+            })
+            .collect(),
         groups: m
             .upstream_groups
             .keys()
@@ -410,7 +498,8 @@ pub fn refs(m: &Model) -> Refs {
     }
 }
 
-/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores and networks only).
+/// Reads what [`refs`] needs (settings, upstreams, groups, trust stores, networks and proxies
+/// only).
 pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     use super::model::EntityKind;
     // A stored access list or resolver that can't be read never becomes its open default: the
@@ -429,6 +518,7 @@ pub fn load_refs(c: &rusqlite::Connection) -> anyhow::Result<Refs> {
     m.trust_stores =
         super::store::load_selected(&tx, Some(EntityKind::TrustStore), &Default::default())?.trust_stores;
     m.networks = super::store::load_selected(&tx, Some(EntityKind::Network), &Default::default())?.networks;
+    m.proxies = super::store::load_selected(&tx, Some(EntityKind::Proxy), &Default::default())?.proxies;
     drop(tx);
     Ok(refs(&m))
 }

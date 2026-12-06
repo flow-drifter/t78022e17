@@ -233,15 +233,7 @@ pub enum RenderError {
 /// through (`dns_group`, #66). Every edge renders every profile, so the set is the same for each
 /// edge.
 pub fn edge_groups(model: &Model) -> BTreeSet<String> {
-    let mut groups = BTreeSet::new();
-    for p in model.profiles.values() {
-        groups.insert(p.edge.upstream_group.clone());
-        for z in &p.edge.forward_zones {
-            if let Some(def) = model.forward_zones.get(z) {
-                groups.insert(def.group.clone());
-            }
-        }
-    }
+    let mut groups = forwarding_groups(model);
     for pid in sync_providers(model) {
         if let Some(g) = model
             .lookup_providers
@@ -250,6 +242,21 @@ pub fn edge_groups(model: &Model) -> BTreeSet<String> {
             && model.upstream_groups.contains_key(g)
         {
             groups.insert(g.clone());
+        }
+    }
+    groups
+}
+
+/// The groups edges forward clients' queries through: each profile's, and those of the forward
+/// zones the profiles list.
+pub fn forwarding_groups(model: &Model) -> BTreeSet<String> {
+    let mut groups = BTreeSet::new();
+    for p in model.profiles.values() {
+        groups.insert(p.edge.upstream_group.clone());
+        for z in &p.edge.forward_zones {
+            if let Some(def) = model.forward_zones.get(z) {
+                groups.insert(def.group.clone());
+            }
         }
     }
     groups
@@ -530,7 +537,16 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
                     settings: lp.settings.clone(),
                 },
             );
-            if let Some(p) = lp.proxy.as_ref().and_then(|p| model.proxies.get(p)) {
+            // Its own proxy, and a `dns` provider's servers' group route (#66): the edge dials
+            // them through it.
+            let group_proxy = crate::config::shared::lookup_group(lp)
+                .and_then(|g| model.upstream_groups.get(g))
+                .and_then(|g| g.proxy.as_ref());
+            for p in [lp.proxy.as_ref(), group_proxy]
+                .into_iter()
+                .flatten()
+                .filter_map(|p| model.proxies.get(p))
+            {
                 cfg.proxies.insert(p.id.clone(), edge_proxy(model, p));
             }
             match state.verdict_set_heads.get(pid) {

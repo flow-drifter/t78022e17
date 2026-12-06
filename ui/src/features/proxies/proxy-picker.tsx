@@ -10,14 +10,19 @@ import { ErrorState } from "@/components/patterns/states";
 import { proxyEndpoint } from "./proxy-endpoint";
 import { ProxyEditor } from "./proxy-editor";
 
-export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlProps & { value?: string | null; onChange: (id: string | null) => void }>) {
+export function ProxyPicker({
+  value,
+  onChange,
+  purpose = "Use a saved proxy for this provider’s downloads and SQS requests, or connect directly.",
+  directLabel = "Direct connection (no proxy)",
+  ...control
+}: Readonly<ControlProps & { value?: string | null; onChange: (id: string | null) => void; purpose?: string; directLabel?: string }>) {
   const proxies = useEntities("proxies");
   const [mode, setMode] = React.useState<"pick" | "create" | null>(null);
   const [query, setQuery] = React.useState("");
   const selected = proxies.data?.find((p) => p.id === value);
   const choose = (next: string | null) => { onChange(next); setMode(null); };
   const term = query.trim().toLowerCase();
-  const directLabel = "Direct connection (no proxy)";
   const showDirect = directLabel.toLowerCase().includes(term);
   let selectedLabel = directLabel;
   if (selected) selectedLabel = selected.name + " · " + proxyEndpoint(selected);
@@ -30,7 +35,7 @@ export function ProxyPicker({ value, onChange, ...control }: Readonly<ControlPro
       </Button>
       {mode === "pick" && <Dialog open onOpenChange={(open) => !open && setMode(null)}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Choose a proxy</DialogTitle><DialogDescription>Use a saved proxy for this provider’s downloads and SQS requests, or connect directly.</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Choose a proxy</DialogTitle><DialogDescription>{purpose}</DialogDescription></DialogHeader>
           <Input autoFocus aria-label="Search proxies" placeholder="Search proxies" value={query} onChange={(e) => setQuery(e.target.value)} />
           <div className="max-h-64 space-y-1 overflow-y-auto">
             {showDirect && <Button type="button" variant="ghost" className="w-full justify-between" onClick={() => choose(null)}>{directLabel} {!value && <CheckIcon />}</Button>}

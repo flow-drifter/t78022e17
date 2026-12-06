@@ -124,6 +124,9 @@ delayed_kinds! {
     BUNDLE_COLD_SHARE = "bundle_cold_share", 0,
         "How long a bundle's cold part must keep answering more than 1 % of its blocks over 24 h, counted from when the share \
          first passed it, before the alert is raised.";
+    PROXY_UNREACHABLE = "proxy_unreachable", 60,
+        "How long core's connections through a proxy must keep failing to reach it, counted from the first such failure \
+         since one last reached it, before the alert is raised.";
     CORE_DISK_LOW = "core_disk_low", 0,
         "How long the free space of core's data directory must stay low, counted from when core first saw it low since it \
          started, before the alert is raised.";
@@ -672,6 +675,19 @@ pub const KINDS: &[KindDef] = &[
         "An edge couldn't read the gateway's firmware version.",
         Waits(delayed::EDGE_FIRMWARE_CHECK_FAILED),
         edge("firmware_check_failed"),
+        NotRaised,
+    ),
+    k(
+        "proxy_unreachable",
+        O,
+        H,
+        "Core can't reach a proxy",
+        "Core's own connections through a proxy (its resolver, the cross-check, the DNSSEC audit, its lookup providers) can't reach or verify the proxy, so they fail.",
+        Waits(delayed::PROXY_UNREACHABLE),
+        Condition(
+            None,
+            "Resolved when a connection through the proxy reaches it again, or the proxy is deleted.",
+        ),
         NotRaised,
     ),
     k(
@@ -1332,10 +1348,11 @@ mod tests {
         }
         // #127: the 14 kinds with a stated default and the 10 that default to at once, #160's
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
-        // `edge_oom_killed` (at once), #66's `edge_proxy_unreachable` (1 min).
+        // `edge_oom_killed` (at once), #66's `edge_proxy_unreachable` and `proxy_unreachable`
+        // (1 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (16, 12));
+        assert_eq!((stated.len(), immediate.len()), (17, 12));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

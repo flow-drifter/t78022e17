@@ -87,6 +87,9 @@ pub struct HttpOptions {
     pub route_guard: Option<RouteGuard>,
     /// Core's resolver, its upstream group resolved: `None` for the host's.
     pub resolver: Option<crate::client::resolver::ResolverGroup>,
+    /// Core's named proxies (#66): how a routed group's members and a proxied lookup provider
+    /// connect. `None`: nothing can go through a proxy (a route then fails, never goes direct).
+    pub routes: Option<crate::client::resolver::Routes>,
 }
 
 impl Default for HttpOptions {
@@ -109,6 +112,7 @@ impl Default for HttpOptions {
             proxy: None,
             route_guard: None,
             resolver: None,
+            routes: None,
         }
     }
 }
@@ -502,6 +506,42 @@ pub fn user_agent() -> String {
     format!("picket/{}", picket_api::release_version())
 }
 
+/// The TLS configuration of a client of `opts` (no ALPN set): the destinations' roots, and with
+/// an HTTPS proxy a verifier that checks the proxy's own name against the proxy's trust store
+/// and every other name against the destinations' roots (decision record 0220). Core's lookup
+/// HTTP client builds a provider's proxied client with it too (#66).
+pub fn client_tls(opts: &HttpOptions) -> anyhow::Result<rustls::ClientConfig> {
+    let roots = roots(opts)?;
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let tls = match opts.proxy.as_ref().and_then(HttpRoute::https_proxy) {
+        // reqwest checks the proxy hop and the destinations with this one configuration: the
+        // proxy's own name goes to the proxy's roots, every other name to the destinations'.
+        Some((name, store)) => {
+            let proxy_roots = store_roots(
+                store.map(|t| t.pem.as_str()),
+                store.is_some_and(|t| t.mozilla_roots),
+                &opts.extra_roots,
+                "the proxy's trust store",
+            )?;
+            let verifier = SplitVerifier {
+                proxy_name: name,
+                proxy: WebPkiServerVerifier::builder_with_provider(Arc::new(proxy_roots), provider.clone())
+                    .build()?,
+                destination: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+                    .build()?,
+            };
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_no_client_auth()
+        }
+        None => builder.with_root_certificates(roots).with_no_client_auth(),
+    };
+    Ok(tls)
+}
+
 impl Http {
     pub fn new(opts: HttpOptions) -> anyhow::Result<Self> {
         if opts.proxy.is_some() {
@@ -527,37 +567,7 @@ impl Http {
         resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
         proxy: Option<reqwest::Proxy>,
     ) -> anyhow::Result<Self> {
-        let roots = roots(&opts)?;
-        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?;
-        let mut tls = match opts.proxy.as_ref().and_then(HttpRoute::https_proxy) {
-            // reqwest checks the proxy hop and the destinations with this one configuration: the
-            // proxy's own name goes to the proxy's roots, every other name to the destinations'.
-            Some((name, store)) => {
-                let proxy_roots = store_roots(
-                    store.map(|t| t.pem.as_str()),
-                    store.is_some_and(|t| t.mozilla_roots),
-                    &opts.extra_roots,
-                    "the proxy's trust store",
-                )?;
-                let verifier = SplitVerifier {
-                    proxy_name: name,
-                    proxy: WebPkiServerVerifier::builder_with_provider(
-                        Arc::new(proxy_roots),
-                        provider.clone(),
-                    )
-                    .build()?,
-                    destination: WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                        .build()?,
-                };
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(verifier))
-                    .with_no_client_auth()
-            }
-            None => builder.with_root_certificates(roots).with_no_client_auth(),
-        };
+        let mut tls = client_tls(&opts)?;
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut b = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
@@ -808,6 +818,141 @@ pub mod resolver {
         pub id: String,
         pub order: MemberOrder,
         pub members: Vec<ResolverUpstream>,
+        /// The group's route (#66): its members' DoT and DoH connections tunnel through this
+        /// proxy to each member's IP, with the member's own TLS name and trust. `None`: direct.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub route: Option<GroupRoute>,
+    }
+
+    /// Opens a tunnel through a named proxy (#66). Core reads the proxy's definition and
+    /// credentials when it dials, so an edit or a rotation reaches the next connection.
+    pub trait Dial: Send + Sync {
+        fn dial(
+            &self,
+            destination: SocketAddr,
+            deadline: tokio::time::Instant,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
+    }
+
+    /// A group's route: the proxy, the identity of its definition (a new one after an edit, so
+    /// clients built for the old one are replaced), and how to dial through it. Without a
+    /// dialer every connection fails: a route never falls back to a direct connection.
+    #[derive(Clone)]
+    pub struct GroupRoute {
+        pub proxy: String,
+        pub identity: String,
+        pub dial: Option<Arc<dyn Dial>>,
+    }
+
+    impl PartialEq for GroupRoute {
+        fn eq(&self, other: &Self) -> bool {
+            self.proxy == other.proxy
+                && self.identity == other.identity
+                && match (&self.dial, &other.dial) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                }
+        }
+    }
+
+    impl Eq for GroupRoute {}
+
+    impl std::fmt::Debug for GroupRoute {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("GroupRoute")
+                .field("proxy", &self.proxy)
+                .field("identity", &self.identity)
+                .field("dial", &self.dial.is_some())
+                .finish()
+        }
+    }
+
+    /// Core's named proxies as its clients reach them (#66): read when they connect, so an edit or a
+    /// credential rotation reaches the next connection.
+    pub trait RouteBook: Send + Sync {
+        /// Dialing through proxy `proxy` (the same dialer for the same proxy, so clients built
+        /// for one compare equal).
+        fn dialer(&self, proxy: &str) -> Arc<dyn Dial>;
+        /// Proxy `proxy` as an HTTP client's route, its credentials read, and an identity that
+        /// changes with its definition or a credential's value (a client is rebuilt then).
+        fn http_route(
+            &self,
+            proxy: &str,
+        ) -> futures_util::future::BoxFuture<'static, Result<(String, super::HttpRoute), String>>;
+        /// A request through `proxy` failed to connect, and the client can't tell which hop:
+        /// check whether the proxy itself can be reached (core's proxy reachability).
+        fn connect_failed(&self, proxy: &str);
+        /// Upstream group `group` as names resolve through it (a lookup provider's
+        /// `dns_group`), its route attached; `None` for a group that doesn't exist.
+        fn resolver_group(&self, group: &str) -> Option<ResolverGroup>;
+    }
+
+    /// [`RouteBook`] in the options a client is built with.
+    #[derive(Clone)]
+    pub struct Routes(pub Arc<dyn RouteBook>);
+
+    impl std::fmt::Debug for Routes {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Routes")
+        }
+    }
+
+    impl PartialEq for Routes {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    /// hickory's runtime with every TCP connection (DoT and DoH) dialed through a group's
+    /// route, and no UDP at all: a routed group's members are encrypted, and nothing goes
+    /// direct.
+    #[derive(Clone)]
+    struct RoutedRuntime {
+        tokio: TokioRuntimeProvider,
+        route: GroupRoute,
+    }
+
+    impl hickory_resolver::net::runtime::RuntimeProvider for RoutedRuntime {
+        type Handle = hickory_resolver::net::runtime::TokioHandle;
+        type Timer = hickory_resolver::net::runtime::TokioTime;
+        type Udp = tokio::net::UdpSocket;
+        type Tcp = hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd<picket_proxy::Tunnel>;
+
+        fn create_handle(&self) -> Self::Handle {
+            self.tokio.create_handle()
+        }
+
+        fn connect_tcp(
+            &self,
+            server_addr: SocketAddr,
+            _bind_addr: Option<SocketAddr>,
+            timeout: Option<Duration>,
+        ) -> std::pin::Pin<Box<dyn Send + std::future::Future<Output = std::io::Result<Self::Tcp>>>> {
+            let route = self.route.clone();
+            Box::pin(async move {
+                let dial = route.dial.ok_or_else(|| {
+                    std::io::Error::other(format!("proxy {} isn't available to core", route.proxy))
+                })?;
+                let deadline = tokio::time::Instant::now() + timeout.unwrap_or(MEMBER_TIMEOUT);
+                dial.dial(server_addr, deadline)
+                    .await
+                    .map(hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd)
+            })
+        }
+
+        fn bind_udp(
+            &self,
+            _local_addr: SocketAddr,
+            _server_addr: SocketAddr,
+        ) -> std::pin::Pin<Box<dyn Send + std::future::Future<Output = std::io::Result<Self::Udp>>>> {
+            Box::pin(async {
+                Err(std::io::Error::other(
+                    "a routed group's members are DoT or DoH: no UDP is sent",
+                ))
+            })
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -817,8 +962,27 @@ pub mod resolver {
         srtt: Option<Duration>,
     }
 
+    /// One member's resolver: direct, or through the group's route.
+    #[derive(Clone)]
+    enum MemberResolver {
+        Direct(TokioResolver),
+        Routed(hickory_resolver::Resolver<RoutedRuntime>),
+    }
+
+    impl MemberResolver {
+        async fn lookup_ip(
+            &self,
+            host: &str,
+        ) -> Result<hickory_resolver::lookup_ip::LookupIp, hickory_resolver::net::NetError> {
+            match self {
+                Self::Direct(r) => r.lookup_ip(host).await,
+                Self::Routed(r) => r.lookup_ip(host).await,
+            }
+        }
+    }
+
     struct Member {
-        inner: TokioResolver,
+        inner: MemberResolver,
         label: String,
     }
 
@@ -829,7 +993,7 @@ pub mod resolver {
         answer_port: u16,
     }
 
-    fn member_resolver(up: &ResolverUpstream) -> anyhow::Result<TokioResolver> {
+    fn member_resolver(up: &ResolverUpstream, route: Option<&GroupRoute>) -> anyhow::Result<MemberResolver> {
         let name: Arc<str> = Arc::from(up.tls_host.as_str());
         let mut conn = match up.protocol {
             EncryptedProtocol::Dot => ConnectionConfig::tls(name),
@@ -850,14 +1014,31 @@ pub mod resolver {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let mut b =
-            TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default()).with_tls_config(tls);
-        // One attempt within the member's own budget: the next member is the retry.
-        b.options_mut().timeout = MEMBER_TIMEOUT;
-        b.options_mut().attempts = 1;
-        // The group answers every name: `/etc/hosts` doesn't stand in for it.
-        b.options_mut().use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
-        b.build().map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
+        macro_rules! build {
+            ($b:expr) => {{
+                let mut b = $b.with_tls_config(tls);
+                // One attempt within the member's own budget: the next member is the retry.
+                b.options_mut().timeout = MEMBER_TIMEOUT;
+                b.options_mut().attempts = 1;
+                // The group answers every name: `/etc/hosts` doesn't stand in for it.
+                b.options_mut().use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+                b.build()
+                    .map_err(|e| anyhow::anyhow!("core's resolver: {e}"))
+            }};
+        }
+        Ok(match route {
+            None => MemberResolver::Direct(build!(TokioResolver::builder_with_config(
+                cfg,
+                TokioRuntimeProvider::default()
+            ))?),
+            Some(route) => MemberResolver::Routed(build!(hickory_resolver::Resolver::builder_with_config(
+                cfg,
+                RoutedRuntime {
+                    tokio: TokioRuntimeProvider::default(),
+                    route: route.clone(),
+                }
+            ))?),
+        })
     }
 
     impl CoreResolver {
@@ -870,7 +1051,7 @@ pub mod resolver {
                 .iter()
                 .map(|up| {
                     Ok(Member {
-                        inner: member_resolver(up)?,
+                        inner: member_resolver(up, group.route.as_ref())?,
                         label: format!("{}:{}", up.ip, up.port),
                     })
                 })
@@ -949,7 +1130,7 @@ pub mod resolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
             let host = name.as_str().to_string();
-            let tries: Vec<(usize, TokioResolver, String)> = self
+            let tries: Vec<(usize, MemberResolver, String)> = self
                 .order(Instant::now())
                 .into_iter()
                 .filter_map(|i| self.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
@@ -1094,6 +1275,7 @@ pub mod resolver {
                 id: "g".into(),
                 order: MemberOrder::Failover,
                 members: vec![silent().await, silent().await],
+                route: None,
             };
             // The connection's budget covers every member's attempt on top of TCP/TLS.
             assert_eq!(lookup_budget(Some(&g)), MEMBER_TIMEOUT * 2);
@@ -1137,6 +1319,7 @@ pub mod resolver {
                 id: "g".into(),
                 order: MemberOrder::Failover,
                 members: vec![],
+                route: None,
             };
             assert!(CoreResolver::new(&g).is_err());
         }
@@ -1316,6 +1499,7 @@ mod tests {
                 id: "quad9".into(),
                 order: crate::client::resolver::MemberOrder::Failover,
                 members: vec![up],
+                route: None,
             }),
             ..HttpOptions::default()
         };
@@ -1355,6 +1539,7 @@ mod tests {
                     trust_store: None,
                     mozilla_roots: false,
                 }],
+                route: None,
             }),
             ..HttpOptions::default()
         };
@@ -1438,6 +1623,7 @@ mod tests {
                         Some(pem),
                     ),
                 ],
+                route: None,
             }),
             ..HttpOptions::default()
         };

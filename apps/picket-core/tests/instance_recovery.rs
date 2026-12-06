@@ -893,3 +893,107 @@ impl Drop for Kill {
         }
     }
 }
+
+/// #66 with #81: a same-schema backup recovered through the restart flow keeps the proxies,
+/// where each can be reached from, the references to them, and each group's route choice (an
+/// inherited route, an explicit direct one and a named proxy, with where each comes from); a
+/// recovered `dns` lookup provider asks its routed group's member through the proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_are_recovered_through_a_restart() {
+    use common::proxy::{Kind, Proxy};
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+    let srv = server().await;
+    let member = TestServer::start(&["verdicts.example"], |s: &Seen| {
+        let query = Message::from_vec(&s.body).unwrap();
+        let question = query.queries.first().unwrap();
+        let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+        reply.add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            reply.add_answer(Record::from_rdata(question.name().clone(), 30, RData::A(A([127, 0, 0, 1].into()))));
+        }
+        Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
+    })
+    .await;
+    let ca = {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&member.root_der);
+        format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+    };
+    let socks = Proxy::start(Kind::Socks5).await;
+    let a = core_with(&srv).await;
+    let post = |path: &'static str, body: Value| {
+        let a = &a;
+        async move {
+            let r = ui(a, Method::POST, path).json(&body).send().await.unwrap();
+            assert!(r.status().is_success(), "{path}: {}", r.text().await.unwrap());
+        }
+    };
+    post("/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": ca, "mozilla_roots": false})).await;
+    post("/proxies", json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": socks.addr.to_string(),
+        "reachable_from": {"core": true, "edges": "all"}}))
+    .await;
+    post("/upstreams", json!({"id": "v1", "name": "v1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "verdicts.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "verdicts"}))
+    .await;
+    post("/upstream-groups", json!({"id": "inherited", "name": "Inherited", "upstreams": ["v1"]})).await;
+    post("/upstream-groups", json!({"id": "direct", "name": "Direct", "upstreams": ["v1"], "proxy": null})).await;
+    post("/upstream-groups", json!({"id": "routed", "name": "Routed", "upstreams": ["v1"], "proxy": "relay"})).await;
+    post("/lookup-providers", json!({"id": "filter", "name": "Filter", "module": "dns",
+        "config": {"servers": {"group": "routed"}}, "recheck": {"enabled": false}}))
+    .await;
+    let bytes = backup_bytes(&a).await;
+
+    // After the backup: the routes change; the recovery brings back the backup's.
+    let r = ui(&a, Method::PUT, "/upstream-groups/routed")
+        .json(&json!({"id": "routed", "name": "Routed", "upstreams": ["v1"], "proxy": null}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = ui(&a, Method::PUT, "/proxies/relay")
+        .json(&json!({"id": "relay", "name": "Relay", "protocol": "socks5", "address": socks.addr.to_string(),
+            "reachable_from": {"core": true, "edges": []}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let r = upload(&a, bytes).await;
+    assert_eq!(r.status(), StatusCode::ACCEPTED, "{}", r.text().await.unwrap());
+    let op: Value = r.json().await.unwrap();
+    let done = validated(&a, op["id"].as_str().unwrap()).await;
+    assert_eq!(done["phase"], "accepted", "{done}");
+    wait_until("the planned restart", || async { a.state.recovery.restart.is_requested() }).await;
+    let b = restart(a, &srv).await;
+
+    // The proxy and where it can be reached from.
+    let (_, relay) = common::bundles::get(&b, "/proxies/relay").await;
+    assert_eq!(relay["reachable_from"], json!({"core": true, "edges": "all"}), "{relay}");
+    // Each route choice, with where it comes from.
+    let stored = |v: &Value| v["stored"].clone();
+    let (_, inherited) = common::bundles::get(&b, "/upstream-groups/inherited/resolved").await;
+    assert!(stored(&inherited).get("proxy").is_none(), "inherited: {inherited}");
+    assert_eq!(inherited["effective"]["proxy"], Value::Null);
+    let (_, direct) = common::bundles::get(&b, "/upstream-groups/direct/resolved").await;
+    assert_eq!(stored(&direct).get("proxy"), Some(&Value::Null), "explicit direct: {direct}");
+    let (_, routed) = common::bundles::get(&b, "/upstream-groups/routed/resolved").await;
+    assert_eq!(stored(&routed)["proxy"], "relay", "{routed}");
+    assert_eq!(routed["effective"]["proxy"], "relay");
+    assert_ne!(inherited["provenance"]["proxy"], routed["provenance"]["proxy"], "{inherited} {routed}");
+    // The references to it.
+    let (_, refs) = common::bundles::get(&b, "/references?kind=proxy&id=relay").await;
+    assert!(
+        refs["used_by"].as_array().unwrap().iter().any(|u| u["kind"] == "upstream_group" && u["id"] == "routed"),
+        "{refs}"
+    );
+    // A recovered consumer runs through its route.
+    assert!(b.state.lookups.reloaded(&b.state, Duration::from_secs(10)).await);
+    b.state.clock.pin(true);
+    let filter = b.state.lookups.client("filter").expect("core runs the provider");
+    let answer = filter
+        .lookup_async("recovered.example", picket_lookup::AsyncOptions::default())
+        .await;
+    assert!(matches!(answer.result, picket_lookup::AsyncResult::Answer { .. }), "{answer:?}");
+    assert!(socks.tunnels().contains(&member.addr.to_string()), "{:?}", socks.tunnels());
+}

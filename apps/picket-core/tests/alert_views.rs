@@ -201,8 +201,8 @@ async fn alert_kinds_say_which_delays_apply_and_settings_refuse_the_rest() {
         .map(|v| v["kind"].as_str().unwrap())
         .collect();
     // #122 added `edge_secrets_unavailable` and #56 `edge_oom_killed` (raised at once by default),
-    // #66 `edge_proxy_unreachable`.
-    assert_eq!(applicable.len(), 28, "{applicable:?}");
+    // #66 `edge_proxy_unreachable` and `proxy_unreachable`.
+    assert_eq!(applicable.len(), 29, "{applicable:?}");
     let off = by("edge_offline");
     assert_eq!(off["area"], "health");
     assert_eq!(off["type"], "operational");

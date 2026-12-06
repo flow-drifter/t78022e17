@@ -218,6 +218,7 @@ pub(crate) mod tests {
                 trust_store: None,
                 mozilla_roots: false,
                 path: None,
+                proxy: None,
             },
             identity: crate::config::shared::Identity {
                 upstream: id.into(),

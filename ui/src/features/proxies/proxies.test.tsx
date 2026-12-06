@@ -162,3 +162,28 @@ it("keeps a typed username that reads as a reference a typed one on an unrelated
   await user.click(dialog.getByRole("button", { name: "Save proxy" }));
   await waitFor(() => expect(store.list()[0]).toMatchObject({ name: "Egress 2", authentication }));
 });
+
+it("saves where a proxy can be reached from, and lists every consumer under Used by (#66)", async () => {
+  const user = userEvent.setup();
+  const store = entityStore("proxies", [{ id: "relay", name: "Egress", address: "192.0.2.12:1080" }]);
+  mockApi([
+    ...store.routes,
+    { method: "GET", path: "/edges", body: { items: [{ id: "e-01", name: "Lab edge" }, { id: "e-02", name: "Office edge" }] } },
+    { method: "GET", path: "/feed-providers", body: { items: [{ id: "feeds", name: "Feeds", proxy: "relay" }] } },
+    { method: "GET", path: "/upstream-groups", body: { items: [{ id: "g", name: "Routed group", proxy: "relay", upstreams: [] }] } },
+    { method: "GET", path: "/lookup-providers", body: { items: [{ id: "lp", name: "Risk API", module: "http_json", proxy: "relay" }] } },
+  ]);
+  renderApp("/proxies");
+  // Every kind of consumer is named, and deleting while they use it is refused.
+  for (const name of ["Feeds", "Routed group", "Risk API"]) expect(await screen.findByRole("link", { name })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeDisabled();
+  expect(screen.getByText("core")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("checkbox", { name: "Core" })).toBeChecked();
+  await user.click(dialog.getByRole("combobox", { name: "Edges" }));
+  await user.click(await screen.findByRole("option", { name: "Chosen edges" }));
+  await user.click(dialog.getByRole("checkbox", { name: "Office edge" }));
+  await user.click(dialog.getByRole("button", { name: "Save proxy" }));
+  await waitFor(() => expect(store.list()[0]).toMatchObject({ reachable_from: { core: true, edges: ["e-02"] } }));
+});

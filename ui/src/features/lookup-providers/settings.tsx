@@ -19,7 +19,8 @@ import { escapeControl } from "@/lib/text";
 import type { ListsFormApi } from "@/features/lists/entity-form";
 import { NameIdFields } from "@/features/lists/id-field";
 import { isPlain, keysOf, under } from "@/features/lists/inherit";
-import { MAX_ASKED_MEMBERS, groupTransport, lookupGroupProblem } from "@/features/network/references";
+import { MAX_ASKED_MEMBERS, encryptedGroupProblem, groupTransport, lookupGroupProblem } from "@/features/network/references";
+import { ProxyPicker } from "@/features/proxies/proxy-picker";
 import { WithSecretFields } from "@/features/secrets/secret-fields";
 import { GroupPicker } from "@/features/upstreams/group-picker";
 import { TrustStorePicker } from "@/features/trust-stores/trust-store-picker";
@@ -38,6 +39,8 @@ export const LOOKUP_LABELS: Record<string, string> = {
   category: "Category",
   config: "Connection",
   trust_store: "Trust store",
+  proxy: "Proxy",
+  dns_group: "Names resolve through",
   fail_mode: "When it cannot answer in time",
   before_answer_timeout_ms: "Time to wait before answering",
   after_answer_timeout_ms: "Time to wait after answering",
@@ -386,7 +389,56 @@ export function LookupConnection({ api, module }: { api: LookupForm; module?: Lo
           )}
         </Field>
       )}
+      {(api.v.module ?? "") !== "" && api.v.module !== "dns" && <LookupRoutes api={api} live={live} />}
     </FormSection>
+  );
+}
+
+/**
+ * An HTTP provider's two routes (#66), each with where its value comes from: its own proxy for
+ * its requests (the proxy resolves the destination's name), and, when direct, the upstream group
+ * its names resolve through (inherited: core's resolver on core, the default profile's group on
+ * an edge), and so that group's route. The two are independent.
+ */
+function LookupRoutes({ api, live }: { api: LookupForm; live: boolean }) {
+  const proxy = typeof api.v.proxy === "string" ? api.v.proxy : null;
+  const group = typeof api.v.dns_group === "string" ? api.v.dns_group : null;
+  return (
+    <>
+      <SettingField
+        label={LOOKUP_LABELS.proxy ?? "Proxy"}
+        help="Its HTTPS requests, on core and on every edge that runs it, go through this proxy, which resolves the service's name itself. Direct: they connect from where the lookup runs."
+        provenance={api.prov("proxy", (x) => (typeof x === "string" ? x : "Direct"))}
+        onReset={() => api.reset("proxy")}
+        live={live}
+        {...api.field("proxy")}
+      >
+        {(control) => (
+          <ProxyPicker
+            {...control}
+            value={proxy}
+            onChange={(p) => api.set("proxy", p)}
+            purpose="Use a saved proxy for this provider's requests on core and on edges, or connect directly. Its DNS group's route doesn't change this."
+          />
+        )}
+      </SettingField>
+      {proxy === null && (
+        <GroupPicker
+          label={LOOKUP_LABELS.dns_group ?? "Names resolve through"}
+          help={
+            group === null
+              ? "Inherited: core's resolver on core, the default profile's group on an edge. Choose a group to resolve the provider's names through it everywhere, and through its route."
+              : "Its names resolve through this group, on core and on edges, and through the group's route. Clear it to inherit again."
+          }
+          purpose="The provider's host names resolve through this group's upstreams, on core and on every edge that runs it, through the group's route. Groups of encrypted upstreams are offered."
+          field={api.field("dns_group")}
+          value={group}
+          onChange={(id) => (id === null ? api.reset("dns_group") : api.set("dns_group", id))}
+          problem={encryptedGroupProblem}
+          noneLabel="Inherited (core's resolver, the default profile's group on an edge)"
+        />
+      )}
+    </>
   );
 }
 

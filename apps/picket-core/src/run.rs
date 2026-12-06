@@ -292,16 +292,24 @@ async fn open_after_recovery(
         tracing::error!(bundle = %d.bundle, why = %d.why, "a bundle's key set is damaged; the bundle builds in full");
     }
     let entries = crate::entries::Entries::new(stores);
+    let config = ConfigStore::with_modules(
+        db.clone(),
+        secrets_key.map(Arc::new),
+        settings,
+        opts.modules.clone(),
+    );
+    // Core's named proxies reach every client built from these options (#66): core's resolver,
+    // the DNS clients and the lookup providers' HTTP clients dial routes through them.
+    config
+        .routes()
+        .set_extra_roots(opts.feed_http.extra_roots.clone());
+    let mut feed_http = opts.feed_http.clone();
+    feed_http.routes = Some(config.routes().book());
     Ok(Headless {
         state: Arc::new(AppState {
             data_dir: data_dir.to_path_buf(),
             marker,
-            config: ConfigStore::with_modules(
-                db.clone(),
-                secrets_key.map(Arc::new),
-                settings,
-                opts.modules.clone(),
-            ),
+            config,
             auth: crate::web::auth::AuthState::new(db.clone(), Some(alerts.clone()), clock.clone()),
             alerts,
             scheduler: Scheduler::new(),
@@ -323,7 +331,7 @@ async fn open_after_recovery(
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
             metrics: Arc::new(crate::metrics::Metrics::default()),
             feeds: Arc::new(crate::feeds::Feeds::with_clock(
-                opts.feed_http.clone(),
+                feed_http,
                 opts.modules.downloads.as_ref().clone(),
                 opts.transport.clone(),
                 clock,
@@ -478,7 +486,8 @@ async fn start_opened(
     crate::lookups::start(&state)
         .await
         .map_err(|e| failed(format!("cannot start async lookups: {e:#}")))?;
-    crate::dnssec::start(&state, &opts.feed_http);
+    crate::dnssec::start(&state, &state.feeds.base_http_options());
+    spawn_proxy_watch(state.clone());
 
     let (web, _) = crate::web::start(state.clone(), opts.any_port)
         .map_err(|e| failed(format!("cannot start the web port: {e:#}")))?;
@@ -591,6 +600,54 @@ fn spawn_disk_watch(state: SharedState) {
             }
         }
     });
+}
+
+/// `proxy_unreachable` (#66): core's own connections through a proxy (its resolver, its DNS
+/// clients, its lookup providers' HTTP clients) failed to reach or verify the proxy itself, and
+/// none has reached it since. Checked every 15 s; resolves when a connection reaches it again,
+/// or the proxy is deleted.
+fn spawn_proxy_watch(state: SharedState) {
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                _ = state.shutdown.cancelled() => return,
+                _ = t.tick() => {}
+            }
+            proxy_watch_pass(&state).await;
+        }
+    });
+}
+
+/// One pass of [`spawn_proxy_watch`].
+pub async fn proxy_watch_pass(state: &SharedState) {
+    let routes = state.config.routes();
+    let proxies = state.config.refs().proxies.clone();
+    let reach = routes.reach();
+    let now = crate::util::now();
+    let mono = tokio::time::Instant::now();
+    let threshold = state
+        .settings()
+        .alerts
+        .threshold(crate::alerts::delayed::PROXY_UNREACHABLE);
+    for (id, r) in &reach {
+        let name = proxies.get(id).map_or_else(|| id.clone(), |p| p.def.name.clone());
+        let since = proxies
+            .contains_key(id)
+            .then(|| crate::clock::held_since(r.failing_since, mono, now))
+            .flatten();
+        let spec = crate::alerts::RaiseSpec::new(
+            "proxy_unreachable",
+            crate::alerts::Severity::Warning,
+            format!("proxy_unreachable:{id}"),
+            format!("Core can't reach proxy {name}"),
+            serde_json::json!({"proxy": id, "error": r.error}),
+        );
+        if let Err(e) = state.alerts.condition(spec, since, threshold, now).await {
+            tracing::warn!(error = %e, proxy = %id, "proxy_unreachable check failed");
+        }
+    }
+    routes.retain(|id| proxies.contains_key(id));
 }
 
 /// (free, total) bytes on the filesystem holding `dir`.

@@ -98,6 +98,10 @@ const EFFECT: Record<string, { effect: string; next?: string }> = {
     effect: "The edge's process was killed because memory ran out, so the edge answered nothing until it restarted. It names the configuration it was activating, if any.",
     next: "After three such kills during the same configuration and bundle versions the edge stops trying them and keeps filtering with what it ran before; a smaller bundle budget, or fewer bundles, lets it try again.",
   },
+  proxy_unreachable: {
+    effect: "Core cannot connect to a proxy its own connections route through: its resolver, the cross-check, the DNSSEC audit or its lookup providers. Those fail on core; nothing connects directly instead.",
+    next: "Check that the proxy can be reached from core, and that its Reachable from setting includes core.",
+  },
   edge_proxy_unreachable: {
     effect: "The edge cannot connect to a proxy its upstream groups or lookup providers route through. Those consumers fail on that edge; nothing connects directly instead.",
     next: "Check that the proxy can be reached from the edge, and that its Reachable from setting lists the edge.",

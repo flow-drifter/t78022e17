@@ -255,6 +255,7 @@ async fn lan_client_reaches(state: &SharedState) -> Result<(), String> {
         trust_store: Some(state.lanca.load().trust_pem()),
         mozilla_roots: false,
         path: Some("/dns-query".into()),
+        proxy: None,
     };
     let query =
         picket_core::dnssec::validator::chain_query(&common::zones::name("dns.home.arpa."), RecordType::A)?;

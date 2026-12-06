@@ -357,6 +357,35 @@ impl HttpConnect {
     }
 }
 
+impl HttpConnect {
+    /// Whether the proxy itself can be reached by `deadline`: TCP to its address and, for an
+    /// HTTPS proxy, its TLS handshake checked against its trust. No CONNECT is sent.
+    pub async fn reach(&self, deadline: impl Into<Instant>) -> Result<(), ProxyError> {
+        let deadline = deadline.into();
+        let tcp = dial(self.address, deadline).await?;
+        if let Some(tls) = &self.tls {
+            let handshake =
+                tokio_rustls::TlsConnector::from(Arc::clone(&tls.config)).connect(tls.name.clone(), tcp);
+            match tokio::time::timeout_at(deadline, handshake).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return Err(ProxyError::ProxyTls {
+                        proxy: self.address,
+                        detail: e.to_string(),
+                    });
+                }
+                Err(_) => {
+                    return Err(ProxyError::ProxyTls {
+                        proxy: self.address,
+                        detail: "the TLS handshake timed out".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// TCP to the proxy's own address by `deadline`: a timeout here is the proxy being unreachable.
 pub(crate) async fn dial(proxy: SocketAddr, deadline: Instant) -> Result<TcpStream, ProxyError> {
     let tcp = match tokio::time::timeout_at(deadline, TcpStream::connect(proxy)).await {
@@ -492,6 +521,16 @@ impl StreamRoute {
         match self {
             Self::Socks5(s) => s.connect(destination, deadline).await.map(Tunnel::Plain),
             Self::Connect(c) => c.connect(destination, deadline).await,
+        }
+    }
+
+    /// Whether the proxy itself can be reached (TCP, and an HTTPS proxy's TLS), without asking
+    /// it for a tunnel: how a consumer whose client hides the hop that failed (an HTTP client's
+    /// connect error) tells a proxy it can't reach from a destination that failed.
+    pub async fn reach(&self, deadline: impl Into<Instant>) -> Result<(), ProxyError> {
+        match self {
+            Self::Socks5(s) => dial(s.address(), deadline.into()).await.map(drop),
+            Self::Connect(c) => c.reach(deadline).await,
         }
     }
 }

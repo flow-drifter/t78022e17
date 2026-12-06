@@ -31,6 +31,8 @@ path = "tests/main.rs"
 [dependencies]
 picket-download-alphamountain.workspace = true
 picket-download.workspace = true
+# named proxy routes for core's own DNS clients (#66)
+picket-proxy.workspace = true
 picket-api = { workspace = true, features = ["envelope", "roots"] }
 # feed parsing, classification, rule_policy (feeds.md §3–§8), the compiler's rule semantics
 picket-rules.workspace = true

@@ -173,6 +173,7 @@ describe("delays before alerting", () => {
     edge_fw_catch_all: 2,
     edge_helper_unreachable: 1,
     edge_proxy_unreachable: 1,
+    proxy_unreachable: 1,
     edge_ssd_unavailable: 10,
     upstream_invalid_spike: 5,
     feed_down: 60,
@@ -183,7 +184,7 @@ describe("delays before alerting", () => {
     lanca_listener_other_root: 10,
   };
 
-  it("reads all 16 stated defaults from the committed OpenAPI document", () => {
+  it("reads all 17 stated defaults from the committed OpenAPI document", () => {
     expect(Object.fromEntries([...statedDelays()].map(([k, s]) => [k, s / 60]))).toEqual(STATED);
     const kinds = queryEnum("/api/ui/v1/alerts", "kind");
     for (const k of Object.keys(STATED)) expect(kinds, k).toContain(k);
@@ -204,7 +205,7 @@ describe("delays before alerting", () => {
 
   it("offers a delay for the stated kinds only, and lists stored delays of other kinds apart", () => {
     const { rows, others } = delayRows({ edge_offline: "10m", core_disk_low: "5m" });
-    expect(rows).toHaveLength(16);
+    expect(rows).toHaveLength(17);
     expect(rows.find((r) => r.kind === "edge_offline")).toMatchObject({ stored: "10m", defaultS: 300 });
     expect(rows.every((r) => r.label !== r.kind)).toBe(true);
     expect(others).toEqual([{ kind: "core_disk_low", stored: "5m" }]);

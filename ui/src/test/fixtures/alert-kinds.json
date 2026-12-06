@@ -991,6 +991,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "proxy_unreachable",
+  "title": "Core can't reach a proxy",
+  "description": "Core's own connections through a proxy (its resolver, the cross-check, the DNSSEC audit, its lookup providers) can't reach or verify the proxy, so they fail.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long core's connections through a proxy must keep failing to reach it, counted from the first such failure since one last reached it, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a connection through the proxy reaches it again, or the proxy is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "release_invalid",
   "title": "Bundled edge release invalid",
   "description": "The edge release bundled with core failed verification, so no edge is offered it.",

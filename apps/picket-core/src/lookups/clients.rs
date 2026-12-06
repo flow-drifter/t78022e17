@@ -36,6 +36,8 @@ use picket_lookup::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::modules::download::client::HttpOptions;
+use picket_download::client::HttpRoute;
+use picket_download::client::resolver::Routes;
 
 /// Most response headers kept (README §2 Bounded).
 const MAX_HEADERS: usize = 100;
@@ -183,6 +185,7 @@ impl LiveOptions {
 fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
     a.proxy == b.proxy
         && a.resolver == b.resolver
+        && a.routes == b.routes
         && a.resolve == b.resolve
         && a.extra_roots == b.extra_roots
         && a.trust_store == b.trust_store
@@ -191,57 +194,133 @@ fn same_options(a: &HttpOptions, b: &HttpOptions) -> bool {
         && a.max_redirects == b.max_redirects
 }
 
-/// One provider's HTTP client, built from core's current options with the provider's own roots,
-/// and rebuilt when they change.
+/// One provider's HTTP client, built from core's current options with the provider's own roots
+/// and routes, and rebuilt when they change.
 pub struct CoreHttp {
     live: Option<Arc<LiveOptions>>,
+    /// The options of a client that doesn't follow `live`.
+    fixed: Option<Arc<HttpOptions>>,
     /// The provider's trust store (PEM): the only roots its requests trust, or beside the Mozilla
     /// roots with `mozilla_roots`; `None` for the Mozilla roots. A new store gives the provider a
     /// new client (`ProviderSpec::trust_store`).
     trust_store: Option<String>,
     mozilla_roots: bool,
-    built: Mutex<(u64, Result<reqwest::Client, String>)>,
+    /// The proxy its requests tunnel through (#66): destination names go to the proxy, never to
+    /// a resolver here. `None`: direct.
+    proxy: Option<String>,
+    /// The group its names resolve through when direct (#66); `None`: core's resolver.
+    dns_group: Option<String>,
+    built: Mutex<Option<(Built, Result<reqwest::Client, String>)>>,
+}
+
+/// What a built client was built from: core's options' version, the provider's proxy route
+/// (its identity, credentials included) and its DNS group as it runs.
+#[derive(Clone, PartialEq)]
+struct Built {
+    version: u64,
+    route: Option<String>,
+    resolver: Option<crate::settings::ResolverGroup>,
 }
 
 impl CoreHttp {
     /// A client that follows `live` (module docs), trusting `trust_store` when set: alone, or
     /// beside the Mozilla roots with `mozilla_roots`.
     pub fn following(live: Arc<LiveOptions>, trust_store: Option<String>, mozilla_roots: bool) -> Self {
-        let (v, opts) = live.get();
-        let built = build_http(&with_roots(&opts, &trust_store, mozilla_roots)).map_err(|e| format!("{e:#}"));
         Self {
             live: Some(live),
+            fixed: None,
             trust_store,
             mozilla_roots,
-            built: Mutex::new((v, built)),
+            proxy: None,
+            dns_group: None,
+            built: Mutex::new(None),
         }
     }
 
     /// A client of fixed options.
     pub fn new(opts: &HttpOptions) -> anyhow::Result<Self> {
+        let built = build_http(opts)?;
         Ok(Self {
             live: None,
+            fixed: Some(Arc::new(opts.clone())),
             trust_store: opts.trust_store.clone(),
             mozilla_roots: opts.mozilla_roots,
-            built: Mutex::new((0, Ok(build_http(opts)?))),
+            proxy: None,
+            dns_group: None,
+            built: Mutex::new(Some((
+                Built {
+                    version: 0,
+                    route: None,
+                    resolver: opts.resolver.clone(),
+                },
+                Ok(built),
+            ))),
         })
     }
 
-    /// The client for the current options (rebuilt first when they changed).
-    fn client(&self) -> Result<reqwest::Client, HttpError> {
-        let mut g = self.built.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(live) = &self.live {
-            let (v, opts) = live.get();
-            if v != g.0 {
-                *g = (
-                    v,
-                    build_http(&with_roots(&opts, &self.trust_store, self.mozilla_roots))
-                        .map_err(|e| format!("{e:#}")),
-                );
-            }
+    /// With the provider's routes (#66): through `proxy` when set, else names through
+    /// `dns_group` when set.
+    pub fn routed(mut self, proxy: Option<String>, dns_group: Option<String>) -> Self {
+        self.proxy = proxy;
+        self.dns_group = dns_group;
+        self
+    }
+
+    fn options(&self) -> (u64, Arc<HttpOptions>) {
+        match (&self.live, &self.fixed) {
+            (Some(live), _) => live.get(),
+            (None, Some(o)) => (0, Arc::clone(o)),
+            (None, None) => (0, Arc::new(HttpOptions::default())),
         }
-        g.1.clone()
-            .map_err(|e| HttpError::Refused(format!("cannot build the provider's HTTP client: {e}")))
+    }
+
+    /// The client for the current options and routes (rebuilt first when they changed).
+    async fn client(&self) -> Result<(reqwest::Client, Option<HttpRoute>), HttpError> {
+        let (version, opts) = self.options();
+        let book = opts.routes.clone();
+        let no_book = || HttpError::Refused("core's proxy routes aren't available to this client".into());
+        // Its own proxy: the route as core reads it now, credentials included.
+        let route = match &self.proxy {
+            None => None,
+            Some(p) => {
+                let book = book.as_ref().ok_or_else(no_book)?;
+                Some(
+                    book.0
+                        .http_route(p)
+                        .await
+                        .map_err(|e| HttpError::Refused(crate::util::sanitize_for_message(&e, 300)))?,
+                )
+            }
+        };
+        // Its DNS group: only for a direct provider (a proxy resolves the names itself).
+        let resolver = match (&route, &self.dns_group) {
+            (None, Some(g)) => Some(
+                book.as_ref()
+                    .ok_or_else(no_book)?
+                    .0
+                    .resolver_group(g)
+                    .ok_or_else(|| HttpError::Refused(format!("upstream group {g} doesn't exist")))?,
+            ),
+            _ => opts.resolver.clone(),
+        };
+        let key = Built {
+            version,
+            route: route.as_ref().map(|r| r.0.clone()),
+            resolver: resolver.clone(),
+        };
+        let mut g = self.built.lock().unwrap_or_else(|p| p.into_inner());
+        if g.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut o = with_roots(&opts, &self.trust_store, self.mozilla_roots);
+            o.proxy = route.as_ref().map(|r| r.1.clone());
+            o.resolver = if o.proxy.is_some() { None } else { resolver };
+            *g = Some((key, build_http(&o).map_err(|e| format!("{e:#}"))));
+        }
+        let client = g
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .unwrap_or_else(|| Err("no client".into()))
+            .map_err(|e| HttpError::Refused(format!("cannot build the provider's HTTP client: {e}")))?;
+        Ok((client, route.map(|r| r.1)))
     }
 }
 
@@ -254,16 +333,16 @@ fn with_roots(opts: &HttpOptions, trust_store: &Option<String>, mozilla_roots: b
     }
 }
 
-/// Builds the HTTP client of `opts` (module docs).
+/// Builds the HTTP client of `opts` (module docs). With a proxy (#66) every destination name
+/// goes to the proxy, and the provider's roots check the destination inside the tunnel while
+/// the proxy's own trust checks an HTTPS proxy (`picket_download::client::client_tls`).
 fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
-    anyhow::ensure!(
-        opts.proxy.is_none(),
-        "core lookup providers do not support an HTTP proxy yet"
-    );
-    let tls = tls_config(
-        crate::modules::download::client::roots(opts)?,
-        &[b"h2", b"http/1.1"],
-    )?;
+    let mut tls = if opts.proxy.is_some() {
+        crate::modules::download::client::client_tls(opts)?
+    } else {
+        tls_config(crate::modules::download::client::roots(opts)?, &[])?
+    };
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let mut b = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .https_only(true)
@@ -280,6 +359,9 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<reqwest::Client> {
         )
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8);
+    if let Some(route) = &opts.proxy {
+        return Ok(route.configure_http(b)?.build()?);
+    }
     for (host, addr) in &opts.resolve {
         b = b.resolve(host, *addr);
     }
@@ -297,7 +379,12 @@ impl CoreHttp {
         if req.url.scheme() != "https" {
             return Err(HttpError::Refused("lookup providers are HTTPS only".into()));
         }
-        let client = self.client()?;
+        let (client, route) = self.client().await?;
+        if let Some(route) = &route {
+            route
+                .validate_http_destination(&req.url)
+                .map_err(|e| HttpError::Refused(e.to_string()))?;
+        }
         let mut rb = client.request(req.method.clone(), req.url.clone());
         for (k, v) in req.headers.iter() {
             rb = rb.header(k.clone(), v.clone());
@@ -307,6 +394,11 @@ impl CoreHttp {
         }
         let resp = rb.send().await.map_err(|e| {
             if e.is_connect() {
+                // Through a proxy the client can't tell which hop failed: core checks the proxy
+                // itself, so one it can't reach shows as the proxy (#66).
+                if let (Some(p), Some(book)) = (&self.proxy, self.options().1.routes.clone()) {
+                    book.0.connect_failed(p);
+                }
                 HttpError::Connect(reqwest_text(e))
             } else {
                 HttpError::Transport(reqwest_text(e))
@@ -348,6 +440,9 @@ impl HttpClient for CoreHttp {
 pub struct CoreDns {
     extra_roots: Vec<Vec<u8>>,
     doh: Mutex<HashMap<DnsServer, reqwest::Client>>,
+    /// Core's named proxies: a server with a `proxy` (a member of a group with a route, #66)
+    /// is dialed through it, never directly.
+    routes: Option<Routes>,
 }
 
 impl CoreDns {
@@ -355,7 +450,105 @@ impl CoreDns {
         Self {
             extra_roots: opts.extra_roots.clone(),
             doh: Mutex::new(HashMap::new()),
+            routes: opts.routes.clone(),
         }
+    }
+
+    /// A tunnel to `s`'s IP through its group's proxy (#66), within [`CONNECT_TIMEOUT`]. A
+    /// proxy core can't reach, or that refuses or fails the tunnel, is a connect failure:
+    /// nothing is dialed directly.
+    async fn tunnel(&self, s: &DnsServer, proxy: &str) -> Result<picket_proxy::Tunnel, DnsClientError> {
+        let routes = self.routes.as_ref().ok_or_else(|| {
+            DnsClientError::Connect(format!("proxy {proxy} isn't available to this client"))
+        })?;
+        let dial = routes.0.dialer(proxy);
+        dial.dial(
+            SocketAddr::new(s.ip, s.port),
+            tokio::time::Instant::now() + CONNECT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| DnsClientError::Connect(e.to_string()))
+    }
+
+    /// DoH over a tunnel through the server's proxy: HTTP/2 or HTTP/1.1 inside TLS to its own
+    /// name and trust, one connection per query.
+    async fn doh_routed(
+        &self,
+        s: &DnsServer,
+        proxy: &str,
+        query: &[u8],
+        url: &url::Url,
+    ) -> Result<Vec<u8>, DnsClientError> {
+        use http_body_util::BodyExt;
+        let host = s
+            .tls_host
+            .clone()
+            .ok_or_else(|| DnsClientError::Connect("a DoH server needs tls_host".into()))?;
+        let tls = tls_config(
+            roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
+            &[b"h2", b"http/1.1"],
+        )
+        .map_err(|e| DnsClientError::Connect(e.to_string()))?;
+        let name = rustls_pki_types::ServerName::try_from(host)
+            .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
+        let tunnel = self.tunnel(s, proxy).await?;
+        let stream =
+            connecting(tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tunnel)).await?;
+        let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let body = http_body_util::Full::new(bytes::Bytes::from(query.to_vec()));
+        let authority = url.authority().to_owned();
+        let req = |uri: String| {
+            http::Request::post(uri)
+                .header(http::header::HOST, authority.clone())
+                .header(http::header::CONTENT_TYPE, "application/dns-message")
+                .header(http::header::ACCEPT, "application/dns-message")
+                .body(body.clone())
+                .map_err(|e| DnsClientError::Transport(e.to_string()))
+        };
+        let resp = if h2 {
+            let (mut send, conn) = connecting(
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new()).handshake(io),
+            )
+            .await?;
+            tokio::spawn(async move {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the request surfaces the driver's errors"
+                )]
+                let _ = conn.await;
+            });
+            send.send_request(req(url.to_string())?).await
+        } else {
+            let (mut send, conn) = connecting(hyper::client::conn::http1::handshake(io)).await?;
+            tokio::spawn(async move {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the request surfaces the driver's errors"
+                )]
+                let _ = conn.await;
+            });
+            let path = url[url::Position::BeforePath..].to_owned();
+            send.send_request(req(path)?).await
+        }
+        .map_err(|e| DnsClientError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(DnsClientError::Transport(format!(
+                "HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let body = http_body_util::Limited::new(resp.into_body(), MAX_DNS)
+            .collect()
+            .await
+            .map_err(|e| {
+                if e.is::<http_body_util::LengthLimitError>() {
+                    DnsClientError::TooLarge
+                } else {
+                    DnsClientError::Transport(e.to_string())
+                }
+            })?;
+        Ok(body.to_bytes().to_vec())
     }
 
     fn doh_client(&self, s: &DnsServer) -> Result<reqwest::Client, DnsClientError> {
@@ -444,6 +637,13 @@ impl CoreDns {
         .map_err(|e| DnsClientError::Connect(e.to_string()))?;
         let name = rustls_pki_types::ServerName::try_from(host)
             .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
+        if let Some(proxy) = &s.proxy {
+            // Through the group's route (#66): the server's own name and trust inside the tunnel.
+            let tunnel = self.tunnel(s, proxy).await?;
+            let stream =
+                connecting(tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tunnel)).await?;
+            return exchange_framed(stream, query).await;
+        }
         let addr = SocketAddr::new(s.ip, s.port);
         let stream = connecting(async move {
             let tcp = tokio::net::TcpStream::connect(addr).await?;
@@ -456,7 +656,6 @@ impl CoreDns {
     }
 
     async fn doh(&self, s: &DnsServer, query: &[u8]) -> Result<Vec<u8>, DnsClientError> {
-        let c = self.doh_client(s)?;
         let host = s.tls_host.as_deref().unwrap_or_default();
         let path = s.path.as_deref().unwrap_or("/dns-query");
         // The edge's transport sends the same path (picket_api::edge_config::is_doh_path).
@@ -468,6 +667,10 @@ impl CoreDns {
         }
         let url = url::Url::parse(&format!("https://{host}:{}{}", s.port, path))
             .map_err(|_| DnsClientError::Connect("a DoH URL that doesn't parse".into()))?;
+        if let Some(proxy) = &s.proxy {
+            return self.doh_routed(s, proxy, query, &url).await;
+        }
+        let c = self.doh_client(s)?;
         let resp = c
             .post(url)
             .header(http::header::CONTENT_TYPE, "application/dns-message")
@@ -550,6 +753,10 @@ impl DnsServerClient for CoreDns {
     ) -> Result<Vec<u8>, DnsClientError> {
         let fut = async {
             match server.transport {
+                // A route carries only DoT and DoH (#66): never a plain query, never direct.
+                UpstreamProtocol::Udp | UpstreamProtocol::Tcp if server.proxy.is_some() => Err(
+                    DnsClientError::Connect("plain DNS doesn't go through a proxy".into()),
+                ),
                 UpstreamProtocol::Udp => Self::udp(server, query).await,
                 UpstreamProtocol::Tcp => Self::tcp(server, query).await,
                 UpstreamProtocol::Dot => self.dot(server, query).await,
@@ -568,28 +775,10 @@ impl DnsServerClient for CoreDns {
 /// options change.
 pub fn factory(live: Arc<LiveOptions>) -> picket_lookup::ConnectionFactory {
     Arc::new(move |spec: &picket_lookup::ProviderSpec| {
-        let provider = spec.id.as_str();
-        let http = match &spec.proxy {
-            // #66: core's lookup client doesn't dial through a proxy yet. Its requests fail
-            // rather than go direct: a route never falls back to a direct connection.
-            Some(proxy) => CoreHttp {
-                live: None,
-                trust_store: spec.trust_store.clone(),
-                mozilla_roots: spec.mozilla_roots,
-                built: Mutex::new((
-                    0,
-                    Err(format!(
-                        "the provider routes through proxy {proxy:?}, which core's lookup client can't dial through yet"
-                    )),
-                )),
-            },
-            None => CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots),
-        };
-        if let Ok(g) = http.built.lock()
-            && let Err(e) = &g.1
-        {
-            tracing::warn!(provider, error = %e, "cannot build the provider's HTTP client");
-        }
+        // Its own routes (#66): its proxy, or its DNS group when direct. A new route is a new
+        // spec, so new connections.
+        let http = CoreHttp::following(live.clone(), spec.trust_store.clone(), spec.mozilla_roots)
+            .routed(spec.proxy.clone(), spec.dns_group.clone());
         let (_, opts) = live.get();
         Connections {
             http: Arc::new(http),
@@ -625,6 +814,7 @@ mod tests {
                 trust_store: None,
                 mozilla_roots: false,
                 path: Some("/dns-query".into()),
+                proxy: None,
             };
             let r = client.query(&s, b"\x12\x34query", Duration::from_secs(10)).await;
             assert!(
@@ -749,6 +939,7 @@ mod tests {
             trust_store: None,
             mozilla_roots: false,
             path: None,
+            proxy: None,
         };
         assert_eq!(
             dns.query(&target, b"\xab\xcdquery", Duration::from_secs(5))
@@ -786,6 +977,7 @@ mod tests {
             trust_store: None,
             mozilla_roots: false,
             path: None,
+            proxy: None,
         };
         let c = CoreDns::new(&HttpOptions::default());
         let r = c.query(&s, b"\xab\xcdq", Duration::from_secs(5)).await.unwrap();

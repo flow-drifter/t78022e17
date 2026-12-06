@@ -409,6 +409,8 @@ pub struct Metrics {
     /// ([`crate::logs::FwRefusal`]: `set_full`, `address_changed`, `helper_error`,
     /// `helper_unreachable`, `ack_timeout`; every cause is present). Running totals.
     pub fw_servfail: BTreeMap<String, u64>,
+    /// By upstream id; a member of a group with a route (#66) is `<upstream>@<group>`, its
+    /// route's own counters.
     pub upstream: BTreeMap<String, UpstreamMetrics>,
     pub lookups: BTreeMap<String, LookupMetrics>,
     pub cold: BTreeMap<String, ColdMetrics>,

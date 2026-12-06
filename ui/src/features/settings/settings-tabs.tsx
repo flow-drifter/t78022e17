@@ -369,8 +369,8 @@ export function DownloadsTab({ api }: { api: SettingsFormApi }) {
           controlId={`${id}-mode`}
           effective={
             group !== null
-              ? `Core asks the group's upstreams directly, encrypted: in the group's order (In order) or the fastest first (Fastest), skipping one that failed for 30 s. When none answers, the lookup fails: core never falls back to the host's resolver.`
-              : "Core uses the resolver of the machine it runs on. If that resolver is an edge of this Picket, feeds cannot be downloaded while the edge is down."
+              ? `Core asks the group's upstreams, encrypted, through the group's route (directly, or through its proxy): in the group's order (In order) or the fastest first (Fastest), skipping one that failed for 30 s. When none answers, the lookup fails: core never falls back to the host's resolver.`
+              : "Core uses the resolver of the machine it runs on. If that resolver is an edge of this Picket, feeds cannot be downloaded while the edge is down. The host's resolver can't go through a proxy: choose a group with a route for that."
           }
         >
           {(control) => (

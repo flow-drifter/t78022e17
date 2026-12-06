@@ -13,6 +13,7 @@ pub mod net_live;
 pub mod networks;
 pub mod presets;
 pub mod refs;
+pub mod routes;
 pub mod secrets;
 pub mod shared;
 pub mod sources;
@@ -106,6 +107,8 @@ pub struct ConfigStore {
     refs_retry: Arc<RefsRetry>,
     /// Runs on the writer after every commit, before the generation moves on ([`Self::on_commit`]).
     on_commit: Arc<std::sync::OnceLock<CommitHook>>,
+    /// Core's named proxies as its own clients reach them (#66, [`routes`]).
+    routes: Arc<routes::ProxyRoutes>,
 }
 
 /// State another part of core keeps from core.db and must never let lag a commit: it reads it
@@ -224,13 +227,16 @@ impl ConfigStore {
             secrets_key.clone(),
         )));
         let settings = Arc::new(ArcSwap::from_pointee(settings));
+        let refs: Arc<ArcSwap<shared::Refs>> = Default::default();
+        let routes = routes::ProxyRoutes::new(Arc::clone(&refs), Arc::clone(&sources));
         Self {
             modules,
             db,
             secrets_key,
             sources,
             settings: settings.clone(),
-            refs: Default::default(),
+            refs,
+            routes,
             generation: Arc::new(tx),
             refs_retry: Arc::new(RefsRetry {
                 rt: tokio::runtime::Handle::try_current().ok(),
@@ -270,7 +276,8 @@ impl ConfigStore {
 
     /// Core's resolver as it runs now: `None` for the host's. Before the references are read
     /// (`load_refs`), a group with no member, which builds no client: nothing falls back to the
-    /// host's resolver because the setting wasn't read yet.
+    /// host's resolver because the setting wasn't read yet. A group with a route dials through
+    /// it (#66, [`routes`]).
     pub fn core_resolver(&self) -> Option<crate::settings::ResolverGroup> {
         let r = self.refs();
         if !r.loaded {
@@ -278,9 +285,15 @@ impl ConfigStore {
                 id: "(not read yet)".into(),
                 order: picket_download::client::resolver::MemberOrder::Failover,
                 members: vec![],
+                route: None,
             });
         }
-        r.core_resolver.clone()
+        r.core_resolver.clone().map(|g| self.routes.attach(g))
+    }
+
+    /// Core's named proxies as its own clients reach them (#66).
+    pub fn routes(&self) -> &Arc<routes::ProxyRoutes> {
+        &self.routes
     }
 
     pub fn db(&self) -> &Db {

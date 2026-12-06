@@ -1,6 +1,7 @@
 //! Proxies (#38): named routes for outbound connections.
 //!
-//! - **Validation.** A proxy is never deleted while a feed provider uses it.
+//! - **Validation.** A proxy is never deleted while a feed provider, an upstream group or a
+//!   lookup provider uses it (#66); the refusal names them.
 //! - **Storage.** The `proxies` row.
 //! - **Sets off.** A change to how the proxy connects (address, protocol, authentication, TLS
 //!   name or trust store) gives every feed provider that uses it a new route
@@ -35,18 +36,47 @@ impl Handler for Proxy {
     }
 
     fn refuse_delete(before: &Model, id: &str) -> CoreResult<()> {
-        let users: Vec<_> = before
-            .feed_providers
-            .values()
-            .filter(|p| p.proxy.as_deref() == Some(id))
-            .map(|p| p.id.as_str())
-            .collect();
+        let named =
+            |kind: &str, ids: Vec<&str>| (!ids.is_empty()).then(|| format!("{kind} {}", ids.join(", ")));
+        let uses = |p: &Option<String>| p.as_deref() == Some(id);
+        let users: Vec<String> = [
+            named(
+                "feed providers",
+                before
+                    .feed_providers
+                    .values()
+                    .filter(|p| uses(&p.proxy))
+                    .map(|p| p.id.as_str())
+                    .collect(),
+            ),
+            named(
+                "upstream groups",
+                before
+                    .upstream_groups
+                    .values()
+                    .filter(|g| uses(&g.proxy))
+                    .map(|g| g.id.as_str())
+                    .collect(),
+            ),
+            named(
+                "lookup providers",
+                before
+                    .lookup_providers
+                    .values()
+                    .filter(|p| uses(&p.proxy))
+                    .map(|p| p.id.as_str())
+                    .collect(),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if users.is_empty() {
             Ok(())
         } else {
             Err(CoreError::Conflict(format!(
-                "proxy {id:?} is used by feed providers {}",
-                users.join(", ")
+                "proxy {id:?} is used by {}",
+                users.join("; ")
             )))
         }
     }

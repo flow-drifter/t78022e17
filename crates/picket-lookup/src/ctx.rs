@@ -129,6 +129,10 @@ pub struct DnsServer {
     pub mozilla_roots: bool,
     /// The DoH path.
     pub path: Option<String>,
+    /// The proxy its connections tunnel through (#66): a member of an upstream group with a
+    /// route, `dot` or `doh` only; `None` for direct. Each side's client dials it through its own
+    /// route for that proxy and never connects directly when the route fails.
+    pub proxy: Option<String>,
 }
 
 impl fmt::Debug for DnsServer {
@@ -142,6 +146,7 @@ impl fmt::Debug for DnsServer {
             .field("trust_store", &self.trust_store.as_ref().map(|_| "…"))
             .field("mozilla_roots", &self.mozilla_roots)
             .field("path", &self.path)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
