@@ -49,6 +49,7 @@ const MAX_SINGLE_SECTION_META_BYTES: usize = 4 * 1024;
 const DRAFT_RETAIN_CAP: usize = 4096;
 
 type EntitySlotBuf = SmallVec<[EntitySlot; MAX_ENTITIES_PER_BUNDLE]>;
+type PendingCacheLists = SmallVec<[([u8; 32], Weak<PublicSuffixTrie>); MAX_ENTITIES_PER_BUNDLE]>;
 type CachedSection = Vec<(Arc<str>, Weak<PublicSuffixTrie>)>;
 
 /// Weak cache of compiled [`PublicSuffixTrie`] lookup structures shared across `rich.json` updates.
@@ -96,6 +97,14 @@ impl EntityCacheInner {
             vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(cap),
             |acc, (p, _)| acc.saturating_add(arc_str_bytes(p)),
         )
+    }
+
+    fn own_raw_section_bytes(&self) -> usize {
+        self.by_raw_section
+            .values()
+            .fold(hash_map_bytes(&self.by_raw_section), |acc, v| {
+                acc.saturating_add(vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(v.capacity()))
+            })
     }
 
     fn meta_bytes(&self) -> usize {
@@ -154,26 +163,44 @@ impl EntityCache {
         g.by_rules_hash.get(hash).and_then(Weak::upgrade)
     }
 
-    fn insert_list(&self, hash: [u8; 32], list: &Arc<PublicSuffixTrie>) {
+    fn insert_list_within(&self, hash: [u8; 32], list: &Arc<PublicSuffixTrie>, budget: &Budget) {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.prune_dead();
         let adding = !g.by_rules_hash.contains_key(&hash);
+        let old_map = hash_map_bytes(&g.by_rules_hash);
+        let projected_map = projected_hash_map_bytes(&g.by_rules_hash, adding);
         let projected = g
             .meta_bytes()
-            .saturating_sub(hash_map_bytes(&g.by_rules_hash))
-            .saturating_add(projected_hash_map_bytes(&g.by_rules_hash, adding));
-        if (adding && g.by_rules_hash.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES {
-            g.by_rules_hash = HashMap::new();
-            let after_reset = g
-                .meta_bytes()
-                .saturating_add(projected_hash_map_bytes(&g.by_rules_hash, true));
+            .saturating_sub(old_map)
+            .saturating_add(projected_map);
+        let will_reset =
+            (adding && g.by_rules_hash.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES;
+        let peak_extra = if will_reset {
+            let empty_next =
+                projected_hash_map_bytes(&HashMap::<[u8; 32], Weak<PublicSuffixTrie>>::new(), true);
+            let after_reset = g.meta_bytes().saturating_sub(old_map).saturating_add(empty_next);
             if after_reset > MAX_CACHE_META_BYTES {
                 return;
             }
+            empty_next.saturating_sub(old_map)
+        } else if projected_map > old_map {
+            projected_map
+        } else {
+            0
+        };
+        if peak_extra > 0 && budget.charge::<serde_json::Error>(peak_extra).is_err() {
+            return;
+        }
+        if will_reset {
+            g.by_rules_hash = HashMap::new();
         }
         g.by_rules_hash.insert(hash, Arc::downgrade(list));
         if g.meta_bytes() > MAX_CACHE_META_BYTES {
             g.by_rules_hash = HashMap::new();
+        }
+        let net_growth = hash_map_bytes(&g.by_rules_hash).saturating_sub(old_map);
+        if peak_extra > net_growth {
+            budget.refund(peak_extra.saturating_sub(net_growth));
         }
     }
 
@@ -234,11 +261,11 @@ impl EntityCache {
         Some((end, pre_mem, slots))
     }
 
-    fn insert_raw_section(&self, len: usize, hash: [u8; 32], slots: &[EntitySlot]) {
-        let entry_meta = slots.iter().fold(
-            vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(slots.len()),
-            |acc, e| acc.saturating_add(arc_str_bytes(&e.prefix)),
-        );
+    fn insert_raw_section_within(&self, len: usize, hash: [u8; 32], slots: &[EntitySlot], budget: &Budget) {
+        let entries_vec = vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(slots.len());
+        let entry_meta = slots
+            .iter()
+            .fold(entries_vec, |acc, e| acc.saturating_add(arc_str_bytes(&e.prefix)));
         if entry_meta > MAX_SINGLE_SECTION_META_BYTES {
             return;
         }
@@ -246,25 +273,40 @@ impl EntityCache {
         g.prune_dead();
         let key = (len, hash);
         let adding = !g.by_raw_section.contains_key(&key);
+        let old_own = g.own_raw_section_bytes();
+        let old_map = hash_map_bytes(&g.by_raw_section);
         let old_entry = g
             .by_raw_section
             .get(&key)
             .map_or(0, |v| EntityCacheInner::section_meta_bytes(v, v.capacity()));
+        let projected_map = projected_hash_map_bytes(&g.by_raw_section, adding);
         let projected = g
             .meta_bytes()
-            .saturating_sub(hash_map_bytes(&g.by_raw_section))
+            .saturating_sub(old_map)
             .saturating_sub(old_entry)
-            .saturating_add(projected_hash_map_bytes(&g.by_raw_section, adding))
+            .saturating_add(projected_map)
             .saturating_add(entry_meta);
-        if (adding && g.by_raw_section.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES {
-            g.by_raw_section = HashMap::new();
-            let after_reset = g
-                .meta_bytes()
-                .saturating_add(projected_hash_map_bytes(&g.by_raw_section, true))
+        let will_reset =
+            (adding && g.by_raw_section.len() >= MAX_CACHE_ENTRIES) || projected > MAX_CACHE_META_BYTES;
+        let peak_extra = if will_reset {
+            let empty_next =
+                projected_hash_map_bytes(&HashMap::<(usize, [u8; 32]), CachedSection>::new(), true);
+            let after_reset = hash_map_bytes(&g.by_rules_hash)
+                .saturating_add(empty_next)
                 .saturating_add(entry_meta);
             if after_reset > MAX_CACHE_META_BYTES {
                 return;
             }
+            entries_vec.saturating_add(empty_next).saturating_sub(old_own)
+        } else {
+            let map_peak = if projected_map > old_map { projected_map } else { 0 };
+            entries_vec.saturating_add(map_peak)
+        };
+        if peak_extra > 0 && budget.charge::<serde_json::Error>(peak_extra).is_err() {
+            return;
+        }
+        if will_reset {
+            g.by_raw_section = HashMap::new();
         }
         let mut entries = Vec::new();
         entries.reserve_exact(slots.len());
@@ -274,6 +316,10 @@ impl EntityCache {
         g.by_raw_section.insert(key, entries);
         if g.meta_bytes() > MAX_CACHE_META_BYTES {
             g.by_raw_section = HashMap::new();
+        }
+        let net_growth = g.own_raw_section_bytes().saturating_sub(old_own);
+        if peak_extra > net_growth {
+            budget.refund(peak_extra.saturating_sub(net_growth));
         }
     }
 }
@@ -745,6 +791,7 @@ fn parse_warm_tail(tail: &[u8], entities: EntitySlotBuf, budget: &Budget) -> Res
         unlinked: pr.unlinked,
         entity_used,
         needs_relink: false,
+        pending_cache_lists: PendingCacheLists::new(),
     })
 }
 
@@ -754,6 +801,7 @@ fn maybe_cache_raw_section(
     raw_cache_hit: bool,
     keep_rules: bool,
     cache: Option<&EntityCache>,
+    budget: &Budget,
 ) {
     if raw_cache_hit || keep_rules || entities.is_empty() {
         return;
@@ -768,7 +816,7 @@ fn maybe_cache_raw_section(
         && let Some(slice) = data.get(RAW_ENTITIES_PREFIX.len()..end)
     {
         let hash = *blake3::hash(slice).as_bytes();
-        c.insert_raw_section(slice.len(), hash, entities);
+        c.insert_raw_section_within(slice.len(), hash, entities, budget);
     }
 }
 
@@ -959,9 +1007,7 @@ fn load_once(
         used = relinked_used;
     }
 
-    // Record the raw entities section in the cache BEFORE pruning unused entries (all entries must
-    // stay live for a later raw-section hit; unused ones naturally become dead Weak pointers).
-    maybe_cache_raw_section(data, &entities, raw_cache_hit, keep_rules, cache);
+    let all_entities_used = used.iter().take(entities.len()).all(|&u| u);
 
     prune_unused_entities(
         &mut entities,
@@ -1003,6 +1049,19 @@ fn load_once(
     };
     let mem = seg.compute_memory();
     seg.memory = u32::try_from(mem).map_err(|_| RichError::Limits)?;
+    // Populate `EntityCache` only after validation and packing succeed, charging any incremental
+    // cache table/entry-vector growth against `budget` (skipping caching rather than failing when
+    // the step allowance is too tight).
+    if let Some(c) = cache {
+        for (hash, weak) in &parsed.pending_cache_lists {
+            if let Some(list) = weak.upgrade() {
+                c.insert_list_within(*hash, &list, &budget);
+            }
+        }
+        if all_entities_used {
+            maybe_cache_raw_section(data, &seg.entities, raw_cache_hit, keep_rules, Some(c), &budget);
+        }
+    }
     let peak_memory = budget.peak().max(mem);
     Ok(LoadOutcome {
         segment: seg,
@@ -1050,6 +1109,7 @@ struct ParsedFile {
     unlinked: usize,
     entity_used: [bool; MAX_ENTITIES_PER_BUNDLE],
     needs_relink: bool,
+    pending_cache_lists: PendingCacheLists,
 }
 
 #[derive(Deserialize)]
@@ -1086,6 +1146,7 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
         let mut format = None;
         let mut entities: Option<EntitySlotBuf> = None;
         let mut table: Option<EntityTable> = None;
+        let mut pending_cache_lists = PendingCacheLists::new();
         let mut rules: Option<ParsedRules> = None;
         let mut sets: Option<(usize, Vec<u32>, Vec<u32>)> = None;
         let mut entity_used = [false; MAX_ENTITIES_PER_BUNDLE];
@@ -1095,13 +1156,14 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
             match k {
                 FileField::Format if format.is_none() => format = Some(map.next_value::<u32>()?),
                 FileField::Entities if entities.is_none() => {
-                    let (slots, tbl) = map.next_value_seed(EntitiesSeed {
+                    let parsed_entities = map.next_value_seed(EntitiesSeed {
                         budget: b,
                         cache: self.cache,
                         keep_rules: self.keep_rules,
                     })?;
-                    entities = Some(slots);
-                    table = tbl;
+                    entities = Some(parsed_entities.slots);
+                    table = parsed_entities.table;
+                    pending_cache_lists = parsed_entities.pending_cache;
                 }
                 FileField::Rules if rules.is_none() => {
                     let known_entities = entities.as_deref().unwrap_or(&[]);
@@ -1143,6 +1205,7 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
             unlinked: pr.unlinked,
             entity_used,
             needs_relink,
+            pending_cache_lists,
         })
     }
 }
@@ -1151,6 +1214,12 @@ impl<'de> Visitor<'de> for FileSeed<'_> {
 // Entities streaming parser
 // ============================================================================
 
+struct ParsedEntities {
+    slots: EntitySlotBuf,
+    table: Option<EntityTable>,
+    pending_cache: PendingCacheLists,
+}
+
 struct EntitiesSeed<'b> {
     budget: &'b Budget,
     cache: Option<&'b EntityCache>,
@@ -1158,7 +1227,7 @@ struct EntitiesSeed<'b> {
 }
 
 impl<'de> DeserializeSeed<'de> for EntitiesSeed<'_> {
-    type Value = (EntitySlotBuf, Option<EntityTable>);
+    type Value = ParsedEntities;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_seq(self)
     }
@@ -1219,7 +1288,7 @@ impl Drop for BuilderGuard<'_> {
 }
 
 impl<'de> Visitor<'de> for EntitiesSeed<'_> {
-    type Value = (EntitySlotBuf, Option<EntityTable>);
+    type Value = ParsedEntities;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a list of entities")
     }
@@ -1229,6 +1298,7 @@ impl<'de> Visitor<'de> for EntitiesSeed<'_> {
         let mut table = self.keep_rules.then(EntityTable::default);
         let mut seen_lists: SmallVec<[([u8; 32], Arc<PublicSuffixTrie>); MAX_ENTITIES_PER_BUNDLE]> =
             SmallVec::new();
+        let mut pending_cache = PendingCacheLists::new();
         let mut raw_guard = RawGuard {
             budget: b,
             raw: RawRulesScratch::default(),
@@ -1317,8 +1387,8 @@ impl<'de> Visitor<'de> for EntitiesSeed<'_> {
                 b.charge::<A::Error>(arc_shell)?;
                 let built = Arc::new(built_trie);
                 seen_lists.push((rules_hash, Arc::clone(&built)));
-                if let Some(c) = self.cache {
-                    c.insert_list(rules_hash, &built);
+                if self.cache.is_some() {
+                    pending_cache.push((rules_hash, Arc::downgrade(&built)));
                 }
                 built
             };
@@ -1329,7 +1399,11 @@ impl<'de> Visitor<'de> for EntitiesSeed<'_> {
             }
             slots.push(EntitySlot { prefix, list: trie });
         }
-        Ok((slots, table))
+        Ok(ParsedEntities {
+            slots,
+            table,
+            pending_cache,
+        })
     }
 }
 

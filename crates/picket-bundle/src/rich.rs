@@ -1560,4 +1560,41 @@ mod tests {
         );
         assert_eq!(seen.values().sum::<usize>(), seg_sum);
     }
+
+    #[test]
+    fn entity_cache_skips_failed_parses_and_respects_tight_budget() {
+        let cache = EntityCache::new();
+        // Invalid set index after valid entities: parse fails before final commit and must not
+        // populate `EntityCache`.
+        let bad_sets = br#"{"format":1,"entities":[{"prefix":"ent","rules":[{"rule":"com","icann":true}]}],"rules":[{"flags":1,"denyallow_entities":[{"prefix":"ent"}]}],"sets":[[99]]}"#;
+        assert!(RichSegment::from_bytes_within_cached(bad_sets, MAX_RICH_MEMORY, Some(&cache)).is_err());
+        assert_eq!(
+            cache.metadata_bytes(),
+            0,
+            "failed parse must not mutate EntityCache"
+        );
+
+        // Over-budget failure mid-parse must also leave `EntityCache` untouched.
+        let valid = br#"{"format":1,"entities":[{"prefix":"ent","rules":[{"rule":"com","icann":true}]}],"rules":[{"flags":1,"denyallow_entities":[{"prefix":"ent"}]}],"sets":[[0]]}"#;
+        let (ram, peak) = RichSegment::measure_cost(valid).unwrap();
+        assert!(RichSegment::from_bytes_within_cached(valid, ram / 2, Some(&cache)).is_err());
+        assert_eq!(
+            cache.metadata_bytes(),
+            0,
+            "over-budget failure must not mutate EntityCache"
+        );
+
+        // Tight budget that fits uncached parsing (`peak`) with little/no headroom for cache map
+        // allocations still succeeds without exceeding `limit` (skipping cache entries if needed).
+        let (seg_tight, tight_peak) =
+            RichSegment::from_bytes_within_cached_with_peak(valid, peak, Some(&cache)).unwrap();
+        assert_eq!(seg_tight.memory_usage(), ram);
+        assert!(tight_peak <= peak);
+
+        // With headroom, caching populates cleanly and serves a warm raw-section hit.
+        let cache2 = EntityCache::new();
+        let held = RichSegment::from_bytes_within_cached(valid, MAX_RICH_MEMORY, Some(&cache2)).unwrap();
+        assert!(cache2.has_raw_section_hit(valid));
+        drop(held);
+    }
 }
