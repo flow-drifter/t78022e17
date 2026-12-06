@@ -552,18 +552,6 @@ fn settle(candidate: Option<Mac>, watch: Option<Mac>) -> Option<Mac> {
     }
 }
 
-/// Folds the watch's record of `ip` (`watch`), going for good, into its last sighting: one that
-/// names another device becomes [`DISPUTED`], as [`settle`] would have settled the two, in the
-/// sighting's own place in the order, so evidence after it settles it as it would have against
-/// the record. One naming the record's device stays; with none, nothing is recorded.
-fn fold_into_sighting(seen: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, watch: Mac) {
-    if let Some(e) = seen.get_mut(&ip)
-        && e.0 != watch
-    {
-        e.0 = DISPUTED;
-    }
-}
-
 /// The sighting an ack is checked against ([`FwClient::ack_owner`]): the newer of its flight's
 /// (`seen`) and the address's last (`last`), each with its order; and whether the flight's was
 /// taken.
@@ -604,10 +592,11 @@ pub enum IpBlock {
 struct OwnerRecords {
     watch: WatchOwners,
     seen: HashMap<IpAddr, (Mac, u64)>,
-    /// The watch's record of an address when it went past its bound while items depended on
-    /// it: a pending flight, or a live shadow entry no device owns yet (whose first discovery
-    /// it decides). Kept for as long as such an item is ([`FwClient::bound_watch_owners`]
-    /// prunes the rest), until the watch records the address again.
+    /// The watch's record of an address when it went past its bound while something still
+    /// settles against it: the address's sighting (in `seen`, kept as it is), a pending flight,
+    /// or a live shadow entry no device owns yet (whose first discovery it decides). Kept for
+    /// as long as one of those is ([`FwClient::bound_watch_owners`] prunes the rest), so it is
+    /// bounded by them, until the watch records the address again.
     kept: HashMap<IpAddr, Mac>,
 }
 
@@ -639,9 +628,10 @@ impl OwnerRecords {
 /// The owner the neighbour watch last recorded for each address ([`OwnerRecords`]' `watch`),
 /// each with the order it was recorded in, bounded as the neighbour table is on every path that
 /// records one ([`FwClient::bound_watch_owners`]): past the bound, the older half goes, as the
-/// other owner records' do ([`Neighbours::departed`], the sightings), once what it says is folded
-/// into those. Clearing it all at once, or dropping a record without that, would drop the
-/// watch's side of a dispute with a last sighting, which would then be taken as the owner (#129).
+/// other owner records' do ([`Neighbours::departed`], the sightings), each record something still
+/// settles against kept for its address ([`OwnerRecords`]' `kept`). Clearing it all at once, or
+/// dropping such a record, would drop the watch's side of a dispute with a last sighting, which
+/// would then be taken as the owner (#129).
 #[derive(Debug, Default)]
 struct WatchOwners {
     by_ip: HashMap<IpAddr, (Mac, u64)>,
@@ -2235,27 +2225,23 @@ impl FwClient {
 
     /// Keeps the watch's owner record within its bound after a change to it ([`WatchOwners`]).
     /// Past the bound its older half goes, but no decision the records make changes with it
-    /// (fail closed, #129):
+    /// (fail closed, #129). A record something still settles against is kept for its address
+    /// (`kept`, [`OwnerRecords::watch_of`]): the address's sighting, a pending flight (whose ack
+    /// settles its owner and any adoption against it), or a live entry no device owns yet
+    /// (whose first discovery it decides). Nothing else changes: the sighting keeps its device
+    /// and its place in the order, so every read settles the two exactly as with the record in
+    /// the watch's map, a dispute stays one, and the evidence that would have settled it still
+    /// does: a new record of the watch's for the address (which replaces the kept one), the
+    /// address in the table, or its departure. A later observation can change who owns the
+    /// address now, not who earned an existing entry's expiry.
     ///
-    /// - where existing items depend on the record (a pending flight, whose ack settles its
-    ///   owner and any adoption against it, or a live entry no device owns yet, whose first
-    ///   discovery it decides), the record is kept for the address (`kept`,
-    ///   [`OwnerRecords::watch_of`]), and the sighting is left as it is, value and order: every
-    ///   read settles the two exactly as before, and evidence that would have settled their
-    ///   dispute still does. A later observation can change who owns the address now, not who
-    ///   earned an existing entry's expiry; only a new record of the watch's for the address
-    ///   replaces the kept one;
-    /// - where none does, and once the last of them has ended (checked at each fold, so the
-    ///   kept records stay bounded by the existing items), the record goes for good, folded
-    ///   into the sighting ([`fold_into_sighting`]): one naming another device becomes
-    ///   [`DISPUTED`] in its own place in the order, so a sighting newer than the eviction that
-    ///   disagrees with the record stays disputed, and later evidence settles it as it would
-    ///   have against the record. An address only the watch knew is forgotten, as one `seen`
-    ///   drops is.
-    ///
-    /// Nothing grows. The caller holds the shadow map's lock (`sh`), which every change to the
-    /// watch's record and to the entries is made under; the fold takes `inflight` and then the
-    /// records' lock ([`OwnerRecords`]), as the lock order has it, and is one step under them.
+    /// A record nothing settles against goes for good: an address only the watch knew is
+    /// forgotten, as one `seen` drops is. Each fold also lets go the kept records whose address
+    /// has nothing left (its sighting dropped at `seen`'s own bound, its items ended), so the
+    /// kept records stay bounded by the sightings and the existing items. Nothing else grows.
+    /// The caller holds the shadow map's lock (`sh`), which every change to the watch's record
+    /// and to the entries is made under; the fold takes `inflight` and then the records' lock
+    /// ([`OwnerRecords`]), as the lock order has it, and is one step under them.
     fn bound_watch_owners(&self, sh: &Shadow) {
         if !self.records().watch.over_bound() {
             return;
@@ -2263,34 +2249,25 @@ impl FwClient {
         let now = self.now_s();
         let mut flights = self.inflight();
         let mut r = self.records();
-        // Whether an existing item of the address depends on the watch's record of it.
-        let mut depends = |ip: &IpAddr| {
+        let OwnerRecords { watch, seen, kept } = &mut *r;
+        // Whether something of the address still settles against the watch's record of it.
+        let mut in_force = |ip: &IpAddr| {
             let mut pending = false;
             flights.each_from(ip, |_| pending = true);
-            pending
+            seen.contains_key(ip)
+                || pending
                 || sh
                     .keys_from(ip)
                     .any(|k| sh.live(&k, now).is_some_and(|e| e.dns_owner.is_none()))
         };
-        let older = r.watch.older_half();
-        for &(ip, watch, _) in &older {
-            if depends(&ip) {
-                r.kept.insert(ip, watch);
-            } else {
-                fold_into_sighting(&mut r.seen, ip, watch);
+        let older = watch.older_half();
+        for &(ip, owner, _) in &older {
+            if in_force(&ip) {
+                kept.insert(ip, owner);
             }
         }
-        r.watch.drop_unchanged(&older);
-        let ended: Vec<(IpAddr, Mac)> = r
-            .kept
-            .iter()
-            .filter(|(ip, _)| !depends(ip))
-            .map(|(&ip, &watch)| (ip, watch))
-            .collect();
-        for (ip, watch) in ended {
-            r.kept.remove(&ip);
-            fold_into_sighting(&mut r.seen, ip, watch);
-        }
+        watch.drop_unchanged(&older);
+        kept.retain(|ip, _| in_force(ip));
     }
 
     /// Whether the device with share `owner` may hold an allow on `ip`: no other device owns
@@ -6520,11 +6497,11 @@ mod tests {
         assert!(c.live_exp(&k2).is_none());
     }
 
-    /// The owner records are read in one step with whatever changes them (#129): a fold at the
-    /// bound, then later evidence. While nothing newer is known the dispute a fold kept stays
-    /// one for any reader (a cleanup after an allows write deciding whether an address moved
-    /// keeps the device's entry); a newer observation of the table then settles it, and so does
-    /// a newer record of the watch's once the address left the table again.
+    /// The owner records are read in one step with whatever changes them (#129): an eviction at
+    /// the bound, then later evidence. The dispute the kept record holds stays one for any reader
+    /// (a cleanup after an allows write deciding whether an address moved keeps the device's
+    /// entry), and a newer sighting alone doesn't settle it, as with the record in the watch's
+    /// map; a newer record of the watch's does, once the address left the table again.
     #[tokio::test]
     async fn owner_reads_follow_a_fold_and_only_newer_evidence_after_it() {
         let f = fake(Duration::ZERO);
@@ -6543,19 +6520,20 @@ mod tests {
         let read = |ip: &IpAddr| c.owner_mac_in(&none, ip);
         assert!(read(&x).is_some_and(|m| is_disputed(&m)));
         cross_watch_bound(&c);
-        assert_eq!(c.owner_records(&x).0, None, "the watch's side went");
+        assert_eq!(c.records().watch.get(&x), None);
+        assert_eq!(c.owner_records(&x).0, Some(d), "kept for the sighting");
         // Nothing newer: still disputed, for a cleanup's read and for a grant.
         for ip in [x, y] {
             assert!(read(&ip).is_some_and(|m| is_disputed(&m)), "{ip}");
             assert!(c.device_keeps(&crate::neighbours::format_mac(&d), &ip));
             assert!(refused_to(&c, ip, &[a, d], "100.100.100.100".parse().unwrap()).await);
         }
-        // A newer observation of x in the table settles it, once x has left again too.
+        // A newer sighting of x alone, once x has left again: still disputed.
         c.neighbours.replace(&[(x, e)]);
         assert_eq!(c.owner_mac(&x), Some(e));
         c.neighbours.replace(&[]);
         push_departures_out(&c, 0x0a02_0000);
-        assert_eq!(read(&x), Some(e));
+        assert!(read(&x).is_some_and(|m| is_disputed(&m)));
         // A newer record of the watch's for y, with the last sighting naming the same device.
         c.neighbours.replace(&[(y, e)]);
         c.neighbour_event(NeighbourEvent::Gained { mac: e, ip: y });
@@ -6765,13 +6743,14 @@ mod tests {
         );
     }
 
-    /// A dispute's life across the watch's record going past its bound, in one model run: `x`
-    /// is seen with `l` after the watch recorded `w` and has left the table (disputed); an
-    /// address-scoped answer for it awaits its ack; the record is evicted in between, or not
-    /// (`evict`), and the sighting is then as it was; `x` is seen with `l2` after that, leaves
-    /// again, and the ack is taken; the record's last dependent having ended, the next fold
-    /// lets it go for good; then `x` is seen with `w`, which settles it. Returns the owner the
-    /// records give `x` at each step, and the answer's key's DNS owner.
+    /// Disputes' lives across the watch's record going past its bound, in one model run. `x`
+    /// and `y` are each seen with `l` after the watch recorded `w`, and have left the table
+    /// (disputed); an address-scoped answer for `x` awaits its ack. The record is evicted at its
+    /// bound in between, or not (`evict`), and the sightings are then as they were. `x` is seen
+    /// with `l2` after that and leaves again; the ack is taken; the next fold finds the answer
+    /// ended. The watch's delayed event for `l2` then arrives while `x`'s departure with `l2`
+    /// is still recorded (no new sighting), and the departure goes. Last, `x` is seen with `w`.
+    /// Returns the owner the records give at each step, and the answer's key's DNS owner.
     async fn dispute_lifecycle_model(evict: bool) -> Vec<Option<u64>> {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
@@ -6782,56 +6761,66 @@ mod tests {
             [0x02, 0, 0, 0, 0, 3],
         );
         let k = pkey("192.168.1.50", "100.100.100.100");
-        let x = k.src.unwrap();
-        let owner = |c: &FwClient| c.owner_mac(&x).map(|m| owner_of_mac(&m));
-        let seen_with = |c: &FwClient, mac: Mac, base: u32| {
-            c.neighbours.replace(&[(x, mac)]);
-            assert_eq!(c.owner_mac(&x), Some(mac));
+        let (x, y): (IpAddr, IpAddr) = (k.src.unwrap(), "192.168.1.51".parse().unwrap());
+        let owner = |c: &FwClient, ip: IpAddr| c.owner_mac(&ip).map(|m| owner_of_mac(&m));
+        // Seen with `mac` in the table, then gone from it (its departure recorded).
+        let seen_with = |c: &FwClient, ip: IpAddr, mac: Mac| {
+            c.neighbours.replace(&[(ip, mac)]);
+            assert_eq!(c.owner_mac(&ip), Some(mac));
             c.neighbours.replace(&[]);
-            push_departures_out(c, base);
         };
-        c.neighbours.replace(&[(x, w)]);
-        c.neighbour_event(NeighbourEvent::Gained { mac: w, ip: x });
-        seen_with(&c, l, 0x0a00_0000);
-        let mut steps = vec![owner(&c)];
+        for ip in [x, y] {
+            c.neighbours.replace(&[(ip, w)]);
+            c.neighbour_event(NeighbourEvent::Gained { mac: w, ip });
+            seen_with(&c, ip, l);
+        }
+        push_departures_out(&c, 0x0a00_0000);
+        let mut steps = vec![owner(&c, x), owner(&c, y)];
         let pause = Arc::new(Notify::new());
         f.st().pause_ensure = Some(Arc::clone(&pause));
         let (_, ()) = tokio::join!(ensure_addr(&c, x, k.dst, 600), async {
             assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
             if evict {
-                let before = c.records().seen.get(&x).copied();
+                let before = [x, y].map(|ip| c.records().seen.get(&ip).copied());
                 cross_watch_bound(&c);
-                assert_eq!(c.records().watch.get(&x), None);
-                assert_eq!(c.records().seen.get(&x).copied(), before, "the sighting changed");
+                for (ip, was) in [x, y].into_iter().zip(before) {
+                    assert_eq!(c.records().watch.get(&ip), None);
+                    assert_eq!(c.records().seen.get(&ip).copied(), was, "the sighting changed");
+                }
             }
-            seen_with(&c, l2, 0x0a02_0000);
+            seen_with(&c, x, l2);
             pause.notify_one();
         });
         assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
         steps.push(c.shadow().get(&k).and_then(|e| e.dns_owner));
         if evict {
-            let before = c.records().seen.get(&x).copied().unwrap();
+            let before = c.records().seen.get(&x).copied();
             cross_watch_bound_at(&c, 0xac20_0000);
-            assert_eq!(c.owner_records(&x).0, None, "the record went for good");
-            assert_eq!(c.records().seen.get(&x).copied(), Some((DISPUTED, before.1)));
+            assert_eq!(c.records().seen.get(&x).copied(), before, "the sighting changed");
         }
-        steps.push(owner(&c));
-        seen_with(&c, w, 0x0a04_0000);
-        steps.push(owner(&c));
+        // The watch's delayed event for l2, decided by x's departure with l2; then that goes.
+        assert_eq!(c.neighbours.departed(&x), Some(l2));
+        c.neighbour_event(NeighbourEvent::Gained { mac: l2, ip: x });
+        push_departures_out(&c, 0x0a02_0000);
+        steps.extend([owner(&c, x), owner(&c, y)]);
+        seen_with(&c, x, w);
+        push_departures_out(&c, 0x0a04_0000);
+        steps.push(owner(&c, x));
         steps
     }
 
-    /// A dispute is the same across the watch's record going past its bound (#129): kept for a
-    /// pending answer, the record leaves the sighting as it was (no newer order to outlast
-    /// evidence); a sighting after the eviction that disagrees with the record is still
-    /// disputed against it, and still once the last dependent has ended and the record goes for
-    /// good; a sighting of the record's device then settles it, as without the eviction.
+    /// Disputes live the same across the watch's record going past its bound (#129): kept for
+    /// what still settles against it, the record leaves the sightings as they were; the answer
+    /// pending on one is refused; a dispute with no newer evidence stays one; the watch's
+    /// delayed event for the device a departure names settles it as that device's, with no new
+    /// sighting; a sighting that disagrees with that record is disputed again. Each step as
+    /// without the eviction.
     #[tokio::test]
     async fn a_dispute_lives_the_same_across_an_eviction() {
         let disputed = Some(owner_of_mac(&DISPUTED));
-        let w = Some(owner_of_mac(&[0x02, 0, 0, 0, 0, 1]));
+        let l2 = Some(owner_of_mac(&[0x02, 0, 0, 0, 0, 3]));
         let kept = dispute_lifecycle_model(false).await;
-        assert_eq!(kept, vec![disputed, None, disputed, w]);
+        assert_eq!(kept, vec![disputed, disputed, None, l2, disputed, disputed]);
         assert_eq!(
             dispute_lifecycle_model(true).await,
             kept,

@@ -2015,6 +2015,101 @@ async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant(
     e.r.shutdown().await;
 }
 
+/// A refusal names the entry it comes from (#134): with two stored IP allows for one target, a
+/// request that revokes one by its IP and extends the other by its id has the extension refused
+/// at its own entry (here: no address in its IP's family), before any helper operation, and
+/// nothing changes. Shortening and revoking still work, by id and by IP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_names_its_own_entry_among_allows_sharing_a_target() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    let gate = ack_gate(h.path.clone(), d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let now_ts = Timestamp::now();
+    let stored = |id: &str, addresses: &[&str]| picket_edge::allows::StoredAllow {
+        allow_id: id.into(),
+        kind: picket_api::logs::AllowKind::Ip,
+        device: "127.0.0.1".into(),
+        device_name: None,
+        source_addr: "127.0.0.1".into(),
+        target: "1.2.3.4".into(),
+        subdomains: None,
+        block_id: None,
+        profile: None,
+        block_time: None,
+        block_ttl: None,
+        addresses: addresses.iter().map(|x| (*x).to_owned()).collect(),
+        created_at: now_ts,
+        expires_at: now_ts + jiff::SignedDuration::from_secs(600),
+        extra: Default::default(),
+    };
+    let (a1, a2) = (
+        stored("a-000000000011", &["127.0.0.1"]),
+        stored("a-000000000012", &["::1"]),
+    );
+    edge.allows.upsert(a1.clone()).unwrap();
+    edge.allows.upsert(a2.clone()).unwrap();
+    let before = edge.allows.list();
+    gate.held.store(0, Ordering::SeqCst);
+    gate.hold.send_replace(true);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([
+                {"ip": "1.2.3.4", "expires_at": now() - 1},
+                {"allow_id": a2.allow_id, "expires_at": now() + 1200},
+            ])),
+        )
+        .await;
+    gate.hold.send_replace(false);
+    assert_eq!(st, 503, "{v}");
+    assert_eq!(
+        (&v["error"]["code"], &v["error"]["index"]),
+        (&json!("firewall"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(
+        gate.held.load(Ordering::SeqCst),
+        0,
+        "a helper operation came first"
+    );
+    assert_eq!(edge.allows.list(), before);
+    // Shortening a2 by its id, then revoking a1 by the IP and a2 by its id.
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": a2.allow_id, "expires_at": now() + 120}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = e
+        .ext("PATCH", Some(json!([{"ip": "1.2.3.4", "expires_at": now() - 1}])))
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let left = edge.allows.list();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].allow_id, a2.allow_id);
+    assert!(left[0].expires_at < a2.expires_at);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": a2.allow_id, "expires_at": now() - 1}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(edge.allows.list().is_empty());
+    e.r.shutdown().await;
+}
+
 /// A device with no address in an IP's family has nothing there an IP allow could lift (#134
 /// item 84): the extension's PTR probe for such an IP misses, and a request naming one is
 /// refused, 503 `firewall` at its index, before any of the request's grants reaches the helper.

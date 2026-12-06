@@ -497,12 +497,25 @@ fn new_allow_id() -> String {
     format!("a-{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
-/// One planned change.
+/// A grant a change plans: a new or extended IP allow (`prev`: an extension's allow as it was),
+/// the index of the request's entry it comes from, and the IP and the addresses its pairs go to.
+struct PlannedGrant<'a> {
+    allow: &'a StoredAllow,
+    prev: Option<&'a StoredAllow>,
+    entry: usize,
+    ip: IpAddr,
+    addrs: Vec<IpAddr>,
+}
+
+/// One planned change. A creation or a re-time carries the index of the request's entry it
+/// comes from: a refusal of its grant names that entry, whatever other entry names an allow
+/// with the same target.
 enum Plan {
-    Create(Box<StoredAllow>),
+    Create(Box<StoredAllow>, usize),
     Retime {
         old: Box<StoredAllow>,
         new: Box<StoredAllow>,
+        entry: usize,
     },
     Revoke(Box<StoredAllow>),
 }
@@ -981,6 +994,7 @@ impl Bypass {
                     plans.push(Plan::Retime {
                         old: Box::new(x.clone()),
                         new: Box::new(n),
+                        entry: i,
                     });
                 }
                 None => {
@@ -1063,7 +1077,7 @@ impl Bypass {
                             ));
                         }
                     };
-                    plans.push(Plan::Create(Box::new(a)));
+                    plans.push(Plan::Create(Box::new(a), i));
                 }
             }
         }
@@ -1086,7 +1100,7 @@ impl Bypass {
                 ));
             }
             let revoked = plans.iter().filter(|p| matches!(p, Plan::Revoke(_))).count();
-            let created = plans.iter().filter(|p| matches!(p, Plan::Create(_))).count();
+            let created = plans.iter().filter(|p| matches!(p, Plan::Create(..))).count();
             if (mine.len() + created).saturating_sub(revoked) > l.max_active as usize {
                 let idx = entries.len().checked_sub(1);
                 return Err(Refusal::new(
@@ -1101,27 +1115,18 @@ impl Bypass {
         // If one fails (or the write after them does), each is put back as it was: a new one's
         // entries removed, an extended one's back at its previous expiry (all or nothing).
         // Shortenings and revocations can't fail the request and follow the write.
-        // The entry that names an allow.
-        let entry_of = |a: &StoredAllow| {
-            entries.iter().position(|e| {
-                e.ip.as_deref()
-                    .and_then(|x| x.parse::<IpAddr>().ok())
-                    .map(|x| x.to_canonical().to_string())
-                    == Some(a.target.clone())
-                    || e.allow_id.as_deref() == Some(a.allow_id.as_str())
-            })
-        };
         // The grants planned, each new and extended IP allow with the IP and the addresses its
         // pairs go to (an extension's are the stored allow's), all checked before any reaches
         // the helper: one the firewall can't take is refused as its grant would be, with nothing
         // to undo. A stored allow whose target isn't an IP (the file was edited), isn't one an
         // allow may name, or has no address in its IP's family (they moved away) can't be
         // extended: a pair needs all three.
-        let mut grants: Vec<(&StoredAllow, Option<&StoredAllow>, IpAddr, Vec<IpAddr>)> = Vec::new();
+        // Each refusal names the entry the grant comes from.
+        let mut grants: Vec<PlannedGrant<'_>> = Vec::new();
         for p in &plans {
-            let (a, prev) = match p {
-                Plan::Create(a) => (&**a, None),
-                Plan::Retime { old, new } => (&**new, Some(&**old)),
+            let (a, prev, entry) = match p {
+                Plan::Create(a, entry) => (&**a, None, *entry),
+                Plan::Retime { old, new, entry } => (&**new, Some(&**old), *entry),
                 Plan::Revoke(_) => continue,
             };
             if a.kind != AllowKind::Ip || prev.is_some_and(|o| a.expires_at < o.expires_at) {
@@ -1132,22 +1137,35 @@ impl Bypass {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "firewall",
                     "the firewall didn't take the allow: its target isn't an IP address",
-                    entry_of(a),
+                    Some(entry),
                 ));
             };
             // As a new allow's IP is checked: no IP allow names a loopback, multicast or edge
             // address, a stored one extended included.
             if !allowable_ip(ip, &edge.dns.interfaces) {
-                return Err(not_another_host(entry_of(a)));
+                return Err(not_another_host(Some(entry)));
             }
             let addrs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
             if !addrs.iter().any(|x| x.to_canonical().is_ipv4() == ip.is_ipv4()) {
-                return Err(no_family_address(entry_of(a)));
+                return Err(no_family_address(Some(entry)));
             }
-            grants.push((a, prev, ip, addrs));
+            grants.push(PlannedGrant {
+                allow: a,
+                prev,
+                entry,
+                ip,
+                addrs,
+            });
         }
         let mut granted: Vec<(Vec<FwKey>, Option<StoredAllow>)> = Vec::new();
-        for (a, prev, ip, addrs) in grants {
+        for PlannedGrant {
+            allow: a,
+            prev,
+            entry,
+            ip,
+            addrs,
+        } in grants
+        {
             match edge
                 .fw
                 .grant_allow(&text, &addrs, ip, secs_until(a.expires_at, now))
@@ -1160,7 +1178,7 @@ impl Bypass {
                         StatusCode::SERVICE_UNAVAILABLE,
                         "firewall",
                         format!("the firewall didn't take the allow: {reason}"),
-                        entry_of(a),
+                        Some(entry),
                     ));
                 }
             }
@@ -1171,7 +1189,7 @@ impl Bypass {
         // doesn't get this device's allow (edge-firewall.md §1). As the re-check does.
         if let Some(m) = crate::neighbours::parse_mac(&text) {
             for p in &mut plans {
-                if let Plan::Create(a) | Plan::Retime { new: a, .. } = p
+                if let Plan::Create(a, _) | Plan::Retime { new: a, .. } = p
                     && a.kind == AllowKind::Ip
                 {
                     drop_others_addresses(edge, a, &m, &edge.neighbours.snapshot());
@@ -1180,7 +1198,7 @@ impl Bypass {
             let listed: std::collections::HashSet<FwKey> = plans
                 .iter()
                 .filter_map(|p| match p {
-                    Plan::Create(a) | Plan::Retime { new: a, .. } => Some(allow_keys(a)),
+                    Plan::Create(a, _) | Plan::Retime { new: a, .. } => Some(allow_keys(a)),
                     Plan::Revoke(_) => None,
                 })
                 .flatten()
@@ -1199,11 +1217,11 @@ impl Bypass {
         let mut fresh: Vec<String> = Vec::new();
         for p in plans {
             match p {
-                Plan::Create(a) => {
+                Plan::Create(a, _) => {
                     fresh.push(a.allow_id.clone());
                     upserts.push((*a, AllowAction::Created));
                 }
-                Plan::Retime { old, new } => {
+                Plan::Retime { old, new, .. } => {
                     fresh.push(new.allow_id.clone());
                     if new.kind == AllowKind::Ip && new.expires_at < old.expires_at {
                         shortened.push((*new).clone());
