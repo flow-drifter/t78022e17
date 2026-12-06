@@ -98,8 +98,9 @@ pub fn bind(addr: SocketAddr, n: usize) -> Result<(Vec<std::net::UdpSocket>, Soc
 /// true for the watchdog's test query (`self_test`), or `None` when it is dropped unparsed and
 /// counted as `rejected`. First the source policy (issue #193, [`super::source`]): a source no
 /// unicast client sends from is never parsed or answered. Then `listed`, the listener's
-/// `interfaces`, which is exact for UDP (edge.md §5, §16): another interface's datagram drops,
-/// except the test query's.
+/// `interfaces`, which is exact for UDP (edge.md §5, §16): another interface's datagram drops
+/// (and when interface information is unavailable, restricted listeners fail closed), except the
+/// test query's.
 fn admit(
     src: SocketAddr,
     arrival: Option<u32>,
@@ -482,6 +483,59 @@ mod tests {
         // The watchdog's test query is let through whatever is listed, as internal.
         let t = at("127.0.0.1:40000");
         assert_eq!(admit(t, Some(1), |a| a == t, &br0, &ifs), Some(true));
+    }
+
+    #[test]
+    fn restricted_udp_listener_fails_closed_after_refresh_failure_and_recovers() {
+        let ifs = table();
+        let br0 = vec!["br0".to_owned()];
+        let none: Vec<String> = Vec::new();
+        let client = |_: SocketAddr| false;
+        let c = at("192.168.1.20:53000");
+        let self_test_src = at("127.0.0.1:40000");
+
+        // Initially admitted on `br0` (index 2).
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), Some(false));
+
+        // After a failed refresh, restricted listeners fail closed; unrestricted listeners keep
+        // serving ordinary unicast clients while preserving last-known directed-broadcast source
+        // exclusions; the watchdog's internal self-test query remains permitted.
+        ifs.mark_unavailable();
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(c, Some(2), client, &none, &ifs), Some(false));
+        for bcast in [
+            "192.168.1.255:53000",
+            "10.10.0.255:53000",
+            "[::ffff:10.10.0.255]:53000",
+        ] {
+            assert_eq!(
+                admit(at(bcast), Some(2), client, &none, &ifs),
+                None,
+                "unrestricted UDP must still drop last-known broadcast {bcast}"
+            );
+        }
+        assert_eq!(
+            admit(self_test_src, Some(1), |a| a == self_test_src, &br0, &ifs),
+            Some(true)
+        );
+
+        // Recovery with index 2 reused by `wan0` and `br0` moved to index 5 on 192.168.2.0/24.
+        let mut recovered = crate::dns::interfaces::Table::default();
+        recovered.names.insert(2, "wan0".into());
+        recovered.names.insert(5, "br0".into());
+        recovered.nets.push(("192.168.2.0/24".parse().unwrap(), 5));
+        ifs.set(recovered);
+        assert_eq!(admit(c, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(c, Some(5), client, &br0, &ifs), Some(false));
+        // Directed broadcasts update to the fresh table on recovery.
+        assert_eq!(
+            admit(at("192.168.1.255:53000"), Some(5), client, &none, &ifs),
+            Some(false)
+        );
+        assert_eq!(
+            admit(at("192.168.2.255:53000"), Some(5), client, &none, &ifs),
+            None
+        );
     }
 
     /// The receive loop's one poll (#155): a ready future's output, a waiting one left to move
