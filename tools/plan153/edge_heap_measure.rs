@@ -3,11 +3,17 @@
 //!   updates live heap, whole-activation high-water mark, and per-batch min/peak/causal
 //!   trough-to-peak rise on every allocation (catching brief spikes missed by 500 us polling and
 //!   preventing cross-batch boundary races).
-//! - Separates proven bounds from sampled estimates on RSS: kernel `VmHWM` (when `/proc/self/clear_refs`
-//!   succeeds at window start and every batch boundary) bounds peak RSS from start/boundary, while
-//!   per-batch trough-to-peak RSS rise (`from_min`) is always a 500 us sampled lower-bound estimate
-//!   that can disprove coverage but never prove it; any `clear_refs` reset error degrades the rest
-//!   of the window cleanly without importing stale `VmHWM`.
+//! - Accurately separates exact live-heap accounting from lower-bound RSS observations:
+//!   `PeakAlloc` gives exact Rust-owned live heap bytes, while Linux `/proc/self/status` `VmRSS`
+//!   and `VmHWM` (even after successful `/proc/self/clear_refs` `5` resets) can still understate
+//!   instantaneous physical RSS due to per-thread lazy `rss_stat` counter batching and reset
+//!   windows. `SharedRss` reads every baseline strictly *before* calling `clear_refs` (so no
+//!   pre-baseline RSS drop can manufacture a phantom causal rise), folds intervening `VmHWM` into
+//!   whole-activation `global_peak_rss_kib` before resetting for the next batch (so observer-gap
+//!   spikes are not dropped), latches to sampled-only without importing stale `VmHWM` on any
+//!   `clear_refs` failure, and treats all RSS reserve checks as temporally ordered lower bounds
+//!   (`false` if observed excess already exceeds reserve, `null`/unproven otherwise — never
+//!   claiming a proven RSS coverage pass).
 //! - Uses `PublicationObserver` (`Tuning.bundles.observe`), `edge.bundles.last_plan()`, and
 //!   `edge.bundles.executed()` to prove:
 //!   1. Layered activation genuinely attaches and serves `overrides.bin` on intermediate publications
@@ -104,10 +110,13 @@ fn reset_vm_hwm() -> std::io::Result<()> {
 }
 
 /// Evaluates whether `reserve_bytes` covers `excess_bytes` given whether the excess measurement
-/// is a proven upper bound or only a lower-bound estimate:
-/// - Upper bound (`true`): `Some(true)` if `<= reserve`, `Some(false)` if `> reserve`.
-/// - Lower bound (`false`): `Some(false)` if already `> reserve` (disproved), else `None`
-///   (unproven, because an unobserved spike or trough could exceed the reserve).
+/// is a proven upper bound or a temporally ordered lower-bound observation:
+/// - Upper bound (`true`, e.g. linearized `PeakAlloc` Rust live heap): `Some(true)` if
+///   `<= reserve`, `Some(false)` if `> reserve`.
+/// - Lower bound (`false`, all `/proc/self/status` RSS `VmHWM` + 500 us sampled observations):
+///   `Some(false)` if temporally ordered observed excess already exceeds `reserve` (disproved),
+///   else `None` (unproven, because `VmHWM` per-thread counter batching or polling gaps can still
+///   understate true instantaneous RSS).
 fn reserve_verdict_for_bound(
     excess_bytes: i64,
     reserve_bytes: u64,
@@ -123,21 +132,34 @@ fn reserve_verdict_for_bound(
     }
 }
 
+fn rss_evidence_status(excess_bytes: i64, reserve_bytes: u64) -> &'static str {
+    if excess_bytes > reserve_bytes as i64 {
+        "exceeded_reserve_observed"
+    } else {
+        "within_reserve_unproven"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BatchRssStats {
     end_rss_kib: u64,
     sampled_min_rss_kib: u64,
-    /// Kernel `VmHWM`-backed peak when `batch_hwm_backed == true`, else 500 us sampled peak.
+    /// Temporally ordered peak RSS observed in this batch (`max(sampled_peak, VmHWM)` when
+    /// `batch_hwm_backed == true`, else 500 us sampled peak). Always a lower bound on true
+    /// instantaneous RSS (never proves reserve coverage).
     peak_rss_kib: u64,
-    /// Lower-bound estimate of per-batch trough-to-peak rise (`max(sampled_rise, hwm - start)`
-    /// when `batch_hwm_backed`, else `sampled_rise`). Always a lower bound (never proves coverage).
+    /// Temporally ordered lower-bound observation of per-batch trough-to-peak rise
+    /// (`max(sampled_rise, hwm - batch_start)` when `batch_hwm_backed`, else `sampled_rise`).
+    /// Always a lower bound (never proves coverage).
     max_rise_rss_lower_bound_kib: u64,
+    /// Temporally ordered peak RSS across the continuous activation window `[start_window, now]`
+    /// (including `VmHWM` folded before any observer-gap reset). Always a lower bound on true RSS.
     global_peak_rss_kib: u64,
-    /// True iff `clear_refs` succeeded at this batch's start (and never failed earlier in this
-    /// window), so `peak_rss_kib` is a kernel-backed upper bound for this batch.
+    /// True iff `clear_refs` succeeded after this batch's baseline read (and never failed earlier
+    /// in this window), so kernel `VmHWM` was folded into `peak_rss_kib`.
     batch_hwm_backed: bool,
-    /// True iff `clear_refs` succeeded at `start_window` and every boundary up to this batch, so
-    /// `global_peak_rss_kib` is a kernel-backed upper bound for the activation window so far.
+    /// True iff `clear_refs` succeeded after `start_window`'s baseline read and every boundary
+    /// up to this batch, so kernel `VmHWM` was folded continuously into `global_peak_rss_kib`.
     window_hwm_backed: bool,
     /// First `clear_refs` reset error observed during the current window, if any.
     reset_error: Option<String>,
@@ -223,10 +245,21 @@ struct SharedRssInner {
 /// Synchronized RSS tracker: reads `/proc/self/status` *while holding* its mutex so a background
 /// sample read during batch `i` can never land in batch `i + 1`.
 ///
-/// When `/proc/self/clear_refs` (`5`) succeeds at window start and every batch boundary, kernel
-/// `VmHWM` provides an upper bound on peak RSS from window/batch start (`from_boundary`). Any
-/// `clear_refs` failure latches `window_hwm_valid = false` and `batch_hwm_valid = false` for the
-/// rest of the window so subsequent batches NEVER import stale `VmHWM` from earlier batches.
+/// Temporal-ordering and continuity guarantees:
+/// 1. Every baseline (`start_window`, `take_batch_and_reset`, `reset_batch`) is read *before*
+///    calling `/proc/self/clear_refs` (`5`), so any subsequent `VmHWM` reading is strictly
+///    temporally after the baseline (`t_baseline < t_reset <= t_hwm`) and a pre-baseline RSS drop
+///    can never manufacture a phantom causal rise.
+/// 2. Before `reset_batch()` resets `VmHWM` for the next batch after observer bookkeeping, it
+///    reads and folds the intervening `VmHWM` into `global_peak_rss_kib` so concurrent process RSS
+///    spikes during observer bookkeeping are never dropped from the activation-window peak.
+/// 3. Any `clear_refs` failure permanently latches `window_hwm_valid = false` and
+///    `batch_hwm_valid = false` for the rest of the window so subsequent batches never import
+///    stale `VmHWM`.
+/// 4. Even with successful `clear_refs` resets, Linux's per-thread lazy `rss_stat` counter
+///    batching (`TASK_RSS_EVENTS_THRESH`) means `VmHWM` can still understate true instantaneous
+///    RSS; all RSS observations remain temporally ordered lower bounds (capable of disproving
+///    reserve coverage, never proving it).
 struct SharedRss {
     inner: Mutex<SharedRssInner>,
 }
@@ -240,8 +273,9 @@ impl SharedRss {
         mut read_rss_hwm: Box<dyn FnMut() -> (u64, u64) + Send>,
         mut reset_hwm: Box<dyn FnMut() -> std::io::Result<()> + Send>,
     ) -> Self {
-        let hwm_res = reset_hwm();
+        // Read baseline strictly BEFORE resetting `VmHWM` so `t_baseline < t_reset`.
         let (r, _) = read_rss_hwm();
+        let hwm_res = reset_hwm();
         Self {
             inner: Mutex::new(SharedRssInner {
                 state: RssBatchState::new(r, hwm_res),
@@ -253,6 +287,11 @@ impl SharedRss {
 
     fn start_window(&self) -> u64 {
         let mut g = self.inner.lock().unwrap();
+        // Read window/batch baseline strictly BEFORE calling `clear_refs` so any `VmHWM` observed
+        // later occurred strictly after `r` (`t_baseline < t_reset <= t_hwm`).
+        let (r, _) = (g.read_rss_hwm)();
+        g.state.global_peak_rss_kib = r;
+        g.state.reset_batch(r);
         match (g.reset_hwm)() {
             Ok(()) => {
                 g.state.batch_hwm_valid = true;
@@ -265,9 +304,6 @@ impl SharedRss {
                 g.state.reset_error = Some(e.to_string());
             }
         }
-        let (r, _) = (g.read_rss_hwm)();
-        g.state.global_peak_rss_kib = r;
-        g.state.reset_batch(r);
         r
     }
 
@@ -278,7 +314,8 @@ impl SharedRss {
     }
 
     /// Snapshots RSS statistics for the batch ending now and resets per-batch tracking for the
-    /// next batch. Never imports `VmHWM` unless `clear_refs` succeeded at this batch's start.
+    /// next interval. Never imports `VmHWM` unless `clear_refs` succeeded after this batch's
+    /// baseline read.
     fn take_batch_and_reset(&self) -> BatchRssStats {
         let mut g = self.inner.lock().unwrap();
         let (cur_r, hwm_r) = (g.read_rss_hwm)();
@@ -288,8 +325,9 @@ impl SharedRss {
         if batch_hwm_backed {
             g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
             g.state.peak_rss_kib = g.state.peak_rss_kib.max(hwm_r);
-            // `VmHWM` was reset at `batch_start_rss_kib`, so `hwm_r - batch_start_rss_kib` is a
-            // valid causal lower bound on trough-to-peak rise (and exact for from-boundary rise).
+            // `batch_start_rss_kib` was read strictly before `clear_refs`, so `hwm_r` occurred
+            // strictly after `batch_start_rss_kib` and `hwm_r - batch_start_rss_kib` is a
+            // temporally ordered causal rise (a lower bound on true trough-to-peak rise).
             let causal_hwm_rise = hwm_r.saturating_sub(g.state.batch_start_rss_kib);
             g.state.max_rise_rss_kib = g.state.max_rise_rss_kib.max(causal_hwm_rise);
         }
@@ -303,6 +341,8 @@ impl SharedRss {
             window_hwm_backed,
             reset_error: g.state.reset_error.clone(),
         };
+        // Seed next interval's baseline from `cur_r` (already read) strictly BEFORE `clear_refs`.
+        g.state.reset_batch(cur_r);
         if g.state.window_hwm_valid {
             match (g.reset_hwm)() {
                 Ok(()) => {
@@ -317,15 +357,24 @@ impl SharedRss {
         } else {
             g.state.batch_hwm_valid = false;
         }
-        g.state.reset_batch(cur_r);
         out
     }
 
-    /// Re-seeds the next batch after observer bookkeeping completes without resetting global peak.
-    /// If `clear_refs` fails here, latches `batch_hwm_valid = false` and `window_hwm_valid = false`
-    /// so subsequent batches never import stale `VmHWM`.
+    /// Re-seeds the next batch after observer bookkeeping completes without dropping concurrent
+    /// spikes from the activation-window `global_peak_rss_kib`:
+    /// 1. Reads `(cur_r, hwm_r)` first and folds both (when `batch_hwm_valid`) into
+    ///    `global_peak_rss_kib`.
+    /// 2. Seeds the next batch's baseline to `cur_r` strictly *before* calling `clear_refs`.
+    /// 3. If `clear_refs` fails here, latches `batch_hwm_valid = false` and
+    ///    `window_hwm_valid = false` so subsequent batches never import stale `VmHWM`.
     fn reset_batch(&self) -> u64 {
         let mut g = self.inner.lock().unwrap();
+        let (cur_r, hwm_r) = (g.read_rss_hwm)();
+        g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(cur_r);
+        if g.state.batch_hwm_valid {
+            g.state.global_peak_rss_kib = g.state.global_peak_rss_kib.max(hwm_r);
+        }
+        g.state.reset_batch(cur_r);
         if g.state.window_hwm_valid {
             match (g.reset_hwm)() {
                 Ok(()) => {
@@ -340,9 +389,7 @@ impl SharedRss {
         } else {
             g.state.batch_hwm_valid = false;
         }
-        let (r, _) = (g.read_rss_hwm)();
-        g.state.reset_batch(r);
-        r
+        cur_r
     }
 }
 
@@ -1366,7 +1413,7 @@ async fn verify_layers_batches_and_reserve() {
                 "pub_end_rss_kib": obs.pub_rss_kib,
                 "batch_rss_vm_hwm_backed": obs.batch_rss_hwm_backed,
                 "batch_rss_from_boundary_bound_kind": if obs.batch_rss_hwm_backed {
-                    "kernel_vm_hwm_upper_bound"
+                    "kernel_vm_hwm_and_500us_lower_bound"
                 } else {
                     "sampled_500us_lower_bound"
                 },
@@ -1375,14 +1422,23 @@ async fn verify_layers_batches_and_reserve() {
                 "batch_rss_delta_from_min_lower_bound_bytes": rss_delta_from_min_lb,
                 "batch_rss_excess_vs_planned_delta_from_boundary_bytes": rss_excess_from_boundary,
                 "batch_rss_excess_vs_planned_delta_from_min_lower_bound_bytes": rss_excess_from_min_lb,
+                "batch_rss_from_boundary_evidence_status": rss_evidence_status(
+                    rss_excess_from_boundary,
+                    planned.reserve,
+                ),
+                "batch_rss_from_min_evidence_status": rss_evidence_status(
+                    rss_excess_from_min_lb,
+                    planned.reserve,
+                ),
                 "reserve_covers_batch_heap_excess_from_min": heap_excess_from_min <= planned.reserve as i64,
+                // Both RSS comparisons are temporally ordered lower bounds (`VmHWM` lazy counter
+                // batching and 500 us polling can still understate instantaneous RSS): `false` if
+                // already exceeded, `null` (unproven) otherwise.
                 "reserve_covers_batch_rss_excess_from_boundary": reserve_verdict_for_bound(
                     rss_excess_from_boundary,
                     planned.reserve,
-                    obs.batch_rss_hwm_backed,
+                    false,
                 ),
-                // Trough-to-peak RSS rise is a sampled lower bound: `false` if already over
-                // reserve, `null` (unproven) otherwise.
                 "reserve_covers_batch_rss_excess_from_min": reserve_verdict_for_bound(
                     rss_excess_from_min_lb,
                     planned.reserve,
@@ -1407,11 +1463,11 @@ async fn verify_layers_batches_and_reserve() {
             delta_live_heap as i64 - plan_peak_above_activation_start as i64;
         let excess_rss_vs_activation_plan =
             delta_rss_bytes as i64 - plan_peak_above_activation_start as i64;
-        let reserve_covers_activation_rss = reserve_verdict_for_bound(
-            excess_rss_vs_activation_plan,
-            planned.reserve,
-            final_rss_window_hwm_backed,
-        );
+        // Even with continuous `VmHWM` resets, Linux's per-thread lazy `rss_stat` batching means
+        // `/proc/self/status` RSS is a temporally ordered lower bound (disproves coverage if
+        // already exceeded, never proves coverage).
+        let reserve_covers_activation_rss =
+            reserve_verdict_for_bound(excess_rss_vs_activation_plan, planned.reserve, false);
 
         report_rows.push(json!({
             "case": case_name,
@@ -1420,10 +1476,15 @@ async fn verify_layers_batches_and_reserve() {
             "rss_vm_hwm_window_backed": final_rss_window_hwm_backed,
             "rss_vm_hwm_reset_error": final_rss_reset_error,
             "activation_rss_bound_kind": if final_rss_window_hwm_backed {
-                "kernel_vm_hwm_upper_bound"
+                "kernel_vm_hwm_and_500us_lower_bound"
             } else {
                 "sampled_500us_lower_bound"
             },
+            "activation_rss_evidence_status": rss_evidence_status(
+                excess_rss_vs_activation_plan,
+                planned.reserve,
+            ),
+            "activation_rss_observed_within_reserve": excess_rss_vs_activation_plan <= planned.reserve as i64,
             "budget_mib": tight_mib,
             "plan_all_at_once": planned.all_at_once,
             "plan_start_bytes": planned.start,
@@ -1467,10 +1528,15 @@ async fn verify_layers_batches_and_reserve() {
             "max_joining_batch_rss_excess_from_min_lower_bound_bytes": max_joining_rss_excess_from_min_lb,
             "joining_batches_all_rss_hwm_backed": has_joining_batch && all_joining_rss_hwm_backed,
             "reserve_covers_joining_batch_heap_excess": max_joining_heap_excess_from_min.map(|v| v <= planned.reserve as i64),
+            "joining_batch_rss_from_boundary_evidence_status": max_joining_rss_excess_from_boundary
+                .map(|v| rss_evidence_status(v, planned.reserve)),
+            "joining_batch_rss_from_min_evidence_status": max_joining_rss_excess_from_min_lb
+                .map(|v| rss_evidence_status(v, planned.reserve)),
+            // Both per-batch RSS comparisons are temporally ordered lower bounds (`false` when
+            // already exceeded, `null`/unproven otherwise).
             "reserve_covers_joining_batch_rss_excess_from_boundary": max_joining_rss_excess_from_boundary.and_then(|v| {
-                reserve_verdict_for_bound(v, planned.reserve, all_joining_rss_hwm_backed)
+                reserve_verdict_for_bound(v, planned.reserve, false)
             }),
-            // Sampled lower bound on trough-to-peak rise: `false` when already exceeded, `null` otherwise.
             "reserve_covers_joining_batch_rss_excess_from_min": max_joining_rss_excess_from_min_lb.and_then(|v| {
                 reserve_verdict_for_bound(v, planned.reserve, false)
             }),
@@ -2131,25 +2197,149 @@ async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan(
 fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     use std::collections::VecDeque;
     use std::io;
+    use std::sync::{Arc, Mutex};
 
-    // Scripted (VmRSS, VmHWM) reads:
-    // 1. new(): (10_000, 10_000)
-    // 2. start_window(): (10_000, 10_000)
-    // 3. batch 0 sample(): (8_000, 10_000)  (trough of -2_000)
-    // 4. batch 0 take_batch_and_reset(): (12_000, 50_000) -> kernel VmHWM spike of 50_000!
-    //    Then take_batch_and_reset()'s clear_refs reset FAILS with EACCES!
-    // 5. batch 1 sample(): (19_000, 50_000) (stale kernel VmHWM still 50_000!)
-    // 6. batch 1 take_batch_and_reset(): (20_000, 50_000) -> must NOT import stale 50_000!
+    // --- 1. Stateful mock kernel: benign pre-reset drop must NOT fabricate a phantom rise, AND
+    //        an observer-bookkeeping spike MUST be preserved in activation global_peak_rss_kib ---
+    struct MockKernel {
+        cur_rss: u64,
+        hwm_rss: u64,
+        ops: Vec<&'static str>,
+        on_reset: VecDeque<Box<dyn FnMut(&mut u64, &mut u64) -> io::Result<()> + Send>>,
+    }
+    impl MockKernel {
+        fn new(initial: u64) -> Arc<Mutex<Self>> {
+            Arc::new(Mutex::new(Self {
+                cur_rss: initial,
+                hwm_rss: initial,
+                ops: Vec::new(),
+                on_reset: VecDeque::new(),
+            }))
+        }
+        fn set_rss(k: &Arc<Mutex<Self>>, rss: u64) {
+            let mut g = k.lock().unwrap();
+            g.cur_rss = rss;
+            if rss > g.hwm_rss {
+                g.hwm_rss = rss;
+            }
+        }
+        fn make_shared(k: &Arc<Mutex<Self>>) -> SharedRss {
+            let kr = Arc::clone(k);
+            let kw = Arc::clone(k);
+            SharedRss::with_io(
+                Box::new(move || {
+                    let mut g = kr.lock().unwrap();
+                    g.ops.push("read");
+                    (g.cur_rss, g.hwm_rss)
+                }),
+                Box::new(move || {
+                    let mut g = kw.lock().unwrap();
+                    g.ops.push("reset");
+                    if let Some(mut hook) = g.on_reset.pop_front() {
+                        let (mut c, mut h) = (g.cur_rss, g.hwm_rss);
+                        let res = hook(&mut c, &mut h);
+                        g.cur_rss = c;
+                        g.hwm_rss = h;
+                        res
+                    } else {
+                        g.hwm_rss = g.cur_rss;
+                        Ok(())
+                    }
+                }),
+            )
+        }
+    }
+
+    // Benign drop right between baseline read and `clear_refs` at `start_window()` AND `reset_batch()`.
+    // Under the buggy `reset-before-read` order, dropping RSS from 20_000 -> 10_000 between reset
+    // and baseline read latched VmHWM=20_000 against start_rss=10_000, fabricating a +10_000 KiB
+    // phantom rise. With `read-before-reset`, the rise is 0 KiB!
+    let mk = MockKernel::new(20_000);
+    {
+        let mut g = mk.lock().unwrap();
+        // 1st reset (with_io): normal
+        g.on_reset.push_back(Box::new(|c, h| {
+            *h = *c;
+            Ok(())
+        }));
+        // 2nd reset (start_window): concurrent drop 20_000 -> 10_000 right before clear_refs!
+        g.on_reset.push_back(Box::new(|c, h| {
+            *c = 10_000;
+            *h = *c;
+            Ok(())
+        }));
+        // 3rd reset (take_batch_and_reset after batch 0): normal
+        g.on_reset.push_back(Box::new(|c, h| {
+            *h = *c;
+            Ok(())
+        }));
+        // 4th reset (reset_batch after observer): concurrent drop 25_000 -> 15_000 before clear_refs!
+        g.on_reset.push_back(Box::new(|c, h| {
+            *c = 15_000;
+            *h = *c;
+            Ok(())
+        }));
+    }
+    let rss_order = MockKernel::make_shared(&mk);
+    // Verify `with_io` performed read BEFORE reset.
+    assert_eq!(mk.lock().unwrap().ops, vec!["read", "reset"]);
+    mk.lock().unwrap().ops.clear();
+
+    let start_r = rss_order.start_window();
+    assert_eq!(start_r, 20_000);
+    assert_eq!(mk.lock().unwrap().ops, vec!["read", "reset"]);
+
+    // Batch 0 stays flat at 10_000: zero rise occurred after baseline 20_000.
+    let b0_benign = rss_order.take_batch_and_reset();
+    assert!(b0_benign.batch_hwm_backed && b0_benign.window_hwm_backed);
+    assert_eq!(b0_benign.peak_rss_kib, 20_000);
+    assert_eq!(b0_benign.peak_rss_kib.saturating_sub(start_r), 0);
+    assert_eq!(
+        b0_benign.max_rise_rss_lower_bound_kib, 0,
+        "benign pre-reset drop fabricated a phantom causal rise: {b0_benign:?}"
+    );
+    assert_eq!(b0_benign.global_peak_rss_kib, 20_000);
+
+    // During observer bookkeeping between `take_batch_and_reset` and `reset_batch`, a background
+    // thread spikes RSS to 48_000 and then settles at 25_000 before `reset_batch()`.
+    MockKernel::set_rss(&mk, 48_000);
+    MockKernel::set_rss(&mk, 25_000);
+    mk.lock().unwrap().ops.clear();
+    let b1_start = rss_order.reset_batch();
+    assert_eq!(b1_start, 25_000);
+    assert_eq!(
+        mk.lock().unwrap().ops,
+        vec!["read", "reset"],
+        "reset_batch must read & fold observer-gap VmHWM before calling clear_refs"
+    );
+
+    // Batch 1 stays flat at 15_000 (after benign pre-reset drop 25_000 -> 15_000):
+    // - Batch 1 itself sees ZERO phantom rise and is NOT polluted by the 48_000 observer spike.
+    // - Activation `global_peak_rss_kib` PRESERVES the 48_000 spike from the observer gap!
+    let b1_benign = rss_order.take_batch_and_reset();
+    assert!(b1_benign.batch_hwm_backed && b1_benign.window_hwm_backed);
+    assert_eq!(b1_benign.peak_rss_kib, 25_000);
+    assert_eq!(b1_benign.peak_rss_kib.saturating_sub(b1_start), 0);
+    assert_eq!(
+        b1_benign.max_rise_rss_lower_bound_kib, 0,
+        "benign pre-reset drop at reset_batch fabricated a phantom rise: {b1_benign:?}"
+    );
+    assert_eq!(
+        b1_benign.global_peak_rss_kib, 48_000,
+        "observer-bookkeeping spike was dropped from global_peak_rss_kib: {b1_benign:?}"
+    );
+
+    // --- 2. clear_refs failure after batch 0 must NOT import stale VmHWM into batch 1 ---
     let mut reads = VecDeque::from([
-        (10_000u64, 10_000u64),
-        (10_000, 10_000),
-        (8_000, 10_000),
-        (12_000, 50_000),
-        (19_000, 50_000),
-        (20_000, 50_000),
+        (10_000u64, 10_000u64), // with_io()
+        (10_000, 10_000),       // start_window()
+        (8_000, 10_000),        // batch 0 sample()
+        (12_000, 50_000),       // batch 0 take_batch_and_reset() (genuine post-reset spike 50_000)
+        (19_000, 50_000),       // batch 1 sample() (stale kernel VmHWM still 50_000)
+        (20_000, 50_000),       // batch 1 take_batch_and_reset() (must NOT import stale 50_000)
     ]);
     let mut resets: VecDeque<io::Result<()>> = VecDeque::from([
-        Ok(()), // new()
+        Ok(()), // with_io()
         Ok(()), // start_window()
         Err(io::Error::new(io::ErrorKind::PermissionDenied, "clear_refs denied")), // after batch 0
     ]);
@@ -2167,10 +2357,8 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b0.reset_error, None);
     assert_eq!(b0.peak_rss_kib, 50_000);
     assert_eq!(b0.global_peak_rss_kib, 50_000);
-    // Batch 0 saw sampled rise (12_000 - 8_000 = 4_000) and causal HWM rise (50_000 - 10_000 = 40_000).
     assert_eq!(b0.max_rise_rss_lower_bound_kib, 40_000);
 
-    // Batch 1 runs after clear_refs failed: stale VmHWM (50_000) must NOT pollute batch 1!
     rss.sample();
     let b1 = rss.take_batch_and_reset();
     assert!(!b1.batch_hwm_backed, "batch 1 must not claim HWM backing after reset failure");
@@ -2189,16 +2377,17 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     assert_eq!(b1.sampled_min_rss_kib, 12_000);
     assert_eq!(b1.max_rise_rss_lower_bound_kib, 8_000);
 
-    // Also test failure occurring specifically inside `reset_batch()` (after observer bookkeeping).
+    // --- 3. clear_refs failure inside `reset_batch()` still preserves prior observer-gap HWM
+    //        and blocks stale HWM in batch 1 ---
     let mut reads2 = VecDeque::from([
-        (10_000u64, 10_000u64), // new()
+        (10_000u64, 10_000u64), // with_io()
         (10_000, 10_000),       // start_window()
         (11_000, 30_000),       // batch 0 take_batch_and_reset()
-        (11_000, 30_000),       // reset_batch() read after failed clear_refs
-        (12_000, 30_000),       // batch 1 take_batch_and_reset() with stale 30_000 HWM
+        (11_000, 34_000),       // reset_batch() read (observer-gap HWM 34_000) before failed reset
+        (12_000, 34_000),       // batch 1 take_batch_and_reset() with stale 34_000 HWM
     ]);
     let mut resets2: VecDeque<io::Result<()>> = VecDeque::from([
-        Ok(()), // new()
+        Ok(()), // with_io()
         Ok(()), // start_window()
         Ok(()), // batch 0 take_batch_and_reset()
         Err(io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "clear_refs ro")), // reset_batch()
@@ -2222,15 +2411,21 @@ fn shared_rss_handles_clear_refs_reset_failures_and_distinguishes_bounds() {
     );
     assert_eq!(
         second.peak_rss_kib, 12_000,
-        "stale VmHWM 30_000 leaked after reset_batch failure: {second:?}"
+        "stale VmHWM 34_000 leaked into batch 1 after reset_batch failure: {second:?}"
+    );
+    assert_eq!(
+        second.global_peak_rss_kib, 34_000,
+        "valid observer-gap VmHWM 34_000 before failed reset must still be preserved in global peak"
     );
 
-    // Verdict helper: upper bounds prove both pass & fail; lower bounds can only disprove.
+    // --- 4. Verdict & evidence labels: RSS lower bounds disprove on excess, never prove pass ---
     assert_eq!(reserve_verdict_for_bound(100, 100, true), Some(true));
     assert_eq!(reserve_verdict_for_bound(101, 100, true), Some(false));
     assert_eq!(reserve_verdict_for_bound(100, 100, false), None);
     assert_eq!(reserve_verdict_for_bound(-50, 100, false), None);
     assert_eq!(reserve_verdict_for_bound(101, 100, false), Some(false));
+    assert_eq!(rss_evidence_status(100, 100), "within_reserve_unproven");
+    assert_eq!(rss_evidence_status(101, 100), "exceeded_reserve_observed");
 }
 
 #[test]

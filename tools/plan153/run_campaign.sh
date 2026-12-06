@@ -146,90 +146,82 @@ export PLAN153_EDGE_BIN="$EDGE_BIN"
 export PLAN153_EDGE_SHA256="$EDGE_PROD_SHA256"
 export PLAN153_EDGE_FEATURES="default_none_verified_no_testkit"
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
+  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  exit 1
+}
+# Always run the full 9-variant live matrix (never drop the 4 companion variants if caller set it).
+export PLAN153_SKIP_COMPANIONS=0
 # The live-edge harnesses' storage, in this run's scratch: never a directory the caller's
 # environment names, which the harness would write into and then delete.
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
 
-# Runs one libtest test by exact name and verifies that libtest actually ran and passed that exact
-# test (libtest exits 0 on `running 0 tests` when a filter matches nothing) and emitted every
-# required tagged JSON line before results can ever be published.
+# Runs one libtest test by exact name and semantically validates that libtest actually ran and
+# passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,
+# well-formed artifact/schema matrix before proceeding.
 run_exact_test() {
-  local bin=$1 test_name=$2 log_path=$3
-  shift 3
+  local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
-  if ! grep -Fxq "running 1 test" "$log_path"; then
-    echo "ERROR: $test_name did not run exactly 1 test (filter may have matched 0 tests); see $log_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq "^test ${test_name} \.\.\. " "$log_path"; then
-    echo "ERROR: $test_name did not report 'test ${test_name} ... '; see $log_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log_path"; then
-    echo "ERROR: $test_name did not finish with 1 passed / 0 failed / 0 ignored; see $log_path" >&2
-    exit 1
-  fi
-  local tag
-  for tag in "$@"; do
-    if ! grep -Fq "${tag} {" "$log_path"; then
-      echo "ERROR: $test_name did not emit expected '${tag} {' output; see $log_path" >&2
-      exit 1
-    fi
-  done
+  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$log_path" \
+    --repeats "$PLAN153_REPEATS"
 }
 
 verify_json_output() {
-  local json_path=$1 expected_measurement=$2
-  if [[ ! -s "$json_path" ]]; then
-    echo "ERROR: missing or empty JSON output $json_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq "\"measurement\"[[:space:]]*:[[:space:]]*\"${expected_measurement}\"" "$json_path"; then
-    echo "ERROR: $json_path does not contain expected measurement '${expected_measurement}'" >&2
-    exit 1
-  fi
+  local artifact_kind=$1 json_path=$2
+  shift 2
+  python3 "$scripts/verify_campaign.py" artifact "$artifact_kind" "$json_path" "$@"
 }
 
 echo "=== Step 3: Item 4 (IP range deltas, 15 rounds) ==="
 "$BUNDLE_BIN" ip-deltas "$work_dir/feeds/ip" --rounds 15 > "$stage/ip_deltas.json"
-verify_json_output "$stage/ip_deltas.json" ip_range_deltas
+verify_json_output ip_deltas "$stage/ip_deltas.json" --rounds 15
 
 echo "=== Step 4: Item 5 & 6a (Rich rules & overrides.bin, 15 rounds) ==="
 "$BUNDLE_BIN" rich-rules "$work_dir/feeds/adguard_filter.txt" "$PLAN153_PSL" "$work_dir/feeds/old.txt" --rounds 15 > "$stage/rich_and_overrides.json"
-verify_json_output "$stage/rich_and_overrides.json" rich_rules_and_overrides
+verify_json_output rich_and_overrides "$stage/rich_and_overrides.json" --rounds 15
 
 echo "=== Step 5: Item 2 (69-rev HaGeZi compaction & disk writes, production distinct-key carry-forward) ==="
 "$BUNDLE_BIN" compaction-ssd "$scripts/hagezi_nov_history.json" "$work_dir/feeds" "$scratch/ssd_x86" --write-ssd 1 > "$stage/compaction_ssd_x86.json"
-verify_json_output "$stage/compaction_ssd_x86.json" compaction_and_ssd_writes
+verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json"
 rm -rf "$scratch/ssd_x86"
 
 echo "=== Step 6: Item 5b (Rich-rule parse CPU % of activation CPU, 5 repeats) ==="
-run_exact_test "$LIVE_BIN" rich_activation_cpu "$stage/rich_activation_cpu.log" RICH_ACTIVATION_SUMMARY
+run_exact_test "$LIVE_BIN" rich_activation_cpu "$stage/rich_activation_cpu.log" rich_activation_cpu
 
 echo "=== Step 7a: Item 1b & 6b (Exact ObjectPlan, layer verification, per-batch boundary heap/RSS) ==="
-run_exact_test "$HEAP_BIN" verify_layers_batches_and_reserve "$stage/heap_verify.log" HEAP_VERIFY_SUMMARY
+run_exact_test "$HEAP_BIN" verify_layers_batches_and_reserve "$stage/heap_verify.log" heap_verify
 
 echo "=== Step 7b: Item 6c (In-process exact revert publications & unconditional 0 old-object fetches) ==="
-run_exact_test "$HEAP_BIN" verify_revert_publications "$stage/revert_verify.log" REVERT_VERIFY_SUMMARY
+run_exact_test "$HEAP_BIN" verify_revert_publications "$stage/revert_verify.log" revert_verify
 
 echo "=== Step 8: Item 1 (Live update window: paired variants & matched controls x 5 repeats) ==="
-run_exact_test "$LIVE_BIN" live_window "$stage/live_window.log" LIVE_ROW LIVE_SUMMARY
+run_exact_test "$LIVE_BIN" live_window "$stage/live_window.log" live_window
 
 echo "=== Step 9: Item 6 (Overrides, per-batch peaks, tight + 384 MiB revert from store x 5 repeats) ==="
-run_exact_test "$LIVE_BIN" overrides_batches_and_revert "$stage/overrides_revert.log" OVERRIDES_REVERT_SUMMARY
+run_exact_test "$LIVE_BIN" overrides_batches_and_revert "$stage/overrides_revert.log" overrides_revert
 
 echo "=== Step 10: Item 7 (status.activations counts: routine vs injected fault boots) ==="
-run_exact_test "$LIVE_BIN" activations_counts_campaign "$stage/activations_counts.log" ACTIVATIONS_COUNTS_SUMMARY
+run_exact_test "$LIVE_BIN" activations_counts_campaign "$stage/activations_counts.log" activations_counts
 
 # Item 3 is an ARM measurement: on aarch64 the cold probe runs too, on the same pinned keys.
+runner_kind="hosted-x86"
 if [[ $(uname -m) == aarch64 ]]; then
+  runner_kind="hosted-arm64"
   echo "=== Step 11: Item 3 (cold probe, legacy against front-coded pages) ==="
   "$BUNDLE_BIN" arm-cold-probe \
     "$work_dir/feeds/keys_scale1.txt" "$work_dir/feeds/keys_old.txt" "$scratch/probe" \
     --inpage-rounds 15 --cold-rounds 8 > "$stage/arm_cold_probe.json"
-  verify_json_output "$stage/arm_cold_probe.json" arm_cold_probe
+  verify_json_output arm_cold_probe "$stage/arm_cold_probe.json" --inpage-rounds 15 --cold-rounds 8
   rm -rf "$scratch/probe"
 fi
+
+# Final end-to-end semantic check of the entire staged directory before anything is published.
+python3 "$scripts/verify_campaign.py" stage "$stage" \
+  --runner "$runner_kind" \
+  --repeats "$PLAN153_REPEATS" \
+  --rounds 15 \
+  --inpage-rounds 15 \
+  --cold-rounds 8
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.

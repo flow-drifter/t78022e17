@@ -421,10 +421,13 @@ predate these fixes):
   clock via `tools/plan153/proc-cpu` (`clock_getcpuclockid(pid)` + `clock_gettime`) instead of
   sweeping `/proc/<pid>/task/*/sched` at window endpoints. That captures all live threads **and**
   any worker threads born and retired strictly inside the window, works on Linux kernels without
-  `CONFIG_SCHED_DEBUG` (`/proc/<pid>/task/*/sched`), verifies child liveness before end readings,
-  and fails closed on syscall errors or non-monotonic deltas. It still measures whole-process CPU
-  rather than per-thread attribution or contention-adjusted CPU (which remains reported alongside
-  `foreign_cpu_cores` and `steal_cpu_cores`).
+  `CONFIG_SCHED_DEBUG` (`/proc/<pid>/task/*/sched`), rejects PIDs that overflow Linux's signed
+  dynamic CPU clock encoding (`pid > (i32::MAX as u32 >> 3)`, preventing clock/PID aliasing),
+  verifies child liveness **after** the final CPU reads (catching a child that exited into an
+  unreaped zombie on the final boundary), and fails closed on syscall errors or non-monotonic
+  deltas. It still measures whole-process CPU rather than per-thread attribution or
+  contention-adjusted CPU (which remains reported alongside `foreign_cpu_cores` and
+  `steal_cpu_cores`).
 - **`heap_verify` publication count.** `WitnessObserver` now arms against the target object ID
   (holding config fetches while arming) and records only publications that advance `executed.ran`
   for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
@@ -439,12 +442,17 @@ predate these fixes):
   Rust-owned live heap bytes, whole-window high-water mark, and causal per-batch
   `max_{t1 <= t2} (H[t2] - H[t1])` rise on every allocation (out-of-place system `realloc` copies
   remain allocator-internal and are observed via OS RSS). For RSS, `SharedRss` serializes reads
-  under its mutex and checks every `/proc/self/clear_refs` (`5`) reset: when resets succeed at
-  window start and every batch boundary, kernel `VmHWM` provides an upper bound on whole-activation
-  and per-batch from-boundary RSS rise; any reset error permanently degrades the rest of the window
-  to sampled-only without importing stale `VmHWM` and surfaces the error; and per-batch
-  trough-to-peak RSS rise (`from_min`) is reported explicitly as a 500 µs sampled lower bound
-  (which can disprove reserve coverage when already exceeded, never prove it).
+  under its mutex, reads every baseline strictly **before** calling `/proc/self/clear_refs` (`5`)
+  (so a pre-baseline RSS drop cannot manufacture a phantom causal rise), folds intervening `VmHWM`
+  into activation-window `global_peak_rss_kib` before resetting for the next batch (so spikes
+  during observer bookkeeping are not dropped), and checks every `clear_refs` reset (permanently
+  degrading the remainder of the window to sampled-only without importing stale `VmHWM` and
+  recording the error on failure). Because Linux's per-thread lazy `rss_stat` counter batching and
+  500 µs polling can still understate true instantaneous RSS even after a successful reset, all RSS
+  reserve checks (`activation`, per-batch `from_boundary`, and per-batch `from_min`) are explicitly
+  labeled as temporally ordered lower bounds: they disprove coverage (`false` /
+  `exceeded_reserve_observed`) when observed excess already exceeds the reserve, and report `null`
+  (`within_reserve_unproven`, rendered as `-` by `summarise.py`) rather than a false pass otherwise.
 - **`heap_verify` last callback.** `verify_layers_batches_and_reserve` waits until `WitnessObserver`
   has finished the final target commit callback (which freezes the activation's final peaks and
   stops capture) before stopping the RSS sampler and reading peaks; `verify_revert_publications`
@@ -463,13 +471,14 @@ predate these fixes):
   exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
 - **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`).** `run_unifi_arm.sh` is at parity
   with `run_campaign.sh`: verifies and runs all four binaries (adding `plan153_edge_heap` for
-  `heap_verify` and `revert_verify`), runs the companion variants (`PLAN153_SKIP_COMPANIONS=0`),
-  checks for `fincore`, writes the file names `summarise.py` reads into a per-run staging
-  directory, and publishes them atomically with `machine.txt` last. Both runners now verify
-  production `picket-edge` has no `testkit`, `PublicationObserver`, `plan153_peak_alloc`, or
-  `plan153_proc_cpu` symbols, check JSON `"measurement"` outputs, and validate every `--exact`
-  `libtest` invocation (`run_exact_test`) so a zero-test match or missing summary line fails before
-  `machine.txt` is published.
+  `heap_verify` and `revert_verify`), requires `fincore` and `python3`, stages exact `summarise.py`
+  filenames, and publishes them atomically with `machine.txt` last. Both runners unconditionally
+  export `PLAN153_SKIP_COMPANIONS=0` (so an inherited `PLAN153_SKIP_COMPANIONS=1` cannot drop the
+  four companion variants), verify production `picket-edge` has no `testkit`,
+  `PublicationObserver`, `plan153_peak_alloc`, or `plan153_proc_cpu` symbols, and run
+  `tools/plan153/verify_campaign.py` after every step and across the whole staging directory before
+  publishing `machine.txt` (parsing JSON strictly, rejecting `libtest` zero-match/wrong-test
+  outputs, and enforcing complete variant/case/layout/repeat matrices for the active runner).
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those

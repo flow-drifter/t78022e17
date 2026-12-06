@@ -153,13 +153,24 @@ fn process_cpu_window_ms(start_ns: u64, end_ns: u64) -> std::io::Result<f64> {
     cpu_delta_ms(start_ns, end_ns)
 }
 
+/// Checks that the child `picket-edge` is still alive (not exited or zombie). Must be called
+/// **after** taking the final CPU clock reading because Linux `clock_getcpuclockid(pid)` still
+/// succeeds on an unreaped zombie.
+fn check_child_alive(child: &mut tokio::process::Child, context: &str) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(format!(
+            "{context}: child exited during measurement window: {status}"
+        )),
+        Err(e) => Err(format!("{context}: failed to poll child liveness: {e}")),
+    }
+}
+
 /// Fail closed if the child `picket-edge` exited (including becoming an unreaped zombie) during a
 /// measurement window.
 fn assert_child_alive(child: &mut tokio::process::Child, context: &str) {
-    match child.try_wait() {
-        Ok(None) => {}
-        Ok(Some(status)) => panic!("{context}: child exited during measurement window: {status}"),
-        Err(e) => panic!("{context}: failed to poll child liveness: {e}"),
+    if let Err(msg) = check_child_alive(child, context) {
+        panic!("{msg}");
     }
 }
 
@@ -2685,8 +2696,27 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
-    // Zero PID and non-monotonic clock deltas must fail closed.
-    assert!(capture_process_cpu_ns(0).is_err());
+    // Zero PID, non-encodable/aliased PIDs, and non-monotonic clock deltas must fail closed.
+    assert_eq!(
+        capture_process_cpu_ns(0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let max_encodable = i32::MAX as u32 >> 3;
+    for alias in [
+        max_encodable + 1,
+        (1u32 << 29) - 1,
+        std::process::id() + (1u32 << 29),
+    ] {
+        assert_eq!(
+            capture_process_cpu_ns(alias).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput,
+            "expected InvalidInput for aliased/out-of-range pid {alias:#x}"
+        );
+    }
+    assert_eq!(
+        capture_process_cpu_ns(max_encodable).unwrap_err().raw_os_error(),
+        Some(3)
+    );
     assert!(process_cpu_window_ms(500, 499).is_err());
 
     let list_pid_tids = |pid: u32| -> BTreeSet<u32> {
@@ -2753,6 +2783,73 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
     assert!(child.wait().unwrap().success());
 
     // After child exits and is reaped, reading its CPU clock must fail closed (`ESRCH`).
+    assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_boundary_child_exit_is_caught_after_cpu_read() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let mut child_in = child.stdin.take().unwrap();
+    let mut child_out = BufReader::new(child.stdout.take().unwrap());
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = child_out.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "child exited before READY");
+        if line.trim() == "READY" {
+            break;
+        }
+    }
+
+    let c0 = capture_process_cpu_ns(pid).unwrap();
+    check_child_alive(&mut child, "start_boundary").expect("child must be alive at start");
+
+    // Drive the worker and immediately tell the child to exit on the final boundary without
+    // reaping it first, reproducing a child crashing/exiting right before the end CPU read.
+    child_in.write_all(b"GO\nBYE\n").await.unwrap();
+    child_in.flush().await.unwrap();
+    drop(child_in);
+
+    // Wait until the process enters unreaped zombie state (`State: Z`).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_zombie = false;
+    while Instant::now() < deadline {
+        if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+            && status_txt.lines().any(|l| l.starts_with("State:\tZ"))
+        {
+            saw_zombie = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(saw_zombie, "child did not reach unreaped zombie state");
+
+    // Kernel CPU clock still succeeds on the unreaped zombie, so the post-read liveness check is
+    // what catches the final-boundary exit and prevents accepting a dead child's sample.
+    let c1 = capture_process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
+    assert!(c1 >= c0);
+    let err = check_child_alive(&mut child, "final_boundary")
+        .expect_err("post-read liveness check must reject child that exited at final boundary");
+    assert!(
+        err.contains("child exited during measurement window"),
+        "unexpected error: {err}"
+    );
+
+    // `check_child_alive`'s `try_wait()` reaped the zombie, so subsequent CPU reads fail with ESRCH.
     assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
 }
 

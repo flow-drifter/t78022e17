@@ -9,8 +9,10 @@
 # didn't produce.
 #
 # Runs the full campaign (including companion variants and the in-process heap_verify and
-# revert_verify checks), writes the exact file names summarise.py reads into a per-run staging
-# directory, and publishes them atomically into <out_dir> with machine.txt last.
+# revert_verify checks), semantically validates every artifact and the full stage via
+# verify_campaign.py (staged beside this script or in <work_dir>), writes the exact file names
+# summarise.py reads into a per-run staging directory, and publishes them atomically into
+# <out_dir> with machine.txt last.
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
@@ -20,6 +22,16 @@ work_dir=$(cd "${1:?staged work directory}" && pwd)
 exec 9>"$work_dir/.plan153.lock"
 flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
 command -v fincore >/dev/null || { echo "ERROR: util-linux fincore is required on PATH for arm-cold-probe" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "ERROR: python3 is required on PATH to validate campaign artifacts" >&2; exit 1; }
+script_dir=$(cd "$(dirname "$0")" && pwd)
+if [[ -f "$script_dir/verify_campaign.py" ]]; then
+  validator="$script_dir/verify_campaign.py"
+elif [[ -f "$work_dir/verify_campaign.py" ]]; then
+  validator="$work_dir/verify_campaign.py"
+else
+  echo "ERROR: missing verify_campaign.py (stage beside run_unifi_arm.sh or in $work_dir)" >&2
+  exit 1
+fi
 [[ -d "$work_dir/feeds" ]] || { echo "ERROR: missing staged feeds directory $work_dir/feeds" >&2; exit 1; }
 [[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
 [[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
@@ -42,6 +54,10 @@ mkdir "$stage"
 trap 'rm -rf "$scratch"' EXIT
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+[[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
+  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  exit 1
+}
 export PLAN153_SKIP_COMPANIONS=0
 
 # Copies `name` from staging into the run's scratch and checks it against `digest`: the copy is
@@ -105,44 +121,19 @@ nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/nu
   nvme smart-log "/dev/$block_dev" 2>/dev/null || true
 } | tee "$stage/machine.txt"
 
-# Runs one libtest test by exact name and verifies that libtest actually ran and passed that exact
-# test (libtest exits 0 on `running 0 tests` when a filter matches nothing) and emitted every
-# required tagged JSON line before results can ever be published.
+# Runs one libtest test by exact name and semantically validates that libtest actually ran and
+# passed that exact test (rejecting libtest's exit-0 `running 0 tests`) and produced its complete,
+# well-formed artifact/schema matrix before proceeding.
 run_exact_test() {
-  local bin=$1 test_name=$2 log_path=$3
-  shift 3
+  local bin=$1 test_name=$2 log_path=$3 artifact_kind=$4
   "$bin" "$test_name" --exact --nocapture --test-threads=1 | tee "$log_path"
-  if ! grep -Fxq "running 1 test" "$log_path"; then
-    echo "ERROR: $test_name did not run exactly 1 test (filter may have matched 0 tests); see $log_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq "^test ${test_name} \.\.\. " "$log_path"; then
-    echo "ERROR: $test_name did not report 'test ${test_name} ... '; see $log_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log_path"; then
-    echo "ERROR: $test_name did not finish with 1 passed / 0 failed / 0 ignored; see $log_path" >&2
-    exit 1
-  fi
-  local tag
-  for tag in "$@"; do
-    if ! grep -Fq "${tag} {" "$log_path"; then
-      echo "ERROR: $test_name did not emit expected '${tag} {' output; see $log_path" >&2
-      exit 1
-    fi
-  done
+  python3 "$validator" artifact "$artifact_kind" "$log_path" --repeats "$PLAN153_REPEATS"
 }
 
 verify_json_output() {
-  local json_path=$1 expected_measurement=$2
-  if [[ ! -s "$json_path" ]]; then
-    echo "ERROR: missing or empty JSON output $json_path" >&2
-    exit 1
-  fi
-  if ! grep -Eq "\"measurement\"[[:space:]]*:[[:space:]]*\"${expected_measurement}\"" "$json_path"; then
-    echo "ERROR: $json_path does not contain expected measurement '${expected_measurement}'" >&2
-    exit 1
-  fi
+  local artifact_kind=$1 json_path=$2
+  shift 2
+  python3 "$validator" artifact "$artifact_kind" "$json_path" "$@"
 }
 
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
@@ -152,7 +143,7 @@ echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
   "$scratch/probe_ssd" \
   --inpage-rounds 15 --cold-rounds 8 \
   > "$stage/arm_cold_probe.json"
-verify_json_output "$stage/arm_cold_probe.json" arm_cold_probe
+verify_json_output arm_cold_probe "$stage/arm_cold_probe.json" --inpage-rounds 15 --cold-rounds 8
 rm -rf "$scratch/probe_ssd"
 
 echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
@@ -163,39 +154,47 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
   --block-dev "$block_dev" \
   --write-ssd 1 \
   > "$stage/compaction_ssd_x86.json"
-verify_json_output "$stage/compaction_ssd_x86.json" compaction_and_ssd_writes
+verify_json_output compaction_ssd "$stage/compaction_ssd_x86.json"
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
 "$scratch/plan153_bundle_measure" ip-deltas \
   "$work_dir/feeds/ip" --rounds 15 \
   > "$stage/ip_deltas.json"
-verify_json_output "$stage/ip_deltas.json" ip_range_deltas
+verify_json_output ip_deltas "$stage/ip_deltas.json" --rounds 15
 "$scratch/plan153_bundle_measure" rich-rules \
   "$work_dir/feeds/adguard_filter.txt" \
   "$PLAN153_PSL" \
   "$work_dir/feeds/old.txt" \
   --rounds 15 \
   > "$stage/rich_and_overrides.json"
-verify_json_output "$stage/rich_and_overrides.json" rich_rules_and_overrides
+verify_json_output rich_and_overrides "$stage/rich_and_overrides.json" --rounds 15
 
 echo "=== [ARM] Step 4: Item 5b ARM rich activation CPU ==="
-run_exact_test "$scratch/plan153_edge_live" rich_activation_cpu "$stage/rich_activation_cpu.log" RICH_ACTIVATION_SUMMARY
+run_exact_test "$scratch/plan153_edge_live" rich_activation_cpu "$stage/rich_activation_cpu.log" rich_activation_cpu
 
 echo "=== [ARM] Step 5a: Item 1b & 6b In-process exact ObjectPlan, layer & per-batch peaks ==="
-run_exact_test "$scratch/plan153_edge_heap" verify_layers_batches_and_reserve "$stage/heap_verify.log" HEAP_VERIFY_SUMMARY
+run_exact_test "$scratch/plan153_edge_heap" verify_layers_batches_and_reserve "$stage/heap_verify.log" heap_verify
 
 echo "=== [ARM] Step 5b: Item 6c In-process exact revert publications & 0 old-object fetches ==="
-run_exact_test "$scratch/plan153_edge_heap" verify_revert_publications "$stage/revert_verify.log" REVERT_VERIFY_SUMMARY
+run_exact_test "$scratch/plan153_edge_heap" verify_revert_publications "$stage/revert_verify.log" revert_verify
 
 echo "=== [ARM] Step 6: Item 1 ARM/NVMe live update window (including companion variants) ==="
-run_exact_test "$scratch/plan153_edge_live" live_window "$stage/live_window.log" LIVE_ROW LIVE_SUMMARY
+run_exact_test "$scratch/plan153_edge_live" live_window "$stage/live_window.log" live_window
 
 echo "=== [ARM] Step 7: Item 6 ARM/NVMe overrides, batches, and revert time ==="
-run_exact_test "$scratch/plan153_edge_live" overrides_batches_and_revert "$stage/overrides_revert.log" OVERRIDES_REVERT_SUMMARY
+run_exact_test "$scratch/plan153_edge_live" overrides_batches_and_revert "$stage/overrides_revert.log" overrides_revert
 
 echo "=== [ARM] Step 8: Item 7 ARM/NVMe status.activations counts ==="
-run_exact_test "$scratch/plan153_edge_live" activations_counts_campaign "$stage/activations_counts.log" ACTIVATIONS_COUNTS_SUMMARY
+run_exact_test "$scratch/plan153_edge_live" activations_counts_campaign "$stage/activations_counts.log" activations_counts
+
+# Final end-to-end semantic check of the entire staged directory before anything is published.
+python3 "$validator" stage "$stage" \
+  --runner unifi-arm64 \
+  --repeats "$PLAN153_REPEATS" \
+  --rounds 15 \
+  --inpage-rounds 15 \
+  --cold-rounds 8
 
 # Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
 # whose files are still being written or that stopped part way.

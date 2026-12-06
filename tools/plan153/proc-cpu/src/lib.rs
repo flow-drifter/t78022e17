@@ -87,8 +87,12 @@ pub fn self_cpu_ns() -> io::Result<u64> {
 }
 
 /// Returns total CPU time in nanoseconds consumed by process `pid` across all live and retired
-/// threads. Fails closed if `pid == 0`, cannot be encoded in a Linux CPU clock ID, does not exist (`ESRCH`), or is not
-/// readable (`EPERM`).
+/// threads. Fails closed if `pid == 0`, cannot be encoded in a Linux CPU clock ID (`pid >
+/// (i32::MAX as u32 >> 3)`), does not exist (`ESRCH`), or is not readable (`EPERM`).
+///
+/// Note: on Linux, `clock_getcpuclockid(pid)` still succeeds for an unreaped zombie child; callers
+/// measuring a child process must verify child liveness (e.g. `try_wait()` returning `Ok(None)`)
+/// **after** taking the final CPU reading.
 pub fn process_cpu_ns(pid: u32) -> io::Result<u64> {
     if pid == 0 {
         return Err(io::Error::new(
@@ -150,11 +154,36 @@ mod tests {
         let err = process_cpu_ns(0).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        let alias = std::process::id() + (1 << 29);
+        // Every PID above `(i32::MAX as u32 >> 3)` (0x0FFF_FFFF) overflows the 28-bit positive
+        // dynamic CPU clock PID field and would either become a non-negative fixed clock ID
+        // (such as `(1 << 29) - 1` aliasing `CLOCK_PROCESS_CPUTIME_ID`) or alias a lower PID
+        // (`self_pid + (1 << 29)`).
+        let max_encodable = i32::MAX as u32 >> 3;
+        for invalid in [
+            max_encodable + 1,
+            (1u32 << 29) - 1,
+            std::process::id() + (1u32 << 29),
+            u32::MAX,
+        ] {
+            assert_eq!(
+                process_cpu_ns(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for non-encodable pid {invalid:#x}"
+            );
+        }
+
+        // The exact maximum encodable PID passes validation and reaches the kernel (`ESRCH`).
         assert_eq!(
-            process_cpu_ns(alias).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+            process_cpu_ns(max_encodable).unwrap_err().raw_os_error(),
+            Some(3),
+            "expected ESRCH from kernel for max encodable pid {max_encodable:#x}"
         );
+
+        // `process_cpu_ns(self_pid)` agrees monotonically with `self_cpu_ns()`.
+        let s0 = self_cpu_ns().unwrap();
+        let p1 = process_cpu_ns(std::process::id()).unwrap();
+        let s2 = self_cpu_ns().unwrap();
+        assert!(s0 <= p1 && p1 <= s2, "expected s0 <= p1 <= s2: {s0}, {p1}, {s2}");
 
         let err = cpu_delta_ms(100, 99).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -253,8 +282,26 @@ mod tests {
         writeln!(child_in, "BYE").unwrap();
         child_in.flush().unwrap();
         drop(child_in);
-        let status = child.wait().unwrap();
-        assert!(status.success(), "child helper failed: {status}");
+
+        // Wait until the child has exited into unreaped zombie state (`State: Z`) to verify the
+        // exact final-boundary contract: Linux's `clock_getcpuclockid(pid)` still succeeds on an
+        // unreaped zombie, so callers MUST check `try_wait()` after the final CPU read.
+        let z_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < z_deadline {
+            if let Ok(status_txt) = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                && status_txt.lines().any(|l| l.starts_with("State:\tZ"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let zombie_cpu = process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
+        assert!(zombie_cpu >= cpu1);
+        let exited = child
+            .try_wait()
+            .unwrap()
+            .expect("try_wait after final CPU read must observe exited child");
+        assert!(exited.success(), "child helper failed: {exited}");
 
         // After exit + reap, `process_cpu_ns` must fail closed (`ESRCH`).
         let err = process_cpu_ns(pid).unwrap_err();
