@@ -93,6 +93,10 @@ pub struct RunArgs {
     /// Keeps each run's data directories and logs.
     #[arg(long)]
     pub keep_work: bool,
+    /// Optional fixed post-drain idle window (seconds) to sample core's settled RSS and capture
+    /// `/proc/<pid>/smaps` before stopping processes (0 disables the settled window).
+    #[arg(long, default_value_t = 0.0)]
+    pub settle_s: f64,
 }
 
 /// A profile's parameters (all recorded with the results).
@@ -390,6 +394,45 @@ pub struct TlsResult {
     pub doh: TlsTransport,
 }
 
+/// Core's settled resident memory over a fixed post-drain window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SettledMemory {
+    pub condition: String,
+    pub drain_quiet_met: bool,
+    pub drain_heartbeat_seen: bool,
+    pub drain_deadline_hit: bool,
+    pub restarted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_core_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pid: Option<u32>,
+    pub pid: u32,
+    pub pids_seen: usize,
+    pub pid_matches_expected: bool,
+    pub sample_interval_ms: u64,
+    pub target_duration_s: f64,
+    pub duration_s: f64,
+    pub samples: usize,
+    pub hwm_start_mib: f64,
+    pub hwm_end_mib: f64,
+    pub rss_median_mib: f64,
+    pub rss_min_mib: f64,
+    pub rss_max_mib: f64,
+    pub rss_start_mib: f64,
+    pub rss_end_mib: f64,
+    pub rss_anon_median_mib: f64,
+    pub rss_anon_min_mib: f64,
+    pub rss_anon_max_mib: f64,
+    pub rss_anon_end_mib: f64,
+    pub rss_file_median_mib: f64,
+    pub rss_file_min_mib: f64,
+    pub rss_file_max_mib: f64,
+    pub rss_file_end_mib: f64,
+    pub rss_shmem_median_mib: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smaps: Option<procstat::SmapsSummary>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunResult {
     pub repeat: usize,
@@ -401,6 +444,8 @@ pub struct RunResult {
     #[serde(default)]
     pub tls: Option<TlsResult>,
     pub drain: Drain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_core: Option<SettledMemory>,
     pub core_data_bytes: u64,
     pub core_data: BTreeMap<String, u64>,
     pub edge_data_bytes: u64,
@@ -1566,6 +1611,7 @@ async fn run_once(
     }
 
     let mut inst = setup(args, p, work, &sampler).await?;
+    let initial_core_pid = inst.core.as_ref().and_then(Child::id);
     let mut probers = Vec::new();
     for e in &inst.edges {
         probers.push(Prober::new(e.dns).await?);
@@ -1763,11 +1809,15 @@ async fn run_once(
     let mut heartbeat = false;
     let mut last = log_records(&inst.api).await;
     let mut last_change = Instant::now();
-    loop {
+    let (drain_quiet_met, drain_deadline_hit) = loop {
         let quiet = last_change.elapsed().as_secs_f64() >= p.drain_quiet_s;
         let waited = t.elapsed().as_secs_f64();
-        if waited >= p.drain_max_s || (quiet && (heartbeat || waited >= HEARTBEAT_WAIT_S)) {
-            break;
+        let settled_ok = quiet && (heartbeat || waited >= HEARTBEAT_WAIT_S);
+        if settled_ok {
+            break (true, false);
+        }
+        if waited >= p.drain_max_s {
+            break (quiet, true);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
         let now = log_records(&inst.api).await;
@@ -1778,6 +1828,12 @@ async fn run_once(
         if !heartbeat {
             heartbeat = edge_queries(inst.api.clone()).await != q_at_end;
         }
+    };
+    if drain_deadline_hit {
+        r.errors.push(format!(
+            "drain: hit drain_max_s ({} s) before settling (quiet_met={drain_quiet_met}, heartbeat_seen={heartbeat})",
+            p.drain_max_s
+        ));
     }
     if !heartbeat {
         r.errors.push(format!(
@@ -1791,6 +1847,39 @@ async fn run_once(
         answered,
     };
     marks.push(("drain".into(), from, sampler.now_ms(), None));
+
+    let mut settle_window: Option<(u64, u64, SettleSpec, Option<procstat::SmapsSummary>)> = None;
+    if args.settle_s > 0.0 {
+        let settle_from = sampler.now_ms();
+        tokio::time::sleep(Duration::from_secs_f64(args.settle_s)).await;
+        let expected_pid = inst.core.as_ref().and_then(Child::id);
+        let smaps = expected_pid.and_then(|pid| procstat::read_smaps(pid, &inst.core_bin, &inst.work));
+        let settle_to = sampler.now_ms();
+        marks.push(("settle".into(), settle_from, settle_to, None));
+        let condition = format_drain_condition(
+            drain_quiet_met,
+            heartbeat,
+            drain_deadline_hit,
+            p.drain_quiet_s,
+            p.drain_max_s,
+        );
+        settle_window = Some((
+            settle_from,
+            settle_to,
+            SettleSpec {
+                condition,
+                drain_quiet_met,
+                drain_heartbeat_seen: heartbeat,
+                drain_deadline_hit,
+                restarted: p.restart,
+                initial_core_pid,
+                expected_pid,
+                sample_interval_ms: 250,
+                target_duration_s: args.settle_s,
+            },
+            smaps,
+        ));
+    }
 
     r.core_metrics = inst
         .api
@@ -1820,6 +1909,9 @@ async fn run_once(
         (r.edge_data_bytes, r.edge_data) = procstat::dir_sizes(&e.dir);
     }
     let samples = sampler.snapshot();
+    if let Some((settle_from, settle_to, spec, smaps)) = settle_window {
+        r.settled_core = summarize_settled(&samples, settle_from, settle_to, spec, smaps);
+    }
     // The processes' high-water marks at the end of the run.
     let end = sampler.now_ms();
     marks.push(("run".into(), 0, end, None));
@@ -1903,6 +1995,105 @@ fn add(m: &mut RunMetrics, k: &str, v: f64, b: Better, unit: &str) {
     if v.is_finite() {
         m.insert(k.to_string(), (v, b, unit.to_string()));
     }
+}
+
+struct SettleSpec {
+    condition: String,
+    drain_quiet_met: bool,
+    drain_heartbeat_seen: bool,
+    drain_deadline_hit: bool,
+    restarted: bool,
+    initial_core_pid: Option<u32>,
+    expected_pid: Option<u32>,
+    sample_interval_ms: u64,
+    target_duration_s: f64,
+}
+
+fn format_drain_condition(
+    quiet_met: bool,
+    heartbeat_seen: bool,
+    deadline_hit: bool,
+    drain_quiet_s: f64,
+    drain_max_s: f64,
+) -> String {
+    if deadline_hit {
+        format!(
+            "drain deadline reached after {drain_max_s}s (quiet_met={quiet_met}, heartbeat_seen={heartbeat_seen})"
+        )
+    } else if heartbeat_seen {
+        format!("drained (quiet >= {drain_quiet_s}s and post-load edge heartbeat received)")
+    } else {
+        format!("drained (quiet >= {drain_quiet_s}s; heartbeat wait expired after {HEARTBEAT_WAIT_S}s)")
+    }
+}
+
+fn summarize_settled(
+    samples: &[procstat::Sample],
+    from_ms: u64,
+    to_ms: u64,
+    spec: SettleSpec,
+    smaps: Option<procstat::SmapsSummary>,
+) -> Option<SettledMemory> {
+    let core: Vec<(u64, procstat::ProcSample)> = samples
+        .iter()
+        .filter(|s| s.t_ms >= from_ms && s.t_ms <= to_ms)
+        .filter_map(|s| s.procs.get("core").map(|p| (s.t_ms, *p)))
+        .collect();
+    let (first_t, first) = *core.first()?;
+    let (last_t, last) = *core.last()?;
+    let mut pids: Vec<u32> = core.iter().map(|(_, p)| p.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let single_expected_pid = pids.len() == 1 && spec.expected_pid == Some(last.pid);
+    let pid_matches_expected = if spec.restarted {
+        single_expected_pid && spec.initial_core_pid != Some(last.pid)
+    } else {
+        single_expected_pid && spec.initial_core_pid == Some(last.pid)
+    };
+    let mib = |k: u64| to_f64(k) / 1024.0;
+    let stats = |f: fn(&procstat::ProcSample) -> u64| -> (f64, f64, f64) {
+        let vals: Vec<f64> = core.iter().map(|(_, p)| mib(f(p))).collect();
+        let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (med(vals), lo, hi)
+    };
+    let (rss_med, rss_min, rss_max) = stats(|p| p.rss_kib);
+    let (anon_med, anon_min, anon_max) = stats(|p| p.rss_anon_kib);
+    let (file_med, file_min, file_max) = stats(|p| p.rss_file_kib);
+    let (shmem_med, _, _) = stats(|p| p.rss_shmem_kib);
+    Some(SettledMemory {
+        condition: spec.condition,
+        drain_quiet_met: spec.drain_quiet_met,
+        drain_heartbeat_seen: spec.drain_heartbeat_seen,
+        drain_deadline_hit: spec.drain_deadline_hit,
+        restarted: spec.restarted,
+        initial_core_pid: spec.initial_core_pid,
+        expected_pid: spec.expected_pid,
+        pid: last.pid,
+        pids_seen: pids.len(),
+        pid_matches_expected,
+        sample_interval_ms: spec.sample_interval_ms,
+        target_duration_s: spec.target_duration_s,
+        duration_s: ms_to_s(last_t.saturating_sub(first_t)),
+        samples: core.len(),
+        hwm_start_mib: mib(first.hwm_kib),
+        hwm_end_mib: mib(last.hwm_kib),
+        rss_median_mib: rss_med,
+        rss_min_mib: rss_min,
+        rss_max_mib: rss_max,
+        rss_start_mib: mib(first.rss_kib),
+        rss_end_mib: mib(last.rss_kib),
+        rss_anon_median_mib: anon_med,
+        rss_anon_min_mib: anon_min,
+        rss_anon_max_mib: anon_max,
+        rss_anon_end_mib: mib(last.rss_anon_kib),
+        rss_file_median_mib: file_med,
+        rss_file_min_mib: file_min,
+        rss_file_max_mib: file_max,
+        rss_file_end_mib: mib(last.rss_file_kib),
+        rss_shmem_median_mib: shmem_med,
+        smaps,
+    })
 }
 
 fn med(mut v: Vec<f64>) -> f64 {
@@ -2008,7 +2199,9 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
             "queries",
         );
     }
-    for name in ["import", "steady", "tls", "churn", "restart", "saturate", "drain"] {
+    for name in [
+        "import", "steady", "tls", "churn", "restart", "saturate", "drain", "settle",
+    ] {
         let Some(p) = ph(name) else { continue };
         // Core and every edge (`edge`, `edge-2`, …).
         for (proc, w) in p
@@ -2099,6 +2292,26 @@ pub fn metrics(r: &RunResult) -> RunMetrics {
                 "connections",
             );
         }
+    }
+    if let Some(s) = &r.settled_core {
+        add(&mut m, "settle.core.rss_median", s.rss_median_mib, Lower, "MiB");
+        add(&mut m, "settle.core.rss_min", s.rss_min_mib, Info, "MiB");
+        add(&mut m, "settle.core.rss_max", s.rss_max_mib, Info, "MiB");
+        add(
+            &mut m,
+            "settle.core.rss_anon_median",
+            s.rss_anon_median_mib,
+            Lower,
+            "MiB",
+        );
+        add(
+            &mut m,
+            "settle.core.rss_file_median",
+            s.rss_file_median_mib,
+            Lower,
+            "MiB",
+        );
+        add(&mut m, "settle.core.hwm", s.hwm_end_mib, Lower, "MiB");
     }
     if let Some(p) = ph("run") {
         for (proc, w) in p
@@ -2880,5 +3093,103 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expected failed restart_phase to return promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn settled_memory_summarizes_window_and_verifies_pid_and_drain_condition() {
+        let mk = |t_ms: u64, pid: u32, rss: u64, anon: u64, file: u64, hwm: u64| procstat::Sample {
+            t_ms,
+            procs: BTreeMap::from([(
+                "core".to_string(),
+                procstat::ProcSample {
+                    pid,
+                    rss_kib: rss * 1024,
+                    rss_anon_kib: anon * 1024,
+                    rss_file_kib: file * 1024,
+                    hwm_kib: hwm * 1024,
+                    ..procstat::ProcSample::default()
+                },
+            )]),
+            busy_ticks: 0,
+            total_ticks: 0,
+            load1: 0.0,
+        };
+        let samples = vec![
+            mk(500, 10, 120, 80, 40, 120),
+            mk(1000, 42, 88, 50, 38, 90),
+            mk(1250, 42, 86, 48, 38, 90),
+            mk(1500, 42, 87, 49, 38, 91),
+            mk(2000, 42, 99, 60, 39, 99),
+        ];
+        let cond = format_drain_condition(true, true, false, 5.0, 180.0);
+        assert!(
+            cond.contains("quiet >= 5s") && cond.contains("heartbeat received"),
+            "{cond}"
+        );
+        let settled = summarize_settled(
+            &samples,
+            1000,
+            1500,
+            SettleSpec {
+                condition: cond,
+                drain_quiet_met: true,
+                drain_heartbeat_seen: true,
+                drain_deadline_hit: false,
+                restarted: true,
+                initial_core_pid: Some(10),
+                expected_pid: Some(42),
+                sample_interval_ms: 250,
+                target_duration_s: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(settled.samples, 3);
+        assert_eq!(settled.pid, 42);
+        assert_eq!(settled.pids_seen, 1);
+        assert!(settled.pid_matches_expected);
+        assert!(!settled.drain_deadline_hit);
+        assert!((settled.duration_s - 0.5).abs() < 1e-9);
+        assert!((settled.rss_median_mib - 87.0).abs() < 1e-9);
+        assert!((settled.rss_min_mib - 86.0).abs() < 1e-9);
+        assert!((settled.rss_max_mib - 88.0).abs() < 1e-9);
+        assert!((settled.rss_anon_median_mib - 49.0).abs() < 1e-9);
+        assert!((settled.rss_file_median_mib - 38.0).abs() < 1e-9);
+        assert!((settled.hwm_start_mib - 90.0).abs() < 1e-9);
+        assert!((settled.hwm_end_mib - 91.0).abs() < 1e-9);
+
+        // Deadline hit must never falsely claim quiet >= threshold when quiet_met is false.
+        let deadline_cond = format_drain_condition(false, true, true, 5.0, 180.0);
+        assert!(deadline_cond.contains("deadline reached") && deadline_cond.contains("quiet_met=false"));
+
+        // Unrestarted PID (same as initial_core_pid when restarted=true) must fail PID verification.
+        let bad_pid = summarize_settled(
+            &samples,
+            1000,
+            1500,
+            SettleSpec {
+                condition: deadline_cond,
+                drain_quiet_met: false,
+                drain_heartbeat_seen: true,
+                drain_deadline_hit: true,
+                restarted: true,
+                initial_core_pid: Some(42),
+                expected_pid: Some(42),
+                sample_interval_ms: 250,
+                target_duration_s: 0.5,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!bad_pid.pid_matches_expected);
+        assert!(bad_pid.drain_deadline_hit);
+        assert!(!bad_pid.drain_quiet_met);
+
+        let mut run = RunResult::default();
+        assert!(!metrics(&run).contains_key("settle.core.rss_median"));
+        run.settled_core = Some(settled);
+        let m = metrics(&run);
+        assert!((m["settle.core.rss_median"].0 - 87.0).abs() < 1e-9);
+        assert!((m["settle.core.hwm"].0 - 91.0).abs() < 1e-9);
     }
 }

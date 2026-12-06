@@ -14,6 +14,7 @@
 #   --scratch DIR   where sources, targets and binaries go (default: a new temp directory,
 #                   deleted at the end unless --keep)
 #   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
+#   --settle-s S    fixed post-drain settled window in seconds (default 0: disabled)
 #   --keep          keep the scratch directory
 #
 # Each build gets its own exported tree (git archive) and its own target directory, removed as
@@ -27,6 +28,7 @@ repeat=3
 out=""
 scratch=""
 bins=""
+settle_s=""
 keep=0
 commits=()
 while [[ $# -gt 0 ]]; do
@@ -36,6 +38,7 @@ while [[ $# -gt 0 ]]; do
     --out) out="$2"; shift 2 ;;
     --scratch) scratch="$2"; shift 2 ;;
     --bins) bins="$2"; shift 2 ;;
+    --settle-s) settle_s="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
@@ -95,6 +98,10 @@ for ((i = 1; i <= repeat; i++)); do
     short=${labels[$idx]}
     sha=$(git -C "$repo" rev-parse --verify "${commits[$idx]}^{commit}")
     echo "== run $i/$repeat: $short (load average $(cut -d' ' -f1-3 /proc/loadavg))"
+    settle_args=()
+    if [[ -n "$settle_s" ]]; then
+      settle_args=(--settle-s "$settle_s")
+    fi
     "$harness" run \
       --core-bin "$scratch/bins/$short/picket-core" \
       --edge-bin "$scratch/bins/$short/picket-edge" \
@@ -102,7 +109,8 @@ for ((i = 1; i <= repeat; i++)); do
       --build "cargo build --release --locked; $rustc_v; RUSTFLAGS=${RUSTFLAGS:-}" \
       --harness-rev "$harness_rev" \
       --profile "$profile" --repeat 1 --repeat-start "$i" \
-      --work-dir "$scratch/work"
+      --work-dir "$scratch/work" \
+      "${settle_args[@]}"
   done
 done
 

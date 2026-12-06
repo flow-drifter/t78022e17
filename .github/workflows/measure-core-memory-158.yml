@@ -1,0 +1,110 @@
+name: measure-core-memory-158
+
+# Temporary hosted measurement workflow for issue #158 (remove before merging final results to main).
+# Runs on a dedicated GitHub-hosted ubuntu-latest runner, isolated from shared host workloads and
+# distinct from #118 and #119. Always resolves and builds actual origin/main (and the base commit)
+# as immutable SHAs while executing the measurement harness from this branch.
+on:
+  workflow_dispatch:
+    inputs:
+      base_commit:
+        description: "Earlier in-repo commit for same-machine ABBA comparison"
+        required: false
+        default: "e56249f"
+        type: string
+      target_commit:
+        description: "Target ref/SHA to measure (default origin/main)"
+        required: false
+        default: "origin/main"
+        type: string
+      standard_repeats:
+        description: "ABBA repeats per build for standard profile"
+        required: false
+        default: "5"
+        type: string
+      fanout_repeats:
+        description: "ABBA repeats per build for fanout profile"
+        required: false
+        default: "3"
+        type: string
+      settle_s:
+        description: "Fixed post-drain settled window in seconds"
+        required: false
+        default: "30"
+        type: string
+      run_heaptrack:
+        description: "Run an isolated heaptrack allocation profile on target restarted core (1 or 0)"
+        required: false
+        default: "1"
+        type: string
+  push:
+    branches:
+      - bench/core-post-restart-rss-158
+
+permissions:
+  contents: read
+
+jobs:
+  measure-core-memory:
+    name: Core post-restart HWM & settled RSS (#158, x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_BUILD_JOBS: '4'
+      RUST_BACKTRACE: '1'
+      BASE_COMMIT: ${{ github.event.inputs.base_commit || 'e56249f' }}
+      TARGET_COMMIT: ${{ github.event.inputs.target_commit || 'origin/main' }}
+      STANDARD_REPEATS: ${{ github.event.inputs.standard_repeats || '5' }}
+      FANOUT_REPEATS: ${{ github.event.inputs.fanout_repeats || '3' }}
+      SETTLE_S: ${{ github.event.inputs.settle_s || '30' }}
+      RUN_HEAPTRACK: ${{ github.event.inputs.run_heaptrack || '1' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Refresh origin/main and pin immutable SHAs
+        run: |
+          git fetch --no-tags origin main
+          echo "base_sha=$(git rev-parse --verify "${BASE_COMMIT}^{commit}")"
+          echo "target_sha=$(git rev-parse --verify "${TARGET_COMMIT}^{commit}")"
+          echo "harness_sha=$(git rev-parse --verify HEAD^{commit})"
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Install heaptrack and binutils for attribution
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils heaptrack
+
+      - name: Cargo downloads cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: true
+          save-if: false
+
+      - name: Run #158 post-restart HWM, settled RSS, smaps and heaptrack campaign
+        run: |
+          out_dir=$(mktemp -d /tmp/core-mem-158-out.XXXXXX)
+          echo "OUT_DIR=$out_dir" >> "$GITHUB_ENV"
+          tools/workload/measure-core-memory-158.sh "$out_dir"
+
+      - name: Upload whitelisted, privacy-validated measurement artifacts
+        if: always() && env.OUT_DIR != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-memory-158-results
+          path: ${{ env.OUT_DIR }}/publish/
+          if-no-files-found: warn
+          retention-days: 14

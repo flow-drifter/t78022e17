@@ -28,6 +28,7 @@ pub struct ProcSample {
     pub hwm_kib: u64,
     pub rss_anon_kib: u64,
     pub rss_file_kib: u64,
+    pub rss_shmem_kib: u64,
     pub threads: u64,
     /// Bytes the process caused to be read from / written to storage (`/proc/<pid>/io`).
     pub read_bytes: u64,
@@ -71,6 +72,7 @@ pub fn read_proc(pid: u32) -> Option<ProcSample> {
                 "VmHWM:" => s.hwm_kib = v,
                 "RssAnon:" => s.rss_anon_kib = v,
                 "RssFile:" => s.rss_file_kib = v,
+                "RssShmem:" => s.rss_shmem_kib = v,
                 "Threads:" => s.threads = v,
                 _ => {}
             }
@@ -458,6 +460,263 @@ pub fn machine() -> Machine {
     }
 }
 
+/// Aggregated KiB totals across one or more `/proc/<pid>/smaps` mappings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SmapsTotals {
+    pub mappings: usize,
+    pub size_kib: u64,
+    pub rss_kib: u64,
+    pub pss_kib: u64,
+    pub private_clean_kib: u64,
+    pub private_dirty_kib: u64,
+    pub shared_clean_kib: u64,
+    pub shared_dirty_kib: u64,
+    pub anonymous_kib: u64,
+    pub swap_kib: u64,
+}
+
+impl SmapsTotals {
+    fn add_assign(&mut self, other: &Self) {
+        self.mappings += other.mappings;
+        self.size_kib += other.size_kib;
+        self.rss_kib += other.rss_kib;
+        self.pss_kib += other.pss_kib;
+        self.private_clean_kib += other.private_clean_kib;
+        self.private_dirty_kib += other.private_dirty_kib;
+        self.shared_clean_kib += other.shared_clean_kib;
+        self.shared_dirty_kib += other.shared_dirty_kib;
+        self.anonymous_kib += other.anonymous_kib;
+        self.swap_kib += other.swap_kib;
+    }
+}
+
+/// One sanitized `/proc/<pid>/smaps` mapping entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SmapsMapping {
+    pub category: String,
+    pub perms: String,
+    pub name: String,
+    pub size_kib: u64,
+    pub rss_kib: u64,
+    pub pss_kib: u64,
+    pub private_dirty_kib: u64,
+    pub anonymous_kib: u64,
+}
+
+/// Per-category and top-mapping breakdown parsed from `/proc/<pid>/smaps`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SmapsSummary {
+    pub total: SmapsTotals,
+    pub categories: BTreeMap<String, SmapsTotals>,
+    pub top_mappings: Vec<SmapsMapping>,
+}
+
+fn parse_smaps_header(line: &str) -> Option<(&str, &str)> {
+    let mut rest = line.trim_start();
+    let mut fields = [""; 5];
+    for slot in &mut fields {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        *slot = &rest[..end];
+        rest = rest[end..].trim_start();
+    }
+    let [range, perms, _, _, _] = fields;
+    if range.ends_with(':') || !range.contains('-') || perms.len() != 4 {
+        return None;
+    }
+    Some((perms, rest.trim_end()))
+}
+
+fn classify_smaps(perms: &str, path: &str, core_bin: &str, core_bin_name: &str) -> &'static str {
+    let clean = path.strip_suffix(" (deleted)").unwrap_or(path);
+    let bytes = perms.as_bytes();
+    let is_read = bytes.first() == Some(&b'r');
+    let is_write = bytes.get(1) == Some(&b'w');
+    let is_exec = bytes.get(2) == Some(&b'x');
+
+    if clean == "[heap]" {
+        return "heap";
+    }
+    if clean == "[stack]" || clean.starts_with("[stack:") {
+        return "stack";
+    }
+    if clean.starts_with('[') {
+        return "other";
+    }
+    if clean.is_empty() || clean.starts_with("anon_inode:") {
+        return if is_write { "anon_rw" } else { "other" };
+    }
+    let is_core_bin = (!core_bin.is_empty() && clean == core_bin)
+        || (!core_bin_name.is_empty()
+            && std::path::Path::new(clean).file_name().and_then(|n| n.to_str()) == Some(core_bin_name));
+    if is_core_bin {
+        return if is_exec {
+            "binary_text"
+        } else if is_write {
+            "binary_data"
+        } else if is_read {
+            "binary_rodata"
+        } else {
+            "other"
+        };
+    }
+    if clean.contains(".so")
+        && (clean.starts_with("/lib/") || clean.starts_with("/lib64/") || clean.starts_with("/usr/lib"))
+    {
+        return if is_exec {
+            "shared_lib_text"
+        } else if is_write {
+            "shared_lib_data"
+        } else if is_read {
+            "shared_lib_rodata"
+        } else {
+            "other"
+        };
+    }
+    "data_files"
+}
+
+fn sanitize_smaps_path(path: &str, core_bin: &str, core_bin_name: &str, work_prefix: &str) -> String {
+    let (clean, suffix) = match path.strip_suffix(" (deleted)") {
+        Some(base) => (base, " (deleted)"),
+        None => (path, ""),
+    };
+    if clean.is_empty() {
+        return "[anon]".to_string();
+    }
+    if clean.starts_with('[') || clean.starts_with("anon_inode:") {
+        return path.to_string();
+    }
+    if (!core_bin.is_empty() && clean == core_bin)
+        || (!core_bin_name.is_empty()
+            && std::path::Path::new(clean).file_name().and_then(|n| n.to_str()) == Some(core_bin_name))
+    {
+        return format!("<core-bin>{suffix}");
+    }
+    if !work_prefix.is_empty()
+        && let Some(rel) = clean.strip_prefix(work_prefix)
+    {
+        let rel = rel.trim_start_matches('/');
+        return format!("<work>/{rel}{suffix}");
+    }
+    if clean.starts_with("/usr/")
+        || clean.starts_with("/lib/")
+        || clean.starts_with("/lib64/")
+        || clean.starts_with("/etc/")
+        || clean.starts_with("/dev/")
+    {
+        return format!("{clean}{suffix}");
+    }
+    let base = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+    format!("<file>/{base}{suffix}")
+}
+
+/// Parses `/proc/<pid>/smaps` into category totals and the top 20 resident mappings (sanitized).
+pub fn parse_smaps(raw: &str, core_bin: &str, work_prefix: &str) -> SmapsSummary {
+    let core_bin_name = std::path::Path::new(core_bin)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let mut summary = SmapsSummary::default();
+    let mut all_mappings: Vec<SmapsMapping> = Vec::new();
+    let mut current: Option<(&'static str, String, String, SmapsTotals)> = None;
+
+    let flush = |entry: Option<(&'static str, String, String, SmapsTotals)>,
+                 summary: &mut SmapsSummary,
+                 all_mappings: &mut Vec<SmapsMapping>| {
+        let Some((cat, perms, name, totals)) = entry else {
+            return;
+        };
+        summary.total.add_assign(&totals);
+        summary
+            .categories
+            .entry(cat.to_string())
+            .or_default()
+            .add_assign(&totals);
+        if totals.rss_kib > 0 {
+            all_mappings.push(SmapsMapping {
+                category: cat.to_string(),
+                perms,
+                name,
+                size_kib: totals.size_kib,
+                rss_kib: totals.rss_kib,
+                pss_kib: totals.pss_kib,
+                private_dirty_kib: totals.private_dirty_kib,
+                anonymous_kib: totals.anonymous_kib,
+            });
+        }
+    };
+
+    for line in raw.lines() {
+        if let Some((perms, path)) = parse_smaps_header(line) {
+            flush(current.take(), &mut summary, &mut all_mappings);
+            let cat = classify_smaps(perms, path, core_bin, core_bin_name);
+            let name = sanitize_smaps_path(path, core_bin, core_bin_name, work_prefix);
+            current = Some((
+                cat,
+                perms.to_string(),
+                name,
+                SmapsTotals {
+                    mappings: 1,
+                    ..SmapsTotals::default()
+                },
+            ));
+            continue;
+        }
+        let Some((_, _, _, totals)) = current.as_mut() else {
+            continue;
+        };
+        let mut it = line.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(v) = v.parse::<u64>() else {
+            continue;
+        };
+        match k {
+            "Size:" => totals.size_kib = v,
+            "Rss:" => totals.rss_kib = v,
+            "Pss:" => totals.pss_kib = v,
+            "Private_Clean:" => totals.private_clean_kib = v,
+            "Private_Dirty:" => totals.private_dirty_kib = v,
+            "Shared_Clean:" => totals.shared_clean_kib = v,
+            "Shared_Dirty:" => totals.shared_dirty_kib = v,
+            "Anonymous:" => totals.anonymous_kib = v,
+            "Swap:" => totals.swap_kib = v,
+            _ => {}
+        }
+    }
+    flush(current.take(), &mut summary, &mut all_mappings);
+    all_mappings.sort_by(|a, b| {
+        b.rss_kib
+            .cmp(&a.rss_kib)
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    all_mappings.truncate(20);
+    summary.top_mappings = all_mappings;
+    summary
+}
+
+/// Reads and parses `/proc/<pid>/smaps` (Linux only).
+pub fn read_smaps(pid: u32, core_bin: &std::path::Path, work_dir: &std::path::Path) -> Option<SmapsSummary> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/smaps")).ok()?;
+    let core_bin_s = std::fs::canonicalize(core_bin)
+        .unwrap_or_else(|_| core_bin.to_path_buf())
+        .display()
+        .to_string();
+    let work_s = std::fs::canonicalize(work_dir)
+        .unwrap_or_else(|_| work_dir.to_path_buf())
+        .display()
+        .to_string();
+    Some(parse_smaps(&raw, &core_bin_s, &work_s))
+}
+
 /// Total bytes of the files under `dir`, and of each top-level entry.
 pub fn dir_sizes(dir: &std::path::Path) -> (u64, BTreeMap<String, u64>) {
     fn walk(p: &std::path::Path) -> u64 {
@@ -549,5 +808,76 @@ mod tests {
         let p = peak_rate(&series, |v| *v);
         // From 500 ms to 1500 ms: 1.1 over one second.
         assert!((p - 1.1).abs() < 1e-9, "{p}");
+    }
+
+    #[test]
+    fn smaps_parses_categories_totals_and_sanitizes_paths() {
+        let sample = concat!(
+            "555555554000-555556554000 r-xp 00001000 08:01 101 /private/runner/bins/picket-core\n",
+            "Size:              16384 kB\n",
+            "Rss:               12000 kB\n",
+            "Pss:               12000 kB\n",
+            "Private_Clean:     12000 kB\n",
+            "Private_Dirty:         0 kB\n",
+            "Anonymous:             0 kB\n",
+            "555556554000-555556954000 r--p 01001000 08:01 101 /private/runner/bins/picket-core\n",
+            "Size:               4096 kB\n",
+            "Rss:                3000 kB\n",
+            "Pss:                3000 kB\n",
+            "Private_Clean:      3000 kB\n",
+            "555556954000-555556a54000 rw-p 00000000 00:00 0 [heap]\n",
+            "Size:               1024 kB\n",
+            "Rss:                 800 kB\n",
+            "Pss:                 800 kB\n",
+            "Private_Dirty:       800 kB\n",
+            "Anonymous:           800 kB\n",
+            "7f0000000000-7f0000200000 rw-p 00000000 00:00 0\n",
+            "Size:               2048 kB\n",
+            "Rss:                1500 kB\n",
+            "Pss:                1500 kB\n",
+            "Private_Dirty:      1500 kB\n",
+            "Anonymous:          1500 kB\n",
+            "7f0001000000-7f0001100000 r--s 00000000 08:01 202 /private/work/run-1/core/picket.db-shm (deleted)\n",
+            "Size:               1024 kB\n",
+            "Rss:                 256 kB\n",
+            "Pss:                 256 kB\n",
+            "Shared_Clean:        256 kB\n",
+            "7f0002000000-7f0002100000 r-xp 00001000 08:01 303 /usr/lib/x86_64-linux-gnu/libc.so.6\n",
+            "Size:               1024 kB\n",
+            "Rss:                 512 kB\n",
+            "Pss:                 128 kB\n",
+            "Shared_Clean:        512 kB\n",
+        );
+        let parsed = parse_smaps(sample, "/private/runner/bins/picket-core", "/private/work/run-1");
+        assert_eq!(parsed.total.rss_kib, 18_068);
+        assert_eq!(parsed.total.anonymous_kib, 2_300);
+        assert_eq!(parsed.categories["binary_text"].rss_kib, 12_000);
+        assert_eq!(parsed.categories["binary_rodata"].rss_kib, 3_000);
+        assert_eq!(parsed.categories["heap"].rss_kib, 800);
+        assert_eq!(parsed.categories["anon_rw"].rss_kib, 1_500);
+        assert_eq!(parsed.categories["data_files"].rss_kib, 256);
+        assert_eq!(parsed.categories["shared_lib_text"].rss_kib, 512);
+        let cat_sum: u64 = parsed.categories.values().map(|c| c.rss_kib).sum();
+        assert_eq!(cat_sum, parsed.total.rss_kib);
+        // No private host path prefix leaks into sanitized names.
+        for m in &parsed.top_mappings {
+            assert!(!m.name.contains("/private/"), "leaked path: {}", m.name);
+        }
+        assert!(parsed.top_mappings.iter().any(|m| m.name == "<core-bin>"));
+        assert!(
+            parsed
+                .top_mappings
+                .iter()
+                .any(|m| m.name == "<work>/core/picket.db-shm (deleted)")
+        );
+    }
+
+    #[test]
+    fn this_process_smaps_reads() {
+        let exe = std::env::current_exe().unwrap();
+        let summary = read_smaps(std::process::id(), &exe, std::path::Path::new("/tmp")).unwrap();
+        assert!(summary.total.rss_kib > 0);
+        let cat_sum: u64 = summary.categories.values().map(|c| c.rss_kib).sum();
+        assert_eq!(cat_sum, summary.total.rss_kib);
     }
 }
