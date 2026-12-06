@@ -646,6 +646,26 @@ mod tests {
         // Restricted lookup miss wakes refresh_now once the cooldown has elapsed.
         assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), None);
         assert!(notified.as_mut().poll(&mut cx).is_ready());
+
+        // Independent admission expiry by deadline (e.g. if an RTNL syscall blocks past timeout):
+        // restricted UDP fails closed once past 35s while unrestricted, self-test, and last-known
+        // directed broadcast exclusions remain intact.
+        let mut fresh = crate::dns::interfaces::Table::default();
+        fresh.names.insert(2, "br0".into());
+        fresh.nets.push(("192.168.1.0/24".parse().unwrap(), 2));
+        ifs.set(fresh);
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), Some(false));
+        ifs.advance_clock(Duration::from_secs(35) + Duration::from_millis(1));
+        assert_eq!(admit(lan_client, Some(2), client, &br0, &ifs), None);
+        assert_eq!(admit(lan_client, Some(2), client, &none, &ifs), Some(false));
+        assert_eq!(
+            admit(at("192.168.1.255:53000"), Some(2), client, &none, &ifs),
+            None
+        );
+        assert_eq!(
+            admit(self_test_src, Some(1), |a| a == self_test_src, &br0, &ifs),
+            Some(true)
+        );
     }
 
     /// The receive loop's one poll (#155): a ready future's output, a waiting one left to move

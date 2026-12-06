@@ -413,7 +413,7 @@ impl Answer<'_> {
     /// UniFi's local networks keeps counting while the helper is away, so answers for the LAN
     /// aren't refused for its outage).
     fn requires(&mut self, c: &FwClient, ip: IpAddr) -> bool {
-        if !self.enforced(c) || !crate::bypass::allowable_ip(ip, &c.interfaces) {
+        if !self.enforced(c) || !crate::bypass::firewall_target_ip(ip, &c.interfaces) {
             return false;
         }
         match &self.confirm {

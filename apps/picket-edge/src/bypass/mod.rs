@@ -75,7 +75,7 @@ use picket_wire::{EdeOption, NameRef, Query, Transport, WireName};
 
 use crate::allows::{AllowsStore, StoredAllow};
 use crate::clock::Clock;
-use crate::dns::interfaces::Interfaces;
+use crate::dns::interfaces::{Interfaces, LocalMembership};
 use crate::dns::profiles::{Choice, DeviceKey};
 use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
@@ -1699,12 +1699,21 @@ fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredA
     }
 }
 
-/// True for an IP an allow may name (edge.md §12): unicast, and not the edge itself. The
+/// True for an IP an allow may name (edge.md §12): unicast, and known not to be the edge itself.
+/// Fails closed if the local address table exceeded its cap so non-membership is uncertain. The
 /// `PATCH` check and the extension's PTR probe share it, so the probe never reports a firewall
 /// block the API would refuse to lift.
 pub fn allowable_ip(ip: IpAddr, interfaces: &Interfaces) -> bool {
     let ip = ip.to_canonical();
-    unicast(ip) && !interfaces.is_local(ip)
+    unicast(ip) && interfaces.local_membership(ip) == LocalMembership::NotLocal
+}
+
+/// True for a unicast destination IP that is not known to be one of the edge's own addresses.
+/// Used by firewall answer confirmation so an oversized local-address dump never skips confirming
+/// external DNS answers.
+pub(crate) fn firewall_target_ip(ip: IpAddr, interfaces: &Interfaces) -> bool {
+    let ip = ip.to_canonical();
+    unicast(ip) && interfaces.local_membership(ip) != LocalMembership::Local
 }
 
 /// True for a unicast address (not unspecified, loopback, multicast or broadcast).

@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn restricted_stream_listener_fails_closed_after_refresh_failure_and_recovers() {
-        let ifs = Interfaces::new();
+        let ifs = Interfaces::with_manual_clock();
         let mut t = crate::dns::interfaces::Table::default();
         t.names.insert(2, "br0".into());
         t.names.insert(3, "wg0".into());
@@ -517,8 +517,15 @@ mod tests {
         assert!(interface_allowed(br0_mapped, &br0, &ifs));
         assert!(!interface_allowed(wg0_v4, &br0, &ifs));
 
-        // After a failed refresh, restricted TCP/DoT/DoH listeners fail closed while unrestricted
-        // listeners continue accepting connections.
+        // Independent admission expiry by deadline: restricted stream listeners fail closed past
+        // 35s even without `mark_unavailable()`, while unrestricted listeners continue accepting.
+        ifs.advance_clock(Duration::from_secs(35) + Duration::from_millis(1));
+        assert!(!interface_allowed(br0_v4, &br0, &ifs));
+        assert!(!interface_allowed(br0_mapped, &br0, &ifs));
+        assert!(interface_allowed(br0_v4, &none, &ifs));
+
+        // After a failed refresh, restricted TCP/DoT/DoH listeners stay fail-closed while
+        // unrestricted listeners continue accepting connections.
         ifs.mark_unavailable();
         assert!(!interface_allowed(br0_v4, &br0, &ifs));
         assert!(!interface_allowed(br0_mapped, &br0, &ifs));
