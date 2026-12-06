@@ -487,10 +487,21 @@ fn skip_json_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// Returns the maximum raw byte length of any backslash-escaped JSON string inside the single
-/// JSON value at the start of `s` (0 when no string needs unescaping), without allocating.
-/// Stops at the end of that single value so callers passing a slice prefix never scan past it.
-fn max_escaped_string_in_value(s: &[u8]) -> usize {
+fn skip_ws_len(s: &[u8]) -> usize {
+    let mut i = 0usize;
+    while let Some(&b) = s.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i = i.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Scans one JSON value starting at `s[0]`, returning `(bytes_consumed, max_escaped_raw_len)` for
+/// any backslash-escaped JSON string inside that single value without allocating.
+fn scan_escaped_any(s: &[u8]) -> (usize, usize) {
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut max_escaped = 0usize;
@@ -516,7 +527,7 @@ fn max_escaped_string_in_value(s: &[u8]) -> usize {
                     max_escaped = max_escaped.max(i.saturating_sub(start));
                 }
                 if depth == 0 {
-                    return max_escaped;
+                    return (i, max_escaped);
                 }
             }
             b'{' | b'[' => {
@@ -525,19 +536,20 @@ fn max_escaped_string_in_value(s: &[u8]) -> usize {
             }
             b'}' | b']' => {
                 if depth == 0 {
-                    return max_escaped;
+                    return (i, max_escaped);
                 }
                 depth = depth.saturating_sub(1);
                 i = i.saturating_add(1);
                 if depth == 0 {
-                    return max_escaped;
+                    return (i, max_escaped);
                 }
             }
-            b',' | b':' if depth == 0 => return max_escaped,
+            b',' | b':' if depth == 0 => return (i, max_escaped),
+            _ if depth == 0 && b.is_ascii_whitespace() => return (i, max_escaped),
             _ => i = i.saturating_add(1),
         }
     }
-    max_escaped
+    (i, max_escaped)
 }
 
 /// Advances past one JSON value starting at `s[0]`, returning its byte length in `s`.
@@ -585,74 +597,182 @@ fn skip_json_value(s: &[u8]) -> usize {
     i
 }
 
-/// Returns whether a raw JSON string token `key_raw` (including surrounding quotes) decodes to a
-/// top-level `rich.json` field whose value may contain strings deserialized through `serde_json`'s
-/// unescape scratch (`"entities"` or `"rules"`).
-fn key_may_unescape_value(key_raw: &[u8], key_has_escape: bool) -> bool {
-    if !key_has_escape {
-        return key_raw == b"\"entities\"" || key_raw == b"\"rules\"";
-    }
-    // Longest recognized key is `"entities"` (8 ASCII bytes, at most 2 + 8 * 6 = 50 raw JSON bytes
-    // even if every character is `\uXXXX`-escaped).
-    if key_raw.len() > 50 {
-        return false;
-    }
-    matches!(
-        serde_json::from_slice::<FileField>(key_raw),
-        Ok(FileField::Entities | FileField::Rules)
-    )
+/// Schema used to measure `serde_json::Deserializer::from_slice` unescape scratch in a single pass
+/// without charging escaped strings inside unknown fields skipped by `IgnoredAny` (which uses
+/// `SliceRead::ignore_str` with zero scratch allocation).
+#[derive(Clone, Copy)]
+enum ScratchSchema {
+    Any,
+    Skip,
+    Seq(&'static ScratchSchema),
+    Obj(&'static [(&'static str, ScratchSchema)]),
 }
 
-/// Scans a top-level `rich.json` object without allocating (except decoding short escaped keys up
-/// to 50 bytes) and returns the maximum raw length of any backslash-escaped JSON string that
-/// `serde_json::Deserializer::from_slice` may unescape into its internal scratch buffer (top-level
-/// keys, `"entities"`, and `"rules"`). Escaped strings inside ignored unknown top-level fields —
-/// whether their key is plain or escaped — are skipped by `IgnoredAny` via `SliceRead::ignore_str`
-/// with zero scratch allocation and excluded.
-fn max_escaped_string_in_rich_object(data: &[u8]) -> usize {
-    if !data.contains(&b'\\') {
-        return 0;
+const SCHEMA_ENTITY_REF: ScratchSchema = ScratchSchema::Obj(&[("prefix", ScratchSchema::Any)]);
+const SCHEMA_ENTITY_REFS: ScratchSchema = ScratchSchema::Seq(&SCHEMA_ENTITY_REF);
+const SCHEMA_SUFFIX_RULE: ScratchSchema = ScratchSchema::Obj(&[("rule", ScratchSchema::Any)]);
+const SCHEMA_SUFFIX_RULES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_SUFFIX_RULE);
+const SCHEMA_ENTITY: ScratchSchema =
+    ScratchSchema::Obj(&[("prefix", ScratchSchema::Any), ("rules", SCHEMA_SUFFIX_RULES)]);
+const SCHEMA_ENTITIES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_ENTITY);
+const SCHEMA_CLIENT_SET: ScratchSchema =
+    ScratchSchema::Obj(&[("names", ScratchSchema::Any), ("nets", ScratchSchema::Any)]);
+const SCHEMA_CLIENT_SIDE: ScratchSchema = ScratchSchema::Obj(&[
+    ("permitted", SCHEMA_CLIENT_SET),
+    ("restricted", SCHEMA_CLIENT_SET),
+]);
+const SCHEMA_CTAG_SIDE: ScratchSchema = ScratchSchema::Obj(&[
+    ("permitted", ScratchSchema::Any),
+    ("restricted", ScratchSchema::Any),
+]);
+const SCHEMA_EMPTY_OBJ: ScratchSchema = ScratchSchema::Obj(&[]);
+const SCHEMA_SUPP: ScratchSchema = ScratchSchema::Obj(&[
+    ("dnstype", SCHEMA_EMPTY_OBJ),
+    ("denyallow", ScratchSchema::Any),
+    ("denyallow_entities", SCHEMA_ENTITY_REFS),
+]);
+const SCHEMA_UNLESS: ScratchSchema = ScratchSchema::Seq(&SCHEMA_SUPP);
+const SCHEMA_REWRITE_MX: ScratchSchema = ScratchSchema::Obj(&[("exchange", ScratchSchema::Any)]);
+const SCHEMA_REWRITE_SRV: ScratchSchema = ScratchSchema::Obj(&[("target", ScratchSchema::Any)]);
+const SCHEMA_REWRITE_SVCB: ScratchSchema =
+    ScratchSchema::Obj(&[("target", ScratchSchema::Any), ("params", ScratchSchema::Any)]);
+const SCHEMA_REWRITE_VALUE: ScratchSchema = ScratchSchema::Obj(&[
+    ("ip", ScratchSchema::Any),
+    ("text", ScratchSchema::Any),
+    ("ptr", ScratchSchema::Any),
+    ("mx", SCHEMA_REWRITE_MX),
+    ("srv", SCHEMA_REWRITE_SRV),
+    ("svcb", SCHEMA_REWRITE_SVCB),
+]);
+const SCHEMA_DNSREWRITE: ScratchSchema =
+    ScratchSchema::Obj(&[("value", SCHEMA_REWRITE_VALUE), ("cname", ScratchSchema::Any)]);
+const SCHEMA_RULE: ScratchSchema = ScratchSchema::Obj(&[
+    ("dnstype", SCHEMA_EMPTY_OBJ),
+    ("client", SCHEMA_CLIENT_SIDE),
+    ("ctag", SCHEMA_CTAG_SIDE),
+    ("denyallow", ScratchSchema::Any),
+    ("denyallow_entities", SCHEMA_ENTITY_REFS),
+    ("dnsrewrite", SCHEMA_DNSREWRITE),
+    ("hosts_ip", ScratchSchema::Any),
+    ("order", SCHEMA_EMPTY_OBJ),
+    ("unless", SCHEMA_UNLESS),
+]);
+const SCHEMA_RULES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_RULE);
+const SCHEMA_FILE: ScratchSchema =
+    ScratchSchema::Obj(&[("entities", SCHEMA_ENTITIES), ("rules", SCHEMA_RULES)]);
+
+fn lookup_schema_field(
+    key_raw: &[u8],
+    key_has_escape: bool,
+    fields: &[(&str, ScratchSchema)],
+) -> Option<ScratchSchema> {
+    if fields.is_empty() {
+        return None;
     }
-    let mut rest = skip_json_ws(data);
-    if rest.first().copied() != Some(b'{') {
-        return max_escaped_string_in_value(rest);
+    if !key_has_escape {
+        let inner = key_raw.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+        return fields
+            .iter()
+            .find(|(name, _)| name.as_bytes() == inner)
+            .map(|(_, schema)| *schema);
     }
-    rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
+    // Longest recognized field name in `rich.json` is `"denyallow_entities"` (18 ASCII bytes ->
+    // at most 2 + 18 * 6 = 110 raw JSON bytes even if every character is `\uXXXX`-escaped).
+    if key_raw.len() > 110 {
+        return None;
+    }
+    let decoded: String = serde_json::from_slice(key_raw).ok()?;
+    fields
+        .iter()
+        .find(|(name, _)| *name == decoded)
+        .map(|(_, schema)| *schema)
+}
+
+fn scan_escaped_value(s: &[u8], schema: ScratchSchema) -> (usize, usize) {
+    let ws = skip_ws_len(s);
+    let rest = s.get(ws..).unwrap_or(&[]);
+    let (consumed, max_esc) = match schema {
+        ScratchSchema::Skip => (skip_json_value(rest), 0),
+        ScratchSchema::Any => scan_escaped_any(rest),
+        ScratchSchema::Seq(elem) if rest.first().copied() == Some(b'[') => scan_escaped_seq(rest, *elem),
+        ScratchSchema::Obj(fields) if rest.first().copied() == Some(b'{') => scan_escaped_obj(rest, fields),
+        ScratchSchema::Seq(_) | ScratchSchema::Obj(_) => (skip_json_value(rest), 0),
+    };
+    (ws.saturating_add(consumed), max_esc)
+}
+
+fn scan_escaped_seq(s: &[u8], elem: ScratchSchema) -> (usize, usize) {
+    let mut pos = 1usize;
     let mut max_escaped = 0usize;
-    while let Some(&b) = rest.first() {
-        if b == b'}' {
-            break;
+    loop {
+        pos = pos.saturating_add(skip_ws_len(s.get(pos..).unwrap_or(&[])));
+        match s.get(pos).copied() {
+            Some(b']') => return (pos.saturating_add(1), max_escaped),
+            None => return (pos, max_escaped),
+            _ => {}
         }
-        if b != b'"' {
-            return max_escaped;
+        let (consumed, esc) = scan_escaped_value(s.get(pos..).unwrap_or(&[]), elem);
+        max_escaped = max_escaped.max(esc);
+        if consumed == 0 {
+            return (pos, max_escaped);
         }
-        let key_len = skip_json_value(rest);
-        let key_raw = rest.get(..key_len).unwrap_or(&[]);
+        pos = pos.saturating_add(consumed);
+        pos = pos.saturating_add(skip_ws_len(s.get(pos..).unwrap_or(&[])));
+        match s.get(pos).copied() {
+            Some(b',') => pos = pos.saturating_add(1),
+            Some(b']') => return (pos.saturating_add(1), max_escaped),
+            _ => return (pos, max_escaped),
+        }
+    }
+}
+
+fn scan_escaped_obj(s: &[u8], fields: &[(&str, ScratchSchema)]) -> (usize, usize) {
+    let mut pos = 1usize;
+    let mut max_escaped = 0usize;
+    loop {
+        pos = pos.saturating_add(skip_ws_len(s.get(pos..).unwrap_or(&[])));
+        match s.get(pos).copied() {
+            Some(b'}') => return (pos.saturating_add(1), max_escaped),
+            Some(b'"') => {}
+            _ => return (pos, max_escaped),
+        }
+        let key_slice = s.get(pos..).unwrap_or(&[]);
+        let key_len = skip_json_value(key_slice);
+        if key_len == 0 {
+            return (pos, max_escaped);
+        }
+        let key_raw = key_slice.get(..key_len).unwrap_or(&[]);
         let key_has_escape = key_raw.contains(&b'\\');
         if key_has_escape {
             max_escaped = max_escaped.max(key_len);
         }
-        let recognized = key_may_unescape_value(key_raw, key_has_escape);
-        rest = skip_json_ws(rest.get(key_len..).unwrap_or(&[]));
-        if rest.first().copied() != Some(b':') {
-            return max_escaped;
+        let child = lookup_schema_field(key_raw, key_has_escape, fields).unwrap_or(ScratchSchema::Skip);
+        pos = pos.saturating_add(key_len);
+        pos = pos.saturating_add(skip_ws_len(s.get(pos..).unwrap_or(&[])));
+        if s.get(pos).copied() != Some(b':') {
+            return (pos, max_escaped);
         }
-        rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
-        if recognized {
-            max_escaped = max_escaped.max(max_escaped_string_in_value(rest));
-        }
-        let val_len = skip_json_value(rest);
+        pos = pos.saturating_add(1);
+        let (val_len, val_esc) = scan_escaped_value(s.get(pos..).unwrap_or(&[]), child);
+        max_escaped = max_escaped.max(val_esc);
         if val_len == 0 {
-            break;
+            return (pos, max_escaped);
         }
-        rest = skip_json_ws(rest.get(val_len..).unwrap_or(&[]));
-        if rest.first().copied() == Some(b',') {
-            rest = skip_json_ws(rest.get(1..).unwrap_or(&[]));
-        } else {
-            break;
+        pos = pos.saturating_add(val_len);
+        pos = pos.saturating_add(skip_ws_len(s.get(pos..).unwrap_or(&[])));
+        match s.get(pos).copied() {
+            Some(b',') => pos = pos.saturating_add(1),
+            Some(b'}') => return (pos.saturating_add(1), max_escaped),
+            _ => return (pos, max_escaped),
         }
     }
-    max_escaped
+}
+
+fn scan_escaped_root(data: &[u8], schema: ScratchSchema) -> usize {
+    if !data.contains(&b'\\') {
+        return 0;
+    }
+    scan_escaped_value(data, schema).1
 }
 
 /// Upper bound on `serde_json::Deserializer::from_slice`'s internal unescape `Vec<u8>` scratch
@@ -669,17 +789,13 @@ fn scratch_bytes_for_raw(raw: usize) -> usize {
     vec_bytes::<u8>(cap).saturating_add(vec_bytes::<u8>(raw))
 }
 
-fn escaped_scratch_bytes(s: &[u8]) -> usize {
-    scratch_bytes_for_raw(max_escaped_string_in_value(s))
-}
-
 fn deserialize_warm_key<'a>(rest: &'a [u8], budget: &Budget) -> Result<(FileField, &'a [u8]), RichError> {
     if rest.first().copied() != Some(b'"') {
         return Err(RichError::Json(serde_json::Error::custom(
             "expected field name in rich.json object",
         )));
     }
-    let scratch = escaped_scratch_bytes(rest);
+    let scratch = scratch_bytes_for_raw(scan_escaped_any(rest).1);
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)
@@ -706,11 +822,13 @@ fn deserialize_warm_value<'a>(
     sets: &mut Option<(usize, Vec<u32>, Vec<u32>)>,
     budget: &Budget,
 ) -> Result<&'a [u8], RichError> {
-    // `IgnoredAny` skips unknown values via `SliceRead::ignore_str` without using `scratch`.
-    let scratch = if matches!(field, FileField::Other) {
-        0
-    } else {
-        escaped_scratch_bytes(rest)
+    // Only `rules` may decode strings through `serde_json`'s unescape scratch (`sets` is `[[u32]]`,
+    // and `IgnoredAny` skips unknown values via `SliceRead::ignore_str` with zero scratch).
+    let scratch = match field {
+        FileField::Rules if rules.is_none() => {
+            scratch_bytes_for_raw(scan_escaped_value(rest, SCHEMA_RULES).1)
+        }
+        _ => 0,
     };
     if scratch > 0 {
         budget
@@ -934,7 +1052,7 @@ fn parse_cold_slice(
     keep_rules: bool,
     budget: &Budget,
 ) -> Result<ParsedFile, RichError> {
-    let scratch = scratch_bytes_for_raw(max_escaped_string_in_rich_object(data));
+    let scratch = scratch_bytes_for_raw(scan_escaped_root(data, SCHEMA_FILE));
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)

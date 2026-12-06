@@ -1562,6 +1562,28 @@ mod tests {
             RichSegment::from_bytes_within_cached(rec_escaped.as_bytes(), rec_peak_esc, Some(&cache))
                 .expect("warm load of recognized escaped field at exact peak succeeds");
         assert_eq!(warm_rec.memory_usage(), rec_ram);
+
+        // Ignored unknown rule field carrying a huge escaped string alongside a recognized
+        // `dnsrewrite.value.text` field must not charge scratch for the skipped unknown field on
+        // either cold or warm paths (even when the unknown field name itself is escaped).
+        let huge_ignored = r#"\""#.repeat(32_768);
+        let rule_with_ignored = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"unknown_rule_field":"{huge_ignored}","y\u0062":"{huge_ignored}","dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}\""}}}}}}],"sets":[[0]]}}"#
+        );
+        assert!(cache.has_raw_section_hit(rule_with_ignored.as_bytes()));
+        let (ign_ram, ign_peak) = RichSegment::measure_cost(rule_with_ignored.as_bytes()).unwrap();
+        assert_eq!(ign_ram, rec_ram);
+        assert_eq!(
+            ign_peak, rec_peak_esc,
+            "ignored rule fields must not add unescape scratch above recognized rewrite field"
+        );
+        let cold_ign = RichSegment::from_bytes_within(rule_with_ignored.as_bytes(), rec_peak_esc)
+            .expect("cold load with huge ignored rule field succeeds under recognized-field budget");
+        assert_eq!(cold_ign.memory_usage(), rec_ram);
+        let warm_ign =
+            RichSegment::from_bytes_within_cached(rule_with_ignored.as_bytes(), rec_peak_esc, Some(&cache))
+                .expect("warm load with huge ignored rule field succeeds under recognized-field budget");
+        assert_eq!(warm_ign.memory_usage(), rec_ram);
         drop(held);
     }
 

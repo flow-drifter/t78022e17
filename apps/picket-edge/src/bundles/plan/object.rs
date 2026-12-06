@@ -113,6 +113,10 @@ pub struct Start<'a> {
     /// Of `outside`, what readers and stuck queries hold (retired directories, lingering parts):
     /// what waiting can free.
     pub waitable: u64,
+    /// Live allocations currently pinned by lingering readers (by pointer address), so removing or
+    /// replacing a named active bundle that shares an entity trie with a lingering reader does not
+    /// credit that trie as freed until the reader drops it.
+    pub pinned: &'a HashMap<*const (), usize>,
     /// The serving state is a leftover (§3.7): an attempt from it is degraded, `after_degraded`.
     pub leftover: bool,
     /// Each step its own batch, and never everything at once: the testkit tuning the tests of
@@ -991,12 +995,18 @@ enum Shape {
     AtOnce,
 }
 
-/// Tracks which initially-active bundles and pre-existing layers remain live across planned frees
-/// so replacing or dropping a bundle only frees allocations no other live bundle still shares
-/// (such as cached entity tries).
+/// Tracks which initially-active bundles, pre-existing layers, and lingering reader-pinned
+/// allocations remain live across planned frees so replacing or dropping a bundle only frees
+/// allocations no other live bundle or lingering reader still holds (such as cached entity tries).
+///
+/// New-head `builds` intentionally continue using standalone head `ram` hints: `plan_object` runs
+/// from `Head` metadata before fetching `rich.json` blobs (which do not advertise entity hashes in
+/// `Head`), and `EntityCache` reuse is opportunistic, so planned totals are a sound conservative
+/// upper bound rather than assuming a cache hit.
 struct LiveTracker<'a> {
     bundles: HashMap<&'a str, LiveEntry<'a>>,
     kept_layers: Vec<&'a [picket_bundle::overrides::OverridesPart]>,
+    pinned: &'a HashMap<*const (), usize>,
 }
 
 struct LiveEntry<'a> {
@@ -1051,7 +1061,11 @@ fn add_entry_allocations(entry: &LiveEntry<'_>, include_layers: bool, seen: &mut
 }
 
 impl<'a> LiveTracker<'a> {
-    fn new(active: &'a HashMap<Arc<str>, Arc<Bundle>>, names: impl Fn(&str) -> bool) -> Self {
+    fn new(
+        active: &'a HashMap<Arc<str>, Arc<Bundle>>,
+        names: impl Fn(&str) -> bool,
+        pinned: &'a HashMap<*const (), usize>,
+    ) -> Self {
         let bundles = active
             .iter()
             .filter(|(k, _)| names(k))
@@ -1068,6 +1082,7 @@ impl<'a> LiveTracker<'a> {
         Self {
             bundles,
             kept_layers: Vec::new(),
+            pinned,
         }
     }
 
@@ -1086,6 +1101,9 @@ impl<'a> LiveTracker<'a> {
                     o.allocations(&mut seen);
                 }
             }
+        }
+        for (&k, &v) in self.pinned {
+            seen.insert(k, v);
         }
         seen.values().fold(0usize, |n, b| n.saturating_add(*b))
     }
@@ -1145,12 +1163,21 @@ impl<'a> LiveTracker<'a> {
 
 /// Builds the step sequence for `modes` (#153 §3.5; §3.9 when degraded).
 fn sequence(ctx: &Ctx<'_>, modes: &BTreeMap<String, Mode>, shape: Shape) -> Vec<ObjectStep> {
+    sequence_with_pinned(ctx, modes, shape, ctx.s.pinned)
+}
+
+fn sequence_with_pinned(
+    ctx: &Ctx<'_>,
+    modes: &BTreeMap<String, Mode>,
+    shape: Shape,
+    pinned: &HashMap<*const (), usize>,
+) -> Vec<ObjectStep> {
     let s = ctx.s;
     let heads = s.heads;
     let at_once = shape == Shape::AtOnce;
     let names =
         |k: &str| s.target.config.bundles.contains_key(k) || s.old.is_some_and(|o| o.bundles.contains_key(k));
-    let mut live = LiveTracker::new(s.active, names);
+    let mut live = LiveTracker::new(s.active, names, pinned);
     let mut deferred_phase3: Vec<DeferredPhase3<'_>> = Vec::new();
     let mut begin = ObjectStep::new(Phase::Begin, None, None);
     let mut tier1 = Vec::new();
@@ -1564,8 +1591,16 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     let mut steps = sequence(&ctx, &plan.modes, Shape::Normal);
     let steady = end_of(start, &steps);
     plan.steady = steady;
-    // What readers and stuck queries hold goes in time: it isn't the target's.
-    if steady.saturating_sub(s.waitable) > budget {
+    // What readers and stuck queries hold goes in time: it isn't the target's (including tries
+    // currently pinned by lingering readers that would be freed once those readers finish).
+    let steady_after_wait = if s.pinned.is_empty() {
+        steady.saturating_sub(s.waitable)
+    } else {
+        let empty = HashMap::new();
+        let unpinned = sequence_with_pinned(&ctx, &plan.modes, Shape::Normal, &empty);
+        end_of(start.saturating_sub(s.waitable), &unpinned)
+    };
+    if steady_after_wait > budget {
         plan.outcome = Outcome::Refused(Refusal {
             step: None,
             peak: steady,
@@ -1622,10 +1657,11 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     if let Some((i, peak, before)) = first_over(start, &steps, budget) {
         // Retried while what readers and stuck queries hold is all that is in the way: before
         // detaching or degrading (#153 §5.3, record 0150's order).
-        if s.waitable > 0 && first_over(start.saturating_sub(s.waitable), &steps, budget).is_none() {
+        if let Some(waitable) = waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget)
+        {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
-            plan.outcome = waiting(&name, peak, cfg.memory.bundle_budget_mib, s.waitable, at);
+            plan.outcome = waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at);
             plan.steps = steps;
             return plan;
         }
@@ -1714,12 +1750,13 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         if let Some((i, peak, before)) = first_over(start, &steps, budget) {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
-            plan.outcome =
-                if s.waitable > 0 && first_over(start.saturating_sub(s.waitable), &steps, budget).is_none() {
-                    waiting(&name, peak, cfg.memory.bundle_budget_mib, s.waitable, at)
-                } else {
-                    over_budget(name, peak, before, budget, cfg.memory.bundle_budget_mib, at)
-                };
+            plan.outcome = if let Some(waitable) =
+                waitable_if_unpinned(&ctx, &plan.modes, Shape::Degraded, start, &steps, budget)
+            {
+                waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at)
+            } else {
+                over_budget(name, peak, before, budget, cfg.memory.bundle_budget_mib, at)
+            };
             plan.steps = steps;
             return plan;
         }
@@ -1751,6 +1788,34 @@ fn over_budget(name: String, peak: u64, before: u64, budget: u64, budget_mib: u3
         budget,
         at,
     })
+}
+
+fn waitable_if_unpinned(
+    ctx: &Ctx<'_>,
+    modes: &BTreeMap<String, Mode>,
+    shape: Shape,
+    start: u64,
+    pinned_steps: &[ObjectStep],
+    budget: u64,
+) -> Option<u64> {
+    let s = ctx.s;
+    if s.waitable == 0 && s.pinned.is_empty() {
+        return None;
+    }
+    let empty = HashMap::new();
+    let unpinned = if s.pinned.is_empty() {
+        None
+    } else {
+        Some(sequence_with_pinned(ctx, modes, shape, &empty))
+    };
+    let check_steps = unpinned.as_deref().unwrap_or(pinned_steps);
+    if first_over(start.saturating_sub(s.waitable), check_steps, budget).is_some() {
+        return None;
+    }
+    let pinned_end = end_of(start, pinned_steps);
+    let unpinned_end = end_of(start.saturating_sub(s.waitable), check_steps);
+    let releasable = s.waitable.max(pinned_end.saturating_sub(unpinned_end));
+    (releasable > 0).then_some(releasable)
 }
 
 fn waiting(step: &str, peak: u64, budget_mib: u32, waitable: u64, at: At) -> Outcome {

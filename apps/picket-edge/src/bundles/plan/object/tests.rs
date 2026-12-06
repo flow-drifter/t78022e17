@@ -72,6 +72,7 @@ struct World {
     set_heads: BTreeMap<String, SetHead>,
     outside: u64,
     waitable: u64,
+    pinned: HashMap<*const (), usize>,
     leftover: bool,
     /// Each step its own batch ([`Start::step_by_step`]).
     step_by_step: bool,
@@ -120,6 +121,7 @@ impl World {
             cold_ok: false,
             outside: self.outside,
             waitable: self.waitable,
+            pinned: &self.pinned,
             leftover: self.leftover,
             step_by_step: self.step_by_step,
             split_staged: false,
@@ -1232,6 +1234,7 @@ fn a_whole_step_of_a_running_bundle_is_costed_whole() {
         cold_ok: false,
         outside: 0,
         waitable: 0,
+        pinned: &w.pinned,
         leftover: false,
         step_by_step: false,
         split_staged: false,
@@ -1306,6 +1309,7 @@ fn split_mode_of(w: &World, t: &ActivationTarget, bundle: &str) -> Mode {
         cold_ok: false,
         outside: w.outside,
         waitable: w.waitable,
+        pinned: &w.pinned,
         leftover: w.leftover,
         step_by_step: false,
         split_staged: false,
@@ -1593,6 +1597,9 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
     // Replacement head for `a` changes hash_seed (forcing WholeStep) and drops the entity.
     let (mut a_new_built, _) = build_and_load("a", "a2.example", None);
     a_new_built.head.hash_seed = a_built.head.hash_seed.wrapping_add(1);
+    // Replacement head for `a` that keeps the `corp.*` entity while `b` stays active.
+    let (mut a_keep_entity_built, a_keep_entity_bundle) = build_and_load("a", "a3.example", Some("corp"));
+    a_keep_entity_built.head.hash_seed = a_built.head.hash_seed.wrapping_add(2);
 
     let shared_trie =
         a_bundle.memory_usage() + b_bundle.memory_usage() - Bundle::memory_of([&a_bundle, &b_bundle]);
@@ -1604,13 +1611,16 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
     let a_old_id = a_built.head_blob.id.clone();
     let b_old_id = b_built.head_blob.id.clone();
     let a_new_id = "head-a-new".to_owned();
+    let a_keep_id = "head-a-keep-entity".to_owned();
     w.know(&a_built, &a_old_id);
     w.know(&b_built, &b_old_id);
     w.know(&a_new_built, &a_new_id);
+    w.know(&a_keep_entity_built, &a_keep_id);
+    let actual_union_keep = to_u64(Bundle::memory_of([&a_keep_entity_bundle, &b_bundle]));
     w.active.insert("a".into(), Arc::new(a_bundle));
     w.active.insert("b".into(), Arc::new(b_bundle));
     w.running.insert("a".into(), a_old_id);
-    w.running.insert("b".into(), b_old_id);
+    w.running.insert("b".into(), b_old_id.clone());
 
     let home = policy(&[("home", profile(&[], &["a", "b"]))], 64);
     w.config(&home);
@@ -1641,6 +1651,7 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
         cold_ok: false,
         outside: 0,
         waitable: 0,
+        pinned: &w.pinned,
         leftover: false,
         step_by_step: false,
         split_staged: false,
@@ -1673,6 +1684,25 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
         whole_step.frees + phase3.frees,
         plan.start,
         "total planned frees across whole step + phase 3 must equal start"
+    );
+
+    // 3. Replacement of `a` that keeps the shared entity while `b` stays active: `Head` does not
+    // advertise entity hashes and `EntityCache` reuse is opportunistic, so `builds` conservatively
+    // budgets the standalone head hint while `frees` excludes `b`'s shared trie; planned `steady`
+    // is a sound conservative upper bound over the actual allocation union (never undercounting).
+    let t_keep = target(&home, &[("a", &a_keep_id), ("b", &b_old_id)]);
+    let plan_keep = w.plan(&t_keep);
+    assert_eq!(plan_keep.outcome, Outcome::Normal);
+    assert_eq!(plan_keep.modes["b"], Mode::Unchanged);
+    let keep_frees: u64 = plan_keep.steps.iter().map(|st| st.frees).sum();
+    assert_eq!(
+        keep_frees, a_exclusive,
+        "replacing `a` while `b` remains active must free only `a`'s exclusive bytes"
+    );
+    assert!(
+        plan_keep.steady >= actual_union_keep,
+        "planned steady ({}) must conservatively bound the actual allocation union ({actual_union_keep})",
+        plan_keep.steady
     );
 }
 
@@ -1845,6 +1875,7 @@ fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
         cold_ok: true,
         outside: 0,
         waitable: 0,
+        pinned: &w.pinned,
         leftover: false,
         step_by_step: false,
         split_staged: false,

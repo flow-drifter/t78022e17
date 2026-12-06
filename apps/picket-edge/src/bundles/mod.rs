@@ -467,6 +467,14 @@ fn alloc_sum(seen: &HashMap<*const (), usize>) -> usize {
     seen.values().fold(0usize, |n, b| n.saturating_add(*b))
 }
 
+/// Sum of unique allocation sizes in `extra` that are not already present in `base`.
+fn alloc_sum_beyond(base: &HashMap<*const (), usize>, extra: &HashMap<*const (), usize>) -> usize {
+    extra
+        .iter()
+        .filter(|(k, _)| !base.contains_key(*k))
+        .fold(0usize, |n, (_, b)| n.saturating_add(*b))
+}
+
 /// Adds running-only bundles and the active version of `bundle` (when it stays resident beside the
 /// candidate) into `fixed_seen` or `evictable`, returning the diagnostic `(name, marginal_bytes)`
 /// list of bundles pinned by the running config for [`peak_over_budget`].
@@ -1593,24 +1601,27 @@ impl BundleManager {
         seen
     }
 
-    /// Bytes of replaced parts still held past their deadline that are not already in `base`
-    /// (typically active plus staged bundles). Shared allocations such as cached entity tries are
-    /// excluded while an active owner holds them and counted automatically if that owner is later
-    /// replaced while the lingering part is still held.
-    fn lingering_bytes_beyond(&self, base: &HashMap<*const (), usize>) -> usize {
+    /// Collects all live allocations still held by lingering readers, keyed by address.
+    fn lingering_allocations(&self) -> HashMap<*const (), usize> {
         let mut g = self
             .lingering
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.retain(|l| (l.held)());
-        if g.is_empty() {
-            return 0;
-        }
-        let mut all = base.clone();
+        let mut seen = HashMap::new();
         for l in g.iter() {
-            (l.collect)(&mut all);
+            (l.collect)(&mut seen);
         }
-        alloc_sum(&all).saturating_sub(alloc_sum(base))
+        seen
+    }
+
+    /// Bytes of replaced parts still held past their deadline that are not already in `base`
+    /// (typically active plus staged bundles). Shared allocations such as cached entity tries are
+    /// excluded while an active owner holds them and counted automatically if that owner is later
+    /// replaced while the lingering part is still held.
+    fn lingering_bytes_beyond(&self, base: &HashMap<*const (), usize>) -> usize {
+        let pinned = self.lingering_allocations();
+        alloc_sum_beyond(base, &pinned)
     }
 
     /// Bytes of replaced parts still held past their deadline beyond the currently active bundles
@@ -4320,7 +4331,7 @@ impl BundleManager {
                 )
             })
             .collect();
-        let (outside, waitable) = self.plan_outside(&ab, cfg, active.config.as_deref());
+        let (outside, waitable, pinned) = self.plan_outside(&ab, cfg, active.config.as_deref());
         let target = ActivationTarget {
             config: Arc::clone(cfg),
             ..t.clone()
@@ -4335,6 +4346,7 @@ impl BundleManager {
             cold_ok,
             outside: to(outside),
             waitable: to(waitable),
+            pinned: &pinned,
             leftover: self.leftover.load(Relaxed),
             step_by_step: self.step_by_step(),
             split_staged: self.split_staged(),
@@ -4342,11 +4354,18 @@ impl BundleManager {
         Ok((plan, heads))
     }
 
-    /// Computes `(outside, waitable)` for [`plan::object::plan_object`] relative to the bundles
-    /// retained by `cfg` or `old`: running/retired verdict directories, live lingering allocations
-    /// not owned by retained bundles (keeping reader-pinned tries shared only with evictable
-    /// bundles in the post-eviction estimate), and deduplicated entity cache tables/prefixes.
-    fn plan_outside(&self, ab: &ActiveBundles, cfg: &Desired, old: Option<&Desired>) -> (usize, usize) {
+    /// Computes `(outside, waitable, pinned_lingering)` for [`plan::object::plan_object`] relative
+    /// to the bundles retained by `cfg` or `old`: running/retired verdict directories, live
+    /// lingering allocations not owned by retained bundles (keeping reader-pinned tries shared
+    /// only with evictable bundles in the post-eviction estimate), deduplicated entity cache
+    /// tables/prefixes, and the full map of live lingering allocations so the planner does not
+    /// credit reader-pinned tries as freed when a named active bundle is removed or replaced.
+    fn plan_outside(
+        &self,
+        ab: &ActiveBundles,
+        cfg: &Desired,
+        old: Option<&Desired>,
+    ) -> (usize, usize, HashMap<*const (), usize>) {
         let names = |k: &str| cfg.bundles.contains_key(k) || old.is_some_and(|o| o.bundles.contains_key(k));
         let mut retained_seen = HashMap::new();
         for (k, b) in &ab.bundles {
@@ -4359,14 +4378,15 @@ impl BundleManager {
         let entities_extra = alloc_sum(&retained_seen)
             .saturating_add(cache_tables)
             .saturating_sub(retained_bundles);
-        let lingering = self.lingering_bytes_beyond(&retained_seen);
+        let pinned_lingering = self.lingering_allocations();
+        let lingering = alloc_sum_beyond(&retained_seen, &pinned_lingering);
         let running = self.running_directory_bytes();
         let retired = self.retired_directory_bytes(running);
         let outside = running
             .saturating_add(retired)
             .saturating_add(lingering)
             .saturating_add(entities_extra);
-        (outside, retired.saturating_add(lingering))
+        (outside, retired.saturating_add(lingering), pinned_lingering)
     }
 
     /// Admits an attempt by its object's plan `p` (#153 §5.3): `None` when the plan runs (normal
@@ -7761,14 +7781,162 @@ mod tests {
 
         // Because `evict` is not retained by `cfg` or `old`, `plan_outside` must include the
         // reader-pinned trie shared with `evict` in both `outside` and `waitable`.
-        let (outside_held, waitable_held) = mgr.plan_outside(&ab, &cfg, None);
+        let (outside_held, waitable_held, pinned_held) = mgr.plan_outside(&ab, &cfg, None);
         let expected_lingering = Bundle::memory_of([&*retained, &*lingered]) - retained.memory_usage();
         assert_eq!(waitable_held, expected_lingering);
         assert!(outside_held >= waitable_held);
+        assert!(!pinned_held.is_empty());
 
-        // Once the reader drops `lingered`, waitable drops to 0.
+        // Once the reader drops `lingered`, waitable and pinned both drop to empty/0.
         drop(lingered);
-        let (_outside_freed, waitable_freed) = mgr.plan_outside(&ab, &cfg, None);
+        let (_outside_freed, waitable_freed, pinned_freed) = mgr.plan_outside(&ab, &cfg, None);
         assert_eq!(waitable_freed, 0);
+        assert!(pinned_freed.is_empty());
+    }
+
+    #[test]
+    fn plan_outside_and_plan_object_keep_lingering_trie_shared_with_named_bundle() {
+        use picket_api::edge_config::{EdgeConfig, Profile};
+        use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
+        use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
+        use picket_rules::matcher::BundlePurpose;
+        use picket_rules::psl::PublicSuffixList;
+
+        let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+
+        let mgr = BundleManager::new(crate::metrics::Metrics::new(), BundleTuning::default());
+        let cache = EntityCache::new();
+        let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+        let psl = PublicSuffixList::parse(&psl_text);
+
+        let build_head = |name: &str, domain: &str, entity: Option<&str>| {
+            let line = match entity {
+                Some(ent) => format!("||{domain}^$denyallow={ent}.*"),
+                None => format!("||{domain}^"),
+            };
+            let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Subdomains, jiff::Timestamp::now());
+            let mut rules = Vec::new();
+            parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+            let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+            build(&compiled, &BuildOptions::new(name, BundlePurpose::Block)).unwrap()
+        };
+
+        // Active named bundle `a` shares entity trie `pin` with a lingering reader snapshot.
+        let lingered = Arc::new(test_bundle_with_entity("old", "old.example", Some("pin"), &cache));
+        let named_a = Arc::new(test_bundle_with_entity("a", "a.example", Some("pin"), &cache));
+        let shared_trie =
+            lingered.memory_usage() + named_a.memory_usage() - Bundle::memory_of([&*lingered, &*named_a]);
+        assert!(shared_trie > 0);
+        let a_exclusive = Bundle::memory_of([&*lingered, &*named_a]) - lingered.memory_usage();
+
+        let h = Held::of(Arc::downgrade(&lingered));
+        let weak = h.weak;
+        mgr.lingering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Lingering {
+                held: Box::new(move || weak.strong_count() > 0),
+                collect: h.collect,
+            });
+
+        let mut ab = ActiveBundles::default();
+        ab.bundles.insert("a".into(), Arc::clone(&named_a));
+
+        let mut policy = EdgeConfig::default();
+        policy.profiles.insert(
+            "home".into(),
+            Profile {
+                block: vec!["a".into()],
+                ..Profile::default()
+            },
+        );
+        policy.memory.bundle_budget_mib = 64;
+        let old = Desired {
+            policy: Arc::new(policy.clone()),
+            bundles: BTreeMap::from([("a".into(), named_a.head().to_owned())]),
+            ..Desired::default()
+        };
+
+        // Target drops `a` and adds `c`.
+        let c_built = build_head("c", "c.example", None);
+        let c_id = c_built.head_blob.id.clone();
+        let mut target_policy = policy.clone();
+        target_policy.profiles.insert(
+            "home".into(),
+            Profile {
+                block: vec!["c".into()],
+                ..Profile::default()
+            },
+        );
+        let cfg = Arc::new(Desired {
+            policy: Arc::new(target_policy),
+            bundles: BTreeMap::from([("c".into(), c_id.clone())]),
+            ..Desired::default()
+        });
+        let target = ActivationTarget {
+            object_id: "obj".into(),
+            config_version: "v2".into(),
+            config_hash: "h2".into(),
+            config: Arc::clone(&cfg),
+            config_changed: true,
+            from_disk: false,
+            attempt_id: None,
+            cautious: false,
+        };
+        let heads = HashMap::from([(c_id, c_built.head.clone())]);
+
+        let (outside, waitable, pinned) = mgr.plan_outside(&ab, &cfg, Some(&old));
+        let plan_pinned = plan::object::plan_object(&plan::object::Start {
+            target: &target,
+            old: Some(&old),
+            active: &ab.bundles,
+            heads: &heads,
+            sets: &BTreeMap::new(),
+            set_heads: &BTreeMap::new(),
+            cold_ok: false,
+            outside: to(outside),
+            waitable: to(waitable),
+            pinned: &pinned,
+            leftover: false,
+            step_by_step: true,
+            split_staged: false,
+        });
+        let phase3_pinned = plan_pinned.steps.last().expect("phase 3 step");
+        assert_eq!(
+            phase3_pinned.frees,
+            to(a_exclusive),
+            "dropping named bundle `a` must not credit shared trie still pinned by a lingering reader"
+        );
+        assert!(
+            plan_pinned.steady >= to(lingered.memory_usage()),
+            "steady total while reader holds lingered must keep the pinned trie accounted"
+        );
+
+        // Once the lingering reader drops its snapshot, dropping `a` frees its full memory
+        // (including the shared trie).
+        drop(lingered);
+        let (outside2, waitable2, pinned2) = mgr.plan_outside(&ab, &cfg, Some(&old));
+        assert!(pinned2.is_empty());
+        let plan_unpinned = plan::object::plan_object(&plan::object::Start {
+            target: &target,
+            old: Some(&old),
+            active: &ab.bundles,
+            heads: &heads,
+            sets: &BTreeMap::new(),
+            set_heads: &BTreeMap::new(),
+            cold_ok: false,
+            outside: to(outside2),
+            waitable: to(waitable2),
+            pinned: &pinned2,
+            leftover: false,
+            step_by_step: true,
+            split_staged: false,
+        });
+        let phase3_unpinned = plan_unpinned.steps.last().expect("phase 3 step");
+        assert_eq!(
+            phase3_unpinned.frees,
+            to(named_a.memory_usage()),
+            "once lingering reader releases, dropping `a` frees the full shared trie"
+        );
     }
 }
