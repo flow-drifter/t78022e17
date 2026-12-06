@@ -375,12 +375,65 @@ async fn q_i64(c: &Core, sql: &str) -> i64 {
         .unwrap()
 }
 
+async fn provider_checks(c: &Core, id: &'static str) -> i64 {
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn sqs_checks_for(c: &Core, id: &'static str) -> i64 {
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1 AND cause = 'sqs'",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
 async fn sqs_checks(c: &Core) -> i64 {
-    q_i64(
-        c,
-        "SELECT count(*) FROM feed_provider_checks WHERE provider_id = 'q' AND cause = 'sqs'",
-    )
-    .await
+    sqs_checks_for(c, "q").await
+}
+
+/// Waits until provider `id` has no check running or owed and its feed no ingest: the point to
+/// clear its pacing gate or change its route or secrets at. While a nudge waits for its check the
+/// poller makes no receives (feed-scheduling.md §7 Pacing), and a check that found the feed still
+/// ingesting leaves the feed out and owes it another, which the provider's `min_interval` then
+/// holds back for a minute: a step that needs the next receive would wait that out. Moving on only
+/// from here keeps every such step on its own events, so a route change that failed to let the
+/// next check run at once would fail the test rather than be waited out.
+async fn quiet(c: &Core, id: &'static str, what: &str) {
+    wait_until(what, || async move {
+        let pending: i64 = c
+            .state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT count(*) FROM feed_provider_state WHERE provider_id = ?1 AND nudged_at IS NOT NULL",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        pending == 0
+            && c.state.feeds.owed(id).is_none()
+            && !c.state.feeds.is_checking(id)
+            && !c.state.feeds.is_busy(id)
+    })
+    .await;
 }
 
 async fn nudged(c: &Core) -> bool {
@@ -3087,8 +3140,8 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_providers_route() {
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_direct_fallback() {
     const BLUE_QUEUE: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/blue";
-    let (red, red_queue, _) = servers().await;
-    let (blue, blue_queue, _) = servers_for(BLUE_QUEUE).await;
+    let (red, red_queue, red_gate) = servers().await;
+    let (blue, blue_queue, blue_gate) = servers_for(BLUE_QUEUE).await;
     let direct = TestServer::start(&[SQS, LISTS], |_| Reply::status(503)).await;
     let (red_proxy, stop_red) = socks_fixture(red.addr, Some(("red:user", "test%2F/@secret"))).await;
     let (blue_proxy, stop_blue) = socks_fixture(blue.addr, None).await;
@@ -3096,10 +3149,13 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
     feed_http
         .extra_roots
         .extend([red.root_der.clone(), blue.root_der.clone()]);
+    // Manual time stays frozen while both providers keep their one-minute min_interval, so every
+    // step must proceed on its own events rather than waiting out a pacing interval.
     let c = common::start_core_with(
         Some(json!({"web":{"tls":"off"}})),
         picket_core::run::StartOptions {
             feed_http,
+            time: Some(picket_core::clock::ManualTime::new()),
             ..Default::default()
         },
     )
@@ -3131,6 +3187,9 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
             .error_for_status()
             .unwrap();
     }
+    let initial_release = CancellationToken::new();
+    *red_gate.lock().unwrap() = Some(initial_release.clone());
+    *blue_gate.lock().unwrap() = Some(initial_release.clone());
     for (id, route, queue) in [("q", "red", QUEUE), ("b", "blue", BLUE_QUEUE)] {
         let mut def = provider("1m", "1h");
         def["id"] = json!(id);
@@ -3145,23 +3204,54 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
             .error_for_status()
             .unwrap();
     }
-    // Let both providers finish their initial downloads before delivering the queue messages.
+    // Hold both initial list replies until each proxy has seen its request, exercising completion
+    // of the initial checks after their requests reach the proxies before clearing their pacing
+    // gates and delivering queue messages.
     wait_until("initial downloads", || async {
         [&red, &blue]
             .iter()
             .all(|s| s.seen().iter().any(|r| r.host == LISTS))
     })
     .await;
+    assert!(
+        c.state.feeds.is_checking("q") && c.state.feeds.is_checking("b"),
+        "initial checks should still be running after their requests reach the proxies"
+    );
+    red_gate.lock().unwrap().take();
+    blue_gate.lock().unwrap().take();
+    initial_release.cancel();
+    for id in ["q", "b"] {
+        wait_until("initial provider check recorded", || async {
+            provider_checks(&c, id).await >= 1
+        })
+        .await;
+        quiet(&c, id, "the initial check and its ingest").await;
+    }
+    let mut sqs_before = [("q", 0), ("b", 0)];
+    for (id, count) in &mut sqs_before {
+        *count = sqs_checks_for(&c, id).await;
+    }
     for (q, id, msg) in [(&red_queue, "q", "red"), (&blue_queue, "b", "blue")] {
         c.state.feeds.clear_last_check(id);
         q.lock().unwrap().push(msg);
     }
-    for (server, queue, name) in [(&red, &red_queue, "red"), (&blue, &blue_queue, "blue")] {
+    for ((server, queue, name), (id, before)) in [
+        (&red, &red_queue, "red"),
+        (&blue, &blue_queue, "blue"),
+    ]
+    .into_iter()
+    .zip(sqs_before)
+    {
         wait_until("routed download and SQS delete", || async {
             queue.lock().unwrap().deleted.contains(&format!("rh-{name}-1"))
                 && server.seen().iter().any(|s| s.host == LISTS)
         })
         .await;
+        wait_until("the nudge's check", || async {
+            sqs_checks_for(&c, id).await > before
+        })
+        .await;
+        quiet(&c, id, "the nudge's check and its ingest").await;
         let seen = server.seen();
         for operation in ["AmazonSQS.ReceiveMessage", "AmazonSQS.DeleteMessageBatch"] {
             assert!(
@@ -3206,6 +3296,7 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
             .unwrap()
     }
     async fn failed_download(c: &Core) -> String {
+        quiet(c, "q", "provider settles before manual check").await;
         let last = |db: &rusqlite::Connection| -> anyhow::Result<(i64, String)> {
             Ok(db.query_row("SELECT coalesce(max(id),0), coalesce(error,'') FROM feed_provider_checks WHERE provider_id='q' AND ok=0", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
         };
@@ -3215,6 +3306,7 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
             c.state.db.read(last).await.unwrap().0 > before
         })
         .await;
+        quiet(c, "q", "failed download check settles").await;
         c.state.db.read(last).await.unwrap().1
     }
     let original = generations(&c).await;
@@ -3239,6 +3331,7 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         );
     }
     assert_eq!(generations(&c).await, original);
+    let checked_before_edit = provider_checks(&c, "q").await;
     let (replacement, stop_replacement) = socks_fixture(red.addr, Some(("feed-reader", ROTATED))).await;
     ui(&c, Method::PUT, "/proxies/red").json(&json!({"name":"red", "address":replacement,
         "authentication":{"username":"feed-reader","password_secret":"${secret:route-pass}"}})).send().await.unwrap().error_for_status().unwrap();
@@ -3247,6 +3340,13 @@ async fn provider_proxy_routes_downloads_and_signed_queue_operations_without_dir
         trigger_state(&c).await["receive_failing_since"].is_null()
     })
     .await;
+    // The route edit starts a check of its own over the replacement proxy. Let it and its ingest
+    // settle before clearing the pacing gate for the pending-delete nudge below.
+    wait_until("the route change's check", || async {
+        provider_checks(&c, "q").await > checked_before_edit
+    })
+    .await;
+    quiet(&c, "q", "the route change's check and its ingest").await;
     let changed = generations(&c).await;
     assert_eq!(changed.0, original.0);
     assert_ne!(changed.1, original.1);
