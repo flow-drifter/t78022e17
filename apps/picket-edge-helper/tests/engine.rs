@@ -1749,3 +1749,289 @@ fn list_set_local_networks_fail_closed_on_unusable_children_cycles_and_limits() 
         Some("set_type:hash:net")
     );
 }
+
+// ---- static and exempt capacity replacements (issue #153 item 100) ---------------------------
+
+#[test]
+fn replacing_entries_in_full_static_and_exempt_sets_succeeds_in_one_apply() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut statics: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
+        .collect();
+    let mut exempts: Vec<String> = (0..STATIC_MAX)
+        .map(|i| format!("100.64.{}.{}/32", (i >> 8) & 255, i & 255))
+        .collect();
+    let mut r = lan();
+    r.always_reachable = statics.clone();
+    r.exempt = exempts.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    assert_eq!(g.b.members(sets::EXEMPT4).len(), STATIC_MAX as usize);
+
+    // Replace entries in both full sets (1 in static4, 5 in exempt4): must complete in the same
+    // apply pass without waiting for a re-assert.
+    statics[0] = "198.51.100.1/32".into();
+    for (slot, dst) in exempts.iter_mut().take(5).enumerate() {
+        *dst = format!("203.0.113.{}/32", slot + 1);
+    }
+    r.always_reachable = statics;
+    r.exempt = exempts;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+
+    let s4 = g.b.members(sets::STATIC4);
+    assert_eq!(s4.len(), STATIC_MAX as usize);
+    assert!(s4.iter().any(|(e, _)| *e == net("198.51.100.1/32")));
+    assert!(!s4.iter().any(|(e, _)| *e == net("10.0.0.0/32")));
+
+    let e4 = g.b.members(sets::EXEMPT4);
+    assert_eq!(e4.len(), STATIC_MAX as usize);
+    assert!(e4.iter().any(|(e, _)| *e == net("203.0.113.5/32")));
+    assert!(!e4.iter().any(|(e, _)| *e == net("100.64.0.0/32")));
+}
+
+#[test]
+fn static_sync_preserves_order_and_retries_only_eligible_set_full_entries() {
+    use picket_edge_helper::fake::CtlLog;
+    use picket_edge_helper::ipset::IpsetError;
+    use picket_edge_helper::ipset::proto::IPSET_ERR_HASH_FULL;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    let take_log = |b: &FakeBackend| -> Vec<CtlLog> {
+        let mut st = b.st();
+        let all = std::mem::take(st.ctl_log.get_or_insert_with(Vec::new));
+        all.into_iter()
+            .filter(|c| match c {
+                CtlLog::Add { set, .. } | CtlLog::Del { set, .. } => *set == sets::STATIC4,
+            })
+            .collect()
+    };
+    let has = |b: &FakeBackend, cidr: &str| {
+        let want = net(cidr);
+        b.members(sets::STATIC4).iter().any(|(e, _)| *e == want)
+    };
+    g.b.st().ctl_log = Some(Vec::new());
+
+    // 1. Non-full replacement preserves add-before-delete (no coverage gap while deleting).
+    let mut r = lan();
+    r.always_reachable = vec!["10.0.0.0/24".into()];
+    assert!(g.apply(&r).rules_ok);
+    take_log(&g.b);
+
+    r.always_reachable = vec!["10.0.0.0/16".into()];
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let calls = take_log(&g.b);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        calls[0],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: vec![net("10.0.0.0/16")],
+        }
+    );
+    match &calls[1] {
+        CtlLog::Del { elems, before, .. } => {
+            assert_eq!(elems, &vec![net("10.0.0.0/24")]);
+            assert!(
+                before.contains(&net("10.0.0.0/16")),
+                "new CIDR must already be active before the old one is deleted"
+            );
+        }
+        other => panic!("expected Del, got {other:?}"),
+    }
+    assert_eq!(nets(&g.b, sets::STATIC4), ["10.0.0.0/16"]);
+
+    // 2. Partial capacity: 2 entries fit before deletion; 3 hit set_full and only those 3 retry.
+    let base: Vec<String> = (0..STATIC_MAX - 2)
+        .map(|i| format!("10.{}.{}.{}/32", (i >> 16) & 255, (i >> 8) & 255, i & 255))
+        .collect();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+    take_log(&g.b);
+
+    let mut current = base[3..].to_vec();
+    let new_five = [
+        "198.51.100.1/32",
+        "198.51.100.2/32",
+        "198.51.100.3/32",
+        "198.51.100.4/32",
+        "198.51.100.5/32",
+    ];
+    current.extend(new_five.iter().map(|s| (*s).to_string()));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let calls = take_log(&g.b);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[0],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: new_five.iter().map(|s| net(s)).collect(),
+        }
+    );
+    match &calls[1] {
+        CtlLog::Del { elems, before, .. } => {
+            assert_eq!(elems.len(), 3);
+            assert!(before.contains(&net("198.51.100.1/32")));
+            assert!(before.contains(&net("198.51.100.2/32")));
+            assert!(!before.contains(&net("198.51.100.3/32")));
+        }
+        other => panic!("expected Del, got {other:?}"),
+    }
+    assert_eq!(
+        calls[2],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: vec![
+                net("198.51.100.3/32"),
+                net("198.51.100.4/32"),
+                net("198.51.100.5/32"),
+            ],
+        }
+    );
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    for cidr in new_five {
+        assert!(has(&g.b, cidr), "{cidr} missing");
+    }
+
+    // 3. Full set with partial deletion success + timeout: the first deletion frees a slot that
+    // the retried set_full addition uses immediately (after socket reopen), while the unresolved
+    // deletion remains pending until the next re-assert.
+    let old_a = current[0].clone();
+    let old_b = current[1].clone();
+    current[0] = "198.51.100.10/32".into();
+    current[1] = "198.51.100.11/32".into();
+    g.b.st().del_ctl_faults.push_back((1, IpsetError::Timeout));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    assert_eq!(
+        take_log(&g.b).len(),
+        3,
+        "retry must run when one deletion succeeded"
+    );
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    assert!(!has(&g.b, &old_a), "confirmed deletion removed {old_a}");
+    assert!(has(&g.b, "198.51.100.10/32"), "retried add filled the freed slot");
+    assert!(has(&g.b, &old_b), "timed-out deletion left {old_b}");
+    assert!(
+        !has(&g.b, "198.51.100.11/32"),
+        "second add still blocked until {old_b} goes"
+    );
+
+    // Next pass completes the unresolved deletion and second addition.
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert!(!has(&g.b, &old_b));
+    assert!(has(&g.b, "198.51.100.11/32"));
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize);
+    take_log(&g.b);
+
+    // 4. One eligible set_full addition + two deletions where one succeeds and one times out:
+    // the addition succeeds on retry, yet the unresolved deletion stays pending.
+    let old_c = current[2].clone();
+    let old_d = current[3].clone();
+    current.remove(3);
+    current[2] = "198.51.100.20/32".into();
+    g.b.st().del_ctl_faults.push_back((1, IpsetError::Timeout));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    assert!(!has(&g.b, &old_c));
+    assert!(has(&g.b, &old_d));
+    assert!(has(&g.b, "198.51.100.20/32"));
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert!(!has(&g.b, &old_d));
+    assert_eq!(g.b.members(sets::STATIC4).len(), STATIC_MAX as usize - 1);
+
+    // Refill to STATIC_MAX for cases 5 and 6.
+    current.push(old_d);
+    r.always_reachable = current.clone();
+    assert!(g.apply(&r).rules_ok);
+    take_log(&g.b);
+
+    // 5. Mixed initial add failure (one real set_full, one timeout): only the set_full entry is
+    // retried after deletions free space, and the timed-out addition keeps the set pending.
+    let old_e = current[4].clone();
+    let old_f = current[5].clone();
+    current[4] = "198.51.100.30/32".into();
+    current[5] = "198.51.100.31/32".into();
+    g.b.st().add_ctl_faults.push_back((1, IpsetError::Timeout));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let calls = take_log(&g.b);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(
+        calls[2],
+        CtlLog::Add {
+            set: sets::STATIC4,
+            elems: vec![net("198.51.100.30/32")],
+        }
+    );
+    assert!(!has(&g.b, &old_e) && !has(&g.b, &old_f));
+    assert!(has(&g.b, "198.51.100.30/32"));
+    assert!(!has(&g.b, "198.51.100.31/32"));
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    assert!(has(&g.b, "198.51.100.31/32"));
+    take_log(&g.b);
+
+    // 6. When zero deletions succeed, set_full additions are not retried; when no deletions exist
+    // and set_full occurs, set_full is preserved in pending.
+    let old_g = current[6].clone();
+    current[6] = "198.51.100.40/32".into();
+    g.b.st().del_ctl_faults.push_back((0, IpsetError::Timeout));
+    r.always_reachable = current.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    assert_eq!(
+        take_log(&g.b).len(),
+        2,
+        "must not retry when no deletion freed space"
+    );
+    assert!(has(&g.b, &old_g));
+    assert!(!has(&g.b, "198.51.100.40/32"));
+
+    // Reset to a small set and test set_full with no deletions at all.
+    r.always_reachable = vec!["10.3.0.1/32".into()];
+    assert!(g.apply(&r).rules_ok);
+    take_log(&g.b);
+    g.b.st()
+        .add_ctl_faults
+        .push_back((0, IpsetError::Kernel(IPSET_ERR_HASH_FULL)));
+    r.always_reachable = vec!["10.3.0.1/32".into(), "10.5.0.1/32".into()];
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:set_full".to_string()),
+        "{resp:?}"
+    );
+    assert_eq!(take_log(&g.b).len(), 1);
+    assert_eq!(nets(&g.b, sets::STATIC4), ["10.3.0.1/32"]);
+}

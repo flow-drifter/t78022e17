@@ -41,4 +41,11 @@ impl IpsetError {
     pub fn is_no_set(&self) -> bool {
         matches!(self, IpsetError::Kernel(2))
     }
+    /// Transport-level failure after which the netlink socket is dropped and reopened.
+    pub fn is_transport(&self) -> bool {
+        matches!(
+            self,
+            IpsetError::Io(_) | IpsetError::Timeout | IpsetError::Decode(_)
+        )
+    }
 }

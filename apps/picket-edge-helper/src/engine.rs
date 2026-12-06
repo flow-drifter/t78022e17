@@ -557,7 +557,7 @@ impl<B: Backend> Engine<B> {
                 pending.push(format!("entries:{set}:{}", e.reason()));
                 continue;
             }
-            let adds: Vec<SetOp> = want
+            let mut adds: Vec<SetOp> = want
                 .difference(&have)
                 .map(|(ip, c)| SetOp {
                     set,
@@ -565,6 +565,32 @@ impl<B: Backend> Engine<B> {
                     timeout: None,
                 })
                 .collect();
+            // Add before deleting so replacements that fit keep continuous allow/exempt coverage.
+            // If the set is at maxelem, retry only the additions rejected with set_full once
+            // deletions have freed space.
+            let mut failed: Option<String> = None;
+            let mut set_full_reason: Option<String> = None;
+            if !adds.is_empty() {
+                let mut res = self.b.ipset_add_ctl(&adds).into_iter();
+                adds.retain(|_| match res.next() {
+                    Some(Ok(())) => false,
+                    Some(Err(e)) if e.is_set_full() => {
+                        set_full_reason = Some(e.reason());
+                        true
+                    }
+                    Some(Err(e)) => {
+                        failed.get_or_insert_with(|| e.reason());
+                        false
+                    }
+                    None => {
+                        failed.get_or_insert_with(|| "short_batch".into());
+                        false
+                    }
+                });
+                if adds.is_empty() {
+                    adds.shrink_to_fit();
+                }
+            }
             let dels: Vec<SetOp> = have
                 .difference(&want)
                 .map(|(ip, c)| SetOp {
@@ -573,15 +599,37 @@ impl<B: Backend> Engine<B> {
                     timeout: None,
                 })
                 .collect();
-            let mut failed = None;
-            for r in self
-                .b
-                .ipset_add_ctl(&adds)
-                .into_iter()
-                .chain(self.b.ipset_del_ctl(&dels))
-            {
-                if let Err(e) = r {
-                    failed = Some(e.reason());
+            drop(want);
+            drop(have);
+            let mut freed = false;
+            if !dels.is_empty() {
+                let res = self.b.ipset_del_ctl(&dels);
+                if res.len() != dels.len() {
+                    failed.get_or_insert_with(|| "short_batch".into());
+                }
+                for r in res {
+                    match r {
+                        Ok(()) => freed = true,
+                        Err(e) => {
+                            failed.get_or_insert_with(|| e.reason());
+                        }
+                    }
+                }
+            }
+            drop(dels);
+            if !adds.is_empty() {
+                if freed {
+                    let res = self.b.ipset_add_ctl(&adds);
+                    if res.len() != adds.len() {
+                        failed.get_or_insert_with(|| "short_batch".into());
+                    }
+                    for r in res {
+                        if let Err(e) = r {
+                            failed.get_or_insert_with(|| e.reason());
+                        }
+                    }
+                } else {
+                    failed.get_or_insert_with(|| set_full_reason.unwrap_or_else(|| "set_full".into()));
                 }
             }
             if let Some(r) = failed {

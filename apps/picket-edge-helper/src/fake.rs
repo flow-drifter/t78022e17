@@ -250,6 +250,23 @@ impl FakeTable {
     }
 }
 
+/// One control-path add or delete batch recorded when [`FakeState::ctl_log`] is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CtlLog {
+    Add {
+        set: &'static str,
+        elems: Vec<Elem>,
+    },
+    Del {
+        set: &'static str,
+        elems: Vec<Elem>,
+        /// Members present in `set` immediately before the deletions ran.
+        before: Vec<Elem>,
+    },
+}
+
+pub type ListHook = Box<dyn FnOnce(&FakeBackend) + Send>;
+
 pub struct FakeState {
     pub sets: BTreeMap<String, FakeSet>,
     pub list_sets: BTreeMap<String, FakeListSet>,
@@ -276,6 +293,18 @@ pub struct FakeState {
     /// Time each control-path add batch takes: the clocks move on by this after it is applied
     /// (a slow restore).
     pub add_ctl_delay: Duration,
+    /// Time each control-path delete batch takes after it is applied.
+    pub del_ctl_delay: Duration,
+    /// Time each `ipset_header` read takes (before returning).
+    pub header_delay: Duration,
+    /// Time `ipset_list` waits before observing members.
+    pub list_before_delay: Duration,
+    /// Time `ipset_list` advances between successive emitted rows.
+    pub list_per_row_delay: Duration,
+    /// Time `ipset_list` advances after emitting all rows.
+    pub list_after_delay: Duration,
+    /// Optional one-shot hook run at the end of `ipset_list` (after all rows are emitted).
+    pub on_list_after: Option<ListHook>,
     /// Sets whose creation fails with a netlink timeout.
     pub create_fail: Vec<String>,
     /// Sets whose listing fails with a netlink timeout.
@@ -285,6 +314,14 @@ pub struct FakeState {
     pub list_header_override: BTreeMap<String, SetHeader>,
     /// Sets whose control-path adds and deletes fail with a netlink timeout.
     pub ctl_write_fail: Vec<String>,
+    /// Optional per-call stateful faults on `ipset_add_ctl`: `(completed, err)` applies the first
+    /// `completed` ops normally and fails the rest with `err`.
+    pub add_ctl_faults: VecDeque<(usize, IpsetError)>,
+    /// Optional per-call stateful faults on `ipset_del_ctl`: `(completed, err)` applies the first
+    /// `completed` ops normally and fails the rest with `err`.
+    pub del_ctl_faults: VecDeque<(usize, IpsetError)>,
+    /// When `Some`, records each control-path add/delete batch.
+    pub ctl_log: Option<Vec<CtlLog>>,
 }
 
 pub struct FakeBackend {
@@ -331,10 +368,19 @@ impl FakeBackend {
                 write_fail: false,
                 addr_reads: 0,
                 add_ctl_delay: Duration::ZERO,
+                del_ctl_delay: Duration::ZERO,
+                header_delay: Duration::ZERO,
+                list_before_delay: Duration::ZERO,
+                list_per_row_delay: Duration::ZERO,
+                list_after_delay: Duration::ZERO,
+                on_list_after: None,
                 create_fail: Vec::new(),
                 list_fail: Vec::new(),
                 list_header_override: BTreeMap::new(),
                 ctl_write_fail: Vec::new(),
+                add_ctl_faults: VecDeque::new(),
+                del_ctl_faults: VecDeque::new(),
+                ctl_log: None,
             }),
             gate: Arc::new((Mutex::new(None), Condvar::new())),
             probe_hang: AtomicBool::new(false),
@@ -527,16 +573,12 @@ impl FakeBackend {
             })
             .count() as u32
     }
-}
-
-impl Backend for FakeBackend {
-    fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
-        let mut st = self.st();
+    fn header_of(st: &mut FakeState, name: &str) -> Option<SetHeader> {
         let now = st.mono;
-        let refs = Self::references(&st, name);
+        let refs = Self::references(st, name);
         if let Some(s) = st.sets.get_mut(name) {
             Self::purge(s, now);
-            return Ok(Some(SetHeader {
+            return Some(SetHeader {
                 name: name.into(),
                 type_name: s.set_type.name().into(),
                 family: Some(s.family),
@@ -546,10 +588,10 @@ impl Backend for FakeBackend {
                 references: Some(refs),
                 timeout: s.timeout,
                 undecoded: 0,
-            }));
+            });
         }
         if let Some(ls) = st.list_sets.get(name) {
-            return Ok(Some(SetHeader {
+            return Some(SetHeader {
                 name: name.into(),
                 type_name: ls.type_name.clone(),
                 family: ls.family,
@@ -559,9 +601,20 @@ impl Backend for FakeBackend {
                 references: Some(refs),
                 timeout: None,
                 undecoded: 0,
-            }));
+            });
         }
-        Ok(None)
+        None
+    }
+}
+
+impl Backend for FakeBackend {
+    fn ipset_header(&self, name: &str) -> Result<Option<SetHeader>, IpsetError> {
+        let delay = self.st().header_delay;
+        if !delay.is_zero() {
+            self.advance(delay);
+        }
+        let mut st = self.st();
+        Ok(Self::header_of(&mut st, name))
     }
 
     fn ipset_create(&self, spec: &CreateSpec) -> Result<(), IpsetError> {
@@ -601,43 +654,76 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_list(&self, name: &str, sink: &mut dyn FnMut(Member)) -> Result<SetHeader, IpsetError> {
-        if self.st().list_fail.iter().any(|s| s == name) {
+        let (list_fail, before_delay, per_row_delay, after_delay) = {
+            let st = self.st();
+            (
+                st.list_fail.iter().any(|s| s == name),
+                st.list_before_delay,
+                st.list_per_row_delay,
+                st.list_after_delay,
+            )
+        };
+        if list_fail {
             return Err(IpsetError::Timeout);
         }
-        let mut h = if let Some(ov) = self.st().list_header_override.get(name).cloned() {
-            ov
-        } else {
-            self.ipset_header(name)?.ok_or(IpsetError::Kernel(2))?
-        };
-        let now = self.st().mono;
-        let members: Option<Vec<(Elem, Option<Duration>, bool)>> = {
-            let st = self.st();
-            st.sets.get(name).map(|s| {
+        if !before_delay.is_zero() {
+            self.advance(before_delay);
+        }
+        let (h, now, members) = {
+            let mut st = self.st();
+            let mut h = if let Some(ov) = st.list_header_override.get(name).cloned() {
+                ov
+            } else {
+                Self::header_of(&mut st, name).ok_or(IpsetError::Kernel(2))?
+            };
+            let now = st.mono;
+            let members: Option<Vec<(Elem, Option<Duration>, bool)>> = st.sets.get(name).map(|s| {
                 s.members
                     .iter()
                     .map(|(e, x)| (*e, *x, s.nomatch.contains(e)))
                     .collect()
-            })
-        };
-        let Some(members) = members else {
-            let st = self.st();
-            if let Some(ls) = st.list_sets.get(name) {
+            });
+            if members.is_none()
+                && let Some(ls) = st.list_sets.get(name)
+            {
                 h.undecoded = ls.members.len() as u32 + ls.undecoded;
             }
-            return Ok(h);
+            (h, now, members)
         };
-        let timed = h.timeout.is_some();
-        for (e, exp, nomatch) in members {
-            let timeout = match (timed, exp) {
-                (false, _) => None,
-                (true, None) => Some(0),
-                (true, Some(x)) => Some(((x - now).as_secs() as u32).max(1)),
-            };
-            sink(Member {
-                elem: e,
-                timeout,
-                nomatch,
-            });
+        if let Some(members) = members {
+            let timed = h.timeout.is_some();
+            for (idx, (e, exp, nomatch)) in members.into_iter().enumerate() {
+                if idx > 0 && !per_row_delay.is_zero() {
+                    self.advance(per_row_delay);
+                }
+                let row_now = if per_row_delay.is_zero() {
+                    now
+                } else {
+                    self.st().mono
+                };
+                let timeout = match (timed, exp) {
+                    (false, _) => None,
+                    (true, None) => Some(0),
+                    (true, Some(x)) => {
+                        if x <= row_now {
+                            continue;
+                        }
+                        Some(((x - row_now).as_secs() as u32).max(1))
+                    }
+                };
+                sink(Member {
+                    elem: e,
+                    timeout,
+                    nomatch,
+                });
+            }
+        }
+        if !after_delay.is_zero() {
+            self.advance(after_delay);
+        }
+        let hook = self.st().on_list_after.take();
+        if let Some(f) = hook {
+            f(self);
         }
         Ok(h)
     }
@@ -646,10 +732,13 @@ impl Backend for FakeBackend {
         if self.st().list_fail.iter().any(|s| s == name) {
             return Err(IpsetError::Timeout);
         }
-        let mut h = if let Some(ov) = self.st().list_header_override.get(name).cloned() {
-            ov
-        } else {
-            self.ipset_header(name)?.ok_or(IpsetError::Kernel(2))?
+        let mut h = {
+            let mut st = self.st();
+            if let Some(ov) = st.list_header_override.get(name).cloned() {
+                ov
+            } else {
+                Self::header_of(&mut st, name).ok_or(IpsetError::Kernel(2))?
+            }
         };
         let data = {
             let st = self.st();
@@ -676,10 +765,32 @@ impl Backend for FakeBackend {
     }
 
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+        if let Some(first) = ops.first() {
+            let mut st = self.st();
+            if let Some(log) = st.ctl_log.as_mut() {
+                log.push(CtlLog::Add {
+                    set: first.set,
+                    elems: ops.iter().map(|o| o.elem).collect(),
+                });
+            }
+        }
         if let Some(r) = self.ctl_write_refused(ops) {
             return r;
         }
-        let r = self.do_add(ops);
+        let fault = if ops.is_empty() {
+            None
+        } else {
+            self.st().add_ctl_faults.pop_front()
+        };
+        let r = match fault {
+            Some((at, err)) => {
+                let split = at.min(ops.len());
+                let mut r = self.do_add(&ops[..split]);
+                r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
+                r
+            }
+            None => self.do_add(ops),
+        };
         let delay = self.st().add_ctl_delay;
         if !delay.is_zero() && !ops.is_empty() {
             self.advance(delay);
@@ -687,10 +798,40 @@ impl Backend for FakeBackend {
         r
     }
     fn ipset_del_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
+        if let Some(first) = ops.first()
+            && self.st().ctl_log.is_some()
+        {
+            let before = self.members(first.set).into_iter().map(|(e, _)| e).collect();
+            if let Some(log) = self.st().ctl_log.as_mut() {
+                log.push(CtlLog::Del {
+                    set: first.set,
+                    elems: ops.iter().map(|o| o.elem).collect(),
+                    before,
+                });
+            }
+        }
         if let Some(r) = self.ctl_write_refused(ops) {
             return r;
         }
-        self.do_del(ops)
+        let fault = if ops.is_empty() {
+            None
+        } else {
+            self.st().del_ctl_faults.pop_front()
+        };
+        let r = match fault {
+            Some((at, err)) => {
+                let split = at.min(ops.len());
+                let mut r = self.do_del(&ops[..split]);
+                r.extend(std::iter::repeat_n(Err(err), ops.len() - split));
+                r
+            }
+            None => self.do_del(ops),
+        };
+        let delay = self.st().del_ctl_delay;
+        if !delay.is_zero() && !ops.is_empty() {
+            self.advance(delay);
+        }
+        r
     }
     fn ipset_add(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         self.do_add(ops)
