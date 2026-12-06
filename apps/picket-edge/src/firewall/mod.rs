@@ -2587,17 +2587,24 @@ impl FwClient {
     /// Waits until a replay of the stored allows is asked for ([`Self::request_replay`]).
     pub async fn wait_replay(&self) {
         loop {
-            if self.replay_due.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if self.replay_due.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
             self.replay_ready.notified().await;
         }
     }
 
-    /// The replay a [`Self::request_replay`] asked for: [`Self::replay_allows`], then a reconcile.
-    pub fn replay(&self) {
-        self.replay_allows();
+    /// Replays stored allows and requests reconciliation. Returns false if replay must wait for readiness.
+    pub fn replay(&self) -> bool {
+        // Claim this request only once the worker can run it synchronously. A request arriving
+        // during replay stays pending for another pass, even if this pass succeeds.
+        self.replay_due.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !self.replay_allows() {
+            self.request_replay();
+            return false;
+        }
         self.reconcile_soon();
+        true
     }
 
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised, policy is
@@ -2606,14 +2613,18 @@ impl FwClient {
     ///
     /// Samples the wall clock and committed allow snapshot INSIDE the shadow lock so a pre-lock
     /// allow list can never reinstate an allow revoked or shortened concurrently, and skips any
-    /// target not verified non-local against a fresh complete interface table.
-    pub fn replay_allows(&self) {
+    /// target not verified non-local against a fresh complete interface table. Returns false when
+    /// the clock or inventory prevented a complete pass.
+    pub fn replay_allows(&self) -> bool {
+        use crate::bypass::{ExpandEligibility, expand_ip_allow_eligibility};
+
+        let mut complete = true;
         let mut out = Outbox::new(self);
         self.before_replay_lock();
         {
             let mut sh = self.shadow();
             if !self.clock.synced() || !self.interfaces.has_fresh_complete_local_table() {
-                return;
+                return false;
             }
             let now_wall = Timestamp::now();
             let now = self.now_s();
@@ -2628,11 +2639,13 @@ impl FwClient {
                 else {
                     continue;
                 };
-                let Ok(dst) = a.target.parse::<IpAddr>().map(|ip| ip.to_canonical()) else {
-                    continue;
-                };
-                if !crate::bypass::allowable_ip(dst, &self.interfaces) {
-                    continue;
+                match expand_ip_allow_eligibility(&a.target, &self.interfaces) {
+                    ExpandEligibility::Allowed(_) => {}
+                    ExpandEligibility::Disallowed => continue,
+                    ExpandEligibility::DeferredUncertain(_) => {
+                        complete = false;
+                        continue;
+                    }
                 }
                 let allow_exp = now + left;
                 let owner = owner_of(&a.device);
@@ -2650,6 +2663,7 @@ impl FwClient {
             }
         }
         out.finish();
+        complete
     }
 
     #[cfg(test)]
@@ -7447,7 +7461,9 @@ mod tests {
         saturate(&c, &f).await;
         let c2 = Arc::clone(&c);
         assert!(
-            returns_within(Duration::from_secs(2), move || c2.replay_allows()),
+            returns_within(Duration::from_secs(2), move || {
+                c2.replay_allows();
+            }),
             "replay_allows returns with the queue full"
         );
         let k = pkey("192.168.1.10", "100.64.0.2");
@@ -7824,6 +7840,19 @@ mod tests {
             "stale unavailable inventory must block replay_allows"
         );
 
+        // A worker observing the request may retire before replay. The next worker still
+        // sees it. If readiness is then lost at the firewall lock, the request must survive.
+        tokio::time::timeout(Duration::from_secs(1), c.wait_replay())
+            .await
+            .expect("observing the request must not consume it");
+        c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        let at_lock = Arc::clone(&c);
+        c.set_before_replay_lock_for_test(move || at_lock.interfaces.mark_unavailable());
+        assert!(!c.replay());
+        tokio::time::timeout(Duration::from_secs(1), c.wait_replay())
+            .await
+            .expect("readiness lost at the lock must leave replay pending");
+
         // Recover fresh complete inventory (`dst_local` is local!). Immediately before
         // `replay_allows()` takes the shadow lock, revoke `a-revoke` and shorten `a-keep` to 60s:
         // `replay_allows()` must read the committed store inside the shadow lock, never reinstate
@@ -7842,7 +7871,8 @@ mod tests {
                 .unwrap();
             c_hook.allows.upsert(shorter).unwrap();
         });
-        c.replay_allows();
+        assert!(c.replay());
+        assert!(!c.replay_due.load(std::sync::atomic::Ordering::SeqCst));
         assert!(
             c.live_exp(&pkey("192.168.1.10", "93.184.216.102")).is_none(),
             "revoked allow must never be reinstated from a pre-lock allow list"

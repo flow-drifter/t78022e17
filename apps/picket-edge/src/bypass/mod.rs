@@ -1968,7 +1968,9 @@ impl Bypass {
         {
             return false;
         }
-        edge.fw.replay();
+        if !edge.fw.replay() {
+            return false;
+        }
         #[cfg(test)]
         self.replays_completed.fetch_add(1, Ordering::SeqCst);
         true
@@ -2057,7 +2059,7 @@ impl Bypass {
                 _ = self.deferred_retry.notified() => {
                     self.take_ready_catch_up(&edge)
                 }
-                () = edge.fw.wait_replay() => {
+                () = edge.fw.wait_replay(), if !replay_held => {
                     replay_held = true;
                     self.take_ready_catch_up(&edge)
                 }
@@ -2212,13 +2214,13 @@ fn retime_ip_allowed(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExpandEligibility {
+pub(crate) enum ExpandEligibility {
     Allowed(IpAddr),
     DeferredUncertain(IpAddr),
     Disallowed,
 }
 
-fn expand_ip_allow_eligibility(target: &str, interfaces: &Interfaces) -> ExpandEligibility {
+pub(crate) fn expand_ip_allow_eligibility(target: &str, interfaces: &Interfaces) -> ExpandEligibility {
     let Ok(ip) = target.parse::<IpAddr>() else {
         return ExpandEligibility::Disallowed;
     };
