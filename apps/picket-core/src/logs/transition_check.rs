@@ -204,10 +204,15 @@ pub fn pinned_revisions(c: &Connection, log_cutoff: &str) -> rusqlite::Result<Pi
                 "SELECT edge_id, boot, prev_object_id, target_object_id, leftover_objects_json
                  FROM activation_windows
                  WHERE status IN ('open', 'pending')
-                   AND ({} OR {} OR (first_query_at IS NOT NULL AND {}))",
+                   AND ({} OR {} OR (first_query_at IS NOT NULL AND {}) OR {})",
                 crate::blobs::negative_year_at_or_after_sql(BOUNDARY_EXPR, "?1", "?2"),
                 crate::blobs::negative_year_at_or_after_sql(QUERY_EXPR, "?1", "?2"),
                 crate::blobs::negative_year_at_or_after_sql("first_query_at", "?1", "?2"),
+                crate::blobs::negative_year_reversed_at_or_after_year_sql(
+                    "first_query_at",
+                    "last_query_at",
+                    "?1",
+                ),
             ))?;
             st.query_map(params![year, rest], map_row)?
                 .collect::<rusqlite::Result<_>>()?
@@ -294,7 +299,343 @@ fn event_id_field(e: &EventRecord, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn event_attempt_id(e: &EventRecord) -> Option<String> {
+/// Pre-upgrade lexical `min`/`max` on multi-event negative-year bounds (`first_query_at` in a
+/// later negative year than `last_query_at`) could drop intermediate or later timestamps within
+/// `first_query_at`'s year. These helpers recover the true `(first_query_at, last_query_at)` pair
+/// from retained query-log partitions using the existing `(edge_id, attempt_id)` indexes.
+#[derive(Clone, Copy)]
+enum LegacyBoundsTable {
+    Windows,
+    QueryBounds,
+}
+
+struct LegacyBoundsCandidate {
+    table: LegacyBoundsTable,
+    edge_id: String,
+    attempt_id: String,
+    stored_first: String,
+    stored_last: String,
+    min_hour: Timestamp,
+    max_hour: Timestamp,
+}
+
+fn negative_year_start(year: i32) -> Timestamp {
+    i16::try_from(year)
+        .ok()
+        .and_then(|y| jiff::civil::Date::new(y, 1, 1).ok())
+        .and_then(|d| jiff::tz::Offset::UTC.to_timestamp(d.at(0, 0, 0, 0)).ok())
+        .unwrap_or(Timestamp::MIN)
+}
+
+fn legacy_candidate(
+    table: LegacyBoundsTable,
+    edge_id: String,
+    attempt_id: String,
+    stored_first: String,
+    stored_last: String,
+) -> Option<LegacyBoundsCandidate> {
+    let (fy, fr) = crate::blobs::parse_negative_year_ts(&stored_first)?;
+    let (ly, lr) = crate::blobs::parse_negative_year_ts(&stored_last)?;
+    if (fy, fr) <= (ly, lr) {
+        return None;
+    }
+    // Retained events for this reversed pair lie in `[start of ly, end of fy]`, plus `+1 hour`
+    // (`start of fy + 1`) so legacy pre-epoch last-second records filed in the neighbour partition
+    // are recovered too.
+    let min_hour = negative_year_start(ly);
+    let max_hour = negative_year_start(fy.saturating_add(1));
+    Some(LegacyBoundsCandidate {
+        table,
+        edge_id,
+        attempt_id,
+        stored_first,
+        stored_last,
+        min_hour,
+        max_hour,
+    })
+}
+
+async fn repair_legacy_candidates(
+    db: &crate::db::Db,
+    logs: &super::LogStore,
+    candidates: Vec<LegacyBoundsCandidate>,
+) -> Result<usize> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let store = logs.clone();
+    let recovered: Vec<(LegacyBoundsTable, String, String, String, String)> =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut bounds: Vec<(String, String)> = candidates
+                .iter()
+                .map(|c| (c.stored_last.clone(), c.stored_first.clone()))
+                .collect();
+            let fold = |pair: &mut (String, String), ts: &str| {
+                if crate::blobs::cmp_ts(ts, &pair.0).is_lt() {
+                    pair.0 = ts.to_string();
+                }
+                if crate::blobs::cmp_ts(ts, &pair.1).is_gt() {
+                    pair.1 = ts.to_string();
+                }
+            };
+            let list = store.list()?;
+            for (hour, _) in list {
+                let matching: Vec<usize> = candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| hour >= c.min_hour && hour <= c.max_hour)
+                    .map(|(i, _)| i)
+                    .collect();
+                if matching.is_empty() {
+                    continue;
+                }
+                let Some(part) = store.open(&hour, false)? else {
+                    continue;
+                };
+                let has_events = part.has_column("events", "attempt_id");
+                let has_t_only = part.has_table(super::partition::TRANSITION_ONLY)
+                    && part.has_column(super::partition::TRANSITION_ONLY, "attempt_id");
+                let has_t_seen = part.has_table("transition_only_seen");
+                let hour_lo = crate::util::ts(&hour);
+                let hour_hi = crate::util::ts(&picket_api::time::saturating_sub(
+                    super::partition::hour_end(&hour),
+                    jiff::SignedDuration::from_micros(1),
+                ));
+                for idx in matching {
+                    let cand = &candidates[idx];
+                    if has_events {
+                        // Grouping by `substr(ts, 1, 7)` keeps every group within one year (and
+                        // sign), where SQLite lexical `min`/`max` is exact while using
+                        // `events_attempt(edge_id, attempt_id)`.
+                        let mut st = part.conn.prepare_cached(
+                            "SELECT min(ts), max(ts) FROM events
+                             WHERE edge_id = ?1 AND attempt_id = ?2
+                             GROUP BY substr(ts, 1, 7)",
+                        )?;
+                        let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
+                        while let Some(r) = rows.next()? {
+                            if let Some(lo) = r.get::<_, Option<String>>(0)? {
+                                fold(&mut bounds[idx], &lo);
+                            }
+                            if let Some(hi) = r.get::<_, Option<String>>(1)? {
+                                fold(&mut bounds[idx], &hi);
+                            }
+                        }
+                    }
+                    if has_t_only {
+                        let mut st = part.conn.prepare_cached(&format!(
+                            "SELECT min(ts), max(ts) FROM {}
+                             WHERE edge_id = ?1 AND attempt_id = ?2
+                             GROUP BY substr(ts, 1, 7)",
+                            super::partition::TRANSITION_ONLY
+                        ))?;
+                        let mut rows = st.query(params![cand.edge_id, cand.attempt_id])?;
+                        while let Some(r) = rows.next()? {
+                            if let Some(lo) = r.get::<_, Option<String>>(0)? {
+                                fold(&mut bounds[idx], &lo);
+                            }
+                            if let Some(hi) = r.get::<_, Option<String>>(1)? {
+                                fold(&mut bounds[idx], &hi);
+                            }
+                        }
+                    }
+                    if has_t_seen {
+                        let overflowed = part
+                            .conn
+                            .prepare_cached(
+                                "SELECT 1 FROM transition_only_seen
+                                 WHERE edge_id = ?1 AND attempt_id = ?2 AND kept = 0
+                                 LIMIT 1",
+                            )?
+                            .exists(params![cand.edge_id, cand.attempt_id])?;
+                        if overflowed {
+                            fold(&mut bounds[idx], &hour_lo);
+                            fold(&mut bounds[idx], &hour_hi);
+                        }
+                    }
+                }
+            }
+            Ok(candidates
+                .into_iter()
+                .zip(bounds)
+                .map(|(c, (lo, hi))| (c.table, c.edge_id, c.attempt_id, lo, hi))
+                .collect())
+        })
+        .await??;
+
+    let count = recovered.len();
+    db.write(move |c| {
+        static UPDATE_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE activation_windows
+                 SET first_query_at = {},
+                     last_query_at = {}
+                 WHERE edge_id = ?1 AND attempt_id = ?2",
+                crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+                crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
+            )
+        });
+        static UPDATE_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE activation_query_bounds
+                 SET first_query_at = {},
+                     last_query_at = {}
+                 WHERE edge_id = ?1 AND attempt_id = ?2",
+                crate::blobs::ts_bounds_min_sql("first_query_at", "last_query_at", "?3"),
+                crate::blobs::ts_bounds_max_sql("first_query_at", "last_query_at", "?4"),
+            )
+        });
+        let tx = c.transaction()?;
+        {
+            let mut upd_win = tx.prepare_cached(&UPDATE_WIN_SQL)?;
+            let mut upd_bounds = tx.prepare_cached(&UPDATE_BOUNDS_SQL)?;
+            for (table, edge_id, attempt_id, lo, hi) in &recovered {
+                match table {
+                    LegacyBoundsTable::Windows => {
+                        upd_win.execute(params![edge_id, attempt_id, lo, hi])?;
+                    }
+                    LegacyBoundsTable::QueryBounds => {
+                        upd_bounds.execute(params![edge_id, attempt_id, lo, hi])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?;
+    Ok(count)
+}
+
+/// Repairs up to `limit` legacy reversed negative-year rows across `activation_windows` and
+/// `activation_query_bounds` by recovering exact bounds from retained partitions. Returns the
+/// number of rows repaired (`0` on ordinary deployments with no reversed rows).
+pub(crate) async fn repair_legacy_reversed_bounds(
+    db: &crate::db::Db,
+    logs: &super::LogStore,
+    limit: usize,
+) -> Result<usize> {
+    if limit == 0 {
+        return Ok(0);
+    }
+    let lim = i64::try_from(limit).unwrap_or(64);
+    let candidates: Vec<LegacyBoundsCandidate> = db
+        .read(move |c| {
+            static FIND_WIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "SELECT edge_id, attempt_id, first_query_at, last_query_at
+                     FROM activation_windows
+                     WHERE {}
+                     LIMIT ?1",
+                    crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                )
+            });
+            static FIND_BOUNDS_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "SELECT edge_id, attempt_id, first_query_at, last_query_at
+                     FROM activation_query_bounds
+                     WHERE {}
+                     LIMIT ?1",
+                    crate::blobs::negative_year_reversed_sql("first_query_at", "last_query_at"),
+                )
+            });
+            let mut out = Vec::new();
+            {
+                let mut st = c.prepare_cached(&FIND_WIN_SQL)?;
+                let mut rows = st.query([lim])?;
+                while let Some(r) = rows.next()? {
+                    if let Some(cand) = legacy_candidate(
+                        LegacyBoundsTable::Windows,
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                    ) {
+                        out.push(cand);
+                    }
+                }
+            }
+            let remaining = lim.saturating_sub(i64::try_from(out.len()).unwrap_or(lim));
+            if remaining > 0 {
+                let mut st = c.prepare_cached(&FIND_BOUNDS_SQL)?;
+                let mut rows = st.query([remaining])?;
+                while let Some(r) = rows.next()? {
+                    if let Some(cand) = legacy_candidate(
+                        LegacyBoundsTable::QueryBounds,
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                    ) {
+                        out.push(cand);
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await?;
+    repair_legacy_candidates(db, logs, candidates).await
+}
+
+/// Repairs any legacy reversed negative-year rows for `(edge, attempts)` before a batch mutates or
+/// transfers their bounds so an omitted later timestamp in `first_query_at`'s year is recovered
+/// before normalization removes the reversal marker.
+pub(crate) async fn repair_legacy_reversed_attempts(
+    db: &crate::db::Db,
+    logs: &super::LogStore,
+    edge: &str,
+    attempts: &[String],
+) -> Result<usize> {
+    if attempts.is_empty() {
+        return Ok(0);
+    }
+    let edge_s = edge.to_string();
+    let attempts = attempts.to_vec();
+    let candidates: Vec<LegacyBoundsCandidate> = db
+        .read(move |c| {
+            let mut out = Vec::new();
+            let mut q_win = c.prepare_cached(
+                "SELECT first_query_at, last_query_at FROM activation_windows
+                 WHERE edge_id = ?1 AND attempt_id = ?2
+                   AND first_query_at >= '-' AND first_query_at < '.'
+                   AND last_query_at >= '-' AND last_query_at < '.'",
+            )?;
+            let mut q_bounds = c.prepare_cached(
+                "SELECT first_query_at, last_query_at FROM activation_query_bounds
+                 WHERE edge_id = ?1 AND attempt_id = ?2
+                   AND first_query_at >= '-' AND first_query_at < '.'
+                   AND last_query_at >= '-' AND last_query_at < '.'",
+            )?;
+            for aid in &attempts {
+                if let Some((f, l)) = q_win
+                    .query_row(params![edge_s, aid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                    && let Some(cand) =
+                        legacy_candidate(LegacyBoundsTable::Windows, edge_s.clone(), aid.clone(), f, l)
+                {
+                    out.push(cand);
+                }
+                if let Some((f, l)) = q_bounds
+                    .query_row(params![edge_s, aid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .optional()?
+                    && let Some(cand) =
+                        legacy_candidate(LegacyBoundsTable::QueryBounds, edge_s.clone(), aid.clone(), f, l)
+                {
+                    out.push(cand);
+                }
+            }
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await?;
+    repair_legacy_candidates(db, logs, candidates).await
+}
+
+/// Checks if `e` carries a valid activation `attempt_id`.
+pub(crate) fn event_attempt_id(e: &EventRecord) -> Option<String> {
     decode::event_str(e, "attempt_id")
         .filter(|s| decode::is_boot_id(s))
         .map(str::to_string)
@@ -1859,7 +2200,45 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
     let store = state.logs.writer().store().clone();
     let mut cache: Option<PartitionCache> = None;
     let mut done = 0usize;
-    for w in windows {
+    for mut w in windows {
+        if let (Some(f), Some(l)) = (w.first_query_at.as_deref(), w.last_query_at.as_deref())
+            && crate::blobs::is_reversed_negative_pair(f, l)
+        {
+            if let Err(e) = repair_legacy_reversed_attempts(
+                &state.db,
+                &store,
+                &w.edge_id,
+                std::slice::from_ref(&w.attempt_id),
+            )
+            .await
+            {
+                tracing::warn!(
+                    edge = %w.edge_id,
+                    attempt = %w.attempt_id,
+                    error = %format!("{e:#}"),
+                    "legacy reversed bounds recovery failed before transition replay; keeping open bounds"
+                );
+            }
+            let (e_id, a_id) = (w.edge_id.clone(), w.attempt_id.clone());
+            if let Ok(Some((nf, nl))) = state
+                .db
+                .read(move |c| {
+                    Ok::<_, anyhow::Error>(
+                        c.query_row(
+                            "SELECT first_query_at, last_query_at FROM activation_windows
+                             WHERE edge_id = ?1 AND attempt_id = ?2",
+                            params![e_id, a_id],
+                            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+            {
+                w.first_query_at = nf;
+                w.last_query_at = nl;
+            }
+        }
         let current_cache = match cache.take() {
             Some(c) => c,
             None => {
@@ -3156,6 +3535,14 @@ struct WindowPage {
 /// lower bound open so pre-boundary queries are never skipped; open windows leave the upper bound
 /// open.
 fn window_hour_bounds(w: &WindowRow) -> (Option<Timestamp>, Option<Timestamp>) {
+    // An unrecovered legacy reversed negative-year bound pair may have omitted earlier events in
+    // `last_query_at`'s year or later events in `first_query_at`'s year; leave scan bounds open so
+    // retained partitions are not skipped.
+    if let (Some(f), Some(l)) = (w.first_query_at.as_deref(), w.last_query_at.as_deref())
+        && crate::blobs::is_reversed_negative_pair(f, l)
+    {
+        return (None, None);
+    }
     let started = w.started_at.parse::<Timestamp>().ok();
     let closed = w.closed_at.as_deref().and_then(|s| s.parse::<Timestamp>().ok());
     let first_q = w

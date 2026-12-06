@@ -270,6 +270,51 @@ pub(crate) fn ts_ge_sql(a: &str, b: &str) -> String {
     )
 }
 
+/// True when both `first` and `last` are negative-year timestamps and `first` is temporally later
+/// than `last` — the signature of pre-upgrade lexical `min`/`max` across multiple negative years,
+/// which could also omit later events within `first`'s year.
+pub(crate) fn is_reversed_negative_pair(first: &str, last: &str) -> bool {
+    let (Some((fy, fr)), Some((ly, lr))) = (parse_negative_year_ts(first), parse_negative_year_ts(last))
+    else {
+        return false;
+    };
+    (fy, fr) > (ly, lr)
+}
+
+/// SQLite predicate matching rows whose `(first_col, last_col)` are both non-null negative-year
+/// timestamps with `first_col` temporally strictly after `last_col` (legacy lexical `min`/`max`
+/// reversal across negative years). Short-circuits immediately for non-negative years.
+pub(crate) fn negative_year_reversed_sql(first_col: &str, last_col: &str) -> String {
+    format!(
+        "({first_col} IS NOT NULL AND {last_col} IS NOT NULL \
+          AND {first_col} >= '-' AND {first_col} < '.' \
+          AND {last_col} >= '-' AND {last_col} < '.' \
+          AND instr(substr({first_col}, 2), '-') > 1 \
+          AND instr(substr({last_col}, 2), '-') > 1 \
+          AND (CAST(substr({first_col}, 1, instr(substr({first_col}, 2), '-')) AS INTEGER) \
+               > CAST(substr({last_col}, 1, instr(substr({last_col}, 2), '-')) AS INTEGER) \
+               OR (CAST(substr({first_col}, 1, instr(substr({first_col}, 2), '-')) AS INTEGER) \
+                   = CAST(substr({last_col}, 1, instr(substr({last_col}, 2), '-')) AS INTEGER) \
+                   AND substr({first_col}, instr(substr({first_col}, 2), '-') + 2) \
+                       > substr({last_col}, instr(substr({last_col}, 2), '-') + 2))))"
+    )
+}
+
+/// SQLite predicate matching unrecovered legacy reversed negative-year bounds whose upper negative
+/// year (`first_col`) is at or after `cutoff_year_param`: before recovery scans retained
+/// partitions, omitted events in `first_col`'s year could still be `>= cutoff`, so pins and rows
+/// stay conservatively preserved.
+pub(crate) fn negative_year_reversed_at_or_after_year_sql(
+    first_col: &str,
+    last_col: &str,
+    cutoff_year_param: &str,
+) -> String {
+    format!(
+        "({} AND CAST(substr({first_col}, 1, instr(substr({first_col}, 2), '-')) AS INTEGER) >= {cutoff_year_param})",
+        negative_year_reversed_sql(first_col, last_col)
+    )
+}
+
 /// Up to `limit` blobs of `kinds` registered before `before` (any time with `None`) that nothing
 /// names (module docs): what a collector of those kinds may delete, in its transaction, removing
 /// their files after its commit while still in the writer's turn, so no registration can come
@@ -1095,6 +1140,33 @@ mod tests {
         assert_eq!(pair(1), (Some(neg7.into()), Some(neg5.into())));
         assert_eq!(pair(2), (Some(neg6.into()), Some(neg5.into())));
         assert_eq!(pair(3), (Some(neg6.into()), Some(y0.into())));
+
+        // Legacy reversed negative-year detection predicates.
+        let rev_sql = format!("SELECT {}", negative_year_reversed_sql("?1", "?2"));
+        let rev_yr_sql = format!(
+            "SELECT {}",
+            negative_year_reversed_at_or_after_year_sql("?1", "?2", "?3")
+        );
+        let neg5_early = "-000005-01-01T02:00:00.000000Z";
+        let is_rev = |a: &str, b: &str| -> bool {
+            c.query_row(&rev_sql, [a, b], |r| r.get::<_, i64>(0)).unwrap() != 0
+        };
+        let is_rev_yr = |a: &str, b: &str, yr: i32| -> bool {
+            c.query_row(&rev_yr_sql, rusqlite::params![a, b, yr], |r| r.get::<_, i64>(0))
+                .unwrap()
+                != 0
+        };
+        assert!(is_reversed_negative_pair(neg5_early, neg6));
+        assert!(is_rev(neg5_early, neg6));
+        assert!(is_rev_yr(neg5_early, neg6, -5));
+        assert!(is_rev_yr(neg5_early, neg6, -6));
+        assert!(!is_rev_yr(neg5_early, neg6, -4));
+        // Already ordered negative pair or non-negative pair is not reversed.
+        assert!(!is_reversed_negative_pair(neg6, neg5_early));
+        assert!(!is_rev(neg6, neg5_early));
+        assert!(!is_rev(neg5_early, neg5));
+        assert!(!is_rev(neg5_early, y0));
+        assert!(!is_rev(y0, neg6));
     }
 }
 

@@ -2437,8 +2437,10 @@ async fn unmigrated_reversed_negative_year_bounds_and_windows_preserve_pins_and_
         .await
         .unwrap();
 
-    // 1. Before ANY new ingestion or migration: `pinned_revisions` must recover live `-5` pins
-    // from unmigrated reversed `activation_windows` while excluding expired reversed rows.
+    // 1. Before ANY recovery or ingestion: `pinned_revisions` conservatively preserves pins for
+    // every unrecovered reversed year `-5` window (including `win_expired`, whose reversed
+    // `(-5 02:00, -6 23:00)` could have omitted a later year `-5` event until `EdgesRetention`
+    // checks retained partitions).
     let cutoff_s = fmt(&t_cutoff_neg5);
     let pinned = c
         .state
@@ -2451,8 +2453,9 @@ async fn unmigrated_reversed_negative_year_bounds_and_windows_preserve_pins_and_
         BTreeSet::from([
             ("revpin".into(), head_ids["win_readonly"].clone()),
             ("revpin".into(), head_ids["win_ingest"].clone()),
+            ("revpin".into(), head_ids["win_expired"].clone()),
         ]),
-        "pinned_revisions recovers live -5 timestamp from reversed first_query_at"
+        "pinned_revisions conservatively pins unrecovered reversed year -5 rows before recovery"
     );
 
     // 2. Run EdgesRetention + BundleRetention at cutoff `-5 (04:00)` BEFORE touching readonly rows:
@@ -2827,5 +2830,485 @@ async fn clamped_signed_year_retry_preserves_partition_dedup_and_bounds_across_r
         bounds_y0,
         (fmt(&t_neg1_first), "-000001-12-31T23:59:59.999999Z".into()),
         "retry stays pinned inside -000001-12-31T23 and never advances bounds into year 0"
+    );
+}
+
+/// #130: pre-upgrade multi-event negative-year bounds (`-6 23:00`, `-5 02:00`, `-5 06:00`) stored
+/// by lexical `min`/`max` as `first = -5 02:00, last = -6 23:00` completely omitted `-5 06:00`.
+/// At cutoff `-5 04:00`:
+/// - `pinned_revisions` + `BundleRetention` conservatively preserve pins even before recovery;
+/// - `store_batch` recovers `-5 06:00` before mutating or transferring a reversed row;
+/// - `EdgesRetention` recovers exact bounds from retained partitions (`events` and
+///   `transition_only`) for active (`open`), `pending`, and pre-window `activation_query_bounds`
+///   rows, keeping rows with `-5 06:00` pinned while expiring reversed rows whose retained events
+///   truly stopped at `-5 02:00`, and later expiring the recovered `-5 06:00` rows once cutoff
+///   moves past `06:00`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_multi_event_negative_year_bounds_recover_omitted_latest_and_preserve_pins() {
+    use picket_api::edge_config::Manifest;
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::edges::EdgesRetention;
+    use picket_core::logs::transition_check::pinned_revisions;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    common::wait::park_analysis(&c).await;
+    common::settled(&c).await;
+
+    let edge = common::edge::FakeEdge::registered(&c, "edge-legacy-multi").await;
+    let boot = "b000000000000040";
+    let log_window = c.state.settings().retention.query_logs.as_duration();
+
+    let parse = |s: &str| -> Timestamp { s.parse().unwrap() };
+    let fmt = |t: &Timestamp| -> String { picket_core::util::ts(t) };
+
+    let t_old_ver = parse("-000008-01-01T00:00:00Z");
+    let t_older_q = parse("-000006-12-31T22:00:00Z");
+    let t_q1_neg6 = parse("-000006-12-31T23:00:00Z");
+    let t_neg6_close = parse("-000006-12-31T23:30:00Z");
+    let t_q2_neg5 = parse("-000005-01-01T02:00:00Z");
+    let t_cutoff_04 = parse("-000005-01-01T04:00:00Z");
+    let t_q3_neg5 = parse("-000005-01-01T06:00:00Z");
+    let t_cutoff_07 = parse("-000005-01-01T07:00:00Z");
+
+    let labels = [
+        "open_win",
+        "pending_win",
+        "ingest_win",
+        "transfer_bound",
+        "true_expired",
+    ];
+    let mut head_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut manifest_ids: BTreeMap<&str, String> = BTreeMap::new();
+    let mut reg_blobs: Vec<(String, u64)> = Vec::new();
+    let mut manifests_to_insert: Vec<(String, i64, String)> = Vec::new();
+    for (idx, label) in labels.iter().enumerate() {
+        let payload = format!("legacy-multi-event-head-{label}");
+        let head = picket_core::blobs::write_file(&c.state.data_dir, payload.as_bytes()).unwrap();
+        head_ids.insert(*label, head.clone());
+        reg_blobs.push((head.clone(), payload.len() as u64));
+        let mut m = Manifest::default();
+        m.bundles.insert("multipin".into(), head);
+        let body = serde_json::to_string(&m).unwrap();
+        let mid = picket_api::ids::object_id(body.as_bytes());
+        manifest_ids.insert(*label, mid.clone());
+        manifests_to_insert.push((mid, idx as i64 + 1, body));
+    }
+
+    let aid_open = "ee00000000000001";
+    let aid_pending = "ee00000000000002";
+    let aid_ingest_win = "ee00000000000003";
+    let aid_bound_ro = "ee00000000000004";
+    let aid_bound_xfer = "ee00000000000005";
+    let aid_win_exp = "ee00000000000006";
+    let aid_bound_exp = "ee00000000000007";
+
+    // Write retained log partitions holding the 3 old queries (`-6 23:00`, `-5 02:00`, `-5 06:00`)
+    // for live attempts (covering both `events` and `transition_only`), and only the first 2
+    // queries (`-6 23:00`, `-5 02:00`) for the truly-expired attempts.
+    let store = c.state.logs.writer().store().clone();
+    let mut seq = 1i64;
+    let mut seed_partition_row = |ts: Timestamp, aid: &str, transition_only: bool| {
+        let hour = picket_core::logs::partition::hour_start(&ts);
+        let p = store.open(&hour, true).unwrap().unwrap();
+        let ts_s = fmt(&ts);
+        if transition_only {
+            p.conn
+                .execute(
+                    "INSERT INTO transition_only(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'multi.example', 'allow', ?5)",
+                    rusqlite::params![edge.id, boot, seq, ts_s, aid],
+                )
+                .unwrap();
+        } else {
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision, attempt_id)
+                     VALUES (?1, ?2, ?3, ?4, 'multi.example', 'allow', ?5)",
+                    rusqlite::params![edge.id, boot, seq, ts_s, aid],
+                )
+                .unwrap();
+        }
+        seq += 1;
+    };
+    for (aid, has_06, to_06) in [
+        (aid_open, true, false),
+        (aid_pending, true, true), // 06:00 lives in `transition_only`
+        (aid_ingest_win, true, false),
+        (aid_bound_ro, true, false),
+        (aid_bound_xfer, true, false),
+        (aid_win_exp, false, false),
+        (aid_bound_exp, false, false),
+    ] {
+        seed_partition_row(t_q1_neg6, aid, false);
+        seed_partition_row(t_q2_neg5, aid, false);
+        if has_06 {
+            seed_partition_row(t_q3_neg5, aid, to_06);
+        }
+    }
+
+    // Seed pre-upgrade reversed rows directly into `core.db` where lexical `min`/`max` stored
+    // `(first = -5 02:00, last = -6 23:00)` and omitted `-5 06:00` from both columns.
+    let edge_id = edge.id.clone();
+    let all_heads: Vec<String> = head_ids.values().cloned().collect();
+    let old_ts_s = fmt(&t_old_ver);
+    let q1_s = fmt(&t_q1_neg6);
+    let close_s = fmt(&t_neg6_close);
+    let q2_s = fmt(&t_q2_neg5);
+    let m_open = manifest_ids["open_win"].clone();
+    let m_pend = manifest_ids["pending_win"].clone();
+    let m_ing = manifest_ids["ingest_win"].clone();
+    let m_exp = manifest_ids["true_expired"].clone();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            for (blob, size) in &reg_blobs {
+                picket_core::blobs::register_at(
+                    &tx,
+                    blob,
+                    picket_core::blobs::kind::BUNDLE,
+                    *size,
+                    &old_ts_s,
+                )?;
+            }
+            for head in &all_heads {
+                tx.execute(
+                    "INSERT INTO bundle_versions
+                       (bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, superseded_at)
+                     VALUES ('multipin', ?1, '{}', '{}', 'def', ?2, ?2)",
+                    rusqlite::params![head, old_ts_s],
+                )?;
+                tx.execute(
+                    "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('multipin', ?1, ?1)",
+                    [head],
+                )?;
+            }
+            for (mid, pub_seq, body) in &manifests_to_insert {
+                tx.execute(
+                    "INSERT INTO edge_manifests(manifest_id, edge_id, pub_seq, published_at, body_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![mid, edge_id, pub_seq, old_ts_s, body],
+                )?;
+            }
+            for (aid, mid, start_seq, status, closed) in [
+                (aid_open, m_open.as_str(), 1i64, "open", None),
+                (aid_pending, m_pend.as_str(), 2, "pending", Some(close_s.as_str())),
+                (aid_ingest_win, m_ing.as_str(), 3, "pending", Some(close_s.as_str())),
+                (aid_win_exp, m_exp.as_str(), 4, "pending", Some(close_s.as_str())),
+            ] {
+                tx.execute(
+                    "INSERT INTO activation_windows(
+                         edge_id, attempt_id, boot, kind, target_object_id,
+                         start_seq, end_seq, started_at, closed_at,
+                         first_query_at, last_query_at, status, dirty
+                     ) VALUES (?1, ?2, ?3, 'attempt', ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                    rusqlite::params![edge_id, aid, boot, mid, start_seq, q1_s, closed, q2_s, q1_s, status],
+                )?;
+            }
+            for aid in [aid_bound_ro, aid_bound_xfer, aid_bound_exp] {
+                tx.execute(
+                    "INSERT INTO activation_query_bounds(edge_id, attempt_id, first_query_at, last_query_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![edge_id, aid, q2_s, q1_s],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Before EdgesRetention runs: `pinned_revisions` and `BundleRetention` at cutoff `-5 04:00`
+    // MUST conservatively preserve pins for all unrecovered reversed windows in year `-5` (even
+    // though both stored columns `-5 02:00` and `-6 23:00` are `< -5 04:00`).
+    let cutoff_04_s = fmt(&t_cutoff_04);
+    let pre_pinned = c
+        .state
+        .db
+        .read(move |conn| Ok::<_, anyhow::Error>(pinned_revisions(conn, &cutoff_04_s)?))
+        .await
+        .unwrap();
+    assert_eq!(
+        pre_pinned.bundles,
+        BTreeSet::from([
+            ("multipin".into(), head_ids["open_win"].clone()),
+            ("multipin".into(), head_ids["pending_win"].clone()),
+            ("multipin".into(), head_ids["ingest_win"].clone()),
+            ("multipin".into(), head_ids["true_expired"].clone()),
+        ]),
+        "pinned_revisions conservatively pins unrecovered reversed year -5 rows before recovery"
+    );
+
+    let run_bundle_only_at = |at: Timestamp| {
+        let st = c.state.clone();
+        async move {
+            let cx = RetentionCx {
+                clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at))).into(),
+                settings: st.settings(),
+            };
+            let hook = BundleRetention::of(&st);
+            while hook.step(&cx).await.unwrap() == Step::More {}
+        }
+    };
+    let run_edges_and_bundles_at = |at: Timestamp| {
+        let st = c.state.clone();
+        async move {
+            let cx = RetentionCx {
+                clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at))).into(),
+                settings: st.settings(),
+            };
+            let edges_hook = EdgesRetention::of(&st);
+            while edges_hook.step(&cx).await.unwrap() == Step::More {}
+            let bundle_hook = BundleRetention::of(&st);
+            while bundle_hook.step(&cx).await.unwrap() == Step::More {}
+        }
+    };
+    let remaining_heads = || {
+        let st = c.state.clone();
+        async move {
+            st.db
+                .read(|conn| {
+                    let mut st =
+                        conn.prepare("SELECT head_id FROM bundle_versions WHERE bundle_id = 'multipin'")?;
+                    let set = st
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                    Ok::<_, anyhow::Error>(set)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let ids_in = |table: &'static str| {
+        let st = c.state.clone();
+        let edge_id = edge.id.clone();
+        async move {
+            st.db
+                .read(move |conn| {
+                    let mut st =
+                        conn.prepare(&format!("SELECT attempt_id FROM {table} WHERE edge_id = ?1"))?;
+                    let set = st
+                        .query_map([&edge_id], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                    Ok::<_, anyhow::Error>(set)
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let read_pair = |table: &'static str, aid: &'static str| {
+        let st = c.state.clone();
+        let edge_id = edge.id.clone();
+        async move {
+            st.db
+                .read(move |conn| {
+                    Ok::<_, anyhow::Error>(conn.query_row(
+                        &format!(
+                            "SELECT first_query_at, last_query_at FROM {table} WHERE edge_id = ?1 AND attempt_id = ?2"
+                        ),
+                        rusqlite::params![edge_id, aid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Running BundleRetention BEFORE EdgesRetention preserves all four conservatively pinned heads.
+    run_bundle_only_at(t_cutoff_04.checked_add(log_window).unwrap()).await;
+    assert_eq!(
+        remaining_heads().await,
+        BTreeSet::from([
+            head_ids["open_win"].clone(),
+            head_ids["pending_win"].clone(),
+            head_ids["ingest_win"].clone(),
+            head_ids["true_expired"].clone(),
+        ]),
+        "BundleRetention before EdgesRetention keeps conservatively pinned heads"
+    );
+
+    // Re-register `transfer_bound` head so we also test its transferred pin below.
+    let tb_head = head_ids["transfer_bound"].clone();
+    let tb_len = b"legacy-multi-event-head-transfer_bound".len() as u64;
+    let tb_old = fmt(&t_old_ver);
+    picket_core::blobs::write_file(&c.state.data_dir, b"legacy-multi-event-head-transfer_bound").unwrap();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            picket_core::blobs::register_at(&tx, &tb_head, picket_core::blobs::kind::BUNDLE, tb_len, &tb_old)?;
+            tx.execute(
+                "INSERT INTO bundle_versions
+                   (bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, superseded_at)
+                 VALUES ('multipin', ?1, '{}', '{}', 'def', ?2, ?2)",
+                rusqlite::params![tb_head, tb_old],
+            )?;
+            tx.execute(
+                "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('multipin', ?1, ?1)",
+                [&tb_head],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // 2. New earlier-timestamp ingest into reversed window (`aid_ingest_win`) and transfer of
+    // reversed pending bound (`aid_bound_xfer`) BEFORE `EdgesRetention`: both must recover `-5 06:00`
+    // from the retained partitions first rather than normalizing away the reversal marker.
+    let decode_one = |at: Timestamp, line: String| {
+        let ctx = picket_core::logs::decode::Context {
+            now: at,
+            oldest: picket_core::util::window_start(at, log_window),
+        };
+        let b = picket_core::logs::decode::decode_lines(
+            line.as_bytes(),
+            &ctx,
+            &picket_core::logs::decode::LIMITS,
+        )
+        .unwrap();
+        assert!(b.dropped.is_empty(), "{:?}", b.dropped);
+        b
+    };
+    let mut earlier_q = common::edge::query(boot, 200, "2026-01-01T00:00:00.000000Z", "early.example", None);
+    earlier_q["attempt_id"] = json!(aid_ingest_win);
+    earlier_q["publication_id"] = json!(200);
+    let ev_xfer = json!({
+        "t": "event",
+        "ts": "2026-01-01T00:00:00.000000Z",
+        "boot": boot,
+        "seq": 201,
+        "kind": "activation_completed",
+        "attempt_id": aid_bound_xfer,
+        "target_object": manifest_ids["transfer_bound"],
+        "seq_start": 1,
+        "seq_end": 201,
+    })
+    .to_string();
+    for (at, line) in [(t_older_q, earlier_q.to_string()), (t_neg6_close, ev_xfer)] {
+        let batch = decode_one(at, line);
+        c.state
+            .logs
+            .store_batch(&c.state, &edge.id, &edge.fingerprint, batch)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        read_pair("activation_windows", aid_ingest_win).await,
+        (fmt(&t_older_q), fmt(&t_q3_neg5)),
+        "new earlier query recovered omitted -5 06:00 before merging -6 22:00"
+    );
+    assert_eq!(
+        read_pair("activation_windows", aid_bound_xfer).await,
+        (fmt(&t_q1_neg6), fmt(&t_q3_neg5)),
+        "consuming legacy reversed activation_query_bounds recovered omitted -5 06:00"
+    );
+
+    // 3. Run EdgesRetention + BundleRetention 1 minute later (still inside `-5 04:01 < -5 06:00`):
+    // - `aid_open`, `aid_pending` (from `transition_only`), `aid_ingest_win`, `aid_bound_xfer`,
+    //   and `aid_bound_ro` all recover `-5 06:00` and SURVIVE, with their bundle heads actively
+    //   re-stamped `last_used_at = t_step3`.
+    // - `aid_win_exp` and `aid_bound_exp` (whose retained events truly stopped at `-5 02:00`)
+    //   recover `(-6 23:00, -5 02:00)` and EXPIRE CLEANLY; `true_expired` is no longer pinned
+    //   (its `last_used_at` is NOT refreshed to `t_step3` and it is absent from `pinned_revisions`).
+    let t_step1 = t_cutoff_04.checked_add(log_window).unwrap();
+    let t_step3 = t_step1.checked_add(jiff::SignedDuration::from_mins(1)).unwrap();
+    run_edges_and_bundles_at(t_step3).await;
+    assert_eq!(
+        ids_in("activation_windows").await,
+        BTreeSet::from([
+            aid_open.into(),
+            aid_pending.into(),
+            aid_ingest_win.into(),
+            aid_bound_xfer.into(),
+        ]),
+        "open, pending, ingested, and transferred windows survive with recovered -5 06:00 while truly-expired window goes"
+    );
+    assert_eq!(
+        ids_in("activation_query_bounds").await,
+        BTreeSet::from([aid_bound_ro.into()]),
+        "pending activation_query_bounds row with retained -5 06:00 survives while truly-expired bound goes"
+    );
+    assert_eq!(
+        read_pair("activation_windows", aid_open).await,
+        (fmt(&t_q1_neg6), fmt(&t_q3_neg5))
+    );
+    assert_eq!(
+        read_pair("activation_windows", aid_pending).await,
+        (fmt(&t_q1_neg6), fmt(&t_q3_neg5))
+    );
+    assert_eq!(
+        read_pair("activation_query_bounds", aid_bound_ro).await,
+        (fmt(&t_q1_neg6), fmt(&t_q3_neg5))
+    );
+    let cutoff_04_post = fmt(&t_cutoff_04);
+    let post_pinned = c
+        .state
+        .db
+        .read(move |conn| Ok::<_, anyhow::Error>(pinned_revisions(conn, &cutoff_04_post)?))
+        .await
+        .unwrap();
+    assert_eq!(
+        post_pinned.bundles,
+        BTreeSet::from([
+            ("multipin".into(), head_ids["open_win"].clone()),
+            ("multipin".into(), head_ids["pending_win"].clone()),
+            ("multipin".into(), head_ids["ingest_win"].clone()),
+            ("multipin".into(), head_ids["transfer_bound"].clone()),
+        ]),
+        "after recovery, only -5 06:00 windows remain pinned; truly-expired window released its pin"
+    );
+    let last_used: BTreeMap<String, Option<String>> = c
+        .state
+        .db
+        .read(|conn| {
+            let mut st =
+                conn.prepare("SELECT head_id, last_used_at FROM bundle_versions WHERE bundle_id = 'multipin'")?;
+            let map = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            Ok::<_, anyhow::Error>(map)
+        })
+        .await
+        .unwrap();
+    for live in ["open_win", "pending_win", "ingest_win", "transfer_bound"] {
+        assert_eq!(
+            last_used.get(&head_ids[live]),
+            Some(&Some(fmt(&t_step3))),
+            "live recovered head {live} refreshed in use at step 3"
+        );
+    }
+    assert_eq!(
+        last_used.get(&head_ids["true_expired"]),
+        Some(&Some(fmt(&t_step1))),
+        "truly-expired head is no longer refreshed after recovery released its pin"
+    );
+
+    // 4. Advance past `-5 07:00` + `log_window` + `bundle_versions`: all recovered rows expire
+    // cleanly and every unpinned bundle version + blob (including `true_expired`) is collected.
+    let bundle_window = c.state.settings().retention.bundle_versions.as_duration();
+    let t_step4 = t_cutoff_07
+        .checked_add(log_window)
+        .unwrap()
+        .checked_add(bundle_window)
+        .unwrap()
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    run_edges_and_bundles_at(t_step4).await;
+    assert!(ids_in("activation_windows").await.is_empty());
+    assert!(ids_in("activation_query_bounds").await.is_empty());
+    assert!(remaining_heads().await.is_empty());
+    assert!(
+        !picket_core::blobs::path(&c.state.data_dir, &head_ids["true_expired"])
+            .unwrap()
+            .exists(),
+        "truly-expired head blob collected once retention window elapses"
     );
 }

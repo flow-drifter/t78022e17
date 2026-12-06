@@ -288,6 +288,8 @@ enum BootWalk {
 pub const BOOT_ARRIVAL_MARGIN: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Boots one step considers.
 const BOOT_CHUNK: i64 = 1000;
+/// Legacy reversed negative-year bound rows repaired per retention step.
+const LEGACY_BOUNDS_REPAIR_CHUNK: usize = 64;
 
 impl crate::retention::RetentionHook for EdgesRetention {
     fn name(&self) -> &str {
@@ -305,6 +307,16 @@ impl crate::retention::RetentionHook for EdgesRetention {
             let margin = jiff::SignedDuration::try_from(BOOT_ARRIVAL_MARGIN)
                 .unwrap_or(jiff::SignedDuration::from_hours(1));
             let boots_cutoff = crate::util::ts(&picket_api::time::saturating_sub(cutoff_at, margin));
+            let repaired = if crate::blobs::parse_negative_year_ts(&cutoff).is_some() {
+                crate::logs::transition_check::repair_legacy_reversed_bounds(
+                    &self.db,
+                    &self.logs,
+                    LEGACY_BOUNDS_REPAIR_CHUNK,
+                )
+                .await?
+            } else {
+                0
+            };
             // What each edge is served now: its manifest, config and envelope stay.
             let mut current: Vec<String> = Vec::new();
             for e in self.edges.hub.edge_ids().iter() {
@@ -326,16 +338,26 @@ impl crate::retention::RetentionHook for EdgesRetention {
                     if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
                         let win_sql = format!(
                             "DELETE FROM activation_windows
-                             WHERE {} AND {} AND (first_query_at IS NULL OR {})",
+                             WHERE {} AND {} AND (first_query_at IS NULL OR {}) AND NOT {}",
                             crate::blobs::negative_year_before_sql("coalesce(closed_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("coalesce(last_query_at, started_at)", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
+                            crate::blobs::negative_year_reversed_at_or_after_year_sql(
+                                "first_query_at",
+                                "last_query_at",
+                                "?1",
+                            ),
                         );
                         tx.prepare_cached(&win_sql)?.execute(params![year, rest])?;
                         let bounds_sql = format!(
-                            "DELETE FROM activation_query_bounds WHERE {} AND {}",
+                            "DELETE FROM activation_query_bounds WHERE {} AND {} AND NOT {}",
                             crate::blobs::negative_year_before_sql("last_query_at", "?1", "?2"),
                             crate::blobs::negative_year_before_sql("first_query_at", "?1", "?2"),
+                            crate::blobs::negative_year_reversed_at_or_after_year_sql(
+                                "first_query_at",
+                                "last_query_at",
+                                "?1",
+                            ),
                         );
                         tx.prepare_cached(&bounds_sql)?.execute(params![year, rest])?;
                     } else {
@@ -493,7 +515,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
             // A full chunk may have more after it, whatever was deleted; boots kept for their
             // records are looked at again next pass (they age out with their partitions). While
             // only configs remain, the walk stays finished rather than start over.
-            let more = configs >= 5000 || full;
+            let more = configs >= 5000 || full || repaired >= LEGACY_BOUNDS_REPAIR_CHUNK;
             if let Ok(mut g) = self.cursor.lock() {
                 *g = match next {
                     Some(k) => BootWalk::After(k),

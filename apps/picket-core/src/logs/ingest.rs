@@ -398,6 +398,27 @@ impl Ingest {
         self.paused_at(IngestPoint::AfterPartitions).await;
 
         // 5. Events, conditions and allows into core.db, with their alert effects.
+        // Recover any pre-upgrade reversed negative-year query bounds for touched attempts before
+        // `store_others` merges or transfers them so omitted later timestamps are never lost.
+        let mut touched_attempts: BTreeSet<String> = attempts.keys().cloned().collect();
+        for r in &others {
+            if let Record::Event(e) = r
+                && let Some(aid) = super::transition_check::event_attempt_id(e)
+            {
+                touched_attempts.insert(aid);
+            }
+        }
+        if !touched_attempts.is_empty() {
+            let touched: Vec<String> = touched_attempts.into_iter().collect();
+            super::transition_check::repair_legacy_reversed_attempts(
+                &state.db,
+                self.writer.store(),
+                edge,
+                &touched,
+            )
+            .await
+            .map_err(|e| unavailable(&e))?;
+        }
         let ctx = OthersCtx::new(state, edge, key, &others, attempts, batch_boots).await;
         let mut effects = state
             .db
