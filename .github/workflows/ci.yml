@@ -3,8 +3,6 @@ on:
   push:
     branches:
       - main
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   schedule:
     # Weekly: every job, including the fuzz workspaces, arm64 and CodeQL.
     - cron: 23 4 * * 1

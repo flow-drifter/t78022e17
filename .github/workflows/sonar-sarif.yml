@@ -1,8 +1,6 @@
 name: SonarQube Cloud SARIF sync
 
 on:
-  check_run:
-    types: [completed]
   schedule:
     # Daily sync of the default branch so status changes made in SonarQube Cloud
     # (such as accepting an issue) propagate to GitHub Code Scanning without a new commit.
@@ -19,11 +17,6 @@ on:
         required: false
         default: ''
         type: string
-  pull_request:
-    paths:
-      - '.github/workflows/sonar-sarif.yml'
-      - 'scripts/sonarcloud-to-sarif.py'
-      - 'scripts/test_sonarcloud_to_sarif.py'
 
 permissions:
   contents: read

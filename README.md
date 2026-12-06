@@ -211,6 +211,10 @@ real deployments.
 
 ## CI
 
+Automatic GitHub Actions runs for pull requests are temporarily paused. The PR checks
+described below resume when the triggers are restored. Pushes to `main`, scheduled runs,
+and manual runs are still enabled.
+
 `.github/workflows/ci.yml` runs on GitHub Actions. Its first job, **Changes and lint**, picks the
 jobs a change needs from the paths it touches (`dorny/paths-filter`: a PR's diff against its
 base; on `main`, the diff since the commit before the push; changing `ci.yml` picks every job)

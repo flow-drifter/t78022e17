@@ -72,9 +72,8 @@ its native GitHub Code Scanning integration requires the SonarQube Cloud Enterpr
 Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube Cloud` tool
 (`category: sonarqube-cloud`):
 
-- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request), on a
-  daily schedule (so issues accepted or resolved in SonarQube Cloud propagate without a new
-  commit), and on manual `workflow_dispatch`.
+- Syncs `main` daily and accepts a branch or pull request number on manual dispatch.
+  Sync on check completion is temporarily paused because PR checks also emit that event.
 - Runs `scripts/sonarcloud-to-sarif.py` from the default branch without checking out or
   executing pull request code. For this public project, it queries SonarQube Cloud's public
   API without requiring a secret; if the repository is ever made private, set a `SONAR_TOKEN`
