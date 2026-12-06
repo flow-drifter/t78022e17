@@ -242,9 +242,7 @@ def _check_edge_sha_arg(expected_edge_sha256, context="edge_prod_sha256"):
     if expected_edge_sha256 is not None and (
         not isinstance(expected_edge_sha256, str) or not HEX64_RE.match(expected_edge_sha256)
     ):
-        raise ValidationError(
-            f"{context}: expected 64-character lowercase hex SHA-256, got {expected_edge_sha256!r}"
-        )
+        raise ValidationError(f"{context}: expected 64-character lowercase hex SHA-256")
 
 
 def _check_block_dev_name(dev, context):
@@ -257,8 +255,18 @@ def _check_block_dev_name(dev, context):
 
 VIRTUAL_OR_STACKED_DEV_RE = re.compile(
     r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|loop[0-9]+|zram[0-9]+|ram[0-9]+|"
+    r"nullb[0-9]+|brd[0-9]+|vd[a-z]+|xvd[a-z]+|"
     r"nbd[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+|zd[0-9]+)(p[0-9]+)?$"
 )
+PHYSICAL_WHOLE_DISK_RE = re.compile(
+    r"^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|sd[a-z]+|hd[a-z]+)$"
+)
+PHYSICAL_DISK_ALLOWED_BUSES = {
+    "nvme": frozenset({"nvme", "pci"}),
+    "mmcblk": frozenset({"mmc"}),
+    "sd": frozenset({"scsi", "ata", "usb", "pci"}),
+    "hd": frozenset({"ide", "ata", "pci"}),
+}
 STACKED_WHOLE_DEV_RE = re.compile(
     r"^(dm-[0-9]+|md[0-9]+|md_d[0-9]+|bcache[0-9]+|drbd[0-9]+|rbd[0-9]+)$"
 )
@@ -301,17 +309,107 @@ NON_LVM_DEV_SUBDIRS = frozenset(
 )
 
 
+def _physical_disk_class(dev):
+    if dev.startswith("nvme"):
+        return "nvme"
+    if dev.startswith("mmcblk"):
+        return "mmcblk"
+    if dev.startswith("sd"):
+        return "sd"
+    if dev.startswith("hd"):
+        return "hd"
+    return None
+
+
 def _check_physical_whole_disk_name(dev, context):
     _check_block_dev_name(dev, context)
     if VIRTUAL_OR_STACKED_DEV_RE.match(dev):
         raise ValidationError(
-            f"{context}: {dev!r} is a virtual/stacked block device, not a single physical backing disk"
+            f"{context}: virtual/stacked block device is not a single physical backing disk"
         )
     if PARTITION_SHAPED_DEV_RE.match(dev):
         raise ValidationError(
-            f"{context}: {dev!r} is a partition name, not a physical whole disk"
+            f"{context}: partition name is not a physical whole disk"
+        )
+    if not PHYSICAL_WHOLE_DISK_RE.match(dev):
+        raise ValidationError(
+            f"{context}: unrecognized block device name "
+            "(expected a physical whole disk such as nvme0n1, mmcblk0, or sda)"
         )
     return dev
+
+
+def _verify_physical_block_sysfs_backing(dev_sys, block_dev, context):
+    """Require positive kernel sysfs hardware-bus evidence that `block_dev` is a physical disk."""
+    disk_cls = _physical_disk_class(block_dev)
+    allowed_buses = PHYSICAL_DISK_ALLOWED_BUSES.get(disk_cls, frozenset())
+    try:
+        real_dev_sys = Path(os.path.realpath(dev_sys))
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot resolve /sys/block/{block_dev} ({_sanitize_os_error(exc)})"
+        ) from exc
+    if "virtual" in real_dev_sys.parts:
+        raise ValidationError(
+            f"{context}: /sys/block/{block_dev} resolves to a virtual block device, "
+            "not a physical backing disk"
+        )
+
+    device_dir = dev_sys / "device"
+    try:
+        has_device_dir = device_dir.is_dir()
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect /sys/block/{block_dev}/device ({_sanitize_os_error(exc)})"
+        ) from exc
+    if not has_device_dir:
+        raise ValidationError(
+            f"{context}: /sys/block/{block_dev}/device missing; "
+            "cannot prove physical hardware backing"
+        )
+
+    subsystem_path = device_dir / "subsystem"
+    try:
+        is_sym = subsystem_path.is_symlink()
+        subsys_exists = subsystem_path.exists()
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot inspect /sys/block/{block_dev}/device/subsystem "
+            f"({_sanitize_os_error(exc)})"
+        ) from exc
+    if not subsys_exists:
+        kind = "dangling symlink" if is_sym else "missing"
+        raise ValidationError(
+            f"{context}: /sys/block/{block_dev}/device/subsystem is {kind}; "
+            "cannot prove physical storage bus backing"
+        )
+    try:
+        bus = Path(os.path.realpath(subsystem_path)).name
+    except OSError as exc:
+        raise ValidationError(
+            f"{context}: cannot resolve /sys/block/{block_dev}/device/subsystem "
+            f"({_sanitize_os_error(exc)})"
+        ) from exc
+    if bus not in allowed_buses:
+        raise ValidationError(
+            f"{context}: /sys/block/{block_dev}/device/subsystem is not a supported physical "
+            f"storage bus for {disk_cls} (expected one of {sorted(allowed_buses)!r})"
+        )
+    return bus
+
+
+def _check_physical_block_bus(block_dev, block_bus, context):
+    disk_cls = _physical_disk_class(block_dev)
+    allowed_buses = PHYSICAL_DISK_ALLOWED_BUSES.get(disk_cls, frozenset())
+    if not isinstance(block_bus, str) or not block_bus.strip():
+        raise ValidationError(f"{context}: missing storage_block_bus")
+    bus = block_bus.strip()
+    if bus not in allowed_buses:
+        raise ValidationError(
+            f"{context}: invalid storage_block_bus for {disk_cls} physical backing disk "
+            f"(expected one of {sorted(allowed_buses)!r})"
+        )
+    return bus
 
 
 def _is_valid_logical_block_size(n):
@@ -337,13 +435,17 @@ def _check_block_fstype(fstype, context):
     if not isinstance(fstype, str) or not fstype.strip():
         raise ValidationError(f"{context}: missing or empty filesystem type")
     ft = fstype.strip().lower()
-    if ft in VIRTUAL_NON_BLOCK_FSTYPES or ft.startswith("fuse"):
+    if ft in VIRTUAL_NON_BLOCK_FSTYPES:
         raise ValidationError(
-            f"{context}: non-block / virtual filesystem {fstype!r} cannot back physical block-device writes"
+            f"{context}: non-block / virtual filesystem ({ft}) cannot back physical block-device writes"
+        )
+    if ft.startswith("fuse"):
+        raise ValidationError(
+            f"{context}: non-block / virtual filesystem (fuse) cannot back physical block-device writes"
         )
     if ft not in SUPPORTED_BLOCK_FSTYPES:
         raise ValidationError(
-            f"{context}: unsupported or unprovable filesystem physical-write topology {fstype!r}; "
+            f"{context}: unsupported or unprovable filesystem physical-write topology; "
             "cannot prove all physical writes land on a single backing disk"
         )
     return ft
@@ -377,25 +479,26 @@ def _check_fs_uuid_name(fs_uuid, context):
 
 def _verify_ext_superblock(dev_path, resolved_dev, ft, context):
     """Verify an ext2/ext3/ext4 superblock proves no external journal device is configured."""
+    del resolved_dev
     try:
         with open(dev_path, "rb") as fh:
             raw = fh.read(EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE)
     except OSError as exc:
         raise ValidationError(
-            f"{context}: cannot read {ft} superblock on /dev/{resolved_dev} "
+            f"{context}: cannot read {ft} superblock on resolved block device "
             f"({_sanitize_os_error(exc)}); physical-write topology unprovable"
         ) from exc
 
     if len(raw) < EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE:
         raise ValidationError(
-            f"{context}: truncated {ft} superblock on /dev/{resolved_dev}; "
+            f"{context}: truncated {ft} superblock on resolved block device; "
             "physical-write topology unprovable"
         )
     sb = raw[EXT_SUPERBLOCK_OFFSET : EXT_SUPERBLOCK_OFFSET + EXT_SUPERBLOCK_SIZE]
     (s_magic,) = struct.unpack_from("<H", sb, 0x38)
     if s_magic != EXT_SUPER_MAGIC:
         raise ValidationError(
-            f"{context}: invalid {ft} superblock magic on /dev/{resolved_dev}; "
+            f"{context}: invalid {ft} superblock magic on resolved block device; "
             "physical-write topology unprovable"
         )
     (s_feature_compat,) = struct.unpack_from("<I", sb, 0x5C)
@@ -406,7 +509,7 @@ def _verify_ext_superblock(dev_path, resolved_dev, ft, context):
 
     if s_feature_incompat & EXT_FEATURE_INCOMPAT_JOURNAL_DEV:
         raise ValidationError(
-            f"{context}: /dev/{resolved_dev} has EXT4_FEATURE_INCOMPAT_JOURNAL_DEV set; "
+            f"{context}: resolved block device has EXT4_FEATURE_INCOMPAT_JOURNAL_DEV set; "
             "external journal device cannot back campaign filesystem"
         )
 
@@ -415,19 +518,19 @@ def _verify_ext_superblock(dev_path, resolved_dev, ft, context):
     if has_journal:
         if ft == "ext2":
             raise ValidationError(
-                f"{context}: ext2 mount on /dev/{resolved_dev} has HAS_JOURNAL superblock "
+                f"{context}: ext2 mount on resolved block device has HAS_JOURNAL superblock "
                 "feature set; physical-write topology unprovable"
             )
         if s_journal_inum == 0 or has_ext_journal_meta:
             raise ValidationError(
-                f"{context}: {ft} filesystem on /dev/{resolved_dev} uses an external journal "
+                f"{context}: {ft} filesystem on resolved block device uses an external journal "
                 "(superblock); cannot prove all physical writes land on single backing disk"
             )
         return f"{ft}_journal:internal"
 
     if s_journal_inum != 0 or has_ext_journal_meta:
         raise ValidationError(
-            f"{context}: {ft} superblock on /dev/{resolved_dev} contains unexpected journal "
+            f"{context}: {ft} superblock on resolved block device contains unexpected journal "
             "metadata without HAS_JOURNAL; physical-write topology unprovable"
         )
     return f"{ft}_journal:none"
@@ -550,7 +653,7 @@ def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
         devs, evidence = res
         if mount_dev not in devs:
             raise ValidationError(
-                f"{context}: btrfs filesystem members {devs!r} do not include mount device {mount_dev!r}"
+                f"{context}: btrfs filesystem members do not include resolved mount device"
             )
         return devs, evidence
 
@@ -581,12 +684,12 @@ def _enumerate_btrfs_members(mount_dev, *, sys_fs_btrfs_dir, fs_uuid, context):
 
     if not matched:
         raise ValidationError(
-            f"{context}: unprovable btrfs member topology: mount device {mount_dev!r} "
+            f"{context}: unprovable btrfs member topology: resolved mount device "
             "not found under /sys/fs/btrfs/*/devices"
         )
     if len(matched) > 1:
         raise ValidationError(
-            f"{context}: ambiguous btrfs member topology: mount device {mount_dev!r} "
+            f"{context}: ambiguous btrfs member topology: resolved mount device "
             f"matched {len(matched)} filesystems under /sys/fs/btrfs; provide --fs-uuid"
         )
     res = _read_fsid_devices_and_health(matched[0])
@@ -618,7 +721,7 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
             for slave in entries:
                 if slave in path_so_far:
                     raise ValidationError(
-                        f"{ctx}: cycle detected in block device slaves at {slave!r}"
+                        f"{ctx}: cycle detected in block device slaves"
                     )
                 _walk(slave, path_so_far + [slave])
             return
@@ -627,7 +730,7 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
         if parent is not None:
             if parent in path_so_far:
                 raise ValidationError(
-                    f"{ctx}: cycle detected in block device parents at {parent!r}"
+                    f"{ctx}: cycle detected in block device parents"
                 )
             if parent == block_dev:
                 chains.append("->".join(path_so_far + [block_dev]))
@@ -639,8 +742,8 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
             chains.append("->".join(path_so_far))
             return
         raise ValidationError(
-            f"{ctx}: workload chain {'->'.join(path_so_far)} terminates on "
-            f"unrelated block device {cur_dev!r} (expected single backing disk {block_dev!r})"
+            f"{ctx}: workload chain terminates on unrelated block device "
+            f"(expected single backing disk {block_dev!r})"
         )
 
     has_slaves = (sys_block / dev_name / "slaves").is_dir() and any(
@@ -649,13 +752,13 @@ def _resolve_single_device_lineage(dev_name, block_dev, sys_block, ft, ctx):
     parent0 = _find_partition_parent(dev_name, sys_block)
     if not has_slaves and parent0 is None:
         raise ValidationError(
-            f"{ctx}: workload device /dev/{dev_name} ({ft}) is not /dev/{block_dev}, "
+            f"{ctx}: workload device ({ft}) is not /dev/{block_dev}, "
             f"a partition of {block_dev}, or a stacked device backed by {block_dev}"
         )
     _walk(dev_name, [dev_name])
     if not chains:
         raise ValidationError(
-            f"{ctx}: stacked device /dev/{dev_name} has no underlying physical slaves"
+            f"{ctx}: stacked device has no underlying physical slaves"
         )
     return "stacked_device", "stacked_device:" + ",".join(chains)
 
@@ -690,9 +793,7 @@ def _find_partition_parent(dev_name, sys_block):
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        raise ValidationError(
-            f"ambiguous sysfs partition parents for {dev_name!r}: {matches!r}"
-        )
+        raise ValidationError("ambiguous sysfs partition parents for block device")
     return None
 
 
@@ -724,9 +825,7 @@ def _classify_mount_source(stripped_src, context):
 def _check_source_kind_for_device(source_kind, resolved_dev, lineage_kind, context):
     """Verify sanitized `storage_mount_source_kind` is consistent with `(lineage_kind, resolved_dev)`."""
     if source_kind not in ALL_MOUNT_SOURCE_KINDS:
-        raise ValidationError(
-            f"{context}: invalid storage_mount_source_kind {source_kind!r}"
-        )
+        raise ValidationError(f"{context}: invalid storage_mount_source_kind")
     if source_kind in GENERIC_MOUNT_SOURCE_KINDS:
         return
     if lineage_kind == "stacked_device":
@@ -736,7 +835,7 @@ def _check_source_kind_for_device(source_kind, resolved_dev, lineage_kind, conte
             return
     raise ValidationError(
         f"{context}: mount source kind {source_kind!r} is not a valid alias for "
-        f"{lineage_kind} device /dev/{resolved_dev}"
+        f"{lineage_kind} device"
     )
 
 
@@ -800,9 +899,8 @@ def resolve_storage_lineage(
          names and alias-kind provenance are recorded, while volume UUIDs, disk serials, subvol
          names, custom mapper/VG/LV names, and sysfs override paths are never echoed.
     """
-    _check_block_dev_name(block_dev, "storage:block_dev")
+    _check_physical_whole_disk_name(block_dev, "storage:block_dev")
     ctx = f"storage(block_dev=/dev/{block_dev})"
-    _check_physical_whole_disk_name(block_dev, ctx)
     ft = _check_block_fstype(mount_fstype, ctx)
     _check_mount_options(mount_options, ft, ctx)
     if not isinstance(mount_source, str) or not mount_source.strip():
@@ -831,11 +929,11 @@ def resolve_storage_lineage(
         )
     block_slaves_dir = dev_sys / "slaves"
     if block_slaves_dir.is_dir() and any(block_slaves_dir.iterdir()):
-        slaves = sorted(p.name for p in block_slaves_dir.iterdir())
         raise ValidationError(
-            f"{ctx}: /dev/{block_dev} has underlying slaves {slaves!r}; "
+            f"{ctx}: /dev/{block_dev} has underlying slaves; "
             "expected a single physical whole disk, not a stacked/multi-disk device"
         )
+    block_bus = _verify_physical_block_sysfs_backing(dev_sys, block_dev, ctx)
 
     lbs_path = dev_sys / "queue" / "logical_block_size"
     try:
@@ -943,6 +1041,7 @@ def resolve_storage_lineage(
         fs_members=fs_members_str,
         mount_source_kind=source_kind,
         fs_evidence=fs_evidence,
+        block_bus=block_bus,
     )
 
     return {
@@ -951,6 +1050,7 @@ def resolve_storage_lineage(
         "mount_source_kind": source_kind,
         "mount_fstype": ft,
         "block_dev": block_dev,
+        "block_bus": block_bus,
         "logical_block_size": lbs,
         "fs_evidence": fs_evidence,
         "lineage": lineage,
@@ -960,20 +1060,15 @@ def resolve_storage_lineage(
 
 def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_lineage, context):
     if ":" not in block_lineage:
-        raise ValidationError(
-            f"{context}: malformed storage_block_lineage {block_lineage!r}"
-        )
+        raise ValidationError(f"{context}: malformed storage_block_lineage")
     kind, chains_str = block_lineage.split(":", 1)
-    chains = [c.strip() for c in chains_str.split(",") if c.strip()]
-    if not chains:
-        raise ValidationError(
-            f"{context}: empty chain in storage_block_lineage {block_lineage!r}"
-        )
+    chains = [c.strip() for c in chains_str.split(",")]
+    if not chains or any(not c for c in chains):
+        raise ValidationError(f"{context}: empty chain in storage_block_lineage")
     if kind == "whole_disk":
         if chains != [f"{block_dev}->{block_dev}"] or resolved_dev != block_dev:
             raise ValidationError(
-                f"{context}: whole_disk lineage {block_lineage!r} inconsistent with "
-                f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
+                f"{context}: whole_disk lineage inconsistent with block_dev={block_dev!r}"
             )
         return kind
     if kind == "partition":
@@ -983,32 +1078,28 @@ def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_linea
             or not _is_partition_of(resolved_dev, block_dev)
         ):
             raise ValidationError(
-                f"{context}: partition lineage {block_lineage!r} inconsistent with "
-                f"resolved={resolved_dev!r}, block_dev={block_dev!r}"
+                f"{context}: partition lineage inconsistent with block_dev={block_dev!r}"
             )
         return kind
     if kind == "stacked_device":
         if resolved_dev == block_dev or _is_partition_of(resolved_dev, block_dev):
             raise ValidationError(
-                f"{context}: stacked_device lineage {block_lineage!r} is inconsistent with "
-                f"non-stacked resolved device {resolved_dev!r}"
+                f"{context}: stacked_device lineage is inconsistent with non-stacked resolved device"
             )
         if not (STACKED_WHOLE_DEV_RE.match(resolved_dev) or STACKED_PART_DEV_RE.match(resolved_dev)):
             raise ValidationError(
-                f"{context}: stacked_device resolved device {resolved_dev!r} is not a "
-                "recognized stacked device or partition of a stacked device"
+                f"{context}: stacked_device resolved device is not a recognized stacked device "
+                "or partition of a stacked device"
             )
         for chain in chains:
             nodes = [n.strip() for n in chain.split("->")]
             if len(nodes) < 2 or nodes[0] != resolved_dev or nodes[-1] != block_dev:
                 raise ValidationError(
-                    f"{context}: stacked_device chain {chain!r} must start at "
-                    f"{resolved_dev!r} and terminate at {block_dev!r}"
+                    f"{context}: stacked_device chain must start at resolved device and "
+                    f"terminate at {block_dev!r}"
                 )
             if len(set(nodes)) != len(nodes):
-                raise ValidationError(
-                    f"{context}: stacked_device chain {chain!r} contains a cycle"
-                )
+                raise ValidationError(f"{context}: stacked_device chain contains a cycle")
             for n in nodes:
                 _check_block_dev_name(n, f"{context}:storage_block_lineage")
             # Validate every transition in the chain:
@@ -1025,24 +1116,24 @@ def _validate_single_member_offline_lineage(resolved_dev, block_dev, block_linea
                     expected_parent = part_m.group(1)
                     if nxt != expected_parent:
                         raise ValidationError(
-                            f"{context}: stacked partition {cur!r} in chain {chain!r} must "
-                            f"step directly to its stacked parent {expected_parent!r}, got {nxt!r}"
+                            f"{context}: stacked partition in storage_block_lineage must step "
+                            f"directly to its stacked parent {expected_parent!r}"
                         )
                 elif idx == len(nodes) - 2 and _is_partition_of(cur, block_dev):
                     if nxt != block_dev:
                         raise ValidationError(
-                            f"{context}: partition {cur!r} in chain {chain!r} must terminate "
+                            f"{context}: partition in storage_block_lineage must terminate "
                             f"at {block_dev!r}"
                         )
                 elif STACKED_WHOLE_DEV_RE.match(cur):
                     continue
                 else:
                     raise ValidationError(
-                        f"{context}: stacked_device chain {chain!r} node {cur!r} is neither a "
-                        f"stacked device, a stacked partition, nor a partition of {block_dev!r}"
+                        f"{context}: stacked_device chain node is neither a stacked device, "
+                        f"a stacked partition, nor a partition of {block_dev!r}"
                     )
         return kind
-    raise ValidationError(f"{context}: unknown storage_block_lineage kind {kind!r}")
+    raise ValidationError(f"{context}: unknown storage_block_lineage kind")
 
 
 def _validate_offline_storage_lineage(
@@ -1056,8 +1147,10 @@ def _validate_offline_storage_lineage(
     fs_members=None,
     mount_source_kind=None,
     fs_evidence=None,
+    block_bus=None,
 ):
     _check_physical_whole_disk_name(block_dev, context)
+    _check_physical_block_bus(block_dev, block_bus, context)
     ft = _check_block_fstype(mount_fstype, context)
 
     # Published `machine.txt` must record ONLY sanitized canonical `/dev/<kernel_dev>` paths —
@@ -1083,8 +1176,7 @@ def _validate_offline_storage_lineage(
     )
     if src_tail != resolved_dev:
         raise ValidationError(
-            f"{context}: canonical storage_mount_source='/dev/{src_tail}' conflicts with "
-            f"storage_mount_resolved='/dev/{resolved_dev}'"
+            f"{context}: canonical storage_mount_source conflicts with storage_mount_resolved"
         )
 
     if mount_source_kind is None or not str(mount_source_kind).strip():
@@ -1100,40 +1192,38 @@ def _validate_offline_storage_lineage(
         if not block_lineage or not block_lineage.startswith("btrfs_members:"):
             raise ValidationError(
                 f"{context}: btrfs filesystem requires storage_block_lineage='btrfs_members:...' "
-                f"covering all enumerated members, got {block_lineage!r}"
+                "covering all enumerated members"
             )
         raw_members = [m.strip() for m in str(fs_members).split(",")]
         if not raw_members or any(not m.startswith("/dev/") for m in raw_members):
-            raise ValidationError(
-                f"{context}: malformed storage_fs_members {fs_members!r}"
-            )
+            raise ValidationError(f"{context}: malformed storage_fs_members")
         member_devs = [
             _check_block_dev_name(m[len("/dev/"):], f"{context}:storage_fs_members")
             for m in raw_members
         ]
         if len(set(member_devs)) != len(member_devs) or member_devs != sorted(member_devs):
-            raise ValidationError(
-                f"{context}: storage_fs_members must be unique and sorted, got {fs_members!r}"
-            )
+            raise ValidationError(f"{context}: storage_fs_members must be unique and sorted")
         if resolved_dev not in member_devs:
             raise ValidationError(
-                f"{context}: storage_mount_resolved='/dev/{resolved_dev}' is not listed in "
-                f"storage_fs_members={fs_members!r}"
+                f"{context}: storage_mount_resolved is not listed in storage_fs_members"
             )
         member_lineages = [
             part.strip()
             for part in block_lineage[len("btrfs_members:"):].split(";")
-            if part.strip()
         ]
+        if any(not part for part in member_lineages):
+            raise ValidationError(
+                f"{context}: malformed empty entry in storage_block_lineage"
+            )
         if len(member_lineages) != len(member_devs):
             raise ValidationError(
                 f"{context}: btrfs_members lineage count ({len(member_lineages)}) does not match "
                 f"storage_fs_members count ({len(member_devs)})"
             )
         mount_kind = None
-        for mdev, mlin in zip(member_devs, member_lineages):
+        for idx, (mdev, mlin) in enumerate(zip(member_devs, member_lineages)):
             mkind = _validate_single_member_offline_lineage(
-                mdev, block_dev, mlin, f"{context}:btrfs_member({mdev})"
+                mdev, block_dev, mlin, f"{context}:btrfs_member[{idx}]"
             )
             if mdev == resolved_dev:
                 mount_kind = mkind
@@ -1144,7 +1234,7 @@ def _validate_offline_storage_lineage(
 
     if fs_members is not None and str(fs_members).strip():
         raise ValidationError(
-            f"{context}: unexpected storage_fs_members={fs_members!r} for non-btrfs filesystem {ft!r}"
+            f"{context}: unexpected storage_fs_members for non-btrfs filesystem {ft!r}"
         )
 
     if not block_lineage:
@@ -1704,7 +1794,10 @@ def validate_compaction_ssd(
     _check_arch_arg(expected_arch)
     ctx = str(path)
     if expected_block_dev is not None:
-        _check_block_dev_name(expected_block_dev, ctx)
+        if schema == "current":
+            _check_physical_whole_disk_name(expected_block_dev, ctx)
+        else:
+            _check_block_dev_name(expected_block_dev, ctx)
     if logical_block_size is not None and not _is_valid_logical_block_size(logical_block_size):
         raise ValidationError(
             f"{ctx}: logical_block_size must be power of two >= {SECTOR_BYTES}, got {logical_block_size!r}"
@@ -1744,7 +1837,7 @@ def validate_compaction_ssd(
         got_dev = sw.get("block_dev")
         if got_dev != expected_block_dev:
             raise ValidationError(
-                f"{ctx}.ssd_writes: expected physical block_dev={expected_block_dev!r}, got {got_dev!r}"
+                f"{ctx}.ssd_writes: physical block_dev does not match expected {expected_block_dev!r}"
             )
     if schema == "current" or require_phys:
         for idle_key in ("idle_before", "idle_after"):
@@ -3015,6 +3108,11 @@ def validate_machine_txt(
         raise ValidationError(f"unknown runner kind: {runner!r}")
     _check_edge_sha_arg(expected_edge_sha256)
     ctx = str(path)
+    if expected_block_dev is not None:
+        if schema == "current":
+            _check_physical_whole_disk_name(expected_block_dev, ctx)
+        else:
+            _check_block_dev_name(expected_block_dev, ctx)
     text = Path(path).read_text()
     if not text.strip():
         raise ValidationError(f"{ctx}: empty machine.txt")
@@ -3024,8 +3122,12 @@ def validate_machine_txt(
     for line in text.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            if k.startswith("storage_") and k in kv:
-                raise ValidationError(f"{ctx}: duplicate storage field")
+            k_stripped = k.strip()
+            if k_stripped.startswith("storage_"):
+                if k != k_stripped:
+                    raise ValidationError(f"{ctx}: malformed storage field name")
+                if k in kv:
+                    raise ValidationError(f"{ctx}: duplicate storage field")
             kv.setdefault(k, []).append(v)
 
     required_keys = ["date_utc", "product_sha", "uname", "edge_prod_sha256", "edge_prod_features"]
@@ -3034,6 +3136,7 @@ def validate_machine_txt(
         if schema == "current":
             required_keys.extend(
                 [
+                    "storage_block_bus",
                     "storage_mount_source",
                     "storage_mount_resolved",
                     "storage_mount_source_kind",
@@ -3044,7 +3147,10 @@ def validate_machine_txt(
                 ]
             )
     for key in required_keys:
-        vals = [v for v in kv.get(key, []) if v.strip()]
+        raw_vals = kv.get(key, [])
+        if schema == "current" and len(raw_vals) > 1:
+            raise ValidationError(f"{ctx}: duplicate required field '{key}'")
+        vals = [v for v in raw_vals if v.strip()]
         if not vals:
             raise ValidationError(f"{ctx}: missing non-empty '{key}=' line")
 
@@ -3054,11 +3160,11 @@ def validate_machine_txt(
     if schema == "current":
         if not HEX64_RE.match(edge_sha):
             raise ValidationError(
-                f"{ctx}: edge_prod_sha256 must be a 64-character lowercase hex digest, got {edge_sha!r}"
+                f"{ctx}: edge_prod_sha256 must be a 64-character lowercase hex digest"
             )
         if expected_edge_sha256 is not None and edge_sha != expected_edge_sha256:
             raise ValidationError(
-                f"{ctx}: edge_prod_sha256={edge_sha!r} does not match expected {expected_edge_sha256!r}"
+                f"{ctx}: edge_prod_sha256 does not match expected {expected_edge_sha256!r}"
             )
 
     parsed_block_dev = None
@@ -3066,15 +3172,13 @@ def validate_machine_txt(
     if runner == "unifi-arm64":
         raw_dev = kv["storage_block_dev"][0].strip()
         if not raw_dev.startswith("/dev/"):
-            raise ValidationError(
-                f"{ctx}: storage_block_dev must start with '/dev/', got {raw_dev!r}"
-            )
+            raise ValidationError(f"{ctx}: storage_block_dev must start with '/dev/'")
         parsed_block_dev = _check_block_dev_name(raw_dev[len("/dev/"):], f"{ctx}:storage_block_dev")
         if schema == "current":
             _check_physical_whole_disk_name(parsed_block_dev, f"{ctx}:storage_block_dev")
         if expected_block_dev is not None and parsed_block_dev != expected_block_dev:
             raise ValidationError(
-                f"{ctx}: storage_block_dev={raw_dev!r} does not match expected '/dev/{expected_block_dev}'"
+                f"{ctx}: storage_block_dev does not match expected '/dev/{expected_block_dev}'"
             )
         if schema == "current":
             lbs_raw = kv["storage_logical_block_size"][0].strip()
@@ -3082,13 +3186,14 @@ def validate_machine_txt(
                 logical_block_size = int(lbs_raw)
             except ValueError as exc:
                 raise ValidationError(
-                    f"{ctx}: storage_logical_block_size must be integer, got {lbs_raw!r}"
+                    f"{ctx}: storage_logical_block_size must be integer"
                 ) from exc
             if not _is_valid_logical_block_size(logical_block_size):
                 raise ValidationError(
                     f"{ctx}: storage_logical_block_size must be a power of two >= {SECTOR_BYTES}, "
                     f"got {logical_block_size}"
                 )
+            block_bus = kv["storage_block_bus"][0].strip()
             mount_src = kv["storage_mount_source"][0].strip()
             mount_fs = kv["storage_mount_fstype"][0].strip()
             mount_resolved = (
@@ -3126,6 +3231,7 @@ def validate_machine_txt(
                 fs_members=fs_members,
                 mount_source_kind=mount_source_kind,
                 fs_evidence=fs_evidence,
+                block_bus=block_bus,
             )
     return edge_sha, parsed_block_dev, logical_block_size
 
@@ -3422,6 +3528,7 @@ def main(argv=None):
                 fs_uuid=args.fs_uuid,
                 mount_options=args.mount_options,
             )
+            print(f"storage_block_bus={info['block_bus']}")
             print(f"storage_mount_source={info['mount_source']}")
             print(f"storage_mount_resolved={info['mount_resolved']}")
             print(f"storage_mount_source_kind={info['mount_source_kind']}")

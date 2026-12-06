@@ -2670,25 +2670,427 @@ async fn activations_counts_campaign() {
     );
 }
 
+const LIVE_WORKER_CTL_SOCK_ENV: &str = "PLAN153_LIVE_WORKER_CTL_SOCK";
+const LIVE_WORKER_FAULT_ENV: &str = "PLAN153_LIVE_WORKER_FAULT";
+
+struct SyncWorkerChildGuard {
+    child: Option<std::process::Child>,
+    grace: Duration,
+}
+
+impl SyncWorkerChildGuard {
+    fn new(child: std::process::Child, grace: Duration) -> Self {
+        Self {
+            child: Some(child),
+            grace,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("worker child already reaped").id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(c) => {
+                let status = c.try_wait()?;
+                if status.is_some() {
+                    self.child = None;
+                }
+                Ok(status)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn wait_success(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.child.take().expect("worker child already reaped");
+        child.wait()
+    }
+
+    fn reap(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let deadline = Instant::now() + self.grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort kill and reap of test worker child on guard drop"
+                    )]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SyncWorkerChildGuard {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+struct SyncWorkerChildHandle {
+    _dir: tempfile::TempDir,
+    child: SyncWorkerChildGuard,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+    writer: std::os::unix::net::UnixStream,
+}
+
+impl SyncWorkerChildHandle {
+    fn spawn(
+        fault_mode: Option<&str>,
+        accept_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, (Option<u32>, String)> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir()
+            .map_err(|e| (None, format!("create worker control tempdir: {e}")))?;
+        let sock_path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| (None, format!("bind worker control socket: {e}")))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| (None, format!("configure worker control listener: {e}")))?;
+
+        let mut cmd = Command::new(
+            std::env::current_exe().map_err(|e| (None, format!("resolve current_exe: {e}")))?,
+        );
+        cmd.args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LIVE_WORKER_CTL_SOCK_ENV, &sock_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+        if let Some(mode) = fault_mode {
+            cmd.env(LIVE_WORKER_FAULT_ENV, mode);
+        } else {
+            cmd.env_remove(LIVE_WORKER_FAULT_ENV);
+        }
+
+        let mut child = SyncWorkerChildGuard::new(
+            cmd.spawn()
+                .map_err(|e| (None, format!("spawn worker child helper: {e}")))?,
+            Duration::from_millis(50),
+        );
+        let pid = Some(child.id());
+
+        let deadline = Instant::now() + accept_timeout;
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| (pid, format!("poll worker child: {e}")))?
+                    {
+                        return Err((
+                            pid,
+                            format!("worker child exited before connecting: {status}"),
+                        ));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err((pid, "timed out waiting for worker child to connect".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err((pid, format!("accept worker control socket: {e}"))),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .map_err(|e| (pid, format!("set blocking on worker socket: {e}")))?;
+        stream
+            .set_read_timeout(Some(io_timeout))
+            .map_err(|e| (pid, format!("set worker read timeout: {e}")))?;
+        stream
+            .set_write_timeout(Some(io_timeout))
+            .map_err(|e| (pid, format!("set worker write timeout: {e}")))?;
+        let writer = stream
+            .try_clone()
+            .map_err(|e| (pid, format!("clone worker socket: {e}")))?;
+        let mut reader = BufReader::new(stream);
+
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| (pid, format!("read READY from worker child: {e}")))?;
+        if n == 0 {
+            return Err((pid, "worker child closed control socket before READY".into()));
+        }
+        if line.trim() != "READY" {
+            return Err((pid, format!("unexpected READY token: {:?}", line.trim())));
+        }
+
+        Ok(Self {
+            _dir: dir,
+            child,
+            reader,
+            writer,
+        })
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn send_cmd(&mut self, cmd: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        writeln!(self.writer, "{cmd}")?;
+        self.writer.flush()
+    }
+
+    fn expect_line(&mut self, expected: &str) -> Result<(), String> {
+        use std::io::BufRead;
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read {expected} from worker child: {e}"))?;
+        if n == 0 {
+            return Err(format!("worker child closed control socket before {expected}"));
+        }
+        if line.trim() != expected {
+            return Err(format!(
+                "expected {expected:?} from worker child, got {:?}",
+                line.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct AsyncWorkerChildGuard {
+    child: Option<tokio::process::Child>,
+}
+
+impl AsyncWorkerChildGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        self.child.as_mut().expect("async worker child already taken")
+    }
+}
+
+impl Drop for AsyncWorkerChildGuard {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort kill of async test worker child on guard drop"
+        )]
+        let _ = child.start_kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+struct AsyncWorkerChildHandle {
+    _dir: tempfile::TempDir,
+    child: AsyncWorkerChildGuard,
+    pid: u32,
+    reader: tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl AsyncWorkerChildHandle {
+    async fn spawn(
+        fault_mode: Option<&str>,
+        accept_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, (Option<u32>, String)> {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir()
+            .map_err(|e| (None, format!("create async worker control tempdir: {e}")))?;
+        let sock_path = dir.path().join("worker-async.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path)
+            .map_err(|e| (None, format!("bind async worker control socket: {e}")))?;
+
+        let mut cmd = tokio::process::Command::new(
+            std::env::current_exe().map_err(|e| (None, format!("resolve current_exe: {e}")))?,
+        );
+        cmd.args([
+            "--exact",
+            "mid_window_worker_child_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(LIVE_WORKER_CTL_SOCK_ENV, &sock_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+        if let Some(mode) = fault_mode {
+            cmd.env(LIVE_WORKER_FAULT_ENV, mode);
+        } else {
+            cmd.env_remove(LIVE_WORKER_FAULT_ENV);
+        }
+
+        let mut child = AsyncWorkerChildGuard::new(
+            cmd.spawn()
+                .map_err(|e| (None, format!("spawn async worker child helper: {e}")))?,
+        );
+        let pid = child.child_mut().id();
+
+        let deadline = Instant::now() + accept_timeout;
+        let stream = loop {
+            if let Some(status) = child
+                .child_mut()
+                .try_wait()
+                .map_err(|e| (pid, format!("poll async worker child: {e}")))?
+            {
+                return Err((
+                    pid,
+                    format!("worker child exited before connecting: {status}"),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err((pid, "timed out waiting for worker child to connect".into()));
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match tokio::time::timeout(slice, listener.accept()).await {
+                Ok(Ok((s, _))) => break s,
+                Ok(Err(e)) => return Err((pid, format!("accept async worker control socket: {e}"))),
+                Err(_) => continue,
+            }
+        };
+
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let n = tokio::time::timeout(io_timeout, reader.read_line(&mut line))
+            .await
+            .map_err(|_| (pid, "timed out waiting for READY from worker child".into()))?
+            .map_err(|e| (pid, format!("read READY from worker child: {e}")))?;
+        if n == 0 {
+            return Err((pid, "worker child closed control socket before READY".into()));
+        }
+        if line.trim() != "READY" {
+            return Err((pid, format!("unexpected READY token: {:?}", line.trim())));
+        }
+
+        Ok(Self {
+            _dir: dir,
+            child,
+            pid: pid.ok_or_else(|| (None, "async worker child missing pid".to_string()))?,
+            reader,
+            writer: write_half,
+        })
+    }
+
+    async fn send_cmd(&mut self, cmd: &str, timeout: Duration) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let payload = format!("{cmd}\n");
+        tokio::time::timeout(timeout, self.writer.write_all(payload.as_bytes()))
+            .await
+            .map_err(|_| format!("timed out sending {cmd:?} to worker child"))?
+            .map_err(|e| format!("write {cmd:?} to worker child: {e}"))?;
+        tokio::time::timeout(timeout, self.writer.flush())
+            .await
+            .map_err(|_| format!("timed out flushing {cmd:?} to worker child"))?
+            .map_err(|e| format!("flush {cmd:?} to worker child: {e}"))
+    }
+
+    async fn expect_line(&mut self, expected: &str, timeout: Duration) -> Result<(), String> {
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
+            .await
+            .map_err(|_| format!("timed out waiting for {expected} from worker child"))?
+            .map_err(|e| format!("read {expected} from worker child: {e}"))?;
+        if n == 0 {
+            return Err(format!("worker child closed control socket before {expected}"));
+        }
+        if line.trim() != expected {
+            return Err(format!(
+                "expected {expected:?} from worker child, got {:?}",
+                line.trim()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "child helper invoked by process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed"]
 fn mid_window_worker_child_helper() {
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = std::env::var_os(LIVE_WORKER_CTL_SOCK_ENV)
+        .expect("PLAN153_LIVE_WORKER_CTL_SOCK must be set by parent test");
+    if let Ok(mode) = std::env::var(LIVE_WORKER_FAULT_ENV) {
+        match mode.as_str() {
+            "exit_early" => std::process::exit(42),
+            "drop_after_connect" => {
+                let _s = UnixStream::connect(&sock_path).unwrap();
+                return;
+            }
+            "stall_before_ready" => {
+                let _s = UnixStream::connect(&sock_path).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            other => panic!("unknown worker fault mode: {other}"),
+        }
+    }
+
     let list_self_tids = || -> BTreeSet<u32> {
         std::fs::read_dir("/proc/self/task")
             .unwrap()
             .map(|e| e.unwrap().file_name().to_str().unwrap().parse::<u32>().unwrap())
             .collect()
     };
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
+    let stream = UnixStream::connect(&sock_path).expect("connect to parent worker control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
 
-    writeln!(stdout, "READY").unwrap();
-    stdout.flush().unwrap();
+    writeln!(writer, "READY").unwrap();
+    writer.flush().unwrap();
 
     line.clear();
-    stdin.read_line(&mut line).unwrap();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0 && line.trim() == "GO", "expected GO command, got {line:?}");
 
     let tids_before = list_self_tids();
     let worker = std::thread::spawn(|| {
@@ -2707,18 +3109,19 @@ fn mid_window_worker_child_helper() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    writeln!(stdout, "DONE").unwrap();
-    stdout.flush().unwrap();
+    writeln!(writer, "DONE").unwrap();
+    writer.flush().unwrap();
 
     line.clear();
-    let _ = stdin.read_line(&mut line);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort wait for parent BYE or socket EOF before helper exit"
+    )]
+    let _ = reader.read_line(&mut line);
 }
 
 #[test]
 fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
-
     // Zero PID, non-encodable/aliased PIDs, and non-monotonic clock deltas must fail closed.
     assert_eq!(
         capture_process_cpu_ns(0).unwrap_err().kind(),
@@ -2749,44 +3152,15 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
             .collect()
     };
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "mid_window_worker_child_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let mut child_in = child.stdin.take().unwrap();
-    let mut child_out = BufReader::new(child.stdout.take().unwrap());
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = child_out.read_line(&mut line).unwrap();
-        assert!(n > 0, "child exited before READY");
-        if line.trim() == "READY" {
-            break;
-        }
-    }
+    let mut worker =
+        SyncWorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+            .expect("spawn and handshake sync worker child");
+    let pid = worker.pid();
 
     let tids_before = list_pid_tids(pid);
     let c0 = capture_process_cpu_ns(pid).unwrap();
-    writeln!(child_in, "GO").unwrap();
-    child_in.flush().unwrap();
-
-    loop {
-        line.clear();
-        let n = child_out.read_line(&mut line).unwrap();
-        assert!(n > 0, "child exited before DONE");
-        if line.trim() == "DONE" {
-            break;
-        }
-    }
+    worker.send_cmd("GO").unwrap();
+    worker.expect_line("DONE").unwrap();
 
     let tids_after = list_pid_tids(pid);
     let c1 = capture_process_cpu_ns(pid).unwrap();
@@ -2800,10 +3174,8 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
         "whole-process CPU clock missed mid-window retired worker CPU: delta_ms={delta_ms:.3}"
     );
 
-    writeln!(child_in, "BYE").unwrap();
-    child_in.flush().unwrap();
-    drop(child_in);
-    assert!(child.wait().unwrap().success());
+    worker.send_cmd("BYE").unwrap();
+    assert!(worker.child.wait_success().unwrap().success());
 
     // After child exits and is reaped, reading its CPU clock must fail closed (`ESRCH`).
     assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
@@ -2811,41 +3183,30 @@ fn process_cpu_clock_captures_mid_window_retired_worker_and_fails_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn final_boundary_child_exit_is_caught_after_cpu_read() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "mid_window_worker_child_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id().unwrap();
-    let mut child_in = child.stdin.take().unwrap();
-    let mut child_out = BufReader::new(child.stdout.take().unwrap());
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = child_out.read_line(&mut line).await.unwrap();
-        assert!(n > 0, "child exited before READY");
-        if line.trim() == "READY" {
-            break;
-        }
-    }
+    let mut worker =
+        AsyncWorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+            .await
+            .expect("spawn and handshake async worker child");
+    let pid = worker.pid;
 
     let c0 = capture_process_cpu_ns(pid).unwrap();
-    check_child_alive(&mut child, "start_boundary").expect("child must be alive at start");
+    check_child_alive(worker.child.child_mut(), "start_boundary")
+        .expect("child must be alive at start");
 
-    // Drive the worker and immediately tell the child to exit on the final boundary without
-    // reaping it first, reproducing a child crashing/exiting right before the end CPU read.
-    child_in.write_all(b"GO\nBYE\n").await.unwrap();
-    child_in.flush().await.unwrap();
-    drop(child_in);
+    // Drive the worker and then tell the child to exit on the final boundary without reaping it
+    // first, reproducing a child crashing/exiting right before the end CPU read.
+    worker
+        .send_cmd("GO", Duration::from_secs(5))
+        .await
+        .unwrap();
+    worker
+        .expect_line("DONE", Duration::from_secs(5))
+        .await
+        .unwrap();
+    worker
+        .send_cmd("BYE", Duration::from_secs(5))
+        .await
+        .unwrap();
 
     // Wait until the process enters unreaped zombie state (`State: Z`).
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2865,7 +3226,7 @@ async fn final_boundary_child_exit_is_caught_after_cpu_read() {
     // what catches the final-boundary exit and prevents accepting a dead child's sample.
     let c1 = capture_process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
     assert!(c1 >= c0);
-    let err = check_child_alive(&mut child, "final_boundary")
+    let err = check_child_alive(worker.child.child_mut(), "final_boundary")
         .expect_err("post-read liveness check must reject child that exited at final boundary");
     assert!(
         err.contains("child exited during measurement window"),
@@ -2874,6 +3235,55 @@ async fn final_boundary_child_exit_is_caught_after_cpu_read() {
 
     // `check_child_alive`'s `try_wait()` reaped the zombie, so subsequent CPU reads fail with ESRCH.
     assert_eq!(capture_process_cpu_ns(pid).unwrap_err().raw_os_error(), Some(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_window_worker_handshake_failure_and_timeout_reap_child() {
+    for (fault, io_to, expected_substr) in [
+        ("exit_early", Duration::from_secs(2), "exited before connecting"),
+        (
+            "drop_after_connect",
+            Duration::from_secs(2),
+            "closed control socket before READY",
+        ),
+        (
+            "stall_before_ready",
+            Duration::from_millis(200),
+            "READY from worker child",
+        ),
+    ] {
+        let Err((sync_pid, sync_err)) =
+            SyncWorkerChildHandle::spawn(Some(fault), Duration::from_secs(5), io_to)
+        else {
+            panic!("expected sync handshake failure for fault={fault}");
+        };
+        assert!(
+            sync_err.contains(expected_substr),
+            "sync fault={fault}: unexpected error {sync_err:?}"
+        );
+        let sync_pid = sync_pid.expect("sync worker should have spawned");
+        assert_eq!(
+            capture_process_cpu_ns(sync_pid).unwrap_err().raw_os_error(),
+            Some(3),
+            "sync fault={fault}: guard must kill and reap worker pid {sync_pid}"
+        );
+
+        let Err((async_pid, async_err)) =
+            AsyncWorkerChildHandle::spawn(Some(fault), Duration::from_secs(5), io_to).await
+        else {
+            panic!("expected async handshake failure for fault={fault}");
+        };
+        assert!(
+            async_err.contains(expected_substr),
+            "async fault={fault}: unexpected error {async_err:?}"
+        );
+        let async_pid = async_pid.expect("async worker should have spawned");
+        assert_eq!(
+            capture_process_cpu_ns(async_pid).unwrap_err().raw_os_error(),
+            Some(3),
+            "async fault={fault}: guard must kill and reap worker pid {async_pid}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

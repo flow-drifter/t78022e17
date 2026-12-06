@@ -26,11 +26,11 @@ if [[ $arch != aarch64 ]]; then
 fi
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
 [[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
-  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  echo "ERROR: PLAN153_REPEATS must be a positive integer" >&2
   exit 1
 }
-if [[ -z $block_dev || $block_dev == */* || $block_dev == "." || $block_dev == ".." ]]; then
-  echo "ERROR: invalid block device name (expected a kernel name such as nvme0n1)" >&2
+if [[ ! $block_dev =~ ^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+|sd[a-z]+|hd[a-z]+)$ ]]; then
+  echo "ERROR: invalid block device name (expected a physical whole disk such as nvme0n1, mmcblk0, or sda)" >&2
   exit 1
 fi
 # Overridable only for offline runner fixture tests; bundle_measure itself always reads real /sys/block.

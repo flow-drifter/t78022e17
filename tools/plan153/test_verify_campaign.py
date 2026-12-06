@@ -419,11 +419,22 @@ def _make_synth_heap_case(
     }
 
 
+def _default_bus_for_disk(block_dev: str) -> str:
+    if block_dev.startswith("mmcblk"):
+        return "mmc"
+    if block_dev.startswith("sd"):
+        return "scsi"
+    if block_dev.startswith("hd"):
+        return "ide"
+    return "nvme"
+
+
 def _build_current_fixture(
     dst: Path,
     *,
     runner: str,
     block_dev: str = "nvme0n1",
+    block_bus: str | None = None,
     logical_block_size: int = 512,
     mount_source: str | None = None,
     mount_resolved: str | None = None,
@@ -490,9 +501,12 @@ def _build_current_fixture(
                 ev = f"{mount_fstype}_journal:internal"
         else:
             ev = fs_evidence
+        bus = _default_bus_for_disk(block_dev) if block_bus is None else block_bus
+        m_lines.append(f"storage_block_dev=/dev/{block_dev}")
+        if bus != "":
+            m_lines.append(f"storage_block_bus={bus}")
         m_lines.extend(
             [
-                f"storage_block_dev=/dev/{block_dev}",
                 f"storage_mount_source={ms}",
                 f"storage_mount_resolved={mr}",
             ]
@@ -1150,6 +1164,11 @@ def _make_mock_sys_block(
     block_dev: str,
     *,
     logical_block_size: int = 512,
+    block_bus: str | None = None,
+    omit_device_dir: bool = False,
+    omit_subsystem: bool = False,
+    dangling_subsystem: bool = False,
+    virtual_backing: bool = False,
     partitions: tuple[str, ...] = (),
     stacked_devices: dict[str, tuple[str, ...]] | None = None,
     stacked_partitions: dict[str, tuple[str, ...]] | None = None,
@@ -1157,11 +1176,26 @@ def _make_mock_sys_block(
     block_dev_slaves: tuple[str, ...] = (),
 ) -> Path:
     sys_block = root / "sys_block"
-    dev_dir = sys_block / block_dev
-    (dev_dir / "device").mkdir(parents=True, exist_ok=True)
+    sys_block.mkdir(parents=True, exist_ok=True)
+    if virtual_backing:
+        real_dev_dir = root / "sys_devices" / "virtual" / "block" / block_dev
+        real_dev_dir.mkdir(parents=True, exist_ok=True)
+        dev_dir = sys_block / block_dev
+        dev_dir.symlink_to(real_dev_dir)
+    else:
+        dev_dir = sys_block / block_dev
     (dev_dir / "queue").mkdir(parents=True, exist_ok=True)
     (dev_dir / "stat").write_text("0 0 0 0 0 0 1024 0 0 0 0\n")
-    (dev_dir / "device/model").write_text("TEST-NVME-1TB\n")
+    if not omit_device_dir:
+        (dev_dir / "device").mkdir(parents=True, exist_ok=True)
+        (dev_dir / "device/model").write_text("TEST-NVME-1TB\n")
+        if dangling_subsystem:
+            (dev_dir / "device/subsystem").symlink_to(root / "no_such_subsystem")
+        elif not omit_subsystem:
+            bus_name = _default_bus_for_disk(block_dev) if block_bus is None else block_bus
+            bus_dir = root / "sys_buses" / bus_name
+            bus_dir.mkdir(parents=True, exist_ok=True)
+            (dev_dir / "device/subsystem").symlink_to(bus_dir)
     (dev_dir / "size").write_text("1953525168\n")
     (dev_dir / "queue/logical_block_size").write_text(f"{logical_block_size}\n")
     if block_dev_slaves:
@@ -2270,25 +2304,33 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                 "stacked_device:dm-2->nvme0n1p1->nvme0n1,dm-2->nvme0n1p2->nvme0n1",
             )
 
-            # --- 2. Online refusal (multi-disk dm as block_dev, multi-disk slaves, tmpfs, traps) ---
+            # --- 2. Online refusal (multi-disk dm as block_dev, nullb0, multi-disk slaves, tmpfs, traps) ---
             refused_online = [
                 # CRITICAL Finding (4): multi-disk dm passed as its own physical `block_dev`!
                 ("/dev/dm-0", "ext4", "dm-0", "virtual/stacked block device"),
-                ("/dev/dm-mixed", "ext4", "dm-mixed", "has underlying slaves"),
+                ("/dev/dm-mixed", "ext4", "dm-mixed", "unrecognized block device name"),
+                # Memory-backed null_blk / virtual / untrusted block devices MUST be refused without echoing!
+                ("/dev/nullb0", "ext4", "nullb0", "virtual/stacked block device"),
+                ("/dev/brd0", "ext4", "brd0", "virtual/stacked block device"),
+                ("/dev/vda", "ext4", "vda", "virtual/stacked block device"),
+                ("/dev/FAKE-DISK-MARKER-7777", "ext4", "FAKE-DISK-MARKER-7777", "unrecognized block device name"),
                 # Partition passed as `block_dev`!
                 ("/dev/nvme0n1p1", "ext4", "nvme0n1p1", "partition name"),
                 # Multi-disk dm and multi-disk md stacked partition!
                 ("/dev/dm-mixed", "ext4", "nvme0n1", "unrelated block device"),
                 ("/dev/md1p1", "ext4", "nvme0n1", "unrelated block device"),
-                # Virtual filesystems, unrelated disks, prefix traps, sysfs subdir trap, dangling link!
+                # Virtual filesystems, untrusted fstype, unrelated disks, prefix traps, dangling link!
                 ("tmpfs", "tmpfs", "nvme0n1", "non-block / virtual filesystem"),
                 ("/dev/nvme0n1p1", "tmpfs", "nvme0n1", "non-block / virtual filesystem"),
                 ("overlay", "overlay", "nvme0n1", "non-block / virtual filesystem"),
+                ("/dev/nvme0n1p1", "fuse.FAKE-FUSE-MARKER", "nvme0n1", "non-block / virtual filesystem"),
+                ("/dev/nvme0n1p1", "FAKE-FSTYPE-MARKER", "nvme0n1", "unsupported or unprovable filesystem"),
                 ("/dev/sda1", "ext4", "nvme0n1", "unrelated block device"),
                 ("/dev/nvme1n1p1", "ext4", "nvme0n1", "unrelated block device"),
                 ("/dev/nvme0n10", "ext4", "nvme0n1", "not /dev/nvme0n1"),
                 ("/dev/dm-bad", "ext4", "nvme0n1", "unrelated block device"),
                 ("/dev/queue", "ext4", "nvme0n1", "not /dev/nvme0n1"),
+                ("/dev/FAKE-DEV-MARKER-1234", "ext4", "nvme0n1", "not /dev/nvme0n1"),
                 ("/dev/disk/by-uuid/FAKE-DANGLING-MARKER-8888", "ext4", "nvme0n1", "dangling device symlink"),
                 ("/dev/disk/by-uuid/FAKE-MISSING-MARKER-8889", "ext4", "nvme0n1", "unresolved device alias"),
             ]
@@ -2300,16 +2342,61 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                         )
                     self.assertNotIn("FAKE-", str(cm.exception))
 
-            # Even a non-dm-named block_dev with underlying slaves in sysfs is rejected!
+            # Positive physical-disk hardware bus checks (accept real NVMe/PCI/SCSI/MMC; refuse virtual/missing/wrong bus):
+            for disk_name, bus_name, part_name in (
+                ("nvme0n1", "pci", "nvme0n1p1"),
+                ("sda", "scsi", "sda1"),
+                ("mmcblk0", "mmc", "mmcblk0p1"),
+            ):
+                with self.subTest(physical_bus_accept=(disk_name, bus_name)):
+                    sb = _make_mock_sys_block(
+                        root / f"bus_ok_{disk_name}_{bus_name}",
+                        disk_name,
+                        block_bus=bus_name,
+                        partitions=(part_name,),
+                    )
+                    dr = _make_mock_dev_root(
+                        root / f"bus_ok_{disk_name}_{bus_name}",
+                        nodes=(disk_name, part_name),
+                    )
+                    res = vc.resolve_storage_lineage(
+                        f"/dev/{part_name}", "ext4", disk_name, sys_block_dir=str(sb), dev_root=str(dr)
+                    )
+                    self.assertEqual(res["block_bus"], bus_name)
+
+            for bad_label, sb_kwargs, err_re in (
+                ("virtual_sysfs_backing", {"virtual_backing": True}, "resolves to a virtual block device"),
+                ("missing_device_dir", {"omit_device_dir": True}, "/device missing"),
+                ("missing_subsystem", {"omit_subsystem": True}, "/device/subsystem is missing"),
+                ("dangling_subsystem", {"dangling_subsystem": True}, "/device/subsystem is dangling symlink"),
+                ("virtio_bus_refused", {"block_bus": "virtio"}, "not a supported physical storage bus"),
+                ("untrusted_bus_refused", {"block_bus": "FAKE-BUS-MARKER"}, "not a supported physical storage bus"),
+                ("mismatched_scsi_on_nvme", {"block_bus": "scsi"}, "not a supported physical storage bus"),
+            ):
+                with self.subTest(sysfs_backing_refuse=bad_label):
+                    sb_bad = _make_mock_sys_block(
+                        root / f"bus_bad_{bad_label}",
+                        "nvme0n1",
+                        partitions=("nvme0n1p1",),
+                        **sb_kwargs,
+                    )
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
+                        vc.resolve_storage_lineage(
+                            "/dev/nvme0n1p1", "ext4", "nvme0n1", sys_block_dir=str(sb_bad), dev_root=str(dev_root)
+                        )
+                    self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Even a non-dm-named block_dev with underlying slaves in sysfs is rejected without leaking slave names!
             sys_block_hidden = _make_mock_sys_block(
                 root / "hidden_multi",
                 "nvme0n1",
-                block_dev_slaves=("sda", "sdb"),
+                block_dev_slaves=("FAKE-SLAVE-A", "FAKE-SLAVE-B"),
             )
-            with self.assertRaisesRegex(vc.ValidationError, "has underlying slaves"):
+            with self.assertRaisesRegex(vc.ValidationError, "has underlying slaves") as cm:
                 vc.resolve_storage_lineage(
                     "/dev/nvme0n1", "ext4", "nvme0n1", sys_block_dir=str(sys_block_hidden)
                 )
+            self.assertNotIn("FAKE-", str(cm.exception))
 
             # --- 3. Offline stage acceptance (canonical kernel paths + sanitized provenance + fs evidence) ---
             for label, kwargs in (
@@ -2676,6 +2763,178 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     },
                     "contains a cycle",
                 ),
+                (
+                    "offline_nullb0_refused",
+                    {
+                        "block_dev": "nullb0",
+                        "mount_source": "/dev/nullb0",
+                        "mount_resolved": "/dev/nullb0",
+                        "block_lineage": "whole_disk:nullb0->nullb0",
+                    },
+                    "virtual/stacked block device",
+                ),
+                (
+                    "offline_untrusted_block_dev_sanitized",
+                    {
+                        "block_dev": "FAKE-OFFLINE-DISK",
+                        "mount_source": "/dev/FAKE-OFFLINE-DISK",
+                        "mount_resolved": "/dev/FAKE-OFFLINE-DISK",
+                        "block_lineage": "whole_disk:FAKE-OFFLINE-DISK->FAKE-OFFLINE-DISK",
+                    },
+                    "unrecognized block device name",
+                ),
+                (
+                    "offline_missing_block_bus",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_bus": "",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "missing non-empty 'storage_block_bus='",
+                ),
+                (
+                    "offline_untrusted_block_bus_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_bus": "FAKE-BUS-MARKER",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_block_bus",
+                ),
+                (
+                    "offline_mismatched_block_bus",
+                    {
+                        "block_dev": "nvme0n1",
+                        "block_bus": "scsi",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_block_bus",
+                ),
+                (
+                    "offline_untrusted_fstype_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "FAKE-FSTYPE-MARKER",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "unsupported or unprovable filesystem",
+                ),
+                (
+                    "offline_untrusted_source_kind_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_source_kind": "FAKE-KIND-MARKER",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid storage_mount_source_kind",
+                ),
+                (
+                    "offline_untrusted_lineage_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "FAKE-KIND:FAKE-CHAIN-MARKER",
+                    },
+                    "unknown storage_block_lineage kind",
+                ),
+                (
+                    "offline_untrusted_malformed_lineage_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "FAKE-MALFORMED-LINEAGE",
+                    },
+                    "malformed storage_block_lineage",
+                ),
+                (
+                    "offline_untrusted_fs_members_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "btrfs",
+                        "fs_members": "/dev/FAKE-MEMBER-MARKER",
+                        "block_lineage": "btrfs_members:partition:FAKE-MEMBER-MARKER->nvme0n1",
+                    },
+                    "not listed in storage_fs_members",
+                ),
+                (
+                    "offline_untrusted_src_conflict_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/FAKE-SRC-MARKER",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "conflicts with storage_mount_resolved",
+                ),
+                (
+                    "offline_secondary_stacked_chain_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/dm-0",
+                        "mount_resolved": "/dev/dm-0",
+                        "mount_source_kind": "dev_mapper",
+                        "block_lineage": "stacked_device:dm-0->nvme0n1p2->nvme0n1,dm-0->FAKE-SECOND-SLAVE->nvme0n1",
+                    },
+                    "neither a stacked device",
+                ),
+                (
+                    "offline_trailing_comma_lineage_rejected",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1,",
+                    },
+                    "empty chain in storage_block_lineage",
+                ),
+                (
+                    "offline_secondary_value_in_block_dev_sanitized",
+                    {
+                        "block_dev": "nvme0n1 /dev/FAKE-SECOND-DEV",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "invalid canonical block device name",
+                ),
+                (
+                    "offline_secondary_member_on_ext4_sanitized",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "ext4",
+                        "fs_members": "/dev/nvme0n1p1,/dev/FAKE-SECOND-MEMBER",
+                        "block_lineage": "partition:nvme0n1p1->nvme0n1",
+                    },
+                    "unexpected storage_fs_members",
+                ),
+                (
+                    "offline_trailing_semicolon_btrfs_lineage_rejected",
+                    {
+                        "block_dev": "nvme0n1",
+                        "mount_source": "/dev/nvme0n1p1",
+                        "mount_resolved": "/dev/nvme0n1p1",
+                        "mount_fstype": "btrfs",
+                        "fs_members": "/dev/nvme0n1p1",
+                        "block_lineage": "btrfs_members:partition:nvme0n1p1->nvme0n1;",
+                    },
+                    "malformed empty entry in storage_block_lineage",
+                ),
             ]
             for label, kwargs, err_re in offline_refusals:
                 with self.subTest(offline_refuse=label):
@@ -2683,6 +2942,56 @@ class VerifyCampaignNegativeMatrixTests(unittest.TestCase):
                     with self.assertRaisesRegex(vc.ValidationError, err_re) as cm:
                         vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
                     self.assertNotIn("FAKE-", str(cm.exception))
+
+            # Additional offline sanitization controls: non-/dev/ storage_block_dev, non-int lbs,
+            # whitespace-padded storage key, duplicate required keys, and compaction_ssd block_dev!
+            for label, mut_fn, err_re in (
+                (
+                    "non_dev_block_dev",
+                    lambda txt: txt.replace("storage_block_dev=/dev/nvme0n1", "storage_block_dev=FAKE-NO-DEV"),
+                    "must start with '/dev/'",
+                ),
+                (
+                    "non_int_lbs",
+                    lambda txt: txt.replace("storage_logical_block_size=512", "storage_logical_block_size=FAKE-LBS"),
+                    "must be integer",
+                ),
+                (
+                    "ws_padded_storage_key",
+                    lambda txt: txt + " storage_mount_source=/dev/FAKE-WS-DUP\n",
+                    "malformed storage field name",
+                ),
+                (
+                    "dup_edge_sha",
+                    lambda txt: txt + "edge_prod_sha256=FAKE-DUP-SHA\n",
+                    "duplicate required field 'edge_prod_sha256'",
+                ),
+            ):
+                with self.subTest(machine_sanitized=label):
+                    st = _build_current_fixture(root / f"san_{label}", runner="unifi-arm64")
+                    m_path = st / "machine.txt"
+                    m_path.write_text(mut_fn(m_path.read_text()))
+                    with self.assertRaisesRegex(vc.ValidationError, err_re) as caught:
+                        vc.validate_stage(st, runner="unifi-arm64", expected_repeats=5, schema="current")
+                    self.assertNotIn("FAKE-", str(caught.exception))
+
+            # compaction_ssd artifact validator refuses nullb0 AND never leaks untrusted got_dev!
+            st_comp = _build_current_fixture(root / "comp_san", runner="unifi-arm64", block_dev="nvme0n1")
+            with self.assertRaisesRegex(vc.ValidationError, "virtual/stacked block device"):
+                vc.validate_artifact(
+                    "compaction_ssd",
+                    st_comp / "compaction_ssd_x86.json",
+                    schema="current",
+                    expected_arch="aarch64",
+                    expected_block_dev="nullb0",
+                )
+            cs_san_p = st_comp / "compaction_ssd_x86.json"
+            cs_san = json.loads(cs_san_p.read_text())
+            cs_san["ssd_writes"]["block_dev"] = "FAKE-COMPACTION-DEV"
+            cs_san_p.write_text(json.dumps(cs_san))
+            with self.assertRaisesRegex(vc.ValidationError, "physical block_dev does not match") as caught:
+                vc.validate_stage(st_comp, runner="unifi-arm64", expected_repeats=5, schema="current")
+            self.assertNotIn("FAKE-", str(caught.exception))
 
             st = _build_current_fixture(root / "duplicate_storage", runner="unifi-arm64")
             with (st / "machine.txt").open("a") as machine:
@@ -2770,6 +3079,11 @@ class RunnerEndToEndTests(unittest.TestCase):
         default_superblock: str = "internal",
         unreadable_dev_nodes: tuple[str, ...] = (),
         logical_block_size: int = 512,
+        block_bus: str | None = None,
+        omit_device_dir: bool = False,
+        omit_subsystem: bool = False,
+        dangling_subsystem: bool = False,
+        virtual_backing: bool = False,
         stacked_devices: dict[str, tuple[str, ...]] | None = None,
         stacked_partitions: dict[str, tuple[str, ...]] | None = None,
         other_disks: dict[str, tuple[str, ...]] | None = None,
@@ -2910,6 +3224,11 @@ esac
                 root,
                 block_dev,
                 logical_block_size=logical_block_size,
+                block_bus=block_bus,
+                omit_device_dir=omit_device_dir,
+                omit_subsystem=omit_subsystem,
+                dangling_subsystem=dangling_subsystem,
+                virtual_backing=virtual_backing,
                 partitions=(f"{block_dev}p1", f"{block_dev}p2"),
                 stacked_devices=stacked_devices,
                 stacked_partitions=stacked_partitions,
@@ -3238,6 +3557,7 @@ fi
                 self.assertEqual(res.returncode, 0, f"{label}: stdout={res.stdout}\nstderr={res.stderr}")
                 self.assertEqual(_snapshot_tree_hashes(fixtures), before_hashes)
                 m_txt = (out / "machine.txt").read_text()
+                self.assertIn("storage_block_bus=nvme", m_txt)
                 self.assertIn(f"storage_mount_source={expected_canon}", m_txt)
                 self.assertIn(f"storage_mount_resolved={expected_canon}", m_txt)
                 self.assertIn(f"storage_mount_source_kind={expected_kind}", m_txt)
@@ -3372,7 +3692,46 @@ fi
                     "other_disks": {"nvme0n1": (), "sda": ()},
                 },
                 "dm-0",
-                "virtual/stacked block device",
+                "invalid block device name",
+            ),
+            (
+                "nullb0_refused_by_runner",
+                {
+                    "block_dev": "nullb0",
+                    "mount_source": "/dev/nullb0",
+                },
+                "nullb0",
+                "invalid block device name",
+            ),
+            (
+                "untrusted_block_dev_no_slash_sanitized",
+                {},
+                "FAKE-UNTRUSTED-BLOCK-DEV",
+                "invalid block device name",
+            ),
+            (
+                "nvme_virtual_sysfs_backing_refused",
+                {"virtual_backing": True},
+                "nvme0n1",
+                "resolves to a virtual block device",
+            ),
+            (
+                "nvme_missing_subsystem_refused",
+                {"omit_subsystem": True},
+                "nvme0n1",
+                "/device/subsystem is missing",
+            ),
+            (
+                "nvme_untrusted_bus_refused_sanitized",
+                {"block_bus": "FAKE-VIRT-BUS"},
+                "nvme0n1",
+                "not a supported physical storage bus",
+            ),
+            (
+                "nvme_hidden_slaves_refused",
+                {"block_dev_slaves": ("FAKE-SLAVE-0", "FAKE-SLAVE-1")},
+                "nvme0n1",
+                "has underlying slaves",
             ),
             (
                 "multi_disk_md_partition",

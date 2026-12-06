@@ -493,25 +493,42 @@ predate these fixes):
 - **Rich-rule wall-time fallback.** `edge_live_measure.rs` no longer substitutes wall time in
   `parse_pct_of_activation_sched_cpu` when process CPU is absent (`None`), and `summarise.py`
   renders missing fields as `-`.
-- **Fixed directory and page-file names.** `bundle_measure.rs` (`compaction-ssd` and
-  `arm-cold-probe`) now creates an exclusively owned `0700` per-run scratch subdirectory
-  (`RunScratchDir`, removed on drop) inside the directory it is given, never deleting or
-  overwriting pre-existing sibling files when run standalone; `edge_live_measure.rs` similarly uses
-  exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
+- **Fixed directory, page-file names, and `arm-cold-probe` BDI read-ahead lookup.**
+  `bundle_measure.rs` (`compaction-ssd` and `arm-cold-probe`) creates an exclusively owned `0700`
+  per-run scratch subdirectory (`RunScratchDir`, removed on drop) inside the directory it is given,
+  never deleting or overwriting pre-existing sibling files when run standalone;
+  `edge_live_measure.rs` similarly uses exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
+  `arm-cold-probe` resolves kernel BDI `read_ahead_kb` across whole disks and stacked block devices
+  (`/sys/class/bdi/<maj>:<min>` or `/sys/dev/block/<maj>:<min>/bdi`), partitioned block devices
+  (verifying `/sys/dev/block/<maj>:<min>/partition` and resolving the parent whole-disk BDI), and
+  Btrfs mounts/subvolumes (`major == 0` matched against `/proc/self/mountinfo` to resolve
+  `/sys/fs/btrfs/<fsid>/bdi/read_ahead_kb`, with legacy single-filesystem `0:<minor>` / `btrfs-*`
+  fallbacks), while failing closed on non-block mounts (`tmpfs`, `overlay`, etc.) and missing or
+  ambiguous BDI evidence.
+- **Bounded libtest-independent child handshakes.** Retired-thread child-process tests in
+  `tools/plan153/proc-cpu` and `tools/plan153/edge_live_measure.rs` coordinate over a private Unix
+  domain socket with bounded accept/read/write timeouts and immediate RAII child reaping guards
+  (instead of parsing `READY`/`DONE` from child stdout, which hangs under `RUST_TEST_THREADS=1`
+  where `libtest` omits a newline before the test body).
 - **Campaign runners (`run_campaign.sh` and `run_unifi_arm.sh`) and strict publication gate.**
   `run_unifi_arm.sh` is at parity with `run_campaign.sh`: validates `aarch64` architecture,
-  `PLAN153_REPEATS`, and a readable physical `/sys/block/<block_dev>/stat` counter up front before
-  claiming the work lock, and verifies workload-filesystem -> single physical backing-disk lineage
-  (`verify_campaign.py check-storage`, proving `/dev/<block_dev>` is a single physical whole disk
-  with no slaves; requiring complete filesystem-specific physical-write evidence — `ext2`/`ext3`/
-  `ext4` superblock verification at offset 1024 proving an internal or absent journal with no
+  `PLAN153_REPEATS`, and a recognized physical whole-disk block device (`nvme*n*`, `mmcblk*`,
+  `sd*`, `hd*`, rejecting virtual/memory-backed devices such as `nullb0`) with a readable
+  `/sys/block/<block_dev>/stat` counter up front before claiming the work lock, and verifies
+  workload-filesystem -> single physical backing-disk lineage (`verify_campaign.py check-storage`,
+  requiring positive kernel sysfs hardware-bus evidence — non-virtual `/sys/block/<block_dev>` with
+  a valid `/sys/block/<block_dev>/device/subsystem` bus recorded as `storage_block_bus`, zero
+  slaves, and no `sb=` alternate ext superblock or empty mount options; requiring complete
+  filesystem-specific physical-write evidence — `ext2`/`ext3`/`ext4` superblock verification at
+  offset 1024 proving an internal or absent journal with no
   `journal_path=`/`journal_dev=`/`logdev=`/`rtdev=` mount options, or healthy same-disk `btrfs`
   with full `/sys/fs/btrfs/<fsid>/devices` AND mandatory count-matched `devinfo/*/missing == 0`
   evidence — while conservatively refusing `f2fs`, `xfs`, `zfs`, `bcachefs`, degraded/missing-
-  `devinfo` Btrfs, external-journal ext4, `tmpfs`, multi-disk `dm`/`md`/Btrfs arrays, and unrelated
-  disks; and emitting strictly sanitized canonical kernel device paths, provenance kind
-  `storage_mount_source_kind`, and `storage_fs_evidence` with zero volume UUIDs, disk serials,
-  subvol names, mapper/VG names, or raw Btrfs `<fsid>` paths in `machine.txt` or diagnostics)
+  `devinfo` Btrfs, external-journal ext4, `tmpfs`, `nullb0`/virtual devices, multi-disk
+  `dm`/`md`/Btrfs arrays, and unrelated disks; and emitting strictly sanitized canonical kernel
+  device paths, `storage_block_bus`, provenance kind `storage_mount_source_kind`, and
+  `storage_fs_evidence` with zero untrusted device names, volume UUIDs, disk serials, subvol
+  names, mapper/VG names, or raw Btrfs `<fsid>` paths echoed in `machine.txt` or diagnostics)
   before claiming the output directory; verifies and runs all four binaries (adding
   `plan153_edge_heap` for `heap_verify` and `revert_verify`); requires `fincore` and `python3`;
   stages exact `summarise.py` filenames; and publishes them atomically with `machine.txt` last.
@@ -523,7 +540,8 @@ predate these fixes):
   `--schema current` mode after every step and across the whole staging directory before publishing
   `machine.txt`. The `--schema current` gate (kept separate from explicit `--schema legacy-archive`
   used only for historical `2026-12-05` runs) parses JSON strictly, rejects `libtest`
-  zero-match/wrong-test/ignored outputs, enforces strict JSON-type-aware stream-to-summary
+  zero-match/wrong-test/ignored outputs, rejects duplicate `storage_*` and required `machine.txt`
+  fields, enforces strict JSON-type-aware stream-to-summary
   equivalence (`LIVE_ROW` vs `LIVE_SUMMARY.rows` and `OVERRIDES_REVERT_CASE` vs
   `OVERRIDES_REVERT_SUMMARY.cases`, rejecting `false` vs numeric `0`), enforces every
   producer/consumer field (`window_p99_us`, typed integer indices rejecting boolean `batch_index`,
@@ -533,16 +551,17 @@ predate these fixes):
   provenance, recomputed per-batch and joining-batch exact live-heap reserve verdicts, and `null`
   sampled RSS verdicts), checks `edge_prod_sha256` parity between `machine.txt` and all four
   live-edge logs, validates runner architecture across `machine.txt` and every artifact (requiring
-  `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a single physical
-  whole-disk `block_dev`, sanitized canonical source/parent/member single-disk storage lineage and
-  filesystem evidence (`storage_mount_source == storage_mount_resolved`, `storage_mount_source_kind`,
-  `storage_fs_evidence`, plus `storage_fs_members` and `btrfs_members:` chains for `btrfs`;
-  refusing leaked alias paths such as `/dev/disk/by-uuid/...`, missing/external-journal ext4
-  evidence, unenumerated or missing-`devinfo` Btrfs, `f2fs`/`xfs`/`zfs`/`bcachefs`, multi-disk
+  `arm_cold_probe.json` on `aarch64` and rejecting it on `x86_64`), and requires a recognized
+  physical whole-disk `block_dev` + consistent `storage_block_bus`, sanitized canonical
+  source/parent/member single-disk storage lineage and filesystem evidence (`storage_mount_source ==
+  storage_mount_resolved`, `storage_mount_source_kind`, `storage_fs_evidence`, plus
+  `storage_fs_members` and `btrfs_members:` chains for `btrfs`; refusing `nullb0`/virtual devices,
+  leaked alias paths such as `/dev/disk/by-uuid/...`, missing/external-journal ext4 evidence,
+  unenumerated or missing-`devinfo` Btrfs, `f2fs`/`xfs`/`zfs`/`bcachefs`, multi-disk
   `dm`/`md`/Btrfs arrays, mismatched direct sources such as `/dev/sda1` claimed as an NVMe
-  partition, and `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters (`% 512 == 0` and
-  `% storage_logical_block_size == 0`) on every active write window of `compaction_ssd_x86.json`
-  for `unifi-arm64`.
+  partition, and `tmpfs`), and sector-aligned positive `block_dev_host_write_bytes` counters
+  (`% 512 == 0` and `% storage_logical_block_size == 0`) on every active write window of
+  `compaction_ssd_x86.json` for `unifi-arm64`.
 
 The harness changes #118 and #119 need (block-device physical writes under production shard caps
 and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those

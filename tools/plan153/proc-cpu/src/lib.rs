@@ -128,8 +128,226 @@ mod tests {
     use std::collections::BTreeSet;
     use std::hint::black_box;
     use std::io::{self, BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
+
+    const WORKER_CTL_SOCK_ENV: &str = "PLAN153_PROC_CPU_CTL_SOCK";
+    const WORKER_FAULT_ENV: &str = "PLAN153_PROC_CPU_FAULT";
+    static NEXT_SOCK_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct SocketPathGuard {
+        path: PathBuf,
+    }
+
+    impl SocketPathGuard {
+        fn new() -> Self {
+            let seq = NEXT_SOCK_ID.fetch_add(1, Ordering::Relaxed);
+            let name = format!("p153-proc-cpu-{}-{seq}.sock", std::process::id());
+            let candidate = std::env::temp_dir().join(&name);
+            let path = if candidate.as_os_str().len() < 95 {
+                candidate
+            } else {
+                PathBuf::from("/tmp").join(name)
+            };
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+    }
+
+    impl Drop for SocketPathGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    struct ChildGuard {
+        child: Option<Child>,
+        grace: Duration,
+    }
+
+    impl ChildGuard {
+        fn new(child: Child, grace: Duration) -> Self {
+            Self {
+                child: Some(child),
+                grace,
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.as_ref().expect("child already reaped").id()
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            match self.child.as_mut() {
+                Some(c) => {
+                    let status = c.try_wait()?;
+                    if status.is_some() {
+                        self.child = None;
+                    }
+                    Ok(status)
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn reap(&mut self) {
+            let Some(mut child) = self.child.take() else {
+                return;
+            };
+            let deadline = Instant::now() + self.grace;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            self.reap();
+        }
+    }
+
+    struct WorkerChildHandle {
+        _sock_guard: SocketPathGuard,
+        child: ChildGuard,
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+    }
+
+    impl WorkerChildHandle {
+        fn spawn(
+            fault_mode: Option<&str>,
+            accept_timeout: Duration,
+            io_timeout: Duration,
+        ) -> Result<Self, (Option<u32>, String)> {
+            let sock_guard = SocketPathGuard::new();
+            let listener = UnixListener::bind(&sock_guard.path)
+                .map_err(|e| (None, format!("bind worker control socket: {e}")))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| (None, format!("configure worker control listener: {e}")))?;
+
+            let mut cmd = Command::new(
+                std::env::current_exe().map_err(|e| (None, format!("resolve current_exe: {e}")))?,
+            );
+            cmd.args([
+                "--exact",
+                "tests::mid_window_worker_child_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(WORKER_CTL_SOCK_ENV, &sock_guard.path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+            if let Some(mode) = fault_mode {
+                cmd.env(WORKER_FAULT_ENV, mode);
+            } else {
+                cmd.env_remove(WORKER_FAULT_ENV);
+            }
+
+            let mut child = ChildGuard::new(
+                cmd.spawn()
+                    .map_err(|e| (None, format!("spawn worker child helper: {e}")))?,
+                Duration::from_millis(50),
+            );
+            let pid = Some(child.id());
+
+            let deadline = Instant::now() + accept_timeout;
+            let stream = loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if let Some(status) = child
+                            .try_wait()
+                            .map_err(|e| (pid, format!("poll worker child: {e}")))?
+                        {
+                            return Err((pid, format!("worker child exited before connecting: {status}")));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err((pid, "timed out waiting for worker child to connect".into()));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => {
+                        return Err((pid, format!("accept worker control socket: {e}")));
+                    }
+                }
+            };
+            stream
+                .set_nonblocking(false)
+                .map_err(|e| (pid, format!("set blocking on worker socket: {e}")))?;
+            stream
+                .set_read_timeout(Some(io_timeout))
+                .map_err(|e| (pid, format!("set worker read timeout: {e}")))?;
+            stream
+                .set_write_timeout(Some(io_timeout))
+                .map_err(|e| (pid, format!("set worker write timeout: {e}")))?;
+            let writer = stream
+                .try_clone()
+                .map_err(|e| (pid, format!("clone worker socket: {e}")))?;
+            let mut reader = BufReader::new(stream);
+
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| (pid, format!("read READY from worker child: {e}")))?;
+            if n == 0 {
+                return Err((pid, "worker child closed control socket before READY".into()));
+            }
+            if line.trim() != "READY" {
+                return Err((pid, format!("unexpected READY token: {:?}", line.trim())));
+            }
+
+            Ok(Self {
+                _sock_guard: sock_guard,
+                child,
+                reader,
+                writer,
+            })
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn send_cmd(&mut self, cmd: &str) -> io::Result<()> {
+            writeln!(self.writer, "{cmd}")?;
+            self.writer.flush()
+        }
+
+        fn expect_line(&mut self, expected: &str) -> Result<(), String> {
+            let mut line = String::new();
+            let n = self
+                .reader
+                .read_line(&mut line)
+                .map_err(|e| format!("read {expected} from worker child: {e}"))?;
+            if n == 0 {
+                return Err(format!("worker child closed control socket before {expected}"));
+            }
+            if line.trim() != expected {
+                return Err(format!(
+                    "expected {expected:?} from worker child, got {:?}",
+                    line.trim()
+                ));
+            }
+            Ok(())
+        }
+    }
 
     fn list_tids(pid: u32) -> BTreeSet<u32> {
         std::fs::read_dir(format!("/proc/{pid}/task"))
@@ -194,15 +412,37 @@ mod tests {
     #[test]
     #[ignore = "child helper invoked by child_process_captures_mid_window_retired_worker_and_rejects_exited_pid"]
     fn mid_window_worker_child_helper() {
-        let mut stdin = io::stdin().lock();
-        let mut stdout = io::stdout().lock();
+        let sock_path = std::env::var_os(WORKER_CTL_SOCK_ENV)
+            .expect("PLAN153_PROC_CPU_CTL_SOCK must be set by parent test");
+        if let Ok(mode) = std::env::var(WORKER_FAULT_ENV) {
+            match mode.as_str() {
+                "exit_early" => std::process::exit(42),
+                "drop_after_connect" => {
+                    let _s = UnixStream::connect(&sock_path).unwrap();
+                    return;
+                }
+                "stall_before_ready" => {
+                    let _s = UnixStream::connect(&sock_path).unwrap();
+                    std::thread::sleep(Duration::from_secs(30));
+                    return;
+                }
+                other => panic!("unknown worker fault mode: {other}"),
+            }
+        }
+
+        let stream = UnixStream::connect(&sock_path).expect("connect to parent control socket");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
         let mut line = String::new();
 
-        writeln!(stdout, "READY").unwrap();
-        stdout.flush().unwrap();
+        writeln!(writer, "READY").unwrap();
+        writer.flush().unwrap();
 
         line.clear();
-        stdin.read_line(&mut line).unwrap();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0 && line.trim() == "GO", "expected GO command, got {line:?}");
 
         let tids_before = list_tids(std::process::id());
         let h = std::thread::spawn(|| {
@@ -216,53 +456,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        writeln!(stdout, "DONE").unwrap();
-        stdout.flush().unwrap();
+        writeln!(writer, "DONE").unwrap();
+        writer.flush().unwrap();
 
         line.clear();
-        let _ = stdin.read_line(&mut line);
+        let _ = reader.read_line(&mut line);
     }
 
     #[test]
     fn child_process_captures_mid_window_retired_worker_and_rejects_exited_pid() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::mid_window_worker_child_helper",
-                "--ignored",
-                "--nocapture",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let mut child_in = child.stdin.take().unwrap();
-        let mut child_out = BufReader::new(child.stdout.take().unwrap());
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = child_out.read_line(&mut line).unwrap();
-            assert!(n > 0, "child exited before READY");
-            if line.trim() == "READY" {
-                break;
-            }
-        }
+        let mut worker = WorkerChildHandle::spawn(None, Duration::from_secs(10), Duration::from_secs(10))
+            .expect("spawn and handshake worker child");
+        let pid = worker.pid();
 
         let tids_before = list_tids(pid);
         let cpu0 = process_cpu_ns(pid).unwrap();
-        writeln!(child_in, "GO").unwrap();
-        child_in.flush().unwrap();
-
-        loop {
-            line.clear();
-            let n = child_out.read_line(&mut line).unwrap();
-            assert!(n > 0, "child exited before DONE");
-            if line.trim() == "DONE" {
-                break;
-            }
-        }
+        worker.send_cmd("GO").unwrap();
+        worker.expect_line("DONE").unwrap();
 
         let tids_after = list_tids(pid);
         let cpu1 = process_cpu_ns(pid).unwrap();
@@ -279,9 +489,7 @@ mod tests {
             "process_cpu_ns missed mid-window retired worker CPU: delta_ms={delta_ms:.3}"
         );
 
-        writeln!(child_in, "BYE").unwrap();
-        child_in.flush().unwrap();
-        drop(child_in);
+        worker.send_cmd("BYE").unwrap();
 
         // Wait until the child has exited into unreaped zombie state (`State: Z`) to verify the
         // exact final-boundary contract: Linux's `clock_getcpuclockid(pid)` still succeeds on an
@@ -297,7 +505,8 @@ mod tests {
         }
         let zombie_cpu = process_cpu_ns(pid).expect("kernel clock still reads unreaped zombie");
         assert!(zombie_cpu >= cpu1);
-        let exited = child
+        let exited = worker
+            .child
             .try_wait()
             .unwrap()
             .expect("try_wait after final CPU read must observe exited child");
@@ -310,6 +519,44 @@ mod tests {
             Some(3),
             "expected ESRCH after child exit, got {err:?}"
         );
+    }
+
+    #[test]
+    fn child_handshake_failure_and_timeout_reap_child() {
+        for (fault, accept_to, io_to, expected_substr) in [
+            (
+                "exit_early",
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                "exited before connecting",
+            ),
+            (
+                "drop_after_connect",
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                "closed control socket before READY",
+            ),
+            (
+                "stall_before_ready",
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+                "read READY from worker child",
+            ),
+        ] {
+            let Err((pid, err)) = WorkerChildHandle::spawn(Some(fault), accept_to, io_to) else {
+                panic!("expected handshake failure for fault={fault}");
+            };
+            assert!(
+                err.contains(expected_substr),
+                "fault={fault}: unexpected error {err:?}"
+            );
+            let pid = pid.expect("child should have spawned before failing handshake");
+            assert_eq!(
+                process_cpu_ns(pid).unwrap_err().raw_os_error(),
+                Some(3),
+                "fault={fault}: ChildGuard must kill and reap child pid {pid} before returning"
+            );
+        }
     }
 
     #[test]

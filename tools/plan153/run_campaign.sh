@@ -16,7 +16,7 @@ case "$arch" in
 esac
 export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
 [[ $PLAN153_REPEATS =~ ^[1-9][0-9]*$ ]] || {
-  echo "ERROR: PLAN153_REPEATS must be a positive integer, got '$PLAN153_REPEATS'" >&2
+  echo "ERROR: PLAN153_REPEATS must be a positive integer" >&2
   exit 1
 }
 # One run at a time in a work directory: its cargo targets, feeds and their temporary files are
