@@ -118,19 +118,21 @@ have to cover is not calibrated by these runs.
 9700X, glibc 2.43; glibc's defaults, lower trim and mmap thresholds, two arenas, four arenas as the
 edge unit sets, the thread cache off, and once pinned to four cores), read the live heap higher than
 the runners did: 0.47–1.08 MB over the plan's peak for the HaGeZi deltas at every budget, against
-0.47–0.52 MB. On the tight budget that is over the 503,316 B reserve. Why isn't settled: the plan's
-inputs matched the runners' to the byte, no activation code changed since `aa1b531`, and pinning to
-four cores didn't move it. The runners' 500 µs polling sampler missing brief mid-activation spikes
-fits but wasn't shown. Per joining batch, where the planner applies the reserve, the excess stayed
-inside it but once (670,474 B, `hagezi_base_layered_tight`; per-batch peaks can race a batch
-boundary, below). RSS rose up to 1.43 MB over the plan's peak with glibc's defaults. Lower trim and
-mmap thresholds raised it in every HaGeZi case (up to 1.76 MB); two arenas lowered it for base
-replacements and raised it for HaGeZi deltas; the thread cache off moved it both ways. The unit's
-four arenas kept it within 0.21 MB in their one full run, which isn't a bound: the harness runs its
-six cases in one process, so memory freed by earlier builds and cases carries over. These local runs
-aren't archived under `results/`. #88 closes on what the budget counts (`docs/edge-activation.md`,
-"What the budget counts"): accounted memory, with the transient heap and allocator retention left to
-the room between the budget and the device's limit.
+0.47–0.52 MB. Here and in the table above, "over the plan's peak" is growth from the activation's
+start less the plan's peak above its start, so it leaves out whatever sat above the accounted memory
+before the activation. On the tight budget that is over the 503,316 B reserve. Why isn't settled:
+the plan's inputs matched the runners' to the byte, no activation code changed since `aa1b531`, and
+pinning to four cores didn't move it. The runners' 500 µs polling sampler missing brief
+mid-activation spikes fits but wasn't shown. Per joining batch, where the planner applies the
+reserve, the excess stayed inside it but once (670,474 B, `hagezi_base_layered_tight`; per-batch
+peaks can race a batch boundary, below). RSS rose up to 1.43 MB over the plan's peak with glibc's
+defaults. Lower trim and mmap thresholds raised it in every HaGeZi case (up to 1.76 MB); two arenas
+lowered it for base replacements and raised it for HaGeZi deltas; the thread cache off moved it both
+ways. The unit's four arenas kept it within 0.21 MB in their one full run, which isn't a bound: the
+harness runs its six cases in one process, so memory freed by earlier builds and cases carries over.
+These local runs aren't archived under `results/`. #88 closes on what the budget counts
+(`docs/edge-activation.md`, "What the budget counts"): accounted memory, with the transient heap and
+allocator retention left to the room between the budget and the device's limit.
 
 ## Item 2 — writes and how often compaction runs
 
