@@ -49,13 +49,14 @@
 //! joined, retried, waiting, cross-checks ended, dropped, stamped), so its view needn't poll while
 //! the socket is open; stored results come as `dnssec`.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::SinkExt;
+use futures_util::{Sink, SinkExt};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::openapi::{Components, SchemaFn, schema};
@@ -138,13 +139,151 @@ pub async fn upgrade(
         })
 }
 
+/// Checks whether `key` is still current under `limits` (without counting as a use).
+fn key_current(sessions: &session::Sessions, key: &session::Key, limits: session::Limits) -> bool {
+    matches!(sessions.check_key(key, limits, false), session::Check::Valid(_))
+}
+
 /// Whether the socket's session is still current (checked without counting as a use).
 fn session_current(state: &SharedState, key: &session::Key) -> bool {
-    let limits = session::Limits::of(&state.settings());
-    matches!(
-        state.auth.sessions.check_key(key, limits, false),
-        session::Check::Valid(_)
-    )
+    key_current(&state.auth.sessions, key, session::Limits::of(&state.settings()))
+}
+
+/// Session and clock handles used to authorize outbound WebSocket frames.
+struct AuthCtx<'a, F> {
+    sessions: &'a session::Sessions,
+    clock: &'a crate::clock::Clock,
+    shutdown: &'a tokio_util::sync::CancellationToken,
+    limits: F,
+}
+
+/// Result of waiting for a WebSocket sink to become ready to enqueue a frame.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyOutcome {
+    Ready,
+    SessionEnded,
+    Closed,
+}
+
+/// Result of authorizing, enqueuing, and flushing one outbound WebSocket frame.
+#[derive(Debug, PartialEq, Eq)]
+enum SendOutcome {
+    Sent,
+    SessionEnded,
+    Closed,
+}
+
+/// Drains any pending socket output (such as an automatic pong) and waits for `socket` to be
+/// ready to accept a new frame, without holding the session store lock. Shutdown, session
+/// revocation, ping-time expiry checks, and [`SEND_DEADLINE`] stay active while waiting.
+async fn wait_ready_to_enqueue<S, F>(
+    ctx: &AuthCtx<'_, F>,
+    socket: &mut S,
+    key: &session::Key,
+    ended: &mut tokio::sync::watch::Receiver<u64>,
+    next_ping: &mut tokio::time::Instant,
+) -> ReadyOutcome
+where
+    S: Sink<Message> + Unpin,
+    F: Fn() -> session::Limits + Sync,
+{
+    let deadline = tokio::time::sleep(SEND_DEADLINE);
+    tokio::pin!(deadline);
+    let mut flushed = false;
+    loop {
+        if !key_current(ctx.sessions, key, (ctx.limits)()) {
+            return ReadyOutcome::SessionEnded;
+        }
+        let ready = futures_util::future::poll_fn(|cx| {
+            if !flushed {
+                futures_util::ready!(Pin::new(&mut *socket).poll_flush(cx))?;
+                flushed = true;
+            }
+            Pin::new(&mut *socket).poll_ready(cx)
+        });
+        tokio::select! {
+            biased;
+            _ = ctx.shutdown.cancelled() => return ReadyOutcome::Closed,
+            changed = ended.changed() => {
+                if changed.is_err() || !key_current(ctx.sessions, key, (ctx.limits)()) {
+                    return ReadyOutcome::SessionEnded;
+                }
+            }
+            () = ctx.clock.sleep_until(*next_ping) => {
+                *next_ping = ctx.clock.instant() + PING;
+                if !key_current(ctx.sessions, key, (ctx.limits)()) {
+                    return ReadyOutcome::SessionEnded;
+                }
+            }
+            () = &mut deadline => return ReadyOutcome::Closed,
+            res = ready => {
+                return match res {
+                    Ok(()) => ReadyOutcome::Ready,
+                    Err(_) => ReadyOutcome::Closed,
+                };
+            }
+        }
+    }
+}
+
+/// Sends `msg` to `socket` only if `key` is still current at the instant the frame is enqueued.
+/// Socket readiness backpressure and flushing happen outside the session store lock; enqueueing
+/// (`start_send`) is synchronous and non-blocking, ordered atomically with session invalidation
+/// via [`session::Sessions::if_current`].
+async fn send_authorized_to<S, F>(
+    ctx: &AuthCtx<'_, F>,
+    socket: &mut S,
+    key: &session::Key,
+    ended: &mut tokio::sync::watch::Receiver<u64>,
+    next_ping: &mut tokio::time::Instant,
+    msg: Message,
+) -> SendOutcome
+where
+    S: Sink<Message> + Unpin,
+    F: Fn() -> session::Limits + Sync,
+{
+    match wait_ready_to_enqueue(ctx, socket, key, ended, next_ping).await {
+        ReadyOutcome::Ready => {}
+        ReadyOutcome::SessionEnded => return SendOutcome::SessionEnded,
+        ReadyOutcome::Closed => return SendOutcome::Closed,
+    }
+    let Some(enqueued) = ctx
+        .sessions
+        .if_current(key, (ctx.limits)(), || Pin::new(&mut *socket).start_send(msg))
+    else {
+        return SendOutcome::SessionEnded;
+    };
+    if enqueued.is_err() {
+        return SendOutcome::Closed;
+    }
+    // Flush the already-authorized frame outside the session store lock.
+    let flush = futures_util::future::poll_fn(|cx| Pin::new(&mut *socket).poll_flush(cx));
+    tokio::select! {
+        biased;
+        _ = ctx.shutdown.cancelled() => SendOutcome::Closed,
+        res = tokio::time::timeout(SEND_DEADLINE, flush) => match res {
+            Ok(Ok(())) => SendOutcome::Sent,
+            _ => SendOutcome::Closed,
+        },
+    }
+}
+
+/// Sends `msg` on a live UI WebSocket with atomic per-frame session authorization.
+async fn send_authorized(
+    state: &SharedState,
+    socket: &mut WebSocket,
+    key: &session::Key,
+    ended: &mut tokio::sync::watch::Receiver<u64>,
+    next_ping: &mut tokio::time::Instant,
+    msg: Message,
+) -> SendOutcome {
+    let ctx = AuthCtx {
+        sessions: &state.auth.sessions,
+        clock: &state.clock,
+        shutdown: &state.shutdown,
+        limits: || session::Limits::of(&state.settings()),
+    };
+    send_authorized_to(&ctx, socket, key, ended, next_ping, msg).await
 }
 
 /// How often an open UI WebSocket is pinged and its session checked again.
@@ -167,22 +306,8 @@ async fn pump(
     let session_ended = !session_current(&state, &key)
         || loop {
             tokio::select! {
+                biased;
                 _ = shutdown.cancelled() => break false,
-                ev = rx.recv() => match ev {
-                    Ok(ev) => {
-                        let Ok(text) = serde_json::to_string(&ev) else { continue };
-                        if !send(&mut socket, Message::Text(text.into())).await {
-                            break false;
-                        }
-                    }
-                    Err(RecvError::Lagged(n)) => {
-                        // Too slow: tell the UI to refetch, then drop the stream; it reconnects.
-                        let msg = serde_json::json!({"type": "lagged", "data": {"missed": n}}).to_string();
-                        let _ = send(&mut socket, Message::Text(msg.into())).await;
-                        break false;
-                    }
-                    Err(RecvError::Closed) => break false,
-                },
                 changed = ended.changed() => {
                     // A sign-out or a password change ended sessions: this one, maybe.
                     if changed.is_err() || !session_current(&state, &key) {
@@ -191,17 +316,62 @@ async fn pump(
                 }
                 () = state.clock.sleep_until(next_ping) => {
                     next_ping = state.clock.instant() + PING;
-                    if !session_current(&state, &key) {
-                        break true;
-                    }
-                    if !send(&mut socket, Message::Ping(Vec::new().into())).await {
-                        break false;
+                    match send_authorized(
+                        &state,
+                        &mut socket,
+                        &key,
+                        &mut ended,
+                        &mut next_ping,
+                        Message::Ping(Vec::new().into()),
+                    )
+                    .await
+                    {
+                        SendOutcome::Sent => {}
+                        SendOutcome::SessionEnded => break true,
+                        SendOutcome::Closed => break false,
                     }
                 }
                 msg = socket.recv() => match msg {
                     // The UI sends nothing but control frames; anything else is ignored.
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break false,
                     Some(Ok(_)) => {}
+                },
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        let Ok(text) = serde_json::to_string(&ev) else { continue };
+                        match send_authorized(
+                            &state,
+                            &mut socket,
+                            &key,
+                            &mut ended,
+                            &mut next_ping,
+                            Message::Text(text.into()),
+                        )
+                        .await
+                        {
+                            SendOutcome::Sent => {}
+                            SendOutcome::SessionEnded => break true,
+                            SendOutcome::Closed => break false,
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        // Too slow: tell the UI to refetch, then drop the stream; it reconnects.
+                        let msg = serde_json::json!({"type": "lagged", "data": {"missed": n}}).to_string();
+                        match send_authorized(
+                            &state,
+                            &mut socket,
+                            &key,
+                            &mut ended,
+                            &mut next_ping,
+                            Message::Text(msg.into()),
+                        )
+                        .await
+                        {
+                            SendOutcome::SessionEnded => break true,
+                            SendOutcome::Sent | SendOutcome::Closed => break false,
+                        }
+                    }
+                    Err(RecvError::Closed) => break false,
                 },
             }
         };
@@ -1352,5 +1522,273 @@ mod tests {
         );
         assert!(out[1..].iter().all(|o| o.3 == 0), "counted once");
         assert_eq!(out.last().unwrap().0, "newer");
+    }
+
+    struct GateSink {
+        pre_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        post_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        enqueued: std::sync::Arc<std::sync::Mutex<Vec<Message>>>,
+        entered_pre_wait: std::sync::Arc<tokio::sync::Notify>,
+        entered_post_wait: std::sync::Arc<tokio::sync::Notify>,
+        waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        on_ready: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl GateSink {
+        fn new(pre_open: bool, post_open: bool) -> (Self, GateCtl) {
+            let pre_flush_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(pre_open));
+            let post_flush_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(post_open));
+            let enqueued = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let entered_pre_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+            let entered_post_wait = std::sync::Arc::new(tokio::sync::Notify::new());
+            let waker = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let sink = Self {
+                pre_flush_open: pre_flush_open.clone(),
+                post_flush_open: post_flush_open.clone(),
+                enqueued: enqueued.clone(),
+                entered_pre_wait: entered_pre_wait.clone(),
+                entered_post_wait: entered_post_wait.clone(),
+                waker: waker.clone(),
+                on_ready: None,
+            };
+            let ctl = GateCtl {
+                pre_flush_open,
+                post_flush_open,
+                enqueued,
+                entered_pre_wait,
+                entered_post_wait,
+                waker,
+            };
+            (sink, ctl)
+        }
+    }
+
+    struct GateCtl {
+        pre_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        post_flush_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        enqueued: std::sync::Arc<std::sync::Mutex<Vec<Message>>>,
+        entered_pre_wait: std::sync::Arc<tokio::sync::Notify>,
+        entered_post_wait: std::sync::Arc<tokio::sync::Notify>,
+        waker: std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+    }
+
+    impl GateCtl {
+        fn open_pre(&self) {
+            self.pre_flush_open.store(true, Ordering::Release);
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+
+        fn open_post(&self) {
+            self.post_flush_open.store(true, Ordering::Release);
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+    }
+
+    impl Sink<Message> for GateSink {
+        type Error = ();
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if let Some(cb) = self.on_ready.as_mut() {
+                cb();
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.enqueued.lock().unwrap().push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            let has_enqueued = !self.enqueued.lock().unwrap().is_empty();
+            if !has_enqueued {
+                if self.pre_flush_open.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                self.entered_pre_wait.notify_one();
+                std::task::Poll::Pending
+            } else {
+                if self.post_flush_open.load(Ordering::Acquire) {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                self.entered_post_wait.notify_one();
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Deterministic unit checks for `send_authorized_to`:
+    /// - revocation or idle expiry while parked on socket readiness aborts before `start_send`,
+    /// - revocation racing right as readiness resolves is caught atomically at `start_send`, and
+    /// - neither pre-enqueue readiness wait nor post-enqueue flush holds the session store lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn send_authorized_orders_enqueue_with_invalidation_without_holding_store_across_backpressure() {
+        let time = crate::clock::ManualTime::new();
+        let clock = std::sync::Arc::new(crate::clock::Clock::with_time(Some(time.clone())));
+        let sessions = session::Sessions::new(clock.clone());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limits = session::Limits {
+            idle: std::time::Duration::from_secs(300),
+            lifetime: std::time::Duration::from_secs(3600),
+        };
+        let admin = super::super::auth::Identity::local_admin();
+
+        // 1. Revocation while blocked waiting on readiness: exits immediately without enqueueing
+        //    and without holding the session store lock during backpressure.
+        let (_, auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (mut sink, ctl) = GateSink::new(false, true);
+        let s_clone = sessions.clone();
+        let c_clone = clock.clone();
+        let sh_clone = shutdown.clone();
+        let key = auth.key;
+        let task = tokio::spawn(async move {
+            let mut ended = s_clone.ended();
+            let mut next_ping = c_clone.instant() + PING;
+            let ctx = AuthCtx {
+                sessions: &s_clone,
+                clock: &c_clone,
+                shutdown: &sh_clone,
+                limits: || limits,
+            };
+            send_authorized_to(
+                &ctx,
+                &mut sink,
+                &key,
+                &mut ended,
+                &mut next_ping,
+                Message::Text("alert-1".into()),
+            )
+            .await
+        });
+        ctl.entered_pre_wait.notified().await;
+        assert!(matches!(
+            sessions.check_key(&auth.key, limits, false),
+            session::Check::Valid(_)
+        ));
+        sessions.end(&auth.key);
+        assert_eq!(task.await.unwrap(), SendOutcome::SessionEnded);
+        assert!(ctl.enqueued.lock().unwrap().is_empty());
+
+        // 2. Idle expiry while blocked waiting on readiness: ping tick catches expiry without
+        //    waiting for the sink to drain or enqueueing the frame.
+        let (_, auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (mut sink, ctl) = GateSink::new(false, true);
+        let s_clone = sessions.clone();
+        let c_clone = clock.clone();
+        let sh_clone = shutdown.clone();
+        let key = auth.key;
+        let task = tokio::spawn(async move {
+            let mut ended = s_clone.ended();
+            let mut next_ping = c_clone.instant() + PING;
+            let ctx = AuthCtx {
+                sessions: &s_clone,
+                clock: &c_clone,
+                shutdown: &sh_clone,
+                limits: || limits,
+            };
+            send_authorized_to(
+                &ctx,
+                &mut sink,
+                &key,
+                &mut ended,
+                &mut next_ping,
+                Message::Text("alert-2".into()),
+            )
+            .await
+        });
+        ctl.entered_pre_wait.notified().await;
+        time.advance(std::time::Duration::from_secs(301));
+        assert_eq!(task.await.unwrap(), SendOutcome::SessionEnded);
+        assert!(ctl.enqueued.lock().unwrap().is_empty());
+
+        // 3. Revocation occurring right as `poll_ready` completes (before `ended.changed()` is
+        //    polled again): `if_current` rejects before `start_send`.
+        let (_, auth) = sessions
+            .create(admin.clone(), sessions.generation(), limits)
+            .unwrap();
+        let (mut sink, ctl) = GateSink::new(true, true);
+        let revoke_sessions = sessions.clone();
+        let revoke_key = auth.key;
+        sink.on_ready = Some(Box::new(move || revoke_sessions.end(&revoke_key)));
+        let mut ended = sessions.ended();
+        let mut next_ping = clock.instant() + PING;
+        let ctx = AuthCtx {
+            sessions: &sessions,
+            clock: &clock,
+            shutdown: &shutdown,
+            limits: || limits,
+        };
+        assert_eq!(
+            send_authorized_to(
+                &ctx,
+                &mut sink,
+                &auth.key,
+                &mut ended,
+                &mut next_ping,
+                Message::Text("alert-3".into()),
+            )
+            .await,
+            SendOutcome::SessionEnded
+        );
+        assert!(ctl.enqueued.lock().unwrap().is_empty());
+
+        // 4. Valid session enqueues once ready and releases the session store lock before
+        //    post-enqueue flush backpressure.
+        let (_, auth) = sessions.create(admin, sessions.generation(), limits).unwrap();
+        let (mut sink, ctl) = GateSink::new(false, false);
+        let s_clone = sessions.clone();
+        let c_clone = clock.clone();
+        let sh_clone = shutdown.clone();
+        let key = auth.key;
+        let task = tokio::spawn(async move {
+            let mut ended = s_clone.ended();
+            let mut next_ping = c_clone.instant() + PING;
+            let ctx = AuthCtx {
+                sessions: &s_clone,
+                clock: &c_clone,
+                shutdown: &sh_clone,
+                limits: || limits,
+            };
+            send_authorized_to(
+                &ctx,
+                &mut sink,
+                &key,
+                &mut ended,
+                &mut next_ping,
+                Message::Text("alert-4".into()),
+            )
+            .await
+        });
+        ctl.entered_pre_wait.notified().await;
+        ctl.open_pre();
+        ctl.entered_post_wait.notified().await;
+        // Revoking while post-enqueue flush is blocked proves the store lock was released.
+        sessions.end(&auth.key);
+        ctl.open_post();
+        assert_eq!(task.await.unwrap(), SendOutcome::Sent);
+        assert_eq!(ctl.enqueued.lock().unwrap().len(), 1);
     }
 }

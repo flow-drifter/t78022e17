@@ -263,6 +263,23 @@ impl Sessions {
         })
     }
 
+    /// Runs `f` while holding the session store lock if `key` is still current under `limits`
+    /// (without counting as a use), ordering `f` atomically with sign-out, password changes,
+    /// eviction and expiry. `f` must be synchronous and non-blocking: never await or wait on
+    /// backpressure inside it.
+    pub fn if_current<T>(&self, key: &Key, limits: Limits, f: impl FnOnce() -> T) -> Option<T> {
+        let Ok(mut s) = self.store.lock() else {
+            return None;
+        };
+        let now = self.clock.instant();
+        let e = s.map.get(key)?;
+        if !live(e, now, limits) {
+            s.map.remove(key);
+            return None;
+        }
+        Some(f())
+    }
+
     /// Ends one session (sign-out).
     pub fn end(&self, key: &Key) {
         let removed = self.store.lock().is_ok_and(|mut s| s.map.remove(key).is_some());
@@ -740,5 +757,51 @@ mod tests {
         assert_eq!(tokens(&h, true), vec!["tls".to_string()]);
         assert_eq!(tokens(&h, false), vec!["plain".to_string(), "second".to_string()]);
         assert!(clear_cookie(true).to_str().unwrap().contains("Max-Age=0"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn if_current_orders_work_with_invalidation_without_touching_idle() {
+        let s = Sessions::default();
+        let (tok, auth) = s.create(admin(), s.generation(), LIMITS).unwrap();
+
+        // Valid session runs the closure without extending idle timeout (60m).
+        tokio::time::advance(Duration::from_secs(40 * 60)).await;
+        assert_eq!(s.if_current(&auth.key, LIMITS, || 42), Some(42));
+        tokio::time::advance(Duration::from_secs(21 * 60)).await;
+        assert_eq!(
+            s.if_current(&auth.key, LIMITS, || panic!("expired session must not run")),
+            None
+        );
+        assert_eq!(s.check(&tok, LIMITS, false), Check::Ended);
+        assert_eq!(s.count(), 0);
+
+        // Concurrent `end` is ordered with `if_current` under the store lock.
+        let (_, auth2) = s.create(admin(), s.generation(), LIMITS).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        let s2 = s.clone();
+        let key2 = auth2.key;
+        let ender = std::thread::spawn(move || {
+            entered_rx.recv().unwrap();
+            s2.end(&key2);
+            ended_tx.send(()).unwrap();
+        });
+        assert_eq!(
+            s.if_current(&auth2.key, LIMITS, || {
+                entered_tx.send(()).unwrap();
+                assert!(
+                    ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                    "invalidation cannot finish while if_current holds the store lock"
+                );
+                "enqueued"
+            }),
+            Some("enqueued")
+        );
+        assert_eq!(ended_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        ender.join().unwrap();
+        assert_eq!(
+            s.if_current(&auth2.key, LIMITS, || panic!("revoked session must not run")),
+            None
+        );
     }
 }
