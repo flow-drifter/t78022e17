@@ -44,6 +44,12 @@ STAT_ID_FMT='%d:%i'
 KIND_DEBRIS='debris'
 KIND_REPLACING='replacing'
 KIND_UNCERTAIN='uncertain'
+PRUNING_MARKER_NAME='.picket-pruning'
+PRUNING_MARKER_LINE='# picket top-lists pruning'
+FIND_DIR_FMT='dir%.0s\n'
+FIND_BAD_FMT='bad%.0s\n'
+FIND_ENT_FMT='ent\t%s\n'
+FIND_CNTRL_GLOB='*[[:cntrl:]]*'
 MAX_MANAGED_LOCK_DEPTH=4
 tab=$(printf '\t')
 cr=$(printf '\r')
@@ -702,9 +708,73 @@ switch_current_coherent() { # rel-target display-snaps
 remove_tree() { # path
 	rt_path="$1"
 	if [ -d "$rt_path" ] && [ ! -L "$rt_path" ]; then
-		find "$rt_path" -type d -exec chmod u+rwx -- {} ';' 2>/dev/null || true
+		find -P "$rt_path" -type d -exec chmod u+rwx -- {} ';' 2>/dev/null || true
 	fi
 	rm -rf -- "$rt_path"
+}
+
+clear_pruning_dir_vars() {
+	pruning_dir_name=""
+	pruning_dir_id=""
+}
+
+discard_pruning_dir() {
+	remove_staging_via_fd9 "${pruning_dir_name:-}" "${pruning_dir_id:-}" "${stage_snaps_id:-}"
+	clear_pruning_dir_vars
+}
+
+# Finishes removing a verified owned `.pruning.XXXXXX` directory: removes any detached child
+# tree first (keeping `.picket-pruning` intact if child removal fails or is interrupted), then
+# removes the marker file and rmdirs the container.
+finish_pruning_dir() { # pruning-dir
+	fpd_dir="$1"
+	if ! list_safe_dir_entries "$fpd_dir" '*'; then
+		err "could not list $fpd_dir"
+		return 1
+	fi
+	while IFS= read -r fpd_item || [ -n "$fpd_item" ]; do
+		[ -n "$fpd_item" ] || continue
+		[ "$fpd_item" != "$PRUNING_MARKER_NAME" ] || continue
+		remove_tree "$fpd_dir/$fpd_item" || return 1
+	done <<-EOF
+		$listed_entries
+	EOF
+	rm -f -- "$fpd_dir/$PRUNING_MARKER_NAME" || return 1
+	rmdir -- "$fpd_dir" || return 1
+}
+
+# Atomically detaches a doomed managed directory under `snaps` into a protocol-owned
+# `.pruning.XXXXXX/<name>` container before unlinking any child inside it, so partial deletion
+# failures or SIGKILL can never promote the directory's live/backup mtime or leave a damaged
+# snapshot competing for a retention slot. Non-directory entries (e.g., symlinks) are unlinked
+# directly.
+detach_and_remove_snapshot_dir() { # snaps-dir basename
+	dars_snaps="$1"; dars_name="$2"
+	dars_path="$dars_snaps/$dars_name"
+	if ! is_real_dir "$dars_path"; then
+		rm -f -- "$dars_path" || return 1
+		return 0
+	fi
+	dars_dir=$(mktemp -d "$dars_snaps/.pruning.XXXXXX") || return 1
+	pruning_dir_name="${dars_dir#"$dars_snaps"/}"
+	pruning_dir_id=$(stat_id "$dars_dir" || true)
+	if ! printf '%s\n' "$PRUNING_MARKER_LINE" > "$dars_dir/$PRUNING_MARKER_NAME" 2>/dev/null; then
+		discard_pruning_dir
+		err "could not initialize pruning directory $dars_dir"
+		return 1
+	fi
+	if [ ! -w "$dars_path" ]; then
+		chmod u+rwx -- "$dars_path" 2>/dev/null || true
+	fi
+	if ! mv -- "$dars_path" "$dars_dir/$dars_name" 2>/dev/null; then
+		rm -f -- "$dars_dir/$PRUNING_MARKER_NAME" 2>/dev/null || true
+		rmdir -- "$dars_dir" 2>/dev/null || true
+		clear_pruning_dir_vars
+		err "could not detach $dars_path for pruning"
+		return 1
+	fi
+	clear_pruning_dir_vars
+	finish_pruning_dir "$dars_dir"
 }
 
 clear_recovery_staging_vars() {
@@ -782,7 +852,7 @@ reclaim_interrupted_recovery_staging_locked() {
 		rirs_cand="./$SNAPSHOTS_DIR/$rirs_name"
 		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
 		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
-			remove_tree "$rirs_cand" || return 1
+			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rirs_name" || return 1
 		fi
 	done <<-EOF
 		$listed_entries
@@ -818,7 +888,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			remove_tree "$rdcl_cand" || return 1
+			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rdcl_name" || return 1
 			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
@@ -851,7 +921,7 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 		promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display" "$rdcl_cand" || rdcl_pvb_rc=$?
 		check_root_snapshots_coherent "$rdcl_display" || return 1
 		if [ "$rdcl_pvb_rc" -eq 0 ]; then
-			remove_tree "$rdcl_cand" || return 1
+			detach_and_remove_snapshot_dir "./$SNAPSHOTS_DIR" "$rdcl_name" || return 1
 			reclaim_interrupted_recovery_staging_locked || return 1
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
@@ -871,6 +941,7 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 	rdc_res=$(
 		clear_staging_vars
 		clear_recovery_staging_vars
+		clear_pruning_dir_vars
 		reset_cand_lock_chain
 		reset_enclosing_lock_vars
 		captured_manifest=""
@@ -1042,12 +1113,21 @@ is_safe_managed_name() { # basename
 	esac
 }
 
+is_detachable_snapshot_name() { # basename
+	idsn_name="$1"
+	is_safe_managed_name "$idsn_name" || return 1
+	case "$idsn_name" in
+	.staging.recover.* | .hold.* | .replacing.*) return 0 ;;
+	*) is_hex_len "$idsn_name" 16 ;;
+	esac
+}
+
 is_prune_candidate_name() { # basename
 	ipcn_name="$1"
 	is_safe_managed_name "$ipcn_name" || return 1
 	case "$ipcn_name" in
-	.staging.recover.* | .hold.* | .replacing.*) return 0 ;;
-	*) is_hex_len "$ipcn_name" 16 ;;
+	.pruning.*) return 0 ;;
+	*) is_detachable_snapshot_name "$ipcn_name" ;;
 	esac
 }
 
@@ -1061,11 +1141,11 @@ list_safe_dir_entries() { # dir name-glob
 	[ -x "$lsde_dir" ] || return 1
 	lsde_rc=0
 	lsde_found=$(find -P "$lsde_dir" -maxdepth 1 \
-		'(' -path "$lsde_dir" -type d -exec printf 'dir%.0s\n' {} + ')' -o \
+		'(' -path "$lsde_dir" -type d -exec printf "$FIND_DIR_FMT" {} + ')' -o \
 		'(' ! -path "$lsde_dir" \
-			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
+			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name "$FIND_CNTRL_GLOB" \
 			-name "$lsde_glob" \
-			-exec printf 'ent\t%s\n' {} + ')' 2>/dev/null) || lsde_rc=$?
+			-exec printf "$FIND_ENT_FMT" {} + ')' 2>/dev/null) || lsde_rc=$?
 	[ "$lsde_rc" -eq 0 ] || return 1
 	lsde_saw_dir=0
 	lsde_prefix="$lsde_dir/"
@@ -1199,11 +1279,11 @@ is_owned_recovery_staging_dir() { # snaps-dir basename
 	iors_rc=0
 	# Batched -exec propagates a failed reporter through find’s exit status.
 	iors_out=$(find -P "$iors_dir" -maxdepth 1 \
-		'(' -path "$iors_dir" -type d -exec printf 'dir%.0s\n' {} + ')' -o \
+		'(' -path "$iors_dir" -type d -exec printf "$FIND_DIR_FMT" {} + ')' -o \
 		'(' ! -path "$iors_dir" -type f \
-			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name '*[[:cntrl:]]*' \
+			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name "$FIND_CNTRL_GLOB" \
 			-exec printf 'file\t%s\n' {} + ')' -o \
-		-exec printf 'bad%.0s\n' {} + 2>/dev/null) || iors_rc=$?
+		-exec printf "$FIND_BAD_FMT" {} + 2>/dev/null) || iors_rc=$?
 	[ "$iors_rc" -eq 0 ] || return 2
 	iors_saw_dir=0
 	while IFS= read -r iors_line || [ -n "$iors_line" ]; do
@@ -1230,6 +1310,66 @@ is_owned_recovery_staging_dir() { # snaps-dir basename
 	return 0
 }
 
+# Returns 0 iff `name` inside `snaps` is a protocol-created `.pruning.XXXXXX` container carrying
+# the exact regular `.picket-pruning` marker file and at most one real detachable snapshot/recovery
+# directory child; 1 if proved non-owned (including empty unmarked directories or arbitrary caller
+# entries); or 2 on operational/permission/enumeration errors.
+is_owned_pruning_dir() { # snaps-dir basename
+	ipd_snaps="$1"; ipd_name="$2"
+	is_safe_managed_name "$ipd_name" || return 1
+	case "$ipd_name" in
+	.pruning.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) ;;
+	*) return 1 ;;
+	esac
+	[ "$ipd_name" != "${pruning_dir_name:-}" ] || return 1
+	ipd_dir="$ipd_snaps/$ipd_name"
+	is_real_dir "$ipd_dir" || return 1
+	[ -r "$ipd_dir" ] && [ -x "$ipd_dir" ] || return 2
+	ipd_rc=0
+	ipd_out=$(find -P "$ipd_dir" -maxdepth 1 \
+		'(' -path "$ipd_dir" -type d -exec printf "$FIND_DIR_FMT" {} + ')' -o \
+		'(' ! -path "$ipd_dir" \
+			! -name "*${nl}*" ! -name "*${tab}*" ! -name "*${cr}*" ! -name "$FIND_CNTRL_GLOB" \
+			-exec printf "$FIND_ENT_FMT" {} + ')' -o \
+		-exec printf "$FIND_BAD_FMT" {} + 2>/dev/null) || ipd_rc=$?
+	[ "$ipd_rc" -eq 0 ] || return 2
+	ipd_saw_dir=0; ipd_saw_marker=0; ipd_child_count=0
+	ipd_want_bytes=$(( ${#PRUNING_MARKER_LINE} + 1 ))
+	while IFS= read -r ipd_line || [ -n "$ipd_line" ]; do
+		[ -n "$ipd_line" ] || continue
+		if [ "$ipd_line" = "dir" ]; then
+			ipd_saw_dir=1
+			continue
+		fi
+		case "$ipd_line" in
+		"ent${tab}"*)
+			ipd_path="${ipd_line#*"$tab"}"
+			ipd_item="${ipd_path#"$ipd_dir"/}"
+			if [ "$ipd_item" = "$PRUNING_MARKER_NAME" ]; then
+				[ -f "$ipd_path" ] && [ ! -L "$ipd_path" ] || return 1
+				[ -r "$ipd_path" ] || return 2
+				ipd_bytes=$(file_bytes "$ipd_path") || return 2
+				[ "$ipd_bytes" = "$ipd_want_bytes" ] || return 1
+				ipd_marker=$(cat -- "$ipd_path" 2>/dev/null && printf 'x') || return 2
+				[ "$ipd_marker" = "${PRUNING_MARKER_LINE}${nl}x" ] || return 1
+				ipd_saw_marker=1
+			else
+				[ "$ipd_child_count" -eq 0 ] || return 1
+				is_detachable_snapshot_name "$ipd_item" || return 1
+				is_real_dir "$ipd_path" || return 1
+				ipd_child_count=1
+			fi
+			;;
+		*) return 1 ;;
+		esac
+	done <<-EOF
+		$ipd_out
+	EOF
+	[ "$ipd_saw_dir" -eq 1 ] && [ -x "$ipd_dir" ] || return 2
+	[ "$ipd_saw_marker" -eq 1 ] || return 1
+	return 0
+}
+
 # Classifies an entry directly inside `snapshots/` into `entry_id` (16 hex) and `entry_kind`
 # ("live", "hold", "replacing", "debris", "uncertain", or "" for ignored entries like live fetch
 # `.staging.*`). Operational/read/tool errors on real `.replacing.*` directories produce
@@ -1239,6 +1379,11 @@ classify_snapshot_entry() { # snapshots-dir basename
 	entry_id=""; entry_kind=""
 	is_safe_managed_name "$cse_name" || return 0
 	case "$cse_name" in
+	.pruning.*)
+		if is_owned_pruning_dir "$cse_snaps" "$cse_name"; then
+			entry_kind="$KIND_DEBRIS"
+		fi
+		;;
 	.staging.recover.*)
 		if is_owned_recovery_staging_dir "$cse_snaps" "$cse_name"; then
 			entry_kind="$KIND_DEBRIS"
@@ -1343,7 +1488,10 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 	pre_path="$pre_snaps/$pre_name"
 	case "$pre_kind" in
 	debris)
-		remove_tree "$pre_path" || return 1
+		case "$pre_name" in
+		.pruning.*) finish_pruning_dir "$pre_path" || return 1 ;;
+		*) detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1 ;;
+		esac
 		psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		;;
 	uncertain) ;;
@@ -1352,10 +1500,10 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if has_line "$psl_rank_preserved_names" "$pre_name"; then
 				persist_newer_mtime "$pre_path" "$pre_snaps/$pre_id" || return 1
 			fi
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif has_word "$psl_kept_holds" "$pre_id"; then
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path"; then
 			pre_hold_rc=0
@@ -1363,13 +1511,13 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if [ "$pre_hold_rc" -eq 0 ]; then
 				psl_kept_holds="${psl_kept_holds}${pre_id} "
 			elif [ "$pre_hold_rc" -eq 1 ]; then
-				remove_tree "$pre_path" || return 1
+				detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			else
 				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
@@ -1378,7 +1526,7 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if has_line "$psl_rank_preserved_names" "$pre_name"; then
 				persist_newer_mtime "$pre_path" "$pre_snaps/$pre_id" || return 1
 			fi
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif has_word "$psl_full_backup_ids" "$pre_id"; then
 			if ! has_line "$psl_full_backup_names" "$pre_name"; then
@@ -1389,7 +1537,7 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 					fi
 					persist_newer_mtime "$pre_path" "$pre_snaps/$found_entry" || return 1
 				fi
-				remove_tree "$pre_path" || return 1
+				detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			fi
 		elif has_line "$psl_uncertain_names" "$pre_name"; then
@@ -1397,7 +1545,7 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			# potentially complete backup rather than downgrading or deleting it.
 			:
 		elif has_word "$psl_kept_backups" "$pre_id"; then
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		elif is_real_dir "$pre_path/old"; then
 			pre_vm_rc=0
@@ -1405,13 +1553,13 @@ prune_recovery_entry() { # snaps-dir entry-kind entry-id entry-name
 			if [ "$pre_vm_rc" -eq 0 ]; then
 				psl_kept_backups="${psl_kept_backups}${pre_id} "
 			elif [ "$pre_vm_rc" -eq 1 ]; then
-				remove_tree "$pre_path" || return 1
+				detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 				psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 			else
 				psl_uncertain_names="${psl_uncertain_names}${pre_name}${nl}"
 			fi
 		else
-			remove_tree "$pre_path" || return 1
+			detach_and_remove_snapshot_dir "$pre_snaps" "$pre_name" || return 1
 			psl_removed_names="${psl_removed_names}${pre_name}${nl}"
 		fi
 		;;
@@ -1552,7 +1700,7 @@ prune_snapshots_locked() { # current-id display-snaps
 		elif has_line "$psl_uncertain_names" "$psl_name" || [ "$psl_uncertain_slot" -eq 1 ]; then
 			continue
 		else
-			remove_tree "$psl_snaps/$psl_name" || return 1
+			detach_and_remove_snapshot_dir "$psl_snaps" "$psl_name" || return 1
 		fi
 	done <<-EOF
 		$psl_classified
@@ -1662,6 +1810,8 @@ recovery_staging=
 recovery_staging_name=
 recovery_staging_id=
 recovery_staging_snaps_id=
+pruning_dir_name=
+pruning_dir_id=
 captured_manifest=
 captured_manifest_id=
 
@@ -1705,6 +1855,7 @@ cleanup_work() {
 		remove_owned_dir "$staging" "$staging_dir_id"
 	fi
 	discard_recovery_staging
+	discard_pruning_dir
 	if [ -n "${captured_manifest:-}" ]; then
 		remove_owned_file "$captured_manifest" "$captured_manifest_id"
 	fi
@@ -1775,7 +1926,7 @@ is_managed_snapshot_entry_name() { # basename
 	imsen_name="$1"
 	is_safe_managed_name "$imsen_name" || return 1
 	case "$imsen_name" in
-	.hold.* | .replacing.* | .staging.*) return 0 ;;
+	.hold.* | .replacing.* | .staging.* | .pruning.*) return 0 ;;
 	*) is_hex_len "$imsen_name" 16 ;;
 	esac
 }
@@ -2375,6 +2526,7 @@ reproduce() { # manifest
 		rep_captured_path=$(
 			clear_staging_vars
 			clear_recovery_staging_vars
+			clear_pruning_dir_vars
 			reset_cand_lock_chain
 			reset_enclosing_lock_vars
 			stage_root_id=""

@@ -86,6 +86,7 @@ fn is_managed_snapshot_entry_name(name: &std::ffi::OsStr) -> bool {
     s.starts_with(".hold.")
         || s.starts_with(".replacing.")
         || s.starts_with(".staging.")
+        || s.starts_with(".pruning.")
         || (s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
@@ -9690,8 +9691,9 @@ mod manifest_tests {
                 !out_debris.status.success(),
                 "[{label}] refused debris removal falsely returned success"
             );
-            assert!(corrupt_rep.exists());
-            // Once removal works again, debris cleans up cleanly.
+            assert!(!corrupt_rep.exists());
+            assert_eq!(matching_entries(&snaps_rm, ".pruning.").len(), 1);
+            // Once removal works again, detached pruning debris cleans up cleanly.
             assert!(
                 rig.run_with_shell(
                     shell_bin,
@@ -9704,9 +9706,10 @@ mod manifest_tests {
                 .success()
             );
             assert!(!corrupt_rep.exists());
+            assert!(matching_entries(&snaps_rm, ".pruning.").is_empty());
 
-            // 4) Refused expired-ID removal on 4th distinct ID propagates non-zero status;
-            //    ordinary keep=3 expiry succeeds on retry and agrees with Rust verification.
+            // 4) Refused expired-ID removal on 4th distinct ID propagates non-zero status while
+            //    keeping A detached inside `.pruning.*`; ordinary keep=3 retry cleans it cleanly.
             let hit_exp = rig.tmp.path().join(format!("hit-exp-{label}"));
             let out_exp = rig.run_with_shell(
                 shell_bin,
@@ -9723,7 +9726,8 @@ mod manifest_tests {
                 !out_exp.status.success(),
                 "[{label}] refused expired-ID removal falsely returned success"
             );
-            assert!(snaps_rm.join(id_a).exists());
+            assert!(!snaps_rm.join(id_a).exists());
+            assert_eq!(matching_entries(&snaps_rm, ".pruning.").len(), 1);
 
             assert!(
                 rig.run_with_shell(
@@ -9737,9 +9741,396 @@ mod manifest_tests {
                 .success()
             );
             assert!(!snaps_rm.join(id_a).exists());
+            assert!(matching_entries(&snaps_rm, ".pruning.").is_empty());
             for keep_id in [id_b, id_c, id_d] {
                 assert_eq!(
                     verify_snapshot_checked(&snaps_rm.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn seed_abc_with_arbitrary_pruning_dirs(
+        rig: &ShellRig,
+        shell_bin: &str,
+        cache: &Path,
+        ids: &[String],
+        manifests: &[PathBuf],
+    ) -> (Vec<PathBuf>, PathBuf, Option<PathBuf>) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let snaps = cache.join("snapshots");
+        for (idx, m) in manifests[0..3].iter().enumerate() {
+            assert!(
+                rig.run_with_shell(
+                    shell_bin,
+                    cache,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", m.to_str().unwrap()]
+                )
+                .status
+                .success()
+            );
+            set_mtime(&snaps.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+        }
+
+        // Pre-existing arbitrary `.pruning.*` directories and unsafe names that must never be
+        // claimed or deleted by protocol pruning cleanup.
+        let ext_target = rig.tmp.path().join(format!(
+            "ext-prune-canary-{}",
+            cache.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&ext_target).unwrap();
+        std::fs::write(ext_target.join("secret.txt"), b"keep-ext\n").unwrap();
+        let valid_marker_src = ext_target.join("marker-src");
+        std::fs::write(&valid_marker_src, b"# picket top-lists pruning\n").unwrap();
+
+        let empty_dir = snaps.join(".pruning.empty1");
+        let caller_dir = snaps.join(".pruning.callr1");
+        let bad_mk_dir = snaps.join(".pruning.badmk1");
+        let extra_dir = snaps.join(".pruning.extra1");
+        let sym_mk_dir = snaps.join(".pruning.symmk1");
+        let sym_ch_dir = snaps.join(".pruning.symch1");
+        let long_dir = snaps.join(".pruning.customlong");
+        let nl_dir = snaps.join(".pruning.nl0001\n");
+        let link_dir = snaps.join(".pruning.link01");
+
+        for d in [
+            &empty_dir,
+            &caller_dir,
+            &bad_mk_dir,
+            &extra_dir,
+            &sym_mk_dir,
+            &sym_ch_dir,
+            &long_dir,
+            &nl_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(caller_dir.join("keep.txt"), b"keep\n").unwrap();
+        std::fs::write(bad_mk_dir.join(".picket-pruning"), b"wrong marker\n").unwrap();
+        std::fs::create_dir_all(bad_mk_dir.join("0123456789abcdef")).unwrap();
+        std::fs::write(extra_dir.join(".picket-pruning"), b"# picket top-lists pruning\n").unwrap();
+        std::fs::write(extra_dir.join("keep.txt"), b"keep\n").unwrap();
+        symlink(&valid_marker_src, sym_mk_dir.join(".picket-pruning")).unwrap();
+        std::fs::write(
+            sym_ch_dir.join(".picket-pruning"),
+            b"# picket top-lists pruning\n",
+        )
+        .unwrap();
+        symlink(&ext_target, sym_ch_dir.join("0123456789abcdef")).unwrap();
+        std::fs::write(long_dir.join("keep.txt"), b"keep\n").unwrap();
+        std::fs::write(nl_dir.join("keep.txt"), b"keep\n").unwrap();
+        symlink(&ext_target, &link_dir).unwrap();
+
+        let mod_dir = snaps.join(".pruning.mod100");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join(".picket-pruning"), b"# picket top-lists pruning\n").unwrap();
+        std::fs::write(mod_dir.join("keep.txt"), b"keep\n").unwrap();
+        std::fs::set_permissions(&mod_dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let restricted = if std::fs::read_dir(&mod_dir).is_err() {
+            Some(mod_dir)
+        } else {
+            std::fs::set_permissions(&mod_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::remove_dir_all(&mod_dir).unwrap();
+            None
+        };
+
+        let preserved = vec![
+            empty_dir, caller_dir, bad_mk_dir, extra_dir, sym_mk_dir, sym_ch_dir, long_dir, nl_dir, link_dir,
+        ];
+        (preserved, ext_target, restricted)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_arbitrary_pruning_dirs_intact(
+        preserved: &[PathBuf],
+        ext_target: &Path,
+        restricted: Option<&Path>,
+        label: &str,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        for p in preserved {
+            assert!(
+                std::fs::symlink_metadata(p).is_ok(),
+                "[{label}] pre-existing arbitrary pruning path {:?} was deleted",
+                p
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(ext_target.join("secret.txt")).unwrap(),
+            "keep-ext\n",
+            "[{label}] symlink target outside snapshots/ was modified"
+        );
+        if let Some(mod_dir) = restricted {
+            std::fs::set_permissions(mod_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(mod_dir.join("keep.txt")).unwrap(),
+                "keep\n",
+                "[{label}] restricted .pruning.mod100 caller file was deleted"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_prune_and_interruption_never_promote_doomed_snapshot_or_claim_arbitrary_dirs() {
+        let rig = ShellRig::new("partial-prune-atomicity");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (id_a, id_b, id_c, id_d) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+        // Rust/shell parity on `.pruning.*` managed name classification.
+        assert!(is_managed_snapshot_entry_name(std::ffi::OsStr::new(
+            ".pruning.abc123"
+        )));
+        assert!(!is_managed_snapshot_entry_name(std::ffi::OsStr::new(
+            ".pruning.abc123\n"
+        )));
+
+        // Stub `rm` that deletes 5 of 6 files inside doomed A (bumping its directory mtime!) and
+        // fails on the 6th file, reproducing the exact partial-prune bug on benign owned fixtures.
+        let partial_rm_bin = rig.tmp.path().join("partial-rm-bin");
+        std::fs::create_dir_all(&partial_rm_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), partial_rm_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &partial_rm_bin.join("rm"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in\n",
+                "    */\"$TARGET_A\")\n",
+                "      if [ -d \"$a\" ] && [ ! -f \"$PARTIAL_HIT\" ]; then\n",
+                "        : > \"$PARTIAL_HIT\"\n",
+                "        /usr/bin/rm -f -- \"$a/MANIFEST.tsv\" \"$a/adguard-dns.txt\" \"$a/easylist.txt\" \"$a/hagezi-pro.txt\" \"$a/hagezi-tif.txt\"\n",
+                "        exit 1\n",
+                "      fi ;;\n",
+                "  esac\n",
+                "done\n",
+                "exec /usr/bin/rm \"$@\"\n",
+            ),
+        );
+
+        // Stub `mv` that fails to detach doomed A with zero children removed.
+        let fail_detach_bin = rig.tmp.path().join("fail-detach-mv-bin");
+        std::fs::create_dir_all(&fail_detach_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), fail_detach_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &fail_detach_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.pruning.*/\"$TARGET_A\")\n",
+                "    : > \"$DETACH_FAIL_HIT\"\n",
+                "    exit 1 ;;\n",
+                "esac\n",
+                "exec /usr/bin/mv \"$@\"\n",
+            ),
+        );
+
+        // Stub `mv` that sends SIGKILL immediately after detaching A (true interruption with zero
+        // error-path cleanup).
+        let sigkill_after_detach_bin = rig.tmp.path().join("sigkill-detach-mv-bin");
+        std::fs::create_dir_all(&sigkill_after_detach_bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), sigkill_after_detach_bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &sigkill_after_detach_bin.join("mv"),
+            concat!(
+                "#!/bin/sh\nset -eu\n",
+                "/usr/bin/mv \"$@\"\n",
+                "for last in \"$@\"; do :; done\n",
+                "case \"$last\" in\n",
+                "  */.pruning.*/\"$TARGET_A\")\n",
+                "    : > \"$KILL_HIT\"\n",
+                "    kill -KILL \"$PPID\" ;;\n",
+                "esac\n",
+            ),
+        );
+
+        for (label, shell_bin) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            // 1) Partial deletion (5 of 6 files removed from A, 6th undeletable) + pre-existing
+            //    arbitrary `.pruning.*` / unsafe dirs + retained complete backup of B:
+            //    initial `reproduce D` fails cleanly; retry `reproduce D` cleans detached A and
+            //    retains valid B, C, D while leaving every arbitrary dir untouched.
+            let c1 = rig.tmp.path().join(format!("partial-del-{label}"));
+            let snaps1 = c1.join("snapshots");
+            let (arb1, ext1, mod1) =
+                seed_abc_with_arbitrary_pruning_dirs(&rig, shell_bin, &c1, &ids, &manifests);
+            let _mod1_guard = ModeGuard(mod1.iter().cloned().collect());
+            // Keep B as a verified complete recovery backup alongside live C and current D to
+            // verify complete retained backups stay safe too.
+            let b_bk = snaps1.join(format!(".replacing.{id_b}.saved"));
+            std::fs::create_dir_all(&b_bk).unwrap();
+            std::fs::rename(snaps1.join(id_b), b_bk.join("old")).unwrap();
+            set_mtime(&b_bk, 1_700_000_150);
+
+            let p_hit = rig.tmp.path().join(format!("partial-hit-{label}"));
+            let out1 = rig.run_with_shell(
+                shell_bin,
+                &c1,
+                Some(&partial_rm_bin),
+                &[
+                    ("TARGET_A", id_a.as_str()),
+                    ("PARTIAL_HIT", p_hit.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(p_hit.exists(), "[{label}] partial rm stub did not fire");
+            assert!(
+                !out1.status.success(),
+                "[{label}] partial delete falsely succeeded"
+            );
+            assert!(
+                !snaps1.join(id_a).exists(),
+                "[{label}] doomed A remained at live path during partial deletion"
+            );
+            let retry1 = rig.run_with_shell(
+                shell_bin,
+                &c1,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                retry1.status.success(),
+                "[{label}] retry D after partial deletion failed: {}",
+                String::from_utf8_lossy(&retry1.stderr)
+            );
+            assert!(!snaps1.join(id_a).exists());
+            assert_eq!(verify_snapshot_checked(&b_bk.join("old")), Ok(Some(id_b.clone())));
+            assert_eq!(
+                verify_snapshot_checked(&snaps1.join(id_c)),
+                Ok(Some(id_c.clone()))
+            );
+            assert_eq!(
+                verify_snapshot_checked(&snaps1.join(id_d)),
+                Ok(Some(id_d.clone()))
+            );
+            assert_eq!(
+                verify_snapshot_checked(&c1.join("current")),
+                Ok(Some(id_d.clone()))
+            );
+            assert_eq!(
+                matching_entries(&snaps1, ".pruning.").len(),
+                arb1.len() + usize::from(mod1.is_some()),
+                "[{label}] protocol pruning container leaked after retry"
+            );
+            assert_arbitrary_pruning_dirs_intact(&arb1, &ext1, mod1.as_deref(), label);
+
+            // 2) True SIGKILL interruption immediately after detaching A (zero error-path cleanup):
+            //    retry D finishes removing detached A and retains B, C, D.
+            let c2 = rig.tmp.path().join(format!("sigkill-detach-{label}"));
+            let snaps2 = c2.join("snapshots");
+            for (idx, m) in manifests[0..3].iter().enumerate() {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c2,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+                set_mtime(&snaps2.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+            }
+            let k_hit = rig.tmp.path().join(format!("kill-hit-{label}"));
+            let out2 = rig.run_with_shell(
+                shell_bin,
+                &c2,
+                Some(&sigkill_after_detach_bin),
+                &[("TARGET_A", id_a.as_str()), ("KILL_HIT", k_hit.to_str().unwrap())],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(k_hit.exists(), "[{label}] SIGKILL detach hook did not fire");
+            assert!(!out2.status.success());
+            assert!(!snaps2.join(id_a).exists());
+            assert_eq!(matching_entries(&snaps2, ".pruning.").len(), 1);
+            let retry2 = rig.run_with_shell(
+                shell_bin,
+                &c2,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                retry2.status.success(),
+                "[{label}] retry after SIGKILL failed: {}",
+                String::from_utf8_lossy(&retry2.stderr)
+            );
+            assert!(matching_entries(&snaps2, ".pruning.").is_empty());
+            assert!(!snaps2.join(id_a).exists());
+            for keep_id in [id_b, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps2.join(keep_id)),
+                    Ok(Some(keep_id.clone()))
+                );
+            }
+
+            // 3) Detach error with ZERO children removed (`mv` fails): A stays intact at its
+            //    exact original mtime with zero `.pruning.*` leaked; retry D expires A cleanly.
+            let c3 = rig.tmp.path().join(format!("zero-removed-{label}"));
+            let snaps3 = c3.join("snapshots");
+            for (idx, m) in manifests[0..3].iter().enumerate() {
+                assert!(
+                    rig.run_with_shell(
+                        shell_bin,
+                        &c3,
+                        Some(&rig.bin),
+                        &[],
+                        &["reproduce", m.to_str().unwrap()]
+                    )
+                    .status
+                    .success()
+                );
+                set_mtime(&snaps3.join(&ids[idx]), 1_700_000_100 + (idx as u64) * 50);
+            }
+            let orig_a_mtime = std::fs::metadata(snaps3.join(id_a)).unwrap().modified().unwrap();
+            let d_hit = rig.tmp.path().join(format!("detach-fail-hit-{label}"));
+            let out3 = rig.run_with_shell(
+                shell_bin,
+                &c3,
+                Some(&fail_detach_bin),
+                &[
+                    ("TARGET_A", id_a.as_str()),
+                    ("DETACH_FAIL_HIT", d_hit.to_str().unwrap()),
+                ],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(d_hit.exists(), "[{label}] detach fail stub did not fire");
+            assert!(!out3.status.success());
+            assert_eq!(
+                verify_snapshot_checked(&snaps3.join(id_a)),
+                Ok(Some(id_a.clone()))
+            );
+            assert_eq!(
+                std::fs::metadata(snaps3.join(id_a)).unwrap().modified().unwrap(),
+                orig_a_mtime,
+                "[{label}] zero-removed detach failure altered A's mtime"
+            );
+            assert!(matching_entries(&snaps3, ".pruning.").is_empty());
+            let retry3 = rig.run_with_shell(
+                shell_bin,
+                &c3,
+                Some(&rig.bin),
+                &[],
+                &["reproduce", manifests[3].to_str().unwrap()],
+            );
+            assert!(
+                retry3.status.success(),
+                "[{label}] retry after zero-removed failure failed: {}",
+                String::from_utf8_lossy(&retry3.stderr)
+            );
+            assert!(!snaps3.join(id_a).exists());
+            assert!(matching_entries(&snaps3, ".pruning.").is_empty());
+            for keep_id in [id_b, id_c, id_d] {
+                assert_eq!(
+                    verify_snapshot_checked(&snaps3.join(keep_id)),
                     Ok(Some(keep_id.clone()))
                 );
             }
