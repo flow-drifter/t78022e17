@@ -19,7 +19,8 @@ import { qk, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
-import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { endFollow, startFollow } from "@/features/rollout/follow";
+import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import { devicesUsingProfile, protectionFor, type Protection } from "./protection";
 
@@ -192,13 +193,22 @@ function DefaultProfile() {
   const changed = choice !== undefined && choice !== current;
   // Who a change of the default reaches: the seen devices no client entry gives a profile.
   const affected = devices.data && clients.data ? devices.data.items.filter((d) => protectionFor(d, clients.data, [], "x").source === "default") : null;
-  const submit = () =>
+  const submit = () => {
+    const baseline = configBaseline(edges);
+    const since = Date.now();
     void action
-      .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, () => {
-        followConfigChange(DEFAULT_PROFILE_FOLLOW, "Default profile saved", edges);
-        return save.mutateAsync({ patch: { default_profile: next } });
+      .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
+        try {
+          const result = await save.mutateAsync({ patch: { default_profile: next } });
+          startFollow(DEFAULT_PROFILE_FOLLOW, { what: "Default profile saved", since, baseline });
+          return result;
+        } catch (e) {
+          endFollow(DEFAULT_PROFILE_FOLLOW);
+          throw e;
+        }
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
+  };
   return (
     <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile. With none, their queries are refused.">
       <div className="max-w-xl space-y-3">
@@ -260,14 +270,17 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
     next.splice(to, 0, x);
     const key = qk.config("clients");
     const previous = qc.getQueryData(key);
+    const baseline = configBaseline(edges);
+    const since = Date.now();
     // Optimistic: the order is ours alone, and a failure rolls it back and stays on the page.
     qc.setQueryData(key, next);
     void action.run({ doing: "Saving the order…", done: `Order saved: ${x.name} is now number ${to + 1}`, failed: "The order was not saved, and is shown as it was" }, async () => {
-      followConfigChange(CLIENTS_FOLLOW, "Order saved", edges);
       try {
         await request("PUT", "/clients/order", { body: { names: next.map((c) => c.name) } });
+        startFollow(CLIENTS_FOLLOW, { what: "Order saved", since, baseline });
       } catch (e) {
         qc.setQueryData(key, previous);
+        endFollow(CLIENTS_FOLLOW);
         throw e;
       } finally {
         void qc.invalidateQueries({ queryKey: key });

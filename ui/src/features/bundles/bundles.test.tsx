@@ -1,12 +1,14 @@
 // Bundles (DESIGN §9 journeys 3 and 9: add lists to a bundle and follow them to the edges): several
 // feeds picked and added together, what the change does said before it is saved, the outcome
 // kept on the page, and the change followed.
-import { afterEach, describe, expect, it } from "vitest";
-import { renderHook, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { clearFollows, useFollow } from "@/features/rollout/follow";
+import type { BundleDef, BundleDetail } from "@/api/types";
+import { FOLLOW_POLL_MS, clearFollows, useFollow } from "@/features/rollout/follow";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
+import { builtStage, followBuildState } from "./delivery";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -150,5 +152,236 @@ describe("adding feeds to a bundle", () => {
     const table = await screen.findByRole("table", { name: "Bundle feeds" }, T);
     await waitFor(() => expect(within(table).getByText("Not in a built version yet")).toBeInTheDocument(), T);
     expect(within(table).queryByText("Built with its current content")).toBeNull();
+  });
+
+  it("keeps following and polling newly saved feeds after a previous build failed until the replacement build succeeds and reaches edges", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup();
+      const base = mockApi().fixtures;
+      const baseStatus = base["/bundles/block-common/status"] as Rec;
+      const edgeId = "e-cacc845b";
+      const edgeItem = (published: string, applied: string | null) => ({
+        kind: "bundle",
+        target: "b-ads",
+        published,
+        published_at: "2026-11-23T09:00:00Z",
+        applied,
+        applied_at: applied ? "2026-11-23T09:00:00Z" : null,
+        state: applied === published ? "applied" : "pending",
+        reason: applied === published ? null : "activating",
+        detail: null,
+        mixed: false,
+      });
+      let statusBody: Rec = {
+        ...baseStatus,
+        bundle: "b-ads",
+        building: false,
+        status: "failed",
+        error: "out of memory",
+        head: "h-old",
+        built_at: "2026-11-23T09:00:00Z",
+        feed_runs: { "manual-block": 7 },
+        edges: { [edgeId]: edgeItem("h-old", "h-old") },
+      };
+      const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => statusBody }]);
+      renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+      const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
+      await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
+      await user.click(screen.getByRole("button", { name: "Save feeds" }));
+      await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+
+      // Previous build failed and replacement has not started yet: Built waits instead of settling on the old failure.
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+      expect(within(chain()).getByText("The saved feeds are not in a built version yet")).toBeInTheDocument();
+
+      const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+      const afterSave = statusReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(statusReads()).toBeGreaterThan(afterSave), T);
+
+      // Replacement build starts.
+      statusBody = { ...statusBody, building: true };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "active"), T);
+
+      // Replacement build succeeds with a new head; edge still runs the previous head, so polling continues.
+      statusBody = {
+        ...statusBody,
+        building: false,
+        status: "ok",
+        error: null,
+        head: "h-new",
+        built_at: "2026-11-23T11:00:00Z",
+        feed_runs: { "manual-block": 7, "oisd-small": 2 },
+        edges: { [edgeId]: edgeItem("h-old", "h-old") },
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+      expect(within(chain()).getByText("Published").closest("li")).toHaveAttribute("data-state", "waiting");
+
+      // Core publishes and the edge applies the new head: rollout settles and polling stops.
+      statusBody = { ...statusBody, edges: { [edgeId]: edgeItem("h-new", "h-new") } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Applied").closest("li")).toHaveAttribute("data-state", "done"), T);
+      const settledReads = statusReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      expect(statusReads()).toBe(settledReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("follows a replacement build after a previous failure through to its own failure and then stops polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup();
+      const base = mockApi().fixtures;
+      const baseStatus = base["/bundles/block-common/status"] as Rec;
+      let statusBody: Rec = {
+        ...baseStatus,
+        bundle: "b-ads",
+        building: false,
+        status: "failed",
+        error: "out of memory",
+        head: "h-old",
+        built_at: "2026-11-23T09:00:00Z",
+        feed_runs: { "manual-block": 7 },
+        edges: {},
+      };
+      const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => statusBody }]);
+      renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+      const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
+      await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
+      await user.click(screen.getByRole("button", { name: "Save feeds" }));
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+      // Replacement build starts, then fails with the same error and unchanged feed_runs.
+      statusBody = { ...statusBody, building: true };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "active"), T);
+
+      statusBody = { ...statusBody, building: false, status: "failed", error: "out of memory" };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+      const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+      const settledReads = statusReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      expect(statusReads()).toBe(settledReads);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("distinguishes a previous failure from a newly requested build in builtStage and followBuildState", () => {
+    const bundle = { id: "b-ads", purpose: "block", feeds: [{ feed: "manual-block" }, { feed: "oisd-small" }] } as BundleDef;
+    const failedPrev = {
+      bundle: "b-ads",
+      purpose: "block",
+      building: false,
+      status: "failed",
+      error: "out of memory",
+      head: "h-old",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+      shards: [],
+      ip_shards: [],
+      safety_checks: [],
+      open_alerts: 0,
+    } as unknown as BundleDetail;
+
+    // Without a followed change or requested build, a failed status stays failed even with unbuilt feeds.
+    expect(builtStage(bundle, failedPrev)).toMatchObject({ state: "failed" });
+
+    // A queued Build now request does not treat the prior failure as the requested build's outcome.
+    const queuedState = followBuildState({
+      id: "b-ads",
+      bundle: { ...bundle, feeds: [{ feed: "manual-block" }] },
+      d: failedPrev,
+      follow: null,
+      baseline: null,
+      fromPreSave: false,
+      sawBuilding: false,
+      buildingSeenAt: 0,
+      report: undefined,
+      build: { ask: { at: 1000, answered: null }, progress: { state: "queued" } },
+    });
+    expect(queuedState).toEqual({ waiting: true });
+    expect(builtStage({ ...bundle, feeds: [{ feed: "manual-block" }] }, failedPrev, queuedState)).toEqual({
+      id: "built",
+      state: "waiting",
+      detail: "Waiting for the new build",
+    });
+
+    // A WebSocket end report with outcome "failed" marks the followed build failed immediately.
+    const failedByEvent = followBuildState({
+      id: "b-ads",
+      bundle,
+      d: failedPrev,
+      follow: { id: 1, what: "Feeds saved", since: 1000 },
+      baseline: { status: "failed", head: "h-old", builtAt: "2026-11-23T09:00:00Z", error: "out of memory", building: false, feedRuns: { "manual-block": 7 }, readAt: 0 },
+      fromPreSave: true,
+      sawBuilding: false,
+      buildingSeenAt: 0,
+      report: { job: "bundle_build:b-ads", kind: "bundle_build", target: "b-ads", phase: "end", outcome: "failed", ms: 200, seen: 5 } as never,
+    });
+    expect(failedByEvent).toEqual({ waiting: false, failed: true });
+    expect(builtStage(bundle, failedPrev, failedByEvent)).toMatchObject({ state: "failed" });
+
+    // A followed settings change (same feed list) waits after a previous ok build until head/built_at/runs change,
+    // and settles on failure if the replacement build fails even without observing building: true.
+    const sameFeeds = { ...bundle, feeds: [{ feed: "manual-block" }] } as BundleDef;
+    const okPrev = { ...failedPrev, status: "ok", error: null } as unknown as BundleDetail;
+    const okBaseline = { status: "ok", head: "h-old", builtAt: "2026-11-23T09:00:00Z", error: null, building: false, feedRuns: { "manual-block": 7 }, readAt: 0 };
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: okPrev,
+        follow: { id: 2, what: "Bundle saved", since: 2000 },
+        baseline: okBaseline,
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: true });
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: { ...okPrev, status: "failed", error: "too big" },
+        follow: { id: 2, what: "Bundle saved", since: 2000 },
+        baseline: okBaseline,
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false, failed: true });
   });
 });

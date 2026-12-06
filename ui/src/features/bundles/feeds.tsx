@@ -18,7 +18,8 @@ import { formatCompact } from "@/lib/format";
 import { CATEGORY, RULE_TYPE, TIER, label } from "@/lib/terms";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { devicesUsingProfile } from "@/features/devices/protection";
-import { startFollow } from "@/features/rollout/follow";
+import { startFollow, type Follow } from "@/features/rollout/follow";
+import { bundleBaseline } from "@/features/rollout/rollout";
 import { bundleFollowKey, profilesUsing } from "./delivery";
 
 function entries(s: FeedStatus | undefined): string {
@@ -216,7 +217,8 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
       ),
     },
   ];
-  const saveFeeds = () =>
+  const saveFeeds = () => {
+    const before = bundleBaseline(d);
     void purpose
       .run({ doing: "Saving the bundle's feeds…", done: "Feeds saved. The bundle is being rebuilt; its way to the edges is shown above.", failed: "The feeds were not saved" }, () =>
         save.mutateAsync({
@@ -228,8 +230,10 @@ export function BundleFeeds({ bundle, d, locked }: { bundle: BundleDef; d?: Bund
         if (ok === undefined) return;
         setAdded([]);
         setRemoved([]);
-        startFollow(bundleFollowKey(bundle.id ?? ""), { what: "Feeds saved" });
+        const effects = ok ? (ok as { effects?: Follow["effects"] }).effects : undefined;
+        startFollow(bundleFollowKey(bundle.id ?? ""), { what: "Feeds saved", effects, bundle: before });
       });
+  };
   return (
     <Panel
       title="Feeds"

@@ -667,8 +667,9 @@ export function EdgePage() {
   const tab = useTab(TABS);
   // The Settings form stays mounted, out of sight, while it holds a draft: another tab is not leaving.
   const guard = usePageDraftGuard({ staysOnPage: true });
-  const [settingsSeen, setSettingsSeen] = React.useState(false);
-  if (tab === "settings" && !settingsSeen) setSettingsSeen(true);
+  const [settingsSeenFor, setSettingsSeenFor] = React.useState<string | null>(null);
+  const settingsSeen = settingsSeenFor === edgeId;
+  if (tab === "settings" && !settingsSeen) setSettingsSeenFor(edgeId);
   const edge = edges.data?.find((e) => e.id === edgeId);
   if (edges.data === undefined) return edges.error ? <ErrorState error={edges.error} onRetry={() => void edges.refetch()} /> : <LoadingState rows={8} />;
   if (!edge) {
@@ -712,7 +713,7 @@ export function EdgePage() {
             </PairBadge>
           </PairBadges>
         }
-        actions={<EdgeActions edge={edge} status={s} />}
+        actions={<EdgeActions key={edge.id ?? edgeId} edge={edge} status={s} />}
       />
       <ConfigRollout followKey={edgeFollowKey(edgeId)} title="These settings' way to the edge" />
       {s && <Attention status={s} />}

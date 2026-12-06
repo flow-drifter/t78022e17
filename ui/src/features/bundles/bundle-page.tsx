@@ -182,7 +182,7 @@ function BundleBody({ bundle }: { bundle: BundleDef }) {
         ) : (
           <>
             <QueryView query={build.detail} what="This bundle's build and delivery" rows={6}>
-              {(d) => <BundleDelivery bundle={bundle} d={d} />}
+              {(d) => <BundleDelivery bundle={bundle} d={d} build={build} />}
             </QueryView>
             <BundleFeeds bundle={bundle} d={build.detail.data} locked={draftLock(api)} />
             {build.detail.data && <BundleHolds bundle={bundle} d={build.detail.data} />}

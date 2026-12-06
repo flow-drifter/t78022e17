@@ -28,8 +28,8 @@ import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
-import { endFollow } from "@/features/rollout/follow";
-import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { endFollow, startFollow } from "@/features/rollout/follow";
+import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
 import { TRIAL_FACTS, awaitingFirstBuild, enforceTrial, stopTrial, trialCoverage, trialDevices, trialNames, trialStart, trialTotal, unknownLimits } from "./model";
@@ -46,6 +46,11 @@ function useTrialSince(profileId: string, bundleId: string): string {
   return start.known ? formatTime(start.at) : `Not known: its start is not among the profile's last ${CHANGES_READ} recorded changes`;
 }
 
+type TrialConflict =
+  | { kind: "reloading" }
+  | { kind: "reloaded" }
+  | { kind: "failed"; error: unknown; staleUpdatedAt: number; staleProfile: ProfileDef };
+
 /** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
 function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
   const id = profile.id ?? "";
@@ -55,14 +60,36 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
   const { reach, failed } = useReach(id);
   const action = useOutcome();
   const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
-  // The profile changed between this page's read and the confirmation: it is read again and the question asked again.
-  const [changed, setChanged] = React.useState(false);
+  // The profile changed between this page's read and the confirmation: it must be read again successfully before asking again.
+  const [conflict, setConflict] = React.useState<TrialConflict | null>(null);
+  if (
+    conflict?.kind === "failed" &&
+    fresh.status === "success" &&
+    (fresh.dataUpdatedAt > conflict.staleUpdatedAt || fresh.data !== conflict.staleProfile)
+  ) {
+    setConflict({ kind: "reloaded" });
+  }
+  const reload = async () => {
+    setConflict({ kind: "reloading" });
+    const again = await fresh.refetch();
+    if (again.status === "success") {
+      setConflict({ kind: "reloaded" });
+    } else {
+      setConflict({
+        kind: "failed",
+        error: again.error ?? new Error("The profile could not be read again."),
+        staleUpdatedAt: again.dataUpdatedAt,
+        staleProfile: again.data ?? profile,
+      });
+    }
+  };
   const run = async (what: "enforce" | "stop") => {
     const next = what === "enforce" ? enforceTrial(profile, bundleId) : stopTrial(profile, bundleId);
     if (!next) return;
     const key = profileFollowKey(id);
-    followConfigChange(key, what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, edges);
-    setChanged(false);
+    const baseline = configBaseline(edges);
+    const since = Date.now();
+    setConflict(null);
     const stale =
       (await action.run(
         what === "enforce"
@@ -72,6 +99,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
           try {
             // Sent only while the profile is still the one this page showed: never merged here.
             await save.mutateAsync({ id, body: next, base: profile });
+            startFollow(key, { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, baseline });
             return false;
           } catch (e) {
             endFollow(key);
@@ -81,13 +109,24 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         },
       )) === true;
     if (!stale) return;
-    // Changed elsewhere since this page read it: nothing was saved. Read it again and ask again.
+    // Changed elsewhere since this page read it: nothing was saved. Require a successful fresh read before asking again.
     action.clear();
-    setChanged(true);
+    setConflict({ kind: "reloading" });
     const again = await fresh.refetch();
-    if ((again.data?.trial_bundles ?? []).includes(bundleId)) setAsking(what);
+    if (again.status === "success") {
+      setConflict({ kind: "reloaded" });
+      if ((again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
+    } else {
+      setConflict({
+        kind: "failed",
+        error: again.error ?? new Error("The profile could not be read again."),
+        staleUpdatedAt: again.dataUpdatedAt,
+        staleProfile: again.data ?? profile,
+      });
+    }
   };
-  const changedNote = changed ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
+  const blocked = action.busy || conflict?.kind === "reloading" || conflict?.kind === "failed";
+  const changedNote = conflict?.kind === "reloaded" ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
   const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
   return (
     <Panel title="Decide" description="A trial runs until you stop it or enforce the bundle. Nothing here changes a reply until you confirm.">
@@ -112,16 +151,32 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
               </li>
             </ul>
             <p className="text-small text-muted-foreground">{who.join(" ")}</p>
-            {changed && (
+            {conflict?.kind === "reloading" && (
+              <p role="status" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
+                The profile was changed elsewhere after this page read it, so nothing was saved. Reading it again…
+              </p>
+            )}
+            {conflict?.kind === "reloaded" && (
               <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
                 The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again: check the page, then decide again.
               </p>
             )}
+            {conflict?.kind === "failed" && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground">
+                <p className="min-w-0 flex-1">
+                  The profile was changed elsewhere after this page read it, so nothing was saved. It could not be read again, so this decision waits until a fresh read succeeds.{" "}
+                  <SafeText>{errorMessage(conflict.error)}</SafeText>
+                </p>
+                <Button type="button" variant="outline" size="sm" onClick={() => void reload()} disabled={fresh.isFetching}>
+                  Read profile again
+                </Button>
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
-              <Button type="button" onClick={() => setAsking("enforce")} disabled={action.busy}>
+              <Button type="button" onClick={() => setAsking("enforce")} disabled={blocked}>
                 Enforce…
               </Button>
-              <Button type="button" variant="outline" onClick={() => setAsking("stop")} disabled={action.busy}>
+              <Button type="button" variant="outline" onClick={() => setAsking("stop")} disabled={blocked}>
                 Stop trial…
               </Button>
             </div>
@@ -141,7 +196,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         </p>
       </div>
       <ConfirmImpact
-        open={asking === "enforce"}
+        open={asking === "enforce" && !blocked}
         onOpenChange={(o) => !o && setAsking(null)}
         title={`Enforce ${bundleId} for the whole profile ${profile.name || id}?`}
         effect={`${changedNote}The bundle leaves the trial list and joins the end of the block list. Names it matches are blocked for every device that gets this profile, once the edges apply the change. ${endpointLine(reach?.endpoint)}`}
@@ -154,7 +209,7 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         }}
       />
       <ConfirmImpact
-        open={asking === "stop"}
+        open={asking === "stop" && !blocked}
         onOpenChange={(o) => !o && setAsking(null)}
         title={`Stop the trial of ${bundleId} in ${profile.name || id}?`}
         effect={`${changedNote}Core stops checking this profile's queries against the bundle. The results counted so far stay until the query log's retention removes them. A trial started again later counts from then; it does not look back.`}
@@ -468,7 +523,7 @@ export function TrialPage() {
         </ul>
       </Panel>
 
-      {p ? <Decide profile={p} bundleId={bundleId} onTrial={onTrial} /> : <Explain>{profile.error ? "The profile could not be read, so the trial cannot be stopped or enforced from here." : "Reading the profile…"}</Explain>}
+      {p ? <Decide key={`${encodeURIComponent(profileId)}/${encodeURIComponent(bundleId)}`} profile={p} bundleId={bundleId} onTrial={onTrial} /> : <Explain>{profile.error ? "The profile could not be read, so the trial cannot be stopped or enforced from here." : "Reading the profile…"}</Explain>}
     </div>
   );
 }

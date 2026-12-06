@@ -3,14 +3,14 @@
 // form with who it reaches, the default profile, a profile's devices, and the change's way to the
 // edges. Against core's captured answers (test/core-w5.ts) with a small client list of its own.
 import { afterEach, describe, expect, it } from "vitest";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, renderHook, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { protectionAnswer } from "@/test/devices";
 import { W5 } from "@/test/core-w5";
-import { clearFollows } from "@/features/rollout/follow";
+import { clearFollows, startFollow, useFollow } from "@/features/rollout/follow";
 
 const T = { timeout: 8000 };
 // A followed change is kept across pages: not across tests.
@@ -384,6 +384,92 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
     expect(mutations(calls)[0]).toMatchObject({ method: "PUT", path: "/settings", body: { default_profile: null } });
     await waitFor(() => expect(document.querySelector("[data-slot=outcome]")).toHaveTextContent("Default profile saved"), T);
+    expect(await screen.findByRole("region", { name: "The default profile's way to the edges" }, T)).toHaveTextContent("Default profile saved");
+  });
+
+  it("does not start saved-rollout tracking until a default-profile write succeeds, and cancels tracking when it fails", async () => {
+    const user = userEvent.setup();
+    let rejectWrite!: () => void;
+    const gate = new Promise<void>((r) => (rejectWrite = r));
+    core([
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: async () => {
+          await gate;
+          return reply(503, { error: { code: "unavailable", message: "core is busy" } });
+        },
+      },
+    ]);
+    renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await user.click(screen.getByRole("button", { name: "Save default profile" }));
+
+    // While the write is in flight, no "Saved" rollout tracking is active.
+    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent("Saving the default profile…"), T);
+    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
+
+    await act(async () => rejectWrite());
+    const failed = await screen.findByRole("alert", undefined, T);
+    expect(failed).toHaveTextContent("The default profile was not saved");
+    expect(failed).toHaveTextContent("core is busy");
+    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
+
+    // Even after cancelling the draft selection, no "Default profile saved" rollout appears.
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("region", { name: "The default profile's way to the edges" })).toBeNull();
+  });
+
+  it("cancels an earlier default-profile rollout if a later default-profile write fails", async () => {
+    const user = userEvent.setup();
+    core([{ method: "PUT", path: "/settings", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "write failed" } }) }]);
+    startFollow("settings:default-profile", { what: "Default profile saved" });
+    renderApp("/devices?tab=clients");
+    await screen.findByRole("region", { name: "The default profile's way to the edges" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await user.click(screen.getByRole("button", { name: "Save default profile" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("The default profile was not saved");
+    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
+  });
+
+  it("does not start saved-rollout tracking until a client-order write succeeds, and clears tracking when it fails", async () => {
+    const user = userEvent.setup();
+    let rejectWrite!: () => void;
+    const gate = new Promise<void>((r) => (rejectWrite = r));
+    core([
+      {
+        method: "PUT",
+        path: "/clients/order",
+        refuses: true,
+        body: async () => {
+          await gate;
+          return reply(503, { error: { code: "unavailable", message: "order refused" } });
+        },
+      },
+    ]);
+    renderApp("/devices?tab=clients");
+    const table = await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+
+    // While the write is in flight, no "Order saved" rollout banner or follow is active.
+    await waitFor(() => expect(document.querySelector("[data-slot=outcome][data-state=running]")).toHaveTextContent("Saving the order…"), T);
+    expect(renderHook(() => useFollow("clients:list")).result.current).toBeNull();
+    expect(screen.queryByRole("region", { name: "The client list's way to the edges" })).toBeNull();
+
+    await act(async () => rejectWrite());
+    const failed = await screen.findByRole("alert", undefined, T);
+    expect(failed).toHaveTextContent("The order was not saved, and is shown as it was");
+    expect(failed).toHaveTextContent("order refused");
+    expect(renderHook(() => useFollow("clients:list")).result.current).toBeNull();
+    expect(screen.queryByRole("region", { name: "The client list's way to the edges" })).toBeNull();
+    // Order rolled back to tablet first, lan second.
+    const rows = within(screen.getByRole("table", { name: "Clients" })).getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("tablet");
+    expect(rows[1]).toHaveTextContent("lan");
   });
 });
 

@@ -7,12 +7,15 @@ import { Explain, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
 import { EdgeRolloutList, RolloutChain, appliedStage, type Stage } from "@/components/patterns/rollout";
 import { ModeBadge } from "@/components/patterns/status";
+import { JOB_KIND, reportOver, useJobReports, type JobReport } from "@/api/events";
+import { readOrder } from "@/api/order";
 import { qk, useEntities } from "@/api/queries";
 import type { BundleDef, BundleDetail, ProfileDef } from "@/api/types";
 import { formatRelative } from "@/lib/format";
 import { BUNDLE_PURPOSE, label } from "@/lib/terms";
-import { useFollow, useFollowClock } from "@/features/rollout/follow";
-import { bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
+import { FOLLOW_MAX_MS, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "@/features/rollout/follow";
+import { bundleBaseline, bundleRollout, publishedStage, rolloutSettled, useEdgeStatuses } from "@/features/rollout/rollout";
+import type { BuildAsk, BuildProgress } from "./data";
 
 /** How a profile uses a bundle: it blocks with it, allows with it, or has it on trial. */
 export type BundleUse = "block" | "allow" | "trial";
@@ -60,14 +63,123 @@ export function UsedBy({ bundle }: { bundle: BundleDef }) {
   );
 }
 
-/** The built stage of a bundle, from its status and whether the saved feeds are in the built version. */
-export function builtStage(bundle: BundleDef, d: BundleDetail): Stage {
-  if (d.building) return { id: "built", state: "active", detail: "Building now" };
+/** Whether the bundle's saved feed list differs from the feed runs recorded in the last built version. */
+export function feedsUnbuilt(bundle: BundleDef, d: BundleDetail): boolean {
+  const feeds = bundle.feeds ?? [];
+  const missing = feeds.some((f) => !Object.hasOwn(d.feed_runs, f.feed ?? ""));
+  const dropped = Object.keys(d.feed_runs).some((f) => !feeds.some((x) => x.feed === f));
+  return missing || dropped;
+}
+
+function sameFeedRuns(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((k) => Object.hasOwn(b, k) && a[k] === b[k]);
+}
+
+/** How a followed save or Build now request relates to the status currently shown. */
+export interface BuildFollowState {
+  /** A newly requested build has not reached its own outcome yet. */
+  waiting: boolean;
+  /** The new build is currently running (from status or a job start report). */
+  running?: boolean;
+  /** The newly requested build itself failed (distinct from an earlier failed build). */
+  failed?: boolean;
+}
+
+/**
+ * Distinguishes the build outcome of a followed change or Build now request from an earlier
+ * build's status (especially a prior failed build whose status stays "failed" until the
+ * replacement build starts and finishes).
+ */
+export function followBuildState(opts: {
+  id: string;
+  bundle: BundleDef;
+  d: BundleDetail;
+  follow: Follow | null;
+  baseline: BundleBuildBaseline | null;
+  fromPreSave: boolean;
+  sawBuilding: boolean;
+  buildingSeenAt: number;
+  report: JobReport | undefined;
+  build?: { ask: BuildAsk | null; progress: BuildProgress | null };
+}): BuildFollowState | undefined {
+  const { id, bundle, d, follow, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
+  const unbuilt = feedsUnbuilt(bundle, d);
+
+  // A Build now request newer than (or without) a followed save governs the built stage until it finishes.
+  if (build?.ask && build.progress && (!follow || build.ask.at > follow.since)) {
+    switch (build.progress.state) {
+      case "running":
+        return { waiting: true, running: true };
+      case "queued":
+        return { waiting: true };
+      case "failed":
+        return { waiting: false, failed: true };
+      case "done":
+        return d.status === "failed" ? { waiting: true } : undefined;
+      case "superseded":
+        break;
+    }
+  }
+
+  if (!follow) return undefined;
+  const expectsBuild = follow.effects ? follow.effects.builds.includes(id) : true;
+  if (!expectsBuild) return undefined;
+  if (d.building) return { waiting: true, running: true };
+
+  const read = readOrder(d);
+  if (report?.phase === "start") {
+    if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
+  } else if (report?.phase === "end") {
+    if (report.outcome === "superseded") return { waiting: true };
+    if (report.outcome === "failed") return { waiting: false, failed: true };
+    if (d.status === "failed" || unbuilt || (read > 0 && read <= report.seen)) return { waiting: true };
+    return { waiting: false };
+  }
+
+  const endedFromRunning =
+    (sawBuilding && (read === 0 || read > buildingSeenAt)) ||
+    (report?.phase === "start" && reportOver(report, read, d.building));
+
+  // A status read sent before (or at) the pre-save baseline cannot report the new build's outcome.
+  if (baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
+    return { waiting: true };
+  }
+
+  if (d.status === "failed") {
+    const isNewFailure =
+      endedFromRunning ||
+      (baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
+    return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
+  }
+  if (d.status === "never" || !d.built_at) return { waiting: true };
+  if (unbuilt) return { waiting: true };
+
+  const samePreviousOk =
+    !endedFromRunning &&
+    fromPreSave &&
+    baseline !== null &&
+    baseline.status === "ok" &&
+    (d.head ?? null) === baseline.head &&
+    (d.built_at ?? null) === baseline.builtAt &&
+    sameFeedRuns(d.feed_runs, baseline.feedRuns);
+  return samePreviousOk ? { waiting: true } : { waiting: false };
+}
+
+/** The built stage of a bundle, from its status, whether the saved feeds are in the built version, and any newly requested build being followed. */
+export function builtStage(bundle: BundleDef, d: BundleDetail, following?: BuildFollowState): Stage {
+  if (d.building || following?.running) return { id: "built", state: "active", detail: "Building now" };
+  const unbuilt = feedsUnbuilt(bundle, d);
+  if (following?.failed) return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
+  if (following?.waiting) {
+    if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
+    if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
+    return { id: "built", state: "waiting", detail: "Waiting for the new build" };
+  }
   if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
-  const missing = (bundle.feeds ?? []).filter((f) => !Object.hasOwn(d.feed_runs, f.feed ?? ""));
-  const dropped = Object.keys(d.feed_runs).filter((f) => !(bundle.feeds ?? []).some((x) => x.feed === f));
-  if (missing.length > 0 || dropped.length > 0) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
+  if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
   return { id: "built", state: "done", detail: formatRelative(d.built_at) };
 }
 
@@ -79,11 +191,40 @@ export const bundleFollowKey = (id: string) => `bundle:${id}`;
  * with each edge's state. While a change made to the bundle is followed, the bundle's status and
  * the edges are read again until the change is applied or only offline edges are left.
  */
-export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDetail }) {
+export function BundleDelivery({
+  bundle,
+  d,
+  build,
+}: {
+  bundle: BundleDef;
+  d: BundleDetail;
+  build?: { ask: BuildAsk | null; progress: BuildProgress | null };
+}) {
   const qc = useQueryClient();
   const id = bundle.id ?? "";
   const follow = useFollow(bundleFollowKey(id));
-  const [settled, setSettled] = React.useState(false);
+  const followId = follow ? (follow.id ?? follow.since) : null;
+  const report = useJobReports(followId, (j) => j.kind === JOB_KIND.build && j.target === id).at(-1);
+  const [track, setTrack] = React.useState<{
+    followId: number | null;
+    settled: boolean;
+    sawBuilding: boolean;
+    buildingSeenAt: number;
+    fallbackBaseline: BundleBuildBaseline | null;
+  }>({ followId: null, settled: false, sawBuilding: false, buildingSeenAt: 0, fallbackBaseline: null });
+  const reset = track.followId !== followId;
+  const settled = reset ? false : track.settled;
+  const fallbackBaseline = reset ? (follow && !follow.bundle ? (bundleBaseline(d) ?? null) : null) : track.fallbackBaseline;
+  const baseline = follow?.bundle ?? fallbackBaseline;
+  const read = readOrder(d);
+  const isPostBaselineRead = baseline === null || baseline.readAt === 0 || read === 0 || read > baseline.readAt;
+  const sawBuilding = (reset ? false : track.sawBuilding) || (follow !== null && d.building && isPostBaselineRead);
+  const buildingSeenAt =
+    follow !== null && d.building && isPostBaselineRead
+      ? Math.max(reset ? 0 : track.buildingSeenAt, read)
+      : reset
+        ? 0
+        : track.buildingSeenAt;
   const clock = useFollowClock(follow, settled);
   const statuses = useEdgeStatuses(clock.interval);
   React.useEffect(() => {
@@ -93,14 +234,29 @@ export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDeta
   }, [clock.interval, id, qc]);
   const purpose = bundle.purpose ?? "block";
   const delivered = purpose === "block" || purpose === "allow";
-  const built = builtStage(bundle, d);
+  const following = followBuildState({
+    id,
+    bundle,
+    d,
+    follow,
+    baseline,
+    fromPreSave: follow?.bundle !== undefined,
+    sawBuilding,
+    buildingSeenAt,
+    report,
+    build,
+  });
+  const built = builtStage(bundle, d, following);
   const edges = bundleRollout(statuses, d.head, d.edges);
   const total = Object.keys(d.edges).length;
   const publishedTo = Object.values(d.edges).filter((h) => d.head && h.published === d.head).length;
   const settledBuild = built.state === "done";
-  // The followed change is through when its build is in and the edges that can apply it have.
+  // The followed change is through when its build is in (or failed) and the edges that can apply it have.
   const through = built.state === "failed" || (settledBuild && (!delivered || total === 0 || (publishedTo === total && rolloutSettled(edges))));
-  if (follow && through !== settled) setSettled(through);
+  const nextSettled = follow ? through : false;
+  if (reset || nextSettled !== track.settled || sawBuilding !== track.sawBuilding || buildingSeenAt !== track.buildingSeenAt) {
+    setTrack({ followId, settled: nextSettled, sawBuilding, buildingSeenAt, fallbackBaseline });
+  }
   const stages: Stage[] = [
     { id: "saved", state: "done", detail: `${(bundle.feeds ?? []).length} ${(bundle.feeds ?? []).length === 1 ? "feed" : "feeds"}` },
     built,
@@ -122,6 +278,11 @@ export function BundleDelivery({ bundle, d }: { bundle: BundleDef; d: BundleDeta
     >
       <div className="space-y-3">
         <RolloutChain stages={stages} />
+        {clock.stopped && (
+          <p role="status" className="text-small text-muted-foreground">
+            This page stopped checking after {Math.round(FOLLOW_MAX_MS / 60_000)} minutes. The build and edges above show their last known state.
+          </p>
+        )}
         {d.error && (
           <AttentionCallout
             item={{

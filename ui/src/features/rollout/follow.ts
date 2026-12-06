@@ -6,7 +6,20 @@ import * as React from "react";
 // rollout until the reader dismisses it. Polling is bounded: it stops when the rollout settles or
 // after `FOLLOW_MAX_MS`, whichever comes first. Events and ordinary refreshes take over after that.
 
+/** A bundle's build status captured before a saved change, so a previous outcome is not taken for the new build's. */
+export interface BundleBuildBaseline {
+  status: string;
+  head: string | null;
+  builtAt: string | null;
+  error: string | null;
+  building: boolean;
+  feedRuns: Record<string, number>;
+  readAt: number;
+}
+
 export interface Follow {
+  /** Monotonic identity for this follow, preserved when `followEffects` attaches effects. */
+  id?: number;
   /** What was saved, for the chain's first stage: "Client entry saved". */
   what: string;
   /** When it was saved (ms). A version named after this is the change's. */
@@ -18,6 +31,8 @@ export interface Follow {
   baseline?: Map<string, string | null>;
   /** What core said the save sets in motion (`Outcome.effects`), once its answer is in. */
   effects?: { builds: string[]; edges: string[]; none: boolean };
+  /** For a bundle change: the bundle's build status read just before the save. */
+  bundle?: BundleBuildBaseline;
 }
 
 /** How long a rollout is polled before the page stops asking and says what is still open. */
@@ -30,8 +45,10 @@ const follows = new Map<string, Follow>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((fn) => fn());
 
-export function startFollow(key: string, follow: Omit<Follow, "since"> & { since?: number }) {
-  follows.set(key, { ...follow, since: follow.since ?? Date.now() });
+let nextFollowId = 0;
+
+export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }) {
+  follows.set(key, { ...follow, id: ++nextFollowId, since: follow.since ?? Date.now() });
   emit();
 }
 

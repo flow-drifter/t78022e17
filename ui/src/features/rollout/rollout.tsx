@@ -2,16 +2,17 @@ import * as React from "react";
 import { Link } from "@tanstack/react-router";
 import { useQueries } from "@tanstack/react-query";
 import { client, unwrap } from "@/api/http";
+import { readOrder } from "@/api/order";
 import { qk, useEdges } from "@/api/queries";
 import type { components } from "@/api/schema";
-import type { EdgeStatusView, EdgeView } from "@/api/types";
+import type { BundleDetail, EdgeStatusView, EdgeView } from "@/api/types";
 import { SafeText } from "@/components/patterns/text";
 import { RolloutChain, EdgeRolloutList, appliedStage, type EdgeRollout, type Stage } from "@/components/patterns/rollout";
 import { Button } from "@/components/ui/button";
 import { formatRelative } from "@/lib/format";
 import { ROLLOUT_REASON, term } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FOLLOW_MAX_MS, endFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, endFollow, startFollow, useFollow, useFollowClock, type BundleBuildBaseline, type Follow } from "./follow";
 
 // Where a change is on its way to the edges (DESIGN §6.4), as core states it (API-NEEDS A-3): each
 // edge's status carries its rollout items (published, applied, state and why not), the same items
@@ -87,9 +88,23 @@ export function configBaseline(s: EdgeStatuses): Map<string, string | null> {
   return m;
 }
 
+/** The bundle's build status read just before a save, so a previous failure or build is not taken for the new one's outcome. */
+export function bundleBaseline(d: BundleDetail | undefined): BundleBuildBaseline | undefined {
+  if (!d) return undefined;
+  return {
+    status: d.status,
+    head: d.head ?? null,
+    builtAt: d.built_at ?? null,
+    error: d.error ?? null,
+    building: d.building,
+    feedRuns: { ...d.feed_runs },
+    readAt: readOrder(d),
+  };
+}
+
 /** Starts following a configuration change saved now, from what the edges were served before it. */
-export function followConfigChange(key: string, what: string, before: EdgeStatuses) {
-  startFollow(key, { what, baseline: configBaseline(before) });
+export function followConfigChange(key: string, what: string, before: EdgeStatuses, extra?: Pick<Follow, "bundle">) {
+  startFollow(key, { what, baseline: configBaseline(before), ...extra });
 }
 
 /** Whether the configuration core names for an edge now is newer than the followed save. */

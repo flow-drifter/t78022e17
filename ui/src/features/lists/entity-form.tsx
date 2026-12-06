@@ -16,12 +16,12 @@ import type { Provenance } from "@/components/patterns/setting-field";
 import { ENTITY_SCHEMA, getEntity, type EntityTypes, type SaveFlags } from "@/api/entities";
 import { ApiError, StaleEntity } from "@/api/errors";
 import { invalidateConfig, qk, useSaveEntity } from "@/api/queries";
-import type { Issue, Outcome, ResolvedView } from "@/api/types";
+import type { BundleDetail, Issue, Outcome, ResolvedView } from "@/api/types";
 import { humanize } from "@/lib/format";
 import { deepEqual, mergeKeepingMine } from "@/lib/merge";
 import { schemaDefault, schemaProvenance } from "@/lib/provenance";
 import { endFollow, followEffects } from "@/features/rollout/follow";
-import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
+import { bundleBaseline, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { OVERRIDES, at, byPath, changedLeaves, intentOf, leafPaths, leafRoot, mergeIntents, normalize, originOf, overlay, overridesOf, put, rebase, sameJson, storedIntent, tallyOf, tallyWords, under as inside, type Layers, type Origin } from "./inherit";
 
 export type ListsKind = "bundles" | "feeds" | "feed-providers" | "lookup-providers";
@@ -310,7 +310,8 @@ export function useListsForm<K extends ListsKind>({
       const id = (values as { id?: string }).id ?? "";
       const key = followKey(id);
       const send = async (args: WriteArgs<K>) => {
-        followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges);
+        const beforeBundle = kind === "bundles" && id ? bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status"))) : undefined;
+        followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, beforeBundle ? { bundle: beforeBundle } : undefined);
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);
