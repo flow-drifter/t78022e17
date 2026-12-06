@@ -127,5 +127,5 @@ a read. Pages a third the size are worth that, so front-coded pages stand.
 #29 stays open for physical writes with the journal and fixed partitions; for batch counts,
 per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
 reverted from a warm one); and for a scripted boot that fires the `status.activations` counters that
-never fired. Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
-also grew with the query traffic). #67 holds the rich-rule memory and parse cost; #68 has landed.
+never fired. #88 settled what the budget counts: accounted memory, not RSS (`BATCH_RESERVE` was
+never meant to cover allocator retention; `docs/edge-activation.md`). #67 holds the rich-rule memory and parse cost; #68 has landed.

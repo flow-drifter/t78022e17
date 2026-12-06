@@ -16,7 +16,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
 | 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired, and a scripted boot that fires them is open. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
-| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: #88. |
+| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: it doesn't cover RSS and isn't meant to; the budget counts accounted memory (#88). |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
 #29 stays open for item 2's physical writes and fixed partitions, item 6 on real configs and a
@@ -113,6 +113,20 @@ another, and in the live window that RSS also carries the cache growth above. ar
 kind (4 of 25 live rows short: three base replacements and one tight delta). The reserve was never
 meant to model allocator retention; whether it should is #88's question, and the figure it would
 have to cover is not calibrated by these runs.
+
+**#88's follow-up.** The same check, run 13 times (12 completed) on an 8-core desktop (AMD Ryzen 7
+9700X, glibc 2.43; glibc's defaults, lower trim and mmap thresholds, two arenas, four arenas as the
+edge unit sets, the thread cache off, and once pinned to four cores), read the live heap higher than
+the runners did: 0.47–1.08 MB over the plan's peak for the HaGeZi deltas at every budget, against
+0.47–0.52 MB. On the tight budget that is over the 503,316 B reserve. Why isn't settled: the plan's
+inputs matched the runners' to the byte, no activation code changed since `aa1b531`, and pinning to
+four cores didn't move it. The runners' sampler missing the peak (the caveat above) fits but wasn't
+shown. Per joining batch, where the planner applies the reserve, the excess stayed inside it but
+once (670,474 B, `hagezi_base_layered_tight`). RSS rose up to 1.43 MB over the plan's peak with
+glibc's defaults and 1.76 MB with the lower thresholds; the edge unit's four arenas kept it within
+0.21 MB in their one full run. #88 closes on what the budget counts (`docs/edge-activation.md`,
+"What the budget counts"): accounted memory, with the transient heap and allocator retention left to
+the room between the budget and the device's limit.
 
 ## Item 2 — writes and how often compaction runs
 
@@ -369,10 +383,6 @@ window's p99*). The whole run's p99 stayed at 414–460 µs against 403–454 µ
 
 For #29, the measurements the method above couldn't make:
 
-- **`BATCH_RESERVE` (#88).** Read the edge's peak from a cgroup v2 `memory.peak`, each case in a
-  process of its own and with and without query load, and set it against the joining-step reserve
-  the planner actually applies. (`heap_verify` ran its six cases in one process, so allocator
-  retention carried over between them.)
 - **Physical writes.** Count block-device writes, journal included (a loopback ext4 image and its
   `/sys/block` statistics on a runner, `nvme smart-log` on hardware); write hot shards, heads and
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
@@ -391,6 +401,10 @@ tick clock and residency checks. The remaining findings from the hosted campaign
 - Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
   it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
   changes or a read fails.
+- `heap_verify`'s batch-count check failed once in #88's 13 local runs: `adguard_base_tight`
+  published five times against four planned batches (four arenas, the first of two runs). The
+  runtime plans again when readers hold replaced parts past the deadline, which would make the
+  count depend on timing (not shown); the check should compare against the runtime's executed plan.
 - `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
   land in the next batch when a sample races a batch boundary; only whole-run peaks are quoted
   here.
