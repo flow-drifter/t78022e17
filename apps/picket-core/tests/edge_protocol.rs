@@ -3273,7 +3273,9 @@ fn change_keys_under_admissions(
             .ok_or_else(|| format!("change {n}: no current registration"))?;
         // Two admissions reported after the change: the second began after it.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let _ = admissions.try_recv();
+        if admissions.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) {
+            return Err(format!("change {n}: the racer ended"));
+        }
         for _ in 0..2 {
             admissions
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
