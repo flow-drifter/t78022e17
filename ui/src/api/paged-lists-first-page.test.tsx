@@ -11,7 +11,7 @@ import { session } from "@/api/session";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5 } from "@/test/core-w5";
-import { prunePages, usePagedList, withHead } from "@/api/queries";
+import { prunePages, qk, useAlerts, useIdentity, usePagedList, useSettings, withHead } from "@/api/queries";
 
 const T = { timeout: 8000 };
 type Rec = Record<string, unknown>;
@@ -1192,6 +1192,146 @@ describe("a paged list past its first page still shows new rows, reading only it
     const m2 = renderHook(() => usePagedList(unboundedOpts), { wrapper });
     await waitFor(() => expect(scoredIds(m2.result.current.data!)).toEqual(["10", "9", "7", "6"]));
     m2.unmount();
+    qc.clear();
+  });
+
+  it("resumes pending authoritative cursor when Load older + window advance prunes the newly appended page (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const base = Array.from({ length: 26 }, (_, i) => [String(100 - i), 100 - i] as [string, number]);
+    const pager = makeScoredPager(scored(...base), 0, 2);
+    const mounted = renderHook(() => usePagedList(pager.opts(["capped-load-prune"])), { wrapper });
+    await waitFor(() => expect(mounted.result.current.data?.pages).toHaveLength(1));
+    for (let i = 1; i < 10; i++) {
+      await act(() => mounted.result.current.fetchNextPage());
+      await waitFor(() => expect(mounted.result.current.data?.pages).toHaveLength(i + 1));
+    }
+    expect(scoredIds(mounted.result.current.data!).at(-1)).toBe("81");
+
+    // Inject missed interior rows 96.5 and 82.5; ordinary resync caps at 8 boundary pages (pending "83").
+    const withMissed = [...base];
+    withMissed.splice(4, 0, ["96.5", 96.5]);
+    withMissed.splice(19, 0, ["82.5", 82.5]);
+    pager.setStore(scored(...withMissed));
+    act(() => resync(qc));
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toContain("96.5"));
+    expect(scoredIds(mounted.result.current.data!)).not.toContain("82.5");
+
+    // Load older appends [80, 79] behind the provisional tail [82, 81], then window advances to 80 (pruning 79).
+    await act(() => mounted.result.current.fetchNextPage());
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toContain("79"));
+    pager.setMinScore(80);
+    const beforePrune = pager.cursors.length;
+    await act(() => mounted.result.current.refetch());
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toContain("82.5"));
+    expect(pager.cursors.slice(beforePrune)).toEqual([undefined, "84", "82.5", "81"]);
+    expect(scoredIds(mounted.result.current.data!)).toContain("80");
+    expect(scoredIds(mounted.result.current.data!)).not.toContain("79");
+    for (let i = 0; i < 3; i++) {
+      await act(() => mounted.result.current.refetch());
+    }
+    expect(scoredIds(mounted.result.current.data!)).toContain("82.5");
+    expect(scoredIds(mounted.result.current.data!)).toContain("80");
+    expect(scoredIds(mounted.result.current.data!)).not.toContain("79");
+    mounted.unmount();
+    qc.clear();
+  });
+
+  it("does not fence ordinary app queries on dataset replacement while still fencing inactive paged lists", async () => {
+    const { calls } = mockApi();
+    const { qc, wrapper } = makePagedClient();
+    const identity = renderHook(() => useIdentity(), { wrapper });
+    const settings = renderHook(() => useSettings(), { wrapper });
+    const alerts = renderHook(() => useAlerts({ state: "open" }), { wrapper });
+    await waitFor(() => expect(identity.result.current.isSuccess).toBe(true), T);
+    await waitFor(() => expect(settings.result.current.isSuccess).toBe(true), T);
+    await waitFor(() => expect(alerts.result.current.isSuccess).toBe(true), T);
+
+    // Also load and unmount a bounded paged list so it is inactive during replacement.
+    const pagedKey = ["inactive-replaced-paged"];
+    const pager = makeScoredPager(scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]), 0, 2);
+    const paged = await mountTwoPages(wrapper, pager.opts(pagedKey));
+    paged.unmount();
+    pager.setStore(scored(["10", 10], ["9", 9], ["2", 2], ["1", 1]));
+
+    // Dataset replacement refetches active standard and direct-infinite queries once and leaves them valid/fresh.
+    const beforeReplace = calls.length;
+    act(() => resync(qc, true));
+    await waitFor(() => expect(gets(calls.slice(beforeReplace), "/identity")).toHaveLength(1), T);
+    await waitFor(() => expect(gets(calls.slice(beforeReplace), "/settings")).toHaveLength(1), T);
+    await waitFor(() => expect(gets(calls.slice(beforeReplace), "/alerts")).toHaveLength(1), T);
+    await waitFor(() => expect(qc.isFetching()).toBe(0), T);
+    expect(qc.getQueryCache().find({ queryKey: qk.identity })?.isStale()).toBe(false);
+    expect(qc.getQueryCache().find({ queryKey: qk.settings })?.isStale()).toBe(false);
+    expect(qc.getQueryCache().find({ queryKey: qk.alerts({ state: "open" }) })?.isStale()).toBe(false);
+
+    // Fresh remount of ordinary identity/settings and direct-infinite alerts queries must issue zero spurious requests.
+    identity.unmount();
+    settings.unmount();
+    alerts.unmount();
+    const beforeRemount = calls.length;
+    const identity2 = renderHook(() => useIdentity(), { wrapper });
+    const settings2 = renderHook(() => useSettings(), { wrapper });
+    const alerts2 = renderHook(() => useAlerts({ state: "open" }), { wrapper });
+    await waitFor(() => expect(identity2.result.current.isSuccess).toBe(true), T);
+    await waitFor(() => expect(settings2.result.current.isSuccess).toBe(true), T);
+    await waitFor(() => expect(alerts2.result.current.isSuccess).toBe(true), T);
+    expect(gets(calls.slice(beforeRemount), "/identity")).toHaveLength(0);
+    expect(gets(calls.slice(beforeRemount), "/settings")).toHaveLength(0);
+    expect(gets(calls.slice(beforeRemount), "/alerts")).toHaveLength(0);
+
+    // Inactive paged list stays fenced and resets cleanly on remount without splicing old rows (8, 7).
+    const paged2 = renderHook(() => usePagedList(pager.opts(pagedKey)), { wrapper });
+    await waitFor(() => expect(scoredIds(paged2.result.current.data!)).toEqual(["10", "9"]));
+    expect(paged2.result.current.hasNextPage).toBe(true);
+    await act(() => paged2.result.current.fetchNextPage());
+    await waitFor(() => expect(scoredIds(paged2.result.current.data!)).toEqual(["10", "9", "2", "1"]));
+    identity2.unmount();
+    settings2.unmount();
+    alerts2.unmount();
+    paged2.unmount();
+    qc.clear();
+  });
+
+  it("preserves active refetch bookkeeping when setQueryData runs mid-head-read on ordinary and replacement refetches (usePagedList)", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const base = scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]);
+
+    // 1. Ordinary multi-page refetch (unbounded): manual setQueryData mid-head-read must not cause page 2 rejection.
+    const ordinaryKey = ["setdata-mid-ordinary"];
+    const pOrd = makeScoredPager(base, 0, 2);
+    const ordOpts = { queryKey: ordinaryKey, fetchPage: pOrd.opts(ordinaryKey).fetchPage, rowKey: (r: ScoredItem) => r.id };
+    const mOrd = await mountTwoPages(wrapper, ordOpts);
+    pOrd.hold("HEAD");
+    act(() => void qc.invalidateQueries({ queryKey: ordinaryKey }));
+    await waitFor(() => expect(pOrd.signal()).toBeDefined());
+    act(() => {
+      qc.setQueryData(ordinaryKey, (old: unknown) => old);
+    });
+    await act(async () => pOrd.release());
+    await waitFor(() => expect(qc.isFetching({ queryKey: ordinaryKey })).toBe(0));
+    expect(mOrd.result.current.error).toBeNull();
+    expect(scoredIds(mOrd.result.current.data!)).toEqual(["10", "9", "8", "7"]);
+    mOrd.unmount();
+
+    // 2. Replacement refetch (bounded): manual setQueryData mid-head-read must still lift fence, leave data fresh, and enable Load older.
+    const repKey = ["setdata-mid-replacement"];
+    const pRep = makeScoredPager(base, 0, 2);
+    const mRep = await mountTwoPages(wrapper, pRep.opts(repKey));
+    pRep.setStore(scored(["10", 10], ["9", 9], ["3", 3], ["2", 2], ["1", 1]));
+    pRep.hold("HEAD");
+    act(() => resync(qc, true));
+    await waitFor(() => expect(pRep.signal()).toBeDefined());
+    act(() => {
+      qc.setQueryData(repKey, (old: unknown) => old);
+    });
+    await act(async () => pRep.release());
+    await waitFor(() => expect(qc.isFetching({ queryKey: repKey })).toBe(0));
+    expect(scoredIds(mRep.result.current.data!)).toEqual(["10", "9"]);
+    expect(qc.getQueryCache().find({ queryKey: repKey })?.isStale()).toBe(false);
+    expect(mRep.result.current.hasNextPage).toBe(true);
+    await act(() => mRep.result.current.fetchNextPage());
+    await waitFor(() => expect(scoredIds(mRep.result.current.data!)).toEqual(["10", "9", "3", "2"]));
+    mRep.unmount();
     qc.clear();
   });
 

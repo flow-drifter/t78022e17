@@ -352,7 +352,12 @@ function planBoundary<P extends ListPage>(
   watchTail: boolean,
 ): BoundaryPlan<P> {
   const pruned = findFirstPruned(merged.pages, keep);
-  if (!pruned) return planPendingContinuation(merged, meta, rowKey) ?? planTailRevisit(merged, meta, rowKey, watchTail);
+  const pendingPlan = planPendingContinuation(merged, meta, rowKey);
+  if (!pruned) return pendingPlan ?? planTailRevisit(merged, meta, rowKey, watchTail);
+  // Pruning inside or past the provisional tail must resume from the earlier pending gap rather
+  // than jumping past it and dropping the pending authoritative cursor.
+  const pendingSplit = findPendingSplit(meta.pending, merged.pages, rowKey);
+  if (pendingPlan && pendingSplit !== -1 && pruned.pageIndex > pendingSplit) return pendingPlan;
   if (pruned.pageIndex === 0) {
     const first = merged.pages[0];
     return first ? planPage0Boundary(merged, first, pruned.rowIndex, meta, headLength, rowKey) : { kind: "prune" };
