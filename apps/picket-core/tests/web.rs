@@ -813,6 +813,142 @@ async fn websocket_origin_and_events() {
     );
 }
 
+/// An alert emitted while a UI WebSocket upgrades reaches the socket once the upgrade finishes
+/// (#159), unless the session ended in the same window. The router is driven over a 16-byte pipe
+/// so hyper cannot finish writing its 101, and the upgraded connection's pump cannot start, until
+/// the client reads the rest of the headers. Raising and flushing the alert in that window
+/// guarantees `state.events.send` runs after `upgrade` accepted the request and before `pump`
+/// starts; only subscribing before returning 101 delivers it, while the pump's initial session
+/// check still prevents delivering buffered events to a revoked session.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+    let c = start_core(plain()).await;
+    let port = c.web().port();
+    let peer: std::net::SocketAddr = "127.0.0.1:40000".parse().unwrap();
+
+    // Starts a WebSocket upgrade over a 16-byte pipe and stops after reading the 101 status line,
+    // holding the rest of the 101 headers in flight so `pump` has not started yet.
+    let start_held_upgrade = |cookie: String| {
+        let state = c.state.clone();
+        async move {
+            let (mut client_end, server_end) = tokio::io::duplex(16);
+            let router = picket_core::web::router(state);
+            let svc = hyper::service::service_fn(move |mut r: hyper::Request<hyper::body::Incoming>| {
+                r.extensions_mut()
+                    .insert(picket_core::web::protect::PeerAddr(peer));
+                r.extensions_mut().insert(picket_core::web::ConnTls(false));
+                let router = router.clone();
+                async move { router.oneshot(r.map(axum::body::Body::new)).await }
+            });
+            let conn = tokio::spawn(
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(server_end), svc)
+                    .with_upgrades(),
+            );
+            let req = format!(
+                "GET /api/ui/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n\
+                 Cookie: {cookie}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            client_end.write_all(req.as_bytes()).await.unwrap();
+            let mut status = [0u8; 12];
+            client_end.read_exact(&mut status).await.unwrap();
+            assert_eq!(&status, b"HTTP/1.1 101", "the upgrade accepted the request");
+            (client_end, conn)
+        }
+    };
+    let finish_upgrade = |mut client_end: tokio::io::DuplexStream,
+                          conn: tokio::task::JoinHandle<hyper::Result<()>>| async move {
+        // Read the rest of the 101 a byte at a time so no WebSocket frame is consumed with it.
+        let mut tail = [0u8; 4];
+        while &tail != b"\r\n\r\n" {
+            tail.rotate_left(1);
+            tail[3] = client_end.read_u8().await.unwrap();
+        }
+        conn.await.unwrap().unwrap();
+        tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client_end,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await
+    };
+
+    // Valid session: an alert broadcast before `pump` starts is still delivered.
+    let (client_end, conn) = start_held_upgrade(c.cookie()).await;
+    c.state
+        .alerts
+        .raise(picket_core::alerts::RaiseSpec::new(
+            "feed_held",
+            picket_core::alerts::Severity::Warning,
+            "feed_held:x",
+            "held",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    c.state.events.flush_coalesced();
+    let mut ws = finish_upgrade(client_end, conn).await;
+    let v: Value = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "alert" {
+                        return v;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("alert emitted during the upgrade should reach the socket");
+    assert_eq!(v["type"], "alert");
+    assert_eq!(v["data"]["alerts"][0]["kind"], "feed_held", "{v}");
+    assert_eq!(v["data"]["alerts"][0]["state"], "open", "{v}");
+    assert_eq!(v["data"]["alerts"][0]["deleted"], false, "{v}");
+    drop(ws);
+
+    // Revoked session: even with an alert already buffered in the pre-subscribed receiver, the
+    // pump checks the session first and closes with 4401 without forwarding the buffered alert.
+    let revoked = cookie_for(&new_session(&c.state));
+    let (client_end, conn) = start_held_upgrade(revoked.clone()).await;
+    c.state
+        .alerts
+        .raise(picket_core::alerts::RaiseSpec::new(
+            "feed_held",
+            picket_core::alerts::Severity::Warning,
+            "feed_held:revoked",
+            "held",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    c.state.events.flush_coalesced();
+    let r = client()
+        .delete(format!("{}/api/ui/v1/session", c.base("http")))
+        .header("cookie", &revoked)
+        .header("X-Picket-UI", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let mut ws = finish_upgrade(client_end, conn).await;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("revoked socket should close promptly")
+    {
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), picket_core::web::session::WS_SESSION_ENDED);
+        }
+        other => panic!("expected 4401 close without buffered event, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn healthz_with_edges() {
     let c = start_core(plain()).await;

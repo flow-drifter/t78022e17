@@ -126,10 +126,15 @@ pub async fn upgrade(
     let Some(slot) = Slot::acquire() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "too many event streams\n").into_response();
     };
+    // Subscribe before returning 101: the client sees 101 as soon as hyper writes it, before
+    // `on_upgrade`'s task starts `pump`. Events emitted in that window stay buffered in `rx`
+    // instead of being missed, and if the upgrade fails axum drops the callback and `rx` with
+    // `slot`.
+    let rx = state.events.subscribe();
     ws.max_message_size(64 * 1024)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            pump(state, socket, auth.key).await;
+            pump(state, socket, auth.key, rx).await;
         })
 }
 
@@ -145,16 +150,20 @@ fn session_current(state: &SharedState, key: &session::Key) -> bool {
 /// How often an open UI WebSocket is pinged and its session checked again.
 pub const PING: std::time::Duration = std::time::Duration::from_secs(20);
 
-async fn pump(state: SharedState, mut socket: WebSocket, key: session::Key) {
-    let mut rx = state.events.subscribe();
+async fn pump(
+    state: SharedState,
+    mut socket: WebSocket,
+    key: session::Key,
+    mut rx: tokio::sync::broadcast::Receiver<crate::state::UiEvent>,
+) {
     let mut ended = state.auth.sessions.ended();
     let shutdown = state.shutdown.clone();
     // On core's clock, which measures the session's age too (a test drives both).
     let mut next_ping = state.clock.instant() + PING;
     // The upgrade checked the session before the handshake, but `ended` only reports what ends
     // from here on: a sign-out between the two (the browser's 101 arrives first) would leave the
-    // socket open until the next ping. So the session is checked once more now that it's
-    // subscribed.
+    // socket open until the next ping. So the session is checked once more now that `ended` is
+    // subscribed, before forwarding anything buffered in `rx`.
     let session_ended = !session_current(&state, &key)
         || loop {
             tokio::select! {
