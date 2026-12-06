@@ -464,7 +464,7 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                   </>
                 ) : now.dependsOnMac.reason === "hidden_mac" ? (
                   <>
-                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{r.device}</SafeText> no longer matches this address, and a hidden MAC could{" "}
+                    The record does not include the device&apos;s MAC. Its MAC could{" "}
                     {now.dependsOnMac.macClient && now.dependsOnMac.entry && now.dependsOnMac.macClient !== now.dependsOnMac.entry ? (
                       <>
                         match another client entry such as <SafeText mono>{now.dependsOnMac.macClient}</SafeText>, giving profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> through <SafeText mono>{now.dependsOnMac.entry}</SafeText>.
@@ -580,10 +580,8 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                   <>
                     , through either <DescribeSingleThrough through={now.through.macThrough} /> or <DescribeSingleThrough through={now.through.rangeThrough} /> (which entry applies depends on the device&apos;s MAC, which the record does not hold)
                   </>
-                ) : now.passedOver.length > 0 ? (
-                  ", the default profile: no client entry that names this source gives it a profile"
                 ) : (
-                  ", the default profile: no client entry names this source"
+                  ", the default profile, because no matching client entry supplies a profile on this path"
                 )}
                 {now.possibleRangeFallback && (
                   <>
