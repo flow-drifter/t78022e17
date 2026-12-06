@@ -1020,12 +1020,7 @@ impl Bypass {
                                 })?
                                 .to_canonical();
                             if !allowable_ip(ip, &edge.dns.interfaces) {
-                                return Err(Refusal::new(
-                                    StatusCode::CONFLICT,
-                                    "not_blocked",
-                                    "not a unicast address of another host",
-                                    Some(i),
-                                ));
+                                return Err(not_another_host(Some(i)));
                             }
                             match edge.fw.ip_block(src, key, ip) {
                                 IpBlock::Blocked => {}
@@ -1119,9 +1114,9 @@ impl Bypass {
         // The grants planned, each new and extended IP allow with the IP and the addresses its
         // pairs go to (an extension's are the stored allow's), all checked before any reaches
         // the helper: one the firewall can't take is refused as its grant would be, with nothing
-        // to undo. A stored allow whose target isn't an IP (the file was edited) can't be
-        // extended, and one with no address in its IP's family (they moved away) can't either:
-        // a pair needs both.
+        // to undo. A stored allow whose target isn't an IP (the file was edited), isn't one an
+        // allow may name, or has no address in its IP's family (they moved away) can't be
+        // extended: a pair needs all three.
         let mut grants: Vec<(&StoredAllow, Option<&StoredAllow>, IpAddr, Vec<IpAddr>)> = Vec::new();
         for p in &plans {
             let (a, prev) = match p {
@@ -1140,6 +1135,11 @@ impl Bypass {
                     entry_of(a),
                 ));
             };
+            // As a new allow's IP is checked: no IP allow names a loopback, multicast or edge
+            // address, a stored one extended included.
+            if !allowable_ip(ip, &edge.dns.interfaces) {
+                return Err(not_another_host(entry_of(a)));
+            }
             let addrs: Vec<IpAddr> = a.addresses.iter().filter_map(|s| s.parse().ok()).collect();
             if !addrs.iter().any(|x| x.to_canonical().is_ipv4() == ip.is_ipv4()) {
                 return Err(no_family_address(entry_of(a)));
@@ -1856,6 +1856,17 @@ fn unicast(ip: IpAddr) -> bool {
         IpAddr::V4(v) => !(v.is_unspecified() || v.is_loopback() || v.is_multicast() || v.is_broadcast()),
         IpAddr::V6(v) => !(v.is_unspecified() || v.is_loopback() || v.is_multicast()),
     }
+}
+
+/// An IP allow for an IP no allow may name: not a unicast address of another host (409
+/// `not_blocked`, as for a new allow; nothing was changed).
+fn not_another_host(index: Option<usize>) -> Refusal {
+    Refusal::new(
+        StatusCode::CONFLICT,
+        "not_blocked",
+        "not a unicast address of another host",
+        index,
+    )
 }
 
 /// An IP allow the firewall can't take: the device has no address in the IP's family to pair it

@@ -1921,9 +1921,10 @@ async fn a_queued_recheck_reads_the_clock_when_its_turn_comes() {
 
 /// An extension is checked before any grant as a new allow is (#134 item 84): a stored IP
 /// allow whose addresses hold none in its IP's family (they moved away), or whose target isn't
-/// an IP (an edited file), can't be extended, so a request extending it is refused, 503
-/// `firewall` at its entry, before the request's other grant reaches the helper, and nothing
-/// changes. Shortening and revoking it need no grant.
+/// an IP (an edited file), can't be extended (503 `firewall`), nor one whose target no allow
+/// may name (409 `not_blocked`, as for a new allow), so a request extending it is refused at
+/// its entry before the request's other grant reaches the helper, and nothing changes.
+/// Shortening and revoking it need no grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant() {
     use std::sync::atomic::Ordering;
@@ -1959,9 +1960,16 @@ async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant(
         expires_at: now_ts + jiff::SignedDuration::from_secs(600),
         extra: Default::default(),
     };
-    for a in [
-        stored("a-000000000001", "1.2.3.4", &["::1"]),
-        stored("a-000000000002", "not-an-ip", &["127.0.0.1"]),
+    for (a, refused) in [
+        (stored("a-000000000001", "1.2.3.4", &["::1"]), (503, "firewall")),
+        (
+            stored("a-000000000002", "not-an-ip", &["127.0.0.1"]),
+            (503, "firewall"),
+        ),
+        (
+            stored("a-000000000003", "127.0.0.2", &["127.0.0.1"]),
+            (409, "not_blocked"),
+        ),
     ] {
         edge.allows.upsert(a.clone()).unwrap();
         let before = edge.allows.list();
@@ -1977,10 +1985,10 @@ async fn an_extension_with_no_address_in_its_family_is_refused_before_any_grant(
             )
             .await;
         gate.hold.send_replace(false);
-        assert_eq!(st, 503, "{v}");
+        assert_eq!(st, refused.0, "{v}");
         assert_eq!(
             (&v["error"]["code"], &v["error"]["index"]),
-            (&json!("firewall"), &json!(1)),
+            (&json!(refused.1), &json!(1)),
             "{v}"
         );
         assert_eq!(gate.held.load(Ordering::SeqCst), 0, "a grant reached the helper");
