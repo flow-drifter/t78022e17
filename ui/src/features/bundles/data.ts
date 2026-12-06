@@ -222,7 +222,7 @@ export function useBundleBuild(bundleId: string) {
       setRefusal(e);
     },
   });
-  const deletedBundle = isFresh404(detail.error, ask?.answered ?? null);
+  const deletedBundle = !ask?.settled && isFresh404(detail.error, ask?.answered ?? null);
   const progress = ask
     ? deletedBundle && ask.requestId
       ? { state: "superseded" as const }

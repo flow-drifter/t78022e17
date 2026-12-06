@@ -378,6 +378,7 @@ describe("Build now follows a build whose events come before its request's answe
       attempt: 1,
       request_outcomes: [],
     };
+    let deletedAfterSuccess = false;
     const { fetchMock } = mockApi([
       {
         method: "POST",
@@ -385,7 +386,11 @@ describe("Build now follows a build whose events come before its request's answe
         status: 202,
         body: () => ({ queued: true, request_id: `${inc2}:1` }),
       },
-      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+      {
+        method: "GET",
+        path: "/bundles/block-common/status",
+        body: () => deletedAfterSuccess ? reply(404, { error: { code: "not_found", message: "no such bundle" } }) : { ...st },
+      },
     ]);
     let holdPostAccept = false;
     let postAcceptStarted = false;
@@ -422,6 +427,14 @@ describe("Build now follows a build whose events come before its request's answe
       await act(async () => releasePostAccept());
       expect(await within(progress).findByText("Finished in 3 s", undefined, T)).toBeInTheDocument();
       expect(within(progress).queryByText("Replaced by a newer build before it finished")).toBeNull();
+      deletedAfterSuccess = true;
+      const key = ["bundles", "block-common", "status"];
+      await act(async () => {
+        await first.queryClient.refetchQueries({ queryKey: key, exact: true });
+        await sleep(0);
+      });
+      expect(first.queryClient.getQueryState(key)?.status).toBe("error");
+      expect(within(progress).getByText("Finished in 3 s")).toBeInTheDocument();
       first.unmount();
     } finally {
       vi.stubGlobal("fetch", fetchMock);
