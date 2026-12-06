@@ -299,14 +299,11 @@ impl InterfacesSent {
         interfaces: &Interfaces,
         now: tokio::time::Instant,
     ) -> Option<InterfaceReport> {
-        let (report, stamp) = interfaces.report_stamped();
-        if stamp != self.stamp || now.saturating_duration_since(self.at) >= self.resend {
-            self.stamp = stamp;
-            self.at = now;
-            report
-        } else {
-            None
-        }
+        let force = now.saturating_duration_since(self.at) >= self.resend;
+        let (report, stamp) = interfaces.report_if_changed(self.stamp, force)?;
+        self.stamp = stamp;
+        self.at = now;
+        report
     }
 }
 
@@ -454,5 +451,129 @@ mod tests {
             .expect("periodic resend must still trigger after resend interval");
         assert!(periodic.available);
         assert_eq!(periodic.items.len(), 2);
+    }
+
+    #[test]
+    fn populated_inventory_unchanged_heartbeats_avoid_cloning_interface_report() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use crate::dns::interfaces::Link;
+
+        let mut links = Vec::with_capacity(16);
+        let mut addrs = Vec::with_capacity(64);
+        for i in 0..16u8 {
+            let idx = u32::from(i) + 10;
+            links.push(Link {
+                index: idx,
+                name: format!("eth{i:02}"),
+                up: true,
+                carrier: true,
+                kind: "ethernet".into(),
+                mac: Some(format!("02:00:00:00:00:{i:02x}")),
+            });
+            addrs.push((IpAddr::V4(Ipv4Addr::new(10, 1, i, 1)), 24, idx));
+            addrs.push((IpAddr::V4(Ipv4Addr::new(172, 16, i, 1)), 24, idx));
+            addrs.push((format!("fd00:1:{i:x}::1").parse().unwrap(), 64, idx));
+            addrs.push((format!("fd01:1:{i:x}::1").parse().unwrap(), 64, idx));
+        }
+
+        let resend = Duration::from_secs(600);
+        let t0 = tokio::time::Instant::now();
+
+        // Empty (NeverLoaded) periodic resend performs zero clones even when `resend` elapses.
+        let ifs_empty = Interfaces::with_manual_clock();
+        let mut sent_empty = InterfacesSent::from_hello(ifs_empty.generation(), None, t0, resend);
+        assert!(
+            sent_empty
+                .take_if_needed(&ifs_empty, t0 + Duration::from_secs(30))
+                .is_none()
+        );
+        assert!(sent_empty.take_if_needed(&ifs_empty, t0 + resend).is_none());
+        assert_eq!(ifs_empty.report_clone_count_for_test(), 0);
+
+        // Populated 16-interface / 64-address inventory.
+        let ifs = Interfaces::with_manual_clock();
+        ifs.refresh_simple_for_test(links.clone(), addrs.clone());
+        assert_eq!(ifs.report_build_count_for_test(), 1);
+        assert_eq!(ifs.report_clone_count_for_test(), 0);
+
+        let gen_before = ifs.generation();
+        let hello_report = ifs.report().expect("initial populated report");
+        assert_eq!(hello_report.items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 1);
+        let mut sent = InterfacesSent::from_hello(gen_before, Some(&hello_report), t0, resend);
+
+        // Ten consecutive unchanged heartbeats before `resend` must perform ZERO report clones.
+        for step in 1..=10u64 {
+            assert!(
+                sent.take_if_needed(&ifs, t0 + Duration::from_secs(30 * step))
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            ifs.report_clone_count_for_test(),
+            1,
+            "unchanged heartbeats on populated inventory must not clone InterfaceReport"
+        );
+
+        // Monotonic expiry triggers exactly one clone; subsequent expired heartbeats clone zero.
+        ifs.advance_clock(Interfaces::MAX_MAPPING_AGE_FOR_TEST + Duration::from_millis(1));
+        let expired = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(330))
+            .expect("expiry must send unavailable report");
+        assert!(!expired.available);
+        assert_eq!(expired.items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 2);
+        for step in 1..=5u64 {
+            assert!(
+                sent.take_if_needed(&ifs, t0 + Duration::from_secs(330 + 30 * step))
+                    .is_none()
+            );
+        }
+        assert_eq!(ifs.report_clone_count_for_test(), 2);
+
+        // Identical-inventory recovery reuses stored report (0 rebuilds), clones once to send,
+        // and subsequent unchanged heartbeats perform zero clones.
+        ifs.refresh_simple_for_test(links, addrs);
+        assert_eq!(ifs.report_build_count_for_test(), 1);
+        let recovered = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(510))
+            .expect("identical-inventory recovery must send available report");
+        assert!(recovered.available);
+        assert_eq!(recovered.items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 3);
+        for step in 1..=5u64 {
+            assert!(
+                sent.take_if_needed(&ifs, t0 + Duration::from_secs(510 + 30 * step))
+                    .is_none()
+            );
+        }
+        assert_eq!(ifs.report_clone_count_for_test(), 3);
+
+        // Explicit `mark_unavailable` reuses pre-built unavailable report (0 rebuilds) and sends
+        // once, then subsequent unchanged heartbeats clone zero until periodic `resend`.
+        ifs.mark_unavailable();
+        assert_eq!(ifs.report_build_count_for_test(), 1);
+        let failed = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(690))
+            .expect("explicit failure must send unavailable report");
+        assert!(!failed.available);
+        assert_eq!(failed.items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 4);
+        for step in 1..=3u64 {
+            assert!(
+                sent.take_if_needed(&ifs, t0 + Duration::from_secs(690 + 30 * step))
+                    .is_none()
+            );
+        }
+        assert_eq!(ifs.report_clone_count_for_test(), 4);
+
+        // Periodic resend clones once when `resend` elapses.
+        let periodic = sent
+            .take_if_needed(&ifs, t0 + Duration::from_secs(690) + resend)
+            .expect("periodic resend must send after resend interval");
+        assert!(!periodic.available);
+        assert_eq!(periodic.items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 5);
     }
 }

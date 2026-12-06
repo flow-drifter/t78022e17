@@ -23,13 +23,17 @@
 //! being ignored. Table mappings, freshness deadlines (`MAX_MAPPING_AGE` and any in-flight
 //! refresh's `DUMP_TIMEOUT`), `last_success_ms`, `last_attempt_ms`, local-address enforcement
 //! uncertainty, and inventory report state are synchronized under one `RwLock<State>`. Heavy work
-//! (netlink I/O and `prepare_refresh` sorting/broadcast construction) runs outside the lock; every
-//! reader (`snapshot`, `report_stamped`, `last_success_age`, `local_membership`,
+//! (netlink I/O, `prepare_refresh` sorting/broadcast construction, inventory report
+//! comparison/building, and dropping retired tables/reports) runs outside the lock; every reader
+//! (`snapshot`, `report_stamped`, `report_if_changed`, `last_success_age`, `local_membership`,
 //! `interface_for_client`) acquires `state.read()` and samples the monotonic clock inside that
-//! read critical section (zero heap allocation on the per-query admission path, cloning only
-//! `Arc<Table>`), while every state transition (`begin_refresh`, `try_publish_refresh_prepared`,
-//! `mark_unavailable`, `cancel_refresh`) acquires `state.write()` and samples the monotonic clock
-//! at the commit point. This establishes a real linearization across uncontended delay and
+//! read critical section (zero heap allocation on the per-query admission path and unchanged
+//! heartbeats, cloning only `Arc<Table>` or pre-built `Arc<InterfaceReport>` handles when needed
+//! and performing any `InterfaceReport` deep clone or subnet scan after releasing the read lock),
+//! while every state transition (`begin_refresh`, `try_publish_refresh_prepared`,
+//! `mark_unavailable`, `cancel_refresh`, `set_inventory`) acquires `state.write()` only for the
+//! O(1) commit point, sampling the monotonic clock under the exclusive write lock and dropping any
+//! retired `Arc<Table>` or `Arc<InterfaceReport>` after releasing the write lock. This establishes a real linearization across uncontended delay and
 //! repeated contention: an expired observation by any reader happens-before any subsequent
 //! publication commit (so an overdue refresh cannot reopen `Fresh` admission or advance
 //! `last_success_ms`), and a reader cannot pair a pre-replacement state with a post-deadline
@@ -54,10 +58,11 @@
 //! The same read gives the **inventory** core shows where an interface or address is chosen
 //! (#125; [`picket_api::session::InterfaceReport`]): each link's name, state, kind and hardware
 //! address with its addresses, bounded. It is kept only as the last report and replaced when a
-//! read differs from it; [`Interfaces::report_stamped`] pairs the effective report with its
-//! [`ReportStamp`] (inventory generation plus effective availability) so an existing session
-//! reports both inventory changes and monotonic deadline expiry / identical-inventory recovery
-//! promptly on its next heartbeat.
+//! read differs from it; [`Interfaces::report_stamped`] and [`Interfaces::report_if_changed`] pair
+//! the effective report with its [`ReportStamp`] (inventory generation plus effective availability)
+//! so an existing session reports both inventory changes and monotonic deadline expiry /
+//! identical-inventory recovery promptly on its next heartbeat without cloning reports on unchanged
+//! heartbeats.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
@@ -411,14 +416,181 @@ fn mac_text(bytes: &[u8]) -> Option<String> {
     Some(b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(":"))
 }
 
-/// Change-detection stamp for [`Interfaces::report_stamped`]: combines the stored inventory
-/// `generation` with the effective `available` flag after monotonic deadline evaluation, so
-/// existing heartbeat sessions report both inventory changes and deadline expiry / identical-
-/// inventory recovery promptly even when `generation` does not advance.
+/// Change-detection stamp for [`Interfaces::report_stamped`] and [`Interfaces::report_if_changed`]:
+/// combines the stored inventory `generation` with the effective `available` flag after monotonic
+/// deadline evaluation, so existing heartbeat sessions report both inventory changes and deadline
+/// expiry / identical-inventory recovery promptly even when `generation` does not advance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReportStamp {
     pub generation: u64,
     pub available: Option<bool>,
+}
+
+/// Pre-built immutable report pair for one published inventory snapshot.
+///
+/// Storing both the `available: true` and `available: false` immutable views (constructed outside
+/// `state.write()`) ensures monotonic-expiry reads, availability-only transitions
+/// (`mark_unavailable`, `begin_refresh`/`cancel_refresh` expiry collapse, overdue refresh refusal,
+/// `set_inventory(None)`), and unchanged heartbeats never clone `InterfaceReport` while holding
+/// `Interfaces::state` locks.
+#[derive(Clone, Debug)]
+enum StoredReport {
+    /// Snapshot from a successful read.
+    Available {
+        available: Arc<InterfaceReport>,
+        unavailable: Arc<InterfaceReport>,
+    },
+    /// Snapshot explicitly marked unavailable (preserving last-read items, or empty if no read has
+    /// succeeded yet).
+    Unavailable(Arc<InterfaceReport>),
+}
+
+impl StoredReport {
+    /// Builds both `available: true` and `available: false` immutable views outside `state.write()`.
+    fn from_available(items: Vec<Interface>, truncated: bool) -> Self {
+        let since = Timestamp::now();
+        let unavailable = Arc::new(InterfaceReport {
+            since,
+            available: false,
+            items: items.clone(),
+            truncated,
+        });
+        let available = Arc::new(InterfaceReport {
+            since,
+            available: true,
+            items,
+            truncated,
+        });
+        Self::Available {
+            available,
+            unavailable,
+        }
+    }
+
+    fn empty_unavailable() -> Self {
+        Self::Unavailable(Arc::new(InterfaceReport {
+            since: Timestamp::now(),
+            available: false,
+            items: Vec::new(),
+            truncated: false,
+        }))
+    }
+
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+
+    fn items(&self) -> &[Interface] {
+        match self {
+            Self::Available { available, .. } => &available.items,
+            Self::Unavailable(unavailable) => &unavailable.items,
+        }
+    }
+
+    fn matches_available(&self, items: &[Interface], truncated: bool) -> bool {
+        match self {
+            Self::Available { available, .. } => available.truncated == truncated && available.items == items,
+            Self::Unavailable(_) => false,
+        }
+    }
+
+    fn effective_arc(&self, effective_available: bool) -> Arc<InterfaceReport> {
+        match self {
+            Self::Available { available, .. } if effective_available => Arc::clone(available),
+            Self::Available { unavailable, .. } | Self::Unavailable(unavailable) => Arc::clone(unavailable),
+        }
+    }
+
+    fn same_snapshot(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (
+                Some(Self::Available {
+                    available: a1,
+                    unavailable: u1,
+                }),
+                Some(Self::Available {
+                    available: a2,
+                    unavailable: u2,
+                }),
+            ) => Arc::ptr_eq(a1, a2) && Arc::ptr_eq(u1, u2),
+            (Some(Self::Unavailable(u1)), Some(Self::Unavailable(u2))) => Arc::ptr_eq(u1, u2),
+            _ => false,
+        }
+    }
+}
+
+/// Transitions `Some(StoredReport::Available { available, unavailable })` to
+/// `Some(StoredReport::Unavailable(unavailable))` in O(1) without allocating, cloning, or dropping
+/// any `Arc<InterfaceReport>` under `state.write()`. Returns `Some(retired_available)` iff a
+/// transition occurred so the caller advances `generation` and drops `retired_available` after
+/// releasing the write lock.
+fn mark_stored_report_unavailable(slot: &mut Option<StoredReport>) -> Option<Arc<InterfaceReport>> {
+    let current = slot.take()?;
+    match current {
+        StoredReport::Available {
+            available,
+            unavailable,
+        } => {
+            *slot = Some(StoredReport::Unavailable(unavailable));
+            Some(available)
+        }
+        unavailable @ StoredReport::Unavailable(_) => {
+            *slot = Some(unavailable);
+            None
+        }
+    }
+}
+
+/// Candidate available report built outside `state.write()` only when the inventory differs from
+/// the currently stored snapshot (or when the stored snapshot is unavailable/absent).
+enum CandidateReport {
+    Pending(Vec<Interface>),
+    Built(StoredReport),
+}
+
+impl CandidateReport {
+    fn items(&self) -> &[Interface] {
+        match self {
+            Self::Pending(items) => items,
+            Self::Built(stored) => stored.items(),
+        }
+    }
+
+    /// Builds `StoredReport` once outside any lock. Returns `true` iff a new `StoredReport` was
+    /// constructed.
+    fn ensure_built(&mut self, truncated: bool) -> bool {
+        if let Self::Pending(items) = self {
+            let owned = std::mem::take(items);
+            *self = Self::Built(StoredReport::from_available(owned, truncated));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_built(&mut self) -> Option<StoredReport> {
+        match std::mem::replace(self, Self::Pending(Vec::new())) {
+            Self::Built(stored) => Some(stored),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PublishDeadline {
+    started_ms: u64,
+    deadline_ms: Option<u64>,
+    timeout_ms: u64,
+}
+
+struct PublishHooks<C, S, R> {
+    on_before_compare: C,
+    on_before_sample: S,
+    on_after_sample_before_release: R,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -459,7 +631,7 @@ struct State {
     /// enforcement).
     table: Arc<Table>,
     /// The inventory last read (`None` until the first read, successful or not).
-    report: Option<Arc<InterfaceReport>>,
+    report: Option<StoredReport>,
     /// Counts changes to `report`.
     generation: u64,
 }
@@ -494,60 +666,51 @@ impl State {
         }
     }
 
-    fn effective_report(&self, now_ms: u64) -> Option<InterfaceReport> {
-        let mut report = self.report.as_deref().cloned()?;
-        if report.available && !matches!(self.freshness, Freshness::NeverLoaded) && !self.is_fresh(now_ms) {
-            report.available = false;
+    fn effective_report_stamp(&self, now_ms: u64) -> ReportStamp {
+        let available = self.report.as_ref().map(|r| {
+            r.is_available() && (matches!(self.freshness, Freshness::NeverLoaded) || self.is_fresh(now_ms))
+        });
+        ReportStamp {
+            generation: self.generation,
+            available,
         }
-        Some(report)
     }
-}
 
-fn next_inventory(
-    cur_report: Option<&Arc<InterfaceReport>>,
-    cur_generation: u64,
-    read: Option<(Vec<Interface>, bool)>,
-) -> Option<(Option<Arc<InterfaceReport>>, u64)> {
-    let next = match (read, cur_report.map(Arc::as_ref)) {
-        (Some((items, truncated)), Some(c))
-            if c.available && c.items == items && c.truncated == truncated =>
-        {
-            return None;
+    fn effective_report_arc_for_avail(
+        &self,
+        effective_available: Option<bool>,
+    ) -> Option<Arc<InterfaceReport>> {
+        let (report, available) = self.report.as_ref().zip(effective_available)?;
+        Some(report.effective_arc(available))
+    }
+
+    fn effective_report_arc(&self, now_ms: u64) -> (Option<Arc<InterfaceReport>>, ReportStamp) {
+        let stamp = self.effective_report_stamp(now_ms);
+        let report = self.effective_report_arc_for_avail(stamp.available);
+        (report, stamp)
+    }
+
+    /// Marks `self.report` unavailable in O(1) without allocating, cloning, or dropping any
+    /// `InterfaceReport` while `state.write()` is held. Uses `empty_fallback` (pre-built outside
+    /// the write lock) only when `self.report` is `None`. Returns any retired `available` `Arc`
+    /// for the caller to drop after releasing the write lock.
+    fn mark_report_unavailable_in_place(
+        &mut self,
+        empty_fallback: &mut Option<StoredReport>,
+    ) -> Option<Arc<InterfaceReport>> {
+        if self.report.is_none() {
+            if let Some(empty) = empty_fallback.take() {
+                self.report = Some(empty);
+                self.generation = self.generation.wrapping_add(1);
+            }
+            None
+        } else {
+            let retired = mark_stored_report_unavailable(&mut self.report);
+            if retired.is_some() {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            retired
         }
-        (Some((items, truncated)), _) => InterfaceReport {
-            since: Timestamp::now(),
-            available: true,
-            items,
-            truncated,
-        },
-        (None, Some(c)) if !c.available => return None,
-        (None, Some(c)) => InterfaceReport {
-            available: false,
-            ..c.clone()
-        },
-        (None, None) => InterfaceReport {
-            since: Timestamp::now(),
-            available: false,
-            items: Vec::new(),
-            truncated: false,
-        },
-    };
-    Some((Some(Arc::new(next)), cur_generation.wrapping_add(1)))
-}
-
-fn mark_existing_report_unavailable(
-    cur_report: Option<&Arc<InterfaceReport>>,
-    cur_generation: u64,
-) -> (Option<Arc<InterfaceReport>>, u64) {
-    match cur_report {
-        Some(c) if c.available => (
-            Some(Arc::new(InterfaceReport {
-                available: false,
-                ..(**c).clone()
-            })),
-            cur_generation.wrapping_add(1),
-        ),
-        _ => (cur_report.cloned(), cur_generation),
     }
 }
 
@@ -557,15 +720,19 @@ pub struct Interfaces {
     /// generation.
     ///
     /// **Linearization model**:
-    /// - Readers (`snapshot`, `report_stamped`, `last_success_age`, `last_attempt_age`,
-    ///   `local_membership`, `interface_for_client`) acquire `state.read()` and sample
-    ///   `self.clock.elapsed_ms()` inside the read critical section, cloning only `Arc<Table>` on
-    ///   the admission hot path (zero heap allocation) and releasing the lock immediately.
-    /// - Heavy refresh work (netlink I/O and [`prepare_refresh`] sorting/broadcast building) runs
+    /// - Readers (`snapshot`, `report_stamped`, `report_if_changed`, `last_success_age`,
+    ///   `last_attempt_age`, `local_membership`, `interface_for_client`) acquire `state.read()`
+    ///   and sample `self.clock.elapsed_ms()` inside the read critical section, cloning only
+    ///   `Arc<Table>` or pre-built `Arc<InterfaceReport>` handles when needed (zero heap
+    ///   allocation on the admission hot path and unchanged heartbeats) and releasing the lock
+    ///   before any `InterfaceReport` deep clone or subnet scan.
+    /// - Heavy refresh work (netlink I/O, [`prepare_refresh`] sorting/broadcast building,
+    ///   inventory report comparison/construction, and dropping retired tables/reports) runs
     ///   outside the lock; state transitions (`begin_refresh`, `try_publish_refresh_prepared`,
-    ///   `mark_unavailable`, `cancel_refresh`) acquire `state.write()` only for the short commit
-    ///   point, sampling `self.clock.elapsed_ms()` under the exclusive write lock right before
-    ///   mutating `State`.
+    ///   `mark_unavailable`, `cancel_refresh`, `set_inventory`) acquire `state.write()` only for
+    ///   the O(1) commit point, sampling `self.clock.elapsed_ms()` under the exclusive write lock
+    ///   right before mutating `State` and dropping any retired `Arc<Table>` /
+    ///   `Arc<InterfaceReport>` after releasing `state.write()`.
     /// - Because `RwLock` strictly orders every reader's `(state, now_ms)` sample against every
     ///   publisher's `(deadline check, state commit)` and `self.clock` is monotonic:
     ///   1. Any reader that observes expiration (`now_ms > deadline_ms`) releases `state.read()`
@@ -581,6 +748,12 @@ pub struct Interfaces {
     /// True while a refresh attempt is actively in flight.
     refreshing: AtomicBool,
     refresh_now: Notify,
+    /// Test-only counter of owned `InterfaceReport` clones performed by report readers.
+    #[cfg(test)]
+    report_clones: AtomicU64,
+    /// Test-only counter of full `StoredReport::from_available` snapshot constructions.
+    #[cfg(test)]
+    report_builds: AtomicU64,
 }
 
 impl Interfaces {
@@ -594,6 +767,10 @@ impl Interfaces {
             clock,
             refreshing: AtomicBool::new(false),
             refresh_now: Notify::new(),
+            #[cfg(test)]
+            report_clones: AtomicU64::new(0),
+            #[cfg(test)]
+            report_builds: AtomicU64::new(0),
         })
     }
 
@@ -615,6 +792,35 @@ impl Interfaces {
     #[cfg(test)]
     pub(crate) const MAX_MAPPING_AGE_FOR_TEST: Duration = MAX_MAPPING_AGE;
 
+    #[cfg(test)]
+    pub(crate) fn report_clone_count_for_test(&self) -> u64 {
+        self.report_clones.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_build_count_for_test(&self) -> u64 {
+        self.report_builds.load(Relaxed)
+    }
+
+    fn ensure_candidate_built(&self, candidate: &mut CandidateReport, truncated: bool) {
+        if candidate.ensure_built(truncated) {
+            #[cfg(test)]
+            self.report_builds.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn clone_report_with_hook(
+        &self,
+        report: Option<Arc<InterfaceReport>>,
+        on_before_clone: impl FnOnce(),
+    ) -> Option<InterfaceReport> {
+        let report = report?;
+        on_before_clone();
+        #[cfg(test)]
+        self.report_clones.fetch_add(1, Relaxed);
+        Some((*report).clone())
+    }
+
     /// Sets a table directly with an explicit local-address uncertainty flag (tests).
     #[cfg(test)]
     pub(crate) fn set_with_local_uncertainty(&self, t: Table, local_addrs_truncated: bool) {
@@ -629,7 +835,9 @@ impl Interfaces {
         st.last_attempt_ms = Some(now);
         st.last_success_ms = Some(now);
         st.local_addrs_truncated = local_addrs_truncated;
-        st.table = table;
+        let retired_table = std::mem::replace(&mut st.table, table);
+        drop(st);
+        drop(retired_table);
     }
 
     /// Applies a synthetic healthy refresh from benign link/address fixtures (tests).
@@ -655,17 +863,76 @@ impl Interfaces {
         });
     }
 
+    /// Captures the effective immutable `Arc<InterfaceReport>` handle together with its
+    /// [`ReportStamp`] from one linearized `state.read()` critical section, cloning only the
+    /// `Arc` reference count under the lock.
+    pub(crate) fn report_arc_stamped(&self) -> (Option<Arc<InterfaceReport>>, ReportStamp) {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let result = st.effective_report_arc(self.clock.elapsed_ms());
+        drop(st);
+        result
+    }
+
+    /// Returns the effective immutable `Arc<InterfaceReport>` handle and updated [`ReportStamp`]
+    /// only when the stamp differs from `last` or `force` is true. On an unchanged non-forced
+    /// heartbeat, releases `state.read()` immediately without cloning `Arc<InterfaceReport>` or
+    /// `InterfaceReport`.
+    pub(crate) fn report_arc_if_changed(
+        &self,
+        last: ReportStamp,
+        force: bool,
+    ) -> Option<(Option<Arc<InterfaceReport>>, ReportStamp)> {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let stamp = st.effective_report_stamp(self.clock.elapsed_ms());
+        if !force && stamp == last {
+            drop(st);
+            return None;
+        }
+        let report = st.effective_report_arc_for_avail(stamp.available);
+        drop(st);
+        Some((report, stamp))
+    }
+
+    #[cfg(test)]
+    fn report_if_changed_with_hook(
+        &self,
+        last: ReportStamp,
+        force: bool,
+        on_before_clone: impl FnOnce(),
+    ) -> Option<(Option<InterfaceReport>, ReportStamp)> {
+        let (report, stamp) = self.report_arc_if_changed(last, force)?;
+        Some((self.clone_report_with_hook(report, on_before_clone), stamp))
+    }
+
+    #[cfg(test)]
+    fn report_stamped_with_hook(
+        &self,
+        on_before_clone: impl FnOnce(),
+    ) -> (Option<InterfaceReport>, ReportStamp) {
+        let (report, stamp) = self.report_arc_stamped();
+        (self.clone_report_with_hook(report, on_before_clone), stamp)
+    }
+
+    /// Returns a cloned [`InterfaceReport`] and updated [`ReportStamp`] only when the effective
+    /// stamp differs from `last` or `force` is true. Unchanged non-forced calls return `None` with
+    /// zero `InterfaceReport` clones; changed or forced calls clone `InterfaceReport` only after
+    /// releasing `state.read()`.
+    pub fn report_if_changed(
+        &self,
+        last: ReportStamp,
+        force: bool,
+    ) -> Option<(Option<InterfaceReport>, ReportStamp)> {
+        let (report, stamp) = self.report_arc_if_changed(last, force)?;
+        Some((self.clone_report_with_hook(report, || {}), stamp))
+    }
+
     /// The inventory to report (#125) together with its [`ReportStamp`] from one linearized state
     /// read, so heartbeat sessions detect both inventory changes and monotonic availability
-    /// transitions (expiry and identical-inventory recovery).
+    /// transitions (expiry and identical-inventory recovery). Clones `InterfaceReport` only after
+    /// releasing `state.read()`.
     pub fn report_stamped(&self) -> (Option<InterfaceReport>, ReportStamp) {
-        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        let report = st.effective_report(self.clock.elapsed_ms());
-        let stamp = ReportStamp {
-            generation: st.generation,
-            available: report.as_ref().map(|r| r.available),
-        };
-        (report, stamp)
+        let (report, stamp) = self.report_arc_stamped();
+        (self.clone_report_with_hook(report, || {}), stamp)
     }
 
     /// The inventory to report (#125), if the tables were read (or a read was tried) yet.
@@ -682,14 +949,69 @@ impl Interfaces {
             .generation
     }
 
+    fn set_inventory_with_hooks(
+        &self,
+        read: Option<(Vec<Interface>, bool)>,
+        mut on_before_compare: impl FnMut(),
+        on_before_release: impl FnOnce(),
+    ) {
+        match read {
+            None => {
+                let mut empty_fallback = {
+                    let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+                    st.report.is_none()
+                }
+                .then(StoredReport::empty_unavailable);
+
+                let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                let retired_report = st.mark_report_unavailable_in_place(&mut empty_fallback);
+                on_before_release();
+                drop(st);
+                drop((retired_report, empty_fallback));
+            }
+            Some((items, truncated)) => {
+                let mut candidate = CandidateReport::Pending(items);
+                loop {
+                    let (observed_gen, observed_report) = {
+                        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+                        (st.generation, st.report.clone())
+                    };
+                    on_before_compare();
+                    let same_as_observed = observed_report
+                        .as_ref()
+                        .is_some_and(|r| r.matches_available(candidate.items(), truncated));
+                    if !same_as_observed {
+                        self.ensure_candidate_built(&mut candidate, truncated);
+                    }
+                    let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+                    if st.generation != observed_gen
+                        || !StoredReport::same_snapshot(st.report.as_ref(), observed_report.as_ref())
+                    {
+                        drop(st);
+                        drop(observed_report);
+                        continue;
+                    }
+                    let retired_report = if same_as_observed {
+                        None
+                    } else if let Some(new_report) = candidate.take_built() {
+                        st.generation = st.generation.wrapping_add(1);
+                        st.report.replace(new_report)
+                    } else {
+                        None
+                    };
+                    on_before_release();
+                    drop(st);
+                    drop((retired_report, observed_report, candidate));
+                    return;
+                }
+            }
+        }
+    }
+
     /// Records the inventory a read gave (`Some`), or that the read failed (`None`: the last
     /// items stay, marked unavailable). Only a change replaces the report and counts.
     pub fn set_inventory(&self, read: Option<(Vec<Interface>, bool)>) {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some((report, generation)) = next_inventory(st.report.as_ref(), st.generation, read) {
-            st.report = report;
-            st.generation = generation;
-        }
+        self.set_inventory_with_hooks(read, || {}, || {});
     }
 
     /// A table set directly (tests).
@@ -705,7 +1027,9 @@ impl Interfaces {
         st.last_attempt_ms = Some(now);
         st.last_success_ms = Some(now);
         st.local_addrs_truncated = false;
-        st.table = table;
+        let retired_table = std::mem::replace(&mut st.table, table);
+        drop(st);
+        drop(retired_table);
     }
 
     /// Linearizes refresh start under `state.write()`: samples `started_ms`, computes
@@ -716,6 +1040,7 @@ impl Interfaces {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let started_ms = self.clock.elapsed_ms();
         let deadline_ms = started_ms.saturating_add(timeout_ms);
+        let mut retired_report = None;
         match st.freshness {
             Freshness::Fresh {
                 valid_until_ms,
@@ -729,21 +1054,24 @@ impl Interfaces {
                 };
             }
             Freshness::Fresh { .. } => {
-                let (report, generation) =
-                    mark_existing_report_unavailable(st.report.as_ref(), st.generation);
                 st.freshness = Freshness::Unavailable;
-                st.report = report;
-                st.generation = generation;
+                retired_report = mark_stored_report_unavailable(&mut st.report);
+                if retired_report.is_some() {
+                    st.generation = st.generation.wrapping_add(1);
+                }
             }
             Freshness::NeverLoaded | Freshness::Unavailable => {}
         }
         st.last_attempt_ms = Some(started_ms);
+        drop(st);
+        drop(retired_report);
         (started_ms, deadline_ms)
     }
 
     fn cancel_refresh(&self, deadline_ms: u64) {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let now = self.clock.elapsed_ms();
+        let mut retired_report = None;
         if let Freshness::Fresh {
             valid_until_ms,
             in_flight_deadline_ms: Some(d),
@@ -751,11 +1079,11 @@ impl Interfaces {
             && d == deadline_ms
         {
             if !st.is_fresh(now) {
-                let (report, generation) =
-                    mark_existing_report_unavailable(st.report.as_ref(), st.generation);
                 st.freshness = Freshness::Unavailable;
-                st.report = report;
-                st.generation = generation;
+                retired_report = mark_stored_report_unavailable(&mut st.report);
+                if retired_report.is_some() {
+                    st.generation = st.generation.wrapping_add(1);
+                }
             } else {
                 // Fold `deadline_ms` into `valid_until_ms` when clearing the in-flight marker so
                 // cancellation never reopens expired state or extends validity past the cancelled
@@ -766,6 +1094,25 @@ impl Interfaces {
                 };
             }
         }
+        drop(st);
+        drop(retired_report);
+    }
+
+    fn mark_unavailable_with_hook(&self, on_before_release: impl FnOnce()) {
+        let mut empty_fallback = {
+            let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+            st.report.is_none()
+        }
+        .then(StoredReport::empty_unavailable);
+
+        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let now = self.clock.elapsed_ms();
+        st.last_attempt_ms = Some(now);
+        let retired_report = st.mark_report_unavailable_in_place(&mut empty_fallback);
+        st.freshness = Freshness::Unavailable;
+        on_before_release();
+        drop(st);
+        drop((retired_report, empty_fallback));
     }
 
     /// Records a failed refresh: marks restricted-listener mappings and the reported inventory
@@ -775,91 +1122,176 @@ impl Interfaces {
     /// client-interface classification (`interface_for_client`), and advances the attempt
     /// timestamp without resetting the age of the last successful read.
     pub fn mark_unavailable(&self) {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let now = self.clock.elapsed_ms();
-        st.last_attempt_ms = Some(now);
-        if let Some((report, generation)) = next_inventory(st.report.as_ref(), st.generation, None) {
-            st.report = report;
-            st.generation = generation;
-        }
-        st.freshness = Freshness::Unavailable;
+        self.mark_unavailable_with_hook(|| {});
     }
 
-    /// Linearizes publication of a prepared refresh under `state.write()`: pre-computes any
-    /// inventory update candidate, then samples the monotonic clock right at the commit boundary.
+    /// Linearizes publication of a prepared refresh under `state.write()`: compares and builds any
+    /// new immutable [`StoredReport`] outside the lock, verifies the observed report snapshot is
+    /// unchanged under `state.write()`, samples the monotonic clock right at the commit boundary,
+    /// and drops any retired `Arc<Table>` / `StoredReport` only after releasing `state.write()`.
     /// If overdue (`now_ms > deadline_ms`), transitions directly to `Freshness::Unavailable` while
     /// keeping the prior table, local-address uncertainty, and `last_success_ms` intact so overdue
     /// data can never reopen admission or reset usable-data age.
+    fn try_publish_refresh_inner<C, S, R>(
+        &self,
+        prepared: PreparedRefresh,
+        deadline: PublishDeadline,
+        mut hooks: PublishHooks<C, S, R>,
+    ) -> anyhow::Result<()>
+    where
+        C: FnMut(),
+        S: FnOnce(),
+        R: FnOnce(bool),
+    {
+        let PreparedRefresh {
+            table,
+            items,
+            report_truncated,
+            local_addrs_truncated,
+        } = prepared;
+        let mut table = Some(table);
+        let mut candidate = CandidateReport::Pending(items);
+        let mut empty_fallback: Option<StoredReport> = None;
+
+        loop {
+            let (observed_gen, observed_report) = {
+                let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+                (st.generation, st.report.clone())
+            };
+
+            (hooks.on_before_compare)();
+            let same_as_observed = observed_report
+                .as_ref()
+                .is_some_and(|r| r.matches_available(candidate.items(), report_truncated));
+            if !same_as_observed {
+                self.ensure_candidate_built(&mut candidate, report_truncated);
+            }
+            if observed_report.is_none() && empty_fallback.is_none() {
+                empty_fallback = Some(StoredReport::empty_unavailable());
+            }
+
+            let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
+            if st.generation != observed_gen
+                || !StoredReport::same_snapshot(st.report.as_ref(), observed_report.as_ref())
+            {
+                let now_ms = self.clock.elapsed_ms();
+                if deadline.deadline_ms.is_some_and(|d| now_ms > d) {
+                    let retired_avail = st.mark_report_unavailable_in_place(&mut empty_fallback);
+                    st.freshness = Freshness::Unavailable;
+                    st.last_attempt_ms = Some(now_ms);
+                    (hooks.on_after_sample_before_release)(false);
+                    drop(st);
+                    drop((retired_avail, observed_report, empty_fallback, candidate, table));
+                    anyhow::bail!(
+                        "interface dump finished late ({} ms > {} ms deadline)",
+                        now_ms.saturating_sub(deadline.started_ms),
+                        deadline.timeout_ms
+                    );
+                }
+                drop(st);
+                drop(observed_report);
+                continue;
+            }
+
+            (hooks.on_before_sample)();
+            let now_ms = self.clock.elapsed_ms();
+            if deadline.deadline_ms.is_some_and(|d| now_ms > d) {
+                let retired_avail = st.mark_report_unavailable_in_place(&mut empty_fallback);
+                st.freshness = Freshness::Unavailable;
+                st.last_attempt_ms = Some(now_ms);
+                (hooks.on_after_sample_before_release)(false);
+                drop(st);
+                drop((retired_avail, observed_report, empty_fallback, candidate, table));
+                anyhow::bail!(
+                    "interface dump finished late ({} ms > {} ms deadline)",
+                    now_ms.saturating_sub(deadline.started_ms),
+                    deadline.timeout_ms
+                );
+            }
+
+            let retired_report = if same_as_observed {
+                None
+            } else if let Some(new_report) = candidate.take_built() {
+                st.generation = st.generation.wrapping_add(1);
+                st.report.replace(new_report)
+            } else {
+                None
+            };
+            st.freshness = Freshness::Fresh {
+                valid_until_ms: now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)),
+                in_flight_deadline_ms: None,
+            };
+            st.last_success_ms = Some(now_ms);
+            st.last_attempt_ms = Some(now_ms);
+            st.local_addrs_truncated = local_addrs_truncated;
+            let retired_table = table
+                .take()
+                .map(|new_table| std::mem::replace(&mut st.table, new_table));
+            (hooks.on_after_sample_before_release)(true);
+            drop(st);
+            drop((
+                retired_table,
+                retired_report,
+                observed_report,
+                empty_fallback,
+                candidate,
+                table,
+            ));
+            return Ok(());
+        }
+    }
+
+    #[cfg(test)]
     fn try_publish_refresh_with_hooks(
         &self,
-        prepared: &PreparedRefresh,
+        prepared: PreparedRefresh,
         started_ms: u64,
         deadline_ms: Option<u64>,
         timeout_ms: u64,
         on_before_sample: impl FnOnce(),
         on_after_sample_before_release: impl FnOnce(bool),
     ) -> anyhow::Result<()> {
-        let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let inv_update = next_inventory(
-            st.report.as_ref(),
-            st.generation,
-            Some((prepared.items.clone(), prepared.report_truncated)),
-        );
-        on_before_sample();
-        let now_ms = self.clock.elapsed_ms();
-        if deadline_ms.is_some_and(|d| now_ms > d) {
-            if let Some((report, generation)) = next_inventory(st.report.as_ref(), st.generation, None) {
-                st.report = report;
-                st.generation = generation;
-            }
-            st.freshness = Freshness::Unavailable;
-            st.last_attempt_ms = Some(now_ms);
-            on_after_sample_before_release(false);
-            drop(st);
-            anyhow::bail!(
-                "interface dump finished late ({} ms > {} ms deadline)",
-                now_ms.saturating_sub(started_ms),
-                timeout_ms
-            );
-        }
-        if let Some((report, generation)) = inv_update {
-            st.report = report;
-            st.generation = generation;
-        }
-        st.freshness = Freshness::Fresh {
-            valid_until_ms: now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)),
-            in_flight_deadline_ms: None,
-        };
-        st.last_success_ms = Some(now_ms);
-        st.last_attempt_ms = Some(now_ms);
-        st.local_addrs_truncated = prepared.local_addrs_truncated;
-        st.table = Arc::clone(&prepared.table);
-        on_after_sample_before_release(true);
-        drop(st);
-        Ok(())
+        self.try_publish_refresh_inner(
+            prepared,
+            PublishDeadline {
+                started_ms,
+                deadline_ms,
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {},
+                on_before_sample,
+                on_after_sample_before_release,
+            },
+        )
     }
 
     fn try_publish_refresh_prepared(
         &self,
-        prepared: &PreparedRefresh,
+        prepared: PreparedRefresh,
         started_ms: u64,
         deadline_ms: u64,
         timeout_ms: u64,
     ) -> anyhow::Result<()> {
-        self.try_publish_refresh_with_hooks(
+        self.try_publish_refresh_inner(
             prepared,
-            started_ms,
-            Some(deadline_ms),
-            timeout_ms,
-            || {},
-            |_| {},
+            PublishDeadline {
+                started_ms,
+                deadline_ms: Some(deadline_ms),
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {},
+                on_before_sample: || {},
+                on_after_sample_before_release: |_| {},
+            },
         )
     }
 
     #[cfg(test)]
     fn apply_refresh(&self, dump: Dump) {
         let prepared = prepare_refresh(dump);
-        if let Err(e) = self.try_publish_refresh_with_hooks(&prepared, 0, None, 0, || {}, |_| {}) {
+        if let Err(e) = self.try_publish_refresh_with_hooks(prepared, 0, None, 0, || {}, |_| {}) {
             unreachable!("unbounded test refresh publication failed: {e}");
         }
     }
@@ -1091,7 +1523,7 @@ impl Interfaces {
                         // then linearize deadline validation and state publication under
                         // `state.write()`.
                         let prepared = prepare(dump);
-                        self.try_publish_refresh_prepared(&prepared, started_ms, deadline_ms, timeout_ms)
+                        self.try_publish_refresh_prepared(prepared, started_ms, deadline_ms, timeout_ms)
                     }
                 }
                 Err(e) => {
@@ -7432,7 +7864,7 @@ mod tests {
         let late_prepared = prepare_refresh(dump_for(vec![link(11, "late0")], vec![(late4, 24, 11)]));
         let err = ifs_uncontended
             .try_publish_refresh_with_hooks(
-                &late_prepared,
+                late_prepared,
                 started_ms,
                 Some(deadline_ms),
                 timeout_ms,
@@ -7486,7 +7918,7 @@ mod tests {
 
         ifs_pub_first
             .try_publish_refresh_with_hooks(
-                &wan_prepared,
+                wan_prepared,
                 started_ms,
                 Some(deadline_ms),
                 timeout_ms,
@@ -7534,7 +7966,7 @@ mod tests {
             let prep = prepare_refresh(dump_for(vec![link(5, "wan0")], vec![(wan4, 24, 5)]));
             start_pub_rx.recv().unwrap();
             pub_about_to_lock_tx.send(()).unwrap();
-            ifs_p.try_publish_refresh_prepared(&prep, started_ms, deadline_ms, timeout_ms)
+            ifs_p.try_publish_refresh_prepared(prep, started_ms, deadline_ms, timeout_ms)
         });
 
         let snap_expired = ifs_read_first.snapshot_with_hook(|| {
@@ -7574,7 +8006,7 @@ mod tests {
         ifs_ontime.clock.advance(DUMP_TIMEOUT); // t = 8_000ms == deadline
         let prep = prepare_refresh(dump_for(vec![link(5, "wan0")], vec![(wan4, 24, 5)]));
         ifs_ontime
-            .try_publish_refresh_prepared(&prep, started_ms, deadline_ms, timeout_ms)
+            .try_publish_refresh_prepared(prep, started_ms, deadline_ms, timeout_ms)
             .expect("on-time replacement succeeds");
         ifs_ontime.clock.advance(Duration::from_millis(1)); // t = 8_001ms > prior deadline
         let snap = ifs_ontime.snapshot();
@@ -7640,7 +8072,7 @@ mod tests {
                 prepare_refresh(dump_for(vec![link(2, "br0")], vec![(lan4, 24, 2)]))
             };
             ifs_a
-                .try_publish_refresh_prepared(&prep, started_ms, deadline_ms, timeout_ms)
+                .try_publish_refresh_prepared(prep, started_ms, deadline_ms, timeout_ms)
                 .expect("on-time cycle under reader contention must succeed");
             // Immediately step 1ms past the previous refresh's `deadline_ms`: any unsynchronized
             // reader that paired pre-replacement state with post-replacement time would spuriously
@@ -7708,7 +8140,7 @@ mod tests {
                 ));
                 assert!(
                     ifs_b
-                        .try_publish_refresh_prepared(&prep, started_ms, deadline_ms, timeout_ms)
+                        .try_publish_refresh_prepared(prep, started_ms, deadline_ms, timeout_ms)
                         .is_err(),
                     "overdue cycle {cycle} must be refused"
                 );
@@ -7738,7 +8170,7 @@ mod tests {
                 d.report_truncated = expected_uncertain;
                 let prep = prepare_refresh(d);
                 ifs_b
-                    .try_publish_refresh_prepared(&prep, started_ms, deadline_ms, timeout_ms)
+                    .try_publish_refresh_prepared(prep, started_ms, deadline_ms, timeout_ms)
                     .expect("on-time recovery cycle must succeed");
                 assert!(ifs_b.available());
                 assert!(ifs_b.report().unwrap().available);
@@ -7755,5 +8187,504 @@ mod tests {
                 "reader thread must make progress under mixed contention"
             );
         }
+    }
+
+    fn populated_dump(seed: u8, count: u8) -> Dump {
+        let mut links = Vec::with_capacity(usize::from(count));
+        let mut addrs = Vec::with_capacity(usize::from(count) * 4);
+        for i in 0..count {
+            let idx = u32::from(seed) * 100 + u32::from(i) + 10;
+            links.push(link(idx, &format!("eth{i:02}")));
+            let v4a = IpAddr::V4(Ipv4Addr::new(10, seed, i, 1));
+            let v4b = IpAddr::V4(Ipv4Addr::new(172, 16 + (seed % 16), i, 1));
+            let v6a: IpAddr = format!("fd00:{seed:x}:{i:x}::1").parse().unwrap();
+            let v6b: IpAddr = format!("fd01:{seed:x}:{i:x}::1").parse().unwrap();
+            addrs.push((v4a, 24, idx));
+            addrs.push((v4b, 24, idx));
+            addrs.push((v6a, 64, idx));
+            addrs.push((v6b, 64, idx));
+        }
+        dump_for(links, addrs)
+    }
+
+    #[test]
+    fn populated_inventory_report_comparison_and_retired_drops_run_outside_locks() {
+        let timeout_ms = picket_api::duration::as_millis_u64(DUMP_TIMEOUT);
+
+        // 1. Identical populated refresh compares completely unlocked, reuses the exact immutable
+        // `Arc<InterfaceReport>` with zero rebuilds, and drops the retired `Arc<Table>` only after
+        // releasing `state.write()`.
+        let ifs = Interfaces::with_manual_clock();
+        ifs.apply_refresh(populated_dump(1, 16));
+        assert_eq!(ifs.report_build_count_for_test(), 1);
+        let old_table_weak = {
+            let snap = ifs.snapshot();
+            assert_eq!(snap.table.names.len(), 16);
+            assert_eq!(snap.table.addrs.len(), 64);
+            Arc::downgrade(&snap.table)
+        };
+        let (old_avail_arc, stamp1) = ifs.report_arc_stamped();
+        let old_avail_arc = old_avail_arc.expect("populated report present");
+        assert_eq!(old_avail_arc.items.len(), 16);
+        assert!(old_avail_arc.available);
+        assert_eq!(Arc::strong_count(&old_avail_arc), 2);
+
+        let mut compared = false;
+        let prep_same = prepare_refresh(populated_dump(1, 16));
+        ifs.try_publish_refresh_inner(
+            prep_same,
+            PublishDeadline {
+                started_ms: 0,
+                deadline_ms: Some(timeout_ms),
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {
+                    compared = true;
+                    assert!(
+                        ifs.state.try_write().is_ok(),
+                        "inventory comparison must not hold state.write() or state.read()"
+                    );
+                },
+                on_before_sample: || {
+                    assert!(
+                        ifs.state.try_read().is_err(),
+                        "commit clock sample must hold state.write()"
+                    );
+                },
+                on_after_sample_before_release: |published: bool| {
+                    assert!(published);
+                    assert!(
+                        ifs.state.try_read().is_err(),
+                        "write lock must still be held before release hook"
+                    );
+                    assert_eq!(
+                        old_table_weak.strong_count(),
+                        1,
+                        "retired Table destructor must not run while state.write() is held"
+                    );
+                },
+            },
+        )
+        .expect("identical refresh succeeds");
+        assert!(compared);
+        assert_eq!(
+            old_table_weak.strong_count(),
+            0,
+            "retired Table must drop once state.write() is released"
+        );
+        assert_eq!(
+            ifs.report_build_count_for_test(),
+            1,
+            "identical populated refresh must not rebuild StoredReport"
+        );
+        let (after_avail_arc, stamp2) = ifs.report_arc_stamped();
+        let after_avail_arc = after_avail_arc.expect("report still present");
+        assert_eq!(stamp2, stamp1);
+        assert!(
+            Arc::ptr_eq(&old_avail_arc, &after_avail_arc),
+            "identical populated refresh must reuse exact immutable Arc<InterfaceReport>"
+        );
+        drop((old_avail_arc, after_avail_arc));
+
+        // 2. Changed populated refresh compares and constructs the new `StoredReport` outside
+        // `state.write()`, and keeps the retired `Table` and both retired `available` and
+        // `unavailable` `Arc<InterfaceReport>`s alive until AFTER `state.write()` releases.
+        let old_table_weak = Arc::downgrade(&ifs.snapshot().table);
+        let old_avail_weak = {
+            let (arc, _) = ifs.report_arc_stamped();
+            Arc::downgrade(arc.as_ref().unwrap())
+        };
+        let old_unavail_weak = {
+            // Observe the pre-built `unavailable` view via monotonic expiry (without mutating
+            // `State`) to obtain a weak handle to it before replacement.
+            ifs.advance_clock(MAX_MAPPING_AGE + Duration::from_millis(1));
+            let (arc, exp_stamp) = ifs.report_arc_stamped();
+            assert_eq!(exp_stamp.available, Some(false));
+            Arc::downgrade(arc.as_ref().unwrap())
+        };
+        assert_eq!(old_table_weak.strong_count(), 1);
+        assert_eq!(old_avail_weak.strong_count(), 1);
+        assert_eq!(old_unavail_weak.strong_count(), 1);
+
+        let prep_changed = prepare_refresh(populated_dump(2, 16));
+        ifs.try_publish_refresh_inner(
+            prep_changed,
+            PublishDeadline {
+                started_ms: 0,
+                deadline_ms: None,
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {
+                    assert!(
+                        ifs.state.try_write().is_ok(),
+                        "changed report compare/build must run outside state.write()"
+                    );
+                },
+                on_before_sample: || {},
+                on_after_sample_before_release: |published: bool| {
+                    assert!(published);
+                    assert!(
+                        old_table_weak.strong_count() >= 1,
+                        "retired Table must not drop inside state.write()"
+                    );
+                    assert!(
+                        old_avail_weak.strong_count() >= 1,
+                        "retired available InterfaceReport must not drop inside state.write()"
+                    );
+                    assert!(
+                        old_unavail_weak.strong_count() >= 1,
+                        "retired unavailable InterfaceReport must not drop inside state.write()"
+                    );
+                },
+            },
+        )
+        .expect("changed refresh succeeds");
+        assert_eq!(old_table_weak.strong_count(), 0);
+        assert_eq!(old_avail_weak.strong_count(), 0);
+        assert_eq!(old_unavail_weak.strong_count(), 0);
+        assert_eq!(ifs.report_build_count_for_test(), 2);
+
+        // 3. `mark_unavailable` reuses the pre-built `unavailable` `Arc` with zero report builds
+        // and drops the retired `available` `Arc` only after releasing `state.write()`.
+        let avail_weak_3 = {
+            let (arc, _) = ifs.report_arc_stamped();
+            Arc::downgrade(arc.as_ref().unwrap())
+        };
+        let builds_before_fail = ifs.report_build_count_for_test();
+        ifs.mark_unavailable_with_hook(|| {
+            assert!(
+                ifs.state.try_read().is_err(),
+                "write lock must be held at before-release hook"
+            );
+            assert!(
+                avail_weak_3.strong_count() >= 1,
+                "retired available InterfaceReport must not drop inside mark_unavailable write lock"
+            );
+        });
+        assert_eq!(avail_weak_3.strong_count(), 0);
+        assert_eq!(
+            ifs.report_build_count_for_test(),
+            builds_before_fail,
+            "mark_unavailable must not clone or rebuild InterfaceReport"
+        );
+
+        // 4. `begin_refresh` and `cancel_refresh` expiry collapse reuse the exact pre-built
+        // `unavailable` `Arc<InterfaceReport>` with zero rebuilds and drop retired `available`.
+        let ifs_begin = Interfaces::with_manual_clock();
+        ifs_begin.apply_refresh(populated_dump(3, 16));
+        let begin_avail_weak = Arc::downgrade(ifs_begin.report_arc_stamped().0.as_ref().unwrap());
+        ifs_begin.advance_clock(MAX_MAPPING_AGE + Duration::from_millis(1));
+        let expired_arc = ifs_begin.report_arc_stamped().0.unwrap();
+        assert!(!expired_arc.available);
+        let builds_before_begin = ifs_begin.report_build_count_for_test();
+        let _ = ifs_begin.begin_refresh(timeout_ms);
+        assert_eq!(ifs_begin.report_build_count_for_test(), builds_before_begin);
+        assert_eq!(begin_avail_weak.strong_count(), 0);
+        let post_begin_arc = ifs_begin.report_arc_stamped().0.unwrap();
+        assert!(
+            Arc::ptr_eq(&expired_arc, &post_begin_arc),
+            "begin_refresh expiry collapse must reuse exact pre-built unavailable Arc"
+        );
+
+        let ifs_cancel = Interfaces::with_manual_clock();
+        ifs_cancel.apply_refresh(populated_dump(4, 16));
+        let cancel_avail_weak = Arc::downgrade(ifs_cancel.report_arc_stamped().0.as_ref().unwrap());
+        let (_, cancel_deadline) = ifs_cancel.begin_refresh(timeout_ms);
+        ifs_cancel.advance_clock(DUMP_TIMEOUT + Duration::from_millis(1));
+        let cancel_expired_arc = ifs_cancel.report_arc_stamped().0.unwrap();
+        let builds_before_cancel = ifs_cancel.report_build_count_for_test();
+        ifs_cancel.cancel_refresh(cancel_deadline);
+        assert_eq!(ifs_cancel.report_build_count_for_test(), builds_before_cancel);
+        assert_eq!(cancel_avail_weak.strong_count(), 0);
+        let post_cancel_arc = ifs_cancel.report_arc_stamped().0.unwrap();
+        assert!(
+            Arc::ptr_eq(&cancel_expired_arc, &post_cancel_arc),
+            "cancel_refresh expiry collapse must reuse exact pre-built unavailable Arc"
+        );
+
+        // 5. Overdue refresh keeps prior Table intact and drops retired `available` `Arc` + unused
+        // candidate outside `state.write()`.
+        let ifs_late = Interfaces::with_manual_clock();
+        ifs_late.apply_refresh(populated_dump(5, 16));
+        let late_old_table_weak = Arc::downgrade(&ifs_late.snapshot().table);
+        let late_avail_weak = Arc::downgrade(ifs_late.report_arc_stamped().0.as_ref().unwrap());
+        let (late_start, late_deadline) = ifs_late.begin_refresh(timeout_ms);
+        ifs_late.advance_clock(DUMP_TIMEOUT + Duration::from_millis(1));
+        let late_unavail_arc = ifs_late.report_arc_stamped().0.unwrap();
+        let err = ifs_late
+            .try_publish_refresh_inner(
+                prepare_refresh(populated_dump(6, 16)),
+                PublishDeadline {
+                    started_ms: late_start,
+                    deadline_ms: Some(late_deadline),
+                    timeout_ms,
+                },
+                PublishHooks {
+                    on_before_compare: || {
+                        assert!(ifs_late.state.try_write().is_ok());
+                    },
+                    on_before_sample: || {},
+                    on_after_sample_before_release: |published: bool| {
+                        assert!(!published);
+                        assert!(late_avail_weak.strong_count() >= 1);
+                        assert_eq!(late_old_table_weak.strong_count(), 1);
+                    },
+                },
+            )
+            .expect_err("overdue refresh must fail");
+        assert!(err.to_string().contains("deadline"));
+        assert_eq!(late_avail_weak.strong_count(), 0);
+        assert_eq!(late_old_table_weak.strong_count(), 1);
+        let post_late_arc = ifs_late.report_arc_stamped().0.unwrap();
+        assert!(Arc::ptr_eq(&late_unavail_arc, &post_late_arc));
+
+        // 6. `set_inventory` runs comparison/build outside `state.write()` and drops retired
+        // reports only after releasing `state.write()`.
+        let ifs_inv = Interfaces::with_manual_clock();
+        let d7 = populated_dump(7, 16);
+        let inv7 = inventory(&d7.links, &d7.addrs);
+        let d8 = populated_dump(8, 16);
+        let inv8 = inventory(&d8.links, &d8.addrs);
+        ifs_inv.set_inventory(Some(inv7));
+        let inv_avail_weak = Arc::downgrade(ifs_inv.report_arc_stamped().0.as_ref().unwrap());
+        ifs_inv.set_inventory_with_hooks(
+            Some(inv8),
+            || assert!(ifs_inv.state.try_write().is_ok()),
+            || assert!(inv_avail_weak.strong_count() >= 1),
+        );
+        assert_eq!(inv_avail_weak.strong_count(), 0);
+        let inv8_avail_weak = Arc::downgrade(ifs_inv.report_arc_stamped().0.as_ref().unwrap());
+        let builds_before_inv_none = ifs_inv.report_build_count_for_test();
+        ifs_inv.set_inventory_with_hooks(None, || {}, || assert!(inv8_avail_weak.strong_count() >= 1));
+        assert_eq!(inv8_avail_weak.strong_count(), 0);
+        assert_eq!(ifs_inv.report_build_count_for_test(), builds_before_inv_none);
+    }
+
+    #[test]
+    fn concurrent_writer_during_unlocked_report_compare_prevents_stale_publication() {
+        let timeout_ms = picket_api::duration::as_millis_u64(DUMP_TIMEOUT);
+
+        // Race 1: Refresh starts with inventory identical to stored snapshot (`same_as_observed ==
+        // true`), but a concurrent `set_inventory` changes stored inventory before `state.write()`.
+        // Publisher must detect the generation mismatch, retry unlocked, and commit its own
+        // inventory consistently with its table (never leaving a stale report paired with a new
+        // table).
+        let ifs = Interfaces::with_manual_clock();
+        ifs.apply_refresh(populated_dump(1, 16));
+        assert_eq!(ifs.generation(), 1);
+        let d2 = populated_dump(2, 16);
+        let inv2 = inventory(&d2.links, &d2.addrs);
+        let mut compare_calls = 0u32;
+        ifs.try_publish_refresh_inner(
+            prepare_refresh(populated_dump(1, 16)),
+            PublishDeadline {
+                started_ms: 0,
+                deadline_ms: Some(timeout_ms),
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {
+                    compare_calls += 1;
+                    assert!(ifs.state.try_write().is_ok());
+                    if compare_calls == 1 {
+                        ifs.set_inventory(Some(inv2.clone()));
+                        assert_eq!(ifs.generation(), 2);
+                    }
+                },
+                on_before_sample: || {},
+                on_after_sample_before_release: |published: bool| assert!(published),
+            },
+        )
+        .expect("refresh after concurrent set_inventory must retry and succeed");
+        assert_eq!(compare_calls, 2);
+        assert_eq!(ifs.generation(), 3);
+        let rep = ifs.report().unwrap();
+        assert!(rep.available);
+        assert_eq!(rep.items[0].addresses[0], "10.1.0.1/24");
+
+        // Race 2: Concurrent `mark_unavailable` lands during unlocked compare for an identical
+        // inventory; retry must detect `Unavailable`, rebuild, advance generation, and publish
+        // `available == true` (never leaving report stuck `Unavailable` while `Fresh`).
+        let ifs2 = Interfaces::with_manual_clock();
+        ifs2.apply_refresh(populated_dump(1, 16));
+        assert_eq!(ifs2.generation(), 1);
+        let mut calls2 = 0u32;
+        ifs2.try_publish_refresh_inner(
+            prepare_refresh(populated_dump(1, 16)),
+            PublishDeadline {
+                started_ms: 0,
+                deadline_ms: Some(timeout_ms),
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {
+                    calls2 += 1;
+                    if calls2 == 1 {
+                        ifs2.mark_unavailable();
+                        assert_eq!(ifs2.generation(), 2);
+                    }
+                },
+                on_before_sample: || {},
+                on_after_sample_before_release: |published: bool| assert!(published),
+            },
+        )
+        .expect("on-time refresh racing mark_unavailable must recover cleanly");
+        assert_eq!(calls2, 2);
+        assert_eq!(ifs2.generation(), 3);
+        assert!(ifs2.available());
+        assert!(ifs2.report().unwrap().available);
+
+        // Race 3: Concurrent `mark_unavailable` + clock passing `deadline_ms` during unlocked
+        // compare must refuse publication immediately without retrying or leaking overdue items.
+        let ifs3 = Interfaces::with_manual_clock();
+        ifs3.apply_refresh(populated_dump(1, 16));
+        let (started3, deadline3) = ifs3.begin_refresh(timeout_ms);
+        let mut calls3 = 0u32;
+        let err = ifs3
+            .try_publish_refresh_inner(
+                prepare_refresh(populated_dump(9, 16)),
+                PublishDeadline {
+                    started_ms: started3,
+                    deadline_ms: Some(deadline3),
+                    timeout_ms,
+                },
+                PublishHooks {
+                    on_before_compare: || {
+                        calls3 += 1;
+                        ifs3.mark_unavailable();
+                        ifs3.advance_clock(DUMP_TIMEOUT + Duration::from_millis(1));
+                    },
+                    on_before_sample: || panic!("overdue mismatch path must not enter commit"),
+                    on_after_sample_before_release: |published: bool| assert!(!published),
+                },
+            )
+            .expect_err("overdue refresh racing concurrent writer must be refused");
+        assert!(err.to_string().contains("deadline"));
+        assert_eq!(calls3, 1);
+        assert!(!ifs3.available());
+        assert!(!ifs3.is_local(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1))));
+        assert!(ifs3.is_local(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1))));
+        let rep3 = ifs3.report().unwrap();
+        assert!(!rep3.available);
+        assert_eq!(rep3.items[0].addresses[0], "10.1.0.1/24");
+
+        // Race 4: Concurrent `set_inventory` publishes the exact same new inventory while refresh
+        // was building its candidate; retry sees `same_as_observed == true`, keeps generation and
+        // `Arc<InterfaceReport>` pointer stable, and drops the unused candidate outside the lock.
+        let ifs4 = Interfaces::with_manual_clock();
+        ifs4.apply_refresh(populated_dump(1, 16));
+        let mut calls4 = 0u32;
+        let mut concurrent_arc = None;
+        ifs4.try_publish_refresh_inner(
+            prepare_refresh(populated_dump(2, 16)),
+            PublishDeadline {
+                started_ms: 0,
+                deadline_ms: Some(timeout_ms),
+                timeout_ms,
+            },
+            PublishHooks {
+                on_before_compare: || {
+                    calls4 += 1;
+                    if calls4 == 1 {
+                        ifs4.set_inventory(Some(inv2.clone()));
+                        concurrent_arc = ifs4.report_arc_stamped().0;
+                    }
+                },
+                on_before_sample: || {},
+                on_after_sample_before_release: |published: bool| assert!(published),
+            },
+        )
+        .expect("refresh converging with concurrent identical set_inventory succeeds");
+        assert_eq!(calls4, 2);
+        assert_eq!(ifs4.generation(), 2);
+        let final_arc = ifs4.report_arc_stamped().0.unwrap();
+        assert!(Arc::ptr_eq(concurrent_arc.as_ref().unwrap(), &final_arc));
+    }
+
+    #[test]
+    fn populated_inventory_report_readers_avoid_cloning_on_unchanged_heartbeats_and_clone_outside_lock() {
+        let ifs = Interfaces::with_manual_clock();
+        ifs.apply_refresh(populated_dump(1, 16));
+        assert_eq!(ifs.report_clone_count_for_test(), 0);
+
+        // `report_stamped` clones `InterfaceReport` only AFTER releasing `state.read()`.
+        let (initial, stamp) = ifs.report_stamped_with_hook(|| {
+            assert!(
+                ifs.state.try_write().is_ok(),
+                "InterfaceReport::clone() must run after releasing state.read()"
+            );
+        });
+        let initial = initial.expect("populated report");
+        assert_eq!(initial.items.len(), 16);
+        assert_eq!(stamp.available, Some(true));
+        assert_eq!(ifs.report_clone_count_for_test(), 1);
+
+        // Unchanged non-forced `report_if_changed` returns `None` without cloning either
+        // `Arc<InterfaceReport>` or `InterfaceReport`.
+        let (held_arc, _) = ifs.report_arc_stamped();
+        let held_arc = held_arc.unwrap();
+        assert_eq!(Arc::strong_count(&held_arc), 2);
+        for _ in 0..10 {
+            let res = ifs.report_if_changed_with_hook(stamp, false, || {
+                panic!("unchanged heartbeat must never clone InterfaceReport");
+            });
+            assert!(res.is_none());
+            assert!(ifs.report_arc_if_changed(stamp, false).is_none());
+        }
+        assert_eq!(ifs.report_clone_count_for_test(), 1);
+        assert_eq!(Arc::strong_count(&held_arc), 2);
+
+        // Monotonic expiry changes effective availability -> clones once, outside `state.read()`.
+        ifs.advance_clock(MAX_MAPPING_AGE + Duration::from_millis(1));
+        let (expired, exp_stamp) = ifs
+            .report_if_changed_with_hook(stamp, false, || {
+                assert!(
+                    ifs.state.try_write().is_ok(),
+                    "expiry report clone must run outside state.read()"
+                );
+            })
+            .expect("expiry must be detected by report_if_changed");
+        let expired = expired.unwrap();
+        assert!(!expired.available);
+        assert_eq!(expired.items, initial.items);
+        assert_eq!(exp_stamp.available, Some(false));
+        assert_eq!(ifs.report_clone_count_for_test(), 2);
+
+        // Subsequent unchanged polls while expired perform zero clones.
+        for _ in 0..5 {
+            assert!(
+                ifs.report_if_changed_with_hook(exp_stamp, false, || {
+                    panic!("unchanged expired heartbeat must not clone");
+                })
+                .is_none()
+            );
+        }
+        assert_eq!(ifs.report_clone_count_for_test(), 2);
+
+        // Identical-inventory recovery flips effective availability back to true without advancing
+        // generation or rebuilding `StoredReport`, and clones once outside `state.read()`.
+        let builds_before = ifs.report_build_count_for_test();
+        ifs.apply_refresh(populated_dump(1, 16));
+        assert_eq!(ifs.report_build_count_for_test(), builds_before);
+        let (recovered, rec_stamp) = ifs
+            .report_if_changed_with_hook(exp_stamp, false, || {
+                assert!(ifs.state.try_write().is_ok());
+            })
+            .expect("identical-inventory recovery must be detected");
+        assert!(recovered.unwrap().available);
+        assert_eq!(rec_stamp, stamp);
+        assert_eq!(ifs.report_clone_count_for_test(), 3);
+
+        // Forced resend clones once outside `state.read()`.
+        let (forced, forced_stamp) = ifs
+            .report_if_changed_with_hook(rec_stamp, true, || {
+                assert!(ifs.state.try_write().is_ok());
+            })
+            .expect("forced resend must return report");
+        assert_eq!(forced_stamp, rec_stamp);
+        assert_eq!(forced.unwrap().items.len(), 16);
+        assert_eq!(ifs.report_clone_count_for_test(), 4);
     }
 }
