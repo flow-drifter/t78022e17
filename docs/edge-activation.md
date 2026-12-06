@@ -42,6 +42,32 @@ Check the reported reason for missing files or a memory shortfall. The failed ta
 or a newer target may run from the remaining parts. Core clears the warning on that boot's
 `activation_completed` or `activation_reverted`, or on a hello from a new boot.
 
+## What the budget counts
+
+`bundle_budget_mib` bounds the memory the planner accounts for: the bundles and the verdict sets'
+separator directories, worked out from their heads. It doesn't cap the process's RSS. A step that
+joins a batch leaves `BATCH_RESERVE`, 2% of the budget, beside the batch's planned peak; a batch's
+first step leaves none. Set the budget below the device's memory limit with room for the following:
+
+- **An activation's transient heap.** In #88's in-process runs (single-bundle updates, no DNS
+  traffic, each set against the standalone planner's plan of it with default inputs rather than the
+  runtime's), live heap rose from the activation's start up to about 1 MiB further than the plan's
+  peak rose above that start (the highest sampled), at every budget tried from 24 to 384 MiB. The
+  sampler polls every 500 µs and can miss brief spikes, so that is an observed maximum, not a bound.
+  A batch's first step has no reserve, so an activation that plans close to the budget can run
+  briefly over it by that much or more, whatever the budget.
+- **Allocator retention.** glibc keeps freed heap in its arenas, so RSS sits above the accounted
+  memory: its growth over an activation exceeded the plan's by up to 1.4 MiB in #88's idle runs with
+  glibc's default malloc settings (1.7 MiB with lower trim and mmap thresholds). A long run under
+  query load may hold more. The edge unit caps glibc at four arenas (`MALLOC_ARENA_MAX=4`); decision
+  record 0230 records the allocator choices.
+- **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM
+  tiers, the verdict sets' overlays and the runtime are outside the budget. The bundles' own
+  overlays count in it, and are also held to `overlay_budget_mib` with the verdict sets' overlays.
+
+The edge unit's `MemoryMax` is 768 MiB (with `MemoryHigh` at 640 MiB on UniFi), against the default
+384 MiB budget. If the kernel kills the edge anyway, the next section applies.
+
 ## When the edge is killed mid-attempt
 
 If the kernel kills the edge during an attempt, for example for lack of memory, the restart

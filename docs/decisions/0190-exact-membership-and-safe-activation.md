@@ -143,6 +143,6 @@ activation deltas including blob fetch, verification, storage and shard rebindin
 #29 stays open for physical writes with the journal and fixed partitions, and for batch counts,
 per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
 reverted from a warm one). The `status.activations` counters the campaign's boots never fired are
-covered by tests instead ([§7 item 7](../../tools/plan153/section7.md)). Whether `BATCH_RESERVE`
-covers what it should is #88 (the RSS it was measured against also grew with the query traffic). #68
-has landed.
+covered by tests instead ([§7 item 7](../../tools/plan153/section7.md)). #88 settled what the budget
+counts: accounted memory, not RSS (`BATCH_RESERVE` was never meant to cover allocator retention;
+`docs/edge-activation.md`). #68 has landed.
