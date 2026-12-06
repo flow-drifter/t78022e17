@@ -104,14 +104,14 @@ impl Runtime {
 pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     let rt = &state.edges;
     // Every commit refreshes the key registry on the writer, first thing after the commit and
-    // before its generation is out: a replaced or deleted key is refused from then on (api.md §1
-    // Key change), so its hellos can't register on a registry that hasn't caught up, nor spend
-    // the edge's tokens there (README §2, Bounded; #102). Only a hello registering in the instant
-    // between the commit and the refresh, racing the commit itself, can still take a token; the
-    // database check before its welcome refuses it. A refresh that fails marks the registry stale, so the
-    // edge port asks the database, which the commit has reached, until a refresh succeeds; the
-    // watch below reads it again, with its retries. Installed before the first load, which runs
-    // on the writer too, so no commit falls between the two.
+    // before its generation is out: a replaced or deleted key is refused from then on (api.md
+    // §1 Key change), so its hellos can't register on a registry that hasn't caught up, nor
+    // spend the edge's tokens there (README §2, Bounded; #102). Only a hello registering in the
+    // instant between the commit and the refresh, racing the commit itself, can still take a
+    // token; the database check before its welcome refuses it. A refresh that fails marks the
+    // registry stale, so the edge port asks the database, which the commit has reached, until a
+    // refresh succeeds; the retry below reads it again. Installed before the first load, which
+    // runs on the writer too, so no commit falls between the two.
     let hub = rt.hub.clone();
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
@@ -148,11 +148,10 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     rt.publisher.render(state, None).await?;
     rt.config_seen.mark(start_generation);
     tokio::spawn(rt.publisher.clone().run(state.clone()));
-    // Every configuration commit: re-render, after reading the registry again if the commit's
-    // own refresh, above, failed. That read is retried until it succeeds (api.md §1 Key change:
-    // the old key must not keep working until the next commit). It runs on the writer, so it
-    // reads what the last commit left and can't overwrite a newer commit's registry with an
-    // older read.
+    // Every configuration commit: re-render and mark it seen, whatever the registry. A registry
+    // a commit's refresh left stale (api.md §1 Key change: the old key must not keep working
+    // until the next commit) is read again by the retry below, never by holding this up: a row
+    // that stays unreadable would otherwise stop every later commit from reaching the edges.
     let st = state.clone();
     tokio::spawn(async move {
         loop {
@@ -161,28 +160,38 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
                 r = rx.changed() => if r.is_err() { return },
             }
             let generation = *rx.borrow_and_update();
-            let mut wait = REFRESH_RETRY_MIN;
-            while st.edges.hub.registry_stale() {
-                let hub = st.edges.hub.clone();
-                match st
-                    .db
-                    .write(move |c| Ok::<_, anyhow::Error>(hub.refresh_registry(c)?))
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), retry_in = ?wait, "cannot refresh the edge key registry");
-                        tokio::select! {
-                            _ = st.shutdown.cancelled() => return,
-                            _ = tokio::time::sleep(wait) => {}
-                        }
-                        wait = (wait * 2).min(REFRESH_RETRY_MAX);
-                    }
-                }
-            }
             st.metrics.counters.retain_edges(&st.edges.hub.edge_ids());
             st.edges.publisher.trigger(None);
             st.edges.config_seen.mark(generation);
+        }
+    });
+    // A stale registry is read again, with backoff, until a read succeeds. On the writer, so it
+    // reads what the last commit left and can't overwrite a newer commit's registry with an
+    // older read; while it's stale, admissions ask the database.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut wait = REFRESH_RETRY_MIN;
+        loop {
+            tokio::select! {
+                _ = st.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            if !st.edges.hub.registry_stale() {
+                wait = REFRESH_RETRY_MIN;
+                continue;
+            }
+            let hub = st.edges.hub.clone();
+            match st
+                .db
+                .write(move |c| Ok::<_, anyhow::Error>(hub.refresh_registry(c)?))
+                .await
+            {
+                Ok(()) => wait = REFRESH_RETRY_MIN,
+                Err(e) => {
+                    wait = (wait * 2).min(REFRESH_RETRY_MAX);
+                    tracing::warn!(error = %format!("{e:#}"), retry_in = ?wait, "cannot refresh the edge key registry");
+                }
+            }
         }
     });
     status::spawn_watcher(state.clone());
