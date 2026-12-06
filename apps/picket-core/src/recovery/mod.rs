@@ -617,8 +617,9 @@ pub struct Runtime {
     /// What `at_start` found (the validation to resume).
     pub(crate) at_start: AtStart,
     /// The install this start runs is confirmed (or there was none): until then a change from
-    /// the UI is refused, since a rollback would undo it.
-    confirmed: AtomicBool,
+    /// the UI or an edge's request is refused, and nothing is taken from an SQS queue, since a
+    /// rollback would undo it.
+    confirmed: tokio::sync::watch::Sender<bool>,
 }
 
 /// The most free space a backup or an upload leaves on the data disk besides what it writes
@@ -664,25 +665,33 @@ impl Runtime {
             stream_idle_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(
                 STREAM_IDLE,
             )),
-            confirmed: AtomicBool::new(at_start.unconfirmed.is_none()),
+            confirmed: tokio::sync::watch::Sender::new(at_start.unconfirmed.is_none()),
             at_start,
         }
     }
 
     /// Whether the UI's changes are taken: not while the install this start runs is unconfirmed.
     pub fn confirmed(&self) -> bool {
-        self.confirmed.load(Ordering::SeqCst)
+        *self.confirmed.borrow()
+    }
+
+    /// Returns once the install this start runs is confirmed (at once when there was none).
+    pub async fn wait_confirmed(&self) {
+        let mut rx = self.confirmed.subscribe();
+        // The sender lives as long as `self`, so the wait ends only once it is confirmed.
+        #[expect(clippy::let_underscore_must_use, reason = "the sender outlives this borrow")]
+        let _ = rx.wait_for(|c| *c).await;
     }
 
     /// The install is confirmed ([`confirm_start`]).
     pub(crate) fn set_confirmed(&self) {
-        self.confirmed.store(true, Ordering::SeqCst);
+        self.confirmed.send_replace(true);
     }
 
     /// Tests: a start whose install isn't confirmed yet (`false`), or confirmed.
     #[doc(hidden)]
     pub fn set_confirmed_for_tests(&self, confirmed: bool) {
-        self.confirmed.store(confirmed, Ordering::SeqCst);
+        self.confirmed.send_replace(confirmed);
     }
 
     pub fn begin_backup(&self) -> Option<Slot> {
@@ -1159,6 +1168,31 @@ mod tests {
         assert_eq!(file(&link, "feeds/x"), "old");
         assert_eq!(file(&failed_dir(&link, &id), "feeds/x"), "new");
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    /// What waits for the confirmation (an SQS poller) waits while a recovered instance's first
+    /// start is unconfirmed, and goes on once it is; a start with no install goes on at once.
+    #[tokio::test]
+    async fn waiting_for_the_confirmation_ends_once_the_install_is_confirmed() {
+        let quick = std::time::Duration::from_millis(50);
+        let none = Runtime::new("d-1".into(), AtStart::default());
+        tokio::time::timeout(quick, none.wait_confirmed()).await.unwrap();
+        let installed = Runtime::new(
+            "d-1".into(),
+            AtStart {
+                unconfirmed: Some("r-1".into()),
+                ..AtStart::default()
+            },
+        );
+        assert!(
+            tokio::time::timeout(quick, installed.wait_confirmed())
+                .await
+                .is_err()
+        );
+        let wait = installed.wait_confirmed();
+        installed.set_confirmed();
+        tokio::time::timeout(quick, wait).await.unwrap();
+        assert!(installed.confirmed());
     }
 
     /// Refused uploads after a recovery never shorten its parked instance's window.

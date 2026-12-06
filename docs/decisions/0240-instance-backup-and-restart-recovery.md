@@ -128,8 +128,9 @@ core stopped during a LAN CA rotation, which its next start finishes).
    `core.db` keeps the old log from ever being applied to the new database. The marker stays in
    place, rewritten, so every start finds one.
 5. **Confirm or roll back.** The first start that reaches its ports marks the recovery
-   `completed`. Until then a change from the UI is refused (`503 starting`), so a rollback never
-   undoes one that was acknowledged. A start that fails before it exits 1, never 78, so the supervisor starts core
+   `completed`. Until then a change from the UI or an edge's request is refused (`503 starting`)
+   and feed triggers take nothing from their SQS queues, so a rollback never undoes one that was
+   acknowledged. A start that fails before it exits 1, never 78, so the supervisor starts core
    again. A start that finds an install it didn't confirm (a failure, or a stop first) swaps the
    parked instance back, keeping the failed one in `recovery/failed/<op>`, and marks the recovery
    `failed` with the reason. It rolls back once, so a candidate that can't start never makes core
