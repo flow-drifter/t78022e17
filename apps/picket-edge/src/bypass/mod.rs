@@ -1738,7 +1738,9 @@ impl Bypass {
 
     /// The re-checks that follow events (edge.md §12): a device's allows when it gains an
     /// address; a full catch-up when neighbour events were missed (the channel overflowed) and
-    /// when the clock syncs after a re-check was skipped.
+    /// when the clock syncs after a re-check was skipped. Also the firewall's replay of the
+    /// stored allows when it asks for one ([`FwClient::request_replay`]), in turn with the
+    /// allow changes.
     pub async fn run_rechecks(self: Arc<Self>, edge: Arc<Edge>) -> anyhow::Result<()> {
         use tokio::sync::broadcast::error::RecvError;
         let mut rx = edge.neighbours.subscribe();
@@ -1778,6 +1780,14 @@ impl Bypass {
                     clock_open
                         && *clock.borrow_and_update()
                         && self.skipped.swap(false, Ordering::SeqCst)
+                }
+                () = edge.fw.wait_replay() => {
+                    // The stored allows' replay, in turn with the allow changes (#134): never
+                    // between a change's grants, its write and their undo, so it meets only
+                    // committed state, and what a change precedes or follows it with is settled.
+                    let _g = self.ops.lock().await;
+                    edge.fw.replay();
+                    false
                 }
             };
         }

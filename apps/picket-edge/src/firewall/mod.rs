@@ -804,6 +804,13 @@ pub struct FwClient {
     /// The fast queue refused ops since a reconcile was last asked for on their account.
     dropped: AtomicBool,
     seed_done: Notify,
+    /// A replay of the stored allows is due ([`Self::request_replay`]), and its wake-up.
+    replay_due: AtomicBool,
+    replay_ready: Notify,
+    /// Replays of the stored allows done ([`Self::replay_allows`]): a test's checkpoint.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub replays_done: AtomicU64,
     reconcile_now: Notify,
     /// Reconciles asked for ([`Self::reconcile_soon`], the periodic one too), and the count as
     /// it stood when the last finished pass began. Equal: every pass asked for has run, and
@@ -934,6 +941,10 @@ impl FwClient {
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
             seed_done: Notify::new(),
+            replay_due: AtomicBool::new(false),
+            replay_ready: Notify::new(),
+            #[cfg(feature = "testkit")]
+            replays_done: AtomicU64::new(0),
             reconcile_now: Notify::new(),
             reconcile_asked: AtomicU64::new(0),
             reconcile_served: AtomicU64::new(0),
@@ -2468,7 +2479,13 @@ impl FwClient {
                 // access. Its saved expiry is usable only by the address's current owner.
                 let restore = old.filter(|e| current_owner.is_none_or(|o| e.allow_owner == Some(o)));
                 let allow = restore.map_or(0, |e| e.allow_exp);
-                let exp = cur.dns_exp.max(allow);
+                // Nor does the DNS permission a device the address has left holds on the key stay:
+                // a confirmed new owner's, an unowned one, or one under a dispute does.
+                let (dns_exp, dns_owner) = match (current_owner, cur.dns_owner) {
+                    (Some(o), Some(d)) if d != o => (0, None),
+                    _ => (cur.dns_exp, cur.dns_owner),
+                };
+                let exp = dns_exp.max(allow);
                 if exp < cur.exp() {
                     self.undercut(k);
                 }
@@ -2478,8 +2495,8 @@ impl FwClient {
                 } else {
                     sh.set_exps(
                         k,
-                        cur.dns_exp,
-                        cur.dns_owner,
+                        dns_exp,
+                        dns_owner,
                         allow,
                         restore.and_then(|e| e.allow_owner),
                         now,
@@ -2623,6 +2640,32 @@ impl FwClient {
         }
     }
 
+    /// Asks for a replay of the stored allows ([`Self::replay_allows`]), which the bypass's task
+    /// runs in turn with the allow changes ([`Self::wait_replay`]): never between a change's
+    /// grants, its write and their undo, so a replay meets only committed state, and a change it
+    /// precedes or follows settles its own keys (#134).
+    pub fn request_replay(&self) {
+        self.replay_due.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.replay_ready.notify_one();
+    }
+
+    /// Waits until a replay of the stored allows is asked for ([`Self::request_replay`]); the
+    /// caller then runs [`Self::replay`] in turn with the allow changes.
+    pub async fn wait_replay(&self) {
+        loop {
+            if self.replay_due.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            self.replay_ready.notified().await;
+        }
+    }
+
+    /// The replay a [`Self::request_replay`] asked for: [`Self::replay_allows`], then a reconcile.
+    pub fn replay(&self) {
+        self.replay_allows();
+        self.reconcile_soon();
+    }
+
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
     /// each key the kernel lacks or holds for less (edge-firewall.md §3 "Seeding").
     pub fn replay_allows(&self) {
@@ -2681,6 +2724,9 @@ impl FwClient {
             }
         }
         out.finish();
+        #[cfg(feature = "testkit")]
+        self.replays_done
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Runs what a test put before [`Self::replay_allows`] takes the shadow map.
@@ -3355,12 +3401,15 @@ impl FwClient {
             self.seed(c).await?;
             self.seeded.store(true, Relaxed);
             self.seed_done.notify_waiters();
+            // The stored allows' replay, once the clock is synchronised, is asked for rather than
+            // run here: it runs in turn with the allow changes ([`Self::wait_replay`]), and
+            // reconciles again once done ([`Self::replay`]).
             let me = Arc::clone(self);
             tokio::spawn(async move {
                 while !me.clock.synced() {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                me.replay_allows();
+                me.request_replay();
                 me.reconcile_soon();
             });
             self.reconcile_soon();
@@ -6973,6 +7022,42 @@ mod tests {
         c.retime_allow(dev, &[kb], 1800);
         c.replay_allows();
         assert!(left(&kb).is_some_and(|s| s >= 1790), "{:?}", left(&kb));
+    }
+
+    /// A failed grant's undo on a key whose address another device holds now, as the table
+    /// confirms, takes off the DNS permission the device the address left holds there, with its
+    /// allow (#134): neither goes back to it.
+    #[tokio::test]
+    async fn a_failed_grants_undo_drops_a_departed_devices_dns_permission() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let x = k.src.unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        assert_eq!(ensure_mac(&c, x, a, k.dst, 600).await.refusal, None);
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert_eq!(c.shadow().get(&k).unwrap().dns_owner, Some(owner_of_mac(&a)));
+        // a's grant on the key is refused; while the helper holds its ack, the address moves to
+        // b (the table shows it; the watch's event for it hasn't been handled).
+        let before = ops_on(&f, &k).len();
+        f.st().fail_src.push(x);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (a_text, xs) = (crate::neighbours::format_mac(&a), [x]);
+        let (r, ()) = tokio::join!(c.grant_allow(&a_text, &xs, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || ops_on(&f, &k).len() > before).await);
+            c.neighbours.replace(&[(x, b)]);
+            pause.notify_one();
+        });
+        assert!(r.is_err());
+        let e = c.shadow().get(&k).copied();
+        assert!(
+            e.is_none_or(|e| e.dns_owner != Some(owner_of_mac(&a)) && e.allow_owner.is_none()),
+            "a's permission stayed: {e:?}"
+        );
+        assert!(c.live_exp(&k).is_none());
     }
 
     /// A dual-stack device asking over IPv4 whether an IPv6 address is blocked is answered from

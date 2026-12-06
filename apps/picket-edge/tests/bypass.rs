@@ -2308,6 +2308,117 @@ async fn a_recheck_gives_a_shared_absent_key_the_latest_end() {
     e.r.shutdown().await;
 }
 
+/// The firewall's replay of the stored allows runs in turn with the allow changes (#134): asked
+/// for while a change's grant awaits its ack, it waits for the change to end, so it meets only
+/// committed state. A stored allow with no entry yet, whose extension's grant fails and is
+/// undone, ends up with its committed entry; a stored allow of another device for the same key
+/// (its address's owner unknown) doesn't take the key from a grant made meanwhile, which keeps
+/// its own end and stays its device's to revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stored_allows_replay_waits_for_a_change_in_progress() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let d = dirs();
+    std::fs::create_dir_all(&d.run).unwrap();
+    // The helper refuses every entry for 9.9.9.9; acks are held on demand.
+    let refuse = refuse_gate(
+        h.path.clone(),
+        d.run.join("refuse.sock"),
+        vec!["9.9.9.9".parse().unwrap()],
+    );
+    let gate = ack_gate(refuse, d.run.join("gate.sock"));
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(gate.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let timeout_of = |target: &str| {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let replays = || edge.fw.replays_done.load(Ordering::SeqCst);
+    // Startup's own replay (the firewall asks for it once seeded with the clock synchronised).
+    assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
+    // A change whose first grant's ack is held while a replay is asked for: the replay waits
+    // for the change. The ack is let go while the change waits for it, or (`expire`) only once
+    // the change has ended, its grant having failed for want of it.
+    let with_replay_asked = |body: Value, expire: bool| {
+        let (edge, gate) = (Arc::clone(&edge), &gate);
+        let e = &e;
+        async move {
+            let before = replays();
+            gate.held.store(0, Ordering::SeqCst);
+            gate.hold.send_replace(true);
+            let req = e.ext("PATCH", Some(body));
+            let ask = async {
+                assert!(wait_until(T, || gate.held.load(Ordering::SeqCst) > 0).await);
+                edge.fw.request_replay();
+                assert!(
+                    !wait_until(Duration::from_millis(500), || replays() > before).await,
+                    "a replay ran inside the change"
+                );
+                if !expire {
+                    gate.hold.send_replace(false);
+                }
+            };
+            let (r, ()) = tokio::join!(req, ask);
+            gate.hold.send_replace(false);
+            assert!(wait_until(T, || replays() > before).await, "the replay never ran");
+            r
+        }
+    };
+    // A stored allow with no entry yet, whose extension fails (its grant's ack never comes in
+    // time, and the grant is undone): the committed allow's entry.
+    let a = stored_ip_allow("a-000000000041", "203.0.113.41", 600);
+    edge.allows.upsert(a.clone()).unwrap();
+    assert!(timeout_of("203.0.113.41").is_none());
+    let (st, v) = with_replay_asked(
+        json!([{"allow_id": a.allow_id, "expires_at": now() + 1800}]),
+        true,
+    )
+    .await;
+    assert_eq!(st, 503, "{v}");
+    assert!(
+        wait_until(T, || timeout_of("203.0.113.41")
+            .is_some_and(|t| (540..=600).contains(&t)))
+        .await,
+        "{:?}",
+        timeout_of("203.0.113.41")
+    );
+    // Another device's stored allow for the key a grant is made on meanwhile: the grant's end.
+    let mut y = stored_ip_allow("a-000000000042", "203.0.113.42", 600);
+    y.device = "02:00:00:00:00:0b".into();
+    edge.allows.upsert(y).unwrap();
+    let (st, v) = with_replay_asked(json!([{"ip": "203.0.113.42", "expires_at": now() + 1200}]), false).await;
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        wait_until(T, || timeout_of("203.0.113.42")
+            .is_some_and(|t| (1140..=1200).contains(&t)))
+        .await,
+        "{:?}",
+        timeout_of("203.0.113.42")
+    );
+    // The key is still this device's grant: revoking it takes the entry off.
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"ip": "203.0.113.42", "expires_at": now() - 1}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(
+        wait_until(T, || timeout_of("203.0.113.42").is_none()).await,
+        "the grant was taken from its device: {:?}",
+        timeout_of("203.0.113.42")
+    );
+    e.r.shutdown().await;
+}
+
 /// Each grant's lifetime is reckoned when it is made (#134): a later grant of a batch, made
 /// after an earlier one's ack waited while the clock moved on (a fake clock here), gets what is
 /// left of its allow then, not what was left when the request came. One whose end came
