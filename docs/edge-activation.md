@@ -50,7 +50,8 @@ joins a batch leaves `BATCH_RESERVE`, 2% of the budget, beside the batch's plann
 first step leaves none. Set the budget below the device's memory limit with room for the following:
 
 - **An activation's transient heap.** In #88's in-process runs (single-bundle updates, no DNS
-  traffic), live heap rose from the activation's start up to about 1 MiB further than the plan's
+  traffic, each set against the standalone planner's plan of it with default inputs rather than the
+  runtime's), live heap rose from the activation's start up to about 1 MiB further than the plan's
   peak rose above that start (the highest sampled), at every budget tried from 24 to 384 MiB. The
   sampler polls every 500 µs and can miss brief spikes, so that is an observed maximum, not a bound.
   A batch's first step has no reserve, so an activation that plans close to the budget can run
