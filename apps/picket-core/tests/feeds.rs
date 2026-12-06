@@ -1376,6 +1376,37 @@ async fn manual_feed_saves_appends_and_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "wl", "name": "WL", "provider": "manual", "format": "misp-warninglist"}),
+    )
+    .await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO feed_runs (feed_id, status, version) VALUES ('wl', 'accepted', CAST(x'80' AS TEXT))",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let append = ui(&c, Method::POST, "/feeds/wl/file/lines")
+        .json(&json!({"lines": ["entry.example"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(append.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let file = json!({"name": "Test", "type": "hostname", "list": ["entry.example"], "version": 1, "description": "test", "matching_attributes": ["hostname"]}).to_string();
+    assert_eq!(put_file(&c, "wl", &file, None).await.status(), StatusCode::OK);
+    assert_eq!(get_json(&c, "/feeds/wl/file").await["content"], file);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn misp_warninglist_and_adblock_types() {
     let c = core_with(None, None).await;
     create_feed(

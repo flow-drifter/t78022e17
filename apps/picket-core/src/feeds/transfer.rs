@@ -153,7 +153,7 @@ pub fn comment(format: FeedFormat) -> &'static str {
 /// The list `type` of the run behind the feed's applied entries (its latest applied run; never a
 /// held, rejected or expiry run), inside the transaction that accepts or publishes the import.
 pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> rusqlite::Result<Option<String>> {
-    Ok(super::store::accepted_run(c, feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
+    Ok(super::store::accepted_import_run(c, feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
 }
 
 /// What an export sends: its content type, file name and body.
@@ -1253,7 +1253,7 @@ pub async fn import(
     let mut target_type: Option<String> = None;
     let existing: Option<FeedDef> = match &target {
         Target::Existing { feed, replace, .. } => {
-            let accepted = manual::accept(state, feed).await?;
+            let accepted = manual::accept(state, feed, manual::Operation::Import).await?;
             let def = accepted.def;
             if !def.is_manual() && *replace {
                 return Err(invalid(
@@ -1733,6 +1733,20 @@ mod tests {
         )
         .unwrap();
         assert!(!reads_as(&tx, feed, &binding).unwrap());
+        tx.execute(
+            "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+            rusqlite::params![feed, r#"{"misp_type":"string","lines":"old-shape"}"#],
+        )
+        .unwrap();
+        assert!(reads_as(&tx, feed, &binding).is_err());
+        for empty in [None, Some("{}")] {
+            tx.execute(
+                "UPDATE feed_runs SET parse_json = ?2 WHERE feed_id = ?1",
+                rusqlite::params![feed, empty],
+            )
+            .unwrap();
+            assert!(reads_as(&tx, feed, &binding).unwrap());
+        }
         tx.execute(
             "UPDATE feed_runs SET version = CAST(x'80' AS TEXT) WHERE feed_id = ?1",
             [feed],

@@ -833,6 +833,11 @@ fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) 
 }
 
 pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
+    let summary: Option<String> = r.get("parse_json")?;
+    run_with_summary(r, summary.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+fn run_with_summary(r: &rusqlite::Row<'_>, parse: Option<ParseSummary>) -> rusqlite::Result<RunRow> {
     Ok(RunRow {
         id: r.get(0)?,
         feed_id: r.get(1)?,
@@ -851,9 +856,7 @@ pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         params: r
             .get::<_, Option<String>>(14)?
             .and_then(|s| serde_json::from_str(&s).ok()),
-        parse: r
-            .get::<_, Option<String>>(15)?
-            .and_then(|s| serde_json::from_str(&s).ok()),
+        parse,
         gate_kind: r.get::<_, Option<String>>(16)?.map(|g| gate_kind(&g).to_string()),
         gate: r.get(16)?,
         source_run: r.get(17)?,
@@ -1000,11 +1003,38 @@ pub fn confirm_run(c: &Connection, run: i64, at: Timestamp) -> rusqlite::Result<
 /// expiry run), and none while a purge of a deleted feed with the id waits for one of the deleted
 /// feed's.
 pub fn accepted_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    one_run(
-        c,
-        "status = 'accepted' AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?1), 0)",
-        feed,
+    accepted_run_with(c, feed, row_to_run)
+}
+
+/// Import validation needs to distinguish a missing summary from one it cannot decode.
+pub(super) fn accepted_import_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
+    accepted_run_with(c, feed, |r| {
+        let raw: Option<String> = r.get("parse_json")?;
+        let parse = raw
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(15, rusqlite::types::Type::Text, Box::new(error))
+            })?;
+        run_with_summary(r, parse)
+    })
+}
+
+fn accepted_run_with(
+    c: &Connection,
+    feed: &str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<RunRow>,
+) -> rusqlite::Result<Option<RunRow>> {
+    c.query_row(
+        &format!(
+            "SELECT {RUN_COLUMNS} FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'
+             AND id > coalesce((SELECT p.run_id FROM feed_purges p WHERE p.feed_id = ?1), 0)
+             ORDER BY id DESC LIMIT 1"
+        ),
+        [feed],
+        read,
     )
+    .optional()
 }
 
 /// [`accepted_run`] for the entries of a view whose newest run is `head`: the run whose

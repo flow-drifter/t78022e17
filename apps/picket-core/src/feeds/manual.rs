@@ -195,11 +195,20 @@ pub(crate) struct Accepted {
     pub(crate) misp_type: Option<String>,
 }
 
+pub(super) enum Operation {
+    FileWrite,
+    Import,
+}
+
 /// The feed a write is accepted for ([`Accepted`]), read by its id alone. The runtime's
 /// definitions follow a change only once it reloads, so one of them and a later read could name
 /// two feeds: one deleted and the one created again with its id. The runtime is made to know
 /// the feed too (reloaded once when it doesn't), as the write's run is started through it.
-pub(crate) async fn accept(state: &SharedState, feed: &str) -> Result<Accepted, SaveError> {
+pub(super) async fn accept(
+    state: &SharedState,
+    feed: &str,
+    operation: Operation,
+) -> Result<Accepted, SaveError> {
     if state.feeds.def_or_reload(state, feed).await.is_none() {
         return Err(SaveError::NotFound(feed.to_string()));
     }
@@ -212,7 +221,9 @@ pub(crate) async fn accept(state: &SharedState, feed: &str) -> Result<Accepted, 
                 return Ok(None);
             };
             let row = if def.is_manual() { file_row(&tx, &f)? } else { None };
-            let misp_type = if def.format == crate::config::model::FeedFormat::MispWarninglist {
+            let misp_type = if matches!(operation, Operation::Import)
+                && def.format == crate::config::model::FeedFormat::MispWarninglist
+            {
                 super::transfer::misp_type_in(&tx, &f)?
             } else {
                 None
@@ -232,7 +243,7 @@ pub(crate) async fn accept(state: &SharedState, feed: &str) -> Result<Accepted, 
 
 /// [`accept`] for a write of a manual feed's file: a provider feed's is `422`.
 pub(crate) async fn check_manual(state: &SharedState, feed: &str) -> Result<Accepted, SaveError> {
-    let accepted = accept(state, feed).await?;
+    let accepted = accept(state, feed, Operation::FileWrite).await?;
     if !accepted.def.is_manual() {
         return Err(SaveError::Invalid(format!(
             "{feed:?} is a provider feed: its file comes from its provider"
