@@ -124,8 +124,8 @@ adds 5.0–5.3 µs of CPU to a cold hit, about 21–24 µs against 16–19 µs, 
 2 µs either way (medians of round means), the filter answering all but about 0.4% of misses without
 a read. Pages a third the size are worth that, so front-coded pages stand.
 
-#29 stays open for physical writes with the journal and fixed partitions; for batch counts,
+#29 stays open for physical writes with the journal and fixed partitions, and for batch counts,
 per-batch peaks and the revert on real configs and a cold store (the campaign padded every case and
-reverted from a warm one); and for a scripted boot that fires the `status.activations` counters that
-never fired. Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
+reverted from a warm one). The `status.activations` counters the campaign's boots never fired are
+covered by tests instead (section 7, item 7). Whether `BATCH_RESERVE` covers what it should is #88 (the RSS it was measured against
 also grew with the query traffic). #67 holds the rich-rule memory and parse cost; #68 has landed.
