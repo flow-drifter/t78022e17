@@ -56,9 +56,9 @@ first step leaves none. Set the budget below the device's memory limit with room
   close to the budget can run briefly over it by that much or more, whatever the budget.
 - **Allocator retention.** glibc keeps freed heap in its arenas, so RSS sits above the accounted
   memory: up to 1.4 MiB over the plan's peak in #88's idle runs with glibc's default malloc settings
-  (1.7 MiB with lower trim and mmap thresholds), and an update window's RSS rose up to 2.2 MiB in
-  the campaign's runs under query load. A long run may hold more. The edge unit caps glibc at four
-  arenas (`MALLOC_ARENA_MAX=4`); decision record 0230 records the allocator choices.
+  (1.7 MiB with lower trim and mmap thresholds). A long run under query load may hold more. The edge
+  unit caps glibc at four arenas (`MALLOC_ARENA_MAX=4`); decision record 0230 records the allocator
+  choices.
 - **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM
   tiers, the verdict sets' overlays and the runtime are outside the budget. The bundles' own
   overlays count in it, and are also held to `overlay_budget_mib` with the verdict sets' overlays.
