@@ -104,7 +104,14 @@ pub struct ConfigStore {
     generation: Arc<watch::Sender<u64>>,
     /// Reads the shared references again after a publication failed to ([`Publisher`]).
     refs_retry: Arc<RefsRetry>,
+    /// Runs on the writer after every commit, before the generation moves on ([`Self::on_commit`]).
+    on_commit: Arc<std::sync::OnceLock<CommitHook>>,
 }
+
+/// State another part of core keeps from core.db and must never let lag a commit: it reads it
+/// again on the writer, from the connection that just committed, before anything sees the new
+/// generation ([`ConfigStore::on_commit`]).
+pub type CommitHook = Arc<dyn Fn(&rusqlite::Connection) + Send + Sync>;
 
 /// Reading the shared references again, in the background, after a commit's publication failed
 /// to read them: until a read succeeds, core's resolver and the cross-check stay stopped and the
@@ -230,7 +237,17 @@ impl ConfigStore {
                 running: Default::default(),
                 settings,
             }),
+            on_commit: Default::default(),
         }
+    }
+
+    /// Installs the hook every later commit runs on the writer, right after it commits and before
+    /// the generation moves on, as the settings and the shared references are. One per store; a
+    /// second install is ignored (false). The edge runtime refreshes its key registry here, so a
+    /// replaced or deleted key stops working with the commit that replaced it (api.md §1 Key
+    /// change), not when a task woken by the generation gets round to it (#102).
+    pub fn on_commit(&self, hook: CommitHook) -> bool {
+        self.on_commit.set(hook).is_ok()
     }
 
     /// Reads the shared references from core.db (at start; commits publish them afterwards).
@@ -287,6 +304,7 @@ impl ConfigStore {
             generation: self.generation.clone(),
             db: self.db.clone(),
             retry: self.refs_retry.clone(),
+            on_commit: self.on_commit.clone(),
         }
     }
 
@@ -652,6 +670,7 @@ struct Publisher {
     generation: Arc<watch::Sender<u64>>,
     db: Db,
     retry: Arc<RefsRetry>,
+    on_commit: Arc<std::sync::OnceLock<CommitHook>>,
 }
 
 impl Publisher {
@@ -696,6 +715,9 @@ impl Publisher {
                 self.retry
                     .start(self.db.clone(), self.refs.clone(), self.generation.clone());
             }
+        }
+        if let Some(hook) = self.on_commit.get() {
+            hook(c);
         }
         self.generation.send_modify(|g| *g = g.wrapping_add(1));
     }
