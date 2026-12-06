@@ -236,12 +236,48 @@ fn only_a_save_that_asks_clears_cached_verdicts() {
         "config": {"url": "https://x/{domain}", "verdict": {"pointer": "/risk", "block_if": ">= 7"}}});
     let created = ok(&mut c, EntityKind::LookupProvider, Op::Create(body.clone()));
     assert_eq!(created.set_off, []);
-    let kept = ok(
-        &mut c,
-        EntityKind::LookupProvider,
-        Op::Update("lp".into(), body.clone()),
-    );
-    assert_eq!(kept.set_off, []);
+    let cache_generation = |c: &Connection| {
+        crate::lookups::store::current_generation(c, "lp")
+            .unwrap()
+            .unwrap()
+    };
+    let original_generation = cache_generation(&c);
+    c.execute(
+        "INSERT INTO lookup_verdicts(provider_id, name, verdict, obtained_at, generation, source)
+         VALUES ('lp', 'example.test', 'block', '2020-01-01T00:00:00Z', ?1, 'core')",
+        [&original_generation],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO lookup_blocks(provider_id, name, obtained_at, generation, source)
+         VALUES ('lp', 'example.test', '2020-01-01T00:00:00Z', ?1, 'core')",
+        [&original_generation],
+    )
+    .unwrap();
+    let row_counts = |c: &Connection| -> (i64, i64) {
+        c.query_row(
+            "SELECT (SELECT count(*) FROM lookup_verdicts WHERE provider_id = 'lp'),
+                    (SELECT count(*) FROM lookup_blocks WHERE provider_id = 'lp')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    for clear_cached_verdicts in [None, Some(false)] {
+        let kept = run(
+            &mut c,
+            EntityKind::LookupProvider,
+            Op::Update("lp".into(), body.clone()),
+            SaveOpts {
+                clear_cached_verdicts,
+                ..SaveOpts::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.set_off, []);
+        assert_eq!(row_counts(&c), (1, 1));
+        assert_eq!(cache_generation(&c), original_generation);
+    }
     let cleared = run(
         &mut c,
         EntityKind::LookupProvider,
@@ -253,6 +289,8 @@ fn only_a_save_that_asks_clears_cached_verdicts() {
     )
     .unwrap();
     assert_eq!(cleared.set_off, [SetOff::VerdictsCleared("lp".into())]);
+    assert_eq!(row_counts(&c), (0, 0));
+    assert_ne!(cache_generation(&c), original_generation);
 }
 
 fn assert_created_feed_effects(c: &Connection, out: &Outcome, feed: &str) {
@@ -320,6 +358,9 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     }
     let feeds = created.feeds_added;
     assert!(!feeds.is_empty());
+    let source_generation =
+        |c: &Connection, feed: &str| crate::feeds::store::source_gen(c, feed).unwrap().unwrap();
+    let generations: Vec<_> = feeds.iter().map(|f| (f, source_generation(&c, f))).collect();
 
     // A rename changes no route.
     let renamed = ok(
@@ -331,6 +372,9 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
         ),
     );
     assert_eq!(renamed.set_off, []);
+    for (feed, generation) in &generations {
+        assert_eq!(source_generation(&c, feed), *generation, "{feed}");
+    }
     let moved = ok(
         &mut c,
         EntityKind::Proxy,
@@ -343,6 +387,9 @@ fn a_proxy_s_new_route_reaches_the_providers_that_use_it() {
     ];
     expected.extend(feeds.iter().map(|f| SetOff::FeedSource(f.clone())));
     assert_eq!(moved.set_off, expected);
+    for (feed, generation) in generations {
+        assert!(source_generation(&c, feed) > generation, "{feed}");
+    }
     let route: i64 = c
         .query_row(
             "SELECT proxy_gen FROM feed_provider_state WHERE provider_id = 'lists'",
