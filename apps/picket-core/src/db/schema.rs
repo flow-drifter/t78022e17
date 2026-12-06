@@ -9,9 +9,10 @@
 //! its own schema version (decision record 0240); nothing carries a configuration across versions.
 //! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
 //! too. It is built whole under another name and renamed into place ([`publish_metrics`]), so a
-//! start that stops part way never leaves a `metrics.db` without its schema; one that holds no
-//! schema at all (no table, index or version: an older start stopped between creating the file
-//! and its schema) is demonstrably empty and is replaced the same way rather than refused.
+//! start that stops part way never leaves a `metrics.db` without its schema. One that is
+//! demonstrably empty ([`demonstrably_empty`]: what an older start left when it stopped between
+//! creating the file and its schema, and nothing else) is replaced the same way rather than
+//! refused; any other file is refused and left as it is.
 //!
 //! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
 //! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
@@ -134,10 +135,16 @@ pub fn create_fresh(opts: &DbOptions, s: &Schema) -> Result<()> {
     create(&mut conn, s)
 }
 
-/// Refuses a file whose schema version isn't `s.version` (exit 78). Never changes its schema.
+/// Refuses a file whose schema version isn't `s.version` (exit 78). Never changes its schema,
+/// and reads it with no pragma that writes (core's own are set when it opens the file), so a
+/// file it refuses is left as it was.
 pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
-    let found = open_connection(opts, 2048)
-        .and_then(|c| user_version(&c))
+    let found = Connection::open(&opts.path)
+        .map_err(anyhow::Error::from)
+        .and_then(|c| {
+            c.busy_timeout(opts.busy_timeout)?;
+            user_version(&c)
+        })
         .map_err(|e| ExitError::config(format!("cannot read {}: {e:#}", opts.path.display())))?;
     if found != s.version {
         return Err(ExitError::config(format!(
@@ -165,7 +172,7 @@ pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
     let replace = if !exists {
         tracing::warn!(path = %metrics.path.display(), "metrics.db is missing; creating it empty");
         true
-    } else if holds_no_schema(&metrics.path).map_err(|e| cannot("read", e))? {
+    } else if demonstrably_empty(&metrics.path).map_err(|e| cannot("read", e))? {
         tracing::warn!(path = %metrics.path.display(), "metrics.db holds no schema; creating it again");
         true
     } else {
@@ -177,13 +184,66 @@ pub fn check_databases(data_dir: &Path) -> Result<(), ExitError> {
     check(&metrics, &METRICS)
 }
 
-/// Whether the database file at `path` holds no schema ([`is_empty`]), read through SQLite so
-/// a journal or WAL it left is applied first. The connection is closed on return.
-fn holds_no_schema(path: &Path) -> Result<bool> {
-    let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-    let empty = is_empty(&conn)?;
+/// The first bytes of every SQLite database file.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// SQLite's smallest page: a database file it wrote holds at least one.
+const MIN_PAGE: u64 = 512;
+
+/// Whether the database file at `path` is demonstrably empty: what a creation interrupted
+/// before its schema leaves, and nothing else. That is a regular file of zero length with no
+/// journal or WAL beside it, or a file whose bytes start with SQLite's header and hold at least
+/// a page, which, once SQLite has applied the journal or WAL it left (it does so as it opens
+/// the file), passes `integrity_check`, holds one page and no free page, no table, index or
+/// view, and schema version 0. Anything else (garbage of any length, a database with a page
+/// beyond the first, one whose catalog reads empty but fails the integrity check) is not, and
+/// is refused and left alone. Opening the file never writes to it unless it holds a journal
+/// or WAL to apply; the connection is closed on return.
+fn demonstrably_empty(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mut beside = 0u64;
+    for p in side_files(path) {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) => beside = beside.saturating_add(m.len().max(1)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("stat {}", p.display())),
+        }
+    }
+    if meta.len() == 0 && beside == 0 {
+        return Ok(true);
+    }
+    if meta.len() > 0 {
+        if meta.len() < MIN_PAGE {
+            return Ok(false);
+        }
+        let mut head = [0u8; 16];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .with_context(|| format!("read {}", path.display()))?;
+        if &head != SQLITE_HEADER {
+            return Ok(false);
+        }
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {}", path.display()))?;
+    let inspect = || -> Result<bool> {
+        let mut st = conn.prepare("PRAGMA integrity_check")?;
+        let report: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        drop(st);
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        Ok(report == ["ok"] && pages <= 1 && free == 0 && is_empty(&conn)?)
+    };
+    let empty = inspect();
     conn.close().map_err(|(_, e)| e)?;
-    Ok(empty)
+    empty
 }
 
 /// The files SQLite keeps beside the database `path`.
@@ -208,7 +268,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
 /// WAL checkpointed into it and closed, fsynced), then renames it over `opts.path` and fsyncs
 /// the directory. A start that stops before the rename leaves the old file (missing, or holding
 /// no schema), so the next start builds it again; the build file it left is removed first. The
-/// old file holds nothing ([`holds_no_schema`]), so its side files go before the rename: SQLite
+/// old file holds nothing ([`demonstrably_empty`]), so its side files go before the rename: SQLite
 /// must not apply an old WAL to the new file.
 fn publish_metrics(opts: &DbOptions) -> Result<()> {
     let dir = opts.path.parent().context("metrics.db has no directory")?;
@@ -2186,6 +2246,67 @@ mod tests {
         assert_eq!(e.code, 78);
         let c = Connection::open(&metrics.path).unwrap();
         assert!(c.prepare("SELECT x FROM kept").is_ok());
+        drop(c);
+
+        // Garbage SQLite might read as an empty database (one byte, or shorter than a page), and
+        // a page of garbage: refused, every byte kept.
+        for garbage in [&b"x"[..], &[0u8; 100][..], &[7u8; 4096][..]] {
+            std::fs::remove_file(&metrics.path).unwrap();
+            std::fs::write(&metrics.path, garbage).unwrap();
+            assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+            assert_eq!(std::fs::read(&metrics.path).unwrap(), garbage);
+        }
+
+        // A damaged database whose catalog reads empty (version 0, its schema page's cells
+        // gone, a data page left): refused, every byte kept.
+        std::fs::remove_file(&metrics.path).unwrap();
+        {
+            let c = Connection::open(&metrics.path).unwrap();
+            c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+                .unwrap();
+        }
+        let mut bytes = std::fs::read(&metrics.path).unwrap();
+        bytes[103] = 0;
+        bytes[104] = 0;
+        std::fs::write(&metrics.path, &bytes).unwrap();
+        {
+            let c = Connection::open(&metrics.path).unwrap();
+            assert!(is_empty(&c).unwrap(), "the fixture's catalog reads empty");
+        }
+        assert_eq!(check_databases(d.path()).unwrap_err().code, 78);
+        assert_eq!(std::fs::read(&metrics.path).unwrap(), bytes);
+
+        // Journaling: the main file was set up with no schema, the schema is committed in the
+        // WAL beside it. SQLite reads the WAL, so the file is not empty and is kept.
+        std::fs::remove_file(&metrics.path).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let src = other.path().join("m.db");
+        crate::util::write_private_new(&src, b"").unwrap();
+        let mut writer = open_connection(
+            &DbOptions {
+                path: src.clone(),
+                ..metrics.clone()
+            },
+            1024,
+        )
+        .unwrap();
+        writer.execute_batch("PRAGMA wal_autocheckpoint = 0;").unwrap();
+        create(&mut writer, &METRICS).unwrap();
+        writer
+            .execute_batch("CREATE TABLE kept(x INTEGER) STRICT;")
+            .unwrap();
+        // Copied while the writer is open: its commits are in the WAL only.
+        std::fs::copy(&src, &metrics.path).unwrap();
+        let mut wal = src.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::copy(&wal, side_files(&metrics.path)[0].clone()).unwrap();
+        drop(writer);
+        check_databases(d.path()).unwrap();
+        let c = Connection::open(&metrics.path).unwrap();
+        assert!(
+            c.prepare("SELECT x FROM kept").is_ok(),
+            "the WAL's schema was kept"
+        );
         drop(c);
 
         // Not a database: refused, left alone.

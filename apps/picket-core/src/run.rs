@@ -178,6 +178,31 @@ pub async fn open_headless_locked(
     r
 }
 
+/// Runs `check` (the database check, which may build and rename `metrics.db` in place) off the
+/// runtime, with the data directory's lock moved into the blocking task and handed back when it
+/// ends. A caller that is cancelled while it waits (its future dropped) detaches the task but
+/// cannot release the lock under it: the lock goes only when the check, its side files and its
+/// rename included, has finished.
+async fn check_databases_holding<F>(
+    data_dir: &Path,
+    dir_lock: &mut Option<instance::DataDirLock>,
+    check: F,
+) -> Result<(), ExitError>
+where
+    F: FnOnce(&Path) -> Result<(), ExitError> + Send + 'static,
+{
+    let dir = data_dir.to_path_buf();
+    let held = dir_lock.take();
+    let (held, r) = tokio::task::spawn_blocking(move || {
+        let r = check(&dir);
+        (held, r)
+    })
+    .await
+    .map_err(|e| ExitError::config(format!("the database check failed: {e}")))?;
+    *dir_lock = held;
+    r
+}
+
 async fn open_after_recovery(
     data_dir: &Path,
     shutdown: CancellationToken,
@@ -188,10 +213,7 @@ async fn open_after_recovery(
     let marker = instance::require_marker(data_dir)?;
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
-    let dir = data_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || schema::check_databases(&dir))
-        .await
-        .map_err(|e| ExitError::config(format!("the database check failed: {e}")))??;
+    check_databases_holding(data_dir, dir_lock, schema::check_databases).await?;
 
     let db =
         Db::open(DbOptions::core(data_dir)).map_err(|e| failed(format!("cannot open core.db: {e:#}")))?;
@@ -753,5 +775,62 @@ impl crate::compiler::publication::Publication for CorePublication {
         if let Some(state) = self.0.upgrade() {
             crate::lookups::verdict_sets::request_base(&state, provider);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A start cancelled while the database check runs off the runtime keeps the data
+    /// directory locked until that check (a `metrics.db` build and rename) has finished; one that
+    /// is not cancelled gets the lock back.
+    #[tokio::test]
+    async fn a_cancelled_start_keeps_the_lock_until_the_detached_check_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let lock = instance::lock_data_dir(d.path()).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let dir = d.path().to_path_buf();
+        let start = tokio::spawn(async move {
+            let mut held = Some(lock);
+            check_databases_holding(&dir, &mut held, move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        start.abort();
+        assert!(start.await.unwrap_err().is_cancelled());
+        let busy = instance::lock_data_dir(d.path()).unwrap_err();
+        assert_eq!(
+            busy.code,
+            crate::error::EXIT_IN_USE,
+            "the detached check still holds it"
+        );
+
+        release_tx.send(()).unwrap();
+        let mut free = None;
+        for _ in 0..500 {
+            if let Ok(l) = instance::lock_data_dir(d.path()) {
+                free = Some(l);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(free.is_some(), "the lock goes once the check has ended");
+        drop(free);
+
+        // Not cancelled: the caller holds the lock again.
+        let mut held = Some(instance::lock_data_dir(d.path()).unwrap());
+        check_databases_holding(d.path(), &mut held, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(held.is_some());
+        assert!(instance::lock_data_dir(d.path()).is_err());
     }
 }

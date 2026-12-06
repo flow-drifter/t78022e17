@@ -32,9 +32,11 @@
 //! The sweep reads the store a bounded batch at a time, so its memory does not grow with the
 //! number of files.
 //!
-//! **Durability.** A blob's prefix directory is made durable before the file goes in
-//! ([`crate::util::ensure_dir_durable`]), and the directory is fsynced after the rename, so a
-//! row committed afterwards never names a file a crash can lose.
+//! **Durability.** Before a writer hands back a blob file a row may then name, it fsyncs the
+//! file's directories up to the data directory ([`make_durable`]): the prefix directory, `blobs/`
+//! and the data directory. It does so whether it renamed the file in or found it already there
+//! (another writer's file not yet synced, or a retry after a sync that failed), so no committed
+//! row names a file, or a directory created at start, that a crash can still lose.
 
 use std::path::{Path, PathBuf};
 
@@ -182,23 +184,75 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`.
-fn place(tmp: &Path, dst: &Path) -> Result<()> {
-    let dir = prefix_dir(dst)?;
+/// Moves the finished file `tmp` (under `staging/`, synced) into the store at `dst`, one of
+/// blob `b3`'s paths, and makes it durable ([`make_durable`]).
+fn place(data_dir: &Path, b3: &str, tmp: &Path, dst: &Path) -> Result<()> {
+    let dir = dst.parent().context("blob dir")?;
+    crate::util::ensure_dir(dir)?;
     if let Err(e) = std::fs::rename(tmp, dst) {
         #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
         let _ = std::fs::remove_file(tmp);
         return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
     }
-    crate::util::fsync_dir(dir)?;
+    make_durable(data_dir, b3)
+}
+
+/// Makes blob `b3`'s entry durable through the data root: its prefix directory (the file's
+/// entry), `blobs/` (the prefix's entry) and the data directory (`blobs/`'s entry) are fsynced.
+/// Every path that hands back a blob file a row may then name calls it, the one that renamed the
+/// file in and one that found it there alike: a file another writer renamed in and has not
+/// synced yet, or one whose sync failed after the rename, is made durable by whoever reuses it.
+fn make_durable(data_dir: &Path, b3: &str) -> Result<()> {
+    let file = path(data_dir, b3)?;
+    let root = data_dir.join(BLOBS_DIR);
+    for dir in [file.parent().context("blob dir")?, root.as_path(), data_dir] {
+        sync_dir(dir)?;
+    }
     Ok(())
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    fsync_hook::observe(dir)?;
+    crate::util::fsync_dir(dir)
+}
+
+/// Records, per thread, the directories [`sync_dir`] fsyncs, and fails the next one asked to.
+#[cfg(test)]
+pub(crate) mod fsync_hook {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAIL: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn observe(dir: &Path) -> anyhow::Result<()> {
+        if FAIL.with(|f| f.borrow().as_deref() == Some(dir)) {
+            FAIL.with(|f| f.borrow_mut().take());
+            anyhow::bail!("injected fsync failure for {}", dir.display());
+        }
+        SYNCED.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// The directories synced since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    /// The next fsync of `dir` on this thread fails.
+    pub(crate) fn fail_next(dir: &Path) {
+        FAIL.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
+    }
 }
 
 /// Moves the gzip form `gz` of feed file `b3` (under `staging/`, synced) into the store. Called
 /// in the writer's turn, in the transaction that registers the blob, so no collection comes
 /// between the file and its row.
 pub fn place_text(data_dir: &Path, b3: &str, gz: &Path) -> Result<()> {
-    place(gz, &gz_path(data_dir, b3)?)
+    place(data_dir, b3, gz, &gz_path(data_dir, b3)?)
 }
 
 /// Stores `bytes` (if new), registers it and adds one reference. Returns its BLAKE3.
@@ -210,7 +264,9 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
     } else {
         path(data_dir, &b3)?.try_exists()?
     };
-    if !have {
+    if have {
+        make_durable(data_dir, &b3)?;
+    } else {
         // Written in staging/ (emptied at every start, README §2 Restarts), then renamed into
         // place, so a crash never leaves a partial file in the blob store.
         let staging = data_dir.join("staging");
@@ -221,10 +277,10 @@ pub fn put(tx: &Transaction<'_>, data_dir: &Path, kind: &str, bytes: &[u8]) -> R
             let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             enc.write_all(bytes)?;
             crate::util::write_private_new(&tmp, &enc.finish()?)?;
-            place(&tmp, &gz_path(data_dir, &b3)?)?;
+            place(data_dir, &b3, &tmp, &gz_path(data_dir, &b3)?)?;
         } else {
             crate::util::write_private_new(&tmp, bytes)?;
-            place(&tmp, &path(data_dir, &b3)?)?;
+            place(data_dir, &b3, &tmp, &path(data_dir, &b3)?)?;
         }
     }
     tx.execute(
@@ -244,19 +300,14 @@ pub fn write_file(data_dir: &Path, bytes: &[u8]) -> Result<String> {
     let b3 = picket_api::ids::object_id(bytes);
     let p = path(data_dir, &b3)?;
     if existing_matches(&p, &b3, bytes.len() as u64)?.is_some() {
+        make_durable(data_dir, &b3)?;
         return Ok(b3);
     }
-    let dir = prefix_dir(&p)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!("blob-{}-{}.tmp", &b3[..16], crate::util::random_hex(8)));
     crate::util::write_private_new(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, &p) {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("move a blob into {}", dir.display()));
-    }
-    crate::util::fsync_dir(dir)?;
+    place(data_dir, &b3, &tmp, &p)?;
     Ok(b3)
 }
 
@@ -266,28 +317,29 @@ pub fn register_named(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> 
     register(tx, b3, kind, size)
 }
 
-/// Creates the prefix directory of the blob file `dst` when missing, durably
-/// ([`crate::util::ensure_dir_durable`]): a row committed after a file is renamed into it (and
-/// the directory fsynced) never names a file a crash can lose with its directory.
-fn prefix_dir(dst: &Path) -> Result<&Path> {
-    let dir = dst.parent().context("blob dir")?;
-    crate::util::ensure_dir_durable(dir)?;
-    Ok(dir)
-}
-
 /// The size of the file at the blob path `p` when it holds `b3`'s bytes, at most `max` of
-/// them; `None` when it holds other bytes, is missing or unreadable (a writer replaces it with
-/// verified bytes). Other filesystem errors (a symlink loop) propagate.
+/// them; `None` when it holds other bytes or more than `max`, is not a regular file, is missing
+/// or unreadable (a writer replaces it with verified bytes). The path is opened without
+/// following a symlink and without blocking (a FIFO or a device there can't hold the open), the
+/// opened descriptor is what is checked, and at most `max + 1` bytes are read whatever its size
+/// says or becomes: the size returned is the count of bytes hashed. Other filesystem errors (a
+/// symlink at the path) propagate.
 fn existing_matches(p: &Path, b3: &str, max: u64) -> Result<Option<u64>> {
+    use std::os::unix::fs::OpenOptionsExt;
     let check = || -> std::io::Result<Option<u64>> {
-        let mut file = std::fs::File::open(p)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW)
+                    .bits()
+                    .cast_signed(),
+            )
+            .open(p)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > max {
             return Ok(None);
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut file)?;
-        Ok((hash.finalize().to_hex().as_str() == b3).then_some(meta.len()))
+        hash_at_most(file, b3, max)
     };
     match check() {
         Ok(found) => Ok(found),
@@ -303,6 +355,28 @@ fn existing_matches(p: &Path, b3: &str, max: u64) -> Result<Option<u64>> {
     }
 }
 
+/// The count of bytes `r` yields when they are at most `max` and hash to `b3`; `None` otherwise.
+/// Reads at most `max + 1` bytes.
+fn hash_at_most(r: impl std::io::Read, b3: &str, max: u64) -> std::io::Result<Option<u64>> {
+    use std::io::Read;
+    let mut input = r.take(max.saturating_add(1));
+    let mut hash = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > max {
+            return Ok(None);
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok((hash.finalize().to_hex().as_str() == b3).then_some(total))
+}
+
 /// Streams the file at `src` into the blob store as `expected` (its BLAKE3), through
 /// `staging/` (emptied at every start), checking the hash and the size bound before the rename,
 /// so the store never holds a partial or different file. A file already at `expected`'s path is
@@ -314,9 +388,9 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
     use std::io::{Read, Write};
     let dst = path(data_dir, expected)?;
     if let Some(len) = existing_matches(&dst, expected, max)? {
+        make_durable(data_dir, expected)?;
         return Ok(len);
     }
-    let dir = prefix_dir(&dst)?;
     let staging = data_dir.join("staging");
     crate::util::ensure_dir(&staging)?;
     let tmp = staging.join(format!(
@@ -350,8 +424,8 @@ pub fn copy_in(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Result<
         if hasher.finalize().to_hex().as_str() != expected {
             bail!("{} changed while it was copied", src.display());
         }
-        std::fs::rename(&tmp, &dst).with_context(|| format!("move a blob into {}", dir.display()))?;
-        crate::util::fsync_dir(dir)?;
+        drop(out);
+        place(data_dir, expected, &tmp, &dst)?;
         Ok(total)
     })();
     if result.is_err() {
@@ -410,7 +484,9 @@ pub fn copy_in_text(data_dir: &Path, src: &Path, expected: &str, max: u64) -> Re
                 .map_err(std::io::IntoInnerError::into_error)?;
             f.sync_all()?;
             drop(f);
-            place(&tmp, &dst)?;
+            place(data_dir, expected, &tmp, &dst)?;
+        } else {
+            make_durable(data_dir, expected)?;
         }
         Ok(total)
     })();
@@ -677,6 +753,142 @@ mod tests {
         assert_eq!(std::fs::read(&dst).unwrap(), good);
     }
 
+    /// The directories a blob's durability needs, in the order they are synced.
+    fn chain(data_dir: &Path, b3: &str) -> Vec<PathBuf> {
+        let file = path(data_dir, b3).unwrap();
+        vec![
+            file.parent().unwrap().to_path_buf(),
+            data_dir.join(BLOBS_DIR),
+            data_dir.to_path_buf(),
+        ]
+    }
+
+    /// A FIFO (or anything but a regular file) at a blob's path neither blocks the check nor is
+    /// reused: it is replaced by the verified bytes.
+    #[test]
+    fn a_fifo_at_a_blob_path_does_not_block_and_is_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let good = b"bytes behind a fifo";
+        let id = picket_api::ids::object_id(good);
+        let blob = path(d.path(), &id).unwrap();
+        let mkfifo = || {
+            std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &blob,
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+        };
+        mkfifo();
+        assert_eq!(write_file(d.path(), good).unwrap(), id);
+        assert_eq!(std::fs::read(&blob).unwrap(), good);
+
+        std::fs::remove_file(&blob).unwrap();
+        mkfifo();
+        let src = d.path().join("src");
+        std::fs::write(&src, good).unwrap();
+        assert_eq!(copy_in(d.path(), &src, &id, 1 << 20).unwrap(), good.len() as u64);
+        assert_eq!(std::fs::read(&blob).unwrap(), good);
+    }
+
+    /// The check reads at most `max + 1` bytes whatever the input holds, and returns the count
+    /// it hashed.
+    #[test]
+    fn the_existing_blob_check_reads_a_bounded_input() {
+        let zeros = vec![0u8; 100];
+        let id = picket_api::ids::object_id(&zeros);
+        assert_eq!(hash_at_most(&zeros[..], &id, 100).unwrap(), Some(100));
+        assert_eq!(hash_at_most(&zeros[..], &id, 99).unwrap(), None);
+        // An input that never ends (a file that keeps growing) stops at the bound.
+        assert_eq!(hash_at_most(std::io::repeat(0), &id, 1 << 20).unwrap(), None);
+        assert_eq!(hash_at_most(&zeros[..50], &id, 100).unwrap(), None);
+    }
+
+    /// Every way a blob file is handed back syncs its directories through the data root, also
+    /// when the file was already there: one another writer renamed in without syncing yet.
+    #[test]
+    fn a_reused_blob_is_made_durable_through_the_data_root() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        let plain = b"plain bytes";
+        let id = picket_api::ids::object_id(plain);
+        let blob = path(d.path(), &id).unwrap();
+        // Another writer's rename, its sync not done.
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, plain).unwrap();
+        fsync_hook::take();
+        assert_eq!(write_file(d.path(), plain).unwrap(), id);
+        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "write_file");
+        let src = d.path().join("src");
+        std::fs::write(&src, plain).unwrap();
+        copy_in(d.path(), &src, &id, 1 << 20).unwrap();
+        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "copy_in");
+        put(&tx, d.path(), kind::BUNDLE, plain).unwrap();
+        assert_eq!(fsync_hook::take(), chain(d.path(), &id), "put");
+        // A feed file whose gzip form is there.
+        let text = b"||a.example^\n";
+        let t3 = put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "put, new");
+        put(&tx, d.path(), kind::DOWNLOAD, text).unwrap();
+        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "put, reused");
+        std::fs::write(&src, text).unwrap();
+        copy_in_text(d.path(), &src, &t3, 1 << 20).unwrap();
+        assert_eq!(fsync_hook::take(), chain(d.path(), &t3), "copy_in_text");
+    }
+
+    /// A sync that fails after the rename fails the write; the retry finds the file in place and
+    /// syncs it before handing it back.
+    #[test]
+    fn a_retry_after_a_failed_sync_makes_the_blob_durable() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = b"synced on retry";
+        let id = picket_api::ids::object_id(bytes);
+        let blob = path(d.path(), &id).unwrap();
+        for failing in chain(d.path(), &id) {
+            std::fs::remove_file(&blob).ok();
+            fsync_hook::take();
+            fsync_hook::fail_next(&failing);
+            assert!(write_file(d.path(), bytes).is_err(), "{}", failing.display());
+            assert!(blob.try_exists().unwrap(), "renamed before the sync failed");
+            fsync_hook::take();
+            assert_eq!(write_file(d.path(), bytes).unwrap(), id);
+            assert_eq!(fsync_hook::take(), chain(d.path(), &id), "{}", failing.display());
+        }
+    }
+
+    /// Writers of the same bytes at once: each syncs the chain itself before it returns, the one
+    /// that finds the other's file as well as the one that renamed it in.
+    #[test]
+    fn concurrent_writers_of_one_blob_each_make_it_durable() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = b"written twice at once".to_vec();
+        let id = picket_api::ids::object_id(&bytes);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let got = write_file(d.path(), &bytes).unwrap();
+                        (got, fsync_hook::take())
+                    })
+                })
+                .collect();
+            for h in handles {
+                let (got, synced) = h.join().unwrap();
+                assert_eq!(got, id);
+                assert_eq!(synced, chain(d.path(), &id));
+            }
+        });
+        assert_eq!(std::fs::read(path(d.path(), &id).unwrap()).unwrap(), bytes);
+    }
+
     /// The sweep's walk returns every store file once, never more than a batch at a time.
     #[test]
     fn the_blob_walk_is_batched() {
@@ -849,7 +1061,7 @@ mod tests {
 pub fn store_staged(data_dir: &Path, file: &mut picket_download::StagedFile) -> Result<()> {
     file.publish(|id, path| {
         if try_has_text(data_dir, id)? {
-            Ok(())
+            make_durable(data_dir, id)
         } else {
             place_text(data_dir, id, path)
         }
