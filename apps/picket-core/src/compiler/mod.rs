@@ -1188,3 +1188,79 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cancelling `spawn_sweep` on shutdown must clear unqueued full-queue requests and prevent
+    /// late requests from re-stranding `Compiler::idle`, even while `HeavyLane::close` has not
+    /// been called (`!heavy.is_closed()`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sweep_shutdown_clears_full_queue_request_without_heavy_close() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            web_port: None,
+            web_addresses: None,
+            edge_port: None,
+            lanca_zones: None,
+        })
+        .unwrap();
+        let time = crate::clock::ManualTime::new();
+        let state_stop = tokio_util::sync::CancellationToken::new();
+        let headless = crate::run::open_headless(
+            dir.path(),
+            state_stop,
+            crate::run::StartOptions {
+                release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+                time: Some(time),
+                clock_synced: Some(true),
+                disk_watch: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cx = BuildCx::of(&headless);
+
+        // Start only `spawn_sweep` on its own cancellation token without running or closing the
+        // heavy lane so `HeavyLane::on_close` never fires.
+        let sweep_stop = tokio_util::sync::CancellationToken::new();
+        spawn_sweep(cx.clone(), sweep_stop.clone());
+
+        // Fill the heavy lane to capacity so the compiler's submission is refused (`Dropped`) and
+        // stays unqueued in `requests`.
+        for i in 0..crate::scheduler::HeavyLane::CAP {
+            cx.heavy
+                .submit_fn("test_fill", &format!("sweep-{i}"), Priority::P3, || async {
+                    Ok(())
+                });
+        }
+        let dropped_before = cx.heavy.stats().dropped;
+        cx.compiler.request(&cx, "b", Request::default(), Priority::P0);
+        assert!(cx.heavy.stats().dropped > dropped_before);
+        assert!(!cx.heavy.is_closed(), "heavy lane remains open");
+        assert!(!cx.compiler.idle());
+        assert_eq!(cx.compiler.pending().requested, vec!["b".to_string()]);
+
+        // Cancel only the sweep task while the heavy lane stays open.
+        let mut activity = cx.compiler.activity();
+        sweep_stop.cancel();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !cx.compiler.idle() {
+                activity.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("sweep shutdown cleared unqueued request without HeavyLane::close");
+        assert!(!cx.heavy.is_closed(), "close callback never ran");
+        assert!(cx.compiler.pending().requested.is_empty());
+
+        // A late request arriving after sweep shutdown (while heavy is still open) must not
+        // re-strand `Compiler::idle`.
+        cx.compiler.request(&cx, "b", Request::default(), Priority::P0);
+        assert!(cx.compiler.idle());
+        assert!(cx.compiler.pending().requested.is_empty());
+    }
+}
