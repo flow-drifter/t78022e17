@@ -447,7 +447,7 @@ struct Flight {
 }
 
 /// The flights by key, indexed by source address too, so a sighting reaches its address's
-/// flights without visiting the others ([`FwClient::note_sighting`]). Reads go through the map;
+/// flights without visiting the others ([`FwClient::share_sighting`]). Reads go through the map;
 /// changes through these methods, which keep the index (only adding a flight allocates).
 #[derive(Default)]
 struct Flights {
@@ -516,7 +516,7 @@ impl Flight {
     }
 }
 
-/// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::note_sighting`]).
+/// Room `last_seen` keeps spare for the query path's sightings ([`FwClient::observe`]).
 const SIGHTING_ROOM: usize = 256;
 
 /// Ops queued while the shadow map's lock is held, so their order in the fast queue follows the
@@ -1413,17 +1413,14 @@ impl FwClient {
         let hyst = a.grace.min(60u64.max(fw_timeout / 4));
         let dns_owner = a.mac.filter(|_| k.src.is_some()).map(|_| owner);
         let mut seen = None;
-        // The observation's order is taken before the table is read: a sighting recorded
-        // after it (a lookup that found a move in the table meanwhile) comes out the newer,
-        // and one recorded before it read a table no newer than this read.
-        let at = self.next_sighting();
-        self.between_order_and_read();
         // Without a MAC for `src` the requester can't be told from the address's last
         // owner; the pair is keyed by the address alone, and a later `Gained` for
-        // another MAC still removes it (it's not adopted after a known move).
+        // another MAC still removes it (it's not adopted after a known move). The table is
+        // read as one observation ([`Self::observe`]), which the address's other flights get.
         if let Some(src) = k.src
-            && let Some(current) = self.neighbours.mac_of(&src)
+            && let (Some(current), at) = self.observe(src, false)
         {
+            Self::share_sighting(inf, src, current, at);
             if owner_of_mac(&current) != owner {
                 a.failed.push((ip, FwRefusal::AddressChanged));
                 return false;
@@ -1432,7 +1429,6 @@ impl FwClient {
             // so a move the watch missed doesn't leave the device it left as the owner the ack
             // is checked against should the address age out before it.
             seen = Some((current, at));
-            self.note_sighting(inf, src, current, at);
             // The neighbour table can learn a MAC before maintenance handles its
             // `Gained`: an unowned (seeded) entry is adopted on first discovery here
             // too, as [`Self::neighbour_event`] would, but never after a known move.
@@ -1902,12 +1898,9 @@ impl FwClient {
     /// answer's ack) keeps its owner known after it ages out, a move the watch missed included.
     pub(crate) fn owner_mac(&self, ip: &IpAddr) -> Option<crate::neighbours::Mac> {
         let ip = ip.to_canonical();
-        match self.neighbours.mac_of(&ip) {
-            Some(mac) => {
-                self.saw_current(ip, mac);
-                Some(mac)
-            }
-            None => self.last_owner(&ip),
+        match self.observe(ip, true) {
+            (Some(mac), _) => Some(mac),
+            (None, _) => self.last_owner(&ip),
         }
     }
 
@@ -1917,8 +1910,7 @@ impl FwClient {
     /// watch's record. Also says whether the flight's owner was taken.
     fn ack_owner(&self, ip: &IpAddr, seen: Option<(Mac, u64)>) -> (Option<Mac>, bool) {
         let ip = ip.to_canonical();
-        if let Some(mac) = self.neighbours.mac_of(&ip) {
-            self.saw_current(ip, mac);
+        if let (Some(mac), _) = self.observe(ip, true) {
             return (Some(mac), false);
         }
         let last = self
@@ -1996,21 +1988,32 @@ impl FwClient {
         }
     }
 
-    /// [`Self::saw_at`] for an owner just read from the table, only while the table still has it:
-    /// checked under the `last_seen` lock, so a move that lands meanwhile, whose watch event
-    /// records the new owner after the table changes, is never overwritten by the older one.
-    /// The observation's order is taken before that check, as an answer's is ([`Self::key_step`]):
-    /// an observation that reads the table after it comes out the newer.
-    fn saw_current(&self, ip: IpAddr, mac: Mac) {
+    /// Reads the owner the neighbour table has for `ip` as one observation, and records it as
+    /// seen: its order is taken and the table read under the `last_seen` lock, so no other
+    /// observation comes between the two, and observations are ordered as their reads are (one
+    /// that reads the table later always comes out the newer). Off the query path (`grow`) the
+    /// record may grow; on it, a new address takes only the room the map keeps spare
+    /// ([`SIGHTING_ROOM`]), and isn't recorded with none left. Returns the owner read, if any,
+    /// and the observation's order.
+    fn observe(&self, ip: IpAddr, grow: bool) -> (Option<Mac>, u64) {
+        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
         let at = self.next_sighting();
         self.between_order_and_read();
-        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
-        if self.neighbours.mac_of(&ip) == Some(mac) {
-            self.put_sighting(&mut g, ip, mac, at);
+        let mac = self.neighbours.mac_of(&ip);
+        if let Some(mac) = mac {
+            if grow {
+                self.put_sighting(&mut g, ip, mac, at);
+            } else if let Some(e) = g.get_mut(&ip) {
+                *e = (mac, at);
+            } else if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
+                g.insert(ip, (mac, at));
+            }
         }
+        (mac, at)
     }
 
-    /// Runs what a test put between an observation's order and its table read.
+    /// Runs what a test put between an observation's order and its table read (under the
+    /// `last_seen` lock: the hook mustn't take it).
     #[cfg(test)]
     fn between_order_and_read(&self) {
         let hook = self.between_order_and_read.lock().unwrap().take();
@@ -2030,7 +2033,7 @@ impl FwClient {
 
     /// Records `mac` as seen with `ip` in the observation `at`, not over a later one, off the
     /// query path, bounded as the neighbour table is ([`Self::evict_sightings`]): the map keeps
-    /// [`SIGHTING_ROOM`] spare for [`Self::note_sighting`].
+    /// [`SIGHTING_ROOM`] spare for [`Self::observe`].
     fn put_sighting(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, mac: Mac, at: u64) {
         if let Some(e) = g.get_mut(&ip) {
             if e.1 < at {
@@ -2047,25 +2050,11 @@ impl FwClient {
         }
     }
 
-    /// Records on the query path that an answer saw `ip` with `mac` in the observation `at`:
-    /// on the address's other flights in `inflight` (by its index, not visiting the others),
-    /// whose acks are checked against it
-    /// ([`Self::ack_owner`]) however `last_seen` fares meanwhile (an eviction at its bound), and
-    /// in `last_seen` for what comes later. Never over a later observation, and without
-    /// allocating: a recorded address is updated in place, and a new one takes the room the map
-    /// keeps spare, or isn't recorded there with none left (more new addresses than that
-    /// between two records off the query path, or the map at its bound).
-    fn note_sighting(&self, inflight: &mut Flights, ip: IpAddr, mac: Mac, at: u64) {
-        {
-            let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(e) = g.get_mut(&ip) {
-                if e.1 < at {
-                    *e = (mac, at);
-                }
-            } else if g.len() < g.capacity() && g.len() <= crate::neighbours::MAX_ADDRESSES {
-                g.insert(ip, (mac, at));
-            }
-        }
+    /// Gives the observation `at` of `ip` with `mac` to the address's flights in `inflight` (by
+    /// its index, not visiting the others), never over a later one: their acks are checked
+    /// against it ([`Self::ack_owner`]) however `last_seen` fares meanwhile (an eviction at its
+    /// bound, or no room on the query path). Doesn't allocate.
+    fn share_sighting(inflight: &mut Flights, ip: IpAddr, mac: Mac, at: u64) {
         inflight.each_from(&ip, |f| {
             if f.seen.is_none_or(|(_, since)| since < at) {
                 f.seen = Some((mac, at));
@@ -2412,10 +2401,10 @@ impl FwClient {
         let moved_allows = {
             let mut sh = self.shadow();
             // Serialize the authoritative owner read with grants and cleanup. A new
-            // owner's grant cannot land between this read and removal of old access. The
-            // observation's order is taken before the read ([`Self::saw_current`]).
-            let at = self.next_sighting();
-            let mac = self.neighbours.mac_of(&ip).unwrap_or(mac);
+            // owner's grant cannot land between this read and removal of old access. The read
+            // is an observation ([`Self::observe`]).
+            let (now_mac, at) = self.observe(ip, true);
+            let mac = now_mac.unwrap_or(mac);
             let owner_text = crate::neighbours::format_mac(&mac);
             let owner = owner_of(&owner_text);
             let adopt = {
@@ -5550,78 +5539,63 @@ mod tests {
         assert!(dns_granted(&c, &k2, &m));
     }
 
-    /// A lookup that finds a move in the table (the watch's event lost) while an answer is
-    /// between taking its observation's order and reading the table records the newer sighting,
-    /// and the address then ages out: the answer reads the table after all that, and its ack is
-    /// checked against the lookup's sighting, which no observation of the answer's outranks.
+    /// An observation takes its order and reads the table under the last-seen lock, so no other
+    /// observation (an answer's, a lookup's, the watch's) comes between the two: observations
+    /// are ordered as their reads are. A move landing between them is what the read finds.
     #[tokio::test]
-    async fn a_sighting_while_an_answer_reads_the_table_keeps_its_order() {
+    async fn an_observation_takes_its_order_and_reads_the_table_as_one() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
         let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
-        let k = pkey("192.168.1.50", "100.100.100.100");
-        let ip = k.src.unwrap();
+        let ip: IpAddr = "192.168.1.50".parse().unwrap();
         c.neighbours.replace(&[(ip, b)]);
-        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip });
+        let held = Arc::new(AtomicBool::new(false));
         let hook = {
-            let c = Arc::clone(&c);
+            let (c, held) = (Arc::clone(&c), Arc::clone(&held));
             Box::new(move || {
+                held.store(c.last_seen.try_lock().is_err(), Relaxed);
                 c.neighbours.replace(&[(ip, m)]);
-                assert_eq!(c.owner_mac(&ip), Some(m));
-                c.neighbours.replace(&[]);
             })
         };
         *c.between_order_and_read.lock().unwrap() = Some(hook);
-        ensure_mac(&c, ip, b, k.dst, 600).await;
-        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert_eq!(c.owner_mac(&ip), Some(m));
         assert!(
-            !dns_granted(&c, &k, &b),
-            "b's grant outranks the sighting of m made after its order"
+            held.load(Relaxed),
+            "the order is taken outside the last-seen lock"
         );
+        let at = c.sightings.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(c.last_seen.lock().unwrap().get(&ip), Some(&(m, at)));
     }
 
-    /// A lookup's sighting takes its order before it checks the table: an answer that reads a
-    /// move while the lookup is between the two comes out the newer observation, and the lookup,
-    /// finding the move, records nothing, so once the address has left the table the earlier
-    /// answer's ack is refused rather than taken for the lookup's older owner.
+    /// A lookup that reads the table after an owner cycle (the address with m, then with b
+    /// again, the watch's events lost) is the newer observation: once the address has left the
+    /// table, the ack of m's answer, made while the address was m's, is refused, and m doesn't
+    /// keep a grant on the address b holds.
     #[tokio::test]
-    async fn a_lookup_between_its_order_and_its_check_does_not_outrank_a_later_answer() {
+    async fn a_lookup_after_an_owner_cycle_outranks_an_earlier_answer() {
         let f = fake(Duration::ZERO);
         let c = client(&f.path);
         ready(&c).await;
         let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
         let k = pkey("192.168.1.50", "100.100.100.100");
         let ip = k.src.unwrap();
-        c.neighbours.replace(&[(ip, b)]);
+        c.neighbours.replace(&[(ip, m)]);
         let pause = Arc::new(Notify::new());
         f.st().pause_ensure = Some(Arc::clone(&pause));
-        let first = {
+        let answer = {
             let c = Arc::clone(&c);
-            tokio::spawn(async move { ensure_mac(&c, ip, b, k.dst, 600).await })
+            tokio::spawn(async move { ensure_mac(&c, ip, m, k.dst, 600).await })
         };
         assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
-        // Between the lookup's order and its check: ip moves to m (the watch's event lost),
-        // and an answer of m's to another destination takes its order and reads it; it records
-        // what it read once the lookup is done with the last-seen record.
-        let answer = Arc::new(AtomicU64::new(0));
-        let hook = {
-            let (c, answer) = (Arc::clone(&c), Arc::clone(&answer));
-            Box::new(move || {
-                c.neighbours.replace(&[(ip, m)]);
-                answer.store(c.next_sighting(), Relaxed);
-            })
-        };
-        *c.between_order_and_read.lock().unwrap() = Some(hook);
+        c.neighbours.replace(&[(ip, b)]);
         assert_eq!(c.owner_mac(&ip), Some(b));
-        c.note_sighting(&mut c.inflight(), ip, m, answer.load(Relaxed));
-        assert_eq!(c.last_seen.lock().unwrap().get(&ip).map(|e| e.0), Some(m));
         c.neighbours.replace(&[]);
         pause.notify_one();
-        first.await.unwrap();
+        answer.await.unwrap();
         assert!(
-            !dns_granted(&c, &k, &b),
-            "b's grant on the address m was seen with since"
+            !dns_granted(&c, &k, &m),
+            "m's grant on the address b was seen with since"
         );
     }
 
