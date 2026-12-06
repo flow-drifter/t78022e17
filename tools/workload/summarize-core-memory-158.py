@@ -630,6 +630,13 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     return 0
 
 
+SMAPS_CATEGORIES = {
+    "heap", "stack", "other", "anon_rw", "data_files",
+    "binary_text", "binary_data", "binary_rodata",
+    "shared_lib_text", "shared_lib_data", "shared_lib_rodata",
+}
+
+
 def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bool:
     if not isinstance(sm, dict):
         errors.append(f"{ctx}: missing /proc/<pid>/smaps breakdown")
@@ -648,6 +655,9 @@ def validate_smaps(sm: dict[str, Any] | None, ctx: str, errors: list[str]) -> bo
         return False
     cat_sum = 0
     for cname, ct in cats.items():
+        if cname not in SMAPS_CATEGORIES:
+            errors.append(f"{ctx}: unknown smaps category")
+            return False
         if not isinstance(ct, dict):
             errors.append(f"{ctx}: invalid smaps category {cname}")
             return False
@@ -1248,7 +1258,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             )
             lines.append("| metric | median [min–max] (MiB) |")
             lines.append("|---|---:|")
-            lines.append(f"| `run.core.hwm` (post-restart `VmHWM`) | {fmt_mr(entry['run_core_hwm_mib'])} |")
+            phase = "post-restart" if profile == "standard" else "no-restart control"
+            lines.append(f"| `run.core.hwm` ({phase} `VmHWM`) | {fmt_mr(entry['run_core_hwm_mib'])} |")
             lines.append(f"| `settle.core.rss_median` | {fmt_mr(entry['settle_rss_median_mib'])} |")
             lines.append(
                 f"| `settle.core.rss_start` → `rss_end` | "
