@@ -3,7 +3,21 @@ import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types"
 import { isAddressOrRange } from "@/components/patterns/inputs";
 import { isAddressKey, newClientOf, sourceAddressOf } from "./mac";
 import { devicesNamedBy } from "./client-page";
-import { clientEntryFor, configuredSelection, devicesOf, devicesUsingProfile, evaluateClientDraft, evaluateEntryChange, inRange, parseRange, protectionFor, protectionOf } from "./protection";
+import {
+  clientEntryFor,
+  configuredSelection,
+  devicesOf,
+  devicesUsingProfile,
+  evaluateClientDraft,
+  evaluateDefaultChange,
+  evaluateEntryChange,
+  evaluateEntryChangeWithSubject,
+  inRange,
+  parseRange,
+  protectionFor,
+  protectionMapFor,
+  protectionOf,
+} from "./protection";
 
 // Which protection a device gets, worked out from the configuration as it is now (DESIGN §4).
 
@@ -30,16 +44,32 @@ describe("source ranges", () => {
     expect(inRange("192.168.1.20", "lan")).toBe(false);
   });
 
-  it("rejects incomplete or malformed CIDR prefixes and handles host-bit truncation and IPv4-mapped IPv6", () => {
-    // Incomplete CIDR lengths must never collapse to /0, leading-zero prefixes (/000) and extra slashes must be rejected.
+  it("mirrors pinned ipnet 2.12.3 family-specific prefix widths, host-bit truncation and IPv4-mapped IPv6", () => {
+    // Pinned ipnet 2.12.3: IPv4 accepts 1..=2 digits <= 32 (/08, /00) and rejects 3+ digits (/024, /000);
+    // IPv6 accepts 1..=3 digits <= 128 (/064, /000) and rejects 4+ digits (/0064, /0000).
+    for (const ok of [
+      "10.0.0.0/08",
+      "10.0.0.0/00",
+      "2001:db8::/064",
+      "2001:db8::/000",
+      "::ffff:192.168.1.0/120",
+      "::ffff:10.0.0.0/104",
+    ]) {
+      expect(parseRange(ok), ok).not.toBeNull();
+      expect(isAddressOrRange(ok), ok).toBe(true);
+    }
+    expect(inRange("10.9.8.7", "10.0.0.0/08")).toBe(true);
+    expect(inRange("2001:db8::1", "2001:db8::/064")).toBe(true);
+    expect(inRange("fd00::1", "2001:db8::/000")).toBe(true);
+
     for (const bad of [
       "192.168.1.0/",
       "192.168.1.0/ ",
       "fd00::/",
       "192.168.1.0/000",
       "192.168.1.0/024",
-      "192.168.1.0/00",
-      "fd00::/000",
+      "2001:db8::/0064",
+      "2001:db8::/0000",
       "192.168.1.0/24/32",
       "192.168.1.0/24/",
       "fd00::/64/128",
@@ -59,9 +89,6 @@ describe("source ranges", () => {
       expect(inRange("192.168.1.20", bad), bad).toBe(false);
       expect(inRange("fd00::1", bad), bad).toBe(false);
     }
-    // Form (`isAddressOrRange`) and preview (`parseRange`/`inRange`) share the same parser for mapped v6 CIDRs too.
-    expect(isAddressOrRange("::ffff:192.168.1.0/120")).toBe(true);
-    expect(isAddressOrRange("::ffff:10.0.0.0/104")).toBe(true);
     // Truncates host bits and folds IPv4-mapped IPv6 ranges (>= /96) to IPv4 as core/edge do.
     expect(inRange("192.168.1.20", "192.168.1.99/24")).toBe(true);
     expect(parseRange("192.168.1.99/24")?.key).toBe(parseRange("192.168.1.0/24")?.key);
@@ -509,5 +536,85 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(deleteNarrow).toHaveLength(1);
     expect(deleteNarrow[0]?.device.key).toBe("192.168.1.20");
     expect(deleteNarrow[0]?.addresses[0]?.after).toMatchObject({ profileId: "guests", source: "client", profileClient: { entry: { name: "broad" } } });
+  });
+
+  it("reports indirect effective protection changes when narrowing or widening a client referenced in admitted_sources", () => {
+    const vipProfile: ProfileDef = { id: "vip", admitted_sources: [{ client: "staff-net" }] };
+    const localCtx = { profiles: [...profs, vipProfile], networks: nets };
+    const staffNet = client("staff-net", { source_ips: ["192.168.0.0/16"], profile: null, position: 0 });
+    const aliceLaptop = client("alice-laptop", { macs: ["02:aa:bb:cc:dd:01"], profile: "vip", position: 1 });
+    const all = [staffNet, aliceLaptop];
+    const alice = device("alice-laptop", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.2.50"] });
+
+    // Narrowing staff-net from /16 to 192.168.1.0/24 drops alice from vip even though alice-laptop names alice by MAC.
+    const narrowed = evaluateClientDraft({ ...staffNet, source_ips: ["192.168.1.0/24"] }, staffNet, all, [alice], "default", localCtx);
+    expect(narrowed.named).toEqual([]);
+    expect(narrowed.lost).toEqual([]);
+    expect(narrowed.indirect).toHaveLength(1);
+    expect(narrowed.indirect[0]).toMatchObject({
+      device: { key: "alice-laptop" },
+      addresses: [
+        {
+          address: "192.168.2.50",
+          before: { source: "client", profileId: "vip", profileClient: { entry: { name: "alice-laptop" } } },
+          after: { source: "default", profileId: "default", profileClient: null },
+        },
+      ],
+    });
+
+    // Widening staff-net from 192.168.1.0/24 back to /16 grants vip to alice instead of dismissing alice as shadowed.
+    const narrowStaff = { ...staffNet, source_ips: ["192.168.1.0/24"] };
+    const widened = evaluateClientDraft(staffNet, narrowStaff, [narrowStaff, aliceLaptop], [alice], "default", localCtx);
+    expect(widened.shadowed).toEqual([]);
+    expect(widened.indirect).toHaveLength(1);
+    expect(widened.indirect[0]).toMatchObject({
+      device: { key: "alice-laptop" },
+      addresses: [
+        {
+          address: "192.168.2.50",
+          before: { source: "default", profileId: "default" },
+          after: { source: "client", profileId: "vip", profileClient: { entry: { name: "alice-laptop" } } },
+        },
+      ],
+    });
+  });
+
+  it("returns every canonical subject address from evaluateEntryChangeWithSubject even when unchanged, and batch-compiles protectionMapFor/evaluateDefaultChange", () => {
+    const denyAll: ProfileDef = { id: "deny-all", admitted_sources: [] };
+    const v4Only: ProfileDef = { id: "v4-only", admitted_sources: [{ network: "lan4" }] };
+    const localNets: NetworkDef[] = [
+      ...nets,
+      { id: "lan4", name: "LAN v4", entries: ["192.168.1.0/24"], system: false },
+    ];
+    const localCtx = { profiles: [...profs, denyAll, v4Only], networks: localNets };
+    const namedOnly = client("named-only", { macs: ["02:aa:bb:cc:dd:01"], profile: null, position: 0 });
+    const dual = device("named-only", { mac: "02:aa:bb:cc:dd:01", addresses: ["fd00::1", "192.168.1.20"] });
+
+    // Selecting deny-all (admitted_sources: []) leaves both stacks unchanged on default, yet subject still reports both.
+    const evalDeny = evaluateEntryChangeWithSubject(namedOnly, { ...namedOnly, profile: "deny-all" }, [namedOnly], [dual], "default", localCtx, dual);
+    expect(evalDeny.changes).toEqual([]);
+    expect(evalDeny.subject).toHaveLength(2);
+    expect(evalDeny.subject?.map((s) => ({ addr: s.address, before: s.before.profileId, after: s.after.profileId, afterSource: s.after.source }))).toEqual([
+      { addr: "192.168.1.20", before: "default", after: "default", afterSource: "default" },
+      { addr: "fd00::1", before: "default", after: "default", afterSource: "default" },
+    ]);
+
+    // Selecting v4-only changes 192.168.1.20 to v4-only while fd00::1 stays on default: subject includes both in canonical order.
+    const evalV4 = evaluateEntryChangeWithSubject(namedOnly, { ...namedOnly, profile: "v4-only" }, [namedOnly], [dual], "default", localCtx, dual);
+    expect(evalV4.subject?.map((s) => ({ addr: s.address, after: s.after.profileId, source: s.after.source }))).toEqual([
+      { addr: "192.168.1.20", after: "v4-only", source: "client" },
+      { addr: "fd00::1", after: "default", source: "default" },
+    ]);
+
+    // protectionMapFor matches protectionFor across a batch and evaluateDefaultChange detects null -> default as well as default -> null.
+    const batch = [
+      device("192.168.1.20", { addresses: ["192.168.1.20"], configured: { profile: "default", reason: "default", client: null } }),
+      device("named-only", { mac: "02:aa:bb:cc:dd:01", addresses: ["192.168.1.30"], configured: { profile: "default", reason: "default", client: null } }),
+    ];
+    const map = protectionMapFor(batch, [namedOnly], profs, "default", localNets);
+    for (const d of batch) {
+      expect(map.get(d.key)).toEqual(protectionFor(d, [namedOnly], profs, "default", localNets));
+    }
+    expect(evaluateDefaultChange(null, "default", [namedOnly], batch, localCtx).map((c) => c.device.key)).toEqual(["192.168.1.20", "named-only"]);
   });
 });

@@ -103,9 +103,10 @@ export function parseIp(address: string): ParsedIp | null {
 
 /**
  * Parses an address range (CIDR or bare address), truncating host bits and folding IPv4-mapped
- * IPv6 ranges (`>= /96`) to IPv4, matching core `net::parse_net` / `logs::protection::net_of` and
- * edge `dns::profiles::parse_range`. Rejects empty prefixes (`192.168.1.0/`), leading-zero
- * prefixes (`/000`, `/024`), extra `/` components, and malformed addresses.
+ * IPv6 ranges (`>= /96`) to IPv4, matching core `net::parse_net` / `logs::protection::net_of`,
+ * edge `dns::profiles::parse_range`, and pinned `ipnet 2.12.3` (`read_ipv4_net`: 1..=2 digits <= 32,
+ * `read_ipv6_net`: 1..=3 digits <= 128). Rejects empty prefixes (`192.168.1.0/`), over-wide prefixes
+ * (IPv4 `/024`, `/000`; IPv6 `/0064`, `/0000`), extra `/` components, and malformed/octal IPv4 octets.
  */
 export function parseRange(range: string): ParsedRange | null {
   const parts = range.trim().split("/");
@@ -114,7 +115,8 @@ export function parseRange(range: string): ParsedRange | null {
   if (!addr) return null;
   const v4 = parseV4(addr);
   if (v4 !== null) {
-    if (len !== undefined && !/^(?:0|[1-9]\d?)$/.test(len)) return null;
+    // Matches ipnet 2.12.3 `read_ipv4_net`: `read_number(10, 2, 33)` (accepts `/08`, `/00`; rejects `/024`, `/000`).
+    if (len !== undefined && !/^\d{1,2}$/.test(len)) return null;
     const bits = len === undefined ? 32 : Number(len);
     if (bits > 32) return null;
     const network = bits === 0 ? 0 : (v4 & ((0xffffffff << (32 - bits)) >>> 0)) >>> 0;
@@ -122,7 +124,8 @@ export function parseRange(range: string): ParsedRange | null {
   }
   const v6 = parseV6(addr);
   if (v6 !== null) {
-    if (len !== undefined && !/^(?:0|[1-9]\d{0,2})$/.test(len)) return null;
+    // Matches ipnet 2.12.3 `read_ipv6_net`: `read_number(10, 3, 129)` (accepts `/064`, `/000`; rejects `/0064`, `/0000`).
+    if (len !== undefined && !/^\d{1,3}$/.test(len)) return null;
     const bits = len === undefined ? 128 : Number(len);
     if (bits > 128) return null;
     const shift = BigInt(128 - bits);

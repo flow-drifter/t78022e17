@@ -11,6 +11,7 @@ import {
   lastIpOf,
   namingForCompiled,
   rangeMatchesForIp,
+  type CompiledClients,
   type SelectionContext,
   type SelectionOutcome,
   type UnknownCause,
@@ -26,14 +27,18 @@ import {
 // drop, following edge/core's MAC, longest-prefix, first-owner tie, admission and fallthrough rules.
 
 export {
+  CompiledAdmissions,
+  canonicalDeviceIps,
   clientEntryFor,
   compileClients,
   configuredSelection,
   deviceMac,
   inRange,
+  namingForCompiled,
   parseIp,
   parseRange,
   rangeMatchesForIp,
+  type CompiledClients,
   type SelectionContext,
   type SelectionOutcome,
   type UnknownCause,
@@ -59,6 +64,29 @@ export interface Protection {
 type DeviceLike = Pick<SeenDevice, "key" | "mac" | "addresses" | "client">;
 export type Configured = SeenDevice["configured"];
 
+function protectionOfMaps(
+  c: Configured,
+  loggedClient: string | null,
+  clientByName: ReadonlyMap<string, ClientDef>,
+  profileById: ReadonlyMap<string, ProfileDef>,
+  namingEntry?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null,
+): Protection {
+  const byEntry = c.reason === "client_mac" || c.reason === "client_range";
+  const configuredEntry = c.client ? (clientByName.get(c.client) ?? null) : null;
+  const entry = configuredEntry ?? namingEntry?.entry ?? null;
+  const matchedBy = c.reason === "client_mac" ? "mac" : c.reason === "client_range" ? "source_range" : (namingEntry?.matchedBy ?? null);
+  const profileId = c.profile ?? null;
+  return {
+    entry,
+    matchedBy,
+    profileId,
+    profile: profileId ? (profileById.get(profileId) ?? null) : null,
+    source: byEntry ? "client" : c.reason === "default" ? "default" : "none",
+    loggedClient,
+    agrees: loggedClient === (entry?.name ?? null),
+  };
+}
+
 /**
  * Core's answer (`configured`) as a protection, with the client entry and the profile it names.
  * Because core sets `configured.client` to null on `default` and `none`, `namingEntry` supplies
@@ -72,20 +100,66 @@ export function protectionOf(
   profiles: ProfileDef[],
   namingEntry?: { entry: ClientDef; matchedBy: "mac" | "source_range" } | null,
 ): Protection {
-  const byEntry = c.reason === "client_mac" || c.reason === "client_range";
-  const configuredEntry = c.client ? (clients.find((x) => x.name === c.client) ?? null) : null;
-  const entry = configuredEntry ?? namingEntry?.entry ?? null;
-  const matchedBy = c.reason === "client_mac" ? "mac" : c.reason === "client_range" ? "source_range" : (namingEntry?.matchedBy ?? null);
-  const profileId = c.profile ?? null;
+  const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
+  const profileById = new Map(profiles.map((p) => [p.id ?? "", p]));
+  return protectionOfMaps(c, loggedClient, clientByName, profileById, namingEntry);
+}
+
+function protectionForCompiled(
+  device: DeviceLike & { configured?: Configured },
+  compiled: CompiledClients,
+  clientByName: ReadonlyMap<string, ClientDef>,
+  profileById: ReadonlyMap<string, ProfileDef>,
+  getAdmissions: () => CompiledAdmissions,
+  defaultProfile: string | null | undefined,
+): Protection {
+  if (device.configured) {
+    const naming = device.configured.client ? null : namingForCompiled(device, compiled);
+    return protectionOfMaps(device.configured, device.client ?? null, clientByName, profileById, naming);
+  }
+  const out = evaluateAt(compiled, getAdmissions(), deviceMac(device), lastIpOf(device), defaultProfile ?? null);
+  const effectiveEntry = out.profileClient ?? out.naming;
+  const loggedClient = device.client ?? null;
+  const source: ProfileSource = out.source === "client" ? "client" : out.source === "default" ? "default" : "none";
   return {
-    entry,
-    matchedBy,
-    profileId,
-    profile: profiles.find((p) => p.id === profileId) ?? null,
-    source: byEntry ? "client" : c.reason === "default" ? "default" : "none",
+    entry: effectiveEntry?.entry ?? null,
+    matchedBy: effectiveEntry?.matchedBy ?? null,
+    profileId: out.profileId,
+    profile: out.profileId ? (profileById.get(out.profileId) ?? null) : null,
+    source,
     loggedClient,
-    agrees: loggedClient === (entry?.name ?? null),
+    agrees: loggedClient === (effectiveEntry?.entry.name ?? null),
   };
+}
+
+/**
+ * Computes protection for an entire list of seen devices, compiling client ranges and admission
+ * rules once per list and evaluating each row once rather than per table cell.
+ */
+export function protectionMapFor(
+  devices: readonly (DeviceLike & { configured?: Configured })[],
+  clients: readonly ClientDef[],
+  profiles: readonly ProfileDef[],
+  defaultProfile: string | null | undefined,
+  networks?: readonly NetworkDef[],
+): Map<string, Protection> {
+  const compiled = compileClients(clients);
+  const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
+  const profileById = new Map(profiles.map((p) => [p.id ?? "", p]));
+  let admissions: CompiledAdmissions | null = null;
+  const getAdmissions = () => {
+    admissions ??= new CompiledAdmissions(compiled, {
+      profiles: profiles.length > 0 ? profiles : undefined,
+      networks,
+      assumeAdmittedWithoutProfiles: profiles.length === 0,
+    });
+    return admissions;
+  };
+  const map = new Map<string, Protection>();
+  for (const device of devices) {
+    map.set(device.key, protectionForCompiled(device, compiled, clientByName, profileById, getAdmissions, defaultProfile));
+  }
+  return map;
 }
 
 /** A device's protection: core's `configured` when the device carries it, else worked out by edge/core selection rules at `last_ip`. */
@@ -96,29 +170,19 @@ export function protectionFor(
   defaultProfile: string | null | undefined,
   networks?: readonly NetworkDef[],
 ): Protection {
-  if (device.configured) {
-    const naming = device.configured.client ? null : clientEntryFor(device, clients);
-    return protectionOf(device.configured, device.client ?? null, clients, profiles, naming);
-  }
   const compiled = compileClients(clients);
-  const admissions = new CompiledAdmissions(compiled, {
-    profiles: profiles.length > 0 ? profiles : undefined,
-    networks,
-    assumeAdmittedWithoutProfiles: profiles.length === 0,
-  });
-  const out = evaluateAt(compiled, admissions, deviceMac(device), lastIpOf(device), defaultProfile ?? null);
-  const effectiveEntry = out.profileClient ?? out.naming;
-  const loggedClient = device.client ?? null;
-  const source: ProfileSource = out.source === "client" ? "client" : out.source === "default" ? "default" : "none";
-  return {
-    entry: effectiveEntry?.entry ?? null,
-    matchedBy: effectiveEntry?.matchedBy ?? null,
-    profileId: out.profileId,
-    profile: profiles.find((p) => p.id === out.profileId) ?? null,
-    source,
-    loggedClient,
-    agrees: loggedClient === (effectiveEntry?.entry.name ?? null),
+  const clientByName = new Map(clients.map((x) => [x.name ?? "", x]));
+  const profileById = new Map(profiles.map((p) => [p.id ?? "", p]));
+  let admissions: CompiledAdmissions | null = null;
+  const getAdmissions = () => {
+    admissions ??= new CompiledAdmissions(compiled, {
+      profiles: profiles.length > 0 ? profiles : undefined,
+      networks,
+      assumeAdmittedWithoutProfiles: profiles.length === 0,
+    });
+    return admissions;
   };
+  return protectionForCompiled(device, compiled, clientByName, profileById, getAdmissions, defaultProfile);
 }
 
 export function devicesOf(entry: Pick<ClientDef, "name" | "macs" | "source_ips">, devices: SeenDevice[], clients: ClientDef[]): SeenDevice[] {
@@ -199,11 +263,23 @@ export interface DraftShadowedSlot {
   address: string | null;
   winner: ClientDef;
   reason: ShadowReason;
+  outcome: SelectionOutcome;
 }
 
 export interface DraftShadowedDevice {
   device: SeenDevice;
   addresses: DraftShadowedSlot[];
+}
+
+export interface DraftIndirectSlot {
+  address: string | null;
+  before: SelectionOutcome;
+  after: SelectionOutcome;
+}
+
+export interface DraftIndirectDevice {
+  device: SeenDevice;
+  addresses: DraftIndirectSlot[];
 }
 
 export interface DraftUnknownSlot {
@@ -232,6 +308,8 @@ export interface ClientDraftImpact {
   profileOnly: DraftProfileOnlyDevice[];
   /** When editing an existing entry: seen devices/addresses that were named or profiled by `saved` and leave it after the edit. */
   lost: DraftLostDevice[];
+  /** Seen devices/addresses whose effective protection changes indirectly (e.g. through a profile's client-referenced `admitted_sources`). */
+  indirect: DraftIndirectDevice[];
   /** Seen devices/addresses matching the draft's valid MACs or ranges definitively beaten by another entry for both naming and profile. */
   shadowed: DraftShadowedDevice[];
   /** Seen devices/addresses matching the draft where an earlier entry's unread profiles/networks blocked a definite result. */
@@ -240,6 +318,8 @@ export interface ClientDraftImpact {
   validMatchers: number;
   /** Known admission status of `draft.profile` itself (e.g. `denies_all` for empty `admitted_sources: []`, or `unknown` when unread). */
   draftProfileStatus: ProfileStatus;
+  /** Known admission status of `saved?.profile` against the pre-edit configuration. */
+  savedProfileStatus: ProfileStatus;
   /** Known status of `defaultProfile` (distinguishing `none`, `denies_all`, `missing`, and `unknown` when settings/profiles/networks are unread). */
   defaultProfileStatus: ProfileStatus;
 }
@@ -280,8 +360,8 @@ export function evaluateClientDraft(
   const afterCompiled = compileClients(list);
   const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
   const savedIndex = saved !== undefined ? clients.findIndex((c) => c.name === saved.name) : -1;
-  const beforeCompiled = saved !== undefined ? compileClients(clients) : null;
-  const beforeAdmissions = beforeCompiled ? new CompiledAdmissions(beforeCompiled, ctx) : null;
+  const beforeCompiled = compileClients(clients);
+  const beforeAdmissions = new CompiledAdmissions(beforeCompiled, ctx);
 
   const draftMacs = new Set<string>();
   for (const m of draft.macs ?? []) {
@@ -296,16 +376,18 @@ export function evaluateClientDraft(
   const validMatchers = draftMacs.size + draftRanges.length;
 
   const draftProfileStatus = summarizeProfileStatus(draft.profile ?? null, afterAdmissions);
+  const savedProfileStatus = summarizeProfileStatus(saved?.profile ?? null, beforeAdmissions);
   const defaultProfileStatus = summarizeProfileStatus(defaultProfile, afterAdmissions, "settings");
 
   const named: DraftNamedDevice[] = [];
   const profileOnly: DraftProfileOnlyDevice[] = [];
   const lost: DraftLostDevice[] = [];
+  const indirect: DraftIndirectDevice[] = [];
   const shadowed: DraftShadowedDevice[] = [];
   const unknown: DraftUnknownDevice[] = [];
 
   if (validMatchers === 0 && saved === undefined) {
-    return { draftIndex, named, profileOnly, lost, shadowed, unknown, validMatchers, draftProfileStatus, defaultProfileStatus };
+    return { draftIndex, named, profileOnly, lost, indirect, shadowed, unknown, validMatchers, draftProfileStatus, savedProfileStatus, defaultProfileStatus };
   }
 
   for (const device of devices) {
@@ -316,6 +398,7 @@ export function evaluateClientDraft(
     const namedSlots: AddressOutcome[] = [];
     const profileOnlySlots: DraftProfileOnlySlot[] = [];
     const lostSlots: DraftLostSlot[] = [];
+    const indirectSlots: DraftIndirectSlot[] = [];
     const shadowedSlots: DraftShadowedSlot[] = [];
     const unknownSlots: DraftUnknownSlot[] = [];
 
@@ -327,22 +410,22 @@ export function evaluateClientDraft(
       const matchesByRange = ip !== null && draftRanges.some((r) => rangeContains(r, ip));
       const draftMatchesSlot = matchesByMac || matchesByRange;
 
-      const before = beforeCompiled && beforeAdmissions ? evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile) : null;
-      const wasNamedBySaved = before !== null && savedIndex !== -1 && before.naming?.index === savedIndex;
-      const wasProfiledBySaved = before !== null && savedIndex !== -1 && before.profileClient?.index === savedIndex;
-      const wasUnknownOnSaved = before !== null && savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex;
-      const wasTouchedBefore = wasNamedBySaved || wasProfiledBySaved || wasUnknownOnSaved;
-
-      if (!draftMatchesSlot && !wasTouchedBefore) continue;
-
+      const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile);
       const after = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile);
+      const wasNamedBySaved = saved !== undefined && savedIndex !== -1 && before.naming?.index === savedIndex;
+      const wasProfiledBySaved = saved !== undefined && savedIndex !== -1 && before.profileClient?.index === savedIndex;
+      const wasUnknownOnSaved = saved !== undefined && savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex;
+      const wasTouchedBefore = wasNamedBySaved || wasProfiledBySaved || wasUnknownOnSaved;
+      const changedEffectively = outcomeChanged(before, after);
+
+      if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively) continue;
 
       if (after.naming?.index === draftIndex) {
         namedSlots.push({
           address,
           matchedBy: after.naming.matchedBy,
           outcome: after,
-          before,
+          before: saved !== undefined ? before : null,
         });
         continue;
       }
@@ -352,7 +435,7 @@ export function evaluateClientDraft(
           address,
           namedBy: after.naming.entry,
           outcome: after,
-          before,
+          before: saved !== undefined ? before : null,
         });
         continue;
       }
@@ -365,6 +448,13 @@ export function evaluateClientDraft(
           before,
           after,
         });
+        continue;
+      }
+
+      // Effective protection changed without this entry naming or supplying the profile directly
+      // (for example, narrowing/widening a client entry referenced by another profile's `admitted_sources`).
+      if (changedEffectively) {
+        indirectSlots.push({ address, before, after });
         continue;
       }
 
@@ -385,17 +475,18 @@ export function evaluateClientDraft(
         const winnerBest = ip ? (rangeMatchesForIp(afterCompiled, ip)[0]?.prefixLen ?? -1) : -1;
         reason = winnerBest > draftBest ? "more_specific_range" : "earlier";
       }
-      shadowedSlots.push({ address, winner: winner.entry, reason });
+      shadowedSlots.push({ address, winner: winner.entry, reason, outcome: after });
     }
 
     if (namedSlots.length > 0) named.push({ device, addresses: namedSlots });
     if (profileOnlySlots.length > 0) profileOnly.push({ device, addresses: profileOnlySlots });
     if (lostSlots.length > 0) lost.push({ device, addresses: lostSlots });
+    if (indirectSlots.length > 0) indirect.push({ device, addresses: indirectSlots });
     if (shadowedSlots.length > 0) shadowed.push({ device, addresses: shadowedSlots });
     if (unknownSlots.length > 0) unknown.push({ device, addresses: unknownSlots });
   }
 
-  return { draftIndex, named, profileOnly, lost, shadowed, unknown, validMatchers, draftProfileStatus, defaultProfileStatus };
+  return { draftIndex, named, profileOnly, lost, indirect, shadowed, unknown, validMatchers, draftProfileStatus, savedProfileStatus, defaultProfileStatus };
 }
 
 export interface EntryAddressChange {
@@ -410,7 +501,13 @@ export interface EntryDeviceChange {
   addresses: EntryAddressChange[];
 }
 
-function outcomeChanged(before: SelectionOutcome, after: SelectionOutcome): boolean {
+export interface EntryChangeEvaluation {
+  changes: EntryDeviceChange[];
+  /** Every canonical address transition for the focus device (including unchanged addresses). */
+  subject?: EntryAddressChange[];
+}
+
+export function outcomeChanged(before: SelectionOutcome, after: SelectionOutcome): boolean {
   return (
     before.source !== after.source ||
     before.profileId !== after.profileId ||
@@ -418,6 +515,76 @@ function outcomeChanged(before: SelectionOutcome, after: SelectionOutcome): bool
     before.unknownCause !== after.unknownCause ||
     before.unknownProfile !== after.unknownProfile
   );
+}
+
+function evaluateDeviceSlots(
+  device: SeenDevice,
+  beforeCompiled: CompiledClients,
+  beforeAdmissions: CompiledAdmissions,
+  afterCompiled: CompiledClients,
+  afterAdmissions: CompiledAdmissions,
+  defaultProfile: string | null | undefined,
+): EntryAddressChange[] {
+  const mac = deviceMac(device);
+  const canonicalIps = canonicalDeviceIps(device);
+  const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+  return evalSlots.map((slot) => {
+    const ip = slot?.ip ?? null;
+    const address = slot?.label ?? null;
+    return {
+      address,
+      before: evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile),
+      after: evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile),
+    };
+  });
+}
+
+/**
+ * Evaluates replacing or deleting an existing client entry (`next === null` deletes it) once across
+ * `devices`, optionally returning every canonical address transition (even unchanged) for `subjectDevice`.
+ */
+export function evaluateEntryChangeWithSubject(
+  saved: ClientDef,
+  next: ClientDef | null,
+  clients: readonly ClientDef[],
+  devices: readonly SeenDevice[],
+  defaultProfile: string | null | undefined,
+  ctx?: SelectionContext,
+  subjectDevice?: SeenDevice,
+): EntryChangeEvaluation {
+  const savedIndex = clients.findIndex((c) => c.name === saved.name);
+  const beforeCompiled = compileClients(clients);
+  const beforeAdmissions = new CompiledAdmissions(beforeCompiled, ctx);
+  const afterList = next === null ? clients.filter((c) => c.name !== saved.name) : clientsWithDraft(clients, next, saved).list;
+  const afterCompiled = compileClients(afterList);
+  const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
+  const changes: EntryDeviceChange[] = [];
+  let subject: EntryAddressChange[] | undefined;
+
+  for (const device of devices) {
+    const allSlots = evaluateDeviceSlots(device, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
+    if (subjectDevice && device.key === subjectDevice.key) {
+      subject = allSlots;
+    }
+    const addrChanges = allSlots.filter(({ before, after }) =>
+      next === null
+        ? before.naming?.entry.name === saved.name ||
+          before.profileClient?.entry.name === saved.name ||
+          (savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
+          outcomeChanged(before, after)
+        : outcomeChanged(before, after) ||
+          (savedIndex !== -1 &&
+            ((before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
+              (after.source === "unknown" && after.unknownClientIndex === savedIndex))),
+    );
+    if (addrChanges.length > 0) {
+      changes.push({ device, addresses: addrChanges });
+    }
+  }
+  if (subjectDevice && subject === undefined) {
+    subject = evaluateDeviceSlots(subjectDevice, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
+  }
+  return { changes, subject };
 }
 
 /**
@@ -433,43 +600,41 @@ export function evaluateEntryChange(
   defaultProfile: string | null | undefined,
   ctx?: SelectionContext,
 ): EntryDeviceChange[] {
-  const savedIndex = clients.findIndex((c) => c.name === saved.name);
-  const beforeCompiled = compileClients(clients);
-  const beforeAdmissions = new CompiledAdmissions(beforeCompiled, ctx);
-  const afterList = next === null ? clients.filter((c) => c.name !== saved.name) : clientsWithDraft(clients, next, saved).list;
-  const afterCompiled = compileClients(afterList);
-  const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
-  const out: EntryDeviceChange[] = [];
+  return evaluateEntryChangeWithSubject(saved, next, clients, devices, defaultProfile, ctx).changes;
+}
 
+/**
+ * Computes which seen devices change protection when the default profile changes from `currentDefault`
+ * to `nextDefault`, compiling client ranges and admissions once for the entire device list.
+ */
+export function evaluateDefaultChange(
+  currentDefault: string | null,
+  nextDefault: string | null,
+  clients: readonly ClientDef[],
+  devices: readonly SeenDevice[],
+  ctx?: SelectionContext,
+): EntryDeviceChange[] {
+  const compiled = compileClients(clients);
+  const admissions = new CompiledAdmissions(compiled, {
+    ...ctx,
+    assumeAdmittedWithoutProfiles: ctx?.profiles === undefined,
+  });
+  const out: EntryDeviceChange[] = [];
   for (const device of devices) {
     const mac = deviceMac(device);
     const canonicalIps = canonicalDeviceIps(device);
     const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
     const addrChanges: EntryAddressChange[] = [];
-
     for (const slot of evalSlots) {
       const ip = slot?.ip ?? null;
       const address = slot?.label ?? null;
-      const before = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile);
-      const after = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile);
-      const touched =
-        next === null
-          ? before.naming?.entry.name === saved.name ||
-            before.profileClient?.entry.name === saved.name ||
-            (savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
-            outcomeChanged(before, after)
-          : outcomeChanged(before, after) ||
-            (savedIndex !== -1 &&
-              ((before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
-                (after.source === "unknown" && after.unknownClientIndex === savedIndex)));
-      if (touched) {
+      const before = evaluateAt(compiled, admissions, mac, ip, currentDefault);
+      const after = evaluateAt(compiled, admissions, mac, ip, nextDefault);
+      if (outcomeChanged(before, after)) {
         addrChanges.push({ address, before, after });
       }
     }
-
-    if (addrChanges.length > 0) {
-      out.push({ device, addresses: addrChanges });
-    }
+    if (addrChanges.length > 0) out.push({ device, addresses: addrChanges });
   }
   return out;
 }

@@ -113,8 +113,17 @@ export function WhyProfile({ r }: { r: LogDetail }) {
               notReadyText
             ) : now?.dependsOnMac ? (
               <span>
-                Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
-                <SafeText mono>{now.dependsOnMac.entry}</SafeText>, not all.
+                {now.dependsOnMac.reason === "mac_or_range" ? (
+                  <>
+                    Depends on the device&apos;s MAC, which the record does not hold: <SafeText mono>{now.dependsOnMac.entry}</SafeText> matches both by MAC and by source range, and the profile{" "}
+                    <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits by MAC.
+                  </>
+                ) : (
+                  <>
+                    Depends on the device&apos;s MAC, which the record does not hold: the profile <SafeText mono>{now.dependsOnMac.profile}</SafeText> admits some of the MACs of the client entry{" "}
+                    <SafeText mono>{now.dependsOnMac.entry}</SafeText>, not all.
+                  </>
+                )}
               </span>
             ) : now?.profileId ? (
               <span>
@@ -126,6 +135,10 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 ) : now.through.kind === "range_entry" ? (
                   <>
                     , through the client entry <SafeText mono>{now.through.entry}</SafeText> (its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
+                  </>
+                ) : now.through.kind === "mac_or_range_entry" ? (
+                  <>
+                    , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists MACs and its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
                   </>
                 ) : now.passedOver.length > 0 ? (
                   ", the default profile: no client entry that names this source gives it a profile"

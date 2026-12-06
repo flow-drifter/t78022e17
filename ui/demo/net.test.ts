@@ -55,11 +55,16 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     const request = demo();
     const create = (id: string, entry: string) => request("POST", "/networks", { id, name: id, entries: [entry] }).status;
     expect(create("a", "2001:db8::/64")).toBe(201);
+    expect(create("v4-pad", "10.0.0.0/08")).toBe(201);
+    expect(create("v6-pad", "2001:db8::/064")).toBe(201);
+    expect(create("v6-zeros", "2001:db8::/000")).toBe(201);
     expect(create("mapped", "::ffff:192.168.1.0/120")).toBe(201);
     expect(create("b", "2001:db8::/129")).toBe(422);
     expect(create("c", ":")).toBe(422);
-    expect(create("zeros-v4", "192.168.1.0/000")).toBe(422);
-    expect(create("zeros-v6", "2001:db8::/000")).toBe(422);
+    expect(create("wide-v4-a", "192.168.1.0/024")).toBe(422);
+    expect(create("wide-v4-b", "192.168.1.0/000")).toBe(422);
+    expect(create("wide-v6-a", "2001:db8::/0064")).toBe(422);
+    expect(create("wide-v6-b", "2001:db8::/0000")).toBe(422);
     expect(create("empty-prefix", "192.168.1.0/")).toBe(422);
     expect(create("octal-v4", "192.168.01.0/24")).toBe(422);
   });

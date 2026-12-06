@@ -57,7 +57,7 @@ export interface Consumer {
 }
 
 export type Consumers =
-  | { state: "known"; items: Consumer[] }
+  | { state: "known"; items: Consumer[]; /** Set when the source list was truncated/incomplete (e.g. core's 5,000-device cap). */ incomplete?: string }
   /** Still being read. The action waits. */
   | { state: "loading" }
   /** Could not be read: the dialog says so, and the action is still possible, knowingly. */
@@ -115,7 +115,13 @@ export function ConfirmImpact({
                 ) : (
                   <div>
                     <p className="font-medium">
-                      {items.length === 1 ? "This affects 1 other object:" : `This affects ${items.length} other objects:`}
+                      {consumers.incomplete
+                        ? items.length === 1
+                          ? "This affects at least 1 other object:"
+                          : `This affects at least ${items.length} other objects:`
+                        : items.length === 1
+                          ? "This affects 1 other object:"
+                          : `This affects ${items.length} other objects:`}
                     </p>
                     <ul className="mt-1 max-h-56 space-y-1 overflow-y-auto" aria-label="Affected objects">
                       {items.slice(0, SHOWN).map((c) => (
@@ -137,6 +143,9 @@ export function ConfirmImpact({
                     </ul>
                   </div>
                 ))}
+              {consumers.state === "known" && consumers.incomplete && (
+                <p className="rounded-md border border-attention/50 bg-attention-surface p-2 text-small text-attention-foreground">{consumers.incomplete}</p>
+              )}
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>

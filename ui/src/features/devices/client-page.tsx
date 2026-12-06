@@ -20,15 +20,18 @@ import type { ClientDef, SeenDevice } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
-import { CLIENTS_FOLLOW, useSeenDevices } from "./devices-page";
+import { CLIENTS_FOLLOW, isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { PRIVATE_MAC_TEXT, deviceLabel, isHyperVMac, isPrivateMac, newClientOf, normalizeMac } from "./mac";
 import {
+  canonicalDeviceIps,
   deviceMac,
   evaluateClientDraft,
   evaluateEntryChange,
   inRange,
+  outcomeChanged,
   parseIp,
   type DraftLostSlot,
+  type EntryDeviceChange,
   type SelectionOutcome,
   type UnknownCause,
 } from "./protection";
@@ -130,20 +133,127 @@ function summarizeLabeledOutcomes(items: LabeledOutcome[]): string {
     .join("; ");
 }
 
-function describeLostEffect(slot: DraftLostSlot): string {
+function describeBeforeSimple(o: SelectionOutcome, ownEntryName?: string): string {
+  if (o.source === "client" && o.profileClient) {
+    return ownEntryName && o.profileClient.entry.name === ownEntryName
+      ? `profile ${o.profileId}`
+      : `profile ${o.profileId} (from ${o.profileClient.entry.name})`;
+  }
+  if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
+  if (o.source === "unknown") return `an unknown profile (${unknownCauseText(o.unknownCause)})`;
+  return "no profile";
+}
+
+function describeEffectiveTransition(before: SelectionOutcome, after: SelectionOutcome, ownEntryName?: string): string {
+  if (before.source === "unknown") {
+    return `protection was not known yet (${unknownCauseText(before.unknownCause)}), now gets ${describeOutcome(after)}`;
+  }
+  if (after.source === "unknown") {
+    return `leaves ${describeBeforeSimple(before, ownEntryName)} (${describeOutcome(after)})`;
+  }
+  if (
+    before.source === "client" &&
+    after.source === "client" &&
+    before.profileId === after.profileId &&
+    before.profileClient?.entry.name !== after.profileClient?.entry.name
+  ) {
+    return `keeps profile ${after.profileId} (from ${after.profileClient?.entry.name} instead of ${before.profileClient?.entry.name})`;
+  }
+  if (after.source === "none") {
+    return `loses ${describeBeforeSimple(before, ownEntryName)}: queries will be refused`;
+  }
+  return `goes from ${describeBeforeSimple(before, ownEntryName)} to ${describeOutcome(after)}`;
+}
+
+function pluralizeEffect(effect: string, count: number): string {
+  if (count === 1) return effect;
+  return effect.replace(/^(goes|loses|leaves|keeps|is) /, (_, v: string) =>
+    v === "is" ? "are " : `${v === "goes" ? "go" : v.slice(0, -1)} `,
+  );
+}
+
+function describeLostEffect(slot: DraftLostSlot, ownEntryName?: string): string {
   if (slot.leftProfile) {
     if (slot.before.source === "unknown") {
       return `leaves this entry (now gets ${describeOutcome(slot.after)})`;
     }
     if (slot.after.source === "unknown") {
-      return `loses profile ${slot.before.profileId} (${describeOutcome(slot.after)})`;
+      return `loses ${describeBeforeSimple(slot.before, ownEntryName)} (${describeOutcome(slot.after)})`;
     }
     if (slot.after.source === "none") {
-      return `loses profile ${slot.before.profileId}: queries will be refused`;
+      return `loses ${describeBeforeSimple(slot.before, ownEntryName)}: queries will be refused`;
     }
-    return `goes from profile ${slot.before.profileId} to ${describeOutcome(slot.after)}`;
+    return `goes from ${describeBeforeSimple(slot.before, ownEntryName)} to ${describeOutcome(slot.after)}`;
+  }
+  if (outcomeChanged(slot.before, slot.after)) {
+    return describeEffectiveTransition(slot.before, slot.after, ownEntryName);
   }
   return slot.after.naming ? `is named by ${slot.after.naming.entry.name} instead` : "is no longer named by this entry";
+}
+
+function describeAddrDelete(before: SelectionOutcome, after: SelectionOutcome, savedName: string | undefined): string {
+  if (outcomeChanged(before, after)) {
+    if (before.source === "client" && after.source === "none" && before.profileClient?.entry.name === savedName) {
+      return `loses profile ${before.profileId}: its queries will be refused`;
+    }
+    if (before.source === "client" && after.source === "unknown" && before.profileClient?.entry.name === savedName) {
+      return `loses profile ${before.profileId} (${describeOutcome(after)})`;
+    }
+    if (before.source === "client" && after.source === "client" && before.profileId === after.profileId && before.profileClient?.entry.name === savedName && after.profileClient) {
+      return `gets profile ${after.profileId} from ${after.profileClient.entry.name} instead`;
+    }
+    return describeEffectiveTransition(before, after, savedName);
+  }
+  if (before.source === "unknown") {
+    return `effect is not known yet (${unknownCauseText(before.unknownCause)})`;
+  }
+  return after.naming ? `is named by ${after.naming.entry.name} instead` : "is no longer named";
+}
+
+function describeDeleteSummary(
+  deleteChanges: EntryDeviceChange[] | null,
+  defaultProfile: string | null | undefined,
+  partial: boolean,
+  loadedCount: number,
+): string {
+  const rulesSentence = "Rules that match the client's name or tags stop matching them.";
+  const partialSuffix = partial ? ` Only the first ${loadedCount} seen devices were loaded, so more devices in the retained log may also change.` : "";
+  const fallbackWord =
+    defaultProfile === undefined
+      ? "the default profile"
+      : defaultProfile
+        ? `the default profile (${defaultProfile})`
+        : "no profile (queries refused)";
+  if (!deleteChanges || deleteChanges.length === 0) {
+    return `Once edges apply the change, any matching device falls back to another matching client entry (such as a broader source range) or ${fallbackWord}. ${rulesSentence}${partialSuffix}`;
+  }
+  let hasClient = false;
+  let hasDefault = false;
+  let hasRefused = false;
+  let hasUnknown = false;
+  let hasNamingOnly = false;
+  for (const ch of deleteChanges) {
+    for (const a of ch.addresses) {
+      if (outcomeChanged(a.before, a.after)) {
+        if (a.after.source === "client") hasClient = true;
+        else if (a.after.source === "default") hasDefault = true;
+        else if (a.after.source === "none") hasRefused = true;
+        else hasUnknown = true;
+      } else {
+        hasNamingOnly = true;
+      }
+    }
+  }
+  const dests: string[] = [];
+  if (hasClient) dests.push("another matching client entry");
+  if (hasDefault) dests.push(defaultProfile ? `the default profile (${defaultProfile})` : "the default profile");
+  if (hasRefused) dests.push("no profile (queries refused)");
+  if (hasUnknown) dests.push("an unknown fallback profile");
+  if (dests.length === 0 && hasNamingOnly) {
+    return `Affected seen devices keep their current profile once edges apply the change; only client naming changes. ${rulesSentence}${partialSuffix}`;
+  }
+  const joined = dests.length <= 2 ? dests.join(" or ") : `${dests.slice(0, -1).join(", ")}, or ${dests[dests.length - 1]}`;
+  return `Once edges apply the change, affected devices move to ${joined}. ${rulesSentence}${partialSuffix}`;
 }
 
 /** Who the entry reaches and what changes for them, with the form's current values (DESIGN §6.9). */
@@ -153,44 +263,68 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   const profiles = useEntities("profiles");
   const networks = useEntities("networks");
   const settings = useSettings();
-  if (!devices.data || !clients.data) return <ImpactNote title="Who this entry reaches" lines={[]} unknown="Which seen devices this entry names is not known yet." />;
   // Distinguish unread/failed settings (`undefined`) from loaded settings with no default (`null`).
   const def = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const draftName = draft.name.trim();
-  const clientBody: ClientDef = {
-    ...(saved ?? {}),
-    name: draftName,
-    macs: draft.macs.map((m) => normalizeMac(m) ?? m),
-    source_ips: draft.source_ips,
-    profile: draft.profile,
-    tags: draft.tags,
-  };
-  const impact = evaluateClientDraft(clientBody, saved, clients.data, devices.data.items, def, {
-    profiles: profiles.data,
-    networks: networks.data,
-  });
+  const clientBody: ClientDef = React.useMemo(
+    () => ({
+      ...(saved ?? {}),
+      name: draftName,
+      macs: draft.macs.map((m) => normalizeMac(m) ?? m),
+      source_ips: draft.source_ips,
+      profile: draft.profile,
+      tags: draft.tags,
+    }),
+    [saved, draftName, draft.macs, draft.source_ips, draft.profile, draft.tags],
+  );
+  const deviceItems = devices.data?.items;
+  const impact = React.useMemo(() => {
+    if (!deviceItems || !clients.data) return null;
+    return evaluateClientDraft(clientBody, saved, clients.data, deviceItems, def, {
+      profiles: profiles.data,
+      networks: networks.data,
+    });
+  }, [clientBody, saved, clients.data, deviceItems, def, profiles.data, networks.data]);
 
-  // Track which devices span multiple buckets so per-address labels disambiguate partial reach/loss.
+  if (!devices.data || !clients.data || !impact) {
+    return <ImpactNote title="Who this entry reaches" lines={[]} unknown="Which seen devices this entry names is not known yet." />;
+  }
+
+  const partial = isDeviceListPartial(devices.data);
+  const loadedCount = devices.data.items.length;
+  const atLeast = partial ? "at least " : "";
+
+  // Track devices spanning multiple buckets or matching only a strict subset of their canonical IPs
+  // so dual-stack labels disambiguate partial reach/loss deterministically.
   const bucketCount = new Map<string, number>();
-  const bump = (key: string) => bucketCount.set(key, (bucketCount.get(key) ?? 0) + 1);
-  for (const x of impact.named) bump(x.device.key);
-  for (const x of impact.profileOnly) bump(x.device.key);
-  for (const x of impact.lost) bump(x.device.key);
-  for (const x of impact.shadowed) bump(x.device.key);
-  for (const x of impact.unknown) bump(x.device.key);
+  const totalIpsByKey = new Map<string, number>();
+  const recordDevice = (d: SeenDevice) => {
+    bucketCount.set(d.key, (bucketCount.get(d.key) ?? 0) + 1);
+    if (!totalIpsByKey.has(d.key)) totalIpsByKey.set(d.key, canonicalDeviceIps(d).length);
+  };
+  for (const x of impact.named) recordDevice(x.device);
+  for (const x of impact.profileOnly) recordDevice(x.device);
+  for (const x of impact.lost) recordDevice(x.device);
+  for (const x of impact.indirect) recordDevice(x.device);
+  for (const x of impact.shadowed) recordDevice(x.device);
+  for (const x of impact.unknown) recordDevice(x.device);
 
-  const labelFor = (d: SeenDevice, address: string | null, forceAddress: boolean): string =>
-    address !== null && (forceAddress || (bucketCount.get(d.key) ?? 0) > 1) ? `${deviceLabel(d)} (${address})` : deviceLabel(d);
+  const isSplitDevice = (d: SeenDevice, slotCount: number, force = false): boolean =>
+    force || (bucketCount.get(d.key) ?? 0) > 1 || ((totalIpsByKey.get(d.key) ?? 0) > 1 && slotCount < (totalIpsByKey.get(d.key) ?? 0));
+
+  const labelFor = (d: SeenDevice, address: string | null, split: boolean): string =>
+    address !== null && split ? `${deviceLabel(d)} (${address})` : deviceLabel(d);
 
   const namedSlots: LabeledOutcome[] = [];
   for (const item of impact.named) {
     const distinctOutcomes = new Set(item.addresses.map((a) => outcomeKey(a.outcome))).size;
-    if (distinctOutcomes <= 1 && (bucketCount.get(item.device.key) ?? 0) <= 1) {
+    const split = isSplitDevice(item.device, item.addresses.length, distinctOutcomes > 1);
+    if (!split) {
       const first = item.addresses[0];
       if (first) namedSlots.push({ label: deviceLabel(item.device), outcome: first.outcome });
     } else {
       for (const a of item.addresses) {
-        namedSlots.push({ label: labelFor(item.device, a.address, distinctOutcomes > 1), outcome: a.outcome });
+        namedSlots.push({ label: labelFor(item.device, a.address, true), outcome: a.outcome });
       }
     }
   }
@@ -198,21 +332,49 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   const profileChanged = saved !== undefined && (saved.profile ?? null) !== (draft.profile ?? null);
   const beforeLabel = (() => {
     if (!profileChanged) return "";
-    if (saved.profile) return ` Before this change: ${saved.profile}.`;
-    const beforeLabels = new Set(
-      impact.named
-        .flatMap((x) => x.addresses)
-        .map((a) => a.before)
-        .filter((b): b is SelectionOutcome => b !== null)
-        .map(describeShortBefore),
-    );
-    if (beforeLabels.size === 1) return ` Before this change: ${[...beforeLabels][0]}.`;
-    if (def === undefined) return "";
+    // Derive previous assignment from actual before-edit effective outcomes of affected slots,
+    // rather than blindly repeating `saved.profile` or collapsing heterogeneous dual-stack outcomes.
+    const beforeSource = impact.named.length > 0 ? impact.named : impact.profileOnly;
+    const beforeEntries: { label: string; text: string }[] = [];
+    for (const item of beforeSource) {
+      const valid = item.addresses.filter((a): a is typeof a & { before: SelectionOutcome } => a.before !== null);
+      if (valid.length === 0) continue;
+      const texts = valid.map((a) => ({ address: a.address, text: describeShortBefore(a.before) }));
+      const distinct = new Set(texts.map((t) => t.text)).size;
+      const split = isSplitDevice(item.device, valid.length, distinct > 1);
+      if (!split && texts[0]) {
+        beforeEntries.push({ label: deviceLabel(item.device), text: texts[0].text });
+      } else {
+        for (const t of texts) beforeEntries.push({ label: labelFor(item.device, t.address, true), text: t.text });
+      }
+    }
+    if (beforeEntries.length > 0) {
+      const distinctTexts = new Set(beforeEntries.map((e) => e.text));
+      if (distinctTexts.size === 1) return ` Before this change: ${[...distinctTexts][0]}.`;
+      const grouped = new Map<string, string[]>();
+      for (const e of beforeEntries) {
+        const list = grouped.get(e.text);
+        if (list) list.push(e.label);
+        else grouped.set(e.text, [e.label]);
+      }
+      const summary = [...grouped.entries()].map(([text, labels]) => `${formatList(labels, 4)} had ${text}`).join("; ");
+      return ` Before this change: ${summary}.`;
+    }
+    if (saved.profile) {
+      if (impact.savedProfileStatus.kind === "denies_all") return ` Before this change: ${saved.profile} (admits no sources; fell through).`;
+      if (impact.savedProfileStatus.kind === "missing") return ` Before this change: ${saved.profile} (does not exist; fell through).`;
+      if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
+      return ` Before this change: ${saved.profile}.`;
+    }
+    if (impact.defaultProfileStatus.kind === "unknown") return "";
+    if (impact.defaultProfileStatus.kind === "denies_all" || impact.defaultProfileStatus.kind === "missing") {
+      return " Before this change: no profile (fell through).";
+    }
     return ` Before this change: ${def ? `the default (${def})` : "no profile"}.`;
   })();
 
   const namedDisplayLabels = impact.named.flatMap((x) => {
-    const split = (bucketCount.get(x.device.key) ?? 0) > 1;
+    const split = isSplitDevice(x.device, x.addresses.length);
     return split ? x.addresses.map((a) => labelFor(x.device, a.address, true)) : [deviceLabel(x.device)];
   });
 
@@ -222,10 +384,14 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       : impact.validMatchers === 0
         ? "None of its MAC addresses or source ranges is complete and valid yet, so it names no device."
         : impact.named.length > 0
-          ? `It names ${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
-          : impact.profileOnly.length > 0
-            ? "It names no device seen in the retained query log."
-            : "It names no device seen in the retained query log. It still applies to a device that matches later.";
+          ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
+          : partial
+            ? impact.profileOnly.length > 0
+              ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
+              : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
+            : impact.profileOnly.length > 0
+              ? "It names no device seen in the retained query log."
+              : "It names no device seen in the retained query log. It still applies to a device that matches later.";
 
   let knownProfileOnlyDevices = 0;
   const knownProfileOnlyLabels: string[] = [];
@@ -233,7 +399,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
   for (const item of impact.profileOnly) {
     const knownAddrs = item.addresses.filter((a) => a.outcome.source === "client");
     const unkAddrs = item.addresses.filter((a) => a.outcome.source === "unknown");
-    const split = (bucketCount.get(item.device.key) ?? 0) > 1 || (knownAddrs.length > 0 && unkAddrs.length > 0);
+    const split = isSplitDevice(item.device, item.addresses.length, knownAddrs.length > 0 && unkAddrs.length > 0);
     if (knownAddrs.length > 0) {
       knownProfileOnlyDevices += 1;
       if (split) for (const a of knownAddrs) knownProfileOnlyLabels.push(labelFor(item.device, a.address, true));
@@ -246,7 +412,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
 
   const profileOnlyLine =
     knownProfileOnlyDevices > 0 &&
-    `It ${impact.named.length > 0 ? "also " : ""}gives profile ${draft.profile} to ${knownProfileOnlyDevices} seen ${knownProfileOnlyDevices === 1 ? "device" : "devices"} named by another entry with no usable profile: ${formatList(knownProfileOnlyLabels, 6)}.`;
+    `It ${impact.named.length > 0 ? "also " : ""}gives profile ${draft.profile} to ${atLeast}${knownProfileOnlyDevices} seen ${knownProfileOnlyDevices === 1 ? "device" : "devices"} named by another entry with no usable profile: ${formatList(knownProfileOnlyLabels, 6)}.`;
 
   const unknownProfileOnlyLine =
     unknownProfileOnly.length > 0 &&
@@ -256,9 +422,9 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     if (impact.lost.length === 0) return false;
     const groups = new Map<string, { effect: string; labels: string[] }>();
     for (const item of impact.lost) {
-      const effects = item.addresses.map((a) => ({ a, effect: describeLostEffect(a) }));
+      const effects = item.addresses.map((a) => ({ a, effect: describeLostEffect(a, saved?.name) }));
       const distinct = new Set(effects.map((e) => e.effect)).size;
-      const split = distinct > 1 || (bucketCount.get(item.device.key) ?? 0) > 1;
+      const split = isSplitDevice(item.device, item.addresses.length, distinct > 1);
       if (!split && effects[0]) {
         const eff = effects[0].effect;
         const g = groups.get(eff);
@@ -274,18 +440,51 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       }
     }
     const summary = [...groups.values()]
-      .map(({ effect, labels }) => `${formatList(labels, 4)} ${labels.length === 1 ? effect : effect.replace(/^(goes|loses|leaves|is) /, (_, v: string) => (v === "is" ? "are " : `${v === "goes" ? "go" : v.slice(0, -1)} `))}`)
+      .map(({ effect, labels }) => `${formatList(labels, 4)} ${pluralizeEffect(effect, labels.length)}`)
       .join("; ");
     const n = impact.lost.length;
-    return `${n} seen ${n === 1 ? "device leaves" : "devices leave"} this entry: ${summary}.`;
+    return `${partial ? "At least " : ""}${n} seen ${n === 1 ? "device leaves" : "devices leave"} this entry: ${summary}.`;
+  })();
+
+  const indirectLine = (() => {
+    if (impact.indirect.length === 0) return false;
+    const groups = new Map<string, { effect: string; labels: string[] }>();
+    for (const item of impact.indirect) {
+      const effects = item.addresses.map((a) => ({ a, effect: describeEffectiveTransition(a.before, a.after) }));
+      const distinct = new Set(effects.map((e) => e.effect)).size;
+      const split = isSplitDevice(item.device, item.addresses.length, distinct > 1);
+      if (!split && effects[0]) {
+        const eff = effects[0].effect;
+        const g = groups.get(eff);
+        if (g) g.labels.push(deviceLabel(item.device));
+        else groups.set(eff, { effect: eff, labels: [deviceLabel(item.device)] });
+      } else {
+        for (const { a, effect } of effects) {
+          const lbl = labelFor(item.device, a.address, true);
+          const g = groups.get(effect);
+          if (g) g.labels.push(lbl);
+          else groups.set(effect, { effect, labels: [lbl] });
+        }
+      }
+    }
+    const summary = [...groups.values()]
+      .map(({ effect, labels }) => `${formatList(labels, 4)} ${pluralizeEffect(effect, labels.length)}`)
+      .join("; ");
+    const n = impact.indirect.length;
+    return `${partial ? "At least " : ""}${n} other seen ${n === 1 ? "device changes" : "devices change"} protection through profile admission: ${summary}.`;
   })();
 
   const shadowedLine = (() => {
     if (impact.shadowed.length === 0) return false;
     const allSlots = impact.shadowed.flatMap((x) => {
-      const distinct = new Set(x.addresses.map((a) => a.reason)).size;
-      const split = distinct > 1 || (bucketCount.get(x.device.key) ?? 0) > 1;
-      return split ? x.addresses.map((a) => ({ label: labelFor(x.device, a.address, true), reason: a.reason })) : [{ label: deviceLabel(x.device), reason: x.addresses[0]?.reason ?? "earlier" }];
+      const distinctReasons = new Set(x.addresses.map((a) => a.reason)).size;
+      const distinctOutcomes = new Set(x.addresses.map((a) => outcomeKey(a.outcome))).size;
+      const split = isSplitDevice(x.device, x.addresses.length, distinctReasons > 1 || distinctOutcomes > 1);
+      return split
+        ? x.addresses.map((a) => ({ label: labelFor(x.device, a.address, true), reason: a.reason, outcome: a.outcome }))
+        : x.addresses[0]
+          ? [{ label: deviceLabel(x.device), reason: x.addresses[0].reason, outcome: x.addresses[0].outcome }]
+          : [];
     });
     const n = impact.shadowed.length;
     const be = n === 1 ? "device is" : "devices are";
@@ -294,26 +493,31 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       4,
     );
     const reasons = new Set(allSlots.map((s) => s.reason));
-    if (reasons.size === 1) {
-      const only = [...reasons][0];
-      if (only === "mac") return `${n} matching ${be} matched by another entry's MAC address, which takes precedence: ${list}.`;
-      if (only === "more_specific_range") return `${n} matching ${be} matched by another entry's more specific source range, which takes precedence: ${list}.`;
-      return `${n} matching ${be} already matched earlier in the list, which wins: ${list}.`;
-    }
-    return `${n} matching ${be} matched by a higher-precedence entry, which wins: ${list}.`;
+    const head =
+      reasons.size === 1
+        ? (() => {
+            const only = [...reasons][0];
+            if (only === "mac") return `${partial ? "At least " : ""}${n} matching ${be} matched by another entry's MAC address, which takes precedence: ${list}.`;
+            if (only === "more_specific_range") return `${partial ? "At least " : ""}${n} matching ${be} matched by another entry's more specific source range, which takes precedence: ${list}.`;
+            return `${partial ? "At least " : ""}${n} matching ${be} already matched earlier in the list, which wins: ${list}.`;
+          })()
+        : `${partial ? "At least " : ""}${n} matching ${be} matched by a higher-precedence entry, which wins: ${list}.`;
+    const outcomes = summarizeLabeledOutcomes(allSlots.map((s) => ({ label: s.label, outcome: s.outcome })));
+    return outcomes ? `${head} Shadowed effective protection: ${outcomes}.` : head;
   })();
 
   const unknownLine = (() => {
     if (impact.unknown.length === 0) return false;
     const items = impact.unknown.flatMap((x) => {
-      const split = (bucketCount.get(x.device.key) ?? 0) > 1;
+      const distinct = new Set(x.addresses.map((a) => outcomeKey(a.outcome))).size;
+      const split = isSplitDevice(x.device, x.addresses.length, distinct > 1);
       return split
         ? x.addresses.map((a) => ({ label: labelFor(x.device, a.address, true), outcome: a.outcome }))
         : x.addresses[0]
           ? [{ label: deviceLabel(x.device), outcome: x.addresses[0].outcome }]
           : [];
     });
-    return `Whether this entry reaches ${impact.unknown.length} matching ${impact.unknown.length === 1 ? "device" : "devices"} is not known yet: ${summarizeLabeledOutcomes(items)}.`;
+    return `Whether this entry reaches ${atLeast}${impact.unknown.length} matching ${impact.unknown.length === 1 ? "device" : "devices"} is not known yet: ${summarizeLabeledOutcomes(items)}.`;
   })();
 
   const profileLine = (() => {
@@ -327,6 +531,12 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         }
         if (impact.draftProfileStatus.kind === "missing") {
           return `Profile ${draft.profile} does not exist, so queries fall through instead of using it.${beforeLabel}`;
+        }
+        if (impact.draftProfileStatus.kind === "conditional") {
+          return `Devices this entry reaches get the profile ${draft.profile} when its admitted sources allow them; otherwise queries fall through.${beforeLabel}`;
+        }
+        if (impact.shadowed.length > 0) {
+          return `Other devices this entry reaches get the profile ${draft.profile}.${beforeLabel}`;
         }
         return `Their queries get the profile ${draft.profile}.${beforeLabel}`;
       }
@@ -356,6 +566,12 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       }
       if (impact.defaultProfileStatus.kind === "missing") {
         return `It assigns no profile; the default profile (${def}) does not exist, so queries are refused unless a source range matches.${beforeLabel}`;
+      }
+      if (impact.defaultProfileStatus.kind === "conditional") {
+        return `It assigns no profile; devices it reaches fall through to any matching source range or the default profile (${def}) when its admitted sources allow them (otherwise refused).${beforeLabel}`;
+      }
+      if (impact.shadowed.length > 0) {
+        return `It assigns no profile; other devices it reaches fall through to any matching source range or ${def ? `the default profile (${def})` : "no profile (queries refused)"}.${beforeLabel}`;
       }
       return `${def ? `It assigns no profile, so they get the default profile (${def}).` : "It assigns no profile and no default profile is set, so their queries are refused."}${beforeLabel}`;
     }
@@ -389,9 +605,11 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         profileOnlyLine,
         unknownProfileOnlyLine,
         lostLine,
+        indirectLine,
         shadowedLine,
         unknownLine,
         profileLine,
+        partial && `Only the first ${loadedCount} seen devices were loaded from core (more exist in the retained query log), so counts are at least and other seen devices may also match or change.`,
         "Edges use it once they apply the change; an offline edge follows when it reconnects.",
       ]}
       action={
@@ -451,55 +669,60 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
     },
   });
   const v = form.values;
+  const partialDevices = isDeviceListPartial(devices.data);
+  const loadedDevicesCount = devices.data?.items.length ?? 0;
   // Defer delete-impact evaluation until the confirmation dialog is actually opened.
-  const consumers: Consumers = React.useMemo(() => {
-    if (!confirming || !saved) return { state: "loading" };
-    if (devices.error || clients.error) return { state: "unknown", why: "the seen devices could not be read" };
-    if (!devices.data || !clients.data) return { state: "loading" };
+  const deletePreview = React.useMemo((): { consumers: Consumers; effect: string } => {
+    if (!confirming || !saved) {
+      return {
+        consumers: { state: "loading" },
+        effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
+      };
+    }
+    if (devices.error || clients.error) {
+      return {
+        consumers: { state: "unknown", why: "the seen devices could not be read" },
+        effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
+      };
+    }
+    if (!devices.data || !clients.data) {
+      return {
+        consumers: { state: "loading" },
+        effect: describeDeleteSummary(null, defaultProfile, partialDevices, loadedDevicesCount),
+      };
+    }
     const deleteChanges = evaluateEntryChange(saved, null, clients.data, devices.data.items, defaultProfile, {
       profiles: profiles.data,
       networks: networks.data,
     });
-    const describeAddrDelete = (before: SelectionOutcome, after: SelectionOutcome): string => {
-      const supplied = before.profileClient?.entry.name === saved.name;
-      if (supplied) {
-        if (after.source === "client" && after.profileClient) {
-          return after.profileId === before.profileId
-            ? `gets profile ${after.profileId} from ${after.profileClient.entry.name} instead`
-            : `goes from profile ${before.profileId} to profile ${after.profileId} (from ${after.profileClient.entry.name})`;
-        }
-        if (after.source === "default" && after.profileId) {
-          return `goes from profile ${before.profileId} to the default profile (${after.profileId})`;
-        }
-        if (after.source === "unknown") {
-          return `loses profile ${before.profileId} (${describeOutcome(after)})`;
-        }
-        return `loses profile ${before.profileId}: its queries will be refused`;
-      }
-      if (before.source === "unknown") {
-        return `effect is not known yet (${unknownCauseText(before.unknownCause)})`;
-      }
-      return after.naming ? `is named by ${after.naming.entry.name} instead` : "is no longer named";
-    };
+    const incomplete = partialDevices
+      ? `Only the first ${loadedDevicesCount} seen devices were loaded from core, so more devices in the retained log may also be affected.`
+      : undefined;
     return {
-      state: "known",
-      items: deleteChanges.map(({ device: d, addresses }) => {
-        const effects = addresses.map((a) => ({ address: a.address, text: describeAddrDelete(a.before, a.after) }));
-        const distinct = new Set(effects.map((e) => e.text));
-        const effect =
-          distinct.size === 1
-            ? (effects[0]?.text ?? "is no longer named")
-            : effects.map((e) => (e.address ? `${e.address}: ${e.text}` : e.text)).join("; ");
-        return {
-          kind: "Device",
-          label: deviceLabel(d),
-          to: "/devices/$deviceKey" as const,
-          params: { deviceKey: d.key },
-          effect,
-        };
-      }),
+      effect: describeDeleteSummary(deleteChanges, defaultProfile, partialDevices, loadedDevicesCount),
+      consumers: {
+        state: "known",
+        incomplete,
+        items: deleteChanges.map(({ device: d, addresses }) => {
+          const totalIps = canonicalDeviceIps(d).length;
+          const effects = addresses.map((a) => ({ address: a.address, text: describeAddrDelete(a.before, a.after, saved.name) }));
+          const distinct = new Set(effects.map((e) => e.text));
+          const partialAddrSubset = totalIps > 1 && addresses.length < totalIps;
+          const effect =
+            distinct.size === 1 && !partialAddrSubset
+              ? (effects[0]?.text ?? "is no longer named")
+              : effects.map((e) => (e.address ? `${e.address}: ${e.text}` : e.text)).join("; ");
+          return {
+            kind: "Device",
+            label: deviceLabel(d),
+            to: "/devices/$deviceKey" as const,
+            params: { deviceKey: d.key },
+            effect,
+          };
+        }),
+      },
     };
-  }, [confirming, saved, devices.data, devices.error, clients.data, clients.error, defaultProfile, profiles.data, networks.data]);
+  }, [confirming, saved, devices.data, devices.error, clients.data, clients.error, defaultProfile, profiles.data, networks.data, partialDevices, loadedDevicesCount]);
   return (
     <>
       <FormShell
@@ -559,9 +782,13 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
           open={confirming}
           onOpenChange={setConfirming}
           title={`Delete the client entry ${saved.name}?`}
-          effect="The devices it names follow the default profile once edges apply the change. Rules that match the client's name or tags stop matching them."
-          consumers={consumers}
-          none="No device seen in the retained query log is named by this entry."
+          effect={deletePreview.effect}
+          consumers={deletePreview.consumers}
+          none={
+            partialDevices
+              ? `None of the first ${loadedDevicesCount} seen devices loaded is affected by this entry.`
+              : "No device seen in the retained query log is affected by this entry."
+          }
           confirmLabel="Delete client"
           destructive
           onConfirm={() => {

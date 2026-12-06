@@ -157,7 +157,54 @@ describe("the profile the client list gives a source, in the edge's order (unit)
   it("says when the answer depends on a MAC the record does not hold", () => {
     const clients = [client("two-macs", ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], [], "adults")];
     const some = [profile("adults", ["aa:bb:cc:dd:ee:01"])];
-    expect(chooseProfile({ device: "two-macs", address: "192.168.1.7" }, clients, some, null, NETS)).toMatchObject({ profileId: null, dependsOnMac: { profile: "adults", entry: "two-macs" } });
+    expect(chooseProfile({ device: "two-macs", address: "192.168.1.7" }, clients, some, null, NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "adults", entry: "two-macs", reason: "partial_macs" },
+    });
+  });
+
+  it("uses the winning owned prefix to infer MAC precedence and preserves uncertainty when MAC vs range is ambiguous", () => {
+    // laptop owns a MAC and 10.0.0.0/8; desk owns the more specific 10.1.2.0/24.
+    // At 10.1.2.3, desk owns the winning prefix, so logged device "laptop" must have matched by MAC.
+    const clients = [
+      client("laptop", ["aa:bb:cc:dd:ee:01"], ["10.0.0.0/8"], "kids"),
+      client("desk", [], ["10.1.2.0/24"], "adults"),
+    ];
+    expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "kids",
+      through: { kind: "mac_entry", entry: "laptop" },
+      passedOver: [],
+    });
+
+    // At 10.9.9.9, laptop owns BOTH the MAC and the winning prefix (10.0.0.0/8):
+    // - when kids admits by IP (everyone), preserve mac_or_range_entry rather than falsely asserting range-only or MAC-only;
+    expect(chooseProfile({ device: "laptop", address: "10.9.9.9" }, clients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "kids",
+      through: { kind: "mac_or_range_entry", entry: "laptop", range: "10.0.0.0/8" },
+      passedOver: [],
+    });
+    // - when kids admits ONLY by MAC, preserve uncertainty because the record does not say whether MAC was present.
+    const macOnlyProfiles = [profile("kids", ["aa:bb:cc:dd:ee:01"]), profile("adults"), profile("fallback")];
+    expect(chooseProfile({ device: "laptop", address: "10.9.9.9" }, clients, macOnlyProfiles, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      dependsOnMac: { profile: "kids", entry: "laptop", reason: "mac_or_range" },
+    });
+    // At 10.1.2.3 with mac-only kids, desk owns the winning prefix so laptop MUST have matched by MAC -> kids applies!
+    expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, clients, macOnlyProfiles, "fallback", NETS)).toMatchObject({
+      profileId: "kids",
+      through: { kind: "mac_entry", entry: "laptop" },
+    });
+
+    // If an earlier client already owns the MAC, a later client listing the same MAC does not steal MAC precedence.
+    const dupMacClients = [
+      client("first-mac", ["aa:bb:cc:dd:ee:01"], [], "tv"),
+      client("laptop", ["aa:bb:cc:dd:ee:01"], ["10.0.0.0/8"], "kids"),
+      client("desk", [], ["10.1.2.0/24"], "adults"),
+    ];
+    expect(chooseProfile({ device: "laptop", address: "10.1.2.3" }, dupMacClients, profiles, "fallback", NETS)).toMatchObject({
+      profileId: "adults",
+      through: { kind: "range_entry", entry: "desk", range: "10.1.2.0/24" },
+    });
   });
 });
 
@@ -193,6 +240,33 @@ describe("the record's page", () => {
     const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
     expect(now).toHaveTextContent(`${record.profile}, through the client entry ${record.device} (it lists the device's MAC)`);
     expect(within(why).queryByText(/This differs from the profile applied then/)).toBeNull();
+  });
+
+  it("explains ambiguity on the record page when an entry matches both by MAC and by winning source range and admission depends on MAC", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/profiles",
+        body: page([stock, { ...stock, id: record.profile, name: "Kids", admitted_sources: [{ network: "mac-only" }] }]),
+      },
+      {
+        method: "GET",
+        path: "/networks",
+        body: page([
+          { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+          { id: "mac-only", name: "MacOnly", entries: ["aa:bb:cc:dd:ee:02"], system: false },
+        ]),
+      },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([{ name: record.device, position: 0, macs: ["aa:bb:cc:dd:ee:02"], source_ips: [`${record.source_addr}/32`], tags: [], profile: record.profile }]),
+      },
+    ]);
+    renderApp(`/queries/${recordId(2)}`);
+    const why = await panel("Why this profile");
+    const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(now).toHaveTextContent(`Depends on the device's MAC, which the record does not hold: ${record.device} matches both by MAC and by source range, and the profile ${record.profile} admits by MAC.`);
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

@@ -7,42 +7,36 @@
 //
 // A record holds the source address and the name the edge logged for the device: the name of the
 // client entry that named it (the MAC entry before a range entry), else its MAC, else nothing. It
-// does not hold the MAC of a device an entry named. So the MAC entry is found by that name.
+// does not hold the MAC of a device an entry named. So the MAC entry is found by that name and
+// checked against the winning owned canonical prefix at the source address, preserving uncertainty
+// whenever the logged identity could have matched by MAC or by source range.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
-import type { ClientDef, NetworkDef, ProfileDef, SourceRef } from "@/api/types";
-import { inRange, parseIp, parseRange } from "@/lib/net";
-import { compileClients, rangeMatchesForIp } from "@/features/devices/selection";
-import { EVERYONE, expandSources } from "@/features/networks/model";
+import type { ClientDef, NetworkDef, ProfileDef } from "@/api/types";
+import { parseIp } from "@/lib/net";
+import { CompiledAdmissions, compileClients, rangeMatchesForIp } from "@/features/devices/selection";
 
 export type PassedOver = { entry: string; why: "no_profile" | "profile_missing" | "not_admitted"; profile?: string };
 
 export interface ProfileChoice {
   /** The profile chosen; null when no step gives one (the edge refuses the query). */
   profileId: string | null;
-  through: { kind: "mac_entry"; entry: string } | { kind: "range_entry"; entry: string; range: string } | { kind: "default" } | { kind: "none" };
+  through:
+    | { kind: "mac_entry"; entry: string }
+    | { kind: "range_entry"; entry: string; range: string }
+    | { kind: "mac_or_range_entry"; entry: string; range: string }
+    | { kind: "default" }
+    | { kind: "none" };
   /** Entries that name the source and were tried before, with why each gave no profile. */
   passedOver: PassedOver[];
   /** The default profile, when it was tried and passed over. */
   defaultPassedOver?: "profile_missing" | "not_admitted";
   /**
    * Set when the choice stops at a profile that admits by MAC and the record cannot say whether
-   * the device's MAC is among those admitted (an entry with several MACs, some admitted).
+   * the device's MAC is among those admitted (multi-MAC entry with partial admission, or an entry
+   * that owns both MACs and the winning source range at this address).
    */
-  dependsOnMac?: { profile: string; entry: string };
+  dependsOnMac?: { profile: string; entry: string; reason?: "partial_macs" | "mac_or_range" };
 }
-
-/** The length of a range's prefix: an address alone is the whole address. */
-function prefixLength(range: string): number {
-  return parseRange(range)?.prefixLen ?? -1;
-}
-
-/** The most specific of an entry's ranges that holds the address. */
-function holding(entry: Pick<ClientDef, "source_ips">, address: string): string | null {
-  const ranges = (entry.source_ips ?? []).filter((r) => inRange(address, r));
-  return ranges.length ? ranges.reduce((best, r) => (prefixLength(r) > prefixLength(best) ? r : best)) : null;
-}
-
-const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
 
 export function chooseProfile(
   source: { /** The record's `device`: a client entry's name, a MAC, or nothing. */ device: string | null | undefined; /** The record's source address. */ address: string },
@@ -54,53 +48,65 @@ export function chooseProfile(
 ): ProfileChoice {
   const { address } = source;
   const compiled = compileClients(clients);
+  const admissions = new CompiledAdmissions(compiled, { profiles, networks });
   const parsedIp = parseIp(address);
+  // Entries whose owned canonical ranges hold the address: most specific first, first owner on ties.
+  const byRangeAll = parsedIp ? rangeMatchesForIp(compiled, parsedIp) : [];
+  const winningRange = byRangeAll[0];
   const loggedMac = source.device ? normalizeMacKey(source.device) : null;
   const namedIdx = source.device && !loggedMac ? clients.findIndex((c) => c.name === source.device) : -1;
   const named = namedIdx >= 0 ? clients[namedIdx] : undefined;
-  // The entry that lists the device's MAC: by the MAC the edge logged (first owner), or the entry
-  // the edge named the device by when that entry lists MACs and none of its ranges holds the address.
-  const macIdx = loggedMac
-    ? compiled.macOwner.get(loggedMac)
-    : named && (named.macs ?? []).length > 0 && holding(named, address) === null
-      ? namedIdx
-      : undefined;
-  const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
-  // The device's MAC: known when the edge logged it, or when the entry that named it lists one.
-  const macs = loggedMac ? [loggedMac] : (macEntry?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
 
-  /** Whether a profile admits the device: an address range, a MAC, or a client entry's MACs and ranges. */
-  const admits = (p: ProfileDef): boolean | "depends_on_mac" => {
-    let depends = false;
-    for (const s of expandSources(p.admitted_sources ?? DEFAULT_SOURCES, networks, clients)) {
-      if (inRange(address, s)) return true;
-      const mac = normalizeMacKey(s.trim());
-      const admitted = mac ? [mac] : (clients.find((c) => c.name === s)?.macs ?? []).map((m) => normalizeMac(m)).filter((m): m is string => !!m);
-      if (!mac) {
-        const member = clients.find((c) => c.name === s);
-        if (member && holding(member, address) !== null) return true;
+  // MACs owned by `named` (first owner wins duplicate MACs, matching edge Clients::build).
+  const ownedNamedMacs: string[] = [];
+  if (named) {
+    const seen = new Set<string>();
+    for (const raw of named.macs ?? []) {
+      const norm = normalizeMac(raw);
+      if (norm && compiled.macOwner.get(norm) === namedIdx && !seen.has(norm)) {
+        seen.add(norm);
+        ownedNamedMacs.push(norm);
       }
-      const hits = macs.filter((m) => admitted.includes(m)).length;
-      if (hits > 0 && hits === macs.length) return true;
-      if (hits > 0) depends = true;
     }
-    return depends ? "depends_on_mac" : false;
-  };
+  }
+
+  // Determine MAC match vs winning-prefix ambiguity:
+  // - Logged MAC: definitely matched by that MAC's first owner.
+  // - Named client owning MAC(s) when another entry owns the winning prefix (or none holds the IP):
+  //   only MAC precedence could have named the query as `named` at this address.
+  // - Named client owning BOTH MAC(s) and the winning prefix at this address:
+  //   could have matched by MAC or by its winning source range without a MAC (ambiguous).
+  const macOrRangeAmbiguous = loggedMac === null && named !== undefined && ownedNamedMacs.length > 0 && winningRange?.index === namedIdx;
+  const macIdx =
+    loggedMac !== null
+      ? compiled.macOwner.get(loggedMac)
+      : named !== undefined && ownedNamedMacs.length > 0 && winningRange?.index !== namedIdx
+        ? namedIdx
+        : undefined;
+  const macEntry = macIdx !== undefined ? clients[macIdx] : undefined;
+  const candidateMacs =
+    loggedMac !== null
+      ? [loggedMac]
+      : macIdx !== undefined || macOrRangeAmbiguous
+        ? ownedNamedMacs
+        : [];
+  const dependsEntryName = (macOrRangeAmbiguous ? named.name : macEntry?.name) ?? "";
 
   const passedOver: PassedOver[] = [];
-  const tryEntry = (entry: ClientDef): { profile: string } | { dependsOnMac: string } | null => {
+  const tryEntry = (
+    entry: ClientDef,
+  ): { profile: string } | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" } | null => {
     if (!entry.profile) {
       passedOver.push({ entry: entry.name ?? "", why: "no_profile" });
       return null;
     }
-    const p = profiles.find((x) => x.id === entry.profile);
-    if (!p) {
+    if (admissions.isMissing(entry.profile)) {
       passedOver.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
       return null;
     }
-    const a = admits(p);
-    if (a === true) return { profile: entry.profile };
-    if (a === "depends_on_mac") return { dependsOnMac: entry.profile };
+    const a = admissions.checkCandidateMacs(entry.profile, candidateMacs, parsedIp, macOrRangeAmbiguous);
+    if (a.status === "admitted") return { profile: entry.profile };
+    if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
     passedOver.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
     return null;
   };
@@ -108,24 +114,44 @@ export function chooseProfile(
   if (macEntry) {
     const t = tryEntry(macEntry);
     if (t && "profile" in t) return { profileId: t.profile, through: { kind: "mac_entry", entry: macEntry.name ?? "" }, passedOver };
-    if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: macEntry.name ?? "" } };
+    if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: macEntry.name ?? "", reason: t.reason } };
   }
-  // The entries whose owned canonical ranges hold the address: most specific first, first owner on
-  // duplicate canonical prefixes (even when names-only or written as an IPv4-mapped IPv6 prefix).
-  const byRange = parsedIp ? rangeMatchesForIp(compiled, parsedIp).filter((x) => x.index !== macIdx) : [];
+
+  const byRange = macIdx !== undefined ? byRangeAll.filter((x) => x.index !== macIdx) : byRangeAll;
   for (const { index, range } of byRange) {
     const entry = clients[index];
     if (!entry) continue;
     const t = tryEntry(entry);
-    if (t && "profile" in t) return { profileId: t.profile, through: { kind: "range_entry", entry: entry.name ?? "", range }, passedOver };
-    if (t) return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: t.dependsOnMac, entry: entry.name ?? "" } };
+    if (t && "profile" in t) {
+      return {
+        profileId: t.profile,
+        through:
+          macOrRangeAmbiguous && index === namedIdx
+            ? { kind: "mac_or_range_entry", entry: entry.name ?? "", range }
+            : { kind: "range_entry", entry: entry.name ?? "", range },
+        passedOver,
+      };
+    }
+    if (t) {
+      return {
+        profileId: null,
+        through: { kind: "none" },
+        passedOver,
+        dependsOnMac: { profile: t.dependsOnMac, entry: dependsEntryName || (entry.name ?? ""), reason: t.reason },
+      };
+    }
   }
+
   if (defaultProfile) {
-    const p = profiles.find((x) => x.id === defaultProfile);
-    const a = p ? admits(p) : false;
-    if (p && a === true) return { profileId: defaultProfile, through: { kind: "default" }, passedOver };
-    if (p && a === "depends_on_mac") return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: defaultProfile, entry: macEntry?.name ?? "" } };
-    return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: p ? "not_admitted" : "profile_missing" };
+    if (admissions.isMissing(defaultProfile)) {
+      return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "profile_missing" };
+    }
+    const a = admissions.checkCandidateMacs(defaultProfile, candidateMacs, parsedIp, macOrRangeAmbiguous);
+    if (a.status === "admitted") return { profileId: defaultProfile, through: { kind: "default" }, passedOver };
+    if (a.status === "depends_on_mac") {
+      return { profileId: null, through: { kind: "none" }, passedOver, dependsOnMac: { profile: defaultProfile, entry: dependsEntryName, reason: a.reason } };
+    }
+    return { profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "not_admitted" };
   }
   return { profileId: null, through: { kind: "none" }, passedOver };
 }

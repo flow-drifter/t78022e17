@@ -18,14 +18,62 @@ import { Button } from "@/components/ui/button";
 import { qk, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ClientDef, SeenDevice } from "@/api/types";
+import type { components } from "@/api/schema";
 import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
-import { devicesUsingProfile, protectionFor, type Protection } from "./protection";
+import { devicesUsingProfile, evaluateDefaultChange, protectionMapFor, type Protection } from "./protection";
 
-/** The devices the edges saw in the retained query log. */
+type DeviceList = components["schemas"]["DeviceList"];
+
+/** Bounded cursor follow for `/devices` (core caps at 5,000 devices across pages of up to 1,000). */
+const MAX_DEVICE_PAGES = 10;
+
+export async function fetchAllSeenDevices(signal?: AbortSignal): Promise<DeviceList> {
+  const items: SeenDevice[] = [];
+  const seenKeys = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let total = 0;
+  let complete = true;
+  let range: DeviceList["range"] = undefined;
+  let nextCursor: string | null = null;
+  for (let i = 0; i < MAX_DEVICE_PAGES; i++) {
+    const page = await unwrap(
+      cursor
+        ? client.GET("/api/ui/v1/devices", { params: { query: { cursor } }, signal })
+        : client.GET("/api/ui/v1/devices", { signal }),
+    );
+    for (const d of page.items) {
+      if (!seenKeys.has(d.key)) {
+        seenKeys.add(d.key);
+        items.push(d);
+      }
+    }
+    if (typeof page.total === "number" && page.total > total) total = page.total;
+    if (Object.is(page.complete, false)) complete = false;
+    if (range === undefined && page.range !== undefined) range = page.range;
+    nextCursor = page.next_cursor ?? null;
+    if (!nextCursor) break;
+    if (seenCursors.has(nextCursor)) {
+      complete = false;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  if (nextCursor) complete = false;
+  return { items, next_cursor: nextCursor, total: Math.max(total, items.length), complete, range };
+}
+
+/** Whether the loaded seen-devices list is only a prefix of core's retained devices (5,000 cap or remaining cursor). */
+export function isDeviceListPartial(data: Pick<DeviceList, "complete" | "next_cursor"> | undefined): boolean {
+  return data !== undefined && (Object.is(data.complete, false) || Boolean(data.next_cursor));
+}
+
+/** The devices the edges saw in the retained query log (following pages up to core's 5,000-device bound). */
 export function useSeenDevices() {
-  return useQuery({ queryKey: ["devices"], queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/devices", { signal })) });
+  return useQuery({ queryKey: ["devices"], queryFn: ({ signal }) => fetchAllSeenDevices(signal) });
 }
 
 const TABS = [
@@ -92,10 +140,31 @@ function SeenDevices() {
   const devices = useSeenDevices();
   const clients = useEntities("clients");
   const profiles = useEntities("profiles");
+  const networks = useEntities("networks");
   const settings = useSettings();
   // Without the client list or the settings the profile column would be a guess: it says so.
   const known = clients.data !== undefined && settings.data !== undefined;
-  const of = (dev: SeenDevice) => protectionFor(dev, clients.data ?? [], profiles.data ?? [], settings.data?.settings.default_profile);
+  const deviceItems = devices.data?.items;
+  const defaultProfile = settings.data?.settings.default_profile;
+  // Compile client ranges once per list and calculate each row's protection once, not per cell.
+  const protections = React.useMemo(
+    () =>
+      deviceItems
+        ? protectionMapFor(deviceItems, clients.data ?? [], profiles.data ?? [], defaultProfile, networks.data)
+        : new Map<string, Protection>(),
+    [deviceItems, clients.data, profiles.data, defaultProfile, networks.data],
+  );
+  const fallbackProtection = (dev: SeenDevice): Protection => ({
+    entry: null,
+    matchedBy: null,
+    profileId: null,
+    profile: null,
+    source: "none",
+    loggedClient: dev.client ?? null,
+    agrees: (dev.client ?? null) === null,
+  });
+  const of = (dev: SeenDevice) => protections.get(dev.key) ?? fallbackProtection(dev);
+  const partial = isDeviceListPartial(devices.data);
   const columns: Column<SeenDevice>[] = [
     {
       id: "device",
@@ -150,7 +219,16 @@ function SeenDevices() {
         isEmpty={(d) => d.items.length === 0}
         empty={<Empty title="No devices seen yet.">Devices appear here once their queries are logged. A profile whose Query log is No queries logs none.</Empty>}
       >
-        {(d) => <CollectionTable label="Seen devices" columns={columns} rows={d.items} rowKey={(dev) => dev.key} rowLabel={deviceLabel} />}
+        {(d) => (
+          <div className="space-y-2">
+            <CollectionTable label="Seen devices" columns={columns} rows={d.items} rowKey={(dev) => dev.key} rowLabel={deviceLabel} />
+            {partial && (
+              <Explain>
+                Showing the first {formatCompact(d.items.length)} seen devices loaded from core; more exist in the retained query log.
+              </Explain>
+            )}
+          </div>
+        )}
       </QueryView>
     </Panel>
   );
@@ -181,6 +259,7 @@ function Clients() {
 function DefaultProfile() {
   const settings = useSettings();
   const profiles = useEntities("profiles");
+  const networks = useEntities("networks");
   const clients = useEntities("clients");
   const devices = useSeenDevices();
   const edges = useEdgeStatuses();
@@ -190,8 +269,15 @@ function DefaultProfile() {
   const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
   const next = choice === undefined ? current : choice;
   const changed = choice !== undefined && choice !== current;
-  // Who a change of the default reaches: the seen devices no client entry gives a profile.
-  const affected = devices.data && clients.data ? devices.data.items.filter((d) => protectionFor(d, clients.data, [], "x").source === "default") : null;
+  // Who a change of the default reaches: compile clients once and compare current vs next default.
+  const affected = React.useMemo(
+    () =>
+      changed && devices.data && clients.data
+        ? evaluateDefaultChange(current, next, clients.data, devices.data.items, { profiles: profiles.data, networks: networks.data })
+        : null,
+    [changed, devices.data, clients.data, current, next, profiles.data, networks.data],
+  );
+  const partial = isDeviceListPartial(devices.data);
   const submit = () =>
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, () => {
@@ -224,7 +310,8 @@ function DefaultProfile() {
               unknown={affected === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
               lines={[
                 affected &&
-                  `This changes the profile of ${affected.length} seen ${affected.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`,
+                  `This changes the profile of ${partial ? "at least " : ""}${affected.length} seen ${affected.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`,
+                partial && devices.data && `Only the first ${devices.data.items.length} seen devices were loaded from core; more devices in the retained log may also change.`,
                 "Devices a client entry gives a profile keep it.",
                 "Edges use it once they apply the change; an offline edge follows when it reconnects.",
               ]}
@@ -367,7 +454,7 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
         <Explain>
           {clients.filter((c) => c.profile).length} of {clients.length} entries assign a profile.{" "}
           {settings.data.settings.default_profile
-            ? `${devicesUsingProfile(settings.data.settings.default_profile, devices.data.items).length} seen devices get the default profile.`
+            ? `${isDeviceListPartial(devices.data) ? "At least " : ""}${devicesUsingProfile(settings.data.settings.default_profile, devices.data.items).length} seen devices${isDeviceListPartial(devices.data) ? ` (of the first ${devices.data.items.length} loaded)` : ""} get the default profile.`
             : "No default profile is set."}
         </Explain>
       )}

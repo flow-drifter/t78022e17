@@ -196,6 +196,41 @@ export class CompiledAdmissions {
     return { status: "denied" };
   }
 
+  /**
+   * Checks admission when the exact device MAC is unknown and only a candidate set `macs` is known
+   * (e.g. a query record naming a multi-MAC client entry or an entry that matches by MAC or range).
+   * Returns `"depends_on_mac"` with the cause when admission depends on MAC identity/presence.
+   */
+  checkCandidateMacs(
+    profileId: string | null | undefined,
+    macs: readonly string[],
+    ip: ParsedIp | null,
+    macPresenceUncertain = false,
+  ): { status: "admitted" | "denied" | "unknown" } | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" } {
+    if (!profileId) return { status: "denied" };
+    if (!this.profilesById) {
+      return this.assumeWithoutProfiles ? { status: "admitted" } : { status: "unknown" };
+    }
+    const rule = this.getRule(profileId);
+    if (rule === null || rule.kind === "none") return { status: "denied" };
+    if (rule.kind === "all") return { status: "admitted" };
+    if (ip !== null) {
+      for (const r of rule.ranges) {
+        if (rangeContains(r, ip)) return { status: "admitted" };
+      }
+    }
+    if (macs.length > 0) {
+      const hits = macs.filter((m) => rule.macs.has(m)).length;
+      if (hits > 0) {
+        if (macPresenceUncertain) return { status: "depends_on_mac", reason: "mac_or_range" };
+        if (hits === macs.length) return { status: "admitted" };
+        return { status: "depends_on_mac", reason: "partial_macs" };
+      }
+    }
+    if (rule.hasUnknownNetworks) return { status: "unknown" };
+    return { status: "denied" };
+  }
+
   private getRule(profileId: string): CompiledProfileAdmission | null {
     if (this.cache.has(profileId)) return this.cache.get(profileId) ?? null;
     const profile = this.profilesById?.get(profileId);

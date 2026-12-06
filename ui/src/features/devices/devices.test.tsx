@@ -596,6 +596,242 @@ describe("clients and the default profile", () => {
     expect(within(protection).getByLabelText("Profile assigned by the client entry named-only")).toBeInTheDocument();
   });
 
+  it("resolves the actual current owner on device-page when Protection.client is a retained name whose range moved", async () => {
+    const movedOffice = { name: "office", macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [], position: 0 };
+    const actualLan = { name: "lan-now", macs: [], source_ips: ["192.168.1.0/24"], profile: null, tags: [], position: 1 };
+    const seen = [
+      { key: "office", mac: null, macs: [], addresses: ["192.168.1.20"], name: "office", ptr: null, dhcp_name: null, client: "office", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    const staleProt = {
+      device: "office",
+      client: "office",
+      configured: { profile: "default", reason: "default", client: null },
+      observed: [],
+      complete: true,
+      range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+    };
+
+    // Case 1: office's range moved away and no entry covers 192.168.1.20 -> must offer Add as client, NOT mutate moved office.
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [movedOffice], next_cursor: null } },
+      { method: "GET", path: "/devices/office/protection", body: staleProt },
+    ]);
+    const first = renderApp("/devices/office");
+    const prot1 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(prot1).toHaveTextContent("no client entry names this device."), T);
+    expect(within(prot1).queryByLabelText(/Profile assigned by the client entry office/)).toBeNull();
+    expect(within(prot1).getByRole("link", { name: /Add a client entry for this device/ })).toBeInTheDocument();
+    first.unmount();
+
+    // Case 2: lan-now covers 192.168.1.20 while office moved to 10.0.0.0/24 -> resolves lan-now, NOT stale office.
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [movedOffice, actualLan], next_cursor: null } },
+      { method: "GET", path: "/devices/office/protection", body: staleProt },
+    ]);
+    renderApp("/devices/office");
+    const prot2 = (await screen.findByRole("heading", { name: "Protection" }, T)).closest("section") as HTMLElement;
+    await waitFor(() => expect(within(prot2).getByLabelText("Profile assigned by the client entry lan-now")).toBeInTheDocument(), T);
+    expect(within(prot2).queryByLabelText(/Profile assigned by the client entry office/)).toBeNull();
+  });
+
+  it("shows indirect admission loss when narrowing or deleting a client referenced by admitted_sources, and accurate broader-range delete copy", async () => {
+    const user = userEvent.setup();
+    const vip = { ...DEFAULT, id: "vip", name: "VIP", admitted_sources: [{ client: "staff-net" }] };
+    const staffNet = { name: "staff-net", macs: [], source_ips: ["192.168.0.0/16"], profile: null, tags: [], position: 0 };
+    const aliceLaptop = { name: "alice-laptop", macs: ["02:aa:bb:cc:dd:01"], source_ips: [], profile: "vip", tags: [], position: 1 };
+    const narrow = { name: "narrow", macs: [], source_ips: ["10.1.2.0/24"], profile: "p1", tags: [], position: 2 };
+    const broad = { name: "broad", macs: [], source_ips: ["10.0.0.0/8"], profile: "default", tags: [], position: 3 };
+    const seen = [
+      { key: "alice-laptop", mac: "02:aa:bb:cc:dd:01", macs: ["02:aa:bb:cc:dd:01"], addresses: ["192.168.2.50"], name: "alice-laptop", ptr: null, dhcp_name: null, client: "alice-laptop", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "vip", reason: "client_mac", client: "alice-laptop" } },
+      { key: "10.1.2.3", mac: null, macs: [], addresses: ["10.1.2.3"], name: null, ptr: null, dhcp_name: "kiosk", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0, configured: { profile: "p1", reason: "client_range", client: "narrow" } },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [staffNet, aliceLaptop, narrow, broad], next_cursor: null } },
+      { method: "GET", path: "/clients/staff-net", body: staffNet },
+      { method: "GET", path: "/clients/narrow", body: narrow },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, vip], next_cursor: null } },
+    ]);
+    const view1 = renderApp("/clients/staff-net");
+    const form = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(form).getByRole("button", { name: "Remove 192.168.0.0/16" }));
+    await user.type(within(form).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    await waitFor(
+      () =>
+        expect(form.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "1 other seen device changes protection through profile admission: alice-laptop goes from profile vip (from alice-laptop) to the default profile (default).",
+        ),
+      T,
+    );
+    await user.click(within(form).getByRole("button", { name: "Delete client" }));
+    const staffDialog = await screen.findByRole("alertdialog", { name: "Delete the client entry staff-net?" }, T);
+    expect(staffDialog).toHaveTextContent("alice-laptop");
+    expect(staffDialog).toHaveTextContent("goes from profile vip (from alice-laptop) to the default profile (default)");
+    view1.unmount();
+
+    // Deleting narrow with a broader eligible range (broad) says affected devices move to another matching client entry.
+    renderApp("/clients/narrow");
+    const narrowForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await user.click(within(narrowForm).getByRole("button", { name: "Delete client" }));
+    const narrowDialog = await screen.findByRole("alertdialog", { name: "Delete the client entry narrow?" }, T);
+    expect(narrowDialog).toHaveTextContent("Once edges apply the change, affected devices move to another matching client entry.");
+    expect(narrowDialog).toHaveTextContent("kiosk");
+    expect(narrowDialog).toHaveTextContent("goes from profile p1 to profile default (from broad)");
+  });
+
+  it("renders unchanged own-device outcomes on device-page for admitted_sources:[] and both addresses on dual-stack partial admission", async () => {
+    const user = userEvent.setup();
+    const denyAll = { ...DEFAULT, id: "deny-all", name: "DenyAll", admitted_sources: [] };
+    const v4Only = { ...DEFAULT, id: "v4-only", name: "V4Only", admitted_sources: [{ network: "lan4" }] };
+    const namedOnly = { name: "dual-entry", macs: ["02:aa:bb:cc:dd:02"], source_ips: [], profile: null, tags: [], position: 0 };
+    const seen = [
+      { key: "dual-entry", mac: "02:aa:bb:cc:dd:02", macs: ["02:aa:bb:cc:dd:02"], addresses: ["fd00::1", "192.168.1.20"], name: "dual-entry", ptr: null, dhcp_name: null, client: "dual-entry", edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [namedOnly], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, denyAll, v4Only], next_cursor: null } },
+      { method: "GET", path: "/networks", body: { items: [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }, { id: "lan4", name: "LAN v4", entries: ["192.168.1.0/24"], system: false }], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/dual-entry/protection",
+        body: {
+          device: "dual-entry",
+          client: "dual-entry",
+          configured: { profile: "default", reason: "default", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    renderApp("/devices/dual-entry");
+    const select = await screen.findByLabelText("Profile assigned by the client entry dual-entry", undefined, T);
+    await user.click(select);
+    await user.click(await screen.findByRole("option", { name: "DenyAll (deny-all)" }));
+    const impact = () => document.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impact()).toHaveTextContent(
+          "Profile deny-all does not apply to this device, so its protection does not change: it stays on the default profile (default).",
+        ),
+      T,
+    );
+    expect(impact()).not.toHaveTextContent("to profile deny-all");
+
+    // Partial dual-stack admission shows both IPv4 (changed to v4-only) and IPv6 (unchanged default).
+    await user.click(select);
+    await user.click(await screen.findByRole("option", { name: "V4Only (v4-only)" }));
+    await waitFor(
+      () =>
+        expect(impact()).toHaveTextContent(
+          "This device goes from the default profile (default) to 192.168.1.20 → profile v4-only; fd00::1 → the default profile (default).",
+        ),
+      T,
+    );
+  });
+
+  it("follows /devices cursors and qualifies partial counts, no-match and delete confirmation when core returns incomplete", async () => {
+    const user = userEvent.setup();
+    const page1 = [
+      { key: "192.168.1.10", mac: null, macs: [], addresses: ["192.168.1.10"], name: null, ptr: null, dhcp_name: "box-1", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    const page2 = [
+      { key: "192.168.1.20", mac: null, macs: [], addresses: ["192.168.1.20"], name: null, ptr: null, dhcp_name: "box-2", client: null, edge: EDGE, last_seen: "2026-11-25T01:17:20Z", queries: 3, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    // Multi-page complete list: cursor is followed and devices from page 2 appear in client impact.
+    const { calls } = core([
+      {
+        method: "GET",
+        path: "/devices",
+        body: (c: Call) =>
+          c.query.get("cursor") === "o1"
+            ? { items: page2, next_cursor: null, total: 2, complete: true }
+            : { items: page1, next_cursor: "o1", total: 2, complete: true },
+      },
+      { method: "GET", path: "/clients", pure: true, body: { items: [], next_cursor: null } },
+    ]);
+    const paged = renderApp("/new/client");
+    const form1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(form1).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    await waitFor(() => expect(form1.querySelector("[data-slot=impact]")).toHaveTextContent("It names 2 seen devices: box-1, box-2."), T);
+    expect(gets(calls, "/devices").map((c) => c.query.get("cursor"))).toEqual([null, "o1"]);
+    paged.unmount();
+
+    // Incomplete list (core hit its 5,000-device cap): qualifies counts, no-match copy, and delete confirmation.
+    const existing = { name: "lan", macs: [], source_ips: ["192.168.1.0/24"], profile: "p1", tags: [], position: 0 };
+    core([
+      { method: "GET", path: "/devices", body: { items: page1, next_cursor: null, total: 5000, complete: false } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [existing], next_cursor: null } },
+      { method: "GET", path: "/clients/lan", body: existing },
+    ]);
+    renderApp("/clients/lan");
+    const form2 = await screen.findByRole("form", { name: "Edit client" }, T);
+    await waitFor(() => expect(form2.querySelector("[data-slot=impact]")).toHaveTextContent("It names at least 1 seen device: box-1."), T);
+    expect(form2.querySelector("[data-slot=impact]")).toHaveTextContent(/Only the first 1 seen devices were loaded from core/);
+
+    // Removing matcher shows qualified no-match copy (never claiming none exist in the retained log).
+    await user.click(within(form2).getByRole("button", { name: "Remove 192.168.1.0/24" }));
+    await user.type(within(form2).getByLabelText("Source ranges"), "10.9.9.0/24{Enter}");
+    await waitFor(
+      () => expect(form2.querySelector("[data-slot=impact]")).toHaveTextContent("It names none of the first 1 seen devices loaded (more exist in the retained query log)."),
+      T,
+    );
+
+    // Delete confirmation qualifies affected count as "at least" and shows the incomplete notice.
+    await user.click(within(form2).getByRole("button", { name: "Delete client" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete the client entry lan?" }, T);
+    expect(dialog).toHaveTextContent("This affects at least 1 other object:");
+    expect(dialog).toHaveTextContent("Only the first 1 seen devices were loaded from core, so more devices in the retained log may also be affected.");
+  });
+
+  it("derives shadowed draft, previous assignment, and partial dual-stack copy from effective outcomes", async () => {
+    const user = userEvent.setup();
+    const denyAll = { ...DEFAULT, id: "deny-all", name: "DenyAll", admitted_sources: [] };
+    const narrow = { name: "narrow", macs: [], source_ips: ["192.168.1.0/24"], profile: "default", tags: [], position: 0 };
+    const entry = { name: "dual-lan", macs: [], source_ips: ["192.168.2.0/24"], profile: "deny-all", tags: [], position: 1 };
+    const seen = [
+      { key: "192.168.1.20", mac: null, macs: [], addresses: ["192.168.1.20"], name: null, ptr: null, dhcp_name: "office-pc", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 4, blocked: 0, configured: { profile: "default", reason: "client_range", client: "narrow" } },
+      { key: "dual-sub", mac: null, macs: [], addresses: ["fd00::1", "192.168.2.20"], name: null, ptr: null, dhcp_name: "dual-sub", client: null, edge: EDGE, last_seen: "2026-11-25T01:18:20Z", queries: 2, blocked: 0, configured: { profile: "default", reason: "default", client: null } },
+    ];
+    core([
+      { method: "GET", path: "/devices", body: { items: seen, next_cursor: null } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [narrow, entry], next_cursor: null } },
+      { method: "GET", path: "/clients/dual-lan", body: entry },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, denyAll], next_cursor: null } },
+    ]);
+    // 1) Partial dual-stack match qualifies the device label with the matched IP, and changing from deny-all -> p1
+    //    reports the actual previous effective outcome ("Before this change: the default (default)."), not "deny-all".
+    const edit = renderApp("/clients/dual-lan");
+    const editForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await waitFor(() => expect(editForm.querySelector("[data-slot=impact]")).toHaveTextContent("It names 1 seen device: dual-sub (192.168.2.20)."), T);
+    await user.click(within(editForm).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    await waitFor(
+      () => expect(editForm.querySelector("[data-slot=impact]")).toHaveTextContent("Their queries get the profile p1. Before this change: the default (default)."),
+      T,
+    );
+    edit.unmount();
+
+    // 2) Shadowed-only draft shows effective protection of the shadowed device and avoids claiming "Their queries get p1".
+    renderApp("/new/client");
+    const newForm = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(newForm).getByLabelText("Source ranges"), "192.168.1.0/24{Enter}");
+    await user.click(within(newForm).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    await waitFor(
+      () =>
+        expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "1 matching device is already matched earlier in the list, which wins: office-pc. Shadowed effective protection: office-pc gets profile default (from narrow).",
+        ),
+      T,
+    );
+    expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent("Other devices this entry reaches get the profile p1.");
+    expect(newForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("Their queries get the profile p1.");
+  });
+
   it("reorders the list, which decides which entry wins", async () => {
     const user = userEvent.setup();
     const { calls } = core();
