@@ -559,4 +559,56 @@ describe("Build now follows a build whose events come before its request's answe
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
     expect(await within(progress2).findByText("Replaced by a newer build before it finished", undefined, T)).toBeInTheDocument();
   }, 20000);
+
+  it("does not let a late unrelated WebSocket end/failed settle a durable Build now waiting in backoff, and settles once its own outcome arrives", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const inc = "9007199254740993";
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 400 }],
+    };
+    const { calls } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => ({ queued: true, request_id: `${inc}:2` }),
+      },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    renderApp("/bundles/block-common");
+    const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+    openSocket();
+    await user.click(buildNow);
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    expect(await within(progress).findByText("Waiting for its turn", undefined, T)).toBeInTheDocument();
+
+    // While `inc:2` is waiting in retry backoff (`building: false`, not yet in `request_outcomes`),
+    // a late unrelated WebSocket `job end` with `outcome: "failed"` arrives and triggers a post-answer refetch.
+    // It MUST NOT settle `inc:2` as failed.
+    const statusReads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/block-common/status").length;
+    const beforeLateFail = statusReads();
+    act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 750, outcome: "failed" })));
+    await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeLateFail), T);
+    expect(within(progress).queryByText(/^Failed/)).toBeNull();
+    expect(within(progress).queryByText(/Finished/)).toBeNull();
+    expect(within(progress).getByText("Waiting for its turn")).toBeInTheDocument();
+
+    // After a retry (or core restart + reconnect) durably completes `inc:2`, its exact outcome settles cleanly.
+    st.attempt = 2;
+    st.request_outcomes = [
+      { incarnation: inc, from_seq: 1, to_seq: 1, attempt: 1, outcome: "ok", duration_ms: 400 },
+      { incarnation: inc, from_seq: 2, to_seq: 2, attempt: 2, outcome: "ok", duration_ms: 2100 },
+    ];
+    act(() => socket().onclose?.());
+    openSocket();
+    expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+  }, 20000);
 });

@@ -108,19 +108,10 @@ export function buildOver(ask: BuildAsk, report: JobReport | undefined, status: 
   if (ask.settled) return true;
   if (ask.answered === null) return false;
   if (ask.requestId) {
-    if (buildRequestResult(ask.requestId, status, ask.answered) !== null) return true;
-    // Unhandled heavy-lane panic (never reached `fail_attempt`): settle only if the job stopped and nothing runs.
-    if (
-      report?.phase === "end" &&
-      report.outcome === "failed" &&
-      status !== undefined &&
-      !status.building &&
-      readOrder(status) > report.seen &&
-      readOrder(status) > ask.answered
-    ) {
-      return true;
-    }
-    return false;
+    // A durable request_id settles solely from core's exact outcome record (or a post-acceptance
+    // incarnation change / bounded-window eviction / 404). Uncorrelated WebSocket `end`/`failed`
+    // frames carry no request identity and must never settle a request waiting in retry backoff.
+    return buildRequestResult(ask.requestId, status, ask.answered) !== null;
   }
   if (report?.phase === "end" && (report.outcome === "failed" || report.outcome === "superseded")) return true;
   if (!status) return false;
@@ -154,9 +145,6 @@ export function buildProgress(ask: BuildAsk, report: JobReport | undefined, stat
       return result.kind === "failed"
         ? { state: "failed", ms: result.durationMs }
         : { state: "done", ms: result.durationMs };
-    }
-    if (over && report?.phase === "end" && report.outcome === "failed") {
-      return { state: "failed", ms: null };
     }
     const read = status ? readOrder(status) : 0;
     const want = parseBuildRequestId(ask.requestId);

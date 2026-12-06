@@ -1034,3 +1034,466 @@ async fn bundle_status_distinguishes_identical_refailures_and_overlapping_defini
         "{st_tier_ok}"
     );
 }
+
+/// Covers end-to-end hardening from normal durable/route entry points:
+/// - pre-upgrade base-version `bundle_builds` rows (missing `incarnation`) keep valid heads and
+///   domain/IP shards on startup, while a replacement request never stamps the new incarnation on
+///   an unowned or deleted old bundle's head/shards;
+/// - coalesced delete+recreate where the replacement builds automatically as a headless
+///   `reference` bundle clears old `bundle_shards` / `bundle_ip_shards` on commit;
+/// - a panicked `BuildJob` durably records its failed `Build now` outcome and retries cleanly;
+/// - recorded `duration_ms` excludes heavy-lane queue wait and includes key-set prep/commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hardened_incarnation_legacy_headless_panic_and_duration_bounds() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    settled(&c).await;
+    manual_feed(&c, "f", json!({})).await;
+    manual_feed(&c, "g", json!({})).await;
+    save_quietly(&c, "||a.example^\n||198.51.100.1^\n").await;
+    save(&c, "g", "||g.example^\n||198.51.100.2^\n").await;
+    idle(&c).await;
+
+    // 1. Build block bundle `b` with BOTH domain and IP shards, then simulate a base-version
+    //    `core.db` by stripping `$.incarnation` from `bundle_builds.state_json` across a restart.
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    let h1 = settle(&c, "b").await.expect("initial head");
+    let (_, st_initial) = get(&c, "/bundles/b/status").await;
+    let inc1 = st_initial["incarnation"].as_str().expect("inc1").to_string();
+    assert!(
+        !st_initial["shards"].as_array().expect("shards").is_empty(),
+        "initial domain shards present: {st_initial}"
+    );
+    assert!(
+        !st_initial["ip_shards"].as_array().expect("ip_shards").is_empty(),
+        "initial ip shards present: {st_initial}"
+    );
+
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    {
+        let db_path = dir.path().join("core.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = 'b'",
+            [],
+        )
+        .unwrap();
+    }
+    let c = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    idle(&c).await;
+
+    // Startup recovery backfilled `inc1` on the valid base row without discarding head or shards.
+    let (_, st_base) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st_base["status"], "ok", "{st_base}");
+    assert_eq!(st_base["incarnation"].as_str(), Some(inc1.as_str()), "{st_base}");
+    assert_eq!(st_base["head"].as_str(), Some(h1.as_str()), "{st_base}");
+    assert!(!st_base["shards"].as_array().expect("base shards").is_empty());
+    assert!(
+        !st_base["ip_shards"]
+            .as_array()
+            .expect("base ip_shards")
+            .is_empty()
+    );
+
+    // Simulate a legacy base row whose `state.incarnation` is still missing right before a
+    // coalesced delete+recreate while an old build is held at commit (so `retire` cannot run
+    // before `POST /bundles/b/build`): deleting seals `inc1`, recreating creates `inc2`, and
+    // accepting `POST /bundles/b/build` for `inc2` resets state & shards instead of stamping `inc2`
+    // onto `inc1`'s head and shards.
+    let (at_old_commit, release_old) = hold_next_commit(&c);
+    request(&c, "old-held", true);
+    reached(at_old_commit).await;
+    let (p1_tx, p1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (r1_tx, r1_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_dry_run_register(Box::pin(async move {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = p1_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = r1_rx.await;
+    }));
+    let pause1 = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-watch-pause-1", "name": "Pause1", "feeds": [{"feed": "f", "tier": "cold"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(pause1.status().is_success());
+    tokio::time::timeout(common::wait::LIMIT, p1_rx)
+        .await
+        .expect("config watch paused for legacy delete+recreate")
+        .unwrap();
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET state_json = json_remove(state_json, '$.incarnation') WHERE bundle_id = 'b'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let del = ui(&c, Method::DELETE, "/bundles/b")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del.status().is_success());
+    let create = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b", "name": "b2", "feeds": [{"feed": "g"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(create.status().is_success(), "{}", create.text().await.unwrap());
+
+    // Confirm `retire` has NOT run yet (inc1's shards are still in SQLite), yet `GET /status`
+    // hides them and `POST /bundles/b/build` atomically resets them instead of stamping `inc2` on them.
+    let shards_before_accept: (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row(
+                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        shards_before_accept.0 > 0 && shards_before_accept.1 > 0,
+        "old shards still present before replacement Build now: {shards_before_accept:?}"
+    );
+    let req_resp = ui(&c, Method::POST, "/bundles/b/build").send().await.unwrap();
+    assert_eq!(req_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let q: serde_json::Value = req_resp.json().await.unwrap();
+    let req_id = q["request_id"].as_str().expect("inc2 request_id").to_string();
+    let inc2 = req_id.split(':').next().expect("inc2").to_string();
+    assert_ne!(inc2, inc1);
+
+    let (_, st_replacement_before_retire) = get(&c, "/bundles/b/status").await;
+    assert_eq!(
+        st_replacement_before_retire["incarnation"].as_str(),
+        Some(inc2.as_str()),
+        "{st_replacement_before_retire}"
+    );
+    assert_eq!(
+        st_replacement_before_retire["status"], "never",
+        "{st_replacement_before_retire}"
+    );
+    assert_eq!(
+        st_replacement_before_retire["head"],
+        serde_json::Value::Null,
+        "must not stamp inc2 onto old head: {st_replacement_before_retire}"
+    );
+    assert_eq!(
+        st_replacement_before_retire["shards"],
+        json!([]),
+        "must not expose old domain shards: {st_replacement_before_retire}"
+    );
+    assert_eq!(
+        st_replacement_before_retire["ip_shards"],
+        json!([]),
+        "must not expose old ip shards: {st_replacement_before_retire}"
+    );
+    let shards_after_accept: (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row(
+                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        shards_after_accept,
+        (0, 0),
+        "accept_build_request cleared legacy shards"
+    );
+
+    let mut events = c.state.compiler.events();
+    r1_tx.send(()).unwrap();
+    release_old.send(()).unwrap();
+    assert_eq!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Retired { bundle: "b".into() }
+    );
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built {
+            head: Some(_),
+            published: true,
+            ..
+        }
+    ));
+    idle(&c).await;
+
+    // 2. Coalesced delete+recreate where replacement builds automatically as a headless `reference`
+    //    bundle: pause config watch inside `derive_pending`, run DELETE + POST (purpose: reference),
+    //    verify old shards are still present before commit (retire never ran), then let the headless
+    //    build commit automatically and verify BOTH SQLite shard tables and status API are empty.
+    let (watch_paused_tx, watch_paused) = tokio::sync::oneshot::channel::<()>();
+    let (resume_watch, watch_resumed) = tokio::sync::oneshot::channel::<()>();
+    c.state.compiler.pause_next_dry_run_register(Box::pin(async move {
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = watch_paused_tx.send(());
+        #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+        let _ = watch_resumed.await;
+    }));
+    let pause_trigger = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-watch-pause", "name": "Pause", "feeds": [{"feed": "f", "tier": "cold"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(pause_trigger.status().is_success());
+    tokio::time::timeout(common::wait::LIMIT, watch_paused)
+        .await
+        .expect("config watch paused in derive_pending")
+        .unwrap();
+
+    // Perform DELETE + POST (headless reference) while config watch is paused so they coalesce.
+    let del2 = ui(&c, Method::DELETE, "/bundles/b")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(del2.status().is_success());
+    let create_ref = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b", "name": "b-ref", "purpose": "reference", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        create_ref.status().is_success(),
+        "{}",
+        create_ref.text().await.unwrap()
+    );
+
+    let shards_before_headless_commit: (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row(
+                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(
+        shards_before_headless_commit.0 > 0 && shards_before_headless_commit.1 > 0,
+        "coalesced delete+recreate skipped retire, leaving old shards before headless commit: {shards_before_headless_commit:?}"
+    );
+
+    resume_watch.send(()).unwrap();
+    assert_eq!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built {
+            bundle: "b".into(),
+            head: None,
+            published: false,
+        },
+        "headless reference replacement builds automatically"
+    );
+    idle(&c).await;
+    let shards_after_headless_commit: (i64, i64) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>((
+                db.query_row(
+                    "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                db.query_row(
+                    "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b'",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        shards_after_headless_commit,
+        (0, 0),
+        "headless commit must delete old domain and IP shard rows atomically"
+    );
+    let (_, st_ref) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st_ref["purpose"], "reference", "{st_ref}");
+    assert_eq!(st_ref["status"], "ok", "{st_ref}");
+    assert_eq!(st_ref["head"], serde_json::Value::Null, "{st_ref}");
+    assert_eq!(st_ref["shards"], json!([]), "{st_ref}");
+    assert_eq!(st_ref["ip_shards"], json!([]), "{st_ref}");
+
+    // 3. Panicked BuildJob: durably records its failed `Build now` outcome and retries cleanly.
+    let create_pan = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-pan", "name": "Panic test", "feeds": [{"feed": "f"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert!(create_pan.status().is_success());
+    settle(&c, "b-pan").await.expect("b-pan built");
+
+    let mut events = c.state.compiler.events();
+    c.state.compiler.panic_next_build("b-pan", "simulated panic");
+    let pan_resp = ui(&c, Method::POST, "/bundles/b-pan/build").send().await.unwrap();
+    assert_eq!(pan_resp.status(), reqwest::StatusCode::ACCEPTED);
+    let pan_q: serde_json::Value = pan_resp.json().await.unwrap();
+    let pan_req_id = pan_q["request_id"].as_str().expect("pan request_id").to_string();
+    let inc_pan = pan_req_id.split(':').next().expect("inc_pan").to_string();
+    assert_eq!(pan_req_id, format!("{inc_pan}:1"));
+    match next_build(&c, &mut events, "b-pan").await {
+        BuildEvent::Failed { error, .. } => assert!(error.contains("simulated panic"), "{error}"),
+        other => panic!("expected panicked build to report BuildEvent::Failed: {other:?}"),
+    }
+    idle(&c).await;
+    let (_, st_pan) = get(&c, "/bundles/b-pan/status").await;
+    assert_eq!(st_pan["status"], "failed", "{st_pan}");
+    let pan_outcomes = st_pan["request_outcomes"].as_array().expect("pan outcomes");
+    assert_eq!(pan_outcomes.len(), 1, "{st_pan}");
+    assert_eq!(pan_outcomes[0]["incarnation"].as_str(), Some(inc_pan.as_str()));
+    assert_eq!(pan_outcomes[0]["from_seq"].as_u64(), Some(1));
+    assert_eq!(pan_outcomes[0]["to_seq"].as_u64(), Some(1));
+    assert_eq!(pan_outcomes[0]["outcome"].as_str(), Some("failed"));
+    assert!(pan_outcomes[0]["duration_ms"].as_u64().is_some(), "{st_pan}");
+
+    // Automatic retry succeeds after RETRY_AFTER and preserves the panicked request's failed outcome.
+    time.advance(RETRY_AFTER);
+    assert!(matches!(
+        next_build(&c, &mut events, "b-pan").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st_pan_ok) = get(&c, "/bundles/b-pan/status").await;
+    assert_eq!(st_pan_ok["status"], "ok", "{st_pan_ok}");
+    assert_eq!(st_pan_ok["request_outcomes"].as_array().map(Vec::len), Some(1));
+
+    // 4. Recorded `duration_ms` excludes heavy-lane queue wait and includes key-set prep/commit.
+    let (blocker_started_tx, blocker_started) = tokio::sync::oneshot::channel::<()>();
+    let (unblock_tx, unblock_rx) = tokio::sync::oneshot::channel::<()>();
+    c.state
+        .scheduler
+        .heavy
+        .submit_fn("test", "queue-wait-blocker", Priority::P0, move || async move {
+            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+            let _ = blocker_started_tx.send(());
+            #[expect(clippy::let_underscore_must_use, reason = "test synchronization channel")]
+            let _ = unblock_rx.await;
+            Ok(())
+        });
+    tokio::time::timeout(common::wait::LIMIT, blocker_started)
+        .await
+        .expect("queue blocker started")
+        .unwrap();
+
+    let enqueued_at = std::time::Instant::now();
+    let q_wait_resp = ui(&c, Method::POST, "/bundles/b-pan/build").send().await.unwrap();
+    assert_eq!(q_wait_resp.status(), reqwest::StatusCode::ACCEPTED);
+    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+    let exec_earliest = std::time::Instant::now();
+    unblock_tx.send(()).unwrap();
+    assert!(matches!(
+        next_build(&c, &mut events, "b-pan").await,
+        BuildEvent::Built { .. }
+    ));
+    let finished_at = std::time::Instant::now();
+    idle(&c).await;
+
+    let (_, st_queued_run) = get(&c, "/bundles/b-pan/status").await;
+    let outcomes = st_queued_run["request_outcomes"].as_array().expect("outcomes");
+    let seq2 = outcomes
+        .iter()
+        .find(|o| o["from_seq"].as_u64() == Some(2))
+        .expect("seq 2 outcome");
+    let seq2_ms = seq2["duration_ms"].as_u64().expect("seq 2 duration_ms");
+    let max_exec_ms = finished_at.saturating_duration_since(exec_earliest).as_millis() as u64;
+    let total_with_queue_ms = finished_at.saturating_duration_since(enqueued_at).as_millis() as u64;
+    assert!(
+        total_with_queue_ms >= 200,
+        "queued wait actually happened: {total_with_queue_ms}ms"
+    );
+    assert!(
+        seq2_ms <= max_exec_ms + 25,
+        "duration_ms ({seq2_ms}ms) must exclude heavy-lane queue wait (exec bound {max_exec_ms}ms, total {total_with_queue_ms}ms)"
+    );
+    assert_eq!(
+        st_queued_run["stats"]["duration_ms"].as_u64(),
+        Some(seq2_ms),
+        "stats.duration_ms and request_outcomes[].duration_ms agree: {st_queued_run}"
+    );
+
+    // Pause commit right before `keys.prepare` + DB write for 120ms: recorded duration must include it.
+    c.state.compiler.pause_next_commit(Box::pin(async {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }));
+    let prep_resp = ui(&c, Method::POST, "/bundles/b-pan/build").send().await.unwrap();
+    assert_eq!(prep_resp.status(), reqwest::StatusCode::ACCEPTED);
+    assert!(matches!(
+        next_build(&c, &mut events, "b-pan").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st_prep_run) = get(&c, "/bundles/b-pan/status").await;
+    let seq3 = st_prep_run["request_outcomes"]
+        .as_array()
+        .expect("outcomes")
+        .iter()
+        .find(|o| o["from_seq"].as_u64() == Some(3))
+        .expect("seq 3 outcome");
+    let seq3_ms = seq3["duration_ms"].as_u64().expect("seq 3 duration_ms");
+    assert!(
+        seq3_ms >= 100,
+        "duration_ms ({seq3_ms}ms) must include commit/key-set preparation phase"
+    );
+    assert_eq!(
+        st_prep_run["stats"]["duration_ms"].as_u64(),
+        Some(seq3_ms),
+        "{st_prep_run}"
+    );
+}

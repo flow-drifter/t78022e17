@@ -54,7 +54,9 @@ pub struct BuildRequestOutcome {
     pub attempt: u64,
     /// `ok` or `failed`: the outcome of the attempt that served these requests.
     pub outcome: String,
-    /// Exact elapsed duration in milliseconds of the attempt that served these requests.
+    /// Elapsed execution duration in milliseconds of the attempt that served these requests
+    /// (measured from attempt setup start through key-set preparation and commit write,
+    /// excluding heavy-lane queue wait).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -102,10 +104,17 @@ pub struct BuildState {
     pub request_outcomes: Vec<BuildRequestOutcome>,
 }
 
-/// Resets `st` to a clean state owned by `live_inc` if it belonged to an older incarnation.
+/// True when `st` is owned by `live_inc`. An unowned legacy row without `incarnation` does not
+/// match a known live incarnation (startup recovery backfills valid base rows before serving).
+pub fn row_matches_incarnation(st: &BuildState, live_inc: Option<i64>) -> bool {
+    live_inc.is_none_or(|live| st.incarnation == Some(live))
+}
+
+/// Resets `st` to a clean state owned by `live_inc` when an existing `bundle_builds` row does not
+/// carry `Some(live_inc)` (either an older incarnation or an unowned legacy row).
 /// Returns `true` when stale state was discarded.
-pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64) -> bool {
-    if st.incarnation.is_some_and(|old| old != live_inc) {
+pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64, existed: bool) -> bool {
+    if existed && st.incarnation != Some(live_inc) {
         *st = BuildState {
             incarnation: Some(live_inc),
             ..BuildState::default()
@@ -114,6 +123,95 @@ pub fn reset_if_stale_incarnation(st: &mut BuildState, live_inc: i64) -> bool {
     }
     st.incarnation = Some(live_inc);
     false
+}
+
+/// Backfills missing `state.incarnation` on valid pre-upgrade `bundle_builds` rows at startup,
+/// binding each live bundle's existing build state to its current `bundles.incarnation` without
+/// discarding valid heads or shards. Headless bundles (`reference` / `lookup_scope`) with a
+/// leftover edge `head_id` are left unowned so they reset cleanly.
+pub fn backfill_missing_incarnations(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    let mut st = tx.prepare(
+        "SELECT b.id, b.incarnation, b.\"purpose\", bb.head_id, bb.state_json
+         FROM bundles b
+         JOIN bundle_builds bb ON bb.bundle_id = b.id",
+    )?;
+    let updates: Vec<(String, String)> = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .filter_map(|row| match row {
+            Ok((id, inc, purpose, head_id, state_json)) => {
+                let mut state: BuildState = state_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                if state.incarnation.is_some() {
+                    return None;
+                }
+                let headless = matches!(purpose.as_str(), "reference" | "lookup_scope");
+                if headless && head_id.is_some() {
+                    return None;
+                }
+                state.incarnation = Some(inc);
+                let encoded = serde_json::to_string(&state).unwrap_or_else(|_| "{}".into());
+                Some(Ok((id, encoded)))
+            }
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(st);
+    let mut upd = tx.prepare_cached("UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1")?;
+    for (id, state_s) in &updates {
+        upd.execute(params![id, state_s])?;
+    }
+    Ok(updates.len())
+}
+
+/// Seals a bundle's deleting incarnation onto any unowned `bundle_builds` row (`incarnation: None`)
+/// right before the `bundles` row is deleted, so a recreated bundle with the same id cannot claim
+/// the deleted bundle's build state or shards.
+pub fn seal_incarnation_before_delete(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<()> {
+    let Some(old_inc) = incarnation(tx, bundle)? else {
+        return Ok(());
+    };
+    let Some(mut st) = build_state(tx, bundle)? else {
+        return Ok(());
+    };
+    if st.incarnation.is_none() {
+        st.incarnation = Some(old_inc);
+        let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        tx.execute(
+            "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
+            params![bundle, state_s],
+        )?;
+    }
+    Ok(())
+}
+
+/// Marks any leftover unowned `bundle_builds` row (`incarnation: None`) stale when a brand-new
+/// bundle row is created with the same id, ensuring the new incarnation cannot inherit it.
+pub fn mark_unowned_row_stale_for_new_bundle(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Result<()> {
+    let Some(new_inc) = incarnation(tx, bundle)? else {
+        return Ok(());
+    };
+    let Some(mut st) = build_state(tx, bundle)? else {
+        return Ok(());
+    };
+    if st.incarnation.is_none() {
+        st.incarnation = Some(new_inc.wrapping_sub(1));
+        let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
+        tx.execute(
+            "UPDATE bundle_builds SET state_json = ?2 WHERE bundle_id = ?1",
+            params![bundle, state_s],
+        )?;
+    }
+    Ok(())
 }
 
 /// Records the terminal outcome of one completed attempt (`st.attempt`) for the contiguous
@@ -260,7 +358,7 @@ pub fn accept_build_request(tx: &Transaction<'_>, bundle: &str) -> rusqlite::Res
     let existing = build_state(tx, bundle)?;
     let is_new_row = existing.is_none();
     let mut st = existing.unwrap_or_default();
-    let reset = reset_if_stale_incarnation(&mut st, inc);
+    let reset = reset_if_stale_incarnation(&mut st, inc, !is_new_row);
     st.next_request_id = st.next_request_id.saturating_add(1);
     let seq = st.next_request_id;
     let state_s = serde_json::to_string(&st).unwrap_or_else(|_| "{}".into());
@@ -324,7 +422,7 @@ pub fn record_failure_attempt(
     let existing = build_state(tx, bundle)?;
     let is_new_row = existing.is_none();
     let mut st = existing.unwrap_or_default();
-    let reset = current_inc.is_some_and(|inc| reset_if_stale_incarnation(&mut st, inc));
+    let reset = current_inc.is_some_and(|inc| reset_if_stale_incarnation(&mut st, inc, !is_new_row));
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = definition_hash;
     st.attempt_saved_definition_hash = saved_definition_hash;
@@ -368,8 +466,10 @@ pub fn record_up_to_date(
     if incarnation(tx, bundle)? != Some(expected_incarnation) {
         return Ok(());
     }
-    let mut st = build_state(tx, bundle)?.unwrap_or_default();
-    let _ = reset_if_stale_incarnation(&mut st, expected_incarnation);
+    let existing = build_state(tx, bundle)?;
+    let existed = existing.is_some();
+    let mut st = existing.unwrap_or_default();
+    let _ = reset_if_stale_incarnation(&mut st, expected_incarnation, existed);
     st.attempt = st.attempt.saturating_add(1);
     st.attempt_definition_hash = Some(definition_hash.to_string());
     st.attempt_saved_definition_hash = Some(saved_definition_hash.to_string());
@@ -824,5 +924,183 @@ mod tests {
         assert!(row.state.request_outcomes.is_empty());
         assert!(shard_rows(&conn, "b").unwrap().is_empty());
         assert!(ip_shard_rows(&conn, "b").unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_base_rows_backfill_safely_and_unowned_rows_conservatively_reset() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bundles (
+                 id TEXT PRIMARY KEY,
+                 \"purpose\" TEXT NOT NULL DEFAULT 'block',
+                 incarnation INTEGER NOT NULL
+             );
+             CREATE TABLE bundle_builds (
+                 bundle_id TEXT PRIMARY KEY,
+                 feed_runs_json TEXT NOT NULL DEFAULT '{}',
+                 definition_hash TEXT NOT NULL DEFAULT '',
+                 head_id TEXT,
+                 built_at TEXT,
+                 status TEXT NOT NULL DEFAULT 'never',
+                 error TEXT,
+                 failed_at TEXT,
+                 stats_json TEXT,
+                 state_json TEXT
+             );
+             CREATE TABLE bundle_shards (
+                 bundle_id TEXT NOT NULL,
+                 part TEXT NOT NULL,
+                 shard INTEGER NOT NULL,
+                 keys INTEGER NOT NULL DEFAULT 0,
+                 mem_bytes INTEGER NOT NULL DEFAULT 0,
+                 disk_bytes INTEGER NOT NULL DEFAULT 0,
+                 overlay_entries INTEGER NOT NULL DEFAULT 0,
+                 overlay_key_bytes INTEGER NOT NULL DEFAULT 0,
+                 deltas INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT
+             );
+             CREATE TABLE bundle_ip_shards (
+                 bundle_id TEXT NOT NULL,
+                 ip_shard TEXT NOT NULL,
+                 runs INTEGER NOT NULL DEFAULT 0,
+                 mem_bytes INTEGER NOT NULL DEFAULT 0,
+                 overlay_entries INTEGER NOT NULL DEFAULT 0,
+                 deltas INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT
+             );",
+        )
+        .unwrap();
+
+        // 1. Valid pre-upgrade base row (no `incarnation` in state_json) for live block bundle.
+        conn.execute(
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-valid', 'block', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
+             VALUES ('b-valid', 'd1', 'h-valid', '2026-12-01T00:00:00Z', 'ok', '{\"patterns_digest\":\"p1\"}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b-valid', 'hot', 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs) VALUES ('b-valid', 'v4/10', 2)",
+            [],
+        )
+        .unwrap();
+
+        // 2. Headless reference bundle with a mismatched pre-upgrade edge head_id: must NOT backfill.
+        conn.execute(
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-ref', 'reference', 150)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
+             VALUES ('b-ref', 'd-old', 'h-stale', '2026-12-01T00:00:00Z', 'ok', '{}')",
+            [],
+        )
+        .unwrap();
+
+        // Startup backfill binds `b-valid` without disturbing its head, state, or shards, and skips `b-ref`.
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(backfill_missing_incarnations(&tx).unwrap(), 1);
+            tx.commit().unwrap();
+        }
+        let valid_row = build_row(&conn, "b-valid").unwrap().unwrap();
+        assert_eq!(valid_row.head_id.as_deref(), Some("h-valid"));
+        assert_eq!(valid_row.state.incarnation, Some(100));
+        assert_eq!(valid_row.state.patterns_digest.as_deref(), Some("p1"));
+        assert_eq!(shard_rows(&conn, "b-valid").unwrap().len(), 1);
+        assert_eq!(ip_shard_rows(&conn, "b-valid").unwrap().len(), 1);
+        assert!(row_matches_incarnation(&valid_row.state, Some(100)));
+
+        let ref_row = build_row(&conn, "b-ref").unwrap().unwrap();
+        assert_eq!(ref_row.state.incarnation, None);
+        assert!(!row_matches_incarnation(&ref_row.state, Some(150)));
+
+        // Accepting a Build now on backfilled `b-valid` preserves its valid head and shards.
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(accept_build_request(&tx, "b-valid").unwrap(), Some((100, 1)));
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            build_row(&conn, "b-valid").unwrap().unwrap().head_id.as_deref(),
+            Some("h-valid")
+        );
+        assert_eq!(shard_rows(&conn, "b-valid").unwrap().len(), 1);
+
+        // 3. Unowned legacy row (never backfilled): accepting a Build now conservatively resets
+        //    the stale head and shards rather than stamping the live incarnation onto them.
+        conn.execute(
+            "INSERT INTO bundles(id, \"purpose\", incarnation) VALUES ('b-raw', 'block', 300)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_builds(bundle_id, definition_hash, head_id, built_at, status, state_json)
+             VALUES ('b-raw', 'd-old', 'h-old', '2026-12-01T00:00:00Z', 'ok', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_shards(bundle_id, part, shard, keys) VALUES ('b-raw', 'hot', 0, 99)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, runs) VALUES ('b-raw', 'v4/10', 5)",
+            [],
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(accept_build_request(&tx, "b-raw").unwrap(), Some((300, 1)));
+            tx.commit().unwrap();
+        }
+        let raw_row = build_row(&conn, "b-raw").unwrap().unwrap();
+        assert_eq!(raw_row.status, "never");
+        assert_eq!(raw_row.head_id, None);
+        assert_eq!(raw_row.state.incarnation, Some(300));
+        assert!(shard_rows(&conn, "b-raw").unwrap().is_empty());
+        assert!(ip_shard_rows(&conn, "b-raw").unwrap().is_empty());
+
+        // 4. Delete/create sealing marks any unowned legacy row stale relative to a replacement.
+        conn.execute(
+            "UPDATE bundle_builds SET state_json = '{}' WHERE bundle_id = 'b-valid'",
+            [],
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            seal_incarnation_before_delete(&tx, "b-valid").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            build_state(&conn, "b-valid").unwrap().unwrap().incarnation,
+            Some(100)
+        );
+
+        conn.execute(
+            "UPDATE bundle_builds SET state_json = '{}' WHERE bundle_id = 'b-valid'",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE bundles SET incarnation = 400 WHERE id = 'b-valid'", [])
+            .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            mark_unowned_row_stale_for_new_bundle(&tx, "b-valid").unwrap();
+            tx.commit().unwrap();
+        }
+        let marked = build_state(&conn, "b-valid").unwrap().unwrap();
+        assert!(!row_matches_incarnation(&marked, Some(400)));
     }
 }

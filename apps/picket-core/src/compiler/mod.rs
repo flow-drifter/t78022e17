@@ -253,6 +253,10 @@ pub struct Compiler {
     /// failure-persistence error).
     #[cfg(feature = "testkit")]
     inject_failure_persist: Mutex<HashMap<String, String>>,
+    /// Per bundle, a panic message its next build panics with right after setup snapshots state
+    /// (tests: panic recovery and durable outcome recording).
+    #[cfg(feature = "testkit")]
+    inject_panic: Mutex<HashMap<String, String>>,
     signals: Signals,
 }
 
@@ -283,6 +287,25 @@ impl Compiler {
     #[cfg(feature = "testkit")]
     pub(crate) fn take_injected_failure_persist(&self, bundle: &str) -> Option<String> {
         self.inject_failure_persist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle)
+    }
+
+    /// Makes the next build of `bundle` panic with `msg` right after snapshotting its durable
+    /// request watermark (tests: panic recovery).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn panic_next_build(&self, bundle: &str, msg: &str) {
+        self.inject_panic
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bundle.to_string(), msg.to_string());
+    }
+
+    #[cfg(feature = "testkit")]
+    pub(crate) fn take_injected_panic(&self, bundle: &str) -> Option<String> {
+        self.inject_panic
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(bundle)
@@ -928,7 +951,7 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
                 let live_inc = incs.get(&s.id).copied();
                 let row = rows
                     .get(&s.id)
-                    .filter(|r| !r.state.incarnation.is_some_and(|old| live_inc != Some(old)));
+                    .filter(|r| store::row_matches_incarnation(&r.state, live_inc));
                 let behind = match row {
                     None => true,
                     Some(r) => {
@@ -981,9 +1004,14 @@ async fn derive_pending_inner(cx: &BuildCx, reason: &str, recover_requests: bool
 pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
     cx.db
         .write(|c| {
+            let tx = c.transaction()?;
             for t in store::WORK_TABLES {
-                c.execute(&format!("DELETE FROM {t}"), [])?;
+                tx.execute(&format!("DELETE FROM {t}"), [])?;
             }
+            // Bind valid pre-upgrade base rows lacking `state.incarnation` to their live
+            // `bundles.incarnation` before serving requests or retiring deleted bundles.
+            let _ = store::backfill_missing_incarnations(&tx)?;
+            tx.commit()?;
             Ok::<_, anyhow::Error>(())
         })
         .await?;
@@ -1267,11 +1295,7 @@ pub(crate) fn status_from_row(
     building: bool,
     open_alerts: i64,
 ) -> BundleStatus {
-    let r = r.filter(|r| {
-        !r.state
-            .incarnation
-            .is_some_and(|old| live_incarnation != Some(old))
-    });
+    let r = r.filter(|r| store::row_matches_incarnation(&r.state, live_incarnation));
     let inc_str = live_incarnation.map(|i| i.to_string());
     let built_definition_hash = r
         .filter(|r| !r.definition_hash.is_empty())

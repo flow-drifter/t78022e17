@@ -557,6 +557,38 @@ describe("adding feeds to a bundle", () => {
         },
       }),
     ).toEqual({ waiting: true });
+
+    // A Build now that failed on an unrelated superseding definition (`def-B`) must NOT settle
+    // an active follow bound to `saved-def-A`.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...failedPrev,
+          incarnation: "42",
+          attempt: 4,
+          attempt_definition_hash: "def-B",
+          attempt_saved_definition_hash: "def-B",
+          request_outcomes: [{ incarnation: "42", from_seq: 2, to_seq: 2, attempt: 4, outcome: "failed", duration_ms: 300 }],
+        },
+        follow: {
+          id: 8,
+          what: "Bundle saved",
+          since: 8000,
+          effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+        },
+        baseline: { ...okBaseline, attempt: 1, builtDefinitionHash: "def-0", attemptDefinitionHash: "def-0" },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+        build: {
+          ask: { at: 8500, answered: 2, requestId: "42:2", settled: { state: "failed", ms: 300 } },
+          progress: { state: "failed", ms: 300 },
+        },
+      }),
+    ).toEqual({ waiting: true });
   });
 
   it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {
@@ -1140,6 +1172,128 @@ describe("adding feeds to a bundle", () => {
       attempt_saved_definition_hash: "saved-cold-split",
     };
     act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 250, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("does not let an unrelated failure after a succeeded Build now settle a followed saved definition", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    const inc = "9007199254740993";
+    let bundleDoc: Rec = { purpose: "block", feeds: [{ feed: "manual-block" }], hot_max_mib: null, id: "b-ads", max_shard_keys: 1_000_000, name: "Ads" };
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      incarnation: inc,
+      attempt: 1,
+      built_definition_hash: "eff-A",
+      attempt_definition_hash: "eff-A",
+      attempt_saved_definition_hash: "eff-A",
+      request_outcomes: [],
+      head: "h-initial",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([
+      { method: "GET", path: "/bundles/b-ads", pure: true, body: () => bundleDoc },
+      {
+        method: "PUT",
+        path: "/bundles/b-ads",
+        body: (c: Call) => {
+          bundleDoc = c.body as Rec;
+          return {
+            id: "b-ads",
+            entity: bundleDoc,
+            warnings: [],
+            effects: { builds: ["b-ads"], build_definitions: { "b-ads": "saved-def-A" }, edges: [], none: false },
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/bundles/b-ads/build",
+        status: 202,
+        body: () => {
+          statusBody = { ...statusBody, building: true };
+          return { queued: true, request_id: `${inc}:1` };
+        },
+      },
+      { method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) },
+    ]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    // Save a change tracked under `saved-def-A`.
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads A");
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Explicit `Build now` succeeds on held `eff-A` (follow stays waiting for `saved-def-A`).
+    await user.click(await screen.findByRole("button", { name: /Build now/ }, T));
+    const progress = await screen.findByLabelText("Build progress", undefined, T);
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      attempt: 2,
+      head: "h-eff-A",
+      built_at: "2026-11-23T10:05:00Z",
+      built_definition_hash: "eff-A",
+      attempt_definition_hash: "eff-A",
+      attempt_saved_definition_hash: "saved-def-A",
+      request_outcomes: [{ incarnation: inc, from_seq: 1, to_seq: 1, attempt: 2, outcome: "ok", duration_ms: 1500 }],
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 1500, outcome: "ok" })));
+    expect(await within(progress).findByText("Finished in 2 s", undefined, T)).toBeInTheDocument();
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // Later, an unrelated build for `def-B` fails (`status = "failed"`, hashes = `def-B` != `saved-def-A`):
+    // Delivery to edges MUST stay waiting rather than letting `def-B`'s failure bypass `saved-def-A` and settle the follow.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "failed",
+      error: "unrelated build B failed",
+      failed_at: "2026-11-23T10:06:00Z",
+      attempt: 3,
+      attempt_definition_hash: "def-B",
+      attempt_saved_definition_hash: "def-B",
+    };
+    const beforeFailRead = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 400, outcome: "ok" })));
+    await waitFor(
+      () => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeFailRead),
+      T,
+    );
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+    expect(within(progress).getByText("Finished in 2 s")).toBeInTheDocument();
+
+    // Once `saved-def-A` itself builds and commits, Built settles cleanly to `done`.
+    statusBody = {
+      ...statusBody,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 4,
+      head: "h-def-A",
+      built_at: "2026-11-23T10:10:00Z",
+      built_definition_hash: "saved-def-A",
+      attempt_definition_hash: "saved-def-A",
+      attempt_saved_definition_hash: "saved-def-A",
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 300, outcome: "ok" })));
     await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   });
 });

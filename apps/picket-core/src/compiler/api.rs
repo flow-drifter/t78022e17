@@ -302,7 +302,7 @@ async fn bundle_status(
             let row = super::store::build_row(c, &b)?;
             let stale_row = row
                 .as_ref()
-                .is_some_and(|r| r.state.incarnation.is_some_and(|old| inc != Some(old)));
+                .is_some_and(|r| !super::store::row_matches_incarnation(&r.state, inc));
             let open_alerts: i64 = c.query_row(
                 "SELECT count(*) FROM alerts WHERE state = 'open' AND bundle_id = ?1",
                 [&b],

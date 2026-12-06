@@ -108,27 +108,35 @@ export function followBuildState(opts: {
   const unbuilt = feedsUnbuilt(bundle, d);
 
   // A Build now request newer than (or without) a followed save governs the built stage while it
-  // is in flight or failed; once it succeeds (or a later retry replaces its failure with `ok`),
-  // fall through to any active `follow` so an explicit Build now of a held effective tier
-  // cannot settle a saved proposal's delivery before its target definition hash commits.
+  // is in flight or failed for this target; once it succeeds (or fails/recovers for a different
+  // definition hash than an active follow), fall through to `follow` so neither a held-tier build
+  // nor an unrelated failure can settle the wrong saved rollout.
   if (build?.ask && build.progress && (!follow || build.ask.at > follow.since)) {
     switch (build.progress.state) {
       case "running":
         return { waiting: true, running: true };
       case "queued":
         return { waiting: true };
-      case "failed":
+      case "failed": {
+        const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+        const hasAttemptHash =
+          d.attempt_definition_hash != null || d.attempt_saved_definition_hash != null;
+        const wrongFollowFailure =
+          targetDefHash !== null &&
+          hasAttemptHash &&
+          d.attempt_definition_hash !== targetDefHash &&
+          d.attempt_saved_definition_hash !== targetDefHash;
         if (
-          d.status === "ok" &&
-          build.ask.requestId &&
-          buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed"
+          wrongFollowFailure ||
+          (d.status === "ok" &&
+            build.ask.requestId &&
+            buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed")
         ) {
           break;
         }
         return { waiting: false, failed: true };
+      }
       case "done":
-        if (d.status === "failed") return { waiting: false, failed: true };
-        break;
       case "superseded":
         break;
     }

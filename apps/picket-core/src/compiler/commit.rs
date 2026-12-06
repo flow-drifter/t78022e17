@@ -30,9 +30,15 @@ use crate::store::publish::Decision;
 /// How the commit's transaction ended.
 enum Ended {
     /// The version is in: the alerts it changed, the head it published (if new), the keys it
-    /// changed (when few enough to list), and whether newer `Build now` requests arrived during
-    /// this build.
-    Committed(Changes, Option<String>, Option<Vec<String>>, bool),
+    /// changed (when few enough to list), the finalized build stats JSON, and whether newer
+    /// `Build now` requests arrived during this build.
+    Committed(
+        Changes,
+        Option<String>,
+        Option<Vec<String>>,
+        serde_json::Value,
+        bool,
+    ),
     /// The bundle is no longer defined, or was created again since the build's setup.
     Deleted,
 }
@@ -167,17 +173,15 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         "unreadable_rows": ctx.bad_rows,
         "exact_rewrite_order": ctx.wide.exact_orders,
         "wide_digest": ctx.wide_digest,
-        "duration_ms": picket_api::duration::as_millis_u64(started.elapsed()),
+        "duration_ms": 0_u64,
         "findings_dropped": findings.dropped,
     });
-    let stats_s = stats.to_string();
     let cold_capable = ctx.spec.cold_capable();
     let hot_over = st.tier.as_ref().is_some_and(|t| t.hot_tier_over);
     let hot_max = ctx.spec.hot_max_mib;
     // A build that just applied new cutoffs never asks for another re-rank (no loop).
     let reranked = ctx.request.rerank;
     let target_request_seq = ctx.target_request_seq;
-    let duration_ms = picket_api::duration::as_millis_u64(started.elapsed());
     let touched_browser = ctx.touched.browser;
     let touched_ip = ctx.touched.ip;
     let changed_keys =
@@ -228,10 +232,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             let mut ch = Changes::default();
             // Keys and address runs: the build's become the head's.
             prepared.commit(tx)?.into_swaps(swaps);
-            let mut published = None;
-            if let (Some(a), Some(head), Some(hb)) = (&assembly, &head, &head_blob) {
-                // Shard bookkeeping.
-                tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [&b])?;
+            // Always replace shard bookkeeping atomically on commit — including headless
+            // (`reference` / `lookup_scope`) builds so a coalesced delete+recreate or purpose
+            // change never leaves old edge shard rows under the new owner.
+            tx.execute("DELETE FROM bundle_shards WHERE bundle_id = ?1", [&b])?;
+            tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [&b])?;
+            if let (Some(a), Some(head), Some(_)) = (&assembly, &head, &head_blob) {
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO bundle_shards(bundle_id, part, shard, prefix, prefix_bits, base_blake3, base_seq, seq,
                         overlay_bytes, created_at, keys, mem_bytes, disk_bytes, overlay_entries, deltas, overlay_key_bytes)
@@ -264,7 +270,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                         ])?;
                     }
                 }
-                tx.execute("DELETE FROM bundle_ip_shards WHERE bundle_id = ?1", [&b])?;
                 let mut ins = tx.prepare_cached(
                     "INSERT INTO bundle_ip_shards(bundle_id, ip_shard, base_blake3, base_seq, seq, overlay_bytes, created_at,
                         runs, mem_bytes, overlay_entries, deltas) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -290,6 +295,15 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                         row.deltas,
                     ])?;
                 }
+            }
+            // Capture elapsed execution time after key-set preparation and commit/shard writes so
+            // `stats.duration_ms` and `request_outcomes[].duration_ms` cover the real attempt.
+            let duration_ms = picket_api::duration::as_millis_u64(started.elapsed());
+            let mut final_stats = stats.clone();
+            final_stats["duration_ms"] = json!(duration_ms);
+            let stats_s = final_stats.to_string();
+            let mut published = None;
+            if let (Some(a), Some(_), Some(hb)) = (&assembly, &head, &head_blob) {
                 // The version, unless it is the current one again (a forced build with no change).
                 // A version already stored (a forced build with no change, or the same state
                 // built again after a retirement) isn't inserted twice.
@@ -345,8 +359,10 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     published = Some(hb.id.clone());
                 }
             }
-            let mut cur_state = store::build_state(tx, &b)?.unwrap_or_default();
-            let _ = store::reset_if_stale_incarnation(&mut cur_state, incarnation);
+            let existing = store::build_state(tx, &b)?;
+            let existed = existing.is_some();
+            let mut cur_state = existing.unwrap_or_default();
+            let _ = store::reset_if_stale_incarnation(&mut cur_state, incarnation, existed);
             let mut next_state = st.clone();
             next_state.incarnation = Some(incarnation);
             next_state.attempt = cur_state.attempt.saturating_add(1);
@@ -432,9 +448,12 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 (v.len() <= crate::lists::MAX_CHANGED_KEYS && mode != Mode::Fresh).then_some(v)
             };
             let work = store::clear_work(tx, &b)?;
-            Ok(Decision::Publish(Outcome(Ended::Committed(ch, published, changed, has_more_pending), work)))
+            Ok(Decision::Publish(Outcome(
+                Ended::Committed(ch, published, changed, final_stats, has_more_pending),
+                work,
+            )))
             })?;
-            if let Outcome(Ended::Committed(ch, _, _, _), _) = &p.value {
+            if let Outcome(Ended::Committed(ch, _, _, _, _), _) = &p.value {
                 alerts.committed(ch);
             }
             Ok::<_, anyhow::Error>(p.value)
@@ -443,9 +462,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     cx.keys.end_build(bundle);
     let Outcome(committed, work) = committed;
     cx.retention.note_build_work(cx.clock.instant(), work);
-    let (ch, published, changed, has_more_pending) = match committed {
-        Ended::Committed(ch, published, changed, has_more_pending) => {
-            (ch, published, changed, has_more_pending)
+    let (ch, published, changed, stats, has_more_pending) = match committed {
+        Ended::Committed(ch, published, changed, stats, has_more_pending) => {
+            (ch, published, changed, stats, has_more_pending)
         }
         Ended::Deleted => {
             tracing::info!(bundle = %bundle, "bundle deleted (or created again) while it built; nothing committed");

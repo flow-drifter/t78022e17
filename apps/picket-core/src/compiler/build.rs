@@ -33,9 +33,11 @@
 //! (README §2 Restarts).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use futures_util::FutureExt;
 use picket_bundle::Head;
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::rich::RichBuilder;
@@ -326,7 +328,9 @@ pub struct BuildJob {
     /// Highest accepted `Build now` sequence watermark snapshotted from SQLite at setup when
     /// unserved explicit requests existed for this incarnation.
     attempt_target_seq: Option<u64>,
-    started: std::time::Instant,
+    /// Monotonic instant when this attempt began executing (`BuildJob::setup` after acquiring
+    /// `RunGuard`), excluding heavy-lane queue wait.
+    started: Option<std::time::Instant>,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
 }
@@ -342,7 +346,7 @@ impl BuildJob {
             attempt_def_hash: None,
             attempt_saved_def_hash: None,
             attempt_target_seq: None,
-            started: std::time::Instant::now(),
+            started: None,
             guard: None,
         }
     }
@@ -446,7 +450,8 @@ impl BuildJob {
             }
             Phase::Commit => {
                 let ctx = self.ctx.take().ok_or_else(|| anyhow!("build context missing"))?;
-                super::commit::commit(&self.cx, &self.bundle, *ctx, self.started).await?;
+                let started = self.started.unwrap_or_else(std::time::Instant::now);
+                super::commit::commit(&self.cx, &self.bundle, *ctx, started).await?;
                 Phase::Done
             }
             Phase::Done => Phase::Done,
@@ -519,6 +524,7 @@ impl BuildJob {
             return Ok(None);
         };
         self.guard = Some(guard);
+        self.started = Some(std::time::Instant::now());
         let mut request = self.cx.compiler.take_request(&self.bundle);
         let b_inc = self.bundle.clone();
         let (live_inc, cur_state) = self
@@ -542,11 +548,18 @@ impl BuildJob {
         // Snapshot the durable Build now watermark for this incarnation so coalesced requests
         // stay O(1) and survive transient failure-persistence errors on automatic retries.
         self.attempt_target_seq = cur_state
-            .filter(|st| !st.incarnation.is_some_and(|old| old != incarnation))
+            .filter(|st| store::row_matches_incarnation(st, Some(incarnation)))
             .filter(|st| st.next_request_id > st.served_request_id)
             .map(|st| st.next_request_id);
         if self.attempt_target_seq.is_some() {
             request.force = true;
+        }
+        #[cfg(feature = "testkit")]
+        if let Some(msg) = self.cx.compiler.take_injected_panic(&self.bundle) {
+            let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
+            self.attempt_def_hash = eff;
+            self.attempt_saved_def_hash = saved;
+            panic!("{msg}");
         }
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             let (eff, saved) = super::commit::current_hashes(&self.cx, &self.bundle).await;
@@ -583,7 +596,7 @@ impl BuildJob {
                 }
                 let snapshot = spec::snapshot(&entries, &spec2);
                 let row = store::build_row(c, &bundle)?
-                    .filter(|r| !r.state.incarnation.is_some_and(|old| old != incarnation));
+                    .filter(|r| store::row_matches_incarnation(&r.state, Some(incarnation)));
                 let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
                     Some(h) => match store::read_head(c, &dd, &h)? {
                         Some((head, _)) => {
@@ -679,7 +692,9 @@ impl BuildJob {
             let def_hash = spec.def_hash.clone();
             let saved_hash = saved_def_hash.clone();
             let target_seq = self.attempt_target_seq.take();
-            let duration_ms = Some(picket_api::duration::as_millis_u64(self.started.elapsed()));
+            let duration_ms = self
+                .started
+                .map(|s| picket_api::duration::as_millis_u64(s.elapsed()));
             let lock = Arc::clone(&self.cx.lock);
             if let Err(e) = self
                 .cx
@@ -2028,7 +2043,18 @@ impl HeavyJob for BuildJob {
 
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
-            match self.run_step().await {
+            let (step, panicked) = match AssertUnwindSafe(self.run_step()).catch_unwind().await {
+                Ok(res) => (res, false),
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("the job panicked");
+                    (Err(anyhow!("the job panicked: {msg}")), true)
+                }
+            };
+            match step {
                 Ok(Step::More) => Ok(Step::More),
                 Ok(Step::Done) => {
                     // Release the bundle's running mark (and queue any waiting follow-up build)
@@ -2054,7 +2080,9 @@ impl HeavyJob for BuildJob {
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    let duration_ms = Some(picket_api::duration::as_millis_u64(self.started.elapsed()));
+                    let duration_ms = self
+                        .started
+                        .map(|s| picket_api::duration::as_millis_u64(s.elapsed()));
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
                     super::fail_attempt(
                         &self.cx,
@@ -2070,7 +2098,11 @@ impl HeavyJob for BuildJob {
                     self.ctx = None;
                     self.phase = Phase::Done;
                     self.guard = None;
-                    Ok(Step::Done)
+                    if panicked {
+                        Err(anyhow!(msg))
+                    } else {
+                        Ok(Step::Done)
+                    }
                 }
             }
         })

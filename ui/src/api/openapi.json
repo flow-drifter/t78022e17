@@ -1742,7 +1742,7 @@
             "type": "integer"
           },
           "duration_ms": {
-            "description": "Exact elapsed duration in milliseconds of the attempt that served these requests.",
+            "description": "Elapsed execution duration in milliseconds of the attempt that served these requests\n(measured from attempt setup start through key-set preparation and commit write,\nexcluding heavy-lane queue wait).",
             "format": "uint64",
             "minimum": 0,
             "type": [

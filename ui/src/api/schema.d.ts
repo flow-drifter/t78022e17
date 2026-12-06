@@ -3249,7 +3249,9 @@ export interface components {
             attempt: number;
             /**
              * Format: uint64
-             * @description Exact elapsed duration in milliseconds of the attempt that served these requests.
+             * @description Elapsed execution duration in milliseconds of the attempt that served these requests
+             *     (measured from attempt setup start through key-set preparation and commit write,
+             *     excluding heavy-lane queue wait).
              */
             duration_ms?: number | null;
             /**
