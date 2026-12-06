@@ -3147,6 +3147,216 @@ async fn provider_redownload_of_identical_content_repairs_corrupted_retained_blo
     assert_eq!(staged(&c), 0);
 }
 
+/// Issue #135: a full identical provider download repairs a missing `blobs` registry row (with
+/// either intact or corrupted bytes, waking damaged-store rebuild) and repairs a wrong `blobs.size`
+/// while preserving shared `refcount`/`kind`/`created_at` without spurious rebuilds, yet never
+/// revives a truly unreferenced blob whose `feed_runs.blob` was released.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_redownload_repairs_missing_or_wrong_size_blobs_row_without_reviving_unreferenced() {
+    use picket_core::feeds::testkit;
+    use std::os::unix::fs::MetadataExt;
+
+    let original = "alpha.example\nbeta.example\n";
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        if s.path == "/meta.txt" {
+            Reply::ok(original)
+        } else {
+            Reply::status(404)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    create_feed(
+        &c,
+        json!({
+            "id": "rep-meta",
+            "name": "Repair Metadata",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/meta.txt")},
+            "format": "plain"
+        }),
+    )
+    .await;
+    wait_until("initial rep-meta run", || async {
+        runs(&c, "rep-meta").await == 1 && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    assert_eq!(
+        open_keys(&c, "rep-meta"),
+        ["dns:example.alpha", "dns:example.beta"]
+    );
+
+    let blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'rep-meta' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
+    let dir = testkit::view(&c.state, "rep-meta").unwrap().dir;
+
+    // 1. Missing blobs row with intact bytes on disk: identical full download restores the blobs
+    //    row cleanly without rewriting the intact .gz file.
+    let ino_before = std::fs::metadata(&gz).unwrap().ino();
+    c.state
+        .db
+        .write({
+            let b = blob.clone();
+            move |db| {
+                db.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    let checks_before = checks(&c, "rep-meta").await;
+    check_now(&c, "rep-meta").await;
+    wait_until("intact-bytes missing-row check finishes", || async {
+        checks(&c, "rep-meta").await > checks_before && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    assert_eq!(std::fs::metadata(&gz).unwrap().ino(), ino_before);
+    let restored = c
+        .state
+        .db
+        .read({
+            let b = blob.clone();
+            move |db| picket_core::blobs::info(db, &b)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.map(|(k, sz, _)| (k, sz)),
+        Some((picket_core::blobs::kind::DOWNLOAD.to_string(), original.len() as u64))
+    );
+
+    // 2. Tampered bytes (digest mismatch) + missing blobs row while store is damaged:
+    //    identical full download repairs both bytes and the blobs row and wakes damaged-store rebuild.
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(b"tampered-for-missing-row.example\n").unwrap();
+    std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test missing row + corrupt gz")
+    );
+    wait_until("rebuild fails on corrupt gz", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    c.state
+        .db
+        .write({
+            let b = blob.clone();
+            move |db| {
+                db.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    let checks_before = checks(&c, "rep-meta").await;
+    check_now(&c, "rep-meta").await;
+    wait_until("missing row + corrupt gz recovers rebuild", || async {
+        checks(&c, "rep-meta").await > checks_before
+            && runs(&c, "rep-meta").await == 2
+            && newest_run(&c, "rep-meta").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    assert_eq!(
+        open_keys(&c, "rep-meta"),
+        ["dns:example.alpha", "dns:example.beta"]
+    );
+
+    // 3. Shared blobs row with wrong size: fixes size only, preserves refcount/kind/created_at,
+    //    and triggers no extra run.
+    let custom_at = "2026-01-01T00:00:00Z".to_string();
+    c.state
+        .db
+        .write({
+            let b = blob.clone();
+            let at = custom_at.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE blobs SET size = 1, refcount = 3, kind = 'bundle', created_at = ?2 WHERE blake3 = ?1",
+                    rusqlite::params![b, at],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    let checks_before = checks(&c, "rep-meta").await;
+    check_now(&c, "rep-meta").await;
+    wait_until("wrong-size check finishes", || async {
+        checks(&c, "rep-meta").await > checks_before && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    let meta = c
+        .state
+        .db
+        .read({
+            let b = blob.clone();
+            move |db| -> anyhow::Result<(String, u64, String, i64)> {
+                Ok(db.query_row(
+                    "SELECT kind, size, created_at, refcount FROM blobs WHERE blake3 = ?1",
+                    [b],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(meta, ("bundle".to_string(), original.len() as u64, custom_at, 3));
+    assert_eq!(runs(&c, "rep-meta").await, 2);
+
+    // 4. Truly unreferenced blob (feed_runs.blob = NULL + deleted blobs row + removed file):
+    //    identical full download must not revive the unreferenced blob.
+    picket_core::blobs::remove(&c.state.data_dir, &blob);
+    c.state
+        .db
+        .write({
+            let b = blob.clone();
+            move |db| {
+                db.execute("UPDATE feed_runs SET blob = NULL WHERE feed_id = 'rep-meta'", [])?;
+                db.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+    let checks_before = checks(&c, "rep-meta").await;
+    check_now(&c, "rep-meta").await;
+    wait_until("unreferenced check finishes", || async {
+        checks(&c, "rep-meta").await > checks_before && !c.state.feeds.is_busy("rep-meta")
+    })
+    .await;
+    let still_gone = c
+        .state
+        .db
+        .read({
+            let b = blob.clone();
+            move |db| picket_core::blobs::info(db, &b)
+        })
+        .await
+        .unwrap();
+    assert!(still_gone.is_none(), "unreferenced blob must not be revived");
+    assert!(!picket_core::blobs::has_text(&c.state.data_dir, &blob));
+    assert_eq!(staged(&c), 0);
+}
+
 /// Issue #135: when `GET /feeds/{id}/file` encounters a digest mismatch, corrupt gzip, or missing
 /// blob on disk, it fails with `500 file_unreadable` (carrying authoritative version metadata and
 /// never sending partial/tampered bytes), preserves optimistic `base_version` locking (`409` on

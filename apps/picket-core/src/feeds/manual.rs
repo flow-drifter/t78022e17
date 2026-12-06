@@ -755,11 +755,11 @@ pub(crate) async fn store_and_check(
                     })
                     .await??;
                 let (live, registered) = verified;
-                if registered {
+                if registered
+                    && let Some((live_b3, version, saved_at)) = live
+                    && live_b3 == b3
+                {
                     file.discard();
-                    let (_, version, saved_at) = live.ok_or_else(|| SaveError::Conflict {
-                        current: String::new(),
-                    })?;
                     return Ok(SaveResult {
                         version,
                         saved_at: Some(crate::util::ts(&saved_at)),

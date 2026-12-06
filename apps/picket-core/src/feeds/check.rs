@@ -1431,74 +1431,116 @@ fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<Chang
     }
 }
 
-/// Repairs any missing or corrupted retained blob representation when a check downloaded identical
-/// content (`CheckOutcome::Unchanged { file: Some(..) }` or `on_changed` with `identical == true`).
-/// Keeps all decode/hash scans and gzip compression off the SQLite writer thread and retries on
-/// concurrent filesystem identity changes.
-async fn repair_retained_blob(fc: &FeedCtx<'_>, mut file: StagedFile) -> Result<bool> {
+/// True when `feed` is still a provider feed whose retained `feed_runs` still reference `b3`.
+///
+/// Checking `feed_runs` (rather than `feed_state.seen_blake3`, which retention does not clear when
+/// releasing old download blobs) ensures a full identical download can restore a missing or
+/// wrong-sized `blobs` row for a live retained run without reviving a truly unreferenced blob.
+fn has_live_retained_blob(c: &rusqlite::Connection, feed: &str, b3: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM feeds WHERE id = ?1 AND provider_id IS NOT NULL)
+            AND EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND blob = ?2)",
+        rusqlite::params![feed, b3],
+        |r| r.get(0),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepairOutcome {
+    Skipped,
+    MetadataOnly,
+    Repaired,
+}
+
+async fn repair_retained_blob_inner(
+    db: &crate::db::Db,
+    data_dir: &std::path::Path,
+    feed: &str,
+    sgen: Option<i64>,
+    mut file: StagedFile,
+    mut on_prepared: impl FnMut(usize),
+) -> Result<RepairOutcome> {
     enum StepOutcome {
         Repaired,
+        MetadataOnly,
         Skipped,
         Retry(StagedFile),
     }
 
-    let state = fc.state;
     let b3 = file.blake3().to_string();
-    let feed = fc.feed().to_string();
-    let sgen = fc.source_gen;
-    for _ in 0..crate::blobs::MAX_ADOPT_RETRIES {
-        let data_dir = state.data_dir.clone();
+    let size = file.size();
+    let feed = feed.to_string();
+    for attempt in 0..crate::blobs::MAX_ADOPT_RETRIES {
+        let dir = data_dir.to_path_buf();
         let (prepared_file, plan) = tokio::task::spawn_blocking(move || {
-            let plan = crate::blobs::prepare_staged_text(&data_dir, &mut file)?;
+            let plan = crate::blobs::prepare_staged_text(&dir, &mut file)?;
             Ok::<_, anyhow::Error>((file, plan))
         })
         .await
         .context("checking retained feed blob stopped")??;
         file = prepared_file;
+        on_prepared(attempt);
         if !plan.needs_write() {
-            file.discard();
-            return Ok(false);
+            let f_r = feed.clone();
+            let b3_r = b3.clone();
+            let noop = db
+                .read(move |conn| {
+                    if !store::source_current(conn, &f_r, sgen)?
+                        || !has_live_retained_blob(conn, &f_r, &b3_r)?
+                    {
+                        return Ok::<_, anyhow::Error>(true);
+                    }
+                    Ok(crate::blobs::info(conn, &b3_r)?.is_some_and(|(_, bytes, _)| bytes == size))
+                })
+                .await?;
+            if noop {
+                file.discard();
+                return Ok(RepairOutcome::Skipped);
+            }
         }
-        let data_dir = state.data_dir.clone();
+        let dir = data_dir.to_path_buf();
         let feed_w = feed.clone();
         let b3_write = b3.clone();
-        let step = state
-            .db
-            .write(move |db| {
-                let tx = db.transaction()?;
-                if !store::source_current(&tx, &feed_w, sgen)? {
+        let step = db
+            .write(move |conn| {
+                let tx = conn.transaction()?;
+                if !store::source_current(&tx, &feed_w, sgen)?
+                    || !has_live_retained_blob(&tx, &feed_w, &b3_write)?
+                {
                     return Ok::<_, anyhow::Error>(StepOutcome::Skipped);
                 }
-                // Only repair a blob that is still registered in the blob store; never drop an
-                // unregistered file if retention already collected the row.
-                if crate::blobs::info(&tx, &b3_write)?.is_none() {
+                let damaged_bytes = plan.needs_write();
+                let row = crate::blobs::info(&tx, &b3_write)?;
+                let missing_row = row.is_none();
+                let wrong_size = row.as_ref().is_some_and(|(_, bytes, _)| *bytes != size);
+                if !damaged_bytes && !missing_row && !wrong_size {
                     return Ok(StepOutcome::Skipped);
                 }
-                match crate::blobs::adopt_prepared_staged(&data_dir, &mut file, plan) {
-                    Ok(()) => {
-                        tx.commit()?;
-                        Ok(StepOutcome::Repaired)
-                    }
-                    Err(crate::blobs::AdoptError::Changed) => Ok(StepOutcome::Retry(file)),
-                    Err(crate::blobs::AdoptError::Other(e)) => Err(e),
+                match crate::blobs::adopt_prepared_staged(&dir, &mut file, plan) {
+                    Ok(()) => {}
+                    Err(crate::blobs::AdoptError::Changed) => return Ok(StepOutcome::Retry(file)),
+                    Err(crate::blobs::AdoptError::Other(e)) => return Err(e),
                 }
+                if missing_row {
+                    crate::blobs::register(&tx, &b3_write, crate::blobs::kind::DOWNLOAD, size)?;
+                } else if wrong_size {
+                    tx.execute(
+                        "UPDATE blobs SET size = ?2 WHERE blake3 = ?1 AND size <> ?2",
+                        rusqlite::params![b3_write, size],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(if damaged_bytes || missing_row {
+                    StepOutcome::Repaired
+                } else {
+                    StepOutcome::MetadataOnly
+                })
             })
             .await?;
         match step {
-            StepOutcome::Repaired => {
-                tracing::warn!(
-                    feed = %fc.feed(),
-                    blob = %b3,
-                    "repaired a damaged retained feed blob from a fresh download"
-                );
-                let reg = state.entries.registry();
-                if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
-                    state.feeds.want_rebuild(state, fc.feed());
-                    reg.notify_damage();
-                }
-                return Ok(true);
-            }
-            StepOutcome::Skipped => return Ok(false),
+            StepOutcome::Repaired => return Ok(RepairOutcome::Repaired),
+            StepOutcome::MetadataOnly => return Ok(RepairOutcome::MetadataOnly),
+            StepOutcome::Skipped => return Ok(RepairOutcome::Skipped),
             StepOutcome::Retry(returned) => {
                 file = returned;
             }
@@ -1508,6 +1550,35 @@ async fn repair_retained_blob(fc: &FeedCtx<'_>, mut file: StagedFile) -> Result<
         "retained feed blob {b3} changed concurrently during repair after {} attempts",
         crate::blobs::MAX_ADOPT_RETRIES
     )
+}
+
+/// Repairs any missing or corrupted retained blob representation, missing `blobs` registry row,
+/// or wrong `blobs.size` when a check downloaded identical content
+/// (`CheckOutcome::Unchanged { file: Some(..) }` or `on_changed` with `identical == true`).
+/// Keeps all decode/hash scans and gzip compression off the SQLite writer thread, verifies exact
+/// current `source_gen` and live `feed_runs` retention inside the placement transaction, preserves
+/// shared `refcount` on existing rows, retries on concurrent filesystem identity changes, and wakes
+/// damaged-store rebuild only after commit when damaged bytes or a missing `blobs` row was repaired.
+async fn repair_retained_blob(fc: &FeedCtx<'_>, file: StagedFile) -> Result<bool> {
+    let state = fc.state;
+    let b3 = file.blake3().to_string();
+    let outcome =
+        repair_retained_blob_inner(&state.db, &state.data_dir, fc.feed(), fc.source_gen, file, |_| {})
+            .await?;
+    if outcome == RepairOutcome::Repaired {
+        tracing::warn!(
+            feed = %fc.feed(),
+            blob = %b3,
+            "repaired a damaged or unregistered retained feed blob from a fresh download"
+        );
+        let reg = state.entries.registry();
+        if reg.live(fc.feed()).is_some_and(|v| reg.is_damaged(v.dir)) {
+            state.feeds.want_rebuild(state, fc.feed());
+            reg.notify_damage();
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
@@ -2398,4 +2469,363 @@ async fn replay_inputs(
             Ok::<_, anyhow::Error>(out)
         })
         .await
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::{RepairOutcome, repair_retained_blob_inner};
+    use crate::blobs;
+    use crate::db::{Db, DbOptions};
+    use crate::feeds::store;
+    use crate::modules::download::ctx::stage_sync_in;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    fn seed_provider_feed(c: &rusqlite::Connection, feed: &str, blob: &str) -> i64 {
+        c.execute(
+            "INSERT INTO feed_providers(id, name, enabled, module, config_json, trigger_json)
+             VALUES ('p1', 'P1', 1, 'http', '{}', '{}')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json, modes_json, rule_policy_json, update_gates_json)
+             VALUES (?1, 'F1', 'mixed', 1, 'p1', 'list.txt', 'plain', '{}', '{}', '{}', '{}')",
+            [feed],
+        )
+        .unwrap();
+        let sgen = store::new_source_gen(c, feed).unwrap();
+        store::set_seen_blake3(c, feed, blob).unwrap();
+        c.execute(
+            "INSERT INTO feed_runs(id, feed_id, blob, status, kind) VALUES (1, ?1, ?2, 'accepted', 'download')",
+            rusqlite::params![feed, blob],
+        )
+        .unwrap();
+        sgen
+    }
+
+    fn stage_bytes(staging: &std::path::Path, bytes: &[u8]) -> crate::modules::download::StagedFile {
+        let mut w = stage_sync_in(staging, "f1", 1 << 20).unwrap();
+        w.write(bytes).unwrap();
+        w.finish().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repair_retained_blob_restores_missing_or_wrong_size_rows_preserves_refcount_and_guards_stale_or_unreferenced()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let text = b"alpha.example\nbeta.example\n";
+        let (b3, sgen) = {
+            let data_dir = dir.path().to_path_buf();
+            db.write(move |c| {
+                let tx = c.transaction()?;
+                let b3 = blobs::put(&tx, &data_dir, blobs::kind::DOWNLOAD, text)?;
+                let sgen = seed_provider_feed(&tx, "f1", &b3);
+                tx.commit()?;
+                Ok::<_, anyhow::Error>((b3, sgen))
+            })
+            .await
+            .unwrap()
+        };
+        let gz = blobs::gz_path(dir.path(), &b3).unwrap();
+        let plain = blobs::path(dir.path(), &b3).unwrap();
+
+        let read_blob_row = |db: &Db, b3: &str| {
+            let b = b3.to_string();
+            let db = db.clone();
+            async move {
+                db.read(move |c| {
+                    use rusqlite::OptionalExtension;
+                    Ok::<_, anyhow::Error>(
+                        c.query_row(
+                            "SELECT kind, size, created_at, refcount FROM blobs WHERE blake3 = ?1",
+                            [b],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    crate::util::nonneg(r.get(1)?),
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                ))
+                            },
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. Intact bytes + right-sized blobs row -> true no-op (Skipped).
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Skipped);
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+
+        // 2. Corrupt retained .gz + intact shared blobs row (refcount=3, custom kind/created_at) ->
+        //    Repaired, bytes restored, shared metadata preserved.
+        let custom_at = "2026-01-01T00:00:00Z".to_string();
+        db.write({
+            let b = b3.clone();
+            let at = custom_at.clone();
+            move |c| {
+                c.execute(
+                    "UPDATE blobs SET kind = 'bundle', created_at = ?2, refcount = 3 WHERE blake3 = ?1",
+                    rusqlite::params![b, at],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&gz, b"not-gzip").unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired);
+        assert_eq!(
+            read_blob_row(&db, &b3).await,
+            Some(("bundle".to_string(), text.len() as u64, custom_at.clone(), 3))
+        );
+        let mut decoded = Vec::new();
+        blobs::open_text(dir.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, text);
+
+        // 3. Intact bytes + wrong blobs.size (shared refcount=3, custom kind/created_at) ->
+        //    MetadataOnly (no rebuild wake), fixes size only, preserves refcount/kind/created_at.
+        let ino_before = std::fs::metadata(&gz).unwrap().ino();
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("UPDATE blobs SET size = 1 WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::MetadataOnly);
+        assert_eq!(
+            std::fs::metadata(&gz).unwrap().ino(),
+            ino_before,
+            "metadata-only fix must not rewrite intact bytes"
+        );
+        assert_eq!(
+            read_blob_row(&db, &b3).await,
+            Some(("bundle".to_string(), text.len() as u64, custom_at.clone(), 3))
+        );
+
+        // 4. Intact bytes + missing blobs row while latest accepted feed_runs still names b3 ->
+        //    Repaired, restores blobs row without rewriting intact .gz.
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired);
+        assert_eq!(std::fs::metadata(&gz).unwrap().ino(), ino_before);
+        let restored = read_blob_row(&db, &b3).await.unwrap();
+        assert_eq!(
+            (restored.0.as_str(), restored.1, restored.3),
+            (blobs::kind::DOWNLOAD, text.len() as u64, 1)
+        );
+
+        // 5. Corrupt bytes + missing blobs row -> Repaired (restores both bytes and blobs row).
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&gz, b"corrupt-again").unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired);
+        let mut decoded = Vec::new();
+        blobs::open_text(dir.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, text);
+        let restored = read_blob_row(&db, &b3).await.unwrap();
+        assert_eq!(
+            (restored.0.as_str(), restored.1, restored.3),
+            (blobs::kind::DOWNLOAD, text.len() as u64, 1)
+        );
+
+        // 6. Physical concurrent change (AdoptError::Changed) between off-writer prepare and db.write:
+        //    6a) Intact .gz + missing blobs row, corrupted after attempt 0 prepare -> retries off-writer,
+        //        repairs .gz AND restores blobs row.
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        let mut attempts = 0usize;
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |attempt| {
+                attempts += 1;
+                if attempt == 0 {
+                    std::fs::write(&gz, b"raced-corruption").unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired);
+        assert_eq!(attempts, 2);
+        let mut decoded = Vec::new();
+        blobs::open_text(dir.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, text);
+        assert!(read_blob_row(&db, &b3).await.is_some());
+
+        //    6b) Corrupt .gz + intact blobs row, corrupt plain injected after attempt 0 prepare ->
+        //        retries off-writer and repairs both .gz and plain.
+        std::fs::write(&gz, b"corrupt-gz").unwrap();
+        let mut attempts = 0usize;
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |attempt| {
+                attempts += 1;
+                if attempt == 0 {
+                    std::fs::write(&plain, b"corrupt-plain").unwrap();
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired);
+        assert_eq!(attempts, 2);
+        assert_eq!(std::fs::read(&plain).unwrap(), text);
+        let mut decoded = Vec::new();
+        blobs::open_text(dir.path(), &b3)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, text);
+
+        // 7. Stale source_gen -> Skipped, touches neither corrupt bytes nor missing blobs row.
+        db.write({
+            let b = b3.clone();
+            move |c| {
+                c.execute("DELETE FROM blobs WHERE blake3 = ?1", [b])?;
+                Ok::<_, anyhow::Error>(())
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&gz, b"stale-must-not-repair").unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen + 99),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Skipped);
+        assert_eq!(std::fs::read(&gz).unwrap(), b"stale-must-not-repair");
+        assert!(read_blob_row(&db, &b3).await.is_none());
+
+        // 8. Truly unreferenced blob (feed_runs.blob = NULL, even though feed_state.seen_blake3 still
+        //    holds b3) -> Skipped, never revives blobs row or writes bytes on disk.
+        blobs::remove(dir.path(), &b3);
+        db.write(|c| {
+            c.execute("UPDATE feed_runs SET blob = NULL WHERE feed_id = 'f1'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+        let outcome = repair_retained_blob_inner(
+            &db,
+            dir.path(),
+            "f1",
+            Some(sgen),
+            stage_bytes(&staging, text),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Skipped);
+        assert!(read_blob_row(&db, &b3).await.is_none());
+        assert!(!blobs::has_text(dir.path(), &b3));
+        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    }
 }
