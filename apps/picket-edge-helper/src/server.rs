@@ -231,9 +231,9 @@ async fn watch_writable(watch: Option<&UnixStream>) {
 fn make_dump_gate(watch: Option<&Arc<UnixStream>>) -> Arc<DumpGate> {
     match watch {
         Some(w) => {
-            let probe = Arc::clone(w);
+            let probe = Arc::downgrade(w);
             Arc::new(DumpGate::with_peer_probe(Arc::new(move || {
-                is_peer_hangup(probe.as_fd())
+                probe.upgrade().is_none_or(|watch| is_peer_hangup(watch.as_fd()))
             })))
         }
         None => Arc::new(DumpGate::new()),
@@ -1301,6 +1301,18 @@ mod apply_tests {
             .expect("dump invalid error must propagate original wall_deadline");
         assert!(dl2 <= before2 + Duration::from_millis(400));
         assert!(r_inv.dump_guard.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_queued_dump_probe_releases_the_socket_with_its_request() {
+        let (server, _peer) = UnixStream::pair().unwrap();
+        let watch = open_hangup_watch(&server).unwrap();
+        let reference = Arc::downgrade(&watch);
+        let gate = make_dump_gate(Some(&watch));
+        assert!(!gate.is_cancelled());
+        drop(watch);
+        assert!(reference.upgrade().is_none());
+        assert!(gate.is_cancelled());
     }
 
     #[tokio::test]
