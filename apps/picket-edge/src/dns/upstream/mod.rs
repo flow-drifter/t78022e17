@@ -241,8 +241,8 @@ impl Breaker {
     }
 }
 
-/// Gives a half-open breaker's probe slot back when its attempt is dropped before it judged the
-/// upstream (a hedge that lost, a resolution past its budget).
+/// Owns admission from selection onward. Dropping an unjudged probe releases its slot, even
+/// when a losing hedge is cancelled before its first poll.
 struct ProbeGuard {
     u: Arc<Upstream>,
     active: bool,
@@ -590,12 +590,7 @@ impl UpstreamPool {
     /// Picks an upstream the query hasn't tried and admits it. One that was selectable but
     /// refuses admission (another lookup took its half-open probe slot meanwhile) is passed over
     /// for the rest; `None` only once no eligible upstream admits the query (issue #142).
-    fn pick(
-        &self,
-        g: &Group,
-        tried: &HashSet<Arc<str>>,
-        exclude: Option<&Arc<str>>,
-    ) -> Option<(Arc<Upstream>, bool)> {
+    fn pick(&self, g: &Group, tried: &HashSet<Arc<str>>, exclude: Option<&Arc<str>>) -> Option<ProbeGuard> {
         let now = Instant::now();
         let candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]> = g
             .upstreams
@@ -610,7 +605,7 @@ impl UpstreamPool {
         strategy: GroupStrategy,
         mut candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]>,
         mut admit: impl FnMut(&Upstream) -> Option<bool>,
-    ) -> Option<(Arc<Upstream>, bool)> {
+    ) -> Option<ProbeGuard> {
         loop {
             let i = match strategy {
                 GroupStrategy::Failover => 0,
@@ -632,7 +627,10 @@ impl UpstreamPool {
             };
             let chosen = *candidates.get(i)?;
             if let Some(probe) = admit(chosen) {
-                return Some((Arc::clone(chosen), probe));
+                return Some(ProbeGuard {
+                    u: Arc::clone(chosen),
+                    active: probe,
+                });
             }
             candidates.remove(i);
         }
@@ -640,20 +638,21 @@ impl UpstreamPool {
 
     async fn attempt(
         &self,
-        (u, probe): (Arc<Upstream>, bool),
+        mut guard: ProbeGuard,
         req: &ResolveRequest,
         kind: AttemptKind,
         limits: &AnswerLimits,
         trace: Trace<'_>,
     ) -> Attempt {
-        let span = trace.begin("upstream_attempt", Some(&u.id));
+        let span = trace.begin("upstream_attempt", Some(&guard.u.id));
         span.attr(|s| s.role = Some(kind.as_str().into()));
-        let mut guard = ProbeGuard {
-            u: Arc::clone(&u),
-            active: probe,
-        };
         let r = self
-            .attempt_inner(u, req, matches!(kind, AttemptKind::Hedge), limits)
+            .attempt_inner(
+                Arc::clone(&guard.u),
+                req,
+                matches!(kind, AttemptKind::Hedge),
+                limits,
+            )
             .await;
         span.end(match &r {
             Attempt::Ok(_) => "answer",
@@ -800,8 +799,8 @@ impl UpstreamPool {
         let Some(first) = first else {
             return Err(Failure { cause: Cause::Down });
         };
-        tried.insert(Arc::clone(&first.0.id));
-        let hedge_at = tokio::time::Instant::now() + first.0.hedge_after();
+        tried.insert(Arc::clone(&first.u.id));
+        let hedge_at = tokio::time::Instant::now() + first.u.hedge_after();
         inflight.push(Box::pin(self.attempt(
             first,
             req,
@@ -822,7 +821,7 @@ impl UpstreamPool {
                             if inflight.is_empty() {
                                 match self.pick(g, &tried, req.exclude.as_ref()) {
                                     Some(next) => {
-                                        tried.insert(Arc::clone(&next.0.id));
+                                        tried.insert(Arc::clone(&next.u.id));
                                         inflight.push(Box::pin(self.attempt(next, req, AttemptKind::Retry, &limits, trace)));
                                     }
                                     None => return Err(Failure { cause: last.unwrap_or(Cause::Down) }),
@@ -835,7 +834,7 @@ impl UpstreamPool {
                 _ = tokio::time::sleep_until(hedge_at), if can_hedge => {
                     hedged = true;
                     if let Some(next) = self.pick(g, &tried, req.exclude.as_ref()) {
-                        tried.insert(Arc::clone(&next.0.id));
+                        tried.insert(Arc::clone(&next.u.id));
                         inflight.push(Box::pin(self.attempt(next, req, AttemptKind::Hedge, &limits, trace)));
                     }
                 }
@@ -1254,6 +1253,23 @@ mod tests {
         assert!(!u.healthy(), "undecodable answers count against it");
     }
 
+    #[test]
+    fn dropping_an_unpolled_hedge_releases_its_probe() {
+        let (pool, u) = pool_for(5399, 0);
+        let req = request(&pool);
+        let past = Instant::now() - BREAKER_OPEN_MAX;
+        for _ in 0..BREAKER_FAILURES {
+            u.breaker.failure(past);
+        }
+        let tried = HashSet::new();
+        let admitted = pool.pick(&req.group, &tried, None).expect("half-open probe");
+        let limits = UpstreamPool::answer_limits(req.group.max_rrset);
+        let hedge = pool.attempt(admitted, &req, AttemptKind::Hedge, &limits, Trace::default());
+        assert!(!u.breaker.selectable(Instant::now()));
+        drop(hedge);
+        assert!(pool.pick(&req.group, &tried, None).is_some());
+    }
+
     /// Issue #142: when another lookup takes a half-open upstream's probe slot between selection
     /// and admission, the remaining eligible upstreams are tried; nothing is picked only once
     /// every eligible choice refuses.
@@ -1296,13 +1312,13 @@ mod tests {
         };
         for strategy in [GroupStrategy::Failover, GroupStrategy::Fastest] {
             let mut attempts = Vec::new();
-            let (picked, probe) = UpstreamPool::choose(strategy, smallvec::smallvec![u, v], |x| {
+            let picked = UpstreamPool::choose(strategy, smallvec::smallvec![u, v], |x| {
                 attempts.push(Arc::clone(&x.id));
                 racing(x)
             })
             .expect("v is still eligible");
             assert_eq!(attempts, [u.id.clone(), v.id.clone()]);
-            assert!(picked.id == v.id && !probe);
+            assert!(picked.u.id == v.id && !picked.active);
             u.breaker.release_probe();
         }
         let mut refused = Vec::new();
@@ -1350,10 +1366,10 @@ mod tests {
             "quiet and dead: down"
         );
         // A query may still probe it; a failed probe keeps it down, a passing one clears it.
-        let (picked, probe) = pool
+        let picked = pool
             .pick(&pool.group("g").unwrap(), &HashSet::new(), None)
             .expect("a half-open upstream takes a probe");
-        assert!(probe && picked.id == u.id);
+        assert!(picked.active && picked.u.id == u.id);
         u.breaker.failure(Instant::now());
         pool.check_health();
         assert!(conditions.is_set(UPSTREAM_DOWN, Some("g")));
