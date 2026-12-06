@@ -1319,13 +1319,11 @@ describe("live and paused", () => {
       // row m-5b while preserving m-7..m-3, and restores next_cursor "m-3" so Load older reaches m-2b.
       let releaseStale: (() => void) | undefined;
       let holdNextHead = true;
-      let failLogs = false;
       mockApi([
         {
           method: "GET",
           path: "/logs",
           body: (c: Call) => {
-            if (failLogs) return reply(503, { error: { code: "unavailable", message: "backup restoring" } });
             const evalPage = () => {
               const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
               const inRange = [...rowsOnCore]
@@ -1370,20 +1368,49 @@ describe("live and paused", () => {
       expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "m-6", "m-5b", "m-5", "m-4", "m-3", "m-2b", "m-2c"]);
 
       // 2. True core dataset replacement (resync with replaced=true) that fails on its first read:
-      // the replacement fence blocks Retry from splicing old rows (m-6..m-3) behind shared head IDs
-      // (m-8, m-7), then lifts after Retry commits the replacement's first page so Load older loads backup-old.
+      // previous-dataset rows are immediately discarded while replacement is pending and failed (Decision 0240),
+      // Retry commits only the replacement's first page (no old m-6..m-3), then lifts the fence for Load older.
       rowsOnCore = [
         row(8, "2026-11-25T01:24:05Z"),
         row(7, "2026-11-25T01:20:20Z"),
         row(90, "2026-11-25T01:19:00Z", "backup-old"),
       ];
-      failLogs = true;
+      let rejectReplacement: (() => void) | undefined;
+      mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            if (rejectReplacement === undefined) {
+              return new Promise((resolve) => {
+                rejectReplacement = () => resolve(reply(503, { error: { code: "unavailable", message: "backup restoring" } }));
+              });
+            }
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const inRange = [...rowsOnCore]
+              .filter((r) => Date.parse(String(r.ts)) >= fromMs)
+              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+            const cursor = c.query.get("cursor");
+            const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
+            const slice = inRange.slice(start, start + 2);
+            return { items: slice, next_cursor: start + 2 < inRange.length ? String(slice.at(-1)!.id) : null };
+          },
+        },
+      ]);
       act(() => resync(queryClient, true));
-      const replaceErr = await screen.findByTestId("refetch-error", undefined, T);
-      expect(replaceErr).toHaveTextContent("backup restoring");
-      // While the replacement fence is active, Load older is hidden so old pages cannot be extended.
+      // While the first replacement read is pending, old-dataset rows are already gone and Loading is shown.
+      await waitFor(() => expect(screen.getByRole("status", { name: "Loading" })).toBeInTheDocument(), T);
+      expect(screen.queryByText("m-8.example")).toBeNull();
+      expect(screen.queryByText("m-6.example")).toBeNull();
       expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
-      failLogs = false;
+      // Once that read fails, ErrorState with Retry replaces Loading and old rows remain discarded.
+      act(() => rejectReplacement?.());
+      const replaceErr = await screen.findByTestId("error-state", undefined, T);
+      expect(replaceErr).toHaveTextContent("backup restoring");
+      expect(screen.queryByText("m-8.example")).toBeNull();
+      expect(screen.queryByText("m-6.example")).toBeNull();
+      expect(screen.queryByText("m-3.example")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
       await user.click(within(replaceErr).getByRole("button", { name: /Retry/ }));
       await waitFor(() => expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7"]), T);
       expect(cachedLogPages(queryClient).next).toBe("m-7");
@@ -1392,6 +1419,36 @@ describe("live and paused", () => {
       await user.click(screen.getByRole("button", { name: "Load older records" }));
       await screen.findByText("backup-old.example", undefined, T);
       expect(cachedLogPages(queryClient).ids).toEqual(["m-8", "m-7", "backup-old"]);
+    }));
+
+  it("shows visible recovery status on a capped reconnect and clears it once delayed continuation finishes", () =>
+    withFakeClock("2026-11-25T01:25:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+      let rowsOnCore = Array.from({ length: 24 }, (_, i) => {
+        const n = 24 - i;
+        return makeLogRow(`r-${n}`, new Date(Date.parse("2026-11-25T01:24:00Z") - i * 10_000).toISOString(), { seq: n });
+      });
+      mockPagedLogs(() => rowsOnCore, { pageSize: () => 2 });
+      const { queryClient } = renderApp("/queries?range=1h&tz=utc");
+      await screen.findByText("r-24.example", undefined, T);
+      for (let i = 1; i < 10; i++) {
+        await user.click(screen.getByRole("button", { name: "Load older records" }));
+        await waitFor(() => expect(cachedLogPages(queryClient).ids).toHaveLength((i + 1) * 2), T);
+      }
+      // Inject a deep missed row past the 8-boundary-page cap, then trigger ordinary reconnect resync.
+      rowsOnCore = [
+        ...rowsOnCore.slice(0, 19),
+        makeLogRow("r-deep-missed", new Date(Date.parse("2026-11-25T01:24:00Z") - 185_000).toISOString(), { seq: 99 }),
+        ...rowsOnCore.slice(19),
+      ];
+      act(() => resync(queryClient));
+      expect(await screen.findByTestId("resync-pending", undefined, T)).toHaveTextContent(/Refreshing older loaded records after reconnect/);
+      // Advance past the delayed continuation gap: second pass finishes recovery and clears the status note.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_100);
+      });
+      await screen.findByText("r-deep-missed.example", undefined, T);
+      await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
     }));
 });
 

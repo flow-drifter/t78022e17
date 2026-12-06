@@ -7,15 +7,13 @@ import {
   useInfiniteQuery,
   useQueryClient,
   type InfiniteData,
-  type Query,
   type QueryClient,
   type QueryFilters,
 } from "@tanstack/react-query";
 import {
   assertDistinctOlderPage,
-  assertDistinctPaginationPage,
+  collectUniqueRowKeys,
   DUPLICATE_CURSOR_ERROR,
-  hasPreservedHeadMeta,
   forgetHeadMeta,
   rememberHeadMeta,
   resolveBoundedRefresh,
@@ -24,126 +22,40 @@ import {
   type ListPage,
   type RefreshMode,
 } from "./paged-merge";
+import {
+  abortQueryRead,
+  clearActiveQueryRead,
+  clearContinueTimer,
+  clearMountedErrors,
+  clearRefetchCycle,
+  continueQueryResync,
+  ensureClientCacheSync,
+  fenceReplacementCache,
+  getQueryState,
+  hasPendingGap,
+  isReplacementPending,
+  isResyncPending,
+  markInactiveBoundedResync,
+  notifyObserversFailed,
+  notifyObserversResyncing,
+  observerSnapshot,
+  pagedObservers,
+  queryStates,
+  registerObserver,
+  resyncObserverGroup,
+  syncPaginationSeen,
+  usesHeadRefresh,
+  type CachedPagedQuery,
+  type FailedHeadRead,
+  type Paged,
+  type PagedQueryState,
+  type RefetchCycle,
+} from "./paged-state";
 
 export { prunePages, withHead, type ListPage } from "./paged-merge";
 
-/** A list read a page at a time with "Load more" (api.md §7 paging). */
-type Paged = { state: { data?: unknown } };
-
-interface RefetchCycle {
-  signal: AbortSignal;
-  seenCursors: Set<string>;
-  seenRowKeys: Set<string>;
-  replacementGen: number;
-  resyncGen: number;
-}
-
-interface AuthoritativeCommit {
-  cycle: RefetchCycle;
-  beforeUpdateCount: number;
-  replacementGen: number;
-  resyncGen: number;
-}
-
-interface ActiveQueryRead {
-  ctrl: AbortController;
-  token: number;
-}
-
-/**
- * Per-`Query` lifecycle state for bounded/unbounded paged lists:
- * - `bounded`: whether a `keep`-enabled observer owns this query (preserved across unmount for inactive resyncs).
- * - `tailTracked`: query entered terminal-tail boundary tracking (survives `pages[0]` replacement).
- * - `replacementGen` / `replacementClearedGen`: dataset-replacement fence lifted only by authoritative page-0 success.
- * - `resyncGen` / `resyncClearedGen`: pending ordinary resync cleared only by authoritative resync or page-0 refetch.
- * - `readGen` / `activeRead`: per-query custom read & post-cancel generation guard shared across sibling observers.
- * - `inFlightRefetch` / `authoritativeCommit`: distinguishes authoritative page-0 refetches from pagination/no-op commits.
- */
-interface PagedQueryState {
-  bounded: boolean;
-  tailTracked: boolean;
-  replacementGen: number;
-  replacementClearedGen: number;
-  resyncGen: number;
-  resyncClearedGen: number;
-  readGen: number;
-  activeRead?: ActiveQueryRead;
-  inFlightRefetch?: RefetchCycle;
-  authoritativeCommit?: AuthoritativeCommit;
-}
-
-const queryStates = new WeakMap<object, PagedQueryState>();
-const syncedClients = new WeakSet<QueryClient>();
-
-function getQueryState(query: object): PagedQueryState {
-  let state = queryStates.get(query);
-  if (!state) {
-    state = {
-      bounded: false,
-      tailTracked: false,
-      replacementGen: 0,
-      replacementClearedGen: 0,
-      resyncGen: 0,
-      resyncClearedGen: 0,
-      readGen: 0,
-    };
-    queryStates.set(query, state);
-  }
-  return state;
-}
-
-type TrackedQueryState = { state: { dataUpdateCount: number; fetchStatus?: string; status?: string } };
-
-function flushAuthoritativeCommit(q: TrackedQueryState | undefined): PagedQueryState | undefined {
-  if (!q) return undefined;
-  const state = queryStates.get(q);
-  const commit = state?.authoritativeCommit;
-  if (
-    commit &&
-    q.state.status === "success" &&
-    q.state.fetchStatus === "idle" &&
-    q.state.dataUpdateCount > commit.beforeUpdateCount
-  ) {
-    state.authoritativeCommit = undefined;
-    if (state.inFlightRefetch === commit.cycle) state.inFlightRefetch = undefined;
-    state.replacementClearedGen = Math.max(state.replacementClearedGen, commit.replacementGen);
-    state.resyncClearedGen = Math.max(state.resyncClearedGen, commit.resyncGen);
-  }
-  return state;
-}
-
-function isReplacementPending(q: TrackedQueryState | undefined): boolean {
-  const state = flushAuthoritativeCommit(q);
-  return state !== undefined && state.replacementClearedGen < state.replacementGen;
-}
-
-function isResyncPending(q: TrackedQueryState | undefined): boolean {
-  const state = flushAuthoritativeCommit(q);
-  return state !== undefined && state.resyncClearedGen < state.resyncGen;
-}
-
-function abortQueryRead(query: object | undefined): number {
-  const state = query ? queryStates.get(query) : undefined;
-  if (!state) return 0;
-  state.readGen++;
-  const active = state.activeRead;
-  if (active) {
-    state.activeRead = undefined;
-    active.ctrl.abort();
-  }
-  return state.readGen;
-}
-
 /** How many pages a paged list's query has loaded. */
 export const pagesLoaded = (q: Paged) => (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.length ?? 0;
-
-function usesHeadRefresh(q: Paged, keepMerged: boolean): boolean {
-  if (isReplacementPending(q as { state: { dataUpdateCount: number; fetchStatus?: string } })) return false;
-  const pages = (q.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages;
-  if (!pages || pages.length === 0) return false;
-  if (pages.length > 1) return true;
-  return keepMerged && hasPreservedHeadMeta(pages[0]);
-}
 
 /**
  * TanStack's own refresh of a paged list: a refetch reads every loaded page again, one request
@@ -169,161 +81,14 @@ export function pagedRefresh(interval?: number, keepMerged = false) {
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
 
-interface FailedHeadRead {
-  hash: string;
-  query: object;
-  updateCount: number;
-  errorCount: number;
-  error: Error;
-}
-
-interface PagedObserverEntry {
-  onEvent: () => void;
-  onResync: (replaced: boolean) => boolean;
-  setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
-}
-
-/** Mounted `usePagedList` observers per client and query hash (events, resync, error sink). */
-const pagedObservers = new WeakMap<QueryClient, Map<string, Set<PagedObserverEntry>>>();
-
-function registerObserver(qc: QueryClient, hash: string, entry: PagedObserverEntry): () => void {
-  let byHash = pagedObservers.get(qc);
-  if (!byHash) {
-    byHash = new Map<string, Set<PagedObserverEntry>>();
-    pagedObservers.set(qc, byHash);
-  }
-  let entries = byHash.get(hash);
-  if (!entries) {
-    entries = new Set<PagedObserverEntry>();
-    byHash.set(hash, entries);
-  }
-  entries.add(entry);
-  const own = entries;
-  return () => {
-    own.delete(entry);
-    if (own.size === 0 && byHash.get(hash) === own) byHash.delete(hash);
-  };
-}
-
-// A callback can synchronously change subscriptions. Deliver each notification to the
-// observers registered when that dispatch started.
-function observerSnapshot<T>(observers: Iterable<T>): T[] {
-  return Array.from(observers);
-}
-
-function notifyObserversFailed(qc: QueryClient, hash: string, failed: FailedHeadRead | null): void {
-  const entries = pagedObservers.get(qc)?.get(hash);
-  if (!entries) return;
-  for (const entry of observerSnapshot(entries)) entry.setFailed(failed);
-}
-
-function clearObserversFailedBefore(qc: QueryClient, hash: string, query: object, completed: number): void {
-  const entries = pagedObservers.get(qc)?.get(hash);
-  if (!entries) return;
-  for (const entry of observerSnapshot(entries)) {
-    entry.setFailed((previous) => (previous?.query === query && previous.updateCount < completed ? null : previous));
-  }
-}
-
-function handleCacheUpdate(
-  qc: QueryClient,
-  query: { queryHash: string; queryKey: readonly unknown[]; state: { dataUpdateCount: number; fetchStatus?: string; status?: string } },
-  action: { type: string; manual?: boolean },
-): void {
-  const state = queryStates.get(query);
-  if (action.type === "error") {
-    if (state) {
-      state.inFlightRefetch = undefined;
-      state.authoritativeCommit = undefined;
-    }
-    return;
-  }
-  if (action.type !== "success") return;
-  if (action.manual) {
-    // Manual setQueryData writes must not clear active TanStack refetch bookkeeping; shift any
-    // armed beforeUpdateCount so a subsequent failure cannot falsely satisfy it.
-    if (state?.authoritativeCommit) {
-      state.authoritativeCommit.beforeUpdateCount = query.state.dataUpdateCount;
-    }
-  } else {
-    flushAuthoritativeCommit(query);
-    if (state) {
-      state.inFlightRefetch = undefined;
-      state.authoritativeCommit = undefined;
-    }
-  }
-  if (isReplacementPending(query) || isResyncPending(query)) {
-    void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
-  }
-  clearObserversFailedBefore(qc, query.queryHash, query, query.state.dataUpdateCount);
-}
-
-function ensureClientCacheSync(qc: QueryClient): void {
-  if (syncedClients.has(qc)) return;
-  syncedClients.add(qc);
-  qc.getQueryCache().subscribe((event) => {
-    if (event.type === "updated") {
-      // Cancellation restores the last manual write, including its pre-replacement freshness.
-      if (event.action.type === "setState" && event.action.state.fetchStatus === "idle") {
-        const state = queryStates.get(event.query);
-        if (state && state.replacementGen > state.replacementClearedGen) event.query.invalidate();
-      }
-      const action = event.action as { type: string; manual?: boolean };
-      handleCacheUpdate(qc, event.query, action);
-    }
-  });
-}
-
-function fenceReplacementCache(qc: QueryClient): void {
-  for (const query of qc.getQueryCache().getAll()) {
-    const existing = queryStates.get(query);
-    const first = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
-    const hadMeta = forgetHeadMeta(first);
-    // Only fence genuine `usePagedList` queries (active or inactive); non-paged queries and direct
-    // `useInfiniteQuery` callers have no replacement-commit hook and must not be pinned stale.
-    if (!existing && !hadMeta) continue;
-    abortQueryRead(query);
-    const state = existing ?? getQueryState(query);
-    state.tailTracked = false;
-    state.resyncClearedGen = state.resyncGen;
-    state.inFlightRefetch = undefined;
-    state.authoritativeCommit = undefined;
-    if (query.state.data !== undefined) state.replacementGen++;
-  }
-}
-
-function markInactiveBoundedResync(qc: QueryClient, handled: ReadonlySet<string>): void {
-  for (const query of qc.getQueryCache().getAll()) {
-    if (handled.has(query.queryHash) || query.getObserversCount() > 0 || isReplacementPending(query)) continue;
-    const pages = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages;
-    if (!pages) continue;
-    const isBoundedCached = queryStates.get(query)?.bounded === true || hasPreservedHeadMeta(pages[0]);
-    if (isBoundedCached && (pages.length > 1 || hasPreservedHeadMeta(pages[0]))) {
-      getQueryState(query).resyncGen++;
-    }
-  }
-}
-
-function clearMountedErrors(qc: QueryClient): void {
-  const byHash = pagedObservers.get(qc);
-  if (!byHash) return;
-  for (const entries of observerSnapshot(byHash.values())) {
-    for (const entry of observerSnapshot(entries)) entry.setFailed(null);
-  }
-}
-
-function resyncObserverGroup(entries: ReadonlySet<PagedObserverEntry>): boolean {
-  for (const entry of observerSnapshot(entries)) {
-    if (entry.onResync(false)) return true;
-  }
-  return false;
-}
+const MAX_SUPERSEDED_RESYNC_RETRIES = 4;
 
 /**
  * Coordinates reconnect / `lagged` / core dataset replacement for mounted bounded paged lists.
- * - On `replaced = true`, fences cached queries against head-merge until the first successful
- *   authoritative TanStack refetch, clears bounded metadata and terminal-tail tracking, aborts
- *   in-flight custom reads, and returns an empty set so `invalidateAll` performs a clean reset.
+ * - On `replaced = true`, discards cached rows and fences queries against head-merge until the
+ *   first successful authoritative TanStack page-0 refetch, clears bounded metadata and
+ *   terminal-tail tracking, aborts in-flight custom reads, and returns an empty set so
+ *   `invalidateAll` performs a clean reset.
  * - On `replaced = false`, mounted bounded lists with loaded multi-page or merged history mark
  *   themselves stale (`refetchType: "none"`) and run authoritative bounded range revalidation,
  *   returning their query hashes so `invalidateAll` does not overwrite them with a single page.
@@ -370,7 +135,7 @@ interface PagedCallbacks<P extends ListPage, S> {
   keep?: (snap: S) => ((row: P["items"][number]) => boolean) | undefined;
 }
 
-type CachedPagedQuery<P extends ListPage> = Query<P, Error, ListData<P>>;
+type HeadReadOutcome = "committed" | "error" | "superseded";
 
 const toError = (e: unknown): Error => (e instanceof Error ? e : new Error(String(e)));
 
@@ -397,6 +162,13 @@ function commitHeadData<P extends ListPage>(
   trackTail: boolean,
   clearError: () => void,
 ) {
+  if (bounded) {
+    const state = getQueryState(query);
+    state.bounded = true;
+    state.pendingGap = meta?.pending?.authoritative === true;
+    if (trackTail) state.tailTracked = true;
+    if (meta && result.pages[0]) rememberHeadMeta(result.pages[0], meta);
+  }
   qc.setQueryData<ListData<P>>(query.queryKey, result);
   // Attach metadata only for bounded (`keep`) lists and onto the post-structural-sharing
   // page 0 reference actually stored in the cache.
@@ -405,15 +177,11 @@ function commitHeadData<P extends ListPage>(
     if (meta && bounded) rememberHeadMeta(committed, meta);
     else forgetHeadMeta(committed);
   }
-  if (bounded) {
-    const state = getQueryState(query);
-    state.bounded = true;
-    if (trackTail) state.tailTracked = true;
-  }
+  notifyObserversResyncing(qc, query.queryHash, hasPendingGap(query));
   clearError();
 }
 
-/** Reads the first page and joins or authoritatively revalidates it; false when superseded. */
+/** Reads the first page and joins or authoritatively revalidates it. */
 async function executeHeadRead<P extends ListPage, S>(deps: {
   qc: QueryClient;
   hash: string;
@@ -422,7 +190,7 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   find: () => CachedPagedQuery<P> | undefined;
   callbacks: PagedCallbacks<P, S>;
   mode: RefreshMode;
-}): Promise<boolean> {
+}): Promise<HeadReadOutcome> {
   const { qc, hash, signal, query, find, callbacks, mode } = deps;
   const startedResyncGen = getQueryState(query).resyncGen;
   const baseline = {
@@ -434,38 +202,36 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
   const snap = callbacks.snapshot ? callbacks.snapshot() : (undefined as S);
   try {
     const head = await callbacks.fetchPage(undefined, signal, snap);
-    if (superseded() || !query.state.data) return false;
+    if (superseded() || !query.state.data) return "superseded";
     const retain = callbacks.keep?.(snap);
     const resolved = await resolveBoundedRefresh({
       oldData: query.state.data,
       head,
       mode,
       tailTracked: queryStates.get(query)?.tailTracked === true,
+      resyncGen: mode === "resync" ? startedResyncGen : undefined,
       fetchCursor: (cursor) => callbacks.fetchPage(cursor, signal, snap),
       superseded,
       retain,
       rowKey: callbacks.rowKey,
     });
-    if (!resolved || superseded()) return false;
+    if (!resolved || superseded()) return "superseded";
     if (resolved.clearedResync) {
       const state = getQueryState(query);
       state.resyncClearedGen = Math.max(state.resyncClearedGen, startedResyncGen);
+      state.pendingGap = false;
     }
     commitHeadData(qc, query, resolved.data, resolved.meta, callbacks.keep !== undefined, resolved.trackTail, () =>
       notifyObserversFailed(qc, hash, null),
     );
-    return true;
+    return "committed";
   } catch (e) {
     if (!superseded()) {
       notifyObserversFailed(qc, hash, { hash, query, updateCount: baseline.updateCount, errorCount: baseline.errorCount, error: toError(e) });
+      return "error";
     }
-    return true;
+    return "superseded";
   }
-}
-
-function clearRefetchCycle(state: PagedQueryState, cycle: RefetchCycle): void {
-  if (state.inFlightRefetch === cycle) state.inFlightRefetch = undefined;
-  if (state.authoritativeCommit?.cycle === cycle) state.authoritativeCommit = undefined;
 }
 
 async function fetchAuthoritativeHeadPage<P extends ListPage>(args: {
@@ -486,8 +252,9 @@ async function fetchAuthoritativeHeadPage<P extends ListPage>(args: {
   }
   const head = await fetchPage(undefined, signal);
   if (signal.aborted) return head;
+  const headKeys = collectUniqueRowKeys(head.items, rowKey);
   if (state && query && cycle && state.inFlightRefetch === cycle) {
-    for (const item of head.items) cycle.seenRowKeys.add(rowKey(item));
+    cycle.seenRowKeys = headKeys;
     state.authoritativeCommit = {
       cycle,
       beforeUpdateCount: query.state.dataUpdateCount,
@@ -508,9 +275,9 @@ async function fetchRefetchOlderPage<P extends ListPage>(
   if (cycle.seenCursors.has(pageParam)) throw new Error(DUPLICATE_CURSOR_ERROR);
   const page = await fetchPage(pageParam, signal);
   if (signal.aborted) return page;
-  assertDistinctOlderPage(page, pageParam, cycle.seenCursors, cycle.seenRowKeys, rowKey);
+  const pageKeys = assertDistinctOlderPage(page, pageParam, cycle.seenCursors, cycle.seenRowKeys, rowKey);
   cycle.seenCursors.add(pageParam);
-  for (const item of page.items) cycle.seenRowKeys.add(rowKey(item));
+  for (const key of pageKeys) cycle.seenRowKeys.add(key);
   return page;
 }
 
@@ -545,7 +312,8 @@ async function runInfiniteQueryFn<P extends ListPage>(args: {
   }
   const page = await fetchPage(pageParam, signal);
   if (signal.aborted) return page;
-  assertDistinctPaginationPage(page, pageParam, query?.state.data, rowKey);
+  const seen = syncPaginationSeen(state, query?.state.data, rowKey);
+  assertDistinctOlderPage(page, pageParam, seen.cursors, seen.keys, rowKey);
   return page;
 }
 
@@ -556,7 +324,7 @@ interface PagedEventDeps<P extends ListPage> {
   find: () => CachedPagedQuery<P> | undefined;
   isReading: () => boolean;
   isBounded: () => boolean;
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>;
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>;
 }
 
 function runPagedEventRead<P extends ListPage>(
@@ -577,8 +345,8 @@ function runPagedEventRead<P extends ListPage>(
     return;
   }
   const mode: RefreshMode = isResyncPending(query) ? "resync" : "head";
-  void deps.readHead(query, mode).then((joined) => {
-    if (!joined && !deps.signal.aborted && !hasTimer()) schedule(PAGED_EVENT_GAP_MS);
+  void deps.readHead(query, mode).then((outcome) => {
+    if (outcome === "superseded" && !deps.signal.aborted && !hasTimer()) schedule(PAGED_EVENT_GAP_MS);
   });
 }
 
@@ -617,7 +385,7 @@ async function runHeadRefresh<P extends ListPage>(
   bounded: boolean,
   reading: boolean,
   onlyIfStale: boolean,
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>,
 ): Promise<void> {
   if (reading || !query || !usesHeadRefresh(query, bounded)) return;
   const needsResync = isResyncPending(query);
@@ -629,7 +397,7 @@ async function runRetryHead<P extends ListPage>(
   query: CachedPagedQuery<P> | undefined,
   bounded: boolean,
   reading: boolean,
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>,
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>,
 ): Promise<boolean> {
   if (!query || !usesHeadRefresh(query, bounded)) return false;
   if (reading || query.state.fetchStatus !== "idle") return true;
@@ -637,16 +405,66 @@ async function runRetryHead<P extends ListPage>(
   return true;
 }
 
+function canResumeResync<P extends ListPage>(
+  qc: QueryClient,
+  hash: string,
+  query: CachedPagedQuery<P>,
+  token: number,
+): boolean {
+  if (qc.getQueryCache().get(hash) !== query) return false;
+  const state = queryStates.get(query);
+  if (!state || state.readGen !== token || state.activeRead !== undefined) return false;
+  return isResyncPending(query) && !isReplacementPending(query) && query.state.error === null;
+}
+
+function scheduleIdleResync<P extends ListPage>(
+  qc: QueryClient,
+  hash: string,
+  query: CachedPagedQuery<P>,
+  token: number,
+): void {
+  const resume = () => {
+    if (!canResumeResync(qc, hash, query, token)) return;
+    if (query.state.fetchStatus !== "idle") {
+      void query.promise?.then(resume, resume);
+      return;
+    }
+    continueQueryResync(qc, hash);
+  };
+  if (query.state.fetchStatus === "idle") queueMicrotask(resume);
+  else void query.promise?.then(resume, resume);
+}
+
+function scheduleResyncContinuation<P extends ListPage>(
+  qc: QueryClient,
+  hash: string,
+  query: CachedPagedQuery<P>,
+  token: number,
+): void {
+  const state = getQueryState(query);
+  clearContinueTimer(query);
+  state.continueTimer = setTimeout(() => {
+    state.continueTimer = undefined;
+    if (!canResumeResync(qc, hash, query, token)) return;
+    if (query.state.fetchStatus !== "idle") {
+      scheduleIdleResync(qc, hash, query, token);
+      return;
+    }
+    continueQueryResync(qc, hash);
+  }, PAGED_EVENT_GAP_MS);
+}
+
 function resyncAfterCancel<P extends ListPage>(args: {
   qc: QueryClient;
   hash: string;
   query: CachedPagedQuery<P>;
+  token: number;
   mountSignal: AbortSignal;
   isCurrent: () => boolean;
   find: () => CachedPagedQuery<P> | undefined;
-  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<boolean>;
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>;
 }): void {
-  const { qc, hash, query, mountSignal, isCurrent, find, readHead } = args;
+  const { qc, hash, query, token, mountSignal, isCurrent, find, readHead } = args;
   if (query.state.fetchStatus === "idle") {
     void readHead(query, "resync");
     return;
@@ -658,18 +476,49 @@ function resyncAfterCancel<P extends ListPage>(args: {
     }
     if (!isCurrent()) return;
     if (mountSignal.aborted) {
-      const sibling = pagedObservers.get(qc)?.get(hash)?.values().next().value;
-      sibling?.onResync(false);
+      continueQueryResync(qc, hash);
       return;
     }
     const current = find();
-    if (current?.state.fetchStatus === "idle") void readHead(current, "resync");
+    if (!current) return;
+    if (current.state.fetchStatus === "idle") void readHead(current, "resync");
+    else if (isResyncPending(current) && !isReplacementPending(current)) {
+      scheduleIdleResync(qc, hash, current, token);
+    }
   });
 }
 
-function clearActiveQueryRead(query: object, token: number): void {
-  const state = queryStates.get(query);
-  if (state?.activeRead?.token === token) state.activeRead = undefined;
+function finishHeadRead<P extends ListPage>(args: {
+  qc: QueryClient;
+  hash: string;
+  query: CachedPagedQuery<P>;
+  state: PagedQueryState;
+  token: number;
+  mode: RefreshMode;
+  outcome: HeadReadOutcome;
+  aborted: boolean;
+  errorCountBefore: number;
+}): void {
+  const { qc, hash, query, state, token, mode, outcome, aborted, errorCountBefore } = args;
+  clearActiveQueryRead(query, token);
+  if (outcome === "committed") {
+    state.supersededRetries = 0;
+    if (isResyncPending(query) && !isReplacementPending(query)) {
+      scheduleResyncContinuation(qc, hash, query, token);
+    }
+    return;
+  }
+  const canRetrySuperseded =
+    outcome === "superseded" &&
+    mode === "resync" &&
+    !aborted &&
+    query.state.errorUpdateCount === errorCountBefore &&
+    state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES &&
+    canResumeResync(qc, hash, query, token);
+  if (canRetrySuperseded) {
+    state.supersededRetries++;
+    scheduleIdleResync(qc, hash, query, token);
+  }
 }
 
 function createReadRunner<P extends ListPage, S>(deps: {
@@ -684,18 +533,22 @@ function createReadRunner<P extends ListPage, S>(deps: {
     const q = find();
     return q !== undefined && queryStates.get(q)?.activeRead !== undefined;
   };
-  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head"): Promise<boolean> => {
-    if (mountSignal.aborted) return false;
+  const readHead = async (query: CachedPagedQuery<P>, mode: RefreshMode = "head"): Promise<HeadReadOutcome> => {
+    if (mountSignal.aborted) return "superseded";
     // Freeze observer callbacks on start so re-keying the initiating observer cannot redirect shared reads.
     const callbacks = latest.current;
     const state = getQueryState(query);
+    clearContinueTimer(query);
     const readCtrl = new AbortController();
     const token = ++state.readGen;
     state.activeRead = { ctrl: readCtrl, token };
+    const errorCountBefore = query.state.errorUpdateCount;
+    let outcome: HeadReadOutcome = "superseded";
     try {
-      return await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode });
+      outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode });
+      return outcome;
     } finally {
-      clearActiveQueryRead(query, token);
+      finishHeadRead({ qc, hash, query, state, token, mode, outcome, aborted: readCtrl.signal.aborted, errorCountBefore });
     }
   };
   const resyncHead = (query: CachedPagedQuery<P>) => {
@@ -705,6 +558,7 @@ function createReadRunner<P extends ListPage, S>(deps: {
       qc,
       hash,
       query,
+      token,
       mountSignal,
       isCurrent: () => state.readGen === token,
       find,
@@ -726,10 +580,24 @@ function handleObserverResync<P extends ListPage>(args: {
   const state = getQueryState(query);
   state.bounded = true;
   state.resyncGen++;
+  state.supersededRetries = 0;
   // Keep cache marked stale while the authoritative resync is in flight so an unmount/remount
   // during disconnect recovery never treats missed updates as fresh.
   void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
   resyncHead(query);
+  return true;
+}
+
+function handleContinueResync<P extends ListPage>(args: {
+  query: CachedPagedQuery<P> | undefined;
+  bounded: boolean;
+  reading: boolean;
+  readHead: (query: CachedPagedQuery<P>, mode?: RefreshMode) => Promise<HeadReadOutcome>;
+}): boolean {
+  const { query, bounded, reading, readHead } = args;
+  if (!query || !bounded || reading || !usesHeadRefresh(query, true) || !isResyncPending(query)) return false;
+  if (query.state.fetchStatus !== "idle") return false;
+  void readHead(query, "resync");
   return true;
 }
 
@@ -779,8 +647,9 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
   latest: React.RefObject<PagedCallbacks<P, S>>;
   retryHeadRef: React.RefObject<(() => Promise<boolean>) | null>;
   setFailed: React.Dispatch<React.SetStateAction<FailedHeadRead | null>>;
+  setResyncing: React.Dispatch<React.SetStateAction<boolean>>;
 }): () => void {
-  const { qc, hash, interval, latest, retryHeadRef, setFailed } = deps;
+  const { qc, hash, interval, latest, retryHeadRef, setFailed, setResyncing } = deps;
   ensureClientCacheSync(qc);
   const ctrl = new AbortController();
   const find = () => qc.getQueryCache().get<P, Error, ListData<P>>(hash);
@@ -790,6 +659,7 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
     const state = getQueryState(initialQuery);
     if (isBounded()) state.bounded = true;
   }
+  setResyncing(hasPendingGap(initialQuery));
   const runner = createReadRunner({ qc, hash, mountSignal: ctrl.signal, find, latest });
   const refresh = (onlyIfStale: boolean) => runHeadRefresh(find(), isBounded(), runner.isReading(), onlyIfStale, runner.readHead);
   retryHeadRef.current = () => runRetryHead(find(), isBounded(), runner.isReading(), runner.readHead);
@@ -805,7 +675,9 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
   const unregisterObserver = registerObserver(qc, hash, {
     onEvent: events.onEvent,
     setFailed,
+    setResyncing,
     onResync: () => handleObserverResync({ qc, query: find(), bounded: isBounded(), resyncHead: runner.resyncHead }),
+    onContinueResync: () => handleContinueResync({ query: find(), bounded: isBounded(), reading: runner.isReading(), readHead: runner.readHead }),
   });
   // Handle mount-on-stale and browser online reconnect via our depth-preserving path for bounded
   // lists (unbounded mutable lists use TanStack's authoritative mount/reconnect refetch).
@@ -836,6 +708,77 @@ function activeRefreshError(
 function retryOrRefetch(retry: (() => Promise<boolean>) | null, fallback: () => Promise<unknown>) {
   if (!retry) return fallback();
   return retry().then((ran) => (ran ? undefined : fallback()));
+}
+
+const REPLACEMENT_PROPS = new Set<PropertyKey>([
+  "data",
+  "hasNextPage",
+  "isFetchNextPageError",
+  "status",
+  "isPending",
+  "isError",
+  "isSuccess",
+]);
+
+function replacementProp(prop: PropertyKey, error: Error | null): unknown {
+  switch (prop) {
+    case "data":
+      return undefined;
+    case "hasNextPage":
+    case "isFetchNextPageError":
+    case "isSuccess":
+      return false;
+    case "status":
+      return error ? "error" : "pending";
+    case "isPending":
+      return !error;
+    case "isError":
+      return error !== null;
+    default:
+      return undefined;
+  }
+}
+
+function nextPagedCursor(
+  qc: QueryClient,
+  hash: string,
+  page: ListPage,
+  params: readonly (string | undefined)[],
+): string | undefined {
+  if (isReplacementPending(qc.getQueryCache().get(hash))) return undefined;
+  return page.next_cursor != null && !params.includes(page.next_cursor) ? page.next_cursor : undefined;
+}
+
+interface PagedQueryTarget {
+  fetchNextPage: (...args: never[]) => Promise<unknown>;
+  refetch: () => Promise<unknown>;
+}
+
+function trackObserved(..._values: unknown[]): void {
+  // Triggers TanStack's tracked observer getters when the proxy overrides fields during replacement.
+}
+
+function guardedFetchNextPage(target: PagedQueryTarget, qc: QueryClient, hash: string) {
+  return (...callArgs: Parameters<PagedQueryTarget["fetchNextPage"]>) =>
+    isReplacementPending(qc.getQueryCache().get(hash)) ? Promise.resolve(target) : target.fetchNextPage(...callArgs);
+}
+
+function readPagedProxyProp(
+  target: PagedQueryTarget,
+  prop: PropertyKey,
+  opts: {
+    qc: QueryClient;
+    hash: string;
+    isResyncing: boolean;
+    replacementPending: boolean;
+    effectiveError: Error | null;
+  },
+): unknown {
+  if (prop === "isResyncing") return opts.isResyncing;
+  if (prop === "error") return opts.effectiveError;
+  if (prop === "fetchNextPage") return guardedFetchNextPage(target, opts.qc, opts.hash);
+  if (opts.replacementPending && REPLACEMENT_PROPS.has(prop)) return replacementProp(prop, opts.effectiveError);
+  return Reflect.get(target, prop, target);
 }
 
 /**
@@ -874,10 +817,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
     queryKey,
     queryFn,
     initialPageParam: undefined as string | undefined,
-    getNextPageParam: (p, _pages, _param, params) =>
-      !isReplacementPending(qc.getQueryCache().get(hash)) && p.next_cursor != null && !params.includes(p.next_cursor)
-        ? p.next_cursor
-        : undefined,
+    getNextPageParam: (p, _pages, _param, params) => nextPagedCursor(qc, hash, p, params),
     ...pagedRefresh(interval, bounded),
   });
   const latest = React.useRef<PagedCallbacks<P, S>>({ fetchPage, rowKey, snapshot, keep });
@@ -885,21 +825,23 @@ export function usePagedList<P extends ListPage, S = undefined>({
     latest.current = { fetchPage, rowKey, snapshot, keep };
   });
   const [failed, setFailed] = React.useState<FailedHeadRead | null>(null);
+  const [resyncing, setResyncing] = React.useState(() => hasPendingGap(qc.getQueryCache().get(hash)));
   const retryHeadRef = React.useRef<(() => Promise<boolean>) | null>(null);
-  React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed }), [qc, hash, interval]);
+  React.useEffect(() => attachPagedRefresh({ qc, hash, interval, latest, retryHeadRef, setFailed, setResyncing }), [qc, hash, interval]);
   const cached = qc.getQueryCache().get(hash);
-  // Read `q.error` unconditionally so TanStack's tracked observer always re-renders on error changes.
+  // Read tracked fields unconditionally so TanStack's observer always re-renders on state changes.
+  trackObserved(q.data, q.status);
   const queryError = q.error;
-  const refreshError = activeRefreshError(failed, cached, hash, q.isFetchNextPageError);
-  const wrapRefetch = bounded && !q.isFetchNextPageError;
-  if (!refreshError && !wrapRefetch) return q;
-  return new Proxy(q, {
+  const replacementPending = isReplacementPending(cached);
+  const effectiveError = activeRefreshError(failed, cached, hash, q.isFetchNextPageError) ?? queryError;
+  const wrapRefetch = bounded && !q.isFetchNextPageError && !replacementPending;
+  const isResyncing = hasPendingGap(cached) || (!replacementPending && resyncing && isResyncPending(cached));
+  return new Proxy(q as typeof q & { isResyncing: boolean }, {
     get(target, prop) {
-      if (prop === "error") return refreshError ?? queryError;
       if (prop === "refetch" && wrapRefetch) {
         return () => retryOrRefetch(retryHeadRef.current, () => target.refetch());
       }
-      return Reflect.get(target, prop, target) as unknown;
+      return readPagedProxyProp(target, prop, { qc, hash, isResyncing, replacementPending, effectiveError });
     },
   });
 }

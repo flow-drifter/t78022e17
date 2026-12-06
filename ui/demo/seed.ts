@@ -4,6 +4,35 @@
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, ClientDef, EdgeView, FeedDef, LogRecord, NetworkDef, NetworkRef, ProfileDef, SeenDevice } from "../src/api/types";
 
+/** Deterministic descending comparison for keyset pagination in the demo adapter. */
+export function compareKeyDesc(a: string, b: string): number {
+  if (a === b) return 0;
+  return a < b ? 1 : -1;
+}
+
+/** Keyset cursor key for demo query log records (`ts` UTC ISO + unique record `id`). */
+export const logCursorKey = (r: LogRecord): string => `${r.ts}\u001f${r.id}`;
+
+/** Keyset pagination over a demo list sorted newest-first by `keyOf`. */
+export function pageByKey<T>(
+  items: readonly T[],
+  q: URLSearchParams,
+  keyOf: (item: T) => string,
+  most = 500,
+  usual = 100,
+): { items: T[]; next_cursor: string | null } {
+  const limit = Math.max(1, Math.min(Number(q.get("limit") ?? usual) || usual, most));
+  const cursor = q.get("cursor");
+  const sorted = [...items].sort((a, b) => compareKeyDesc(keyOf(a), keyOf(b)));
+  const eligible = cursor ? sorted.filter((item) => keyOf(item) < cursor) : sorted;
+  const pageItems = eligible.slice(0, limit);
+  const last = pageItems.at(-1);
+  return {
+    items: pageItems,
+    next_cursor: eligible.length > limit && last !== undefined ? keyOf(last) : null,
+  };
+}
+
 /** What core's captured answers give (src/test/fixtures/core.json): the demo starts from them. */
 export type Fixtures = Record<string, unknown>;
 
@@ -271,7 +300,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       incomplete: false,
     } as LogRecord);
   }
-  logs.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+  logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
   for (const d of devices) d.queries = logs.filter((r) => r.device === d.key).length;
 
   let alertId = 100;

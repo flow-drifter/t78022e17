@@ -94,6 +94,15 @@ function RecordTime({ ts, zone }: { ts: string; zone: Zone }) {
   return <time dateTime={d.toISOString()}>{formatInstant(d, zone, { date: !today })}</time>;
 }
 
+function ResyncStatus({ query }: { query: { isResyncing: boolean; error: unknown } }) {
+  if (!query.isResyncing || query.error) return null;
+  return (
+    <p role="status" data-testid="resync-pending" className="text-caption text-muted-foreground">
+      Refreshing older loaded records after reconnect…
+    </p>
+  );
+}
+
 export function QueryLogPage() {
   const search: QueriesSearch = useSearch({ strict: false });
   const navigate = useNavigate();
@@ -214,6 +223,7 @@ export function QueryLogPage() {
         // Loaded records stay on an error: a failed refresh above, a failed page below.
         <div className="space-y-3">
           <PagedListError query={q} placement="top" what="older records" />
+          <ResyncStatus query={q} />
           <CollectionTable
             label="Queries"
             columns={columns}

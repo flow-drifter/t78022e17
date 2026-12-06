@@ -10,7 +10,7 @@
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { Alert, LogRecord } from "../src/api/types";
-import { LISTED, areaOfKind, hex, iso, type DemoBundle, type DemoState } from "./seed";
+import { LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, pageByKey, type DemoBundle, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -111,7 +111,7 @@ function addRecords(s: DemoState, now: number, like: { device: string; qname: st
     } as LogRecord;
   });
   s.logs.push(...added);
-  s.logs.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+  s.logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
   if (dev) dev.queries = s.logs.filter((r) => r.device === dev.key).length;
   return added;
 }
@@ -375,19 +375,15 @@ function stillHolds(s: DemoState, a: Alert): boolean {
   return a.kind === "feed_held";
 }
 
-function paged<T>(items: T[], q: URLSearchParams, most = 500, usual = 100) {
-  const limit = Math.max(1, Math.min(Number(q.get("limit") ?? usual) || usual, most));
-  const offset = Number(q.get("cursor") ?? 0) || 0;
-  return { items: items.slice(offset, offset + limit), next_cursor: offset + limit < items.length ? String(offset + limit) : null };
-}
+const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
 
 /** `GET alerts`: core's filters, newest raised first. */
 function listAlerts(s: DemoState, q: URLSearchParams) {
   const want = (k: string, v: string | null | undefined) => !q.get(k) || q.get(k) === v;
-  const items = s.alerts
-    .filter((a) => want("area", a.area) && want("state", a.state) && want("kind", a.kind) && want("severity", a.severity) && want("type", a.type) && want("edge", a.edge) && want("bundle", a.bundle))
-    .sort((a, b) => (a.last_seen < b.last_seen ? 1 : -1));
-  return paged(items, q);
+  const items = s.alerts.filter(
+    (a) => want("area", a.area) && want("state", a.state) && want("kind", a.kind) && want("severity", a.severity) && want("type", a.type) && want("edge", a.edge) && want("bundle", a.bundle),
+  );
+  return pageByKey(items, q, (a) => `${a.last_seen}\u001f${padId(a.id)}`);
 }
 
 /** The records an alert about a device's request copies: the same name (and names under it) from the same device. */
@@ -411,7 +407,7 @@ function evidence(s: DemoState, a: Alert, q: URLSearchParams) {
     return { items: [], next_cursor: null, total: 0, examples, counts: {}, incomplete: false, answers: [], rule: null };
   }
   const copies = copiesOf(s, a);
-  const page = paged(copies, q);
+  const page = pageByKey(copies, q, logCursorKey);
   const first = !q.get("cursor");
   const answers =
     a.kind === "dnssec_bogus" && first
@@ -552,10 +548,10 @@ export function withInvestigate(inner: Inner): Inner {
     if (method === "GET" && path === "/temp-allows") {
       const state = q.get("state") ?? "all";
       const edge = q.get("edge");
-      const items = inv.allows
-        .filter((a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
-        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
-      return ok(paged(items, q));
+      const items = inv.allows.filter(
+        (a) => (!edge || a.edge === edge) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")),
+      );
+      return ok(pageByKey(items, q, (a) => `${a.created_at ?? ""}\u001f${a.edge}\u001f${a.allow_id}`));
     }
     if (method === "POST" && seg[0] === "edges" && seg[2] === "allows" && seg[4] === "revoke") {
       const a = inv.allows.find((x) => x.edge === seg[1] && x.allow_id === seg[3]);
@@ -571,7 +567,7 @@ export function withInvestigate(inner: Inner): Inner {
     if (method === "GET" && path === "/dnssec/queue") return ok({ items: inv.queue, depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
     if (method === "GET" && path === "/dnssec/results") {
       const outcome = q.get("outcome");
-      return ok(paged(inv.results.filter((r) => !outcome || r.outcome === outcome), q));
+      return ok(pageByKey(inv.results.filter((r) => !outcome || r.outcome === outcome), q, (r) => padId(r.id)));
     }
 
     if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {

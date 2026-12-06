@@ -1064,7 +1064,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     await waitFor(() => expect(scoredIds(m2b.result.current.data!)).toContain("8.5"));
     m2b.unmount();
 
-    // 3. A pre-captured Load older invoked during resync(qc, true) cancels head without lifting the fence.
+    // 3. A pre-captured Load older invoked during resync(qc, true) is ignored while old rows stay discarded and the replacement read completes cleanly.
     const p3 = makeScoredPager(scored(...base), 0, 2);
     const m3 = await mountTwoPages(wrapper, p3.opts(["stale-load-fence"]));
     const preCapturedLoad = m3.result.current.fetchNextPage;
@@ -1074,10 +1074,15 @@ describe("a paged list past its first page still shows new rows, reading only it
       resync(qc, true);
       await preCapturedLoad();
     });
-    expect(p3.signal()?.aborted).toBe(true);
+    expect(qc.getQueryData(["stale-load-fence"])).toBeUndefined();
+    await waitFor(() => expect(m3.result.current.data).toBeUndefined());
+    expect(m3.result.current.hasNextPage).toBe(false);
+    expect(p3.signal()?.aborted).toBe(false);
     await act(async () => p3.release());
-    await act(() => m3.result.current.refetch());
     await waitFor(() => expect(scoredIds(m3.result.current.data!)).toEqual(["10", "9"]));
+    expect(m3.result.current.hasNextPage).toBe(true);
+    await act(() => m3.result.current.fetchNextPage());
+    await waitFor(() => expect(scoredIds(m3.result.current.data!)).toEqual(["10", "9", "3", "2"]));
     m3.unmount();
     qc.clear();
   });
