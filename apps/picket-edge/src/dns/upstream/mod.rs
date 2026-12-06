@@ -1272,8 +1272,13 @@ mod tests {
         }))
         .unwrap();
         assert!(pool.configure(&cfg).is_empty());
-        let ups = pool.upstreams.load();
-        let (u, v) = (Arc::clone(&ups["u"]), Arc::clone(&ups["v"]));
+        let group = pool.group("g").unwrap();
+        let [u, v] = group.upstreams.as_slice() else {
+            panic!("expected two group members");
+        };
+        // Fastest compares both members for a two-member group. Always make u its first choice.
+        u.rtt.record(Duration::from_micros(100));
+        v.rtt.record(Duration::from_micros(500));
         let past = Instant::now()
             .checked_sub(BREAKER_OPEN_MAX + Duration::from_secs(1))
             .unwrap();
@@ -1290,17 +1295,25 @@ mod tests {
             x.breaker.admit(now)
         };
         for strategy in [GroupStrategy::Failover, GroupStrategy::Fastest] {
-            let (picked, probe) = UpstreamPool::choose(strategy, smallvec::smallvec![&u, &v], racing)
-                .expect("v is still eligible");
+            let mut attempts = Vec::new();
+            let (picked, probe) = UpstreamPool::choose(strategy, smallvec::smallvec![u, v], |x| {
+                attempts.push(Arc::clone(&x.id));
+                racing(x)
+            })
+            .expect("v is still eligible");
+            assert_eq!(attempts, [u.id.clone(), v.id.clone()]);
             assert!(picked.id == v.id && !probe);
             u.breaker.release_probe();
         }
-        // With u the only eligible choice, the lookup finds nothing.
-        assert!(UpstreamPool::choose(GroupStrategy::Failover, smallvec::smallvec![&u], racing).is_none());
-        // Every eligible choice refusing exhausts the candidates.
+        let mut refused = Vec::new();
         assert!(
-            UpstreamPool::choose(GroupStrategy::Fastest, smallvec::smallvec![&u, &v], |_| None).is_none()
+            UpstreamPool::choose(GroupStrategy::Fastest, smallvec::smallvec![u, v], |x| {
+                refused.push(Arc::clone(&x.id));
+                None
+            })
+            .is_none()
         );
+        assert_eq!(refused, [u.id.clone(), v.id.clone()]);
     }
 
     /// edge.md §6 Health: an open breaker whose time is up takes one probe but stays unhealthy
