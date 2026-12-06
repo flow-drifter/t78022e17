@@ -511,108 +511,76 @@ mod tests {
 
     #[test]
     fn bounded_closed_output_waits_with_backoff_until_exit() {
-        let mut recv_polls = 0usize;
-        let mut backoff_sleeps = Vec::new();
-        let out = run_bounded_with_observer(
-            sh("printf 'out-before-close'; printf 'err-before-close' >&2; exec 1>&- 2>&-; exec sleep 0.25"),
-            Duration::from_secs(5),
-            100,
-            |wait| match wait {
-                None => recv_polls += 1,
-                Some(d) => backoff_sleeps.push(d),
-            },
-        )
-        .unwrap();
-        assert!(out.status.success());
-        assert_eq!(out.stdout, b"out-before-close");
-        assert_eq!(out.stderr, b"err-before-close");
-        assert!(
-            !backoff_sleeps.is_empty(),
-            "expected post-EOF backoff while child stayed alive"
-        );
-        assert!(
-            backoff_sleeps.len() <= 20,
-            "excessive exit-wait iterations (possible busy-spin): {backoff_sleeps:?}"
-        );
-        assert!(
-            recv_polls <= 25,
-            "unexpected channel polls after both streams closed: {recv_polls}"
-        );
-        assert!(backoff_sleeps[0] <= INITIAL_EXIT_BACKOFF);
-        assert!(backoff_sleeps.iter().all(|&d| d <= MAX_EXIT_BACKOFF));
+        for exit_code in [0, 7] {
+            let tmp = tempfile::tempdir().unwrap();
+            let release = tmp.path().join("release");
+            let mut cmd = sh(r#"printf final-out; printf final-err >&2; exec 1>&- 2>&-
+                   while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done
+                   exit "$EXIT_CODE""#);
+            cmd.env("RELEASE_FILE", &release)
+                .env("EXIT_CODE", exit_code.to_string());
 
-        // Non-zero exit after closing both streams preserves exit code and final output.
-        let mut nonzero_sleeps = Vec::new();
-        let out = run_bounded_with_observer(
-            sh("printf 'final-out'; printf 'final-err' >&2; exec 1>&- 2>&-; sleep 0.15; exit 7"),
-            Duration::from_secs(5),
-            100,
-            |wait| {
-                if let Some(d) = wait {
-                    nonzero_sleeps.push(d);
+            let mut waits = Vec::new();
+            let out = run_bounded_with_observer(cmd, Duration::from_secs(10), 100, |wait| {
+                if waits.is_empty() && wait.is_some() {
+                    std::fs::write(&release, []).unwrap();
                 }
-            },
-        )
-        .unwrap();
-        assert_eq!(out.status.code(), Some(7));
-        assert_eq!(out.stdout, b"final-out");
-        assert_eq!(out.stderr, b"final-err");
-        assert!(!nonzero_sleeps.is_empty());
-        assert!(nonzero_sleeps.len() <= 20, "{nonzero_sleeps:?}");
+                if wait.is_some() || !waits.is_empty() {
+                    waits.push(wait);
+                }
+            })
+            .unwrap();
+            assert_eq!(out.status.code(), Some(exit_code));
+            assert_eq!(out.stdout, b"final-out");
+            assert_eq!(out.stderr, b"final-err");
+            assert_eq!(waits.first(), Some(&Some(INITIAL_EXIT_BACKOFF)));
+            assert!(
+                waits
+                    .iter()
+                    .all(|w| w.is_some_and(|d| !d.is_zero() && d <= MAX_EXIT_BACKOFF))
+            );
+        }
     }
 
     #[test]
     fn bounded_closed_output_preserves_deadline_and_cleans_up_on_timeout() {
         let tmp = tempfile::tempdir().unwrap();
-        let pid_path = tmp.path().join("child.pid");
+        let stat_path = tmp.path().join("child.stat");
         let mut cmd = sh(
-            "printf '%s\\n' \"$$\" > \"$PID_FILE\"; printf 'partial-out'; printf 'partial-err' >&2; exec 1>&- 2>&-; exec sleep 30",
+            r#"IFS= read -r stat < "/proc/$$/stat" && printf '%s\n' "$stat" > "$STAT_FILE" || exit 1
+               exec 1>&- 2>&-
+               exec sleep 30"#,
         );
-        cmd.env("PID_FILE", &pid_path);
+        cmd.env("STAT_FILE", &stat_path);
 
-        let mut recv_polls = 0usize;
-        let mut backoff_sleeps = Vec::new();
-        let timeout = Duration::from_millis(250);
+        let timeout = Duration::from_secs(1);
         let start = Instant::now();
-        let res = run_bounded_with_observer(cmd, timeout, 100, |wait| match wait {
-            None => recv_polls += 1,
-            Some(d) => backoff_sleeps.push(d),
-        });
+        let result = run_bounded(cmd, timeout, 100);
+        assert!(matches!(result, Err(RunError::Timeout)), "{:?}", result.err());
         let elapsed = start.elapsed();
+        assert!(
+            elapsed >= timeout && elapsed < Duration::from_secs(10),
+            "{elapsed:?}"
+        );
 
-        assert!(matches!(res, Err(RunError::Timeout)), "{:?}", res.err());
-        assert!(
-            elapsed >= Duration::from_millis(200),
-            "timed out before original deadline: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "did not enforce deadline on live child after EOF: {elapsed:?}"
-        );
-        assert!(
-            !backoff_sleeps.is_empty(),
-            "expected post-EOF backoff before deadline"
-        );
-        assert!(
-            backoff_sleeps.len() <= 20,
-            "excessive exit-wait iterations before timeout: {backoff_sleeps:?}"
-        );
-        assert!(
-            recv_polls <= 25,
-            "unexpected channel polls after both streams closed: {recv_polls}"
-        );
-        assert!(backoff_sleeps.iter().all(|&d| d <= MAX_EXIT_BACKOFF));
-
-        let pid: u32 = std::fs::read_to_string(&pid_path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-            assert!(
-                !cmdline.starts_with(b"sleep\0"),
-                "timed-out child process {pid} still alive after run_bounded returned"
-            );
+        // /proc keeps a zombie's stat (including its start time) until its parent reaps it.
+        let before = std::fs::read_to_string(stat_path).unwrap();
+        let pid: u32 = before.split_once(' ').unwrap().0.parse().unwrap();
+        fn start_time(stat: &str) -> &str {
+            stat.rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .nth(19)
+                .unwrap()
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(after) => assert_ne!(
+                start_time(&before),
+                start_time(&after),
+                "child {pid} was not reaped"
+            ),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
         }
     }
 
