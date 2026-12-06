@@ -7,6 +7,8 @@ import {
   MAX_V6_VALUE,
   NATIVE_V6_COUNT,
   NATIVE_V6_INTERVALS,
+  appendDisjointV4Intervals,
+  appendDisjointV6Intervals,
   compareParsedIp,
   excludeMappedV6,
   formatIp,
@@ -25,13 +27,17 @@ import {
   v4PiecesContainPoint,
   v4PiecesContainRange,
   v4PiecesIntersect,
+  v4SplitIntervals,
   v4SplitPieces,
+  v4UnionSorted,
   v6IntervalOf,
   v6NativeIntervalsOf,
   v6PiecesContainPoint,
   v6PiecesContainRange,
   v6PiecesIntersect,
+  v6SplitIntervals,
   v6SplitPieces,
+  v6UnionSorted,
   type ParsedIp,
   type ParsedRange,
   type V4Interval,
@@ -448,6 +454,8 @@ export interface CompiledProfileAdmission {
   hasUnknownNetworks: boolean;
   /** Lazily cached check for at least one MAC in `macPieces` not owned by any client entry. */
   hasUnconfiguredMac?: boolean;
+  /** Lazily cached per-piece unconfigured MAC sets (shares unconfigured subsets across profiles). */
+  unconfiguredMacPieces?: readonly ReadonlySet<string>[];
   /** Lazily cached set of MACs in `macPieces` not owned by any client entry. */
   unconfiguredMacs?: Set<string>;
 }
@@ -526,13 +534,20 @@ const DENY_ALL_RULE: CompiledProfileAdmission = {
 };
 
 export interface MissingAddressRangeIndex {
-  /** Up to 2 distinct profiles whose range clients admit at least one IP in their owned ranges. */
+  /** Up to 2 distinct profiles reachable by IP on unshadowed owned ranges. */
   ipProfiles: string[];
-  /** Up to 2 distinct profiles whose range clients admit an unconfigured MAC. */
+  /** Up to 2 distinct profiles reachable via an unconfigured MAC on unshadowed owned ranges. */
   unconfMacProfiles: string[];
-  /** MAC -> up to 2 distinct profiles whose range clients directly admit that MAC. */
-  macProfiles: Map<string, string[]>;
-  /** Range clients whose admission could not be determined because profiles/networks are unread. */
+  /** Deduplicated profiles with MAC rules on unshadowed owned ranges (avoids per-client MAC-set expansion). */
+  macReachableProfiles: string[];
+  /** True if any unshadowed MAC-admitting range node has an enclosing ancestor range. */
+  hasMacNodeWithAncestors: boolean;
+  /** Unshadowed range clients whose admission could not be determined because profiles/networks are unread. */
+  unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[];
+}
+
+interface MissingAddressMacSummary {
+  ipProfiles: string[];
   unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[];
 }
 
@@ -544,9 +559,11 @@ export class CompiledAdmissions {
   private readonly assumeWithoutProfiles: boolean;
   private readonly treatMissingAddressAsDenied: boolean;
   private readonly cache = new Map<string, CompiledProfileAdmission | null>();
+  /** Co-occurrence group key per canonical source ref so shared small banks merge once instead of per profile. */
+  private readonly refGroupKeyByRef = new Map<string, string>();
   /** Shares compiled rules across profiles with identical canonical `admitted_sources` reference sets. */
   private readonly ruleBySourceKey = new Map<string, CompiledProfileAdmission>();
-  /** Shares merged small IPv4/IPv6/MAC piece arrays across profiles with identical small-piece ref subsets. */
+  /** Shares merged small IPv4/IPv6/MAC piece arrays across profiles with identical co-occurring small-piece ref subsets. */
   private readonly smallV4ByRefKey = new Map<string, readonly V4Interval[]>();
   private readonly smallV6ByRefKey = new Map<string, readonly V6Interval[]>();
   private readonly smallMacsByRefKey = new Map<string, ReadonlySet<string>>();
@@ -561,6 +578,8 @@ export class CompiledAdmissions {
   private readonly clientPieceCache = new Map<string, ParsedSourcePiece>();
   private readonly networkPieceCache = new Map<string, ParsedSourcePiece>();
   private missingAddrIndex?: MissingAddressRangeIndex;
+  private missingAddrMacMap?: Map<string, string[]>;
+  private readonly missingAddrByMac = new Map<string, MissingAddressMacSummary>();
 
   constructor(compiled: CompiledClients, ctx?: SelectionContext) {
     this.compiled = compiled;
@@ -568,6 +587,31 @@ export class CompiledAdmissions {
     this.networksById = ctx?.networks ? new Map(ctx.networks.map((n) => [n.id, n])) : null;
     this.assumeWithoutProfiles = ctx?.assumeAdmittedWithoutProfiles === true;
     this.treatMissingAddressAsDenied = ctx?.treatMissingAddressAsDenied === true;
+    if (ctx?.profiles && ctx.profiles.length > 1) {
+      const stats = new Map<string, { count: number; xor: number; sum: number }>();
+      for (let pIdx = 0; pIdx < ctx.profiles.length; pIdx++) {
+        const refs = ctx.profiles[pIdx]?.admitted_sources ?? DEFAULT_SOURCES;
+        if (refs.length === 0) continue;
+        const mix = Math.imul(pIdx + 1, 0x9e3779b1) >>> 0;
+        const seen = new Set<string>();
+        for (const ref of refs) {
+          const key = "client" in ref ? `c:${ref.client}` : `n:${ref.network}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const cur = stats.get(key);
+          if (cur) {
+            cur.count += 1;
+            cur.xor = (cur.xor ^ mix) >>> 0;
+            cur.sum = (cur.sum + mix) >>> 0;
+          } else {
+            stats.set(key, { count: 1, xor: mix, sum: mix });
+          }
+        }
+      }
+      for (const [key, st] of stats) {
+        this.refGroupKeyByRef.set(key, st.count === 1 ? "u" : `s:${st.count}:${st.xor}:${st.sum}`);
+      }
+    }
   }
 
   /** Whether profile definitions are loaded (or assumed admitted in mock mode). */
@@ -691,12 +735,13 @@ export class CompiledAdmissions {
     return false;
   }
 
-  /** Lazily caches the subset of `rule.macPieces` not owned by any client entry (reusing per-piece caches). */
-  getUnconfiguredMacs(rule: CompiledProfileAdmission): ReadonlySet<string> {
-    if (rule.unconfiguredMacs) return rule.unconfiguredMacs;
+  /** Lazily caches per-piece subsets of `rule.macPieces` not owned by any client entry without flattening shared pieces. */
+  getUnconfiguredMacPieces(rule: CompiledProfileAdmission): readonly ReadonlySet<string>[] {
+    if (rule.unconfiguredMacPieces) return rule.unconfiguredMacPieces;
     if (rule.macPieces.length === 0) {
       rule.hasUnconfiguredMac = false;
-      return EMPTY_MAC_SET;
+      rule.unconfiguredMacPieces = EMPTY_MAC_PIECES;
+      return EMPTY_MAC_PIECES;
     }
     const pieceUnconf = (piece: ReadonlySet<string>): Set<string> => {
       const cached = this.unconfByMacPiece.get(piece);
@@ -709,16 +754,33 @@ export class CompiledAdmissions {
       this.hasUnconfByMacPiece.set(piece, set.size > 0);
       return set;
     };
-    if (rule.macPieces.length === 1) {
-      const only = rule.macPieces[0];
-      const out = only ? pieceUnconf(only) : new Set<string>();
-      rule.unconfiguredMacs = out;
-      rule.hasUnconfiguredMac = out.size > 0;
-      return out;
+    const nonEmpty: ReadonlySet<string>[] = [];
+    for (const piece of rule.macPieces) {
+      const u = pieceUnconf(piece);
+      if (u.size > 0) nonEmpty.push(u);
+    }
+    const out = nonEmpty.length > 0 ? nonEmpty : EMPTY_MAC_PIECES;
+    rule.unconfiguredMacPieces = out;
+    rule.hasUnconfiguredMac = out.length > 0;
+    return out;
+  }
+
+  /** Lazily caches the subset of `rule.macPieces` not owned by any client entry (reusing per-piece caches). */
+  getUnconfiguredMacs(rule: CompiledProfileAdmission): ReadonlySet<string> {
+    if (rule.unconfiguredMacs) return rule.unconfiguredMacs;
+    const pieces = this.getUnconfiguredMacPieces(rule);
+    if (pieces.length === 0) {
+      rule.hasUnconfiguredMac = false;
+      return EMPTY_MAC_SET;
+    }
+    if (pieces.length === 1) {
+      const only = pieces[0];
+      if (only instanceof Set) rule.unconfiguredMacs = only;
+      return only ?? EMPTY_MAC_SET;
     }
     const out = new Set<string>();
-    for (const piece of rule.macPieces) {
-      for (const m of pieceUnconf(piece)) out.add(m);
+    for (const piece of pieces) {
+      for (const m of piece) out.add(m);
     }
     rule.unconfiguredMacs = out;
     rule.hasUnconfiguredMac = out.size > 0;
@@ -772,8 +834,9 @@ export class CompiledAdmissions {
   }
 
   /**
-   * Lazily indexes range clients for O(1) missing-address fallback checks in `evaluateAt`,
-   * avoiding per-device O(C * R) scans when many devices lack observed addresses.
+   * Lazily indexes unshadowed range clients via the prefix forest for O(1) missing-address fallback
+   * checks in `evaluateAt`, excluding completely shadowed ancestors (e.g. a /8 covered by two /9s)
+   * and avoiding redundant per-client expansion of shared MAC profiles.
    */
   checkMissingAddressRangeFallback(
     mac: string | null,
@@ -784,8 +847,25 @@ export class CompiledAdmissions {
     const idx = this.getMissingAddressRangeIndex();
     const hasDifferent = (profs: readonly string[] | undefined): boolean =>
       profs !== undefined && profs.some((p) => defaultProfileId === null || p !== defaultProfileId);
+
+    // If `mac` hits a MAC-admitting range node that sits beneath an enclosing range, run a cached
+    // per-MAC forest pass so MAC-admitted children accurately shadow their enclosing ancestors.
+    if (mac !== null && idx.hasMacNodeWithAncestors && this.anyMacReachableProfileAdmits(idx, mac)) {
+      const macSummary = this.getMissingAddressRangeIndexForMac(mac);
+      if (hasDifferent(macSummary.ipProfiles)) return { kind: "possible" };
+      for (const u of macSummary.unknowns) {
+        if (defaultProfileId !== null && u.profile === defaultProfileId) continue;
+        if (skipOtherUnknown === undefined || u.index === skipOtherUnknown) {
+          return { kind: "unknown", cause: u.cause, profile: u.profile, index: u.index };
+        }
+      }
+      return null;
+    }
+
     if (hasDifferent(idx.ipProfiles)) return { kind: "possible" };
-    if (mac !== null && hasDifferent(idx.macProfiles.get(mac))) return { kind: "possible" };
+    if (mac !== null && this.anyDifferentMacReachableProfileAdmits(idx, mac, defaultProfileId)) {
+      return { kind: "possible" };
+    }
     if (allowUnconfiguredMac && hasDifferent(idx.unconfMacProfiles)) return { kind: "possible" };
     for (const u of idx.unknowns) {
       if (defaultProfileId !== null && u.profile === defaultProfileId) continue;
@@ -801,74 +881,183 @@ export class CompiledAdmissions {
     return this.getMissingAddressRangeIndex();
   }
 
-  private getMissingAddressRangeIndex(): MissingAddressRangeIndex {
-    if (this.missingAddrIndex) return this.missingAddrIndex;
+  private getMissingAddressMacMap(idx: MissingAddressRangeIndex): Map<string, string[]> {
+    if (this.missingAddrMacMap) return this.missingAddrMacMap;
+    const map = new Map<string, string[]>();
+    const pushDistinct = (arr: string[], pid: string) => {
+      if (arr.length < 2 && !arr.includes(pid)) arr.push(pid);
+    };
+    for (const pid of idx.macReachableProfiles) {
+      const rule = this.getRule(pid);
+      if (!rule || rule.macPieces.length === 0) continue;
+      for (const piece of rule.macPieces) {
+        for (const m of piece) {
+          const list = map.get(m);
+          if (list) pushDistinct(list, pid);
+          else map.set(m, [pid]);
+        }
+      }
+    }
+    this.missingAddrMacMap = map;
+    return map;
+  }
+
+  private anyMacReachableProfileAdmits(idx: MissingAddressRangeIndex, mac: string): boolean {
+    if (idx.macReachableProfiles.length === 0) return false;
+    if (idx.macReachableProfiles.length <= 16) {
+      for (const pid of idx.macReachableProfiles) {
+        const rule = this.getRule(pid);
+        if (rule && ruleHasMac(rule, mac)) return true;
+      }
+      return false;
+    }
+    return this.getMissingAddressMacMap(idx).has(mac);
+  }
+
+  private anyDifferentMacReachableProfileAdmits(
+    idx: MissingAddressRangeIndex,
+    mac: string,
+    defaultProfileId: string | null,
+  ): boolean {
+    if (idx.macReachableProfiles.length === 0) return false;
+    if (idx.macReachableProfiles.length <= 16) {
+      for (const pid of idx.macReachableProfiles) {
+        if (defaultProfileId !== null && pid === defaultProfileId) continue;
+        const rule = this.getRule(pid);
+        if (rule && ruleHasMac(rule, mac)) return true;
+      }
+      return false;
+    }
+    const list = this.getMissingAddressMacMap(idx).get(mac);
+    return list !== undefined && list.some((p) => defaultProfileId === null || p !== defaultProfileId);
+  }
+
+  private runMissingAddressForest(macFilter: string | null): {
+    ipProfiles: string[];
+    unconfMacProfiles: string[];
+    macReachableProfiles: string[];
+    hasMacNodeWithAncestors: boolean;
+    unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[];
+  } {
     const ipProfiles: string[] = [];
     const unconfMacProfiles: string[] = [];
-    const macProfiles = new Map<string, string[]>();
+    const macProfileSet = new Set<string>();
     const unknowns: { index: number; profile: string; cause: "profiles" | "networks" }[] = [];
+    let hasMacNodeWithAncestors = false;
     const pushDistinct = (arr: string[], pid: string) => {
       if (arr.length < 2 && !arr.includes(pid)) arr.push(pid);
     };
 
-    for (const [idx, ownedRanges] of this.compiled.ownedRangesByClient) {
-      const c = this.compiled.clients[idx];
-      if (!c?.profile || ownedRanges.length === 0) continue;
-      const pid = c.profile;
-      if (!this.profilesById) {
-        if (this.assumeWithoutProfiles) pushDistinct(ipProfiles, pid);
-        else unknowns.push({ index: idx, profile: pid, cause: "profiles" });
-        continue;
-      }
-      const rule = this.getRule(pid);
-      if (rule === null || rule.kind === "none") continue;
-      if (rule.kind === "all") {
-        pushDistinct(ipProfiles, pid);
-        continue;
-      }
-      let ipHit = false;
-      if (rule.v4Pieces.length > 0) {
-        const ownedV4: V4Interval[] = [];
-        for (const o of ownedRanges) {
-          if (o.family === 4) ownedV4.push(v4IntervalOf(o));
+    const forest = getPrefixForest(this.compiled);
+    const walk = <T,>(
+      nodes: readonly { range: OwnedRange; interval: T; parent: number; children: number[] }[],
+      nativeOf: (iv: T) => T[],
+      appendDisjoint: (out: T[], src: readonly T[]) => void,
+      split: (rem: readonly T[], sub: readonly T[]) => { intersected: boolean; admitted: T[]; remaining: T[] },
+      splitRule: (rem: readonly T[], rule: CompiledProfileAdmission) => { intersected: boolean; admitted: T[]; remaining: T[] },
+      union: (a: readonly T[], b: readonly T[]) => T[],
+    ) => {
+      if (nodes.length === 0) return;
+      const consumed: T[][] = Array.from({ length: nodes.length }, () => []);
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const u = nodes[i];
+        if (!u) continue;
+        const uNative = nativeOf(u.interval);
+        if (uNative.length === 0) continue;
+        const descConsumed: T[] = [];
+        for (const childId of u.children) {
+          const cc = consumed[childId];
+          if (cc && cc.length > 0) appendDisjoint(descConsumed, cc);
         }
-        if (ownedV4.length > 0 && v4PiecesIntersect(rule.v4Pieces, mergeV4Intervals(ownedV4))) {
-          ipHit = true;
+        const avail = descConsumed.length > 0 ? split(uNative, descConsumed).remaining : uNative;
+        if (avail.length === 0) {
+          consumed[i] = uNative;
+          continue;
         }
-      }
-      if (!ipHit && rule.v6Pieces.length > 0) {
-        const ownedV6: V6Interval[] = [];
-        for (const o of ownedRanges) {
-          if (o.family === 6) {
-            for (const iv of v6NativeIntervalsOf(o)) ownedV6.push(iv);
+        const c = this.compiled.clients[u.range.index];
+        if (!c?.profile) {
+          consumed[i] = descConsumed;
+          continue;
+        }
+        const pid = c.profile;
+        if (!this.profilesById) {
+          if (this.assumeWithoutProfiles) {
+            pushDistinct(ipProfiles, pid);
+            consumed[i] = uNative;
+          } else {
+            unknowns.push({ index: u.range.index, profile: pid, cause: "profiles" });
+            consumed[i] = descConsumed;
+          }
+          continue;
+        }
+        const rule = this.getRule(pid);
+        if (rule === null || rule.kind === "none") {
+          consumed[i] = descConsumed;
+          continue;
+        }
+        if (rule.kind === "all" || (macFilter !== null && ruleHasMac(rule, macFilter))) {
+          pushDistinct(ipProfiles, pid);
+          consumed[i] = uNative;
+          continue;
+        }
+        const sp = splitRule(avail, rule);
+        if (sp.intersected) {
+          pushDistinct(ipProfiles, pid);
+          consumed[i] = sp.remaining.length === 0 ? uNative : union(descConsumed, sp.admitted);
+        } else {
+          consumed[i] = descConsumed;
+          if (rule.hasUnknownNetworks) {
+            unknowns.push({ index: u.range.index, profile: pid, cause: "networks" });
           }
         }
-        if (ownedV6.length > 0 && v6PiecesIntersect(rule.v6Pieces, mergeV6Intervals(ownedV6))) {
-          ipHit = true;
-        }
-      }
-      if (ipHit) {
-        pushDistinct(ipProfiles, pid);
-        continue;
-      }
-      if (this.hasUnconfiguredAdmittedMac(rule)) {
-        pushDistinct(unconfMacProfiles, pid);
-      }
-      if (rule.macPieces.length > 0) {
-        for (const piece of rule.macPieces) {
-          for (const m of piece) {
-            const list = macProfiles.get(m);
-            if (list) pushDistinct(list, pid);
-            else macProfiles.set(m, [pid]);
+        if (macFilter === null && sp.remaining.length > 0 && rule.macPieces.length > 0) {
+          macProfileSet.add(pid);
+          if (u.parent >= 0) hasMacNodeWithAncestors = true;
+          if (this.hasUnconfiguredAdmittedMac(rule)) {
+            pushDistinct(unconfMacProfiles, pid);
           }
         }
       }
-      if (rule.hasUnknownNetworks) {
-        unknowns.push({ index: idx, profile: pid, cause: "networks" });
-      }
-    }
+    };
 
-    this.missingAddrIndex = { ipProfiles, unconfMacProfiles, macProfiles, unknowns };
+    walk(
+      forest.v4Nodes,
+      (iv) => [iv],
+      appendDisjointV4Intervals,
+      v4SplitIntervals,
+      (rem, rule) => v4SplitPieces(rem, rule.v4Pieces),
+      v4UnionSorted,
+    );
+    walk(
+      forest.v6Nodes,
+      (iv) => excludeMappedV6([iv]),
+      appendDisjointV6Intervals,
+      v6SplitIntervals,
+      (rem, rule) => v6SplitPieces(rem, rule.v6Pieces),
+      v6UnionSorted,
+    );
+
+    return {
+      ipProfiles,
+      unconfMacProfiles,
+      macReachableProfiles: [...macProfileSet],
+      hasMacNodeWithAncestors,
+      unknowns,
+    };
+  }
+
+  private getMissingAddressRangeIndexForMac(mac: string): MissingAddressMacSummary {
+    const cached = this.missingAddrByMac.get(mac);
+    if (cached) return cached;
+    const res = this.runMissingAddressForest(mac);
+    const summary: MissingAddressMacSummary = { ipProfiles: res.ipProfiles, unknowns: res.unknowns };
+    this.missingAddrByMac.set(mac, summary);
+    return summary;
+  }
+
+  private getMissingAddressRangeIndex(): MissingAddressRangeIndex {
+    if (this.missingAddrIndex) return this.missingAddrIndex;
+    this.missingAddrIndex = this.runMissingAddressForest(null);
     return this.missingAddrIndex;
   }
 
@@ -1042,9 +1231,21 @@ export class CompiledAdmissions {
       if (piece.macs.size > 0) macSources.push({ key, macs: piece.macs });
     }
 
-    // Keep large shared source pieces by reference (never materializing N * |large| merged arrays
-    // when profiles share a large common source plus small per-profile extras), while coalescing
-    // multiple small pieces once per unique small-source subset.
+    const groupByCooccurrence = <T extends { key: string }>(items: readonly T[]): T[][] => {
+      if (items.length <= 1) return items.length === 1 && items[0] ? [[items[0]]] : [];
+      const byGroup = new Map<string, T[]>();
+      for (const item of items) {
+        const gKey = this.refGroupKeyByRef.get(item.key) ?? "u";
+        const list = byGroup.get(gKey);
+        if (list) list.push(item);
+        else byGroup.set(gKey, [item]);
+      }
+      return [...byGroup.values()];
+    };
+
+    // Keep large shared source pieces by reference and coalesce small pieces ONLY within the same
+    // cross-profile co-occurrence group (so 64 shared small banks + 1 per-profile extra share one
+    // merged bank across all profiles instead of duplicating 64 banks per profile).
     let v4Pieces: readonly (readonly V4Interval[])[];
     let v4Key = "";
     let admitsAllV4 = false;
@@ -1078,21 +1279,23 @@ export class CompiledAdmissions {
         v4Pieces = ALL_V4_PIECES;
         admitsAllV4 = true;
       } else {
-        if (small.length === 1) {
-          const only = small[0];
-          if (only) large.push(only.ivs);
-        } else if (small.length > 1) {
-          const smallKey = small.map((s) => s.key).join("\0");
-          let mergedSmall = this.smallV4ByRefKey.get(smallKey);
-          if (!mergedSmall) {
-            const combined: V4Interval[] = [];
-            for (const s of small) {
-              for (const iv of s.ivs) combined.push(iv);
+        for (const group of groupByCooccurrence(small)) {
+          if (group.length === 1) {
+            const only = group[0];
+            if (only) large.push(only.ivs);
+          } else if (group.length > 1) {
+            const smallKey = group.map((s) => s.key).join("\0");
+            let mergedSmall = this.smallV4ByRefKey.get(smallKey);
+            if (!mergedSmall) {
+              const combined: V4Interval[] = [];
+              for (const s of group) {
+                for (const iv of s.ivs) combined.push(iv);
+              }
+              mergedSmall = mergeV4Intervals(combined);
+              this.smallV4ByRefKey.set(smallKey, mergedSmall);
             }
-            mergedSmall = mergeV4Intervals(combined);
-            this.smallV4ByRefKey.set(smallKey, mergedSmall);
+            large.push(mergedSmall);
           }
-          large.push(mergedSmall);
         }
         v4Pieces = large;
         admitsAllV4 =
@@ -1139,21 +1342,23 @@ export class CompiledAdmissions {
         v6Pieces = NATIVE_V6_PIECES;
         admitsAllV6 = true;
       } else {
-        if (small.length === 1) {
-          const only = small[0];
-          if (only) large.push(only.ivs);
-        } else if (small.length > 1) {
-          const smallKey = small.map((s) => s.key).join("\0");
-          let mergedSmall = this.smallV6ByRefKey.get(smallKey);
-          if (!mergedSmall) {
-            const combined: V6Interval[] = [];
-            for (const s of small) {
-              for (const iv of s.ivs) combined.push(iv);
+        for (const group of groupByCooccurrence(small)) {
+          if (group.length === 1) {
+            const only = group[0];
+            if (only) large.push(only.ivs);
+          } else if (group.length > 1) {
+            const smallKey = group.map((s) => s.key).join("\0");
+            let mergedSmall = this.smallV6ByRefKey.get(smallKey);
+            if (!mergedSmall) {
+              const combined: V6Interval[] = [];
+              for (const s of group) {
+                for (const iv of s.ivs) combined.push(iv);
+              }
+              mergedSmall = excludeMappedV6(mergeV6Intervals(combined));
+              this.smallV6ByRefKey.set(smallKey, mergedSmall);
             }
-            mergedSmall = excludeMappedV6(mergeV6Intervals(combined));
-            this.smallV6ByRefKey.set(smallKey, mergedSmall);
+            large.push(mergedSmall);
           }
-          large.push(mergedSmall);
         }
         v6Pieces = large;
         admitsAllV6 =
@@ -1188,25 +1393,27 @@ export class CompiledAdmissions {
           smallMacs.push(s);
         }
       }
-      if (smallMacs.length === 1) {
-        const only = smallMacs[0];
-        if (only) {
-          largeMacs.push(only.macs);
-          macUpperBound += only.macs.size;
-        }
-      } else if (smallMacs.length > 1) {
-        const smallKey = smallMacs.map((s) => s.key).join("\0");
-        let mergedSmall = this.smallMacsByRefKey.get(smallKey);
-        if (!mergedSmall) {
-          const combined = new Set<string>();
-          for (const s of smallMacs) {
-            for (const m of s.macs) combined.add(m);
+      for (const group of groupByCooccurrence(smallMacs)) {
+        if (group.length === 1) {
+          const only = group[0];
+          if (only) {
+            largeMacs.push(only.macs);
+            macUpperBound += only.macs.size;
           }
-          mergedSmall = combined;
-          this.smallMacsByRefKey.set(smallKey, mergedSmall);
+        } else if (group.length > 1) {
+          const smallKey = group.map((s) => s.key).join("\0");
+          let mergedSmall = this.smallMacsByRefKey.get(smallKey);
+          if (!mergedSmall) {
+            const combined = new Set<string>();
+            for (const s of group) {
+              for (const m of s.macs) combined.add(m);
+            }
+            mergedSmall = combined;
+            this.smallMacsByRefKey.set(smallKey, mergedSmall);
+          }
+          largeMacs.push(mergedSmall);
+          macUpperBound += mergedSmall.size;
         }
-        largeMacs.push(mergedSmall);
-        macUpperBound += mergedSmall.size;
       }
       macPieces = largeMacs;
     }

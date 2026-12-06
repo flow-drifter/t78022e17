@@ -1453,4 +1453,255 @@ describe("client draft impact preview (edge selection rules)", () => {
     const totalRetainedMacPieceEntries = [...uniqueMacPieceSets].reduce((n, s) => n + s.size, 0);
     expect(totalRetainedMacPieceEntries).toBe(4096 + 128);
   });
+
+  it("excludes completely shadowed enclosing ranges from missing-address fallback, including per-MAC and dual-stack coverage", () => {
+    const macA = "02:00:00:00:00:20";
+    const ctx = {
+      profiles: [
+        { id: "guest" },
+        { id: "office" },
+        { id: "deny", admitted_sources: [] },
+      ] as ProfileDef[],
+      networks: [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }] as NetworkDef[],
+    };
+    const clients: ClientDef[] = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "guest", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "guest", position: 1 }),
+      client("site", { source_ips: ["10.0.0.0/8"], profile: "office", position: 2 }),
+    ];
+    const compiled = compileClients(clients);
+    const adm = new CompiledAdmissions(compiled, ctx);
+    // Every concrete IPv4/IPv6 address resolves to `guest` because left+right shadow 100% of site's /8.
+    expect(evaluateAt(compiled, adm, null, null, "guest")).toMatchObject({ source: "default", profileId: "guest" });
+    expect(evaluateAt(compiled, adm, macA, null, "guest")).toMatchObject({ source: "default", profileId: "guest" });
+
+    // Addressless MAC draft inherits guaranteed `guest` and excludes unreachable `site` from fallthrough suppliers.
+    const draft = client("new-mac", { macs: [macA], profile: null });
+    const draftRes = evaluateClientDraft(draft, undefined, clients, [device(macA, { mac: macA, addresses: [] })], "guest", ctx);
+    expect(draftRes.named[0]?.addresses[0]?.outcome).toMatchObject({ source: "default", profileId: "guest" });
+    expect(draftRes.possibleRangeFallthrough.clients).toEqual(["left", "right"]);
+
+    // Dual-stack: IPv6 /32 shadowed by two /33s also preserves guaranteed `guest`.
+    const dualClients: ClientDef[] = [
+      ...clients,
+      client("v6-left", { source_ips: ["2001:db8::/33"], profile: "guest", position: 3 }),
+      client("v6-right", { source_ips: ["2001:db8:8000::/33"], profile: "guest", position: 4 }),
+      client("v6-site", { source_ips: ["2001:db8::/32"], profile: "office", position: 5 }),
+    ];
+    const dualCompiled = compileClients(dualClients);
+    const dualAdm = new CompiledAdmissions(dualCompiled, ctx);
+    expect(evaluateAt(dualCompiled, dualAdm, null, null, "guest")).toMatchObject({ source: "default", profileId: "guest" });
+
+    // Per-MAC shadowing: `left` admits MAC `macA` (not IP) with `office-a`, `right` admits 10.128.0.0/9 with `office-a`,
+    // and default is `office-a` (admitting `macA` + `10.128.0.0/9`): for `macA`, `site` (/8 -> guest) is 100% shadowed.
+    const macShadowNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "office-src", name: "OfficeSrc", entries: [macA, "10.128.0.0/9"], system: false },
+    ];
+    const macShadowProfs: ProfileDef[] = [
+      { id: "office-a", admitted_sources: [{ network: "office-src" }] },
+      { id: "guest", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const macShadowClients: ClientDef[] = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "office-a", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "office-a", position: 1 }),
+      client("site", { source_ips: ["10.0.0.0/8"], profile: "guest", position: 2 }),
+    ];
+    const macShadowCompiled = compileClients(macShadowClients);
+    const macShadowAdm = new CompiledAdmissions(macShadowCompiled, { profiles: macShadowProfs, networks: macShadowNets });
+    expect(evaluateAt(macShadowCompiled, macShadowAdm, macA, null, "office-a")).toMatchObject({ source: "default", profileId: "office-a" });
+    // Without `macA`, `left` denies 10.0.0.1 -> `site` (`guest`) IS reachable -> unknown("address").
+    expect(evaluateAt(macShadowCompiled, macShadowAdm, null, null, "office-a")).toMatchObject({ source: "unknown", unknownCause: "address" });
+
+    // Unknown-network variant: when `left`'s profile depends on unread networks, `site` (/8 -> office) stays potentially reachable.
+    const unreadProfs: ProfileDef[] = [
+      { id: "guest", admitted_sources: [{ network: "everyone" }] },
+      { id: "guest-custom", admitted_sources: [{ network: "missing-net" }] },
+      { id: "office", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const unreadClients: ClientDef[] = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "guest-custom", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "guest", position: 1 }),
+      client("site", { source_ips: ["10.0.0.0/8"], profile: "office", position: 2 }),
+    ];
+    const unreadCompiled = compileClients(unreadClients);
+    const unreadAdm = new CompiledAdmissions(unreadCompiled, { profiles: unreadProfs, networks: undefined });
+    expect(evaluateAt(unreadCompiled, unreadAdm, null, null, "guest")).toMatchObject({ source: "unknown", unknownCause: "address" });
+  });
+
+  it("handles deep 110-level IPv6 prefix chains, distinct-leaf suffixes, missing-address fleets, and shared small/unconfigured banks in bounded time and memory", () => {
+    const makeMac = (i: number) =>
+      `02:00:01:00:${((i >>> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}`;
+
+    // 1) 110-level IPv6 prefix chain with 4096 clients/MACs and 1000 retained /128 devices (empty leaf profile).
+    const depth = 110;
+    const count = 1000;
+    const bank = Array.from({ length: 4096 }, (_, i) => makeMac(i));
+    const nets: NetworkDef[] = Array.from({ length: depth }, (_, k) => ({
+      id: `n${k}`,
+      name: `n${k}`,
+      entries: bank.filter((_, i) => i % depth === k),
+      system: false,
+    }));
+    const chainProfs: ProfileDef[] = [
+      { id: "none", admitted_sources: [] },
+      { id: "base" },
+      ...nets.map((n, k) => ({ id: `p${k}`, admitted_sources: [{ network: n.id }] })),
+    ];
+    const saved = client("draft", { source_ips: ["192.0.2.245/32"], profile: null, macs: [] });
+    const draft = { ...saved, macs: bank };
+    const layers = Array.from({ length: depth }, (_, k) =>
+      client(`l${k}`, { source_ips: [`2001:db8::/${118 - k}`], profile: `p${k}` }),
+    );
+    const leaves = Array.from({ length: count }, (_, i) =>
+      client(`leaf${i}`, { source_ips: [`2001:db8::${i.toString(16)}/128`], profile: "none" }),
+    );
+    const padding = Array.from({ length: 4096 - layers.length - leaves.length - 1 }, (_, i) =>
+      client(`unused${i}`, { source_ips: [`172.20.${i >>> 8}.${i & 255}`], profile: null }),
+    );
+    const chainClients = [...layers, ...leaves, ...padding, saved];
+    const chainDevices = leaves.map((c) => device(c.name ?? "", { mac: null, addresses: [c.source_ips?.[0]?.split("/")[0] ?? ""], client: c.name ?? "" }));
+    const tChain = performance.now();
+    const chainOut = evaluateClientDraft(draft, saved, chainClients, chainDevices, "base", { profiles: chainProfs, networks: nets });
+    expect(performance.now() - tChain).toBeLessThan(1000);
+    expect(chainOut.unknown).toHaveLength(count);
+
+    // 2) Distinct non-empty leaf profiles sitting above the same 110-level shared IPv6 suffix.
+    const distinctLeafCount = 200;
+    const leafNets: NetworkDef[] = Array.from({ length: distinctLeafCount }, (_, i) => ({
+      id: `ln${i}`,
+      name: `ln${i}`,
+      entries: [bank[i] ?? makeMac(i)],
+      system: false,
+    }));
+    const distinctProfs: ProfileDef[] = [
+      ...chainProfs,
+      ...leafNets.map((n, i) => ({ id: `lp${i}`, admitted_sources: [{ network: n.id }] })),
+    ];
+    const distinctLeaves = Array.from({ length: distinctLeafCount }, (_, i) =>
+      client(`dleaf${i}`, { source_ips: [`2001:db8::${i.toString(16)}/128`], profile: `lp${i}` }),
+    );
+    const distinctDevices = distinctLeaves.map((c) =>
+      device(c.name ?? "", { mac: null, addresses: [c.source_ips?.[0]?.split("/")[0] ?? ""], client: c.name ?? "" }),
+    );
+    const tDistinct = performance.now();
+    const distinctOut = evaluateClientDraft(
+      draft,
+      saved,
+      [...layers, ...distinctLeaves, saved],
+      distinctDevices,
+      "base",
+      { profiles: distinctProfs, networks: [...nets, ...leafNets] },
+    );
+    expect(performance.now() - tDistinct).toBeLessThan(1000);
+    expect(distinctOut.unknown).toHaveLength(distinctLeafCount);
+
+    // 3) Missing-address fleet: 4094 /32 clients sharing one 4096-MAC profile + 1000 addressless devices.
+    const members = client("owner", { macs: bank, profile: null });
+    const homes = Array.from({ length: 4094 }, (_, i) =>
+      client(`r${i}`, { source_ips: [`10.${i >>> 8}.${i & 255}.1/32`], profile: "shared" }),
+    );
+    const editSaved = client("edit", { source_ips: ["192.0.2.12"], profile: "base" });
+    const editNext = { ...editSaved, source_ips: ["192.0.2.13"] };
+    const missingDevices = Array.from({ length: 1000 }, (_, i) => device(`r${i}`, { mac: null, addresses: [], client: `r${i}` }));
+    const tMissing = performance.now();
+    const missingOut = evaluateClientDraft(editNext, editSaved, [members, ...homes, editSaved], missingDevices, "base", {
+      profiles: [{ id: "shared", admitted_sources: [{ client: "owner" }] }, { id: "base" }],
+      networks: [],
+    });
+    expect(performance.now() - tMissing).toBeLessThan(1000);
+    expect(missingOut.unknown).toHaveLength(0);
+
+    // 4) Real-caller sharing: 64 small shared banks (32 IPs + 32 MACs each) + 128 per-profile extras
+    //    coalesce the 64 shared banks once so retained slots equal 2048 + 128 = 2176 (not 262,272).
+    const commonBanks = Array.from({ length: 64 }, (_, k) =>
+      client(`bank${k}`, {
+        source_ips: Array.from({ length: 32 }, (_, j) => `172.16.${k}.${j * 2}`),
+        macs: Array.from({ length: 32 }, (_, j) => makeMac(k * 32 + j)),
+        profile: null,
+      }),
+    );
+    const extras = Array.from({ length: 128 }, (_, k) =>
+      client(`extra${k}`, { source_ips: [`192.0.2.${k}`], macs: [makeMac(2048 + k)], profile: null }),
+    );
+    const sharedProfs: ProfileDef[] = extras.map((c, i) => ({
+      id: `sp${i}`,
+      admitted_sources: [...commonBanks, c].map((x) => ({ client: x.name ?? "" })),
+    }));
+    const sharedRanges = sharedProfs.map((pr, i) =>
+      client(`lan${i}`, { source_ips: [`10.0.${i}.0/24`], profile: pr.id }),
+    );
+    const retainedIpPieces = new Set<readonly unknown[]>();
+    const retainedMacPieces = new Set<ReadonlySet<string>>();
+    const origGetRuleInfo = CompiledAdmissions.prototype.getRuleInfo;
+    CompiledAdmissions.prototype.getRuleInfo = function (pid: string) {
+      const r = origGetRuleInfo.call(this, pid);
+      if (r) {
+        for (const piece of r.v4Pieces) retainedIpPieces.add(piece);
+        for (const piece of r.macPieces) retainedMacPieces.add(piece);
+      }
+      return r;
+    };
+    try {
+      evaluateClientDraft(client("own", { macs: [makeMac(8000)], profile: null }), undefined, [...commonBanks, ...extras, ...sharedRanges], [], null, {
+        profiles: sharedProfs,
+        networks: [],
+      });
+    } finally {
+      CompiledAdmissions.prototype.getRuleInfo = origGetRuleInfo;
+    }
+    expect([...retainedIpPieces].reduce((sum, s) => sum + s.length, 0)).toBe(2048 + 128);
+    expect([...retainedMacPieces].reduce((sum, s) => sum + s.size, 0)).toBe(2048 + 128);
+
+    // 5) Multi-piece unconfigured-MAC fallthrough shares the common network's unconfigured subset
+    //    across all 129 profiles (257 retained entries, zero flattened getUnconfiguredMacs calls).
+    const sharedUnconfNet: NetworkDef = {
+      id: "net-common",
+      name: "net-common",
+      entries: Array.from({ length: 128 }, (_, j) => makeMac(j)),
+      system: false,
+    };
+    const extraUnconfNets: NetworkDef[] = [
+      ...Array.from({ length: 128 }, (_, i) => ({ id: `different${i}`, name: `different${i}`, entries: [makeMac(256 + i)], system: false })),
+      { id: "root-extra", name: "root-extra", entries: [makeMac(900)], system: false },
+    ];
+    const mixedProfs: ProfileDef[] = extraUnconfNets.map((z) => ({
+      id: z.id,
+      admitted_sources: [{ network: "net-common" }, { network: z.id }],
+    }));
+    const unconfClients: ClientDef[] = [
+      client("root", { source_ips: ["10.0.0.0/8"], profile: "root-extra" }),
+      ...extraUnconfNets.slice(0, -1).map((z, i) => client(`site${i}`, { source_ips: [`10.${i}.0.0/16`], profile: z.id })),
+    ];
+    const flattenedCalls = new Set<ReadonlySet<string>>();
+    const pieceSets = new Set<ReadonlySet<string>>();
+    const origGetUnconf = CompiledAdmissions.prototype.getUnconfiguredMacs;
+    const origGetUnconfPieces = CompiledAdmissions.prototype.getUnconfiguredMacPieces;
+    CompiledAdmissions.prototype.getUnconfiguredMacs = function (r) {
+      const s = origGetUnconf.call(this, r);
+      flattenedCalls.add(s);
+      return s;
+    };
+    CompiledAdmissions.prototype.getUnconfiguredMacPieces = function (r) {
+      const pieces = origGetUnconfPieces.call(this, r);
+      for (const piece of pieces) pieceSets.add(piece);
+      return pieces;
+    };
+    try {
+      const res = evaluateClientDraft(
+        client("range-draft", { source_ips: Array.from({ length: 128 }, (_, i) => `10.${i}.2.3/32`), profile: null }),
+        undefined,
+        unconfClients,
+        [],
+        null,
+        { profiles: mixedProfs, networks: [sharedUnconfNet, ...extraUnconfNets] },
+      );
+      expect(res.possibleRangeFallthrough.clients).toHaveLength(129);
+    } finally {
+      CompiledAdmissions.prototype.getUnconfiguredMacs = origGetUnconf;
+      CompiledAdmissions.prototype.getUnconfiguredMacPieces = origGetUnconfPieces;
+    }
+    expect(flattenedCalls.size).toBe(0);
+    expect([...pieceSets].reduce((sum, s) => sum + s.size, 0)).toBe(128 + 129);
+  });
 });

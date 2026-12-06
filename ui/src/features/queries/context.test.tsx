@@ -394,11 +394,108 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       dependsOnMac: { profile: "vip", entry: "lan", macClient: "other", reason: "hidden_mac" },
     });
     // Same-profile case (`other` assigns `default`, matching fallback while `lan` sets `vip` admitting `other`'s MAC):
-    // both paths confirm `default` and `lan`'s denial remains marked conditional on MAC.
+    // both paths confirm `default`, `alternateMacAttribution` names `other`, and `lan`'s denial remains conditional on MAC.
     expect(chooseProfile({ device: "old-lan", address: "10.0.0.1" }, ownedElsewhere, vipProfiles, "default", vipNets)).toMatchObject({
       profileId: "default",
       through: { kind: "default" },
+      alternateMacAttribution: { entry: "other", macClient: "other" },
       passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip", conditionalOnMac: true }],
+    });
+  });
+
+  it("handles historical range-to-MAC edits, same-profile MAC attribution, and bypassed passed-over entries accurately", () => {
+    const macA = "02:00:01:00:00:00";
+    const nets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "bank", name: "Bank", entries: [macA], system: false },
+    ];
+    const profs: ProfileDef[] = [
+      { id: "P" },
+      { id: "Q" },
+      { id: "guest" },
+      { id: "office" },
+      { id: "allow-a", admitted_sources: [{ network: "bank" }] },
+      { id: "reject", admitted_sources: [] },
+    ];
+
+    // 1) Historical range `room` (10.1.2.0/24 -> P) later edited to MAC `[macA] -> Q` while `local` owns 10.1.2.0/24 -> P:
+    //    preserve MAC-entry attribution AND surface `possibleRangeFallback` from replaying the MAC-less source.
+    const movedToMac = [
+      client("room", [macA], [], "Q"),
+      client("local", [], ["10.1.2.0/24"], "P"),
+    ];
+    expect(chooseProfile({ device: "room", address: "10.1.2.3" }, movedToMac, profs, null, nets)).toMatchObject({
+      profileId: "Q",
+      through: { kind: "mac_entry", entry: "room" },
+      passedOver: [],
+      possibleRangeFallback: {
+        profile: "P",
+        through: { kind: "range_entry", entry: "local", range: "10.1.2.0/24" },
+        passedOver: [],
+      },
+    });
+    // When the record explicitly logged the MAC itself, no range-only fallback caveat is needed.
+    expect(chooseProfile({ device: macA, address: "10.1.2.3" }, movedToMac, profs, null, nets).possibleRangeFallback).toBeUndefined();
+
+    // 2) Same profile through two suppliers (`default` vs configured MAC `owner`): keep `possibleMacOverride` undefined
+    //    while exposing `alternateMacAttribution` for both current (`lan`) and removed (`old-lan`) historical names.
+    const sameProfileTwoSuppliers = [
+      client("lan", [], ["10.1.2.0/24"], "allow-a"),
+      client("owner", [macA], [], "guest"),
+    ];
+    for (const who of ["lan", "old-lan"]) {
+      const res = chooseProfile({ device: who, address: "10.1.2.3" }, sameProfileTwoSuppliers, profs, "guest", nets);
+      expect(res).toMatchObject({
+        profileId: "guest",
+        through: { kind: "default" },
+        alternateMacAttribution: { entry: "owner", macClient: "owner" },
+        passedOver: [{ entry: "lan", why: "not_admitted", profile: "allow-a", conditionalOnMac: true, conditionalReason: "mac_admits" }],
+      });
+      expect(res.possibleMacOverride).toBeUndefined();
+    }
+
+    // 3) Bypassed broader range (`broad` /8 -> reject sits strictly after `lan` /24 -> allow-a [macA]):
+    //    on `old-lan` (`hidden_mac`), `broad` is never reached on the MAC path so it must NOT stay in `passedOver`;
+    //    on `lan` (still current), `broad` is marked conditional (`bypassed_by_mac`).
+    const bypassedList = [
+      client("lan", [], ["10.1.2.0/24"], "allow-a"),
+      client("broad", [], ["10.0.0.0/8"], "reject"),
+      client("mac-owner", [macA], [], null),
+    ];
+    expect(chooseProfile({ device: "old-lan", address: "10.1.2.3" }, bypassedList, profs, "office", nets)).toMatchObject({
+      profileId: null,
+      through: { kind: "none" },
+      passedOver: [],
+      pathPassedOver: {
+        mac: [{ entry: "mac-owner", why: "no_profile" }],
+        range: [
+          { entry: "lan", why: "not_admitted", profile: "allow-a", conditionalOnMac: true, conditionalReason: "mac_admits" },
+          { entry: "broad", why: "not_admitted", profile: "reject", conditionalOnMac: true, conditionalReason: "bypassed_by_mac" },
+        ],
+      },
+      dependsOnMac: { profile: "allow-a", entry: "lan", macClient: "mac-owner", reason: "hidden_mac" },
+    });
+    expect(chooseProfile({ device: "lan", address: "10.1.2.3" }, bypassedList, profs, "office", nets)).toMatchObject({
+      profileId: "office",
+      through: { kind: "default" },
+      possibleMacOverride: { profile: "allow-a", entry: "lan", macClient: "mac-owner" },
+      passedOver: [
+        { entry: "lan", why: "not_admitted", profile: "allow-a", conditionalOnMac: true, conditionalReason: "mac_admits" },
+        { entry: "broad", why: "not_admitted", profile: "reject", conditionalOnMac: true, conditionalReason: "bypassed_by_mac" },
+      ],
+    });
+    // An even narrower range strictly BEFORE `lan` IS traversed on both paths and remains unconditional in `passedOver`.
+    const withNarrowest = [client("narrowest", [], ["10.1.2.3/32"], "reject"), ...bypassedList];
+    expect(chooseProfile({ device: "old-lan", address: "10.1.2.3" }, withNarrowest, profs, "office", nets)).toMatchObject({
+      profileId: null,
+      passedOver: [{ entry: "narrowest", why: "not_admitted", profile: "reject" }],
+      pathPassedOver: {
+        mac: [
+          { entry: "mac-owner", why: "no_profile" },
+          { entry: "narrowest", why: "not_admitted", profile: "reject" },
+        ],
+      },
+      dependsOnMac: { profile: "allow-a", entry: "lan", macClient: "mac-owner", reason: "hidden_mac" },
     });
   });
 
@@ -788,7 +885,88 @@ describe("the record's page", () => {
     const passedSame = within(whySame).getByRole("list", { name: "Client entries passed over" });
     expect(passedSame).toHaveTextContent(`${record.device} names this source and sets the profile vip, which does not admit this address without a matching MAC.`);
     expect(passedSame.textContent).not.toContain("which does not admit it.");
+    expect(nowSame).toHaveTextContent("or through client entry mac-owner if the device's MAC, not held by the record, is listed there");
     vSame.unmount();
+  });
+
+  it("explains historical range-to-MAC fallback and suppresses or qualifies bypassed passed-over entries on record routes", async () => {
+    const ownerMac = "02:aa:bb:cc:dd:22";
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    const cidr8 = `${record.source_addr.split(".")[0]}.0.0.0/8`;
+    const allowA = { ...stock, id: "allow-a", name: "AllowA", admitted_sources: [{ network: "bank" }] };
+    const rejectProf = { ...stock, id: "reject", name: "Reject", admitted_sources: [] };
+    const otherProf = { ...stock, id: "other-prof", name: "Other", admitted_sources: [{ network: "everyone" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "bank", name: "Bank", entries: [ownerMac], system: false },
+    ];
+
+    // 1) Client name edited from range to MAC (`other-prof`) while `local` covers the address with `record.profile`:
+    //    show range fallback and do not falsely claim the profile differs from what was applied then.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, { ...stock, id: record.profile, name: "Applied" }, otherProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [ownerMac], source_ips: [], tags: [], profile: "other-prof" },
+          { name: "local", position: 1, macs: [], source_ips: [cidr24], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vMoved = renderApp(`/queries/${recordId(2)}`);
+    const whyMoved = await panel("Why this profile");
+    const nowMoved = (await within(whyMoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowMoved).toHaveTextContent(`other-prof, through the client entry ${record.device} (it lists the device's MAC)`);
+    expect(nowMoved).toHaveTextContent(
+      `or, if the record was historically named by a source range without that MAC, profile ${record.profile} through client entry local (its source range ${cidr24} holds the address)`,
+    );
+    expect(whyMoved).not.toHaveTextContent("This differs from the profile applied then.");
+    vMoved.unmount();
+
+    // 2) Removed name with bypassed `broad` (/8 -> reject) after `lan` (/24 -> allow-a) and names-only `mac-owner`:
+    //    `broad` is bypassed on the MAC path so it must not appear as unconditionally passed over.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, allowA, rejectProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: "lan", position: 0, macs: [], source_ips: [cidr24], tags: [], profile: "allow-a" },
+          { name: "broad", position: 1, macs: [], source_ips: [cidr8], tags: [], profile: "reject" },
+          { name: "mac-owner", position: 2, macs: [ownerMac], source_ips: [], tags: [], profile: null },
+        ]),
+      },
+    ]);
+    const vBypassRemoved = renderApp(`/queries/${recordId(2)}`);
+    const whyBypassRemoved = await panel("Why this profile");
+    const nowBypassRemoved = (await within(whyBypassRemoved).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowBypassRemoved).toHaveTextContent("match another client entry such as mac-owner, giving profile allow-a through lan.");
+    expect(within(whyBypassRemoved).queryByRole("list", { name: "Client entries passed over" })).toBeNull();
+    vBypassRemoved.unmount();
+
+    // 3) Still-current range name with bypassed `broad` (/8 -> reject) after it: qualify `broad` as only reached without a MAC match.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, allowA, rejectProf]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [], source_ips: [cidr24], tags: [], profile: "allow-a" },
+          { name: "broad", position: 1, macs: [], source_ips: [cidr8], tags: [], profile: "reject" },
+          { name: "mac-owner", position: 2, macs: [ownerMac], source_ips: [], tags: [], profile: null },
+        ]),
+      },
+    ]);
+    const vBypassCurrent = renderApp(`/queries/${recordId(2)}`);
+    const whyBypassCurrent = await panel("Why this profile");
+    const passedBypass = await within(whyBypassCurrent).findByRole("list", { name: "Client entries passed over" }, T);
+    expect(passedBypass).toHaveTextContent("broad names this source and sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).");
+    expect(passedBypass.textContent).not.toContain("which does not admit it.");
+    vBypassCurrent.unmount();
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {
