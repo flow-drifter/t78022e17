@@ -74,18 +74,18 @@ function passedWords(x: PassedOver): React.ReactNode {
     );
   }
   if (x.why === "no_profile") {
-    return x.conditionalOnMac ? "sets no profile (only reached if no earlier entry matches by MAC)." : "sets no profile.";
+    return x.conditionalOnMac ? "sets no profile (reached unless an earlier MAC match supplies the profile)." : "sets no profile.";
   }
   return (
     <>
       sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which{" "}
       {x.why === "profile_missing"
         ? x.conditionalOnMac
-          ? "does not exist (only reached if no earlier entry matches by MAC)."
+          ? "does not exist (reached unless an earlier MAC match supplies the profile)."
           : "does not exist."
         : x.conditionalOnMac
           ? x.conditionalReason === "bypassed_by_mac"
-            ? "does not admit this address (only reached if no earlier entry matches by MAC)."
+            ? "does not admit this address (reached unless an earlier MAC match supplies the profile)."
             : "does not admit this address without a matching MAC."
           : "does not admit it."}
     </>

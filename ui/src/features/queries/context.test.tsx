@@ -1248,7 +1248,7 @@ describe("the record's page", () => {
     const vBypassCurrent = renderApp(`/queries/${recordId(2)}`);
     const whyBypassCurrent = await panel("Why this profile");
     const passedBypass = await within(whyBypassCurrent).findByRole("list", { name: "Client entries passed over" }, T);
-    expect(passedBypass).toHaveTextContent("broad sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).");
+    expect(passedBypass).toHaveTextContent("broad sets the profile reject, which does not admit this address (reached unless an earlier MAC match supplies the profile).");
     expect(passedBypass.textContent).not.toContain("which does not admit it.");
     vBypassCurrent.unmount();
 
@@ -1278,7 +1278,7 @@ describe("the record's page", () => {
       const passedBafc = await within(whyBafc).findByRole("list", { name: "Client entries passed over" }, T);
       if (withOwner) {
         expect(passedBafc).toHaveTextContent(
-          `${record.device} sets the profile reject, which does not admit this address (only reached if no earlier entry matches by MAC).`,
+          `${record.device} sets the profile reject, which does not admit this address (reached unless an earlier MAC match supplies the profile).`,
         );
         expect(passedBafc.textContent).not.toContain("which does not admit it.");
       } else {
