@@ -300,6 +300,8 @@ impl Feeds {
         }
         let opts = HttpOptions {
             proxy: route.proxy.clone(),
+            // What its requests tell core about the proxy's reach (#66).
+            proxy_id: route.snapshot.definition.as_ref().map(|d| d.id.clone()),
             resolver: route.resolver.clone(),
             trust_store: route.trust_store.pem.clone(),
             mozilla_roots: route.trust_store.mozilla_roots,

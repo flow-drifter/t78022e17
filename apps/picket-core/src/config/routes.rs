@@ -1,27 +1,31 @@
 //! Core's named proxies as its own clients reach them (#66; decision record 0210): core's
 //! resolver and a lookup provider's `dns_group` (hickory, through [`ProxyDial`]), the `dns`
-//! lookup providers, the cross-check and the DNSSEC audit (`lookups::clients::CoreDns`), and a
-//! lookup provider's HTTP requests (`lookups::clients::CoreHttp`).
+//! lookup providers, the cross-check and the DNSSEC audit (`lookups::clients::CoreDns`), a
+//! lookup provider's HTTP requests (`lookups::clients::CoreHttp`), and the feed providers' and
+//! SQS triggers' HTTP clients (reach only: their routes are read per check, decision record
+//! 0210).
 //!
-//! - **Read when used.** A connection reads the proxy's definition from the published references
-//!   ([`super::shared::Refs::proxies`]) and its credentials from their sources when it opens, so
-//!   an edit or a rotation reaches the next connection. A definition's identity
-//!   ([`super::shared::proxy_identity`]) is part of what clients built for it compare, so an
-//!   edit replaces them; an HTTP route's identity covers its credentials too (a rotation
-//!   rebuilds the provider's client before its next request).
+//! - **Read when used, by revision.** Each operation reads the proxy's definition from the
+//!   published references ([`super::shared::Refs::proxies`]) and its credentials from their
+//!   sources ([`ProxyRoutes::current`]); a change of either moves the proxy's revision on. A
+//!   client built on an older revision is replaced before its next use: core's resolver rebuilds
+//!   its members, a provider's HTTP client its connections, and a routed DoH session is opened
+//!   again. A definition's identity ([`super::shared::proxy_identity`]) is part of what clients
+//!   compare.
 //! - **No fallback.** A proxy that is gone, a credential with no value, or a proxy that fails
-//!   fails the connection: nothing connects directly instead.
-//! - **Which hop failed.** A connection that can't reach or verify the proxy itself (TCP or its
-//!   TLS) counts against the proxy ([`ProxyRoutes::unreachable`]); one the proxy refused
-//!   (authentication, the destination's port) or that failed beyond it (the destination's TLS
-//!   or answer) is the consumer's failure, and shows the proxy reachable. An HTTP client hides
-//!   the hop, so a failed connect there makes core check the proxy itself
-//!   ([`RouteBook::connect_failed`]). Core raises `proxy_unreachable` for a proxy it can't
-//!   reach (`crate::run`).
+//!   fails the operation: nothing connects directly instead.
+//! - **Which hop failed.** An operation that can't reach or verify the proxy itself (TCP or its
+//!   TLS) counts against the proxy; one the proxy refused (its authentication, the
+//!   destination's port) or that failed beyond it (the destination, its TLS or its answer)
+//!   shows the proxy reachable. An HTTP client hides the hop, so its failed connect makes core
+//!   check the proxy itself ([`RouteBook::connect_failed`]), and its answer through it shows the
+//!   proxy reached ([`RouteBook::reached`]). Core raises `proxy_unreachable` for a proxy it
+//!   can't reach (`crate::run`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -36,23 +40,32 @@ use super::model::{ProxyAuth, ProxyProtocol};
 use super::shared::{ProxyRef, Refs};
 use super::sources::Sources;
 
-/// How long a lookup provider's HTTP route keeps the credentials it read before reading them
-/// again (a rotation through a source outside core reaches it within this).
-const CREDENTIALS_FOR: Duration = Duration::from_secs(30);
 /// The longest a check of whether a proxy can be reached takes.
 const REACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// A proxy is checked at most this often after an HTTP client's failed connect.
 const REACH_EVERY: Duration = Duration::from_secs(10);
 
 /// Whether core reaches a proxy now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reach {
-    /// When core's connections to it started failing to reach it; `None` while they reach it.
+    /// When core's operations through it started failing to reach it; `None` while they reach
+    /// it.
     pub failing_since: Option<Instant>,
     /// What the last failure said (never a credential).
     pub error: String,
+    /// Whether any operation went through it since core started (an alert left open by an
+    /// earlier run is reconciled once one does).
+    pub observed: bool,
     /// When it was last checked after an HTTP client's failed connect.
     checked: Option<Instant>,
+}
+
+/// A proxy as an operation reads it now.
+pub struct Current {
+    /// Moves on with a change of its definition or credentials.
+    pub revision: u64,
+    pub proxy: ProxyRef,
+    pub credentials: Option<(String, String)>,
 }
 
 /// Core's proxies (module docs).
@@ -64,8 +77,9 @@ pub struct ProxyRoutes {
     extra_roots: ArcSwap<Vec<Vec<u8>>>,
     dialers: Mutex<HashMap<String, Arc<dyn Dial>>>,
     reach: Mutex<BTreeMap<String, Reach>>,
-    /// Proxy → (read at, identity with credentials, route): HTTP routes' credentials.
-    http: Mutex<HashMap<String, (Instant, String, HttpRoute)>>,
+    /// Proxy → (what its definition and credentials hash to, its revision).
+    revisions: Mutex<HashMap<String, (blake3::Hash, u64)>>,
+    next_revision: AtomicU64,
 }
 
 impl ProxyRoutes {
@@ -77,7 +91,8 @@ impl ProxyRoutes {
             extra_roots: ArcSwap::from_pointee(vec![]),
             dialers: Mutex::new(HashMap::new()),
             reach: Mutex::new(BTreeMap::new()),
-            http: Mutex::new(HashMap::new()),
+            revisions: Mutex::new(HashMap::new()),
+            next_revision: AtomicU64::new(1),
         })
     }
 
@@ -110,6 +125,30 @@ impl ProxyRoutes {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|id, _| keep(id));
+    }
+
+    /// The revision core last read for proxy `id` (0 before any): what a lookup provider's
+    /// spec carries, so a rotation gives it new connections.
+    pub fn revision(&self, id: &str) -> u64 {
+        self.revisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .map_or(0, |(_, r)| *r)
+    }
+
+    /// Reads proxies `ids` now (the lookup providers' own proxies, at a reload and each reach
+    /// watch): true when a revision moved on, so a credential rotated in a source outside core
+    /// reaches the clients that cache one. Other clients read their proxy at each operation.
+    pub async fn refresh(&self, ids: impl IntoIterator<Item = String>) -> bool {
+        let mut moved = false;
+        for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
+            let before = self.revision(&id);
+            if let Ok(c) = self.current(&id).await {
+                moved |= c.revision != before;
+            }
+        }
+        moved
     }
 
     fn proxy(&self, id: &str) -> Result<ProxyRef, String> {
@@ -147,6 +186,38 @@ impl ProxyRoutes {
         Ok(Some((username, password)))
     }
 
+    /// Proxy `id` as an operation reads it now: its definition, credentials and revision.
+    pub async fn current(&self, id: &str) -> Result<Current, String> {
+        let proxy = self.proxy(id)?;
+        let credentials = self.credentials(&proxy).await?;
+        // A hash, never a value: what moves the revision on.
+        let mut h = blake3::Hasher::new();
+        h.update(proxy.identity.as_bytes());
+        if let Some((u, p)) = &credentials {
+            h.update(&[1]);
+            h.update(&u64::try_from(u.len()).unwrap_or(u64::MAX).to_be_bytes());
+            h.update(u.as_bytes());
+            h.update(p.as_bytes());
+        }
+        let hash = h.finalize();
+        let revision = {
+            let mut g = self.revisions.lock().unwrap_or_else(|p| p.into_inner());
+            match g.get(id) {
+                Some((seen, r)) if *seen == hash => *r,
+                _ => {
+                    let r = self.next_revision.fetch_add(1, Relaxed);
+                    g.insert(id.to_owned(), (hash, r));
+                    r
+                }
+            }
+        };
+        Ok(Current {
+            revision,
+            proxy,
+            credentials,
+        })
+    }
+
     fn proxy_tls(&self, p: &ProxyRef) -> Result<ProxyTls, String> {
         let roots = picket_download::client::store_roots(
             p.trust.pem.as_deref(),
@@ -164,11 +235,11 @@ impl ProxyRoutes {
             .map_err(|e| format!("proxy {}: {e:#}", p.def.id))
     }
 
-    /// Proxy `id` as a stream route, its credentials read now.
+    /// Proxy `id` as a stream route, read now.
     pub async fn stream_route(&self, id: &str) -> Result<StreamRoute, String> {
-        let p = self.proxy(id)?;
-        let credentials = self.credentials(&p).await?;
+        let c = self.current(id).await?;
         let msg = |e: anyhow::Error| format!("proxy {id}: {e:#}");
+        let (p, credentials) = (&c.proxy, c.credentials);
         Ok(match p.def.protocol {
             ProxyProtocol::Socks5 => {
                 StreamRoute::Socks5(Socks5::new(p.def.address, credentials).map_err(msg)?)
@@ -177,7 +248,7 @@ impl ProxyRoutes {
                 StreamRoute::Connect(HttpConnect::new(p.def.address, None, credentials).map_err(msg)?)
             }
             ProxyProtocol::Https => StreamRoute::Connect(
-                HttpConnect::new(p.def.address, Some(self.proxy_tls(&p)?), credentials).map_err(msg)?,
+                HttpConnect::new(p.def.address, Some(self.proxy_tls(p)?), credentials).map_err(msg)?,
             ),
         })
     }
@@ -193,42 +264,40 @@ impl ProxyRoutes {
         let route = self.stream_route(id).await.map_err(io::Error::other)?;
         match route.connect(destination, deadline).await {
             Ok(t) => {
-                self.reached(id);
+                self.observe(id, Ok(()));
                 Ok(t)
             }
             Err(e) => {
-                if e.proxy_unreachable() {
-                    self.unreachable(id, &e.to_string());
-                } else {
-                    // It answered: refusing the credentials or the destination, or failing to
-                    // reach the destination, is the consumer's failure, not the proxy's.
-                    self.reached(id);
-                }
+                // Refusing the credentials or the destination, or failing to reach the
+                // destination, is the consumer's failure: the proxy answered.
+                self.observe(
+                    id,
+                    if e.proxy_unreachable() {
+                        Err(e.to_string())
+                    } else {
+                        Ok(())
+                    },
+                );
                 Err(io::Error::other(format!("proxy {id}: {e}")))
             }
         }
     }
 
-    fn reached(&self, id: &str) {
+    /// Notes what an operation through proxy `id` found out about the proxy itself.
+    pub fn observe(&self, id: &str, outcome: Result<(), String>) {
         let mut g = self.reach.lock().unwrap_or_else(|p| p.into_inner());
-        let r = g.entry(id.to_owned()).or_insert(Reach {
-            failing_since: None,
-            error: String::new(),
-            checked: None,
-        });
-        r.failing_since = None;
-        r.error.clear();
-    }
-
-    fn unreachable(&self, id: &str, error: &str) {
-        let mut g = self.reach.lock().unwrap_or_else(|p| p.into_inner());
-        let r = g.entry(id.to_owned()).or_insert(Reach {
-            failing_since: None,
-            error: String::new(),
-            checked: None,
-        });
-        r.failing_since.get_or_insert_with(Instant::now);
-        r.error = crate::util::sanitize_for_message(error, 300);
+        let r = g.entry(id.to_owned()).or_default();
+        r.observed = true;
+        match outcome {
+            Ok(()) => {
+                r.failing_since = None;
+                r.error.clear();
+            }
+            Err(e) => {
+                r.failing_since.get_or_insert_with(Instant::now);
+                r.error = crate::util::sanitize_for_message(&e, 300);
+            }
+        }
     }
 
     /// Checks proxy `id` itself (TCP and its TLS, no tunnel) and notes the result.
@@ -237,10 +306,11 @@ impl ProxyRoutes {
             Ok(r) => r,
             Err(_) => return,
         };
-        match route.reach(Instant::now() + REACH_TIMEOUT).await {
-            Ok(()) => self.reached(id),
-            Err(e) => self.unreachable(id, &e.to_string()),
-        }
+        let outcome = route
+            .reach(Instant::now() + REACH_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string());
+        self.observe(id, outcome);
     }
 }
 
@@ -261,6 +331,19 @@ impl Dial for ProxyDial {
                 .await
         })
     }
+
+    fn revision(&self) -> BoxFuture<'static, io::Result<u64>> {
+        let routes = self.routes.upgrade();
+        let proxy = self.proxy.clone();
+        Box::pin(async move {
+            let routes = routes.ok_or_else(|| io::Error::other("core is stopping"))?;
+            routes
+                .current(&proxy)
+                .await
+                .map(|c| c.revision)
+                .map_err(io::Error::other)
+        })
+    }
 }
 
 impl RouteBook for ProxyRoutes {
@@ -279,41 +362,27 @@ impl RouteBook for ProxyRoutes {
         let id = proxy.to_owned();
         Box::pin(async move {
             let me = me.ok_or("core is stopping")?;
-            let p = me.proxy(&id)?;
-            {
-                let g = me.http.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some((at, identity, route)) = g.get(&id)
-                    && at.elapsed() < CREDENTIALS_FOR
-                    && identity.starts_with(&p.identity)
-                {
-                    return Ok((identity.clone(), route.clone()));
-                }
-            }
-            let credentials = me.credentials(&p).await?;
-            // The credentials' part of the identity is a hash: never a value.
-            let digest = blake3::hash(format!("{credentials:?}").as_bytes()).to_hex();
-            let identity = format!("{}:{}", p.identity, picket_api::ids::short_id(digest.as_str()));
+            // Read now, each operation: a rotation reaches the next request (#66).
+            let c = me.current(&id).await?;
+            let p = &c.proxy;
+            let identity = format!("{}#{}", p.identity, c.revision);
             let trust = p.trust.pem.clone().map(|pem| ProxyTrust {
                 pem,
                 mozilla_roots: p.trust.mozilla_roots,
             });
             let route = match p.def.protocol {
                 ProxyProtocol::Socks5 => HttpRoute::Socks5(
-                    Socks5::new(p.def.address, credentials).map_err(|e| format!("proxy {id}: {e:#}"))?,
+                    Socks5::new(p.def.address, c.credentials).map_err(|e| format!("proxy {id}: {e:#}"))?,
                 ),
                 ProxyProtocol::Http | ProxyProtocol::Https => HttpRoute::connect_proxy(
                     p.def.address,
                     p.def.protocol == ProxyProtocol::Https,
                     p.def.tls_server_name.as_deref(),
-                    credentials,
+                    c.credentials,
                 )
                 .and_then(|r| r.with_proxy_trust_store(trust))
                 .map_err(|e| format!("proxy {id}: {e:#}"))?,
             };
-            me.http
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(id, (Instant::now(), identity.clone(), route.clone()));
             Ok((identity, route))
         })
     }
@@ -321,11 +390,7 @@ impl RouteBook for ProxyRoutes {
     fn connect_failed(&self, proxy: &str) {
         {
             let mut g = self.reach.lock().unwrap_or_else(|p| p.into_inner());
-            let r = g.entry(proxy.to_owned()).or_insert(Reach {
-                failing_since: None,
-                error: String::new(),
-                checked: None,
-            });
+            let r = g.entry(proxy.to_owned()).or_default();
             if r.checked.is_some_and(|t| t.elapsed() < REACH_EVERY) {
                 return;
             }
@@ -336,6 +401,10 @@ impl RouteBook for ProxyRoutes {
         };
         let id = proxy.to_owned();
         rt.spawn(async move { me.check(&id).await });
+    }
+
+    fn reached(&self, proxy: &str) {
+        self.observe(proxy, Ok(()));
     }
 
     fn resolver_group(&self, group: &str) -> Option<ResolverGroup> {

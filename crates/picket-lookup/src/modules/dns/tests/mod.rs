@@ -707,6 +707,7 @@ async fn per_server_timeout_fits_a_short_async_timeout() {
                 mozilla_roots: false,
                 proxy: None,
                 dns_group: None,
+                route_revision: 0,
             },
             &Default::default(),
             ClientOptions::new(Role::Core, Arc::new(crate::Registry::builtin()), factory),
@@ -1087,6 +1088,7 @@ async fn config_errors_never_show_part_of_a_secret() {
                     mozilla_roots: false,
                     proxy: None,
                     dns_group: None,
+                    route_revision: 0,
                 },
                 &secrets,
                 ClientOptions::new(
@@ -1149,6 +1151,7 @@ async fn config_errors_quote_values_untransformed() {
                 mozilla_roots: false,
                 proxy: None,
                 dns_group: None,
+                route_revision: 0,
             },
             &secrets,
             ClientOptions::new(

@@ -83,6 +83,8 @@ pub struct HttpOptions {
     pub test_dns_port: u16,
     /// Explicit outbound proxy, with destination names resolved by the proxy.
     pub proxy: Option<HttpRoute>,
+    /// The named proxy `proxy` is (#66): what its requests tell core about the proxy's reach.
+    pub proxy_id: Option<String>,
     /// Revalidate this pool at each request, redirect and fresh connection attempt.
     pub route_guard: Option<RouteGuard>,
     /// Core's resolver, its upstream group resolved: `None` for the host's.
@@ -110,6 +112,7 @@ impl Default for HttpOptions {
             #[cfg(feature = "testkit")]
             test_dns_port: 0,
             proxy: None,
+            proxy_id: None,
             route_guard: None,
             resolver: None,
             routes: None,
@@ -662,7 +665,17 @@ impl Http {
                 if let Some(guard) = &self.opts.route_guard {
                     guard.check().await?;
                 }
-                rb.send().await.map_err(HttpError::from_reqwest)
+                let sent = rb.send().await;
+                // What the request says about its proxy (#66): an answer came through it; a
+                // failed connect may be the proxy's own, which core checks.
+                if let (Some(id), Some(book)) = (&self.opts.proxy_id, &self.opts.routes) {
+                    match &sent {
+                        Ok(_) => book.0.reached(id),
+                        Err(e) if e.is_connect() => book.0.connect_failed(id),
+                        Err(_) => {}
+                    }
+                }
+                sent.map_err(HttpError::from_reqwest)
             };
             // Until the response head arrives, the resolver group's lookup included: its budget
             // comes on top, as it does for connecting.
@@ -833,6 +846,9 @@ pub mod resolver {
             destination: SocketAddr,
             deadline: tokio::time::Instant,
         ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
+        /// The proxy's revision now, its definition and credentials read again: a client built
+        /// on another is replaced before its next use.
+        fn revision(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<u64>>;
     }
 
     /// A group's route: the proxy, the identity of its definition (a new one after an edit, so
@@ -881,6 +897,8 @@ pub mod resolver {
         /// A request through `proxy` failed to connect, and the client can't tell which hop:
         /// check whether the proxy itself can be reached (core's proxy reachability).
         fn connect_failed(&self, proxy: &str);
+        /// A request through `proxy` got an answer: the proxy can be reached.
+        fn reached(&self, proxy: &str);
         /// Upstream group `group` as names resolve through it (a lookup provider's
         /// `dns_group`), its route attached; `None` for a group that doesn't exist.
         fn resolver_group(&self, group: &str) -> Option<ResolverGroup>;
@@ -984,7 +1002,9 @@ pub mod resolver {
     }
 
     pub struct CoreResolver {
-        members: Vec<Member>,
+        /// The members, built for the route's revision they hold (0: direct).
+        members: Arc<Mutex<(u64, Arc<Vec<Member>>)>>,
+        group: ResolverGroup,
         order: MemberOrder,
         health: Arc<Mutex<Vec<Health>>>,
         answer_port: u16,
@@ -1038,24 +1058,54 @@ pub mod resolver {
         })
     }
 
+    fn build_members(group: &ResolverGroup) -> anyhow::Result<Vec<Member>> {
+        group
+            .members
+            .iter()
+            .map(|up| {
+                Ok(Member {
+                    inner: member_resolver(up, group.route.as_ref())?,
+                    label: format!("{}:{}", up.ip, up.port),
+                })
+            })
+            .collect()
+    }
+
+    /// The members for the route's revision now (#66): a routed group's proxy is read again
+    /// before each lookup, and members built on an older revision (their connections, through
+    /// the proxy as it was) are replaced, so an edit or a rotation reaches the next lookup.
+    async fn members_now(
+        group: &ResolverGroup,
+        members: &Mutex<(u64, Arc<Vec<Member>>)>,
+    ) -> Result<Arc<Vec<Member>>, String> {
+        let Some(route) = &group.route else {
+            return Ok(Arc::clone(&members.lock().unwrap_or_else(|p| p.into_inner()).1));
+        };
+        let dial = route
+            .dial
+            .as_ref()
+            .ok_or_else(|| format!("proxy {} isn't available to core", route.proxy))?;
+        let revision = dial.revision().await.map_err(|e| e.to_string())?;
+        let mut g = members.lock().unwrap_or_else(|p| p.into_inner());
+        if g.0 != revision {
+            *g = (
+                revision,
+                Arc::new(build_members(group).map_err(|e| format!("{e:#}"))?),
+            );
+        }
+        Ok(Arc::clone(&g.1))
+    }
+
     impl CoreResolver {
         pub fn new(group: &ResolverGroup) -> anyhow::Result<Self> {
             if group.members.is_empty() {
                 anyhow::bail!("core's resolver: upstream group {:?} has no members", group.id);
             }
-            let members = group
-                .members
-                .iter()
-                .map(|up| {
-                    Ok(Member {
-                        inner: member_resolver(up, group.route.as_ref())?,
-                        label: format!("{}:{}", up.ip, up.port),
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let members = build_members(group)?;
             Ok(Self {
                 health: Arc::new(Mutex::new(vec![Health::default(); members.len()])),
-                members,
+                members: Arc::new(Mutex::new((0, Arc::new(members)))),
+                group: group.clone(),
                 order: group.order,
                 answer_port: 0,
             })
@@ -1127,13 +1177,18 @@ pub mod resolver {
         fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
             let port = self.answer_port;
             let host = name.as_str().to_string();
-            let tries: Vec<(usize, MemberResolver, String)> = self
-                .order(Instant::now())
-                .into_iter()
-                .filter_map(|i| self.members.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
-                .collect();
+            let order = self.order(Instant::now());
             let health = self.health.clone();
+            let group = self.group.clone();
+            let members = Arc::clone(&self.members);
             Box::pin(async move {
+                let now = members_now(&group, &members)
+                    .await
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)?;
+                let tries: Vec<(usize, MemberResolver, String)> = order
+                    .into_iter()
+                    .filter_map(|i| now.get(i).map(|m| (i, m.inner.clone(), m.label.clone())))
+                    .collect();
                 let mut last = String::new();
                 let mut negative = None;
                 for (i, r, label) in tries {
@@ -1196,6 +1251,70 @@ pub mod resolver {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// #66: a route compares by its proxy and identity, not by whether a dialer is attached
+        /// (a group read from core.db against the same group as core runs it); a routed group's
+        /// members are rebuilt when the route's revision moves on, and kept while it doesn't;
+        /// without a dialer nothing is asked.
+        #[tokio::test]
+        async fn routed_members_follow_the_routes_revision() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            struct Rev(AtomicU64);
+            impl Dial for Rev {
+                fn dial(
+                    &self,
+                    _: SocketAddr,
+                    _: tokio::time::Instant,
+                ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>
+                {
+                    Box::pin(async { Err(std::io::Error::other("test")) })
+                }
+                fn revision(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<u64>> {
+                    let r = self.0.load(Ordering::SeqCst);
+                    Box::pin(async move { Ok(r) })
+                }
+            }
+            let dial = Arc::new(Rev(AtomicU64::new(1)));
+            let group = ResolverGroup {
+                id: "g".into(),
+                order: MemberOrder::Failover,
+                members: vec![ResolverUpstream {
+                    protocol: EncryptedProtocol::Doh,
+                    ip: "192.0.2.53".parse().unwrap(),
+                    port: 443,
+                    tls_host: "dns.example".into(),
+                    path: Some("/dns-query".into()),
+                    trust_store: None,
+                    mozilla_roots: false,
+                }],
+                route: Some(GroupRoute {
+                    proxy: "relay".into(),
+                    identity: "i1".into(),
+                    dial: Some(dial.clone()),
+                }),
+            };
+            let mut bare = group.clone();
+            if let Some(r) = &mut bare.route {
+                r.dial = None;
+            }
+            assert_eq!(bare, group, "the same route, read from core.db or attached");
+            let mut edited = group.clone();
+            if let Some(r) = &mut edited.route {
+                r.identity = "i2".into();
+            }
+            assert_ne!(edited, group, "an edited proxy is another route");
+            let members = Mutex::new((0, Arc::new(build_members(&group).unwrap())));
+            let a = members_now(&group, &members).await.unwrap();
+            let b = members_now(&group, &members).await.unwrap();
+            assert!(Arc::ptr_eq(&a, &b), "kept on the same revision");
+            dial.0.store(2, Ordering::SeqCst);
+            let c = members_now(&group, &members).await.unwrap();
+            assert!(!Arc::ptr_eq(&a, &c), "rebuilt on a new one");
+            assert!(
+                members_now(&bare, &members).await.is_err(),
+                "no dialer: nothing is asked"
+            );
+        }
 
         #[test]
         fn members_are_ordered_by_strategy_and_failures() {

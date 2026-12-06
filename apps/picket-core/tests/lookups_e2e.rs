@@ -545,3 +545,209 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
     assert_eq!(module.calls(), 1);
     r.shutdown().await;
 }
+
+/// #66: core's production publisher and the real edge. A group routed through an HTTP proxy
+/// whose username and password are both secrets, and an HTTP lookup provider routed through a
+/// SOCKS5 proxy with a typed username that reads like a reference: the edge resolves through
+/// the first and calls the provider through the second with the credentials from core's
+/// envelope. With core gone, it restarts from the config and envelope it stored and does both
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_edge_routes_through_proxies_with_cores_envelope_and_restarts_offline() {
+    use common::proxy::{Kind, Proxy, basic};
+    use hickory_proto::op::Message;
+    use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+    use picket_core::modules::download::testkit::{Reply, TestServer};
+
+    let member = TestServer::start(&["member.example"], |request| {
+        let query = Message::from_vec(&request.body).unwrap();
+        let question = query.queries.first().unwrap();
+        let mut reply = Message::response(query.metadata.id, query.metadata.op_code);
+        reply.metadata.recursion_desired = true;
+        reply.metadata.recursion_available = true;
+        reply.add_query(question.clone());
+        if question.query_type() == RecordType::A {
+            reply.add_answer(Record::from_rdata(question.name().clone(), 30, RData::A(A([192, 0, 2, 7].into()))));
+        }
+        Reply::ok(reply.to_vec().unwrap()).header("content-type", "application/dns-message")
+    })
+    .await;
+    let api = TestServer::start(&["api.example"], |_| Reply::ok(r#"{"risk": 9}"#)).await;
+    let pem = |der: &[u8]| {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+    };
+    let relay = Proxy::start(Kind::Http).await;
+    relay.require_basic("edge-user", "relay-pw");
+    let api_relay = Proxy::start(Kind::Socks5).await;
+    api_relay.require_basic("${secret:looks_like}", "api-pw");
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    for (n, v) in [("relay_user", "edge-user"), ("relay_pw", "relay-pw"), ("api_pw", "api-pw")] {
+        let r = common::bundles::ui(&c, reqwest::Method::PUT, &format!("/secrets/{n}"))
+            .json(&json!({"value": v}))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success());
+    }
+    let apply = |kind: EntityKind, body: serde_json::Value| {
+        let st = c.state.clone();
+        async move {
+            st.config.apply(kind, Op::Create(body), Actor::cli(), None).await.unwrap();
+        }
+    };
+    apply(EntityKind::TrustStore, json!({"id": "member-ca", "name": "Member CA", "pem": pem(&member.root_der),
+        "mozilla_roots": false}))
+    .await;
+    apply(EntityKind::Proxy, json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string(), "reachable_from": {"core": true, "edges": "all"},
+        "authentication": {"username_secret": "${secret:relay_user}", "password_secret": "${secret:relay_pw}"}}))
+    .await;
+    apply(EntityKind::Proxy, json!({"id": "api-relay", "name": "API relay", "protocol": "socks5",
+        "address": api_relay.addr.to_string(), "reachable_from": {"core": true, "edges": "all"},
+        "authentication": {"username": "${secret:looks_like}", "password_secret": "${secret:api_pw}"}}))
+    .await;
+    apply(EntityKind::Upstream, json!({"id": "m1", "name": "m1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "member.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "member"}))
+    .await;
+    apply(EntityKind::UpstreamGroup, json!({"id": "routed", "name": "Routed", "upstreams": ["m1"],
+        "proxy": "relay"}))
+    .await;
+    apply(EntityKind::LookupProvider, json!({"id": "q9", "name": "Q9", "module": "http_json", "proxy": "api-relay",
+        "config": {"url": format!("https://api.example:{}/{{domain}}", api.addr.port()),
+                   "verdict": {"pointer": "/risk", "block_if": ">= 7"}},
+        "recheck": {"enabled": false}}))
+    .await;
+    apply(EntityKind::Profile, json!({"id": "kids", "name": "Kids", "upstream_group": "routed",
+        "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}))
+    .await;
+    assert!(eventually(|| async { c.state.lookups.model().profiles.contains_key("kids") }).await);
+    picket_core::lookups::verdict_sets::rebuild_base(&c.state, "q9")
+        .await
+        .unwrap();
+
+    let d = dirs();
+    std::fs::create_dir_all(d.config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &d.config,
+        serde_json::to_vec_pretty(&json!({
+            "core_url": format!("https://127.0.0.1:{}", c.info.edge.port()),
+            "core_key": c.info.fingerprint,
+            "updates_enabled": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let edge_tuning = || {
+        let mut t = tuning(&d);
+        // The provider's API is on a test CA.
+        t.dns.http_roots = Some(pem(&api.root_der));
+        t
+    };
+    let opts = || Options {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    let r = service::start(opts(), edge_tuning(), |_| {}).await.unwrap();
+    let fp = r.edge.identity.fingerprint.clone();
+    assert!(
+        eventually(|| async {
+            picket_core::edges::list_pending(&c.state.db)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.key == fp)
+        })
+        .await
+    );
+    let id = picket_core::edges::approve_pending(
+        &c.state.config,
+        &fp,
+        picket_core::config::model::EdgeDef {
+            name: "ucg".into(),
+            ..Default::default()
+        },
+        Actor::cli(),
+    )
+    .await
+    .unwrap()
+    .id;
+
+    async fn resolve(edge: &picket_edge::edge::Edge, name: &str) -> bool {
+        let Some(group) = edge.dns.pool.group("routed") else {
+            return false;
+        };
+        let req = picket_edge::dns::upstream::ResolveRequest {
+            group,
+            qname: picket_wire::WireName::from_text(name).unwrap(),
+            qtype: 1,
+            qclass: 1,
+            do_up: false,
+            cd: false,
+            exclude: None,
+            reject_stale: false,
+        };
+        edge.dns.pool.resolve(&req).await.is_ok()
+    }
+    async fn called(edge: &picket_edge::edge::Edge, name: &str) -> bool {
+        matches!(
+            lookup(edge, name, true).await,
+            SyncResult::Verdict {
+                verdict: StoredVerdict::Block { .. },
+                ..
+            }
+        )
+    }
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        eventually(|| async { !edge.secrets.have().is_empty() && edge.dns.lookups.get("q9").is_some() }).await,
+        "the config and its envelope"
+    );
+    let mut ok = false;
+    for _ in 0..3 {
+        if eventually(|| resolve(&edge, "one.example")).await {
+            ok = true;
+            break;
+        }
+    }
+    assert!(ok, "resolved through the group's proxy: {:?}", relay.auths());
+    assert_eq!(relay.tunnels(), [member.addr.to_string()], "to the member's address");
+    assert_eq!(relay.auths().first(), Some(&basic("edge-user", "relay-pw")), "the username from its secret");
+    assert!(called(&edge, "bad1.example.org").await, "the provider through its proxy: {:?}", api_relay.auths());
+    assert_eq!(api_relay.tunnels(), [format!("api.example:{}", api.addr.port())], "by name");
+    assert_eq!(api_relay.auths(), [basic("${secret:looks_like}", "api-pw")], "the typed username as typed");
+    // Everything the config names is on the edge's disk before core goes (its verdict set too).
+    let mut active = false;
+    for _ in 0..3 {
+        if eventually(|| async { c.state.edges.hub.live(&id).have.verdict_sets.contains_key("q9") }).await {
+            active = true;
+            break;
+        }
+    }
+    assert!(active, "the edge activates q9's verdict set: {:?}", c.state.edges.hub.live(&id).have);
+    r.shutdown().await;
+
+    // Core is gone: the stored config and envelope run both routes again.
+    c.stop.cancel();
+    let r = service::start(opts(), edge_tuning(), |_| {}).await.unwrap();
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        eventually(|| async { edge.dns.pool.group("routed").is_some() && edge.dns.lookups.get("q9").is_some() }).await,
+        "the stored config runs"
+    );
+    let (tunnels, calls) = (relay.tunnels().len(), api_relay.tunnels().len());
+    assert!(eventually(|| resolve(&edge, "two.example")).await, "resolved through the proxy without core");
+    assert!(relay.tunnels().len() > tunnels);
+    assert_eq!(relay.auths().last(), Some(&basic("edge-user", "relay-pw")));
+    assert!(called(&edge, "bad2.example.org").await, "the provider through its proxy without core");
+    assert_eq!(api_relay.tunnels().len(), calls + 1);
+    assert_eq!(api_relay.auths().last(), Some(&basic("${secret:looks_like}", "api-pw")));
+    assert_eq!(api.seen().len(), 2, "both calls reached the API, through the proxy");
+    r.shutdown().await;
+}

@@ -622,8 +622,60 @@ fn spawn_proxy_watch(state: SharedState) {
 /// One pass of [`spawn_proxy_watch`].
 pub async fn proxy_watch_pass(state: &SharedState) {
     let routes = state.config.routes();
+    // A credential a source outside core rotated: clients that cache one (a lookup provider's
+    // connections) take the new revision (#66).
+    let cached: Vec<String> = state
+        .lookups
+        .model()
+        .lookup_providers
+        .values()
+        .filter_map(|p| p.proxy.clone())
+        .collect();
+    if routes.refresh(cached).await
+        && let Err(e) = state.lookups.reload(state).await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "reloading lookup providers after a proxy rotation failed");
+    }
     let proxies = state.config.refs().proxies.clone();
-    let reach = routes.reach();
+    // Alerts an earlier run left open, and those of deleted proxies: reconciled with what this
+    // run observes. A proxy no operation went through since the start is checked itself.
+    let open: Vec<String> = state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT dedupe_key FROM alerts WHERE kind = 'proxy_unreachable' AND state = 'open'",
+            )?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap_or_default();
+    let mut reach = routes.reach();
+    // A proxy core can't reach is checked again each pass: its consumers may not run soon, or
+    // may now fail beyond it (its authentication refused), which tells nothing about the proxy.
+    for (id, r) in &reach {
+        if r.failing_since.is_some() && proxies.contains_key(id) {
+            routes.check(id).await;
+        }
+    }
+    for key in &open {
+        let Some(id) = key.strip_prefix("proxy_unreachable:") else {
+            continue;
+        };
+        if !proxies.contains_key(id) {
+            reach.entry(id.to_owned()).or_default();
+        } else if !reach.get(id).is_some_and(|r| r.observed) {
+            routes.check(id).await;
+        }
+    }
+    let reach = {
+        let mut now_reach = routes.reach();
+        // Deleted proxies with an open alert: resolved below.
+        for (id, r) in reach {
+            now_reach.entry(id).or_insert(r);
+        }
+        now_reach
+    };
     let now = crate::util::now();
     let mono = tokio::time::Instant::now();
     let threshold = state
@@ -631,6 +683,10 @@ pub async fn proxy_watch_pass(state: &SharedState) {
         .alerts
         .threshold(crate::alerts::delayed::PROXY_UNREACHABLE);
     for (id, r) in &reach {
+        // Only what was observed decides; a deleted proxy resolves.
+        if proxies.contains_key(id) && !r.observed {
+            continue;
+        }
         let name = proxies.get(id).map_or_else(|| id.clone(), |p| p.def.name.clone());
         let since = proxies
             .contains_key(id)

@@ -271,6 +271,8 @@ pub struct Upstream {
     pub cfg: UpstreamCfg,
     /// The proxy it is dialed through (its group's route); `None`: direct.
     pub proxy: Option<Arc<str>>,
+    /// The route's revision it was made on (0: direct).
+    route_revision: u64,
     transport: Arc<Transport>,
     rtt: RttStats,
     breaker: Breaker,
@@ -306,6 +308,7 @@ impl Upstream {
             id: id.into(),
             cfg: cfg.clone(),
             proxy: route.as_ref().map(|r| r.id().into()),
+            route_revision: route.as_ref().map_or(0, |r| r.revision()),
             transport: Transport::routed(&ep, route)?,
             rtt: RttStats::new(),
             breaker: Breaker::new(),
@@ -416,9 +419,9 @@ enum Attempt {
     Unjudged(Arc<Upstream>, Cause),
 }
 
-/// Group → its upstreams' settings (sorted by id), its route, its `max_rrset` and its
-/// generation.
-type GroupGens = HashMap<String, (Vec<(String, UpstreamCfg)>, Option<String>, u32, u64)>;
+/// Group → its upstreams' settings (sorted by id), its route (proxy and revision), its
+/// `max_rrset` and its generation.
+type GroupGens = HashMap<String, (Vec<(String, UpstreamCfg)>, Option<(String, u64)>, u32, u64)>;
 
 /// An upstream actor's identity: the upstream, and for a routed member its group (#66).
 type MemberKey = (String, Option<String>);
@@ -436,6 +439,9 @@ pub struct UpstreamPool {
     /// Group → its upstreams' settings (sorted by id), its `max_rrset` and its generation.
     gens: Mutex<GroupGens>,
     next_gen: AtomicU64,
+    /// The upstreams, groups, proxies and limits of the config in force, to apply again when a
+    /// route's revision moves on ([`Self::reroute`]).
+    last: Mutex<Option<EdgeConfig>>,
     /// Attempt timeout (tests shorten it).
     pub attempt_timeout: Duration,
     pub budget: Duration,
@@ -453,6 +459,7 @@ impl UpstreamPool {
             conditions,
             down_since: Mutex::new(HashMap::new()),
             gens: Mutex::new(HashMap::new()),
+            last: Mutex::new(None),
             next_gen: AtomicU64::new(1),
             attempt_timeout: ATTEMPT_TIMEOUT,
             budget: RESOLVE_BUDGET,
@@ -473,6 +480,13 @@ impl UpstreamPool {
     /// refused (a plain upstream to a public IP, a group mixing plain and encrypted upstreams or
     /// naming an unknown one).
     pub fn configure(&self, cfg: &EdgeConfig) -> Vec<String> {
+        *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(EdgeConfig {
+            upstreams: cfg.upstreams.clone(),
+            upstream_groups: cfg.upstream_groups.clone(),
+            proxies: cfg.proxies.clone(),
+            limits: cfg.limits,
+            ..EdgeConfig::default()
+        });
         let mut warnings = vec![];
         let max_rrset = cfg.limits.max_rrset_records;
         self.routes.configure(&cfg.proxies);
@@ -545,9 +559,14 @@ impl UpstreamPool {
                             break;
                         }
                         let key = (uid.clone(), Some(gid.clone()));
-                        let kept = old
-                            .get(&key)
-                            .filter(|o| o.cfg == direct.cfg && o.proxy.as_deref() == Some(slot.id()));
+                        // The actor of the route's revision now: one made on an older
+                        // revision (an edit, a rotation) is replaced with its connections,
+                        // breaker and statistics (#66).
+                        let kept = old.get(&key).filter(|o| {
+                            o.cfg == direct.cfg
+                                && o.proxy.as_deref() == Some(slot.id())
+                                && o.route_revision == slot.revision()
+                        });
                         let made = match kept {
                             Some(o) => Ok(Arc::clone(o)),
                             None => Upstream::new(
@@ -590,8 +609,14 @@ impl UpstreamPool {
             let mut members: Vec<(String, UpstreamCfg)> =
                 ups.iter().map(|u| (u.id.to_string(), u.cfg.clone())).collect();
             members.sort_by(|a, b| a.0.cmp(&b.0));
+            // The route's revision is part of the generation: answers through the route as it
+            // was are never served for it as it is (the cache and coalescing keys, #66).
+            let route_key = g
+                .proxy
+                .clone()
+                .map(|p| (p, route.as_ref().map_or(0, |r| r.revision())));
             let generation = match gens.remove(gid) {
-                Some((m, p, r, generation)) if m == members && p == g.proxy && r == max_rrset => generation,
+                Some((m, p, r, generation)) if m == members && p == route_key && r == max_rrset => generation,
                 _ => self.next_gen.fetch_add(1, Relaxed),
             };
             groups.insert(
@@ -606,7 +631,7 @@ impl UpstreamPool {
                     max_rrset,
                 }),
             );
-            next_gens.insert(gid.clone(), (members, g.proxy.clone(), max_rrset, generation));
+            next_gens.insert(gid.clone(), (members, route_key, max_rrset, generation));
         }
         *gens = next_gens;
         drop(gens);
@@ -625,6 +650,14 @@ impl UpstreamPool {
             self.conditions.clear(condition_kind::UPSTREAM_DOWN, Some(&g));
         }
         warnings
+    }
+
+    /// Applies the config in force again after a route's revision moved on (a credential
+    /// rotation through the secrets envelope, #66): its routed members get new actors and their
+    /// groups new generations, so nothing made through the route as it was is reused.
+    pub fn reroute(&self) -> Vec<String> {
+        let last = self.last.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        last.map(|cfg| self.configure(&cfg)).unwrap_or_default()
     }
 
     pub fn group(&self, id: &str) -> Option<Arc<Group>> {

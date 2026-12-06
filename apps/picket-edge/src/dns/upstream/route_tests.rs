@@ -515,7 +515,15 @@ async fn a_credential_rotation_replaces_the_routed_connection() {
     assert!(pool.resolve(&ask(&pool, "g")).await.is_ok());
     assert_eq!(f.tunnels.lock().unwrap().len(), 1, "the connection is reused");
     *f.require.lock().unwrap() = Some(basic("two"));
+    // As convergence installs a new envelope: the secrets, then the routed groups again.
+    let before = pool.group("g").unwrap().generation;
     pool.routes.set_secrets(secrets("two"));
+    assert!(pool.reroute().is_empty());
+    assert_ne!(
+        pool.group("g").unwrap().generation,
+        before,
+        "a new route revision"
+    );
     assert!(pool.resolve(&ask(&pool, "g")).await.is_ok());
     let auths: Vec<Option<String>> = f.tunnels.lock().unwrap().iter().map(|t| t.1.clone()).collect();
     assert_eq!(auths, [Some(basic("one")), Some(basic("two"))]);
@@ -573,4 +581,57 @@ async fn breaker_admission_and_probes_are_scoped_to_the_route() {
     );
     assert!(pool.pick(&group("direct"), &tried, None).is_some());
     assert!(pool.pick(&group("other"), &tried, None).is_some());
+}
+
+/// #66: a credential rotated through the envelope (a new route revision) gives the routed
+/// members new actors (connections, breaker, statistics) and their group a new generation, so
+/// nothing made through the route as it was is reused or judged with it; the same upstream in a
+/// direct group keeps its actor and generation.
+#[tokio::test]
+async fn a_rotation_reroutes_only_the_routed_members() {
+    let dot = dot_server().await;
+    let cfg = edge_config(
+        serde_json::json!({"dot": upstream_json("dot", &dot)}),
+        serde_json::json!({
+            "routed": {"upstreams": ["dot"], "strategy": "failover", "proxy": "p"},
+            "direct": {"upstreams": ["dot"], "strategy": "failover"},
+        }),
+        serde_json::json!({"p": {"protocol": "http", "address": "127.0.0.1:3128",
+                                 "username": "edge", "password": "${secret:pw}"}}),
+    );
+    let (pool, _) = pool();
+    pool.routes
+        .set_secrets(Arc::new(BTreeMap::from([("pw".to_owned(), "one".to_owned())])));
+    assert!(pool.configure(&cfg).is_empty());
+    let routed = member(&pool, "dot", Some("routed"));
+    let direct = member(&pool, "dot", None);
+    let (routed_gen, direct_gen) = (
+        pool.group("routed").unwrap().generation,
+        pool.group("direct").unwrap().generation,
+    );
+    for _ in 0..BREAKER_FAILURES {
+        routed.breaker.failure(Instant::now());
+    }
+    // Nothing changed: reapplying keeps everything.
+    assert!(pool.reroute().is_empty());
+    assert!(Arc::ptr_eq(&member(&pool, "dot", Some("routed")), &routed));
+    pool.routes
+        .set_secrets(Arc::new(BTreeMap::from([("pw".to_owned(), "two".to_owned())])));
+    assert!(pool.reroute().is_empty());
+    let rerouted = member(&pool, "dot", Some("routed"));
+    assert!(
+        !Arc::ptr_eq(&rerouted, &routed),
+        "a new actor for the new revision"
+    );
+    assert!(
+        rerouted.healthy(),
+        "the old revision's failures don't count against the new"
+    );
+    assert_ne!(
+        pool.group("routed").unwrap().generation,
+        routed_gen,
+        "its answers aren't reused"
+    );
+    assert!(Arc::ptr_eq(&member(&pool, "dot", None), &direct));
+    assert_eq!(pool.group("direct").unwrap().generation, direct_gen);
 }

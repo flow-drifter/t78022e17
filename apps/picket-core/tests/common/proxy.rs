@@ -20,6 +20,14 @@ pub struct Proxy {
     /// HTTPS: its certificate (PEM) for the proxy's trust store, for `PROXY_NAME`.
     pub pem: String,
     tunnels: Arc<Mutex<Vec<String>>>,
+    /// Each tunnel's credentials: an HTTP(S) CONNECT's `Proxy-Authorization`, a SOCKS5
+    /// username/password in the same Basic form (empty when none).
+    auths: Arc<Mutex<Vec<String>>>,
+    /// The credentials it requires in that form (HTTP 407, or SOCKS5 refusal otherwise), when
+    /// set.
+    pub require: Arc<Mutex<Option<String>>>,
+    /// TCP connections accepted (a tunnel, or a check of the proxy itself).
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -28,6 +36,11 @@ pub const PROXY_NAME: &str = "proxy.test";
 
 impl Proxy {
     pub async fn start(kind: Kind) -> Self {
+        Self::start_at(kind, "127.0.0.1:0".parse().unwrap()).await
+    }
+
+    /// At `addr` (a proxy brought back where it was).
+    pub async fn start_at(kind: Kind, addr: SocketAddr) -> Self {
         let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec![PROXY_NAME.to_owned()])
             .unwrap()
@@ -44,34 +57,41 @@ impl Proxy {
         .unwrap();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let tunnels = Arc::new(Mutex::new(Vec::new()));
+        let auths = Arc::new(Mutex::new(Vec::new()));
+        let require: Arc<Mutex<Option<String>>> = Arc::default();
         let log = Arc::clone(&tunnels);
+        let (alog, req) = (Arc::clone(&auths), Arc::clone(&require));
+        let accepted: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let count = Arc::clone(&accepted);
         let task = tokio::spawn(async move {
             // Dropped with the task: every tunnel ends when the proxy goes offline.
             let mut held = tokio::task::JoinSet::new();
             while let Ok((tcp, _)) = listener.accept().await {
-                let (log, tls) = (Arc::clone(&log), tls.clone());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (log, tls, alog, req) =
+                    (Arc::clone(&log), tls.clone(), Arc::clone(&alog), Arc::clone(&req));
                 held.spawn(async move {
                     match kind {
                         Kind::Socks5 => {
                             let mut s = tcp;
-                            if let Some((to, dest)) = socks5(&mut s).await {
+                            if let Some((to, dest)) = socks5(&mut s, &alog, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
                         }
                         Kind::Http => {
                             let mut s = tcp;
-                            if let Some((to, dest)) = connect(&mut s).await {
+                            if let Some((to, dest)) = connect(&mut s, &alog, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
                         }
                         Kind::Https => {
                             let Ok(mut s) = tls.accept(tcp).await else { return };
-                            if let Some((to, dest)) = connect(&mut s).await {
+                            if let Some((to, dest)) = connect(&mut s, &alog, &req).await {
                                 log.lock().unwrap().push(dest);
                                 relay(s, to).await;
                             }
@@ -84,8 +104,26 @@ impl Proxy {
             addr,
             pem: cert.pem(),
             tunnels,
+            auths,
+            require,
+            accepted,
             task,
         }
+    }
+
+    /// TCP connections accepted so far.
+    pub fn connections(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Requires `user` and `password` (HTTP 407, or a SOCKS5 refusal, otherwise).
+    pub fn require_basic(&self, user: &str, password: &str) {
+        *self.require.lock().unwrap() = Some(basic(user, password));
+    }
+
+    /// Each tunnel's credentials, as sent (empty when none).
+    pub fn auths(&self) -> Vec<String> {
+        self.auths.lock().unwrap().clone()
     }
 
     /// The destinations of the tunnels opened so far, as the client sent them.
@@ -121,12 +159,39 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, to: SocketAddr) {
     let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
 }
 
-async fn connect<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Option<(SocketAddr, String)> {
+/// The Basic `Proxy-Authorization` value for `user`:`password`.
+pub fn basic(user: &str, password: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
+}
+
+async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    auths: &Mutex<Vec<String>>,
+    require: &Mutex<Option<String>>,
+) -> Option<(SocketAddr, String)> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(s.read_u8().await.ok()?);
     }
     let head = String::from_utf8(head).ok()?;
+    let auth = head
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization"))
+        .map(|(_, v)| v.trim().to_owned())
+        .unwrap_or_default();
+    auths.lock().unwrap().push(auth.clone());
+    let wanted = require.lock().unwrap().clone();
+    if wanted.is_some_and(|w| w != auth) {
+        s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+            .await
+            .ok()?;
+        return None;
+    }
     let authority = head.strip_prefix("CONNECT ")?.split_once(' ')?.0.to_owned();
     let (host, port) = authority.rsplit_once(':')?;
     let to = target(host, port.parse().ok()?);
@@ -137,10 +202,41 @@ async fn connect<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Option<(Socket
     Some((to, authority))
 }
 
-async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Option<(SocketAddr, String)> {
-    let mut hello = [0; 3];
+async fn socks5<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    auths: &Mutex<Vec<String>>,
+    require: &Mutex<Option<String>>,
+) -> Option<(SocketAddr, String)> {
+    let mut hello = [0; 2];
     s.read_exact(&mut hello).await.ok()?;
-    s.write_all(&[5, 0]).await.ok()?;
+    let mut methods = vec![0; usize::from(hello[1])];
+    s.read_exact(&mut methods).await.ok()?;
+    // Username/password (RFC 1929) when offered, recorded in its Basic form.
+    let auth = if methods.contains(&2) {
+        s.write_all(&[5, 2]).await.ok()?;
+        if s.read_u8().await.ok()? != 1 {
+            return None;
+        }
+        let mut user = vec![0; usize::from(s.read_u8().await.ok()?)];
+        s.read_exact(&mut user).await.ok()?;
+        let mut password = vec![0; usize::from(s.read_u8().await.ok()?)];
+        s.read_exact(&mut password).await.ok()?;
+        basic(&String::from_utf8(user).ok()?, &String::from_utf8(password).ok()?)
+    } else {
+        s.write_all(&[5, 0]).await.ok()?;
+        String::new()
+    };
+    auths.lock().unwrap().push(auth.clone());
+    let wanted = require.lock().unwrap().clone();
+    if wanted.is_some_and(|w| w != auth) {
+        if methods.contains(&2) {
+            s.write_all(&[1, 1]).await.ok()?;
+        }
+        return None;
+    }
+    if methods.contains(&2) {
+        s.write_all(&[1, 0]).await.ok()?;
+    }
     let mut req = [0; 4];
     s.read_exact(&mut req).await.ok()?;
     let host = match req[3] {

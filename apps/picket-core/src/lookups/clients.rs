@@ -392,7 +392,14 @@ impl CoreHttp {
         if let Some(b) = req.body {
             rb = rb.body(b);
         }
-        let resp = rb.send().await.map_err(|e| {
+        let sent = rb.send().await;
+        if sent.is_ok()
+            && let (Some(p), Some(book)) = (&self.proxy, self.options().1.routes.clone())
+        {
+            // An answer came through its proxy (#66).
+            book.0.reached(p);
+        }
+        let resp = sent.map_err(|e| {
             if e.is_connect() {
                 // Through a proxy the client can't tell which hop failed: core checks the proxy
                 // itself, so one it can't reach shows as the proxy (#66).
@@ -436,10 +443,18 @@ impl HttpClient for CoreHttp {
     }
 }
 
+/// A routed DoH session: the route revision it was opened on, and its HTTP/2 sender.
+type RoutedSession = (
+    u64,
+    hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
+);
+
 /// One provider's DNS server client.
 pub struct CoreDns {
     extra_roots: Vec<Vec<u8>>,
     doh: Mutex<HashMap<DnsServer, reqwest::Client>>,
+    /// Routed DoH sessions (HTTP/2), each with the route revision it was opened on (#66).
+    doh_routed: Mutex<HashMap<DnsServer, RoutedSession>>,
     /// Core's named proxies: a server with a `proxy` (a member of a group with a route, #66)
     /// is dialed through it, never directly.
     routes: Option<Routes>,
@@ -450,6 +465,7 @@ impl CoreDns {
         Self {
             extra_roots: opts.extra_roots.clone(),
             doh: Mutex::new(HashMap::new()),
+            doh_routed: Mutex::new(HashMap::new()),
             routes: opts.routes.clone(),
         }
     }
@@ -471,7 +487,8 @@ impl CoreDns {
     }
 
     /// DoH over a tunnel through the server's proxy: HTTP/2 or HTTP/1.1 inside TLS to its own
-    /// name and trust, one connection per query.
+    /// name and trust. An HTTP/2 session is kept for the next query on the same route revision;
+    /// HTTP/1.1 takes one connection per query.
     async fn doh_routed(
         &self,
         s: &DnsServer,
@@ -480,22 +497,17 @@ impl CoreDns {
         url: &url::Url,
     ) -> Result<Vec<u8>, DnsClientError> {
         use http_body_util::BodyExt;
-        let host = s
-            .tls_host
-            .clone()
-            .ok_or_else(|| DnsClientError::Connect("a DoH server needs tls_host".into()))?;
-        let tls = tls_config(
-            roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
-            &[b"h2", b"http/1.1"],
-        )
-        .map_err(|e| DnsClientError::Connect(e.to_string()))?;
-        let name = rustls_pki_types::ServerName::try_from(host)
-            .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
-        let tunnel = self.tunnel(s, proxy).await?;
-        let stream =
-            connecting(tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tunnel)).await?;
-        let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-        let io = hyper_util::rt::TokioIo::new(stream);
+        let routes = self.routes.as_ref().ok_or_else(|| {
+            DnsClientError::Connect(format!("proxy {proxy} isn't available to this client"))
+        })?;
+        // The route's revision now: a session opened on another (an edit, a rotation) isn't
+        // reused (#66).
+        let revision = routes
+            .0
+            .dialer(proxy)
+            .revision()
+            .await
+            .map_err(|e| DnsClientError::Connect(e.to_string()))?;
         let body = http_body_util::Full::new(bytes::Bytes::from(query.to_vec()));
         let authority = url.authority().to_owned();
         let req = |uri: String| {
@@ -506,30 +518,64 @@ impl CoreDns {
                 .body(body.clone())
                 .map_err(|e| DnsClientError::Transport(e.to_string()))
         };
-        let resp = if h2 {
-            let (mut send, conn) = connecting(
-                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new()).handshake(io),
-            )
-            .await?;
-            tokio::spawn(async move {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the request surfaces the driver's errors"
-                )]
-                let _ = conn.await;
-            });
-            send.send_request(req(url.to_string())?).await
-        } else {
-            let (mut send, conn) = connecting(hyper::client::conn::http1::handshake(io)).await?;
-            tokio::spawn(async move {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the request surfaces the driver's errors"
-                )]
-                let _ = conn.await;
-            });
-            let path = url[url::Position::BeforePath..].to_owned();
-            send.send_request(req(path)?).await
+        let reused = self.doh_routed.lock().ok().and_then(|m| {
+            m.get(s)
+                .filter(|(r, h)| *r == revision && !h.is_closed())
+                .map(|(_, h)| h.clone())
+        });
+        let resp = match reused {
+            Some(mut send) => send.send_request(req(url.to_string())?).await,
+            None => {
+                let host = s
+                    .tls_host
+                    .clone()
+                    .ok_or_else(|| DnsClientError::Connect("a DoH server needs tls_host".into()))?;
+                let tls = tls_config(
+                    roots(&self.extra_roots, s).map_err(|e| DnsClientError::Connect(e.to_string()))?,
+                    &[b"h2", b"http/1.1"],
+                )
+                .map_err(|e| DnsClientError::Connect(e.to_string()))?;
+                let name = rustls_pki_types::ServerName::try_from(host)
+                    .map_err(|_| DnsClientError::Connect("tls_host isn't a TLS name".into()))?;
+                let tunnel = self.tunnel(s, proxy).await?;
+                let stream =
+                    connecting(tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tunnel)).await?;
+                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                let io = hyper_util::rt::TokioIo::new(stream);
+                if h2 {
+                    let (mut send, conn) = connecting(
+                        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                            .handshake(io),
+                    )
+                    .await?;
+                    tokio::spawn(async move {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the request surfaces the driver's errors"
+                        )]
+                        let _ = conn.await;
+                    });
+                    // Kept for the next query on this route's revision.
+                    if let Ok(mut m) = self.doh_routed.lock() {
+                        if m.len() >= MAX_DOH_CLIENTS {
+                            m.clear();
+                        }
+                        m.insert(s.clone(), (revision, send.clone()));
+                    }
+                    send.send_request(req(url.to_string())?).await
+                } else {
+                    let (mut send, conn) = connecting(hyper::client::conn::http1::handshake(io)).await?;
+                    tokio::spawn(async move {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the request surfaces the driver's errors"
+                        )]
+                        let _ = conn.await;
+                    });
+                    let path = url[url::Position::BeforePath..].to_owned();
+                    send.send_request(req(path)?).await
+                }
+            }
         }
         .map_err(|e| DnsClientError::Transport(e.to_string()))?;
         if !resp.status().is_success() {

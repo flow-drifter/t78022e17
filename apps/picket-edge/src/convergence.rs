@@ -639,8 +639,12 @@ pub async fn secrets_from_disk(edge: &Edge) {
     };
     match edge.secrets.open(&id, &bytes, None) {
         Ok(held) => {
-            edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+            // Routes first: the lookup clients take their proxies' revisions from them.
             edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
+            for w in edge.dns.pool.reroute() {
+                tracing::warn!("secrets: {w}");
+            }
+            edge.dns.lookups.set_secrets(Arc::clone(&held.values));
             edge.secrets.install(held);
         }
         Err(e) => {
@@ -978,8 +982,11 @@ impl Convergence {
             // a restart would open again from `state.json`, no longer matters, so the condition
             // ends and the next start doesn't reopen it.
             if s.held().envelope.is_some() {
-                edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
                 edge.dns.pool.routes.set_secrets(Arc::new(BTreeMap::new()));
+                for w in edge.dns.pool.reroute() {
+                    tracing::warn!("secrets: {w}");
+                }
+                edge.dns.lookups.set_secrets(Arc::new(BTreeMap::new()));
             }
             s.clear();
             if !edge.state.get().secrets.is_empty() {
@@ -1049,8 +1056,12 @@ impl Convergence {
                 {
                     tracing::warn!("storing the secrets envelope: {}", crate::diag::cap_chain(&e));
                 }
-                edge.dns.lookups.set_secrets(Arc::clone(&held.values));
+                // Routes first: the lookup clients take their proxies' revisions from them.
                 edge.dns.pool.routes.set_secrets(Arc::clone(&held.values));
+                for w in edge.dns.pool.reroute() {
+                    tracing::warn!("secrets: {w}");
+                }
+                edge.dns.lookups.set_secrets(Arc::clone(&held.values));
                 s.install(held);
                 s.set_in_progress(None);
                 tracing::info!("secrets {} in use", picket_api::ids::short_id(&wanted.id));

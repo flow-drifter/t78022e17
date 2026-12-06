@@ -14,9 +14,9 @@ use crate::common;
 use base64::Engine;
 use common::bundles::{get, put_entity};
 use common::edge::eventually;
-use common::proxy::{Kind, PROXY_NAME, Proxy};
-use hickory_proto::op::Message;
-use hickory_proto::rr::{RData, Record, RecordType, rdata::A};
+use common::proxy::{Kind, PROXY_NAME, Proxy, basic};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata::A};
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_core::modules::download::testkit::{Reply, TestServer};
@@ -250,4 +250,228 @@ async fn lookup_providers_route_their_dns_and_http_through_proxies_on_core() {
     // The DNS provider's route is another proxy: unaffected.
     let a = filter.lookup_async("still-routed.example", AsyncOptions::default()).await;
     assert!(matches!(a.result, AsyncResult::Answer { .. }), "{a:?}");
+}
+
+/// A feed provider routed through `proxy`, its list at `lists.example:<port>`.
+async fn routed_provider(c: &common::Core, id: &str, proxy: &str, port: u16) {
+    let r = common::feeds::ui(c, Method::POST, "/feed-providers")
+        .json(&json!({"id": id, "name": id, "module": "http", "proxy": proxy,
+                      "config": {"url": format!("https://lists.example:{port}/{id}.txt")},
+                      "files": [{"match": "response", "feed": {"format": "plain"}}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+}
+
+/// Checks feed provider `id` now and waits until that check is recorded and done.
+async fn check_again(c: &common::Core, id: &str) {
+    let before = checks(c, id).await;
+    common::feeds::check_provider(c, id).await;
+    assert!(eventually(|| async { checks(c, id).await > before && !c.state.feeds.is_checking(id) }).await);
+}
+
+/// Feed provider `id`'s check errors so far.
+async fn check_errors(c: &common::Core, id: &str) -> Vec<String> {
+    let id = id.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            let mut st = db.prepare("SELECT coalesce(error, '') FROM feed_provider_checks WHERE provider_id = ?1 AND ok = 0")?;
+            let rows = st.query_map([&id], |r| r.get::<_, String>(0))?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+fn failing(c: &common::Core, proxy: &str) -> Option<bool> {
+    c.state
+        .config
+        .routes()
+        .reach()
+        .get(proxy)
+        .filter(|r| r.observed)
+        .map(|r| r.failing_since.is_some())
+}
+
+/// #66: what a feed provider's downloads through its own proxy tell core about the proxy. A
+/// download that can't reach it makes core check the proxy itself, and `proxy_unreachable` is
+/// raised; one that gets an answer through it again clears it, and the alert resolves. A proxy
+/// that refuses the download's credentials answered: core checks it, finds it reachable and
+/// raises nothing. The credentials are read from their secrets, the username's included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feed_downloads_tell_core_whether_their_proxy_is_reached() {
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let relay = Proxy::start(Kind::Http).await;
+    let guarded = Proxy::start(Kind::Http).await;
+    relay.require_basic("feed-user", "pw-1");
+    guarded.require_basic("feed-user", "another password");
+    let mut feed_http = lists.http_options();
+    // Only the proxies know where the lists are.
+    feed_http.resolve.clear();
+    let port = lists.addr.port();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}, "alerts": {"delays": {"proxy_unreachable": "0s"}}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http,
+            ..Default::default()
+        },
+    )
+    .await;
+    for (n, v) in [("feed_user", "feed-user"), ("feed_pw", "pw-1")] {
+        send(&c, Method::PUT, &format!("/secrets/{n}"), json!({"value": v})).await;
+    }
+    let auth = json!({"username_secret": "${secret:feed_user}", "password_secret": "${secret:feed_pw}"});
+    for (id, p) in [("relay", &relay), ("guarded", &guarded)] {
+        send(&c, Method::POST, "/proxies", json!({"id": id, "name": id, "protocol": "http",
+            "address": p.addr.to_string(), "authentication": auth}))
+        .await;
+    }
+
+    routed_provider(&c, "f1", "relay", port).await;
+    assert!(
+        eventually(|| async { accepted_runs(&c, "f1").await >= 1 }).await,
+        "the download: {:?} {:?} {:?}",
+        check_errors(&c, "f1").await,
+        relay.tunnels(),
+        relay.auths()
+    );
+    assert_eq!(relay.tunnels(), [format!("lists.example:{port}")]);
+    assert_eq!(relay.auths(), [basic("feed-user", "pw-1")]);
+    assert_eq!(failing(&c, "relay"), Some(false), "the answer came through the proxy");
+
+    // Its credentials refused: the proxy answered, so core finds it reachable.
+    let before = guarded.connections();
+    routed_provider(&c, "f2", "guarded", port).await;
+    assert!(eventually(|| async { checks(&c, "f2").await >= 1 && !c.state.feeds.is_checking("f2") }).await);
+    assert_eq!(accepted_runs(&c, "f2").await, 0);
+    assert!(guarded.tunnels().is_empty());
+    assert!(
+        eventually(|| async { guarded.connections() > before + 1 && failing(&c, "guarded").is_some() }).await,
+        "the failed connect made core check the proxy itself"
+    );
+    assert_eq!(failing(&c, "guarded"), Some(false));
+    picket_core::run::proxy_watch_pass(&c.state).await;
+    assert!(!alert_open(&c, "proxy_unreachable:guarded").await, "a refusal isn't unreachability");
+
+    // Offline: the download can't reach it.
+    let seen = lists.seen().len();
+    relay.offline();
+    check_again(&c, "f1").await;
+    assert!(eventually(|| async { failing(&c, "relay") == Some(true) }).await);
+    picket_core::run::proxy_watch_pass(&c.state).await;
+    assert!(alert_open(&c, "proxy_unreachable:relay").await);
+    assert_eq!(lists.seen().len(), seen, "nothing reached the lists directly");
+
+    // Back where it was: the next download's answer clears it, and the alert resolves.
+    let back = Proxy::start_at(Kind::Http, relay.addr).await;
+    back.require_basic("feed-user", "pw-1");
+    check_again(&c, "f1").await;
+    assert_eq!(back.tunnels(), [format!("lists.example:{port}")]);
+    assert_eq!(failing(&c, "relay"), Some(false), "the download's answer, before any watch");
+    picket_core::run::proxy_watch_pass(&c.state).await;
+    assert!(!alert_open(&c, "proxy_unreachable:relay").await);
+}
+
+/// #66: alerts a run left open are reconciled: a deleted proxy's resolves, and an existing
+/// proxy nothing went through since the start is checked itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn proxy_alerts_left_open_are_reconciled_with_what_core_finds() {
+    let quiet = Proxy::start(Kind::Socks5).await;
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}, "alerts": {"delays": {"proxy_unreachable": "0s"}}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    send(&c, Method::POST, "/proxies", json!({"id": "quiet", "name": "Quiet", "protocol": "socks5",
+        "address": quiet.addr.to_string()}))
+    .await;
+    // As an earlier run left them: open for a proxy that's reachable now, and for one deleted.
+    for id in ["quiet", "gone"] {
+        let spec = picket_core::alerts::RaiseSpec::new(
+            "proxy_unreachable",
+            picket_core::alerts::Severity::Warning,
+            format!("proxy_unreachable:{id}"),
+            format!("Core can't reach proxy {id}"),
+            json!({"proxy": id, "error": "earlier run"}),
+        );
+        c.state.alerts.raise(spec).await.unwrap();
+        assert!(alert_open(&c, &format!("proxy_unreachable:{id}")).await);
+    }
+    let before = quiet.connections();
+    picket_core::run::proxy_watch_pass(&c.state).await;
+    assert!(quiet.connections() > before, "the proxy itself was checked");
+    assert!(!alert_open(&c, "proxy_unreachable:quiet").await);
+    assert!(!alert_open(&c, "proxy_unreachable:gone").await);
+}
+
+/// One A query for `name`.
+fn a_query(name: &str) -> Vec<u8> {
+    let mut m = Message::new(7, MessageType::Query, OpCode::Query);
+    m.metadata.recursion_desired = true;
+    m.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    m.to_vec().unwrap()
+}
+
+/// #66: the DNSSEC audit asks its group's members through the group's proxy with the proxy's
+/// credentials as they are now: queries on one revision share one session (one CONNECT); a
+/// rotated password is a new revision, so the next query opens a new session with it, and the
+/// session on the old one isn't used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dnssec_audit_asks_through_its_groups_proxy_and_follows_a_rotation() {
+    let (member, member_ca) = doh("audit.example").await;
+    let relay = Proxy::start(Kind::Http).await;
+    relay.require_basic("audit-user", "pw-1");
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-1"})).await;
+    send(&c, Method::POST, "/trust-stores", json!({"id": "member-ca", "name": "Member CA", "pem": member_ca,
+        "mozilla_roots": false}))
+    .await;
+    send(&c, Method::POST, "/proxies", json!({"id": "relay", "name": "Relay", "protocol": "http",
+        "address": relay.addr.to_string(),
+        "authentication": {"username": "audit-user", "password_secret": "${secret:audit_pw}"}}))
+    .await;
+    put_entity(&c, "upstreams", "a1", json!({"id": "a1", "name": "a1", "protocol": "doh", "ip": member.addr.ip(),
+        "port": member.addr.port(), "tls_host": "audit.example", "path": "/dns-query", "trust_store": "member-ca",
+        "operator": "audit"}))
+    .await;
+    put_entity(&c, "upstream-groups", "audit", json!({"id": "audit", "name": "Audit", "upstreams": ["a1"],
+        "proxy": "relay"}))
+    .await;
+    send(&c, Method::PUT, "/settings", json!({"dnssec": {"group": "audit"}})).await;
+    let group = c.state.config.refs().dnssec.clone().expect("the audit's group");
+    let m = group.members.first().expect("its member").clone();
+    assert_eq!(m.route(), "relay");
+    let client = c.state.dnssec.group.client().expect("core's client");
+    let timeout = std::time::Duration::from_secs(5);
+
+    for name in ["one.example.", "two.example."] {
+        let a = client.query(&m.server, &a_query(name), timeout).await.expect("an answer");
+        assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
+    }
+    assert_eq!(relay.tunnels(), [member.addr.to_string()], "one session for both, to the member's address");
+    assert_eq!(relay.auths(), [basic("audit-user", "pw-1")]);
+
+    // A rotation: the proxy takes the new password only.
+    relay.require_basic("audit-user", "pw-2");
+    send(&c, Method::PUT, "/secrets/audit_pw", json!({"value": "pw-2"})).await;
+    for name in ["three.example.", "four.example."] {
+        let a = client.query(&m.server, &a_query(name), timeout).await.expect("an answer");
+        assert!(!Message::from_vec(&a).unwrap().answers.is_empty());
+    }
+    assert_eq!(relay.tunnels().len(), 2, "one new session after the rotation: {:?}", relay.tunnels());
+    assert_eq!(relay.auths().last(), Some(&basic("audit-user", "pw-2")));
+    assert_eq!(asked(&member, "four.example"), 1);
 }

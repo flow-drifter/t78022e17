@@ -318,6 +318,13 @@ impl Lookups {
             tracing::info!("lookup providers' connections follow core's new connection options");
         }
         let model = state.config.model().await?;
+        // The providers' own proxies as they are now: a rotated credential is a new route
+        // revision (#66).
+        state
+            .config
+            .routes()
+            .refresh(model.lookup_providers.values().filter_map(|p| p.proxy.clone()))
+            .await;
         let names: Vec<String> = model
             .lookup_providers
             .values()
@@ -369,6 +376,11 @@ impl Lookups {
                     mozilla_roots: trust.mozilla_roots,
                     proxy: p.proxy.clone(),
                     dns_group: p.dns_group.clone(),
+                    // Its own proxy's revision on core: a rotation is new connections (#66).
+                    route_revision: p
+                        .proxy
+                        .as_deref()
+                        .map_or(0, |x| state.config.routes().revision(x)),
                 };
                 let mine: BTreeMap<String, String> = p
                     .secret_refs()

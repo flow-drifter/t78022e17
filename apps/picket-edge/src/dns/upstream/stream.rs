@@ -202,6 +202,17 @@ impl StreamTransport {
         }
         let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         match tokio::time::timeout_at(limit.into(), self.open(limit)).await {
+            // The route moved on while it connected (#66): a connection on the old revision is
+            // never handed out; the query fails over and the next one connects on the new.
+            Ok(Ok(c))
+                if self
+                    .route
+                    .as_ref()
+                    .is_some_and(|r| r.revision() != c.route_revision) =>
+            {
+                c.closed.store(true, Relaxed);
+                Err(TxError::Connect("the route changed while connecting".into()))
+            }
             Ok(Ok(c)) => {
                 let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
                 b.next_allowed = None;

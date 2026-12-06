@@ -122,6 +122,9 @@ pub struct ProviderSpec {
     pub proxy: Option<String>,
     /// The upstream group its host names resolve through (#66); `None`: the location's default.
     pub dns_group: Option<String>,
+    /// Moves on when its route's definition or credentials do (#66): new connections, and calls
+    /// made through the old route are no longer joined.
+    pub route_revision: u64,
 }
 
 impl ProviderSpec {
@@ -137,6 +140,7 @@ impl ProviderSpec {
             mozilla_roots: c.mozilla_roots,
             proxy: c.proxy.clone(),
             dns_group: c.dns_group.clone(),
+            route_revision: 0,
         }
     }
 }
@@ -233,6 +237,10 @@ struct Spec {
     /// The routes the connections were built with (#66).
     proxy: Option<String>,
     dns_group: Option<String>,
+    route_revision: u64,
+    /// Moves on with every new set of connections (a new config, roots or route): a call made
+    /// on the old ones is never joined by one that starts after (#66).
+    connections: u64,
     /// The config with secrets resolved, or why it couldn't be (no call is made then).
     resolved: Result<Arc<Value>, Arc<str>>,
     redactor: Arc<Redactor>,
@@ -240,11 +248,14 @@ struct Spec {
 }
 
 /// A name and the generation (`gen_key`) its call runs under.
-type FlightKey = (Arc<str>, u64);
+/// A name, its generation and the connections a call is made on.
+type FlightKey = (Arc<str>, u64, u64);
 
 /// A call in flight: single-flight joins it, and its result is broadcast to every waiter.
 struct Flight {
     gen_key: u64,
+    /// The connections it was made on ([`Spec::connections`]).
+    connections: u64,
     epoch: u64,
     /// The verdict-set activation count when the call started: a call that spans an activation
     /// doesn't fill the RAM tier.
@@ -466,7 +477,7 @@ impl LookupClient {
         let ram = (opts.role == Role::Edge).then(|| RamTier::new(&spec.settings.cache));
         let adm = Admission::new(&spec.settings, now);
         let id: Arc<str> = spec.id.as_str().into();
-        let built = build_spec(&spec, secrets, &opts, &cancel, None, 0);
+        let built = build_spec(&spec, secrets, &opts, &cancel, None, 0, 0);
         let gen_key = built.gen_key;
         let inner = Arc::new(Inner {
             id,
@@ -551,7 +562,8 @@ impl LookupClient {
             || old.trust_store != spec.trust_store
             || old.mozilla_roots != spec.mozilla_roots
             || old.proxy != spec.proxy
-            || old.dns_group != spec.dns_group;
+            || old.dns_group != spec.dns_group
+            || old.route_revision != spec.route_revision;
         let generation_changed = *old.generation != *spec.generation;
         let opts = ClientOptions {
             role: self.inner.role,
@@ -565,7 +577,16 @@ impl LookupClient {
         } else {
             old.definition
         };
-        let built = build_spec(&spec, secrets, &opts, &self.inner.cancel, keep_ctx, definition);
+        let connections = old.connections.wrapping_add(u64::from(config_changed));
+        let built = build_spec(
+            &spec,
+            secrets,
+            &opts,
+            &self.inner.cancel,
+            keep_ctx,
+            definition,
+            connections,
+        );
         let gen_key = built.gen_key;
         self.inner.spec.store(Arc::new(built));
         if generation_changed {
@@ -866,7 +887,7 @@ impl LookupClient {
         if let Some(until) = lock(&self.inner.adm).paused_until(now) {
             return Err(Refusal::Paused { until });
         }
-        let key = (name.clone(), spec.gen_key);
+        let key = (name.clone(), spec.gen_key, spec.connections);
         if let Some(f) = flights.get(&key)
             && f.epoch == epoch
         {
@@ -1182,7 +1203,7 @@ impl LookupClient {
                     return None;
                 }
                 let mut flights = lock(&self.inner.flights);
-                let key = (name.clone(), spec.gen_key);
+                let key = (name.clone(), spec.gen_key, spec.connections);
                 if !call.skip_cache
                     && let Some(f) = flights.get(&key)
                     && f.epoch == epoch
@@ -1361,6 +1382,7 @@ impl Flight {
     fn new(spec: &Spec, epoch: u64, activation: u64) -> Self {
         Self {
             gen_key: spec.gen_key,
+            connections: spec.connections,
             epoch,
             activation,
             limit: async_timeout(&spec.settings),
@@ -1392,6 +1414,7 @@ fn build_spec(
     cancel: &CancellationToken,
     keep_ctx: Option<Arc<LookupCtx>>,
     definition: u64,
+    connections: u64,
 ) -> Spec {
     let module = opts.registry.get(&spec.module);
     let (resolved, redactor) = match secrets::resolve(&spec.config, secrets) {
@@ -1425,6 +1448,8 @@ fn build_spec(
         mozilla_roots: spec.mozilla_roots,
         proxy: spec.proxy.clone(),
         dns_group: spec.dns_group.clone(),
+        route_revision: spec.route_revision,
+        connections,
         resolved,
         redactor,
         ctx,
@@ -1649,7 +1674,7 @@ impl CallGuard {
             return;
         }
         let mut flights = lock(&self.inner.flights);
-        let key = (self.name.clone(), self.flight.gen_key);
+        let key = (self.name.clone(), self.flight.gen_key, self.flight.connections);
         if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &self.flight)) {
             flights.remove(&key);
         }

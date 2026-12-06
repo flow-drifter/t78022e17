@@ -338,13 +338,28 @@ impl Lookups {
             return;
         }
         self.secrets.store(Arc::clone(&values));
-        let specs = self.specs.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // A rotated proxy credential is a new route revision: new connections, and calls made
+        // through the route as it was are no longer joined (#66).
+        let mut specs = self.specs.lock().unwrap_or_else(|p| p.into_inner());
+        for spec in specs.values_mut() {
+            spec.route_revision = self.route_revision(spec);
+        }
+        let specs = specs.clone();
         let clients = self.clients.load_full();
         for (id, c) in clients.iter() {
             if let Some(spec) = specs.get(id) {
                 c.update(spec.clone(), &values);
             }
         }
+    }
+
+    /// The revision of the route a provider's own proxy is now (0: direct, or not in the
+    /// config): part of its spec, so a new one gives it new connections (#66).
+    fn route_revision(&self, spec: &ProviderSpec) -> u64 {
+        spec.proxy
+            .as_deref()
+            .and_then(|p| self.connections.names.routes()?.slot(p))
+            .map_or(0, |s| s.revision())
     }
 
     /// Applies a config (edge.md §13 "Lookup clients survive config activations").
@@ -386,7 +401,8 @@ impl Lookups {
             .iter()
             .filter(|(id, _)| required.contains(id.as_str()))
         {
-            let spec = ProviderSpec::from_edge(id, pc);
+            let mut spec = ProviderSpec::from_edge(id, pc);
+            spec.route_revision = self.route_revision(&spec);
             specs.insert(id.clone(), spec.clone());
             match old.get(id) {
                 Some(c) => {

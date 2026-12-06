@@ -213,6 +213,14 @@ impl DohTransport {
             return Ok(c);
         }
         let (s, route_revision) = self.connect().await?;
+        // The route moved on while it connected (#66): its sender is never handed out.
+        if self
+            .route
+            .as_ref()
+            .is_some_and(|r| r.revision() != route_revision)
+        {
+            return Err(TxError::Connect("the route changed while connecting".into()));
+        }
         let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         g.0 += 1;
         let generation = g.0;

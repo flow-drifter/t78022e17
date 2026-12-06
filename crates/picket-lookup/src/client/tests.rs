@@ -100,6 +100,7 @@ fn spec(id: &str, cfg: Value, settings: LookupSettings) -> ProviderSpec {
         mozilla_roots: false,
         proxy: None,
         dns_group: None,
+        route_revision: 0,
     }
 }
 
@@ -557,6 +558,32 @@ async fn single_flight_per_name() {
     assert_eq!(sources.iter().filter(|s| **s == Source::Call).count(), 1);
     assert_eq!(sources.iter().filter(|s| **s == Source::Joined).count(), 9);
     assert_eq!(f.client.metrics().calls, 1);
+}
+
+/// #66: a new route revision is new connections, and a lookup that starts after it never joins a
+/// call made on the old ones; the RAM tier's verdicts stay (no flush).
+#[tokio::test]
+async fn a_new_route_revision_is_new_connections_and_never_joins_an_older_call() {
+    let cfg = json!({"verdict": "block", "delay_ms": 200});
+    let f = fixture(cfg.clone());
+    let before = f.factory_calls.load(AtomicOrdering::SeqCst);
+    let c = f.client.clone();
+    let first = tokio::spawn(async move { sync(&c, "routed.example").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut routed = spec("p1", cfg, LookupSettings::default());
+    routed.proxy = Some("relay".into());
+    routed.route_revision = 7;
+    let eff = f.client.update(routed, &BTreeMap::new());
+    assert!(eff.config_changed, "a new route is new connections");
+    assert!(f.factory_calls.load(AtomicOrdering::SeqCst) > before);
+    let second = sync(&f.client, "routed.example").await;
+    assert_eq!(
+        source(&second),
+        Some(Source::Call),
+        "not joined to the call on the old route"
+    );
+    assert_eq!(source(&first.await.unwrap()), Some(Source::Call));
+    assert_eq!(f.module.calls(), 2);
 }
 
 #[tokio::test(start_paused = true)]
