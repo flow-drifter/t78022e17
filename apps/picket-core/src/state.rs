@@ -129,7 +129,7 @@ pub struct AppState {
     /// The bundles' compiled keys, as the compiler and the browser lists read and write them.
     pub keys: crate::compiler::keyset::Keys,
     /// The bundle compiler (bundles.md §1–§7).
-    pub compiler: crate::compiler::Compiler,
+    pub compiler: Arc<crate::compiler::Compiler>,
     /// Browser lists (bundles.md §8).
     pub lists: crate::lists::Lists,
     /// Async lookups, re-checks, verdict sets and self-tests (core.md §7).

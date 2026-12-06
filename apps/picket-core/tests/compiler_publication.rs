@@ -20,6 +20,12 @@ impl Publication for Recorder {
             self.0.lock().unwrap().push(c.clone());
         })
     }
+
+    fn retired<'a>(&'a self, _bundle: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn compact_verdict_set(&self, _provider: &str) {}
 }
 
 #[tokio::test(flavor = "multi_thread")]

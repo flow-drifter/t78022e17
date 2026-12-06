@@ -43,6 +43,15 @@
 //!
 //! The retry deadlines, the sweep and the times a build or failure records come from
 //! [`crate::clock::Clock`], so a test on a manual clock drives a retry without waiting.
+//!
+//! **What it reaches** (#18). Builds, tiering dry runs and warning checks take a [`BuildCx`], not
+//! core's state: the databases, key sets and feed stores they read and write, the configuration,
+//! the clock, the alerts, the heavy lane they run on, retention's account of their working sets,
+//! and the query-log partitions dry runs replay. The rest of core is reached only through the
+//! [`publication`] boundary: a commit's or a retirement's effects, and a verdict set's
+//! compaction, go out through [`publication::Publication`], and what edges are served is read
+//! through [`publication::Served`]. [`start`] is the one place that takes core's state: it
+//! assembles the context and registers the compiler with the feeds, the key sets and retention.
 
 pub mod api;
 pub mod assemble;
@@ -63,7 +72,7 @@ pub mod tier;
 pub mod warn;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -149,6 +158,58 @@ pub struct Pending {
     pub requested: Vec<String>,
     /// Failed bundles and when their retry is due ([`crate::clock::Clock::instant`]).
     pub retrying: Vec<(String, tokio::time::Instant)>,
+}
+
+/// What the compiler reaches (#18): its builds, its tiering dry runs and its warnings take this,
+/// not core's state. Assembled at start ([`BuildCx::of`]); what a commit sets off outside the
+/// compiler goes through its [`publication::Publication`], and the edges are read only through
+/// [`publication::Served`].
+#[derive(Clone)]
+pub struct BuildCx {
+    pub db: crate::db::Db,
+    pub compiler: Arc<Compiler>,
+    /// The bundles' key sets.
+    pub keys: keyset::Keys,
+    /// The feed stores builds read.
+    pub entries: crate::entries::Entries,
+    pub config: crate::config::ConfigStore,
+    pub clock: Arc<crate::clock::Clock>,
+    pub alerts: crate::alerts::Alerts,
+    /// Where blob and staging files are.
+    pub data_dir: std::path::PathBuf,
+    /// Where builds, dry runs and warning checks run.
+    pub heavy: crate::scheduler::HeavyLane,
+    /// Builds' working sets count toward the free space kept ([`crate::retention`]).
+    pub retention: crate::retention::Retention,
+    /// What edges are served now (overlay budgets).
+    pub served: Arc<dyn publication::Served>,
+    /// The query-log partitions a tiering dry run replays.
+    pub logs: crate::logs::LogStore,
+}
+
+impl BuildCx {
+    /// Core's own.
+    pub fn of(state: &AppState) -> Self {
+        Self {
+            db: state.db.clone(),
+            compiler: Arc::clone(&state.compiler),
+            keys: state.keys.clone(),
+            entries: state.entries.clone(),
+            config: state.config.clone(),
+            clock: Arc::clone(&state.clock),
+            alerts: state.alerts.clone(),
+            data_dir: state.data_dir.clone(),
+            heavy: state.scheduler.heavy.clone(),
+            retention: state.retention.clone(),
+            served: Arc::clone(&state.edges.publisher) as Arc<dyn publication::Served>,
+            logs: state.logs.writer().store().clone(),
+        }
+    }
+
+    /// The current settings snapshot.
+    pub fn settings(&self) -> Arc<crate::settings::Settings> {
+        self.config.settings()
+    }
 }
 
 /// The compiler runtime, one per running core.
@@ -422,7 +483,7 @@ impl Compiler {
 
     /// Asks for a build of `bundle` (merged with any pending request; run after the current build
     /// of the bundle ends).
-    pub fn request(&self, state: &SharedState, bundle: &str, req: Request, priority: Priority) {
+    pub fn request(&self, cx: &BuildCx, bundle: &str, req: Request, priority: Priority) {
         let submit = {
             let Ok(mut g) = self.inner.lock() else { return };
             g.requests.entry(bundle.to_string()).or_default().merge(req);
@@ -443,10 +504,9 @@ impl Compiler {
             }
         };
         if let Some(p) = submit {
-            let r = state
-                .scheduler
+            let r = cx
                 .heavy
-                .submit(p, Box::new(build::BuildJob::new(state.clone(), bundle)));
+                .submit(p, Box::new(build::BuildJob::new(cx.clone(), bundle)));
             if r == Submitted::Dropped
                 && let Ok(mut g) = self.inner.lock()
             {
@@ -471,7 +531,7 @@ impl Compiler {
         }
         Some(RunGuard {
             bundle: bundle.to_string(),
-            compiler: Weak::new(),
+            cx: None,
         })
     }
 
@@ -529,45 +589,45 @@ impl Compiler {
 /// runs the requests that arrived meanwhile.
 pub struct RunGuard {
     bundle: String,
-    compiler: Weak<AppState>,
+    /// What runs the requests that arrived meanwhile.
+    cx: Option<BuildCx>,
 }
 
 impl RunGuard {
-    pub(crate) fn attach(&mut self, state: &SharedState) {
-        self.compiler = Arc::downgrade(state);
+    pub(crate) fn attach(&mut self, cx: &BuildCx) {
+        self.cx = Some(cx.clone());
     }
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        let Some(state) = self.compiler.upgrade() else {
+        let Some(cx) = self.cx.take() else {
             return;
         };
-        if let Some(p) = state.compiler.end(&self.bundle) {
-            let r = state
-                .scheduler
+        if let Some(p) = cx.compiler.end(&self.bundle) {
+            let r = cx
                 .heavy
-                .submit(p, Box::new(build::BuildJob::new(state.clone(), &self.bundle)));
+                .submit(p, Box::new(build::BuildJob::new(cx.clone(), &self.bundle)));
             // A full heavy queue refused it: not queued, so the sweep resubmits the request
             // (#168).
             if r == Submitted::Dropped
-                && let Ok(mut g) = state.compiler.inner.lock()
+                && let Ok(mut g) = cx.compiler.inner.lock()
             {
                 g.queued.remove(&self.bundle);
             }
         }
-        state.compiler.touch();
+        cx.compiler.touch();
     }
 }
 
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
-pub async fn fail(state: &SharedState, bundle: &str, error: &str) {
+pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
-    let alerts = state.alerts.clone();
-    let st = state.clone();
-    let r = state
+    let alerts = cx.alerts.clone();
+    let st = cx.clone();
+    let r = cx
         .db
         .write(move |c| {
             // Stamped inside the write, as the failure is recorded, not when it was queued.
@@ -590,13 +650,13 @@ pub async fn fail(state: &SharedState, bundle: &str, error: &str) {
             Ok::<_, anyhow::Error>(ch)
         })
         .await;
-    state.keys.end_build(bundle);
+    cx.keys.end_build(bundle);
     match r {
-        Ok(ch) => state.alerts.announce(ch),
+        Ok(ch) => cx.alerts.announce(ch),
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
     }
-    state.compiler.schedule_retry(bundle, state.clock.instant());
-    state.compiler.announce(BuildEvent::Failed {
+    cx.compiler.schedule_retry(bundle, cx.clock.instant());
+    cx.compiler.announce(BuildEvent::Failed {
         bundle: bundle.to_string(),
         error: error.to_string(),
     });
@@ -604,11 +664,11 @@ pub async fn fail(state: &SharedState, bundle: &str, error: &str) {
 
 /// A deleted bundle: its compiled state goes (its versions age out with retention, while edges
 /// still run them).
-pub async fn retire(state: &SharedState, bundle: &str) -> anyhow::Result<()> {
+pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     let b = bundle.to_string();
-    let alerts = state.alerts.clone();
-    let keys = state.keys.clone();
-    let ch = state
+    let alerts = cx.alerts.clone();
+    let keys = cx.keys.clone();
+    let ch = cx
         .db
         .write(move |c| {
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
@@ -626,44 +686,45 @@ pub async fn retire(state: &SharedState, bundle: &str) -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(published.value)
         })
         .await?;
-    state.keys.end_build(bundle);
-    state.alerts.announce(ch);
+    cx.keys.end_build(bundle);
+    cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
-    state.edges.publisher.trigger(None);
-    // Its warnings resolve (bundles.md §3: no block bundle holds the feed any more).
-    warn::bundle_retired(state, bundle).await;
-    state.compiler.announce(BuildEvent::Retired {
+    // Edges get configs without it, and its warnings resolve (bundles.md §3: no block bundle
+    // holds the feed any more).
+    if let Some(p) = cx.compiler.publication() {
+        p.retired(bundle).await;
+    }
+    cx.compiler.announce(BuildEvent::Retired {
         bundle: bundle.to_string(),
     });
     Ok(())
 }
 
 /// The feeds' dirty set hands bundles to the compiler (feeds.md §3; bundles.md §2 "Triggers").
-struct Sink(Weak<AppState>);
+struct Sink(BuildCx);
 
 impl crate::feeds::dirty::BuildSink for Sink {
     fn build(&self, bundle: &str, feeds: Vec<String>) {
-        let Some(state) = self.0.upgrade() else { return };
         let req = Request {
             reasons: feeds.into_iter().map(|f| format!("feed {f}")).collect(),
             ..Request::default()
         };
-        state.compiler.request(&state, bundle, req, Priority::P0);
+        self.0.compiler.request(&self.0, bundle, req, Priority::P0);
     }
 }
 
 /// Requests a build of every bundle whose recorded state is behind its feeds or definition.
-pub async fn derive_pending(state: &SharedState, reason: &str) -> anyhow::Result<usize> {
-    let model = state.config.model().await?;
+pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize> {
+    let model = cx.config.model().await?;
     let specs: Vec<spec::Spec> = model
         .bundles
         .values()
         .map(|d| spec::Spec::of(d, &model))
         .collect();
     let specs2 = specs;
-    let now = state.clock.now();
-    let entries = state.entries.clone();
-    let (due, gone) = state
+    let now = cx.clock.now();
+    let entries = cx.entries.clone();
+    let (due, gone) = cx
         .db
         .read(move |c| {
             let rows = store::build_rows(c)?;
@@ -697,11 +758,11 @@ pub async fn derive_pending(state: &SharedState, reason: &str) -> anyhow::Result
         })
         .await?;
     for b in &gone {
-        retire(state, b).await?;
+        retire(cx, b).await?;
     }
     for b in &due {
-        state.compiler.request(
-            state,
+        cx.compiler.request(
+            cx,
             b,
             Request {
                 reasons: [reason.to_string()].into(),
@@ -711,16 +772,15 @@ pub async fn derive_pending(state: &SharedState, reason: &str) -> anyhow::Result
         );
     }
     // A changed tier or `hot_max_mib` is dry run as soon as it is seen (bundles.md §2 Tiering).
-    tier::submit_dry_runs(state).await;
+    tier::submit_dry_runs(cx).await;
     Ok(due.len())
 }
 
 /// What start does after a stop that may have interrupted builds (README §2 Restarts): empties
 /// the work tables (scratch of builds that will start over) and requests a build of every bundle
 /// behind its feeds or definition. Returns how many were requested.
-pub async fn recover(state: &SharedState) -> anyhow::Result<usize> {
-    state
-        .db
+pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
+    cx.db
         .write(|c| {
             for t in store::WORK_TABLES {
                 c.execute(&format!("DELETE FROM {t}"), [])?;
@@ -728,16 +788,16 @@ pub async fn recover(state: &SharedState) -> anyhow::Result<usize> {
             Ok::<_, anyhow::Error>(())
         })
         .await?;
-    state.keys.end_builds();
-    derive_pending(state, "start").await
+    cx.keys.end_builds();
+    derive_pending(cx, "start").await
 }
 
 /// A bundle whose key set is damaged: the mark is recorded in its row (a restart keeps it) and
 /// a full build is requested, its reason saying why. Runs on the runtime.
-fn damaged_key_set(state: &SharedState, bundle: &str, why: &str) {
+fn damaged_key_set(cx: &BuildCx, bundle: &str, why: &str) {
     let (b, w) = (bundle.to_string(), why.to_string());
-    let st = state.clone();
-    let reg = state.keys.registry().clone();
+    let st = cx.clone();
+    let reg = cx.keys.registry().clone();
     tokio::spawn(async move {
         // On the writer, in order with the commits: a full build that replaced the key set
         // meanwhile cleared the mark, and the row stays as it left it.
@@ -754,8 +814,8 @@ fn damaged_key_set(state: &SharedState, bundle: &str, why: &str) {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a damaged key set");
         }
     });
-    state.compiler.request(
-        state,
+    cx.compiler.request(
+        cx,
         bundle,
         Request {
             reasons: [format!("key set damaged: {why}")].into(),
@@ -768,72 +828,73 @@ fn damaged_key_set(state: &SharedState, bundle: &str, why: &str) {
 
 /// Starts the compiler: empties the work tables, registers with the feeds' dirty set, builds what
 /// is behind, and keeps the triggers and timers running.
-pub async fn start(state: &SharedState) -> anyhow::Result<()> {
-    state
-        .feeds
-        .dirty()
-        .set_sink(Box::new(Sink(Arc::downgrade(state))));
+pub async fn start(core: &SharedState) -> anyhow::Result<()> {
+    let cx = &BuildCx::of(core);
+    core.feeds.dirty().set_sink(Box::new(Sink(cx.clone())));
     // Subscribed before `recover` reads the model: a change committed meanwhile is seen again by
     // the watch below, never missed.
-    let config = state.config.subscribe();
+    let config = cx.config.subscribe();
     let start_generation = *config.borrow();
-    let n = recover(state).await?;
+    let n = recover(cx).await?;
     if n > 0 {
         tracing::info!(bundles = n, "bundles behind their feeds or definition build now");
     }
     // A damaged key set (found at start, or by a read or the scrub later) builds its bundle in
     // full (decision 0003, Start-up), whatever else the bundle waits for; other bundles' builds
     // go on as before.
-    // The hook may run on the database writer's thread: the work goes to the runtime.
-    let weak = Arc::downgrade(state);
+    // The hook may run on the database writer's thread: the work goes to the runtime. It holds
+    // core's state weakly: the key sets hold the hook.
+    let weak = Arc::downgrade(core);
     let rt = tokio::runtime::Handle::current();
-    state.keys.registry().on_damage(move |bundle, why| {
+    cx.keys.registry().on_damage(move |bundle, why| {
         let (weak, b, w) = (weak.clone(), bundle.to_string(), why.to_string());
         rt.spawn(async move {
             if let Some(st) = weak.upgrade() {
-                damaged_key_set(&st, &b, &w);
+                damaged_key_set(&BuildCx::of(&st), &b, &w);
             }
         });
     });
-    for (bundle, why) in state.keys.registry().damaged() {
-        damaged_key_set(state, &bundle, &why);
+    for (bundle, why) in cx.keys.registry().damaged() {
+        damaged_key_set(cx, &bundle, &why);
     }
-    state
-        .retention
-        .register(Arc::new(retention::BundleRetention::of(state)));
-    state
-        .retention
-        .register(Arc::new(retention::KeyHitRetention::of(state)));
-    state.compiler.saw_config(start_generation);
+    cx.retention
+        .register(Arc::new(retention::BundleRetention::of(core)));
+    cx.retention
+        .register(Arc::new(retention::KeyHitRetention::of(core)));
+    cx.compiler.saw_config(start_generation);
     // Warning re-checks a stop interrupted, and a pairing change made while core was down
     // (README §2 Restarts; bundles.md §3 When).
-    let model = state.config.model().await?;
-    let digest = warn::resume(state, &model).await?;
-    if let Ok(mut g) = state.compiler.pairing.lock() {
+    let model = cx.config.model().await?;
+    let digest = warn::resume(cx, &model).await?;
+    if let Ok(mut g) = cx.compiler.pairing.lock() {
         *g = Some(digest);
     }
-    spawn_config_watch(state.clone(), config);
-    spawn_sweep(state.clone());
-    spawn_daily(state.clone());
+    spawn_config_watch(cx.clone(), core.shutdown.clone(), config);
+    spawn_sweep(cx.clone(), core.shutdown.clone());
+    spawn_daily(cx.clone(), &core.scheduler, core.shutdown.clone());
     Ok(())
 }
 
 /// A definition change builds the bundle (bundles.md §2 "Triggers"); a deleted bundle retires.
-fn spawn_config_watch(state: SharedState, mut rx: tokio::sync::watch::Receiver<u64>) {
+fn spawn_config_watch(
+    cx: BuildCx,
+    shutdown: tokio_util::sync::CancellationToken,
+    mut rx: tokio::sync::watch::Receiver<u64>,
+) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = state.shutdown.cancelled() => return,
+                _ = shutdown.cancelled() => return,
                 r = rx.changed() => if r.is_err() { return },
             }
             let generation = *rx.borrow_and_update();
-            if let Err(e) = derive_pending(&state, "definition change").await {
+            if let Err(e) = derive_pending(&cx, "definition change").await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot check bundles after a configuration change");
             }
             // A changed safety_check_against or allow/block pairing re-checks every warning (bundles.md §3).
-            if let Ok(model) = state.config.model().await {
+            if let Ok(model) = cx.config.model().await {
                 let d = warn::pairing_digest(&model);
-                let changed = state
+                let changed = cx
                     .compiler
                     .pairing
                     .lock()
@@ -844,30 +905,30 @@ fn spawn_config_watch(state: SharedState, mut rx: tokio::sync::watch::Receiver<u
                     })
                     .unwrap_or(false);
                 if changed {
-                    warn::pairing_changed(&state, d).await;
+                    warn::pairing_changed(&cx, d).await;
                 }
             }
-            state.compiler.saw_config(generation);
+            cx.compiler.saw_config(generation);
         }
     });
 }
 
 /// Retries failed builds and submissions the full heavy queue refused: at once, then
 /// [`SWEEP_EVERY`] after each sweep, on the core's clock.
-fn spawn_sweep(state: SharedState) {
+fn spawn_sweep(cx: BuildCx, shutdown: tokio_util::sync::CancellationToken) {
     // The first deadline is taken here, not when the task first runs, so a manual clock advanced
     // right after the start still passes it.
-    let mut next = state.clock.instant();
+    let mut next = cx.clock.instant();
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = state.shutdown.cancelled() => return,
-                _ = state.clock.sleep_until(next) => {}
+                _ = shutdown.cancelled() => return,
+                _ = cx.clock.sleep_until(next) => {}
             }
-            let now = state.clock.instant();
+            let now = cx.clock.instant();
             next = now + SWEEP_EVERY;
             let (retry, resubmit): (Vec<String>, Vec<(String, Priority)>) = {
-                let Ok(mut g) = state.compiler.inner.lock() else {
+                let Ok(mut g) = cx.compiler.inner.lock() else {
                     continue;
                 };
                 let retry: Vec<String> = g
@@ -888,8 +949,8 @@ fn spawn_sweep(state: SharedState) {
                 (retry, resubmit)
             };
             for b in retry {
-                state.compiler.request(
-                    &state,
+                cx.compiler.request(
+                    &cx,
                     &b,
                     Request {
                         reasons: ["retry after a failed build".into()].into(),
@@ -899,46 +960,45 @@ fn spawn_sweep(state: SharedState) {
                 );
             }
             for (b, p) in resubmit {
-                state.compiler.request(&state, &b, Request::default(), p);
+                cx.compiler.request(&cx, &b, Request::default(), p);
             }
         }
     });
 }
 
 /// The daily compaction backstop (old bases, long chains) and the daily re-rank (P2).
-fn spawn_daily(state: SharedState) {
-    let st = state.clone();
-    state.scheduler.every(
-        Duration::from_secs(3600),
-        DAILY,
-        state.shutdown.clone(),
-        move |_| {
-            let st = st.clone();
-            tokio::spawn(async move {
-                let Ok(model) = st.config.model().await else {
-                    return;
-                };
-                for (id, def) in &model.bundles {
-                    let spec = spec::Spec::of(def, &model);
-                    if !spec.has_edge_bundle() {
-                        continue;
-                    }
-                    let rerank = spec.cold_capable() && spec.hot_max_mib.is_some();
-                    st.compiler.request(
-                        &st,
-                        id,
-                        Request {
-                            reasons: ["daily compaction and re-rank".into()].into(),
-                            rerank,
-                            force: true,
-                            ..Request::default()
-                        },
-                        Priority::P2,
-                    );
+fn spawn_daily(
+    cx: BuildCx,
+    scheduler: &crate::scheduler::Scheduler,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let st = cx;
+    scheduler.every(Duration::from_secs(3600), DAILY, shutdown, move |_| {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let Ok(model) = st.config.model().await else {
+                return;
+            };
+            for (id, def) in &model.bundles {
+                let spec = spec::Spec::of(def, &model);
+                if !spec.has_edge_bundle() {
+                    continue;
                 }
-            });
-        },
-    );
+                let rerank = spec.cold_capable() && spec.hot_max_mib.is_some();
+                st.compiler.request(
+                    &st,
+                    id,
+                    Request {
+                        reasons: ["daily compaction and re-rank".into()].into(),
+                        rerank,
+                        force: true,
+                        ..Request::default()
+                    },
+                    Priority::P2,
+                );
+            }
+        });
+    });
 }
 
 /// What the UI shows for one bundle (core.md §12 Bundles).
@@ -965,13 +1025,13 @@ pub struct BundleStatus {
 }
 
 /// Every bundle's status.
-pub async fn statuses(state: &SharedState) -> anyhow::Result<Vec<BundleStatus>> {
-    let model = state.config.model().await?;
-    let rows = state
+pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
+    let model = cx.config.model().await?;
+    let rows = cx
         .db
         .read(|c| Ok::<_, anyhow::Error>(store::build_rows(c)?))
         .await?;
-    let open: BTreeMap<String, i64> = state
+    let open: BTreeMap<String, i64> = cx
         .db
         .read(|c| {
             let mut st = c.prepare(
@@ -994,7 +1054,7 @@ pub async fn statuses(state: &SharedState) -> anyhow::Result<Vec<BundleStatus>> 
                 purpose: d.purpose.as_str().into(),
                 status: r.map_or("never".into(), |r| r.status.clone()),
                 error: r.and_then(|r| r.error.clone()),
-                building: state.compiler.busy(&d.id),
+                building: cx.compiler.busy(&d.id),
                 head: r.and_then(|r| r.head_id.clone()),
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),

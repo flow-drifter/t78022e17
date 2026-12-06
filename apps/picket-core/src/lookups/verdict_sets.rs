@@ -1375,7 +1375,7 @@ async fn compaction(
             }
             Some((_, _, bundle, part)) => {
                 state.compiler.request(
-                    state,
+                    &crate::compiler::BuildCx::of(state),
                     &bundle,
                     crate::compiler::Request {
                         reasons: BTreeSet::from([format!(

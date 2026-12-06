@@ -192,7 +192,7 @@ async fn a_build_that_changes_nothing_keeps_the_head() {
     let before = versions(&c).await;
     for _ in 0..2 {
         c.state.compiler.request(
-            &c.state,
+            &picket_core::compiler::BuildCx::of(&c.state),
             "pb",
             picket_core::compiler::Request {
                 reasons: ["forced".to_string()].into(),
@@ -462,7 +462,7 @@ async fn a_fresh_build_stages_its_keys() {
         })
         .await
         .unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "sb");
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "sb");
     let mut saw_keys = false;
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
@@ -523,8 +523,8 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
         }
     };
     // A build stopped right before its commit while retention runs.
-    picket_core::compiler::retire(&c.state, "gb").await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "gb");
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb").await.unwrap();
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
         job.step().await.unwrap();
@@ -542,8 +542,8 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
     );
     // A build that never commits (stopped before its commit, then a start empties its work
     // tables): its files have rows, which retention collects.
-    picket_core::compiler::retire(&c.state, "gb").await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "gb");
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb").await.unwrap();
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
         assert_ne!(job.phase_name(), "done");
         job.step().await.unwrap();
@@ -608,7 +608,7 @@ async fn descendant_expansion_is_bounded_per_step() {
     build(&c, "eb").await.unwrap();
     text.push_str("||big.example^\n");
     save(&c, "ef", &text).await;
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "eb");
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "eb");
     assert_eq!(job.phase_name(), "setup");
     let mut steps = 0;
     let count = || async { c.state.keys.work_rows("eb", "bundle_build_keys").unwrap() };
@@ -696,7 +696,7 @@ async fn exact_rewrite_order_incremental_equals_fresh() {
     let (_, st) = get(&c, "/bundles/rb/status").await;
     assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
     // From scratch.
-    picket_core::compiler::retire(&c.state, "rb").await.unwrap();
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb").await.unwrap();
     let fresh = build(&c, "rb").await.unwrap();
     assert_eq!(decisions_of(&c, &fresh, &names), want, "fresh");
 }
@@ -1149,7 +1149,7 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
         .await;
         let before = testkit::view(&c.state, "ff").unwrap();
         assert_eq!(before.segs.len(), 2);
-        let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "fb");
+        let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "fb");
         // Past its setup the build has its snapshot; one step more and it is reading changes.
         while job.phase_name() == "setup" {
             job.step().await.unwrap();
@@ -1227,7 +1227,7 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
             })
             .await
             .unwrap();
-        let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), "pr");
+        let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "pr");
         while job.phase_name() == "setup" {
             job.step().await.unwrap();
         }
@@ -1270,7 +1270,7 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
 /// Builds `bundle` and drives its tiering to a fixed point ([`settle_tiered`]).
 async fn build_tiered(c: &Core, bundle: &str) -> Option<String> {
     c.state.compiler.request(
-        &c.state,
+        &picket_core::compiler::BuildCx::of(&c.state),
         bundle,
         picket_core::compiler::Request {
             reasons: ["test".to_string()].into(),
@@ -1300,7 +1300,7 @@ async fn settle_tiered(c: &Core, bundle: &str) -> Option<String> {
         // Rather than waiting for the analysis loop's minute: registers the dry runs due,
         // releases a reported one, and asks for the build that applies it. First, so `settle`
         // never waits for a split whose dry run nobody has submitted yet.
-        picket_core::compiler::tier::submit_dry_runs(&c.state).await;
+        picket_core::compiler::tier::submit_dry_runs(&picket_core::compiler::BuildCx::of(&c.state)).await;
         // The dry run itself runs on the heavy lane, and the build it releases on the compiler.
         common::idle(c).await;
         let next = settle(c, bundle).await;
@@ -1328,7 +1328,7 @@ fn staging_scratch_flags(staging: &std::path::Path) -> (bool, bool) {
 }
 
 async fn step_manual_build_until_spill(c: &Core, bundle: &str, force_spills: bool) {
-    let mut job = picket_core::compiler::build::BuildJob::new(c.state.clone(), bundle);
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), bundle);
     let mut saw_work = false;
     let mut saw_spill = false;
     let mut saw_ip_spill = false;
@@ -1544,7 +1544,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         )
         .await;
         step_manual_build_until_spill(&c, "m-edge", force_spills).await;
-        let recovered = picket_core::compiler::recover(&c.state).await.unwrap();
+        let recovered = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state)).await.unwrap();
         assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
         let h4 = settle_tiered(&c, "m-edge").await.unwrap();
         assert_eq!(c.state.keys.work_files(), 0);

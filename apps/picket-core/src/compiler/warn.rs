@@ -59,6 +59,7 @@ use picket_rules::{BundleMatcher, Flags, Kind};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
+use super::BuildCx;
 use super::keyset::BuildKeys;
 use super::source::View;
 use super::spec::{self, Runs, Spec};
@@ -67,7 +68,6 @@ use crate::config::model::{BundlePurpose, Model};
 use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
-use crate::state::SharedState;
 
 /// Keyed rules one warn or allow bundle may hold in memory for matching.
 pub const MAX_MATCHER_KEYS: usize = 2_000_000;
@@ -614,11 +614,11 @@ pub struct WarnCheck {
 
 impl WarnCheck {
     /// The check for a build of `ctx`'s bundle (`None`: nothing concerns it).
-    pub async fn new(state: &SharedState, ctx: &super::build::Ctx) -> Result<Option<WarnCheck>> {
+    pub async fn new(cx: &BuildCx, ctx: &super::build::Ctx) -> Result<Option<WarnCheck>> {
         if ctx.spec.purpose != BundlePurpose::Block {
             return Ok(None);
         }
-        let model = state.config.model().await?;
+        let model = cx.config.model().await?;
         let (warn, allow) = concerned(&model, &ctx.spec.id);
         if warn.is_empty() && allow.is_empty() {
             return Ok(None);
@@ -643,12 +643,12 @@ impl WarnCheck {
     }
 }
 
-async fn load_next_matcher(state: &SharedState, w: &mut WarnCheck) -> Result<()> {
+async fn load_next_matcher(cx: &BuildCx, w: &mut WarnCheck) -> Result<()> {
     let id = w.ids[w.next].clone();
     let model = w.model.clone();
     let loading = w.loading.take();
-    let entries = state.entries.clone();
-    let (loading, done) = state
+    let entries = cx.entries.clone();
+    let (loading, done) = cx
         .db
         .read(move |c| {
             let mut l = match loading {
@@ -676,20 +676,20 @@ async fn load_next_matcher(state: &SharedState, w: &mut WarnCheck) -> Result<()>
 }
 
 async fn check_keys_step(
-    state: &SharedState,
+    cx: &BuildCx,
     ctx: &super::build::Ctx,
     w: &mut WarnCheck,
     matchers: Arc<BTreeMap<String, Option<Matcher>>>,
     no_ips: bool,
 ) -> Result<bool> {
     let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
-    let entries = state.entries.clone();
+    let entries = cx.entries.clone();
     let warn = w.warn.clone();
     let cursor = w.cursor.clone();
-    let keyset = state.keys.clone();
+    let keyset = cx.keys.clone();
     let fresh = ctx.mode == super::build::Mode::Fresh;
     let ordered_in = w.ordered.take();
-    let (ops, last, ordered_back) = state
+    let (ops, last, ordered_back) = cx
         .db
         .read(move |c| {
             let view = View::new(&entries, &spec, &runs);
@@ -713,7 +713,7 @@ async fn check_keys_step(
             Ok::<_, anyhow::Error>((ops, last, ordered))
         })
         .await?;
-    apply_ops(state, ops).await?;
+    apply_ops(cx, ops).await?;
     match last {
         Some(k) => {
             w.cursor = k;
@@ -726,22 +726,22 @@ async fn check_keys_step(
     }
     let done = w.keys_done && (!w.ip_too || no_ips);
     if done {
-        record_checks(state, pairs(&ctx.spec.id, &w.outcomes)).await?;
+        record_checks(cx, pairs(&ctx.spec.id, &w.outcomes)).await?;
     }
     Ok(done)
 }
 
 async fn check_ips_step(
-    state: &SharedState,
+    cx: &BuildCx,
     ctx: &super::build::Ctx,
     w: &mut WarnCheck,
     matchers: Arc<BTreeMap<String, Option<Matcher>>>,
 ) -> Result<bool> {
     let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
-    let entries = state.entries.clone();
+    let entries = cx.entries.clone();
     let warn = w.warn.clone();
     let at = w.ip_at.clone();
-    let (ops, next) = state
+    let (ops, next) = cx
         .db
         .read(move |c| {
             let view = View::new(&entries, &spec, &runs);
@@ -752,28 +752,28 @@ async fn check_ips_step(
             Ok::<_, anyhow::Error>((ops, next))
         })
         .await?;
-    apply_ops(state, ops).await?;
+    apply_ops(cx, ops).await?;
     match next {
         Some(n) => {
             w.ip_at = n;
             Ok(false)
         }
         None => {
-            record_checks(state, pairs(&ctx.spec.id, &w.outcomes)).await?;
+            record_checks(cx, pairs(&ctx.spec.id, &w.outcomes)).await?;
             Ok(true)
         }
     }
 }
 
 /// One step of a build's warning check; `Ok(true)` when it is done.
-pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Result<bool> {
+pub async fn check_step(cx: &BuildCx, ctx: &mut super::build::Ctx) -> Result<bool> {
     let Some(mut w) = ctx.warn.take() else {
         return Ok(true);
     };
     // Load the matchers, a page per step.
     if w.matchers.is_none() {
         if w.next < w.ids.len() {
-            load_next_matcher(state, &mut w).await?;
+            load_next_matcher(cx, &mut w).await?;
             ctx.warn = Some(w);
             return Ok(false);
         }
@@ -782,9 +782,9 @@ pub async fn check_step(state: &SharedState, ctx: &mut super::build::Ctx) -> Res
     let matchers = w.matchers.clone().unwrap_or_default();
     let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
     let done = if !w.keys_done {
-        check_keys_step(state, ctx, &mut w, matchers, no_ips).await?
+        check_keys_step(cx, ctx, &mut w, matchers, no_ips).await?
     } else {
-        check_ips_step(state, ctx, &mut w, matchers).await?
+        check_ips_step(cx, ctx, &mut w, matchers).await?
     };
     if !done {
         ctx.warn = Some(w);
@@ -978,13 +978,12 @@ pub fn safety_checks(
 
 /// Records how the safety checks of `rows` ended (core.db `safety_checks`); a gone reference
 /// bundle's rows go.
-async fn record_checks(state: &SharedState, rows: Vec<(String, String, Checked)>) -> Result<()> {
+async fn record_checks(cx: &BuildCx, rows: Vec<(String, String, Checked)>) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
     let at = crate::util::now_ts();
-    state
-        .db
+    cx.db
         .write(move |c| {
             let tx = c.transaction()?;
             for (bundle, reference, o) in rows {
@@ -1019,12 +1018,12 @@ async fn record_checks(state: &SharedState, rows: Vec<(String, String, Checked)>
 }
 
 /// Applies warning changes in their own transaction.
-async fn apply_ops(state: &SharedState, ops: Vec<WarnOp>) -> Result<()> {
+async fn apply_ops(cx: &BuildCx, ops: Vec<WarnOp>) -> Result<()> {
     if ops.is_empty() {
         return Ok(());
     }
-    let alerts = state.alerts.clone();
-    let ch = state
+    let alerts = cx.alerts.clone();
+    let ch = cx
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -1035,7 +1034,7 @@ async fn apply_ops(state: &SharedState, ops: Vec<WarnOp>) -> Result<()> {
             Ok::<_, anyhow::Error>(ch)
         })
         .await?;
-    state.alerts.announce(ch);
+    cx.alerts.announce(ch);
     Ok(())
 }
 
@@ -1362,8 +1361,8 @@ pub fn apply(
 /// with a downloaded feed, or with warnings of its own to resolve (its last downloaded feed went);
 /// a block bundle whose definition or IP rules changed re-checks its open warnings
 /// (`structural`: a feed left it, an IP rule went; bundles.md §3 "When").
-pub async fn bundle_built(state: &SharedState, bundle: &str, structural: bool) {
-    let Ok(model) = state.config.model().await else {
+pub async fn bundle_built(cx: &BuildCx, bundle: &str, structural: bool) {
+    let Ok(model) = cx.config.model().await else {
         return;
     };
     let Some(def) = model.bundles.get(bundle) else {
@@ -1376,35 +1375,33 @@ pub async fn bundle_built(state: &SharedState, bundle: &str, structural: bool) {
                 .feeds
                 .iter()
                 .any(|f| model.feeds.get(&f.feed).is_some_and(|fd| !fd.is_manual()));
-            (downloaded || has_open(state, "by_bundle_id", bundle).await)
-                .then(|| Target::By(bundle.to_string()))
+            (downloaded || has_open(cx, "by_bundle_id", bundle).await).then(|| Target::By(bundle.to_string()))
         }
-        BundlePurpose::Block if structural && has_open(state, "bundle_id", bundle).await => {
+        BundlePurpose::Block if structural && has_open(cx, "bundle_id", bundle).await => {
             Some(Target::Block(bundle.to_string()))
         }
         _ => None,
     };
     if let Some(t) = target {
-        request(state, t).await;
+        request(cx, t).await;
     }
 }
 
 /// A deleted bundle: its open warnings (as the block bundle or as the warn or allow bundle)
 /// resolve (bundles.md §3).
-pub async fn bundle_retired(state: &SharedState, bundle: &str) {
-    if has_open(state, "bundle_id", bundle).await {
-        request(state, Target::Block(bundle.to_string())).await;
+pub async fn bundle_retired(cx: &BuildCx, bundle: &str) {
+    if has_open(cx, "bundle_id", bundle).await {
+        request(cx, Target::Block(bundle.to_string())).await;
     }
-    if has_open(state, "by_bundle_id", bundle).await {
-        request(state, Target::By(bundle.to_string())).await;
+    if has_open(cx, "by_bundle_id", bundle).await {
+        request(cx, Target::By(bundle.to_string())).await;
     }
 }
 
 /// True when a warning with `col` = `id` is open.
-async fn has_open(state: &SharedState, col: &'static str, id: &str) -> bool {
+async fn has_open(cx: &BuildCx, col: &'static str, id: &str) -> bool {
     let id = id.to_string();
-    state
-        .db
+    cx.db
         .read(move |c| {
             Ok::<_, anyhow::Error>(
                 c.query_row(
@@ -1453,9 +1450,9 @@ impl Target {
 }
 
 /// Records a re-check (README §2 Restarts: it survives a stop) and queues it.
-pub async fn request(state: &SharedState, target: Target) {
+pub async fn request(cx: &BuildCx, target: Target) {
     let key = target.key();
-    let r = state
+    let r = cx
         .db
         .write(move |c| {
             Ok::<_, anyhow::Error>(c.query_row(
@@ -1467,28 +1464,28 @@ pub async fn request(state: &SharedState, target: Target) {
         })
         .await;
     match r {
-        Ok(seq) => submit(state, target, seq),
+        Ok(seq) => submit(cx, target, seq),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a warning re-check; it runs now");
-            submit(state, target, 0);
+            submit(cx, target, 0);
         }
     }
 }
 
-fn submit(state: &SharedState, target: Target, seq: i64) {
+fn submit(cx: &BuildCx, target: Target, seq: i64) {
     let job: Box<dyn HeavyJob> = match target {
-        Target::Block(b) => Box::new(ResolveJob::new(state.clone(), b, seq)),
-        Target::All => Box::new(RecheckJob::new(state.clone(), None).with_seq(seq)),
-        Target::By(b) => Box::new(RecheckJob::new(state.clone(), Some(b)).with_seq(seq)),
+        Target::Block(b) => Box::new(ResolveJob::new(cx.clone(), b, seq)),
+        Target::All => Box::new(RecheckJob::new(cx.clone(), None).with_seq(seq)),
+        Target::By(b) => Box::new(RecheckJob::new(cx.clone(), Some(b)).with_seq(seq)),
     };
-    if state.scheduler.heavy.submit(Priority::P2, job) == crate::scheduler::Submitted::Dropped {
+    if cx.heavy.submit(Priority::P2, job) == crate::scheduler::Submitted::Dropped {
         tracing::warn!("the heavy queue refused a warning re-check; it runs at the next start");
     }
 }
 
 /// Drops a finished re-check's row unless a newer request came meanwhile.
-async fn finished(state: &SharedState, key: String, seq: i64) {
-    let r = state
+async fn finished(cx: &BuildCx, key: String, seq: i64) {
+    let r = cx
         .db
         .write(move |c| {
             c.execute(
@@ -1506,10 +1503,10 @@ async fn finished(state: &SharedState, key: String, seq: i64) {
 /// At start (README §2 Restarts): runs every recorded re-check again, and re-checks everything
 /// when the `safety_check_against` / pairing digest isn't the one the warnings were last checked against.
 /// Returns the digest now in force.
-pub async fn resume(state: &SharedState, model: &Model) -> Result<String> {
+pub async fn resume(cx: &BuildCx, model: &Model) -> Result<String> {
     let digest = pairing_digest(model);
     let d = digest.clone();
-    let (pending, changed) = state
+    let (pending, changed) = cx
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -1544,8 +1541,8 @@ pub async fn resume(state: &SharedState, model: &Model) -> Result<String> {
     }
     for (key, seq) in pending {
         match Target::parse(&key) {
-            Some(t) => submit(state, t, seq),
-            None => finished(state, key, seq).await,
+            Some(t) => submit(cx, t, seq),
+            None => finished(cx, key, seq).await,
         }
     }
     Ok(digest)
@@ -1553,8 +1550,8 @@ pub async fn resume(state: &SharedState, model: &Model) -> Result<String> {
 
 /// A configuration change of a `safety_check_against` or of which allow bundles a profile pairs with which
 /// block bundles: the new digest is stored with a full re-check, in one transaction.
-pub async fn pairing_changed(state: &SharedState, digest: String) {
-    let r = state
+pub async fn pairing_changed(cx: &BuildCx, digest: String) {
+    let r = cx
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -1573,18 +1570,18 @@ pub async fn pairing_changed(state: &SharedState, digest: String) {
         })
         .await;
     match r {
-        Ok(seq) => submit(state, Target::All, seq),
+        Ok(seq) => submit(cx, Target::All, seq),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a warning re-check; it runs now");
-            submit(state, Target::All, 0);
+            submit(cx, Target::All, 0);
         }
     }
 }
 
 /// Re-checks warnings against warn/allow bundle `by` (all of them with `None`) in one go
 /// (tests).
-pub async fn recheck(state: &SharedState, by: Option<&str>) -> Result<()> {
-    let mut job = RecheckJob::new(state.clone(), by.map(str::to_string));
+pub async fn recheck(cx: &BuildCx, by: Option<&str>) -> Result<()> {
+    let mut job = RecheckJob::new(cx.clone(), by.map(str::to_string));
     while job.run_step().await? == Step::More {}
     Ok(())
 }
@@ -1634,7 +1631,7 @@ enum RStage {
 /// warn or allow bundle at a time (its matcher in memory), each block bundle it concerns in
 /// pages of candidates, then its open warnings in pages.
 pub struct RecheckJob {
-    state: SharedState,
+    cx: BuildCx,
     by: Option<String>,
     target: String,
     /// The `warning_rechecks` request this job carries out (0: none recorded).
@@ -1662,13 +1659,13 @@ type KeyedBatchResult = (
 type PatternBatchResult = (Vec<WarnOp>, Option<(usize, Option<KeyCursor>)>);
 
 impl RecheckJob {
-    pub fn new(state: SharedState, by: Option<String>) -> Self {
+    pub fn new(cx: BuildCx, by: Option<String>) -> Self {
         let target = match &by {
             Some(b) => Target::By(b.clone()).key(),
             None => Target::All.key(),
         };
         Self {
-            state,
+            cx,
             by,
             target,
             seq: 0,
@@ -1705,7 +1702,7 @@ impl RecheckJob {
                 return Ok(None);
             };
             let spec = Spec::of(def, &model);
-            let snapshot = spec::snapshot(&self.state.entries, &spec);
+            let snapshot = spec::snapshot(&self.cx.entries, &spec);
             self.block = Some((spec, snapshot));
         }
         Ok(self.block.clone().map(|(s, r)| (s, r.runs, id)))
@@ -1848,7 +1845,7 @@ impl RecheckJob {
         let stage = std::mem::replace(&mut self.stage, RStage::Done);
         self.stage = match stage {
             RStage::Start => {
-                let model = self.state.config.model().await?;
+                let model = self.cx.config.model().await?;
                 let mut by_matcher: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 for b in model
                     .bundles
@@ -1882,9 +1879,9 @@ impl RecheckJob {
                 };
                 let model = self.model()?;
                 let loading = self.loading.take();
-                let entries = self.state.entries.clone();
+                let entries = self.cx.entries.clone();
                 let (loading, done) = self
-                    .state
+                    .cx
                     .db
                     .read(move |c| {
                         let mut l = match loading {
@@ -1935,10 +1932,10 @@ impl RecheckJob {
                 };
                 let matcher = self.matcher.clone().ok_or_else(|| anyhow!("no matcher"))?;
                 let model = self.model()?;
-                let entries = self.state.entries.clone();
+                let entries = self.cx.entries.clone();
                 let ordered_in = self.keyed_src.take();
                 let (ops, next, ordered_back) = self
-                    .state
+                    .cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1955,7 +1952,7 @@ impl RecheckJob {
                     })
                     .await?;
                 apply_ops(
-                    &self.state,
+                    &self.cx,
                     ops.into_iter()
                         .filter(|o| matches!(o, WarnOp::Hold { .. }))
                         .collect(),
@@ -1986,9 +1983,9 @@ impl RecheckJob {
                 };
                 let matcher = self.matcher.clone().ok_or_else(|| anyhow!("no matcher"))?;
                 let model = self.model()?;
-                let entries = self.state.entries.clone();
+                let entries = self.cx.entries.clone();
                 let (ops, next) = self
-                    .state
+                    .cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1997,7 +1994,7 @@ impl RecheckJob {
                     })
                     .await?;
                 apply_ops(
-                    &self.state,
+                    &self.cx,
                     ops.into_iter()
                         .filter(|o| matches!(o, WarnOp::Hold { .. }))
                         .collect(),
@@ -2023,9 +2020,9 @@ impl RecheckJob {
                     return Ok(self.set(next));
                 }
                 let model = self.model()?;
-                let entries = self.state.entries.clone();
+                let entries = self.cx.entries.clone();
                 let (ops, next) = self
-                    .state
+                    .cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -2037,7 +2034,7 @@ impl RecheckJob {
                     })
                     .await?;
                 apply_ops(
-                    &self.state,
+                    &self.cx,
                     ops.into_iter()
                         .filter(|o| matches!(o, WarnOp::Hold { .. }))
                         .collect(),
@@ -2063,13 +2060,13 @@ impl RecheckJob {
                             .map(|b| (b.clone(), by.clone(), o))
                             .collect(),
                     };
-                    record_checks(&self.state, rows).await?;
+                    record_checks(&self.cx, rows).await?;
                 }
                 let matcher = self.matcher.clone();
                 let model = self.model()?;
-                let entries = self.state.entries.clone();
+                let entries = self.cx.entries.clone();
                 let (ops, last) = self
-                    .state
+                    .cx
                     .db
                     .read(move |c| {
                         let open: Vec<OpenWarning> = open_page(c, "by_bundle_id", Some(&by), cursor)?;
@@ -2085,7 +2082,7 @@ impl RecheckJob {
                         Ok::<_, anyhow::Error>((ops, last))
                     })
                     .await?;
-                apply_ops(&self.state, ops).await?;
+                apply_ops(&self.cx, ops).await?;
                 match last {
                     Some(cursor) => RStage::Resolve { m, cursor },
                     None => self.after_matcher(m),
@@ -2097,9 +2094,9 @@ impl RecheckJob {
                 } else {
                     let checked: BTreeSet<String> = self.ids.iter().map(|(id, _)| id.clone()).collect();
                     let model = self.model()?;
-                    let entries = self.state.entries.clone();
+                    let entries = self.cx.entries.clone();
                     let (ops, last) = self
-                        .state
+                        .cx
                         .db
                         .read(move |c| {
                             let open = open_page(c, "by_bundle_id", None, cursor)?;
@@ -2115,7 +2112,7 @@ impl RecheckJob {
                             Ok::<_, anyhow::Error>((ops, last))
                         })
                         .await?;
-                    apply_ops(&self.state, ops).await?;
+                    apply_ops(&self.cx, ops).await?;
                     match last {
                         Some(cursor) => RStage::Orphans { cursor },
                         None => RStage::Done,
@@ -2143,7 +2140,7 @@ impl RecheckJob {
     /// The re-check ran to its end: its record goes unless a newer request came.
     async fn done(&mut self) {
         if self.seq > 0 {
-            finished(&self.state, self.target.clone(), self.seq).await;
+            finished(&self.cx, self.target.clone(), self.seq).await;
             self.seq = 0;
         }
     }
@@ -2200,7 +2197,7 @@ impl HeavyJob for RecheckJob {
 /// pairing or its entry is gone ([`holds`] without the matcher: the warn or allow bundle's own
 /// changes re-check through [`RecheckJob`]). A heavy-lane P2 job, a page of warnings per step.
 pub struct ResolveJob {
-    state: SharedState,
+    cx: BuildCx,
     bundle: String,
     target: String,
     seq: i64,
@@ -2209,10 +2206,10 @@ pub struct ResolveJob {
 }
 
 impl ResolveJob {
-    pub fn new(state: SharedState, bundle: String, seq: i64) -> Self {
+    pub fn new(cx: BuildCx, bundle: String, seq: i64) -> Self {
         let target = Target::Block(bundle.clone()).key();
         Self {
-            state,
+            cx,
             bundle,
             target,
             seq,
@@ -2225,15 +2222,15 @@ impl ResolveJob {
         let model = match &self.model {
             Some(m) => m.clone(),
             None => {
-                let m = Arc::new(self.state.config.model().await?);
+                let m = Arc::new(self.cx.config.model().await?);
                 self.model = Some(m.clone());
                 m
             }
         };
         let (bundle, cursor) = (self.bundle.clone(), self.cursor);
-        let entries = self.state.entries.clone();
+        let entries = self.cx.entries.clone();
         let (ops, last) = self
-            .state
+            .cx
             .db
             .read(move |c| {
                 let open = open_page(c, "bundle_id", Some(&bundle), cursor)?;
@@ -2249,7 +2246,7 @@ impl ResolveJob {
                 Ok::<_, anyhow::Error>((ops, last))
             })
             .await?;
-        apply_ops(&self.state, ops).await?;
+        apply_ops(&self.cx, ops).await?;
         match last {
             Some(c) => {
                 self.cursor = c;
@@ -2257,7 +2254,7 @@ impl ResolveJob {
             }
             None => {
                 if self.seq > 0 {
-                    finished(&self.state, self.target.clone(), self.seq).await;
+                    finished(&self.cx, self.target.clone(), self.seq).await;
                     self.seq = 0;
                 }
                 Ok(Step::Done)

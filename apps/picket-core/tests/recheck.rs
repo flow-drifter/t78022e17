@@ -638,7 +638,7 @@ async fn interrupted_rechecks_run_again_at_start() {
         .await
         .unwrap();
     let model = c.state.config.model().await.unwrap();
-    picket_core::compiler::warn::resume(&c.state, &model)
+    picket_core::compiler::warn::resume(&picket_core::compiler::BuildCx::of(&c.state), &model)
         .await
         .unwrap();
     idle(&c).await;
@@ -655,7 +655,7 @@ async fn interrupted_rechecks_run_again_at_start() {
         })
         .await
         .unwrap();
-    picket_core::compiler::warn::resume(&c.state, &model)
+    picket_core::compiler::warn::resume(&picket_core::compiler::BuildCx::of(&c.state), &model)
         .await
         .unwrap();
     idle(&c).await;
@@ -728,7 +728,7 @@ async fn tiny_steps_give_the_same_head() {
         save(c, "nf", &text).await;
     }
     let ha = build(&a, "sb").await.unwrap();
-    let mut job = picket_core::compiler::build::BuildJob::new(b.state.clone(), "sb");
+    let mut job = picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&b.state), "sb");
     let mut phases: std::collections::BTreeMap<&'static str, usize> = Default::default();
     loop {
         let phase = job.phase_name();
@@ -754,7 +754,7 @@ async fn tiny_steps_give_the_same_head() {
     for c in [&a, &b] {
         c.state
             .compiler
-            .request(&c.state, "sb", rerank(), picket_core::scheduler::Priority::P0);
+            .request(&picket_core::compiler::BuildCx::of(&c.state), "sb", rerank(), picket_core::scheduler::Priority::P0);
         idle(c).await;
     }
     let ha = settle(&a, "sb").await.unwrap();
@@ -906,7 +906,7 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     let k = check(&st, "wb", "warn-common");
     assert_eq!((k["state"].clone(), k["pending"].clone()), (json!("pending"), json!("not_checked_yet")));
     assert!(k["checked_at"].is_null() && k["names"].is_null(), "{k}");
-    picket_core::compiler::warn::recheck(&c.state, Some("warn-common"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("warn-common"))
         .await
         .unwrap();
     let (_, st) = get(&c, "/bundles/wb/status").await;
@@ -1043,7 +1043,7 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         .await
         .unwrap();
     assert!(open_findings(&c).await.is_empty());
-    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-mix"))
         .await
         .unwrap();
     let open = open_findings(&c).await;
@@ -1069,7 +1069,7 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     .await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-mix"))
         .await
         .unwrap();
     let open = open_findings(&c).await;
@@ -1086,7 +1086,7 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
     build(&c, "ref-mix").await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-mix"))
         .await
         .unwrap();
     let open = open_findings(&c).await;
@@ -1145,7 +1145,7 @@ async fn ipv4_literal_and_range_warnings_stay_consistent_across_builds_and_reche
         })
         .await
         .unwrap();
-    picket_core::compiler::warn::recheck(&c.state, Some("ref-pat"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-pat"))
         .await
         .unwrap();
     let open = open_findings(&c).await;
@@ -1243,7 +1243,7 @@ async fn a_dual_matched_ipv4_literal_names_one_matching_feed_on_every_path() {
         })
         .await
         .unwrap();
-    picket_core::compiler::warn::recheck(&c.state, Some("ref-mix"))
+    picket_core::compiler::warn::recheck(&picket_core::compiler::BuildCx::of(&c.state), Some("ref-mix"))
         .await
         .unwrap();
     assert_eq!(by_feed(&c, "1.2.3.4", "f_ip").await, want, "a fresh recheck");

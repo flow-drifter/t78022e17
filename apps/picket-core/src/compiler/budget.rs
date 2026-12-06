@@ -33,8 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
+use super::BuildCx;
 use super::store::HeadSize;
-use crate::state::SharedState;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -331,8 +331,8 @@ pub struct OverlayEdge {
 
 /// Every edge with a config that carries `bundle`, with its overlay budget and the overlays of
 /// the other heads its config names (none when no edge carries it).
-pub async fn overlay_edges(state: &SharedState, bundle: &str) -> Result<Vec<OverlayEdge>> {
-    let model = state.config.model().await?;
+pub async fn overlay_edges(cx: &BuildCx, bundle: &str) -> Result<Vec<OverlayEdge>> {
+    let model = cx.config.model().await?;
     if !crate::edges::render::edge_bundles(&model).contains(bundle) {
         return Ok(Vec::new());
     }
@@ -340,16 +340,11 @@ pub async fn overlay_edges(state: &SharedState, bundle: &str) -> Result<Vec<Over
     type Named = (String, u64, Vec<(String, String)>);
     let mut named: Vec<Named> = Vec::new();
     for (id, edge) in &model.edges {
-        let Some(p) = state.edges.publisher.current(id) else {
+        let Some(served) = cx.served.bundles(id) else {
             continue;
         };
-        let others: Vec<(String, String)> = p
-            .manifest
-            .bundles
-            .iter()
-            .filter(|(b, _)| b.as_str() != bundle)
-            .map(|(b, h)| (b.clone(), h.clone()))
-            .collect();
+        let others: Vec<(String, String)> =
+            served.into_iter().filter(|(b, _)| b.as_str() != bundle).collect();
         let budget = u64::from(edge.settings.overlay_budget(edge.platform)).saturating_mul(MIB);
         named.push((id.clone(), budget, others));
     }
@@ -357,7 +352,7 @@ pub async fn overlay_edges(state: &SharedState, bundle: &str) -> Result<Vec<Over
         return Ok(Vec::new());
     }
     let all: Vec<(String, String)> = named.iter().flat_map(|(_, _, v)| v.iter().cloned()).collect();
-    let (sizes, current, parts, sets) = state
+    let (sizes, current, parts, sets) = cx
         .db
         .read(move |c| {
             let sizes = super::store::head_sizes(c, &all)?;

@@ -55,12 +55,12 @@ use picket_bundle::{FORMAT, Value};
 use picket_rules::compile::Part;
 use serde_json::json;
 
+use super::BuildCx;
 use super::build::{Ctx, MAX_PATTERN_RULES, Mode, PROVISIONAL};
 use super::keyset::{BuildKeys, KeySet};
 use super::side_index::{self, SideIndex};
 use super::source::View;
 use super::store::{self, IpShardRow, ShardRow, parse_part, part_kind, part_text};
-use crate::state::SharedState;
 
 /// Deltas a shard's chain may hold before its base is rebuilt (bundles.md §5).
 pub const MAX_CHAIN_DELTAS: u64 = 1000;
@@ -335,15 +335,15 @@ impl Admitting {
 /// One step of the patterns pass; `true` when it is done: the first reads the rules and looks up
 /// the cached admission, the next ones admit a few patterns each when it misses, the last
 /// compiles them with the pattern guardrails and the IP-text classes.
-pub async fn patterns_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
+pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     if !ctx.spec.compiles() {
         return Ok(true);
     }
     let budget = picket_bundle::patterns::DEFAULT_BUDGET;
     let Some(mut pass) = ctx.pattern_pass.take() else {
         let (spec, runs, purpose) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.purpose.0);
-        let entries = state.entries.clone();
-        let (rows, bad) = state
+        let entries = cx.entries.clone();
+        let (rows, bad) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
@@ -356,7 +356,7 @@ pub async fn patterns_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
             .await?;
         ctx.bad_rows += bad;
         let digest = super::compile::admission_digest(purpose, &rows, budget);
-        let admission = state.compiler.admission(&ctx.spec.id, &digest);
+        let admission = cx.compiler.admission(&ctx.spec.id, &digest);
         let admitting = admission.is_none().then(|| Admitting::new(purpose, budget));
         ctx.pattern_pass = Some(PatternPass {
             rows,
@@ -371,7 +371,7 @@ pub async fn patterns_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
         if a.step_by(
             rows.len(),
             |i| &rows[i].rule,
-            state.compiler.step_rows(ADMIT_PER_STEP),
+            cx.compiler.step_rows(ADMIT_PER_STEP),
         ) {
             pass.admission = Some(a.finish());
         } else {
@@ -380,17 +380,17 @@ pub async fn patterns_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
         ctx.pattern_pass = Some(pass);
         return Ok(false);
     }
-    patterns_finish(state, ctx, pass).await?;
+    patterns_finish(cx, ctx, pass).await?;
     Ok(true)
 }
 
 /// The patterns pass's last step: every pattern compiled with its admission, the pattern
 /// guardrails, the IP-text classes.
-async fn patterns_finish(state: &SharedState, ctx: &mut Ctx, pass: PatternPass) -> Result<()> {
+async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Result<()> {
     let (spec, runs, wide) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.clone());
     let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
-    let st2 = state.clone();
-    let entries = state.entries.clone();
+    let st2 = cx.clone();
+    let entries = cx.entries.clone();
     let bundle = ctx.spec.id.clone();
     let PatternPass {
         rows,
@@ -398,7 +398,7 @@ async fn patterns_finish(state: &SharedState, ctx: &mut Ctx, pass: PatternPass) 
         admission,
         ..
     } = pass;
-    let (res, rich) = state
+    let (res, rich) = cx
         .db
         .read(move |c| {
             let r = (|| -> Result<_> {
@@ -535,11 +535,11 @@ async fn patterns_finish(state: &SharedState, ctx: &mut Ctx, pass: PatternPass) 
 }
 
 /// One assembly step.
-pub async fn step(state: &SharedState, ctx: &mut Ctx, stage: Stage) -> Result<Option<Stage>> {
+pub async fn step(cx: &BuildCx, ctx: &mut Ctx, stage: Stage) -> Result<Option<Stage>> {
     match stage {
         Stage::Ip(usize::MAX) => Ok(Some(ip_start(ctx)?)),
         Stage::Plan => {
-            plan_parts(state, ctx).await?;
+            plan_parts(cx, ctx).await?;
             let a = ctx.assembly.as_ref().ok_or_else(|| anyhow!("no plan"))?;
             Ok(Some(if a.tasks.is_empty() {
                 after_bases(a)
@@ -558,7 +558,7 @@ pub async fn step(state: &SharedState, ctx: &mut Ctx, stage: Stage) -> Result<Op
             }
             .ok_or_else(|| anyhow!("no plan for the part"))?;
             let sources = pp.bases.get(&shard).cloned().unwrap_or_default();
-            store_shard_base(state, ctx, part, shard, &sources).await?;
+            store_shard_base(cx, ctx, part, shard, &sources).await?;
             let a = ctx.assembly.as_ref().ok_or_else(|| anyhow!("no plan"))?;
             Ok(Some(if i + 1 < a.tasks.len() {
                 Stage::Base(i + 1)
@@ -567,7 +567,7 @@ pub async fn step(state: &SharedState, ctx: &mut Ctx, stage: Stage) -> Result<Op
             }))
         }
         Stage::Delta(i) => {
-            delta_step(state, ctx, i).await?;
+            delta_step(cx, ctx, i).await?;
             let a = ctx.assembly.as_ref().ok_or_else(|| anyhow!("no plan"))?;
             Ok(Some(if i + 1 < a.delta_tasks.len() {
                 Stage::Delta(i + 1)
@@ -576,7 +576,7 @@ pub async fn step(state: &SharedState, ctx: &mut Ctx, stage: Stage) -> Result<Op
             }))
         }
         Stage::Ip(i) => {
-            ip_step(state, ctx, i).await?;
+            ip_step(cx, ctx, i).await?;
             let a = ctx.assembly.as_ref().ok_or_else(|| anyhow!("no plan"))?;
             Ok(Some(if i + 1 < a.ip_work.len() {
                 Stage::Ip(i + 1)
@@ -585,11 +585,11 @@ pub async fn step(state: &SharedState, ctx: &mut Ctx, stage: Stage) -> Result<Op
             }))
         }
         Stage::Segments => {
-            segments(state, ctx).await?;
+            segments(cx, ctx).await?;
             Ok(Some(Stage::Finish))
         }
         Stage::Finish => {
-            finish(state, ctx).await?;
+            finish(cx, ctx).await?;
             Ok(None)
         }
     }
@@ -645,18 +645,13 @@ const BLOB_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 /// before its file moves into place (bundles.md §2 step 6; storage.md §4; README §2 Restarts: a
 /// file the build leaves behind has a row retention collects, and retention never collects a blob
 /// a build in progress names). Returns their ids and sizes.
-pub(crate) async fn store_blobs(
-    state: &SharedState,
-    bundle: &str,
-    blobs: Vec<Blob>,
-) -> Result<Vec<(String, u64)>> {
+pub(crate) async fn store_blobs(cx: &BuildCx, bundle: &str, blobs: Vec<Blob>) -> Result<Vec<(String, u64)>> {
     if blobs.is_empty() {
         return Ok(Vec::new());
     }
     let rows: Vec<(String, u64)> = blobs.iter().map(|b| (b.id.clone(), b.size())).collect();
     let (b, r2) = (bundle.to_string(), rows.clone());
-    state
-        .db
+    cx.db
         .write(move |c| {
             let tx = c.transaction()?;
             store::pending_blobs(&tx, &b, &r2)?;
@@ -664,7 +659,7 @@ pub(crate) async fn store_blobs(
             Ok::<_, anyhow::Error>(())
         })
         .await?;
-    let dd = state.data_dir.clone();
+    let dd = cx.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         let mut seen = BTreeSet::new();
         for b in &blobs {
@@ -697,19 +692,19 @@ impl BlobSink {
         }
     }
 
-    async fn push(&mut self, state: &SharedState, b: Blob) -> Result<()> {
+    async fn push(&mut self, cx: &BuildCx, b: Blob) -> Result<()> {
         self.bytes += b.size();
         self.pending.push(b);
         if self.bytes >= BLOB_BATCH_BYTES {
-            self.flush(state).await?;
+            self.flush(cx).await?;
         }
         Ok(())
     }
 
-    async fn flush(&mut self, state: &SharedState) -> Result<()> {
+    async fn flush(&mut self, cx: &BuildCx) -> Result<()> {
         let blobs = std::mem::take(&mut self.pending);
         self.bytes = 0;
-        let w = store_blobs(state, &self.bundle, blobs).await?;
+        let w = store_blobs(cx, &self.bundle, blobs).await?;
         self.written.extend(w);
         Ok(())
     }
@@ -726,15 +721,14 @@ fn effective_cap(max: u64, total: u64) -> u64 {
 }
 
 /// Plans both parts.
-async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
+async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let mut a = Assembly::default();
     let bundle = ctx.spec.id.clone();
     let max = ctx.spec.max_shard_keys;
     let fresh = ctx.mode == Mode::Fresh;
     let prev_rows = {
         let b = bundle.clone();
-        state
-            .db
+        cx.db
             .read(move |c| Ok::<_, anyhow::Error>(store::shard_rows(c, &b)?))
             .await?
     };
@@ -755,9 +749,9 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
         let pt = part_text(part);
         let prev_rows2 = prev_rows.clone();
         let od = old_dir.clone();
-        let keyset = state.keys.clone();
+        let keyset = cx.keys.clone();
         // Counts per shard after the build, and the detailed histogram of over-cap shards.
-        let (hist, touched, ops_per_shard) = state
+        let (hist, touched, ops_per_shard) = cx
             .db
             .read(move |c| {
                 let build = keyset.build(c, &b, fresh);
@@ -847,10 +841,9 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
             // Every shard is new; rows move from provisional numbers to the planned ones.
             let entries: Vec<ShardEntry> = p.dir.entries().to_vec();
             let b = bundle.clone();
-            let keyset = state.keys.clone();
+            let keyset = cx.keys.clone();
             // Only the work file is written: this holds no writer of `core.db`.
-            state
-                .db
+            cx.db
                 .read(move |c| {
                     let build = keyset.build(c, &b, true);
                     for e in &entries {
@@ -963,8 +956,7 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
     }
     let prev_ip_rows = {
         let b = bundle.clone();
-        state
-            .db
+        cx.db
             .read(move |c| Ok::<_, anyhow::Error>(store::ip_shard_rows(c, &b)?))
             .await?
     };
@@ -1026,7 +1018,7 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
     a.prev_ip_rows = prev_ip_rows;
     // The overlay budget of the edges that carry the bundle (bundles.md §5).
     if !fresh {
-        overlay_compaction(state, ctx, &mut a, prev_head.as_ref()).await?;
+        overlay_compaction(cx, ctx, &mut a, prev_head.as_ref()).await?;
     }
     for pp in [a.hot.as_ref(), a.cold.as_ref()].into_iter().flatten() {
         for s in pp.bases.keys() {
@@ -1053,9 +1045,8 @@ async fn plan_parts(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
             .filter(|(_, src): &(Part, Vec<u32>)| !src.is_empty())
             .collect();
         if !wanted.is_empty() {
-            let (b, keyset) = (bundle.clone(), state.keys.clone());
-            state
-                .db
+            let (b, keyset) = (bundle.clone(), cx.keys.clone());
+            cx.db
                 .read(move |c| {
                     let build = keyset.build(c, &b, false);
                     for (part, src) in &wanted {
@@ -1104,23 +1095,20 @@ pub fn parse_part_id(s: &str) -> Option<PartId> {
 /// the edge fits, so it never publishes a head that pushes an edge past its budget. With every
 /// part of this bundle rebuilt it adds no overlay at all.
 async fn overlay_compaction(
-    state: &SharedState,
+    cx: &BuildCx,
     ctx: &mut Ctx,
     a: &mut Assembly,
     prev_head: Option<&Head>,
 ) -> Result<()> {
-    let edges = super::budget::overlay_edges(state, &ctx.spec.id).await?;
+    let edges = super::budget::overlay_edges(cx, &ctx.spec.id).await?;
     if edges.is_empty() {
         return Ok(());
     }
     // Keys each shard's delta would touch (an upper bound of its overlay growth).
     let b = ctx.spec.id.clone();
-    let keyset = state.keys.clone();
+    let keyset = cx.keys.clone();
     let fresh = ctx.mode == Mode::Fresh;
-    let ops = state
-        .db
-        .read(move |c| keyset.build(c, &b, fresh).touched())
-        .await?;
+    let ops = cx.db.read(move |c| keyset.build(c, &b, fresh).touched()).await?;
     // This bundle's parts and their overlays after the build.
     let ip = ctx.ips.clone().unwrap_or_default();
     let mut mine: BTreeMap<String, u64> = BTreeMap::new();
@@ -1212,7 +1200,9 @@ async fn overlay_compaction(
                 }
                 Some(other) if other.is_empty() && sets.contains_key(&pid) => {
                     // A verdict set: its publisher rebuilds the base (P2), as for another bundle.
-                    crate::lookups::verdict_sets::request_base(state, &pid);
+                    if let Some(p) = cx.compiler.publication() {
+                        p.compact_verdict_set(&pid);
+                    }
                 }
                 Some(other) => {
                     a.compact_requests.entry(other).or_default().insert(pid);
@@ -1249,7 +1239,7 @@ fn shard_stream(
 
 /// Builds one shard's base (bundles.md §2 "Full shard build").
 async fn build_base(
-    state: &SharedState,
+    cx: &BuildCx,
     ctx: &Ctx,
     part: Part,
     shard: u32,
@@ -1258,9 +1248,8 @@ async fn build_base(
 ) -> Result<ShardBase> {
     let (bundle, seed, dir, sources) = (ctx.spec.id.clone(), ctx.seed, dir.clone(), sources.to_vec());
     let fresh = ctx.mode == Mode::Fresh;
-    let keyset = state.keys.clone();
-    state
-        .db
+    let keyset = cx.keys.clone();
+    cx.db
         .read(move |c| {
             let build = keyset.build(c, &bundle, fresh);
             let base = match part {
@@ -1286,12 +1275,11 @@ async fn build_base(
 
 /// A hot or cold shard base's cost and the live overlay of its chain so far (#153 §5.1): the
 /// manifest and each delta read from the blob store one at a time.
-async fn key_chain_live(state: &SharedState, base: &str, deltas: &[DeltaRef]) -> Result<(Cost, KeyLive)> {
-    let dd = state.data_dir.clone();
+async fn key_chain_live(cx: &BuildCx, base: &str, deltas: &[DeltaRef]) -> Result<(Cost, KeyLive)> {
+    let dd = cx.data_dir.clone();
     let base = base.to_owned();
     let deltas = deltas.to_vec();
-    state
-        .db
+    cx.db
         .read(move |c| {
             let manifest =
                 crate::blobs::read(c, &dd, &base)?.ok_or_else(|| anyhow!("missing manifest {base}"))?;
@@ -1314,12 +1302,11 @@ async fn key_chain_live(state: &SharedState, base: &str, deltas: &[DeltaRef]) ->
 }
 
 /// An IP shard base's cost and the live runs of its chain so far (#153 §5.1).
-async fn ip_chain_live(state: &SharedState, base: &str, deltas: &[DeltaRef]) -> Result<(Cost, RangeLive)> {
-    let dd = state.data_dir.clone();
+async fn ip_chain_live(cx: &BuildCx, base: &str, deltas: &[DeltaRef]) -> Result<(Cost, RangeLive)> {
+    let dd = cx.data_dir.clone();
     let base = base.to_owned();
     let deltas = deltas.to_vec();
-    state
-        .db
+    cx.db
         .read(move |c| {
             let bytes =
                 crate::blobs::read(c, &dd, &base)?.ok_or_else(|| anyhow!("missing IP base {base}"))?;
@@ -1340,7 +1327,7 @@ async fn ip_chain_live(state: &SharedState, base: &str, deltas: &[DeltaRef]) -> 
 
 /// Streams a base to storage and retains only the metadata used to assemble the head.
 async fn store_shard_base(
-    state: &SharedState,
+    cx: &BuildCx,
     ctx: &mut Ctx,
     part: Part,
     shard: u32,
@@ -1352,7 +1339,7 @@ async fn store_shard_base(
         Part::Cold => a.cold.as_ref(),
     }
     .ok_or_else(|| anyhow!("no plan for the part"))?;
-    let base = build_base(state, ctx, part, shard, &pp.dir, sources).await?;
+    let base = build_base(cx, ctx, part, shard, &pp.dir, sources).await?;
     // Its files go to the blob store now; only the metadata stays (CP7).
     let mut blobs = vec![base.manifest.clone()];
     blobs.extend(base.files.iter().map(|(_, f)| f.clone()));
@@ -1368,7 +1355,7 @@ async fn store_shard_base(
             .collect(),
     };
     drop(base);
-    let written = store_blobs(state, &ctx.spec.id, blobs).await?;
+    let written = store_blobs(cx, &ctx.spec.id, blobs).await?;
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
     a.written.extend(written);
     a.bases.insert((part, shard), meta);
@@ -1376,7 +1363,7 @@ async fn store_shard_base(
 }
 
 /// One shard's delta (bundles.md §2 step 6): the ops that touch it, against its previous chain.
-async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
+async fn delta_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
     let bundle = ctx.spec.id.clone();
     let now = ctx.now.clone();
     let prev_head = ctx
@@ -1400,9 +1387,9 @@ async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> 
     };
     let mut row = a.prev_rows.get(&(part, s)).cloned().unwrap_or_default();
     let b2 = bundle.clone();
-    let keyset = state.keys.clone();
+    let keyset = cx.keys.clone();
     let fresh = ctx.mode == Mode::Fresh;
-    let changes: Vec<KeyChange> = state
+    let changes: Vec<KeyChange> = cx
         .db
         .read(move |c| keyset.build(c, &b2, fresh).shard_changes(part, s))
         .await?;
@@ -1424,7 +1411,7 @@ async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> 
             Ok(d) => d,
             Err(
                 picket_bundle::delta::DeltaError::TooLarge | picket_bundle::delta::DeltaError::TooManyOps,
-            ) => return store_shard_base(state, ctx, part, s, &[s]).await,
+            ) => return store_shard_base(cx, ctx, part, s, &[s]).await,
             Err(e) => return Err(e.into()),
         };
         drop(changes);
@@ -1432,7 +1419,7 @@ async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> 
         let listed = d.reference();
         // The live overlay after the chain (#153 §5.1): one entry per key the chain touches,
         // however later deltas overwrite or delete it, so `ram` equals what the edge builds.
-        let (base, mut live) = key_chain_live(state, &r.base, &r.deltas).await?;
+        let (base, mut live) = key_chain_live(cx, &r.base, &r.deltas).await?;
         live.add_delta(DeltaInput::listed(&d.blob.bytes, &listed))
             .map_err(|e| anyhow!("{} shard {s}: {e}", part_text(part)))?;
         r.deltas.push(listed);
@@ -1445,7 +1432,7 @@ async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> 
         row.deltas += 1;
         row.overlay_entries = live.entries();
         row.overlay_key_bytes = live.key_bytes();
-        written = store_blobs(state, &bundle, vec![d.blob]).await?;
+        written = store_blobs(cx, &bundle, vec![d.blob]).await?;
     }
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
     let pp = match part {
@@ -1462,7 +1449,7 @@ async fn delta_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> 
 
 /// One IP shard's base or delta (bundles.md §2 step 4, §5): a changed shard's new runs
 /// ([`BuildKeys::new_ip_runs`]), or an unchanged shard's stored runs for a rebuilt base.
-async fn ip_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
+async fn ip_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
     let bundle = ctx.spec.id.clone();
     let now = ctx.now.clone();
     let a = ctx.assembly.as_ref().ok_or_else(|| anyhow!("no plan"))?;
@@ -1474,9 +1461,9 @@ async fn ip_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
     let row = a.ip_rows.get(&id).cloned().unwrap_or_default();
     let delta = prev_ref.is_some() && !a.ip_bases.contains(&id);
     let b2 = bundle.clone();
-    let keyset = state.keys.clone();
+    let keyset = cx.keys.clone();
     let fresh = ctx.mode == Mode::Fresh;
-    let (runs, old_runs) = state
+    let (runs, old_runs) = cx
         .db
         .read(move |c| {
             let head = keyset.head(c, &b2);
@@ -1524,7 +1511,7 @@ async fn ip_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
             a.delta_bytes += d.blob.size();
             let listed = d.reference();
             // The live runs after the chain (#153 §5.1), painted as the edge's stage paints them.
-            let (base, mut live) = ip_chain_live(state, &r.base, &r.deltas).await?;
+            let (base, mut live) = ip_chain_live(cx, &r.base, &r.deltas).await?;
             live.add_delta(DeltaInput::listed(&d.blob.bytes, &listed))
                 .map_err(|e| anyhow!("IP shard {id}: {e}"))?;
             r.deltas.push(listed);
@@ -1574,7 +1561,7 @@ async fn ip_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
             b.blob
         }
     };
-    let written = store_blobs(state, &bundle, vec![blob]).await?;
+    let written = store_blobs(cx, &bundle, vec![blob]).await?;
     if let Some(a) = ctx.assembly.as_mut() {
         a.written.extend(written);
     }
@@ -1584,12 +1571,12 @@ async fn ip_step(state: &SharedState, ctx: &mut Ctx, i: usize) -> Result<()> {
 /// The segments (bundles.md §2 step 5): live rich indices, then `rich.json`, and `patterns.bin`
 /// when its inputs changed (its DFA build is this step's work: picket-bundle builds the segment
 /// whole, bounded by the patterns' regex budget).
-async fn segments(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
+async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let bundle = ctx.spec.id.clone();
     let ip = ctx.ips.clone().unwrap_or_default();
     let pats = ctx.patterns.clone().unwrap_or_default();
-    let live = live_sets(state, &bundle, ctx.mode == Mode::Fresh, &ip, &pats).await?;
-    let index = new_side_index(state, ctx, &ip).await?;
+    let live = live_sets(cx, &bundle, ctx.mode == Mode::Fresh, &ip, &pats).await?;
+    let index = new_side_index(cx, ctx, &ip).await?;
     let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
     rich.retain_sets(&live);
     let rich_bytes = rich.to_bytes().map_err(|e| anyhow!("rich.json: {e}"))?;
@@ -1625,9 +1612,9 @@ async fn segments(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
                 scratch: h.scratch,
             },
             None => {
-                let dd = state.data_dir.clone();
+                let dd = cx.data_dir.clone();
                 let id2 = id.clone();
-                let bytes = state
+                let bytes = cx
                     .db
                     .read(move |c| crate::blobs::read(c, &dd, &id2))
                     .await?
@@ -1658,7 +1645,7 @@ async fn segments(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
     let index_blob = Blob::new(index.to_bytes());
     let index_id = index_blob.id.clone();
     blobs.push(index_blob);
-    let written = store_blobs(state, &bundle, blobs).await?;
+    let written = store_blobs(cx, &bundle, blobs).await?;
     let a = ctx.assembly.as_mut().ok_or_else(|| anyhow!("no plan"))?;
     a.written.extend(written);
     a.overrides = overrides_entry;
@@ -1693,7 +1680,7 @@ async fn segments(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
 /// The side index of the new head ([`super::side_index`]): the previous head's (none for a fresh
 /// build) with the build's changes among the indexed keys applied, and the indexed runs of the
 /// address shards whose runs changed (every shard with runs, for a fresh build).
-async fn new_side_index(state: &SharedState, ctx: &Ctx, ip: &IpOutcome) -> Result<SideIndex> {
+async fn new_side_index(cx: &BuildCx, ctx: &Ctx, ip: &IpOutcome) -> Result<SideIndex> {
     let fresh = ctx.mode == Mode::Fresh;
     let mut index = match ctx.prev.as_ref().filter(|_| !fresh) {
         Some(p) => match &p.override_index {
@@ -1702,9 +1689,9 @@ async fn new_side_index(state: &SharedState, ctx: &Ctx, ip: &IpOutcome) -> Resul
         },
         None => SideIndex::default(),
     };
-    let (b, keyset) = (ctx.spec.id.clone(), state.keys.clone());
+    let (b, keyset) = (ctx.spec.id.clone(), cx.keys.clone());
     let changed: Vec<IpShardId> = ip.changed.keys().copied().collect();
-    let (keys, runs) = state
+    let (keys, runs) = cx
         .db
         .read(move |c| {
             let build = keyset.build(c, &b, fresh);
@@ -1724,7 +1711,7 @@ async fn new_side_index(state: &SharedState, ctx: &Ctx, ip: &IpOutcome) -> Resul
 }
 
 /// The head, every blob it names, and the sizes on the edge.
-async fn finish(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
+async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let bundle = ctx.spec.id.clone();
     let mut a = ctx.assembly.take().ok_or_else(|| anyhow!("no plan"))?;
     let prev_head = ctx
@@ -1904,8 +1891,8 @@ async fn finish(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
             named.insert(d.blake3.clone());
         }
     }
-    let dd = state.data_dir.clone();
-    let files: Vec<String> = state
+    let dd = cx.data_dir.clone();
+    let files: Vec<String> = cx
         .db
         .read(move |c| {
             let mut out = Vec::new();
@@ -1946,12 +1933,11 @@ async fn finish(state: &SharedState, ctx: &mut Ctx) -> Result<()> {
     a.overlay_bytes = overlay;
     // The rest of the files, and every blob the head names marked as this build's until its
     // commit names them in the version (storage.md §4).
-    sink.push(state, head_blob.clone()).await?;
-    sink.flush(state).await?;
+    sink.push(cx, head_blob.clone()).await?;
+    sink.flush(cx).await?;
     a.written.extend(std::mem::take(&mut sink.written));
     let (b2, ids) = (bundle.clone(), named.clone());
-    state
-        .db
+    cx.db
         .write(move |c| {
             let tx = c.transaction()?;
             store::protect_blobs(&tx, &b2, ids.iter())?;
@@ -1986,7 +1972,7 @@ fn max_seq(h: &Head) -> u64 {
 
 /// Every rich set the new head references: keys (unchanged and changed), runs and patterns.
 async fn live_sets(
-    state: &SharedState,
+    cx: &BuildCx,
     bundle: &str,
     fresh: bool,
     ip: &IpOutcome,
@@ -1994,8 +1980,8 @@ async fn live_sets(
 ) -> Result<BTreeSet<u32>> {
     let b = bundle.to_string();
     let changed: BTreeSet<IpShardId> = ip.changed.keys().copied().collect();
-    let keyset = state.keys.clone();
-    let mut live: BTreeSet<u32> = state
+    let keyset = cx.keys.clone();
+    let mut live: BTreeSet<u32> = cx
         .db
         .read(move |c| {
             let build = keyset.build(c, &b, fresh);

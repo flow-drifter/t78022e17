@@ -31,11 +31,11 @@ use picket_bundle::runs::{IpRuleInput, diff_runs};
 use picket_rules::Flags;
 use rusqlite::{Connection, params};
 
+use super::BuildCx;
 use super::build::{Ctx, MAX_IP_RULES, Mode};
 use super::compile::CompileCounts;
 use super::keyset::{BuildKeys, KeySet};
 use super::source::{OrderKey, Row, View};
-use crate::state::SharedState;
 
 /// IP rule rows one staging step reads.
 pub const LOAD_ROWS: usize = 50_000;
@@ -214,15 +214,15 @@ pub struct LoadAt {
 }
 
 /// Stages one page of the bundle's IP rules (see the module docs); `true` when all are staged.
-pub async fn load_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
+pub async fn load_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let at = ctx.ip_load.clone();
     if at.done {
         return Ok(true);
     }
-    let entries = state.entries.clone();
+    let entries = cx.entries.clone();
     let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
-    let limit = state.compiler.step_rows(LOAD_ROWS);
-    let (rows, next, bad) = state
+    let limit = cx.compiler.step_rows(LOAD_ROWS);
+    let (rows, next, bad) = cx
         .db
         .read(move |c| {
             let view = View::new(&entries, &spec, &runs);
@@ -256,7 +256,7 @@ pub async fn load_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
     }
     if !rows.is_empty() {
         let b = bundle.clone();
-        state
+        cx
             .keys
             .with_work(&b, move |c| {
                 let tx = c.unchecked_transaction()?;
@@ -477,17 +477,17 @@ impl IpFold {
 
 /// One fold step; `true` when every shard is folded, diffed and stored ([`Ctx::ips`] then holds
 /// the outcome).
-pub async fn fold_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
+pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let mut f = ctx.ip_fold.take().ok_or_else(|| anyhow!("IP fold missing"))?;
     let bundle = ctx.spec.id.clone();
     let fresh = ctx.mode == Mode::Fresh;
-    let rows_per_step = state.compiler.step_rows(FOLD_ROWS);
-    let work_per_step = state.compiler.step_rows(SWEEP_WORK);
-    let shards_per_step = state.compiler.step_rows(SHARDS_PER_STEP);
+    let rows_per_step = cx.compiler.step_rows(FOLD_ROWS);
+    let work_per_step = cx.compiler.step_rows(SWEEP_WORK);
+    let shards_per_step = cx.compiler.step_rows(SHARDS_PER_STEP);
     // Read a page when the sweep needs one.
     if f.fam < 2 && !f.fam_read() && (f.starved || f.sweep.buffered() < rows_per_step.div_ceil(2)) {
         let (b, cursor) = (bundle.clone(), f.cursor.clone());
-        let (groups, cursor, next, bad) = state
+        let (groups, cursor, next, bad) = cx
             .keys
             .with_work(&bundle, move |c| {
                 let mut bad = 0u64;
@@ -558,8 +558,8 @@ pub async fn fold_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
     if !batch.is_empty() {
         let prev = f.prev.clone();
         let b = bundle.clone();
-        let keyset = state.keys.clone();
-        let (changed, ops) = state
+        let keyset = cx.keys.clone();
+        let (changed, ops) = cx
             .db
             .read(move |c| {
                 let head = keyset.head(c, &b);
@@ -590,10 +590,9 @@ pub async fn fold_step(state: &SharedState, ctx: &mut Ctx) -> Result<bool> {
         }
         if !changed.is_empty() {
             let b = bundle.clone();
-            let keyset = state.keys.clone();
+            let keyset = cx.keys.clone();
             // Only the work file is written: this holds no writer of `core.db`.
-            state
-                .db
+            cx.db
                 .read(move |c| keyset.build(c, &b, fresh).stage_ip_runs(&changed))
                 .await?;
         }

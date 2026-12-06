@@ -328,7 +328,7 @@ async fn open_after_recovery(
             )),
             entries,
             keys: crate::compiler::keyset::Keys::new(key_sets, &data_dir.join("staging")),
-            compiler: crate::compiler::Compiler::default(),
+            compiler: Arc::default(),
             lists: crate::lists::Lists::default(),
             lookups: Arc::new(crate::lookups::Lookups::with_registry(
                 opts.modules.lookups.clone(),
@@ -731,7 +731,26 @@ impl crate::compiler::publication::Publication for CorePublication {
                     c.segments_changed,
                 )
                 .await;
-            crate::compiler::warn::bundle_built(&state, &c.bundle, c.recheck_warnings).await;
+            crate::compiler::warn::bundle_built(
+                &crate::compiler::BuildCx::of(&state),
+                &c.bundle,
+                c.recheck_warnings,
+            )
+            .await;
         })
+    }
+
+    fn retired<'a>(&'a self, bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let Some(state) = self.0.upgrade() else { return };
+            state.edges.publisher.trigger(None);
+            crate::compiler::warn::bundle_retired(&crate::compiler::BuildCx::of(&state), bundle).await;
+        })
+    }
+
+    fn compact_verdict_set(&self, provider: &str) {
+        if let Some(state) = self.0.upgrade() {
+            crate::lookups::verdict_sets::request_base(&state, provider);
+        }
     }
 }

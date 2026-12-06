@@ -93,7 +93,7 @@ async fn a_dry_run_pause_set_mid_submission_holds() {
     s.c.state
         .compiler
         .pause_next_dry_run_register(Box::pin(async move { st.compiler.set_dry_runs_paused(true) }));
-    picket_core::compiler::tier::submit_dry_runs(&s.c.state).await;
+    picket_core::compiler::tier::submit_dry_runs(&picket_core::compiler::BuildCx::of(&s.c.state)).await;
     assert!(s.c.state.compiler.dry_runs_paused(), "the hook ran");
     // The point to read the row at: a dry run the pause had let through would be queued on the
     // heavy lane, and a build it released on the compiler, so both being idle says the pause

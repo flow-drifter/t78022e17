@@ -278,14 +278,14 @@ pub struct BuildQueued {
 }
 
 async fn all_status(State(s): State<SharedState>) -> ApiResult<Json<Vec<super::BundleStatus>>> {
-    Ok(Json(super::statuses(&s).await?))
+    Ok(Json(super::statuses(&super::BuildCx::of(&s)).await?))
 }
 
 async fn bundle_status(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<BundleDetail>> {
-    let all = super::statuses(&s).await?;
+    let all = super::statuses(&super::BuildCx::of(&s)).await?;
     let building: std::collections::BTreeSet<String> = all
         .iter()
         .filter(|b| b.building)
@@ -688,7 +688,7 @@ async fn build_now(
         return Err(ApiError::not_found("no such bundle"));
     }
     s.compiler.request(
-        &s,
+        &super::BuildCx::of(&s),
         &id,
         super::Request {
             reasons: ["build now (UI)".into()].into(),
