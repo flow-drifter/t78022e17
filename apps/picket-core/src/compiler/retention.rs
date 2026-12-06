@@ -210,17 +210,33 @@ impl RetentionHook for BundleRetention {
                     stamp_in_use(&tx, &now_s, &named, &reported, &pinned.bundles)?;
                     // Versions out of use past the window.
                     let mut gone: Vec<(String, String)> = {
-                        let mut st = tx.prepare(
-                            "SELECT bundle_id, head_id FROM bundle_versions
-                             WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
-                               AND NOT EXISTS (SELECT 1 FROM bundle_builds b WHERE b.bundle_id = bundle_versions.bundle_id
-                                                 AND b.head_id = bundle_versions.head_id)
-                               AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'bundle'
-                                                 AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)
-                             LIMIT ?2",
-                        )?;
-                        st.query_map(params![cutoff, CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
-                            .collect::<rusqlite::Result<_>>()?
+                        const TS_EXPR: &str = "coalesce(last_used_at, superseded_at, published_at)";
+                        if let Some((year, rest)) = crate::blobs::parse_negative_year_ts(&cutoff) {
+                            let mut st = tx.prepare_cached(&format!(
+                                "SELECT bundle_id, head_id FROM bundle_versions
+                                 WHERE {}
+                                   AND NOT EXISTS (SELECT 1 FROM bundle_builds b WHERE b.bundle_id = bundle_versions.bundle_id
+                                                     AND b.head_id = bundle_versions.head_id)
+                                   AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'bundle'
+                                                     AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)
+                                 LIMIT ?3",
+                                crate::blobs::negative_year_before_sql(TS_EXPR, "?1", "?2")
+                            ))?;
+                            st.query_map(params![year, rest, CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
+                                .collect::<rusqlite::Result<_>>()?
+                        } else {
+                            let mut st = tx.prepare_cached(
+                                "SELECT bundle_id, head_id FROM bundle_versions
+                                 WHERE coalesce(last_used_at, superseded_at, published_at) < ?1
+                                   AND NOT EXISTS (SELECT 1 FROM bundle_builds b WHERE b.bundle_id = bundle_versions.bundle_id
+                                                     AND b.head_id = bundle_versions.head_id)
+                                   AND NOT EXISTS (SELECT 1 FROM edge_pins p WHERE p.kind = 'bundle'
+                                                     AND p.target = bundle_versions.bundle_id AND p.id = bundle_versions.head_id)
+                                 LIMIT ?2",
+                            )?;
+                            st.query_map(params![cutoff, CHUNK], |r| Ok((r.get(0)?, r.get(1)?)))?
+                                .collect::<rusqlite::Result<_>>()?
+                        }
                     };
                     gone.retain(|bh| !pinned.bundles.contains(bh));
                     drop_versions(&tx, &gone)?;

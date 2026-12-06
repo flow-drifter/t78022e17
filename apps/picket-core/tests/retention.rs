@@ -1284,3 +1284,241 @@ async fn bundle_retention_uses_core_manual_clock() {
         assert!(file, "live v2 blob file {id} is preserved");
     }
 }
+
+/// #130: SQLite lexical TEXT ordering inverts different negative years (`"-000001-..." <
+/// "-009999-..."`), so bundle blob grace and `bundle_versions` cutoffs must compare negative-year
+/// timestamps temporally without collecting future blobs or versions when saturated at
+/// `Timestamp::MIN` or running across negative-year dates.
+#[tokio::test(flavor = "multi_thread")]
+async fn bundle_retention_orders_negative_year_cutoffs_and_timestamp_min_temporally() {
+    use picket_core::clock::ManualTime;
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let c = common::start_core(Some(serde_json::json!({"web": {"tls": "off"}}))).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+
+    let run_at = |at: Timestamp| {
+        let st = c.state.clone();
+        async move {
+            let cx = RetentionCx {
+                clock: picket_core::clock::Clock::with_time(Some(ManualTime::starting_at(at))).into(),
+                settings: st.settings(),
+            };
+            let hook = BundleRetention::of(&st);
+            while hook.step(&cx).await.unwrap() == Step::More {}
+        }
+    };
+
+    let window = c.state.settings().retention.bundle_versions.as_duration();
+    let hour = jiff::SignedDuration::from_hours(1);
+    let us = jiff::SignedDuration::from_micros(1);
+
+    let ts_min = Timestamp::MIN;
+    let ts_min_1us = picket_api::time::saturating_add(ts_min, us);
+    let now_neg5: Timestamp = "-000005-06-15T13:00:00Z".parse().unwrap();
+    let grace_neg5 = picket_api::time::saturating_sub(now_neg5, hour);
+    let ver_cutoff_neg5 = picket_core::util::window_start(now_neg5, window);
+    let neg6: Timestamp = "-000006-12-31T23:59:59.999999Z".parse().unwrap();
+    let neg4: Timestamp = "-000004-01-01T00:00:00Z".parse().unwrap();
+    let neg1: Timestamp = "-000001-12-31T23:59:59.999999Z".parse().unwrap();
+    let year0: Timestamp = "0000-01-01T00:00:00Z".parse().unwrap();
+    let pos2020: Timestamp = "2020-01-01T00:00:00Z".parse().unwrap();
+
+    let blob_specs: Vec<(&str, String)> = vec![
+        ("b_min", picket_core::util::ts(&ts_min)),
+        ("b_min_1us", picket_core::util::ts(&ts_min_1us)),
+        ("b_neg6", picket_core::util::ts(&neg6)),
+        (
+            "b_neg5_before",
+            picket_core::util::ts(&picket_api::time::saturating_sub(grace_neg5, us)),
+        ),
+        ("b_neg5_at", picket_core::util::ts(&grace_neg5)),
+        (
+            "b_neg5_after",
+            picket_core::util::ts(&picket_api::time::saturating_add(grace_neg5, us)),
+        ),
+        ("b_neg4", picket_core::util::ts(&neg4)),
+        ("b_neg1", picket_core::util::ts(&neg1)),
+        ("b_zero_at", picket_core::util::ts(&year0)),
+        ("b_pos", picket_core::util::ts(&pos2020)),
+    ];
+    let version_specs: Vec<(&str, String)> = vec![
+        ("v_min", picket_core::util::ts(&ts_min)),
+        ("v_neg6", picket_core::util::ts(&neg6)),
+        (
+            "v_neg5_before",
+            picket_core::util::ts(&picket_api::time::saturating_sub(ver_cutoff_neg5, us)),
+        ),
+        ("v_neg5_at", picket_core::util::ts(&ver_cutoff_neg5)),
+        (
+            "v_neg5_after",
+            picket_core::util::ts(&picket_api::time::saturating_add(ver_cutoff_neg5, us)),
+        ),
+        ("v_neg4", picket_core::util::ts(&neg4)),
+        ("v_neg1", picket_core::util::ts(&neg1)),
+        ("v_zero", picket_core::util::ts(&year0)),
+        ("v_pos", picket_core::util::ts(&pos2020)),
+    ];
+
+    let mut blob_ids: BTreeMap<&str, String> = BTreeMap::new();
+    for (label, _) in &blob_specs {
+        let payload = format!("neg-year-bundle-blob-{label}");
+        let id = picket_core::blobs::write_file(&c.state.data_dir, payload.as_bytes()).unwrap();
+        blob_ids.insert(*label, id);
+    }
+    let reg_blobs: Vec<(String, u64, String)> = blob_specs
+        .iter()
+        .map(|(label, ts)| {
+            let payload_len = format!("neg-year-bundle-blob-{label}").len() as u64;
+            (blob_ids[label].clone(), payload_len, ts.clone())
+        })
+        .collect();
+    let reg_versions: Vec<(String, String)> = version_specs
+        .iter()
+        .map(|(label, ts)| ((*label).to_string(), ts.clone()))
+        .collect();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            for (id, size, created_at) in &reg_blobs {
+                picket_core::blobs::register_at(
+                    &tx,
+                    id,
+                    picket_core::blobs::kind::BUNDLE,
+                    *size,
+                    created_at,
+                )?;
+            }
+            for (head, ts) in &reg_versions {
+                tx.execute(
+                    "INSERT INTO bundle_versions
+                       (bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, superseded_at)
+                     VALUES ('neg', ?1, '{}', '{}', 'def', ?2, ?2)",
+                    rusqlite::params![head, ts],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let assert_state = |stage: &str, expected_blobs: &[&str], expected_versions: &[&str]| {
+        let st = c.state.clone();
+        let blob_ids = blob_ids.clone();
+        let expected_blobs: BTreeSet<String> = expected_blobs.iter().map(|s| (*s).to_string()).collect();
+        let want_versions: BTreeSet<String> = expected_versions.iter().map(|s| (*s).to_string()).collect();
+        let stage = stage.to_string();
+        async move {
+            for (label, id) in &blob_ids {
+                let want = expected_blobs.contains(*label);
+                let file_exists = picket_core::blobs::path(&st.data_dir, id).unwrap().exists();
+                let id_q = id.clone();
+                let row_exists = st
+                    .db
+                    .read(move |conn| picket_core::blobs::info(conn, &id_q))
+                    .await
+                    .unwrap()
+                    .is_some();
+                assert_eq!(row_exists, want, "{stage}: blob row for {label} ({id})");
+                assert_eq!(file_exists, want, "{stage}: blob file for {label} ({id})");
+            }
+            let actual_versions: BTreeSet<String> = st
+                .db
+                .read(|conn| {
+                    let mut stmt =
+                        conn.prepare("SELECT head_id FROM bundle_versions WHERE bundle_id = 'neg'")?;
+                    let set = stmt
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+                    Ok::<_, anyhow::Error>(set)
+                })
+                .await
+                .unwrap();
+            assert_eq!(actual_versions, want_versions, "{stage}: bundle_versions rows");
+        }
+    };
+
+    let all_blobs = [
+        "b_min",
+        "b_min_1us",
+        "b_neg6",
+        "b_neg5_before",
+        "b_neg5_at",
+        "b_neg5_after",
+        "b_neg4",
+        "b_neg1",
+        "b_zero_at",
+        "b_pos",
+    ];
+    let all_versions = [
+        "v_min",
+        "v_neg6",
+        "v_neg5_before",
+        "v_neg5_at",
+        "v_neg5_after",
+        "v_neg4",
+        "v_neg1",
+        "v_zero",
+        "v_pos",
+    ];
+
+    // 1. Saturated at Timestamp::MIN: nothing >= Timestamp::MIN is collected, including future
+    // negative years whose TEXT form sorts lexically before `-009999-...`.
+    run_at(ts_min).await;
+    assert_state("at Timestamp::MIN", &all_blobs, &all_versions).await;
+
+    // 2. Exact grace boundary (Timestamp::MIN + 1h -> grace == Timestamp::MIN): strict `<` keeps
+    // the blob created at Timestamp::MIN itself.
+    run_at(picket_api::time::saturating_add(ts_min, hour)).await;
+    assert_state("at Timestamp::MIN + 1h", &all_blobs, &all_versions).await;
+
+    // 3. 1 microsecond past the grace boundary collects only `b_min` (row and file) while keeping
+    // `b_min_1us` and all later negative/positive blobs and versions.
+    run_at(picket_api::time::saturating_add(ts_min_1us, hour)).await;
+    assert_state("at Timestamp::MIN + 1h + 1us", &all_blobs[1..], &all_versions).await;
+
+    // 4. Mid-negative-year run (`-000005-06-15T13:00:00Z`): collects strictly earlier negative
+    // years (`-9999`, `-6`) and `-5` instants before each cutoff, while preserving exact boundary,
+    // `+1us`, later negative years (`-4`, `-1`), year `0000`, and positive years (`2020`).
+    run_at(now_neg5).await;
+    assert_state(
+        "at -000005-06-15T13:00:00Z",
+        &[
+            "b_neg5_at",
+            "b_neg5_after",
+            "b_neg4",
+            "b_neg1",
+            "b_zero_at",
+            "b_pos",
+        ],
+        &["v_neg5_at", "v_neg5_after", "v_neg4", "v_neg1", "v_zero", "v_pos"],
+    )
+    .await;
+
+    // 5. Year 0 grace boundary (`0000-01-01T01:00:00Z` -> grace `0000-01-01T00:00:00Z`): collects
+    // all remaining negative-year blobs while preserving `b_zero_at` and `b_pos`; version cutoff
+    // lies in late `-000001`, so `v_neg1` (inside window), `v_zero`, and `v_pos` stay.
+    run_at(picket_api::time::saturating_add(year0, hour)).await;
+    assert_state(
+        "at 0000-01-01T01:00:00Z",
+        &["b_zero_at", "b_pos"],
+        &["v_neg1", "v_zero", "v_pos"],
+    )
+    .await;
+
+    // 6. Year 0 version cutoff (`0000-01-01T00:00:00Z + window`): collects `v_neg1` and
+    // `b_zero_at`, preserving exact year-0 version boundary `v_zero` and positive-year `v_pos`/`b_pos`.
+    run_at(year0.checked_add(window).unwrap()).await;
+    assert_state(
+        "at 0000-01-01T00:00:00Z + window",
+        &["b_pos"],
+        &["v_zero", "v_pos"],
+    )
+    .await;
+}

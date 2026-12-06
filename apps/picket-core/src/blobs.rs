@@ -71,6 +71,38 @@ pub fn unreferenced_sql(alias: &str) -> String {
         .join(" AND ")
 }
 
+/// If `s` is a negative-year RFC 3339 / ISO 8601 UTC timestamp (`-YYYYYY-MM-DDTHH:MM:SS.ffffffZ`
+/// or `-YYYY-MM-DD...`), returns `(year, rest)` where `year < 0` and `rest` is the part after the
+/// year's trailing `-` (`MM-DD...`).
+pub(crate) fn parse_negative_year_ts(s: &str) -> Option<(i32, &str)> {
+    let tail = s.strip_prefix('-')?;
+    let dash = tail.find('-')?;
+    if dash == 0 || !tail[..dash].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = s[..=dash].parse().ok()?;
+    (year < 0).then_some((year, &tail[dash + 1..]))
+}
+
+/// SQLite predicate matching stored RFC 3339 / ISO 8601 UTC TEXT timestamps (`expr`) temporally
+/// earlier than a negative-year cutoff `(year_param, rest_param)` where `year_param < 0` and
+/// `rest_param` is `MM-DDTHH:MM:SS.ffffffZ`.
+///
+/// Lexical TEXT comparison inverts ordering across different negative years (for example
+/// `"-000001-..." < "-009999-..."` even though year -1 is later than year -9999), while within a
+/// single negative year month/day/time still sort in forward lexical order. Pre-filtering with
+/// `expr >= '-' AND expr < '.'` restricts evaluation to negative-year rows (`'-' = 0x2D`,
+/// `'.' = 0x2E`, before `'0'..'9'`).
+pub(crate) fn negative_year_before_sql(expr: &str, year_param: &str, rest_param: &str) -> String {
+    format!(
+        "({expr} >= '-' AND {expr} < '.' AND (\
+            CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) < {year_param} \
+            OR (CAST(substr({expr}, 1, instr(substr({expr}, 2), '-')) AS INTEGER) = {year_param} \
+                AND substr({expr}, instr(substr({expr}, 2), '-') + 2) < {rest_param})\
+        ))"
+    )
+}
+
 /// Up to `limit` blobs of `kinds` registered before `before` (any time with `None`) that nothing
 /// names (module docs): what a collector of those kinds may delete, in its transaction, removing
 /// their files after its commit while still in the writer's turn, so no registration can come
@@ -82,6 +114,20 @@ pub fn unreferenced(
     limit: i64,
 ) -> rusqlite::Result<Vec<String>> {
     let kinds_json = serde_json::to_string(kinds).unwrap_or_else(|_| "[]".into());
+    if let Some((year, rest)) = before.and_then(parse_negative_year_ts) {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT b.blake3 FROM blobs b
+             WHERE b.kind IN (SELECT value FROM json_each(?1))
+               AND {}
+               AND {}
+             LIMIT ?4",
+            negative_year_before_sql("b.created_at", "?2", "?3"),
+            unreferenced_sql("b")
+        ))?;
+        return st
+            .query_map(rusqlite::params![kinds_json, year, rest, limit], |r| r.get(0))?
+            .collect();
+    }
     let mut st = c.prepare_cached(&format!(
         "SELECT b.blake3 FROM blobs b
          WHERE b.kind IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR b.created_at < ?2)
@@ -678,6 +724,103 @@ mod tests {
         assert!(
             try_has_text(d.path(), &b3).is_err(),
             "symlink loop must surface as Err rather than pretending the blob is absent"
+        );
+    }
+
+    /// `unreferenced` respects temporal ordering across negative years, `Timestamp::MIN`, the
+    /// `-000001`/`0000` boundary, and positive years down to microsecond precision.
+    #[test]
+    fn unreferenced_orders_negative_and_positive_years_temporally() {
+        use std::collections::BTreeSet;
+
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+
+        let ts_min = picket_api::time::Timestamp::MIN;
+        let ts_min_plus_1us = picket_api::time::saturating_add(ts_min, jiff::SignedDuration::from_micros(1));
+        let samples: &[(&str, String)] = &[
+            ("min", crate::util::ts(&ts_min)),
+            ("min_plus_1us", crate::util::ts(&ts_min_plus_1us)),
+            ("neg_0006", "-000006-12-31T23:59:59.999999Z".to_string()),
+            ("neg_0005_before", "-000005-06-15T11:59:59.999999Z".to_string()),
+            ("neg_0005_at", "-000005-06-15T12:00:00.000000Z".to_string()),
+            ("neg_0005_after", "-000005-06-15T12:00:00.000001Z".to_string()),
+            ("neg_0004", "-000004-01-01T00:00:00.000000Z".to_string()),
+            ("neg_0001", "-000001-12-31T23:59:59.999999Z".to_string()),
+            ("year_0000_at", "0000-01-01T00:00:00.000000Z".to_string()),
+            ("year_0000_after", "0000-01-01T00:00:00.000001Z".to_string()),
+            ("pos_2020_before", "2020-01-01T00:00:00.000000Z".to_string()),
+            ("pos_2020_at", "2020-01-01T00:00:00.000001Z".to_string()),
+        ];
+
+        let mut label_by_id = std::collections::BTreeMap::new();
+        {
+            let tx = c.transaction().unwrap();
+            for (label, created_at) in samples {
+                let id = picket_api::ids::object_id(label.as_bytes());
+                register_at(&tx, &id, kind::BUNDLE, label.len() as u64, created_at).unwrap();
+                label_by_id.insert(id, *label);
+            }
+            tx.commit().unwrap();
+        }
+        let query = |before: Option<&str>| -> BTreeSet<&str> {
+            unreferenced(&c, &[kind::BUNDLE], before, 100)
+                .unwrap()
+                .into_iter()
+                .map(|id| label_by_id[&id])
+                .collect()
+        };
+
+        // Saturated at Timestamp::MIN: nothing >= Timestamp::MIN is collected, including later
+        // negative years whose TEXT form sorts lexically before `-009999-...`.
+        assert_eq!(query(Some(&crate::util::ts(&ts_min))), BTreeSet::new());
+
+        // 1 microsecond past Timestamp::MIN collects only Timestamp::MIN itself.
+        assert_eq!(
+            query(Some(&crate::util::ts(&ts_min_plus_1us))),
+            BTreeSet::from(["min"])
+        );
+
+        // Mid-negative-year cutoff collects strictly earlier years and earlier instants in -000005,
+        // preserving exact boundary, +1us, later negative years, year 0, and positive years.
+        assert_eq!(
+            query(Some("-000005-06-15T12:00:00.000000Z")),
+            BTreeSet::from(["min", "min_plus_1us", "neg_0006", "neg_0005_before"])
+        );
+
+        // Year 0 boundary collects every negative year and keeps year 0 onwards.
+        assert_eq!(
+            query(Some("0000-01-01T00:00:00.000000Z")),
+            BTreeSet::from([
+                "min",
+                "min_plus_1us",
+                "neg_0006",
+                "neg_0005_before",
+                "neg_0005_at",
+                "neg_0005_after",
+                "neg_0004",
+                "neg_0001",
+            ])
+        );
+
+        // Positive-year microsecond boundary preserves exact behavior and precision.
+        assert_eq!(
+            query(Some("2020-01-01T00:00:00.000001Z")),
+            BTreeSet::from([
+                "min",
+                "min_plus_1us",
+                "neg_0006",
+                "neg_0005_before",
+                "neg_0005_at",
+                "neg_0005_after",
+                "neg_0004",
+                "neg_0001",
+                "year_0000_at",
+                "year_0000_after",
+                "pos_2020_before",
+            ])
         );
     }
 }
