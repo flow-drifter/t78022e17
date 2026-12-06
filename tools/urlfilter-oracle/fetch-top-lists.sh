@@ -303,26 +303,25 @@ verify_dir() { # snapshot-dir [expected-id] [display-dir]
 	)
 }
 
-switch_current() { # cache-dir rel-target
-	sc_root="$1"; sc_rel="$2"
-	sc_tmp_link="$sc_root/.current.new.$$"
-	ln -sfn -- "$sc_rel" "$sc_tmp_link"
-	mv -T -- "$sc_tmp_link" "$sc_root/$CURRENT_LINK"
-}
-
 is_real_dir() {
 	ird_path="$1"
 	[ ! -L "$ird_path" ] && [ -d "$ird_path" ]
 }
 
-check_not_symlink_dir() { # path
-	cns_path="$1"
-	[ ! -L "$cns_path" ] || { err "$cns_path must be a directory, not a symlink"; return 1; }
+check_not_symlink_dir() { # path [display-path]
+	cns_path="$1"; cns_display="${2:-$1}"
+	[ ! -L "$cns_path" ] || { err "$cns_display must be a directory, not a symlink"; return 1; }
+}
+
+stat_id() { # path
+	si_path="$1"
+	stat -c "$STAT_ID_FMT" -- "$si_path" 2>/dev/null
 }
 
 fd_stat_id() { # fd [display-path]
 	fsi_fd="$1"; fsi_display="${2:-}"
 	case "$fsi_fd" in
+	7) fsi_id=$(stat -c "$STAT_ID_FMT" - <&7 2>/dev/null || true) ;;
 	8) fsi_id=$(stat -c "$STAT_ID_FMT" - <&8 2>/dev/null || true) ;;
 	9) fsi_id=$(stat -c "$STAT_ID_FMT" - <&9 2>/dev/null || true) ;;
 	*) fsi_id="" ;;
@@ -334,49 +333,110 @@ fd_stat_id() { # fd [display-path]
 	printf '%s\n' "$fsi_id"
 }
 
-# Changes CWD to the exact directory inode open on `fd` (8 or 9), preferring `/proc/self/fd/$fd`
-# and verifying `stat . == stat <&fd` so relative operations (`.` and `..`) stay anchored to the
-# locked cache directory even if its parent pathname is renamed or recreated.
-cd_to_fd() { # fd fallback-dir
-	ctf_fd="$1"; ctf_fallback="$2"
-	ctf_fd_id=$(fd_stat_id "$ctf_fd") || return 1
-	if ! cd -P -- "/proc/self/fd/$ctf_fd" 2>/dev/null; then
-		cd -P -- "$ctf_fallback" 2>/dev/null || return 1
-	fi
-	ctf_dot_id=$(stat -c "$STAT_ID_FMT" . 2>/dev/null) || return 1
-	[ "$ctf_dot_id" = "$ctf_fd_id" ]
+absolutize_path() { # path
+	ap_path="$1"
+	case "$ap_path" in
+	/*) printf '%s\n' "$ap_path" ;;
+	*)
+		ap_pwd=$(pwd -P) || return 1
+		if [ "$ap_pwd" = "/" ]; then
+			printf '/%s\n' "$ap_path"
+		else
+			printf '%s/%s\n' "$ap_pwd" "$ap_path"
+		fi
+		;;
+	esac
 }
 
-anchor_to_fd() { # fd display-dir
-	atf_fd="$1"; atf_display="$2"
-	cd_to_fd "$atf_fd" "$atf_display" || {
-		err "could not anchor lock for $atf_display"
-		return 1
-	}
+# Verifies every segment of a non-empty relative path under `.` is a real non-symlink directory.
+verify_real_rel_dir() { # rel-path
+	vrrd_rem="$1"
+	vrrd_cur="."
+	while [ -n "$vrrd_rem" ]; do
+		case "$vrrd_rem" in
+		*/*) vrrd_seg="${vrrd_rem%%/*}"; vrrd_rem="${vrrd_rem#*/}" ;;
+		*) vrrd_seg="$vrrd_rem"; vrrd_rem="" ;;
+		esac
+		case "$vrrd_seg" in "" | "." | "..") return 1 ;; *) ;; esac
+		vrrd_cur="$vrrd_cur/$vrrd_seg"
+		[ ! -L "$vrrd_cur" ] && [ -d "$vrrd_cur" ] || return 1
+	done
+	[ "$vrrd_cur" != "." ]
 }
 
-# Returns 0 iff `../snapshots` from CWD is a real directory matching the inode open on `fd`.
-# Prevents updating or reading `../current` if `snapshots/` was detached from its parent dir.
+# Returns 0 iff `../snapshots` from CWD (which is FD 8) is a real directory matching FD 8's inode.
 parent_snapshots_matches_fd() { # fd
 	psm_fd="$1"
 	psm_fd_id=$(fd_stat_id "$psm_fd") || return 1
 	[ ! -L "../$SNAPSHOTS_DIR" ] || return 1
-	psm_parent_id=$(stat -c "$STAT_ID_FMT" -- "../$SNAPSHOTS_DIR" 2>/dev/null) || return 1
+	psm_parent_id=$(stat_id "../$SNAPSHOTS_DIR") || return 1
 	[ "$psm_parent_id" = "$psm_fd_id" ]
 }
 
-require_parent_snapshots_fd9() { # display-snaps
-	rpsf_display="$1"
-	parent_snapshots_matches_fd 9 || {
-		err "snapshots directory detached from cache root: $rpsf_display"
+# Pins CWD (`.`) to `root-dir` on FD 7 and opens its real readable child `./snapshots` on FD 9,
+# verifying `dev:ino` coherence across open. Sets `stage_root_id` and `stage_snaps_id`.
+pin_root_and_snapshots_fds() { # root-dir display-snaps
+	prs_root="$1"; prs_display="$2"
+	stage_root_id=""; stage_snaps_id=""
+	cd -P -- "$prs_root" 2>/dev/null || { err "could not access $prs_root"; return 1; }
+	exec 7<.
+	prs_root_id=$(fd_stat_id 7 "$prs_root") || { exec 7>&-; return 1; }
+	if [ "$(stat_id . || true)" != "$prs_root_id" ]; then
+		exec 7>&-
+		err "cache root changed while opening: $prs_root"
 		return 1
-	}
+	fi
+	check_lock_dir_pre "./$SNAPSHOTS_DIR" 0 "$prs_display" || { exec 7>&-; return 1; }
+	exec 9<"./$SNAPSHOTS_DIR"
+	prs_snaps_id=$(fd_stat_id 9 "$prs_display") || { exec 9>&-; exec 7>&-; return 1; }
+	if [ "$prs_snaps_id" != "$lock_pre_id" ]; then
+		exec 9>&-; exec 7>&-
+		err "$prs_display changed while opening"
+		return 1
+	fi
+	stage_root_id="$prs_root_id"
+	stage_snaps_id="$prs_snaps_id"
+	return 0
 }
 
-switch_current_fd9() { # rel-target display-snaps
-	scf_rel="$1"; scf_display="$2"
-	require_parent_snapshots_fd9 "$scf_display" || return 1
-	switch_current ".." "$scf_rel"
+# Verifies fail-closed that CWD (`.`) is still the pinned original cache root (FD 7),
+# `./snapshots` inside that root is a real non-symlink directory, and its dev:ino still matches
+# the exclusively locked FD 9 (`stage_snaps_id`). Never resolves `..` from FD 9.
+check_root_snapshots_coherent() { # display-snaps
+	crsc_display="$1"
+	crsc_dot_id=$(stat_id . || true)
+	crsc_fd7_id=$(fd_stat_id 7 || true)
+	crsc_fd9_id=$(fd_stat_id 9 || true)
+	crsc_child_id=""
+	if [ ! -L "./$SNAPSHOTS_DIR" ] && [ -d "./$SNAPSHOTS_DIR" ]; then
+		crsc_child_id=$(stat_id "./$SNAPSHOTS_DIR" || true)
+	fi
+	if [ -n "${stage_root_id:-}" ] && [ -n "${stage_snaps_id:-}" ] &&
+		[ "$crsc_dot_id" = "$stage_root_id" ] &&
+		[ "$crsc_fd7_id" = "$stage_root_id" ] &&
+		[ "$crsc_fd9_id" = "$stage_snaps_id" ] &&
+		[ "$crsc_child_id" = "$stage_snaps_id" ]; then
+		return 0
+	fi
+	err "snapshots directory detached from original cache root: $crsc_display"
+	return 1
+}
+
+# Atomically updates `./current` inside the pinned original cache root (CWD = FD 7), checking
+# root-to-snapshots coherence before creating the temp symlink and immediately before `mv -T`.
+# Note: POSIX provides no multi-inode transaction across `./snapshots` and `./current`, so an
+# uncoordinated non-locking writer with write access to the root can still race the final rename,
+# but pinning CWD to FD 7 prevents ever writing into an unrelated root if `snapshots/` is moved.
+switch_current_coherent() { # rel-target display-snaps
+	scc_rel="$1"; scc_display="$2"
+	check_root_snapshots_coherent "$scc_display" || return 1
+	scc_tmp_link="./.current.new.$$"
+	ln -sfn -- "$scc_rel" "$scc_tmp_link" || return 1
+	if ! check_root_snapshots_coherent "$scc_display"; then
+		rm -f -- "$scc_tmp_link"
+		return 1
+	fi
+	mv -T -- "$scc_tmp_link" "./$CURRENT_LINK"
 }
 
 strip_path_suffixes() { # path
@@ -408,15 +468,16 @@ clear_recovery_staging_vars() {
 }
 
 # Copies regular manifest and list files from `src-dir` into an invocation-owned private directory
-# inside `.` (the locked `snapshots/` directory), verifies that immutable copy against
-# `expected-id`, optionally copies its exact verified manifest to `out-manifest`, and moves the
-# verified directory to `dest`. Caller holds exclusive FD 9 with CWD anchored to FD 9.
-promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
-	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"
-	recovery_staging=$(mktemp -d "./.staging.recover.XXXXXX") || return 1
+# inside `./snapshots` (pinned root FD 7 + exclusively locked FD 9), verifies that immutable copy
+# against `expected-id`, optionally copies its exact verified manifest to `out-manifest`, and
+# moves the verified directory to `dest`. Caller holds FD 7 + exclusive FD 9 with CWD at FD 7.
+promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest] [display-snaps]
+	pvb_src="$1"; pvb_dest="$2"; pvb_want_id="$3"; pvb_out_manifest="${4:-}"; pvb_display="${5:-$SNAPSHOTS_DIR}"
+	check_root_snapshots_coherent "$pvb_display" || return 1
+	recovery_staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.recover.XXXXXX") || return 1
 	recovery_staging_name=$(basename -- "$recovery_staging")
-	recovery_staging_id=$(stat -c "$STAT_ID_FMT" -- "$recovery_staging" 2>/dev/null || true)
-	recovery_staging_snaps_id="${locked_fd9_id:-}"
+	recovery_staging_id=$(stat_id "$recovery_staging" || true)
+	recovery_staging_snaps_id="${stage_snaps_id:-}"
 	trap cleanup_work EXIT
 	if ! check_regular_file "$pvb_src/$MANIFEST_NAME" "manifest" 2>/dev/null ||
 		! cat < "$pvb_src/$MANIFEST_NAME" > "$recovery_staging/$MANIFEST_NAME" 2>/dev/null; then
@@ -442,7 +503,7 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 		rm -rf -- "$recovery_staging"; clear_recovery_staging_vars
 		return 1
 	fi
-	if mv -- "$recovery_staging" "$pvb_dest"; then
+	if check_root_snapshots_coherent "$pvb_display" && mv -- "$recovery_staging" "$pvb_dest"; then
 		clear_recovery_staging_vars
 		return 0
 	fi
@@ -451,43 +512,43 @@ promote_verified_backup_locked() { # src-dir dest-dir expected-id [out-manifest]
 }
 
 reclaim_interrupted_recovery_staging_locked() {
-	for rirs_cand in ./.staging.recover.*; do
+	for rirs_cand in "./$SNAPSHOTS_DIR"/.staging.recover.*; do
 		[ -d "$rirs_cand" ] && [ ! -L "$rirs_cand" ] || continue
 		rirs_name=$(basename -- "$rirs_cand")
-		if is_owned_recovery_staging_dir "." "$rirs_name"; then
-			remove_tree "./$rirs_name"
+		if is_owned_recovery_staging_dir "./$SNAPSHOTS_DIR" "$rirs_name"; then
+			remove_tree "./$SNAPSHOTS_DIR/$rirs_name"
 		fi
 	done
 }
 
-# Recovers an interrupted repair where `../current` dangles at `snapshots/<id>` while a verified
+# Recovers an interrupted repair where `./current` dangles at `snapshots/<id>` while a verified
 # `.hold.<id>.*` or verified `.replacing.*/old` backup remains. When `required-id` is non-empty,
-# enforces that `../current` targets `required-id` before performing any mutation. Caller holds
-# exclusive FD 9 with CWD anchored to FD 9 (`.` = `snapshots/`, `..` = cache root).
-recover_dangling_current_locked() { # [out-manifest] [required-id]
-	rdcl_out_manifest="${1:-}"; rdcl_required_id="${2:-}"
+# enforces that `./current` targets `required-id` before performing any mutation. Caller holds
+# pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
+recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snaps]
+	rdcl_out_manifest="${1:-}"; rdcl_required_id="${2:-}"; rdcl_display="${3:-$SNAPSHOTS_DIR}"
 	recovered_snapshot_id=""
-	parent_snapshots_matches_fd 9 || return 0
-	[ -L "../$CURRENT_LINK" ] && [ ! -e "../$CURRENT_LINK" ] || return 0
-	rdcl_cur_target=$(readlink -- "../$CURRENT_LINK" 2>/dev/null || true)
+	check_root_snapshots_coherent "$rdcl_display" || return 1
+	[ -L "./$CURRENT_LINK" ] && [ ! -e "./$CURRENT_LINK" ] || return 0
+	rdcl_cur_target=$(readlink -- "./$CURRENT_LINK" 2>/dev/null || true)
 	case "$rdcl_cur_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${rdcl_cur_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
 	is_hex_len "$rdcl_target_id" 16 || return 0
 	[ -z "$rdcl_required_id" ] || [ "$rdcl_target_id" = "$rdcl_required_id" ] || return 0
-	rdcl_dest="./$rdcl_target_id"
+	rdcl_dest="./$SNAPSHOTS_DIR/$rdcl_target_id"
 	[ ! -e "$rdcl_dest" ] && [ ! -L "$rdcl_dest" ] || return 0
 
-	for rdcl_cand in ./.hold."$rdcl_target_id".*; do
+	for rdcl_cand in "./$SNAPSHOTS_DIR/.hold.$rdcl_target_id".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] || continue
-		if promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest"; then
+		if promote_verified_backup_locked "$rdcl_cand" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display"; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
 			recovered_snapshot_id="$rdcl_target_id"
 			return 0
 		fi
 	done
-	for rdcl_cand in ./.replacing."$rdcl_target_id".* ./.replacing.*; do
+	for rdcl_cand in "./$SNAPSHOTS_DIR/.replacing.$rdcl_target_id".* "./$SNAPSHOTS_DIR/.replacing".*; do
 		[ -d "$rdcl_cand" ] && [ ! -L "$rdcl_cand" ] && [ -d "$rdcl_cand/old" ] && [ ! -L "$rdcl_cand/old" ] || continue
-		if promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest"; then
+		if promote_verified_backup_locked "$rdcl_cand/old" "$rdcl_dest" "$rdcl_target_id" "$rdcl_out_manifest" "$rdcl_display"; then
 			remove_tree "$rdcl_cand"
 			reclaim_interrupted_recovery_staging_locked
 			recovered_snapshot_id="$rdcl_target_id"
@@ -506,11 +567,16 @@ recover_dangling_current() { # cache-dir [out-manifest] [required-id]
 		clear_recovery_staging_vars
 		captured_manifest=""
 		captured_manifest_id=""
-		acquire_exclusive_lock_fd9 "$rdc_root/$SNAPSHOTS_DIR" || exit 1
-		anchor_to_fd 9 "$rdc_root/$SNAPSHOTS_DIR" || { exec 9>&-; exit 1; }
-		recover_dangling_current_locked "$rdc_out_manifest" "$rdc_required_id"
+		rdc_display="$rdc_root/$SNAPSHOTS_DIR"
+		pin_root_and_snapshots_fds "$rdc_root" "$rdc_display" || exit 1
+		if ! flock -x 9; then
+			err "could not lock $rdc_display"
+			exit 1
+		fi
+		recover_dangling_current_locked "$rdc_out_manifest" "$rdc_required_id" "$rdc_display"
 		rdc_rc=$?
 		exec 9>&-
+		exec 7>&-
 		[ "$rdc_rc" -eq 0 ] || exit "$rdc_rc"
 		printf '%s\n' "$recovered_snapshot_id"
 	) || return 1
@@ -743,31 +809,31 @@ prune_recovery_entry() { # snaps-dir entry-name current-id
 # non-verified snapshot id, preferring a fully verified `.replacing.*/old` backup over any newer
 # manifest-only backup; none once that id is live and verified), reclaims interrupted recovery
 # scratch, and applies `keep` retention to distinct snapshot IDs (always retaining `current-id`).
-# Caller holds exclusive FD 9 with CWD anchored to FD 9 (`.` = `snapshots/`, `..` = cache root).
-prune_snapshots_locked() { # current-id
-	psl_current_id="$1"
+# Caller holds pinned root FD 7 (CWD `.`) and exclusively locked `./snapshots` FD 9.
+prune_snapshots_locked() { # current-id display-snaps
+	psl_current_id="$1"; psl_display="$2"
+	check_root_snapshots_coherent "$psl_display" || return 1
 
-	if parent_snapshots_matches_fd 9; then
-		for psl_tmp in ../.current.new.*; do
-			[ -e "$psl_tmp" ] || [ -L "$psl_tmp" ] || continue
-			remove_tree "$psl_tmp"
-		done
-	fi
+	for psl_tmp in ./.current.new.*; do
+		[ -e "$psl_tmp" ] || [ -L "$psl_tmp" ] || continue
+		remove_tree "$psl_tmp"
+	done
 
+	psl_snaps="./$SNAPSHOTS_DIR"
 	psl_kept_holds=" "; psl_kept_backups=" "
 	psl_full_backup_ids=" "; psl_full_backup_names="$nl"
 	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
-	psl_entries=$(ls -1At .)
+	psl_entries=$(ls -1At "$psl_snaps")
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
 		[ -n "$psl_name" ] || continue
-		classify_snapshot_entry "." "$psl_name"
+		classify_snapshot_entry "$psl_snaps" "$psl_name"
 		[ "$entry_kind" = "$KIND_REPLACING" ] || continue
-		if is_live_verified_snapshot "." "$entry_id" "$psl_current_id" ||
+		if is_live_verified_snapshot "$psl_snaps" "$entry_id" "$psl_current_id" ||
 			has_word "$psl_full_backup_ids" "$entry_id"; then
 			continue
 		fi
-		if [ -d "./$psl_name/old" ] && [ ! -L "./$psl_name/old" ] &&
-			( verify_dir "./$psl_name/old" "$entry_id" ) >/dev/null 2>&1; then
+		if [ -d "$psl_snaps/$psl_name/old" ] && [ ! -L "$psl_snaps/$psl_name/old" ] &&
+			( verify_dir "$psl_snaps/$psl_name/old" "$entry_id" ) >/dev/null 2>&1; then
 			psl_full_backup_ids="${psl_full_backup_ids}${entry_id} "
 			psl_full_backup_names="${psl_full_backup_names}${psl_name}${nl}"
 		fi
@@ -777,17 +843,17 @@ prune_snapshots_locked() { # current-id
 
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
 		[ -n "$psl_name" ] || continue
-		prune_recovery_entry "." "$psl_name" "$psl_current_id"
+		prune_recovery_entry "$psl_snaps" "$psl_name" "$psl_current_id"
 	done <<-EOF
 		$psl_entries
 	EOF
 
 	psl_kept_ids=" $psl_current_id "; psl_kept_count=1
 	# shellcheck disable=SC2012 # snapshot/recovery names are ASCII ids without newlines
-	psl_entries=$(ls -1At .)
+	psl_entries=$(ls -1At "$psl_snaps")
 	while IFS= read -r psl_name || [ -n "$psl_name" ]; do
 		[ -n "$psl_name" ] || continue
-		classify_snapshot_entry "." "$psl_name"
+		classify_snapshot_entry "$psl_snaps" "$psl_name"
 		[ -n "$entry_id" ] || continue
 		if has_word "$psl_kept_ids" "$entry_id"; then
 			continue
@@ -795,7 +861,7 @@ prune_snapshots_locked() { # current-id
 			psl_kept_ids="${psl_kept_ids}${entry_id} "
 			psl_kept_count=$((psl_kept_count + 1))
 		else
-			remove_tree "./$psl_name"
+			remove_tree "$psl_snaps/$psl_name"
 		fi
 	done <<-EOF
 		$psl_entries
@@ -806,91 +872,96 @@ clear_staging_vars() {
 	staging=""
 	staging_name=""
 	staging_dir_id=""
-	staging_snaps_id=""
 }
 
 # Serializes destination verification, interruption-safe installation/repair, `current` selection,
-# bounded recovery cleanup, and distinct-id pruning under an exclusive lock on `snapshots/` with
-# every check and mutation anchored to FD 9 (`.` = `snapshots/`, `..` = cache root).
-publish() { # staging-dir [expected-id]
-	pub_staging="$1"; pub_want_id="${2:-}"
+# bounded recovery cleanup, and distinct-id pruning under the pinned original cache root (CWD =
+# FD 7) and already-open `snapshots/` lock handle (FD 9) opened by `stage()`. Never creates a
+# replacement cache at `$dir` and verifies staged snapshot bytes before any recovery mutation.
+publish() { # staging-dir [expected-id] [required-id]
+	pub_staging="$1"; pub_want_id="${2:-}"; pub_required_id="${3:-}"
 	pub_snaps_display="$dir/$SNAPSHOTS_DIR"
-	mkdir -p "$pub_snaps_display"
-	check_not_symlink_dir "$pub_snaps_display" || exit 1
 	pub_staging_name=$(basename -- "$pub_staging")
-	acquire_exclusive_lock_fd9 "$pub_snaps_display" || exit 1
-	if [ -n "${staging_snaps_id:-}" ] && [ "$locked_fd9_id" != "$staging_snaps_id" ]; then
-		exec 9>&-
-		die "cache snapshots directory changed before publish: $pub_snaps_display"
+	if [ -z "${stage_root_id:-}" ] || [ -z "${stage_snaps_id:-}" ]; then
+		die "publish called without pinned staging parent"
 	fi
-	anchor_to_fd 9 "$pub_snaps_display" || { exec 9>&-; exit 1; }
-	require_parent_snapshots_fd9 "$pub_snaps_display" || { exec 9>&-; exit 1; }
-	if [ ! -d "./$pub_staging_name" ] || [ -L "./$pub_staging_name" ]; then
-		exec 9>&-
+	if ! flock -x 9; then
+		die "could not lock $pub_snaps_display"
+	fi
+	check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+	pub_staging_rel="./$SNAPSHOTS_DIR/$pub_staging_name"
+	if [ ! -d "$pub_staging_rel" ] || [ -L "$pub_staging_rel" ]; then
 		die "staged snapshot disappeared before publish: $pub_staging"
 	fi
 	if [ -n "${staging_dir_id:-}" ]; then
-		pub_cur_st_id=$(stat -c "$STAT_ID_FMT" -- "./$pub_staging_name" 2>/dev/null || true)
+		pub_cur_st_id=$(stat_id "$pub_staging_rel" || true)
 		if [ "$pub_cur_st_id" != "$staging_dir_id" ]; then
-			exec 9>&-
 			die "staged snapshot changed before publish: $pub_staging"
 		fi
 	fi
-	recover_dangling_current_locked
 
-	if ! pub_ver_out=$(verify_dir "./$pub_staging_name" "$pub_want_id" "$pub_staging"); then
-		exec 9>&-
+	# Verify staged snapshot BEFORE any recovery or cache mutation.
+	if ! pub_ver_out=$(verify_dir "$pub_staging_rel" "$pub_want_id" "$pub_staging"); then
 		die "staged snapshot failed verification"
 	fi
 	pub_id="${pub_ver_out##*snapshot }"
 	pub_id="${pub_id%% verified*}"
-	is_hex_len "$pub_id" 16 || { exec 9>&-; die "could not determine staged snapshot id"; }
-	pub_dest="./$pub_id"
+	is_hex_len "$pub_id" 16 || die "could not determine staged snapshot id"
+
+	check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+	recover_dangling_current_locked "" "$pub_required_id" "$pub_snaps_display" || exit 1
+	pub_dest="./$SNAPSHOTS_DIR/$pub_id"
 
 	if [ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && ( verify_dir "$pub_dest" "$pub_id" ) >/dev/null 2>&1; then
 		touch -- "$pub_dest"
-		rm -rf -- "./$pub_staging_name"
+		rm -rf -- "$pub_staging_rel"
 		clear_staging_vars
 		echo "same bytes as snapshot $pub_id"
 	elif [ -e "$pub_dest" ] || [ -L "$pub_dest" ]; then
-		pub_cur_target=""; [ -L "../$CURRENT_LINK" ] && pub_cur_target=$(readlink -- "../$CURRENT_LINK" 2>/dev/null || true)
-		pub_cur_id=$(stat -L -c "$STAT_ID_FMT" -- "../$CURRENT_LINK" 2>/dev/null || true)
+		pub_cur_target=""; [ -L "./$CURRENT_LINK" ] && pub_cur_target=$(readlink -- "./$CURRENT_LINK" 2>/dev/null || true)
+		pub_cur_id=$(stat -L -c "$STAT_ID_FMT" -- "./$CURRENT_LINK" 2>/dev/null || true)
 		pub_dest_id=$(stat -L -c "$STAT_ID_FMT" -- "$pub_dest" 2>/dev/null || true)
 		if [ "$pub_cur_target" = "$SNAPSHOTS_DIR/$pub_id" ] || { [ -n "$pub_cur_id" ] && [ "$pub_cur_id" = "$pub_dest_id" ]; }; then
-			pub_hold_dir=$(mktemp -d "./.hold.$pub_id.XXXXXX")
-			make_hold_copy "./$pub_staging_name" "$pub_hold_dir"
-			switch_current_fd9 "$SNAPSHOTS_DIR/$(basename -- "$pub_hold_dir")" "$pub_snaps_display" || {
-				remove_tree "$pub_hold_dir"; exec 9>&-; exit 1
+			pub_hold_dir=$(mktemp -d "./$SNAPSHOTS_DIR/.hold.$pub_id.XXXXXX")
+			make_hold_copy "$pub_staging_rel" "$pub_hold_dir"
+			switch_current_coherent "$SNAPSHOTS_DIR/$(basename -- "$pub_hold_dir")" "$pub_snaps_display" || {
+				remove_tree "$pub_hold_dir"; exit 1
 			}
 		fi
-		pub_replace_dir=$(mktemp -d "./.replacing.$pub_id.XXXXXX")
+		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+		pub_replace_dir=$(mktemp -d "./$SNAPSHOTS_DIR/.replacing.$pub_id.XXXXXX")
 		[ -d "$pub_dest" ] && [ ! -L "$pub_dest" ] && chmod u+rwx -- "$pub_dest" 2>/dev/null || true
 		if ! mv -- "$pub_dest" "$pub_replace_dir/old"; then
-			remove_tree "$pub_replace_dir"; exec 9>&-; die "could not replace damaged snapshot $pub_id"
+			remove_tree "$pub_replace_dir"; die "could not replace damaged snapshot $pub_id"
 		fi
-		if mv -- "./$pub_staging_name" "$pub_dest"; then
+		if mv -- "$pub_staging_rel" "$pub_dest"; then
 			clear_staging_vars; echo "replaced damaged snapshot $pub_id"
 		elif mv -- "$pub_replace_dir/old" "$pub_dest" 2>/dev/null; then
-			remove_tree "$pub_replace_dir"; exec 9>&-; die "could not publish snapshot $pub_id (restored previous snapshot)"
+			remove_tree "$pub_replace_dir"; die "could not publish snapshot $pub_id (restored previous snapshot)"
 		else
-			exec 9>&-; die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_snaps_display/$(basename -- "$pub_replace_dir")/old"
+			die "could not publish snapshot $pub_id and rollback failed; backup retained at $pub_snaps_display/$(basename -- "$pub_replace_dir")/old"
 		fi
 	else
-		mv -- "./$pub_staging_name" "$pub_dest"
+		check_root_snapshots_coherent "$pub_snaps_display" || exit 1
+		mv -- "$pub_staging_rel" "$pub_dest"
 		clear_staging_vars
 	fi
 
-	switch_current_fd9 "$SNAPSHOTS_DIR/$pub_id" "$pub_snaps_display" || { exec 9>&-; exit 1; }
-	prune_snapshots_locked "$pub_id"
+	switch_current_coherent "$SNAPSHOTS_DIR/$pub_id" "$pub_snaps_display" || exit 1
+	prune_snapshots_locked "$pub_id" "$pub_snaps_display" || exit 1
 	exec 9>&-
+	exec 7>&-
+	stage_root_id=""
+	stage_snaps_id=""
 	echo "snapshot $pub_id is current: $pub_snaps_display/$pub_id"
 }
 
 # The exit trap owns only paths allocated by this invocation and verified by dev:ino.
+stage_root_id=
+stage_snaps_id=
 staging=
 staging_name=
 staging_dir_id=
-staging_snaps_id=
 recovery_staging=
 recovery_staging_name=
 recovery_staging_id=
@@ -902,7 +973,7 @@ remove_owned_dir() { # path expected-id
 	rod_path="$1"; rod_id="$2"
 	[ -n "$rod_path" ] && [ -n "$rod_id" ] || return 0
 	[ -d "$rod_path" ] && [ ! -L "$rod_path" ] || return 0
-	rod_cur_id=$(stat -c "$STAT_ID_FMT" -- "$rod_path" 2>/dev/null) || return 0
+	rod_cur_id=$(stat_id "$rod_path") || return 0
 	[ "$rod_cur_id" = "$rod_id" ] || return 0
 	rm -rf -- "$rod_path"
 }
@@ -911,20 +982,39 @@ remove_owned_file() { # path expected-id
 	rof_path="$1"; rof_id="$2"
 	[ -n "$rof_path" ] && [ -n "$rof_id" ] || return 0
 	[ -f "$rof_path" ] && [ ! -L "$rof_path" ] || return 0
-	rof_cur_id=$(stat -c "$STAT_ID_FMT" -- "$rof_path" 2>/dev/null) || return 0
+	rof_cur_id=$(stat_id "$rof_path") || return 0
 	[ "$rof_cur_id" = "$rof_id" ] || return 0
 	rm -f -- "$rof_path"
 }
 
+# Removes an invocation-owned staging directory inside the pinned `snapshots/` handle without
+# touching unrelated directories. Uses CWD `./snapshots` when still coherent (pure POSIX), and
+# falls back to `/proc/self/fd/9` when `snapshots/` was detached on Linux.
+remove_staging_via_fd9() { # name expected-id snaps-id
+	rsf_name="$1"; rsf_id="$2"; rsf_snaps_id="$3"
+	[ -n "$rsf_name" ] && [ -n "$rsf_id" ] && [ -n "$rsf_snaps_id" ] || return 0
+	if [ ! -L "./$SNAPSHOTS_DIR" ] && [ -d "./$SNAPSHOTS_DIR" ] &&
+		[ "$(stat_id "./$SNAPSHOTS_DIR" || true)" = "$rsf_snaps_id" ]; then
+		remove_owned_dir "./$SNAPSHOTS_DIR/$rsf_name" "$rsf_id"
+		return 0
+	fi
+	if [ "$(fd_stat_id 9 || true)" = "$rsf_snaps_id" ]; then
+		(
+			cd -P -- "/proc/self/fd/9" 2>/dev/null || exit 0
+			[ "$(stat_id . || true)" = "$rsf_snaps_id" ] || exit 0
+			remove_owned_dir "./$rsf_name" "$rsf_id"
+		)
+	fi
+}
+
 cleanup_work() {
-	cw_dot_id=$(stat -c "$STAT_ID_FMT" . 2>/dev/null || true)
-	if [ -n "${staging_name:-}" ] && [ -n "${staging_snaps_id:-}" ] && [ "$cw_dot_id" = "$staging_snaps_id" ]; then
-		remove_owned_dir "./$staging_name" "$staging_dir_id"
+	if [ -n "${staging_name:-}" ] && [ -n "${stage_snaps_id:-}" ]; then
+		remove_staging_via_fd9 "$staging_name" "$staging_dir_id" "$stage_snaps_id"
 	elif [ -n "${staging:-}" ]; then
 		remove_owned_dir "$staging" "$staging_dir_id"
 	fi
-	if [ -n "${recovery_staging_name:-}" ] && [ -n "${recovery_staging_snaps_id:-}" ] && [ "$cw_dot_id" = "$recovery_staging_snaps_id" ]; then
-		remove_owned_dir "./$recovery_staging_name" "$recovery_staging_id"
+	if [ -n "${recovery_staging_name:-}" ] && [ -n "${recovery_staging_snaps_id:-}" ]; then
+		remove_staging_via_fd9 "$recovery_staging_name" "$recovery_staging_id" "$recovery_staging_snaps_id"
 	elif [ -n "${recovery_staging:-}" ]; then
 		remove_owned_dir "$recovery_staging" "$recovery_staging_id"
 	fi
@@ -934,13 +1024,20 @@ cleanup_work() {
 }
 
 stage() {
-	mkdir -p "$dir/$SNAPSHOTS_DIR"
-	check_not_symlink_dir "$dir/$SNAPSHOTS_DIR" || exit 1
-	st_snaps_abs=$(cd -P -- "$dir/$SNAPSHOTS_DIR" && pwd -P) || die "could not access $dir/$SNAPSHOTS_DIR"
-	staging_snaps_id=$(stat -c "$STAT_ID_FMT" -- "$st_snaps_abs") || die "could not access $dir/$SNAPSHOTS_DIR"
-	staging=$(mktemp -d "$st_snaps_abs/.staging.XXXXXX")
+	st_snaps_display="$dir/$SNAPSHOTS_DIR"
+	check_not_symlink_dir "$st_snaps_display" || exit 1
+	mkdir -p "$st_snaps_display"
+	check_not_symlink_dir "$st_snaps_display" || exit 1
+	pin_root_and_snapshots_fds "$dir" "$st_snaps_display" || exit 1
+	staging=$(mktemp -d "./$SNAPSHOTS_DIR/.staging.XXXXXX") || { exec 9>&-; exec 7>&-; exit 1; }
 	staging_name=$(basename -- "$staging")
-	staging_dir_id=$(stat -c "$STAT_ID_FMT" -- "$staging") || die "could not access staging directory"
+	staging_dir_id=$(stat_id "$staging" || true)
+	if [ -z "$staging_dir_id" ] || ! check_root_snapshots_coherent "$st_snaps_display"; then
+		remove_staging_via_fd9 "$staging_name" "$staging_dir_id" "$stage_snaps_id"
+		clear_staging_vars
+		exec 9>&-; exec 7>&-
+		exit 1
+	fi
 	trap cleanup_work EXIT
 }
 
@@ -1048,33 +1145,38 @@ resolve_required_lock_dir() { # resolved-dir orig-arg
 
 # Validates `lock-dir` is a readable non-symlink directory and sets `lock_pre_id` to its dev:ino.
 # Returns 0 on success, 1 if `allow-missing=1` and the path vanished, or 2 on hard error.
-check_lock_dir_pre() { # lock-dir allow-missing
-	cldp_dir="$1"; cldp_allow_missing="$2"
+check_lock_dir_pre() { # lock-dir allow-missing [display-path]
+	cldp_dir="$1"; cldp_allow_missing="$2"; cldp_display="${3:-$1}"
 	lock_pre_id=""
-	check_not_symlink_dir "$cldp_dir" || return 2
+	check_not_symlink_dir "$cldp_dir" "$cldp_display" || return 2
 	if [ "$cldp_allow_missing" -eq 1 ] && [ ! -e "$cldp_dir" ]; then
 		return 1
 	fi
-	is_real_dir "$cldp_dir" && [ -r "$cldp_dir" ] || { err "$cldp_dir is not a readable directory"; return 2; }
-	lock_pre_id=$(stat -c "$STAT_ID_FMT" -- "$cldp_dir" 2>/dev/null) || {
+	is_real_dir "$cldp_dir" && [ -r "$cldp_dir" ] || { err "$cldp_display is not a readable directory"; return 2; }
+	lock_pre_id=$(stat_id "$cldp_dir") || {
 		if [ "$cldp_allow_missing" -eq 1 ]; then
 			return 1
 		fi
-		err "could not inspect $cldp_dir"
+		err "could not inspect $cldp_display"
 		return 2
 	}
 	return 0
 }
 
-# Opens and locks a real `snapshots/` directory on FD 8, verifying its filesystem identity
-# (dev:ino) across open. Returns 0 on success, 1 on transient disappearance/inode swap (retry),
-# or 2 on hard acquisition error (symlink, unreadable, or flock failure).
+# Binds CWD (`.`) to a real `snapshots/` directory and locks it on FD 8 (`exec 8<.`), verifying
+# filesystem identity (dev:ino) across `cd` and open without requiring `/proc/self/fd`. Returns 0
+# on success, 1 on transient disappearance/inode swap (retry), or 2 on hard acquisition error.
 acquire_shared_lock_fd8() { # lock-dir
 	asl_dir="$1"
 	asl_pre_rc=0
 	check_lock_dir_pre "$asl_dir" 1 || asl_pre_rc=$?
 	[ "$asl_pre_rc" -eq 0 ] || return "$asl_pre_rc"
-	exec 8<"$asl_dir"
+	cd -P -- "$asl_dir" 2>/dev/null || return 1
+	asl_dot_id=$(stat_id .) || return 1
+	if [ "$asl_dot_id" != "$lock_pre_id" ]; then
+		return 1
+	fi
+	exec 8<.
 	asl_fd_id=$(fd_stat_id 8 "$asl_dir") || { exec 8>&-; return 2; }
 	if [ "$asl_fd_id" != "$lock_pre_id" ]; then
 		exec 8>&-
@@ -1089,37 +1191,16 @@ acquire_shared_lock_fd8() { # lock-dir
 	return 0
 }
 
-# Opens and exclusively locks a real `snapshots/` directory on FD 9, verifying its filesystem
-# identity (dev:ino) across open. Sets `locked_fd9_id` on success.
-acquire_exclusive_lock_fd9() { # lock-dir
-	ael_dir="$1"
-	locked_fd9_id=""
-	check_lock_dir_pre "$ael_dir" 0 || return 1
-	exec 9<"$ael_dir"
-	ael_fd_id=$(fd_stat_id 9 "$ael_dir") || { exec 9>&-; return 1; }
-	if [ "$ael_fd_id" != "$lock_pre_id" ]; then
-		exec 9>&-
-		err "$ael_dir changed while locking"
-		return 1
-	fi
-	if ! flock -x 9; then
-		exec 9>&-
-		err "could not lock $ael_dir"
-		return 1
-	fi
-	locked_fd9_id="$ael_fd_id"
-	return 0
-}
-
-# Returns 0 iff FD 8 is open and its filesystem identity (dev:ino) matches the live real
-# directory at `needed-dir`, detecting cache renames/recreations at the same pathname.
+# Returns 0 iff FD 8 is open, CWD (`.`) matches FD 8, and its filesystem identity (dev:ino)
+# matches the live real directory at `needed-dir`.
 held_lock_matches_dir() { # needed-dir
 	hlm_dir="$1"
 	[ -n "$locked_snapshots_dir" ] && [ "$hlm_dir" = "$locked_snapshots_dir" ] || return 1
 	is_real_dir "$hlm_dir" || return 1
 	hlm_fd_id=$(fd_stat_id 8) || return 1
-	hlm_path_id=$(stat -c "$STAT_ID_FMT" -- "$hlm_dir" 2>/dev/null) || return 1
-	[ "$hlm_fd_id" = "$hlm_path_id" ]
+	hlm_dot_id=$(stat_id .) || return 1
+	hlm_path_id=$(stat_id "$hlm_dir") || return 1
+	[ "$hlm_fd_id" = "$hlm_dot_id" ] && [ "$hlm_fd_id" = "$hlm_path_id" ]
 }
 
 resolve_target_for_lock() { # dir-arg -> sets locked_resolved_dir, locked_resolved_id
@@ -1128,7 +1209,7 @@ resolve_target_for_lock() { # dir-arg -> sets locked_resolved_dir, locked_resolv
 	locked_resolved_id=""
 	rtl_info=$(
 		cd -P -- "$rtl_arg" 2>/dev/null || exit 1
-		rtl_id=$(stat -c "$STAT_ID_FMT" . 2>/dev/null) || exit 1
+		rtl_id=$(stat_id .) || exit 1
 		rtl_pwd=$(pwd -P) || exit 1
 		printf '%s\n%s\n' "$rtl_id" "$rtl_pwd"
 	) || return 0
@@ -1153,12 +1234,15 @@ compute_missing_kind_for_fd8() { # dir-arg -> sets locked_missing_kind
 	fi
 }
 
-# Maps `locked_resolved_dir` to `locked_target_rel` relative to locked FD 8 (`.`) and verifies the
-# entry inside FD 8 matches `locked_resolved_id` so subsequent reads stay anchored to FD 8.
-anchor_target_on_fd8() { # orig-arg
+# Maps `locked_resolved_dir` to `locked_target_rel` relative to CWD `.` (= locked FD 8) without
+# `/proc/self/fd`, including direct and nested real directories inside `snapshots/` (even reached
+# through `current`), cache root `..`, and real sibling `../current`. Returns 0 on match, 1 on
+# transient inode/layout mismatch (retry), or 2 if the managed target cannot be bound to FD 8.
+anchor_target_on_fd8() { # orig-abs-arg
 	ato_arg="$1"
 	locked_target_rel=""
 	locked_missing_kind=""
+	anchor_bind_err=""
 	if [ -z "$locked_resolved_dir" ]; then
 		compute_missing_kind_for_fd8 "$ato_arg"
 		return 0
@@ -1166,59 +1250,59 @@ anchor_target_on_fd8() { # orig-arg
 	case "$locked_resolved_dir" in
 	"$locked_snapshots_dir")
 		locked_target_rel="."
+		[ "$(stat_id . || true)" = "$locked_resolved_id" ] || return 1
+		return 0
 		;;
 	"$locked_snapshots_dir"/*)
 		ato_rest="${locked_resolved_dir#"$locked_snapshots_dir"/}"
-		case "$ato_rest" in
-		*/*) locked_target_rel="$locked_resolved_dir" ;;
-		*) locked_target_rel="./$ato_rest" ;;
-		esac
+		verify_real_rel_dir "$ato_rest" || return 1
+		locked_target_rel="./$ato_rest"
+		[ "$(stat_id "$locked_target_rel" || true)" = "$locked_resolved_id" ] || return 1
+		return 0
 		;;
 	*)
 		if [ "${locked_snapshots_dir%/*}" = "$locked_resolved_dir" ] ||
 			{ [ "$locked_resolved_dir" = "/" ] && [ "$locked_snapshots_dir" = "/$SNAPSHOTS_DIR" ]; }; then
+			parent_snapshots_matches_fd 8 || return 1
 			locked_target_rel=".."
+			[ "$(stat_id ".." || true)" = "$locked_resolved_id" ] || return 1
+			return 0
 		elif [ "${locked_resolved_dir##*/}" = "$CURRENT_LINK" ] &&
 			[ "${locked_resolved_dir%/"$CURRENT_LINK"}/$SNAPSHOTS_DIR" = "$locked_snapshots_dir" ]; then
+			parent_snapshots_matches_fd 8 || return 1
 			locked_target_rel="../$CURRENT_LINK"
-		else
-			locked_target_rel="$locked_resolved_dir"
-			[ "$(stat -c "$STAT_ID_FMT" -- "$locked_target_rel" 2>/dev/null || true)" = "$locked_resolved_id" ]
-			return $?
+			[ ! -L "$locked_target_rel" ] && [ -d "$locked_target_rel" ] || return 1
+			[ "$(stat_id "$locked_target_rel" || true)" = "$locked_resolved_id" ] || return 1
+			return 0
 		fi
+		anchor_bind_err="cannot bind managed snapshot target $locked_resolved_dir to lock directory $locked_snapshots_dir"
+		return 2
 		;;
 	esac
-	(
-		cd_to_fd 8 "$locked_snapshots_dir" || exit 1
-		[ ! -L "$locked_target_rel" ] && [ -d "$locked_target_rel" ] || exit 1
-		ato_id=$(stat -c "$STAT_ID_FMT" -- "$locked_target_rel" 2>/dev/null) || exit 1
-		[ "$ato_id" = "$locked_resolved_id" ]
-	)
 }
 
-# Acquires a shared lock on the persistent `snapshots/` directory that actually protects
-# `dir-arg` (if managed) and resolves `dir-arg` under that lock, retrying until the held FD 8's
-# filesystem identity and anchored target converge. Leaves FD 8 open iff `locked_snapshots_dir`
-# is non-empty. Sets `locked_snapshots_dir`, `locked_resolved_dir`, `locked_target_rel`, and
-# `locked_missing_kind`.
+# Acquires a shared lock on the persistent `snapshots/` directory that protects `dir-arg` (if
+# managed), leaving CWD `.` bound to FD 8 without `/proc/self/fd`. Retries until FD 8's identity
+# and handle-bound target converge, or fails clearly if a managed target cannot be bound.
 lock_and_resolve_dir() { # dir-arg
 	lrd_arg="$1"
+	lrd_abs_arg=$(absolutize_path "$lrd_arg") || return 1
 	locked_snapshots_dir=""
 	locked_resolved_dir=""
 	locked_resolved_id=""
 	locked_target_rel=""
 	locked_missing_kind=""
-	lrd_lock=$(find_snapshots_lock_dir "$lrd_arg")
+	lrd_lock=$(find_snapshots_lock_dir "$lrd_abs_arg")
 	if [ -n "$lrd_lock" ]; then
 		lrd_rc=0
 		acquire_shared_lock_fd8 "$lrd_lock" || lrd_rc=$?
 		[ "$lrd_rc" -le 1 ] || return 1
 	fi
-	resolve_target_for_lock "$lrd_arg"
+	resolve_target_for_lock "$lrd_abs_arg"
 
 	lrd_round=0
 	while [ "$lrd_round" -lt 4 ]; do
-		lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_arg")
+		lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_abs_arg")
 		if [ -z "$lrd_needed" ]; then
 			if [ -n "$locked_snapshots_dir" ]; then
 				exec 8>&-
@@ -1226,8 +1310,17 @@ lock_and_resolve_dir() { # dir-arg
 			fi
 			return 0
 		fi
-		if held_lock_matches_dir "$lrd_needed" && anchor_target_on_fd8 "$lrd_arg"; then
-			return 0
+		if held_lock_matches_dir "$lrd_needed"; then
+			lrd_anc_rc=0
+			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
+			if [ "$lrd_anc_rc" -eq 0 ]; then
+				return 0
+			elif [ "$lrd_anc_rc" -eq 2 ]; then
+				exec 8>&-
+				locked_snapshots_dir=""
+				err "$anchor_bind_err"
+				return 1
+			fi
 		fi
 		if [ -n "$locked_snapshots_dir" ]; then
 			exec 8>&-
@@ -1236,12 +1329,25 @@ lock_and_resolve_dir() { # dir-arg
 		lrd_rc=0
 		acquire_shared_lock_fd8 "$lrd_needed" || lrd_rc=$?
 		[ "$lrd_rc" -le 1 ] || return 1
-		resolve_target_for_lock "$lrd_arg"
+		resolve_target_for_lock "$lrd_abs_arg"
 		lrd_round=$((lrd_round + 1))
 	done
 
-	lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_arg")
-	if [ -n "$lrd_needed" ] && ! { held_lock_matches_dir "$lrd_needed" && anchor_target_on_fd8 "$lrd_arg"; }; then
+	lrd_needed=$(resolve_required_lock_dir "$locked_resolved_dir" "$lrd_abs_arg")
+	if [ -n "$lrd_needed" ]; then
+		if held_lock_matches_dir "$lrd_needed"; then
+			lrd_anc_rc=0
+			anchor_target_on_fd8 "$lrd_abs_arg" || lrd_anc_rc=$?
+			[ "$lrd_anc_rc" -eq 0 ] && return 0
+			exec 8>&-
+			locked_snapshots_dir=""
+			if [ "$lrd_anc_rc" -eq 2 ]; then
+				err "$anchor_bind_err"
+			else
+				err "snapshot lock did not converge for $lrd_arg"
+			fi
+			return 1
+		fi
 		if [ -n "$locked_snapshots_dir" ]; then
 			exec 8>&-
 			locked_snapshots_dir=""
@@ -1264,10 +1370,8 @@ verify() { # snapshot-dir
 	fi
 	ver_status=0
 	if [ -n "$locked_snapshots_dir" ]; then
-		(
-			anchor_to_fd 8 "$locked_snapshots_dir" || exit 1
-			verify_dir "$locked_target_rel" "" "$locked_resolved_dir"
-		) || ver_status=$?
+		# CWD `.` is already bound to locked FD 8 (pure POSIX, no `/proc/self/fd`).
+		verify_dir "$locked_target_rel" "" "$locked_resolved_dir" || ver_status=$?
 		exec 8>&-
 	else
 		verify_dir "$locked_resolved_dir" || ver_status=$?
@@ -1277,9 +1381,12 @@ verify() { # snapshot-dir
 
 reproduce() { # manifest
 	rep_arg="$1"
+	rep_arg_base=$(basename -- "$rep_arg")
 	rep_dir_arg=$(dirname -- "$rep_arg")
+	rep_dir_abs=$(absolutize_path "$rep_dir_arg") || exit 1
 	rep_promoted_id=""
 	rep_required_id=""
+	rep_recover_lock=""
 	if [ ! -e "$rep_arg" ]; then
 		rep_recover_lock=$(find_snapshots_lock_dir "$rep_dir_arg")
 		if [ -n "$rep_recover_lock" ]; then
@@ -1287,7 +1394,7 @@ reproduce() { # manifest
 			if targets_dangling_current_manifest "$rep_arg" "$rep_recover_root"; then
 				rep_required_id="$requested_dangling_id"
 				captured_manifest=$(mktemp_manifest) || exit 1
-				captured_manifest_id=$(stat -c "$STAT_ID_FMT" -- "$captured_manifest" 2>/dev/null || true)
+				captured_manifest_id=$(stat_id "$captured_manifest" || true)
 				trap cleanup_work EXIT
 				recover_dangling_current "$rep_recover_root" "$captured_manifest" "$rep_required_id" || exit 1
 				if [ "$recovered_snapshot_id" = "$rep_required_id" ]; then
@@ -1312,53 +1419,63 @@ reproduce() { # manifest
 	if [ -n "$rep_promoted_id" ]; then
 		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_promoted_id" || exit 1
 	else
-		# Acquire shared lock on persistent `snapshots/` before resolving `current` and converge
-		# until FD 8 protects the resolved snapshot; release before downloading/publishing.
-		lock_and_resolve_dir "$rep_dir_arg" || exit 1
-		if [ -z "$locked_resolved_dir" ] && [ -z "$locked_snapshots_dir" ]; then
-			die "manifest directory not found: $rep_dir_arg"
+		# Acquire shared lock on persistent `snapshots/` (binding CWD `.` to FD 8 without
+		# `/proc/self/fd`) and capture the immutable manifest inside one subshell.
+		rep_lookup_dir="$rep_dir_abs"
+		if [ -n "$rep_required_id" ] && [ -n "$rep_recover_lock" ] && is_real_dir "$rep_recover_lock"; then
+			rep_lookup_dir="$rep_recover_lock/$rep_required_id"
 		fi
-		captured_manifest=$(mktemp_manifest) || {
-			if [ -n "$locked_snapshots_dir" ]; then
-				exec 8>&-
+		rep_captured_path=$(
+			clear_staging_vars
+			clear_recovery_staging_vars
+			stage_root_id=""
+			stage_snaps_id=""
+			captured_manifest=""
+			captured_manifest_id=""
+			lock_and_resolve_dir "$rep_lookup_dir" || exit 1
+			if [ -z "$locked_resolved_dir" ] && [ -z "$locked_snapshots_dir" ]; then
+				die "manifest directory not found: $rep_dir_arg"
 			fi
-			exit 1
-		}
-		captured_manifest_id=$(stat -c "$STAT_ID_FMT" -- "$captured_manifest" 2>/dev/null || true)
-		trap cleanup_work EXIT
-		rep_status=0
-		if [ -n "$locked_snapshots_dir" ]; then
-			rep_arg_base=$(basename -- "$rep_arg")
-			(
-				anchor_to_fd 8 "$locked_snapshots_dir" || exit 1
+			rep_sub_manifest=$(mktemp_manifest) || {
+				[ -n "$locked_snapshots_dir" ] && exec 8>&-
+				exit 1
+			}
+			rep_status=0
+			if [ -n "$locked_snapshots_dir" ]; then
 				if [ -n "$rep_required_id" ]; then
 					if [ -d "./$rep_required_id" ] && [ ! -L "./$rep_required_id" ]; then
-						capture_and_validate_manifest "./$rep_required_id/$MANIFEST_NAME" 1 "$rep_required_id" "$captured_manifest" "$rep_arg"
+						capture_and_validate_manifest "./$rep_required_id/$MANIFEST_NAME" 1 "$rep_required_id" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 					else
-						capture_recovery_backup_manifest_for_id "$rep_required_id" "." "$captured_manifest" "$rep_arg"
+						capture_recovery_backup_manifest_for_id "$rep_required_id" "." "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 					fi
 				elif [ -n "$locked_resolved_dir" ]; then
 					rep_want_id=""
 					case "$locked_target_rel" in
+					./*/*) ;;
 					./*)
 						classify_snapshot_entry "." "${locked_target_rel#./}"
 						rep_want_id="$entry_id"
 						;;
 					*) ;;
 					esac
-					capture_and_validate_manifest "$locked_target_rel/$rep_arg_base" 1 "$rep_want_id" "$captured_manifest" "$rep_arg"
+					capture_and_validate_manifest "$locked_target_rel/$rep_arg_base" 1 "$rep_want_id" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 				else
-					capture_recovery_backup_manifest_anchored "$locked_missing_kind" "$rep_arg_base" "$captured_manifest" "$rep_arg"
+					capture_recovery_backup_manifest_anchored "$locked_missing_kind" "$rep_arg_base" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 				fi
-			) || rep_status=$?
-			exec 8>&-
-			if [ "$rep_status" -eq 0 ]; then
-				validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_required_id" || rep_status=$?
+				exec 8>&-
+			else
+				capture_and_validate_manifest "$locked_resolved_dir/$rep_arg_base" 1 "$rep_required_id" "$rep_sub_manifest" "$rep_arg" || rep_status=$?
 			fi
-		else
-			capture_and_validate_manifest "$locked_resolved_dir/$(basename -- "$rep_arg")" 1 "" "$captured_manifest" "$rep_arg" || rep_status=$?
-		fi
-		[ "$rep_status" -eq 0 ] || exit "$rep_status"
+			if [ "$rep_status" -ne 0 ]; then
+				rm -f -- "$rep_sub_manifest"
+				exit "$rep_status"
+			fi
+			printf '%s\n' "$rep_sub_manifest"
+		) || exit 1
+		captured_manifest="$rep_captured_path"
+		captured_manifest_id=$(stat_id "$captured_manifest" || true)
+		trap cleanup_work EXIT
+		validate_manifest_snapshot "$captured_manifest" "$rep_arg" 1 "$rep_required_id" || exit 1
 	fi
 	rep_expected_id="$validated_manifest_id"
 	rep_manifest_rows="$validated_rows"
@@ -1386,7 +1503,7 @@ reproduce() { # manifest
 	remove_owned_file "$captured_manifest" "$captured_manifest_id"
 	captured_manifest=""
 	captured_manifest_id=""
-	publish "$staging" "$rep_expected_id"
+	publish "$staging" "$rep_expected_id" "$rep_required_id"
 	trap - EXIT
 }
 
