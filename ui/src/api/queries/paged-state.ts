@@ -6,6 +6,7 @@ import {
   forgetHeadMeta,
   hasPendingAuthoritativeGap,
   hasPreservedHeadMeta,
+  stripEphemeralHeadMeta,
   type ListData,
   type ListPage,
 } from "./paged-merge";
@@ -50,6 +51,8 @@ export interface PagedQueryState {
   resyncGen: number;
   resyncClearedGen: number;
   supersededRetries: number;
+  lastUserSuccessCount: number;
+  lastResyncResumeCount: number;
   readGen: number;
   activeRead?: ActiveQueryRead;
   continueTimer?: ReturnType<typeof setTimeout>;
@@ -96,6 +99,8 @@ export function getQueryState(query: object): PagedQueryState {
       resyncGen: 0,
       resyncClearedGen: 0,
       supersededRetries: 0,
+      lastUserSuccessCount: -1,
+      lastResyncResumeCount: -1,
       readGen: 0,
     };
     queryStates.set(query, state);
@@ -120,6 +125,7 @@ export function flushAuthoritativeCommit(q: TrackedQueryState | undefined): Page
     if (state.resyncClearedGen >= state.resyncGen) {
       state.pendingGap = false;
       state.supersededRetries = 0;
+      state.lastResyncResumeCount = -1;
     }
   }
   return state;
@@ -170,6 +176,30 @@ export function clearRefetchCycle(state: PagedQueryState, cycle: RefetchCycle): 
 export function clearActiveQueryRead(query: object, token: number): void {
   const state = queryStates.get(query);
   if (state?.activeRead?.token === token) state.activeRead = undefined;
+}
+
+/** Releases ephemeral pagination and continuation lookup caches when a query has no active observers. */
+export function clearQueryTransientCaches(query: (Paged & object) | undefined): void {
+  if (!query) return;
+  const state = queryStates.get(query);
+  if (state) state.seenIndex = undefined;
+  const first = (query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
+  stripEphemeralHeadMeta(first);
+}
+
+/** Distinguishes fresh user-driven progress from repeated identical superseding to prevent both stranding and loops. */
+export function consumeSupersededRetryBudget(state: PagedQueryState, currentUserCount?: number): boolean {
+  const progressCount = currentUserCount ?? state.lastUserSuccessCount;
+  if (progressCount > state.lastResyncResumeCount) {
+    state.lastResyncResumeCount = progressCount;
+    state.supersededRetries = 0;
+    return true;
+  }
+  if (state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES) {
+    state.supersededRetries++;
+    return true;
+  }
+  return false;
 }
 
 export function usesHeadRefresh(q: Paged, keepMerged: boolean): boolean {
@@ -269,9 +299,23 @@ function resumePendingAfterSuccess(
   }
 }
 
+function isPagesPrefix(prev: readonly ListPage[], current: readonly unknown[] | undefined): boolean {
+  if (!current || current.length < prev.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (current[i] !== prev[i]) return false;
+  }
+  return true;
+}
+
+function pruneStaleSeenIndex(state: PagedQueryState | undefined, data: unknown): void {
+  if (!state?.seenIndex) return;
+  const currentPages = (data as Partial<InfiniteData<unknown>> | undefined)?.pages;
+  if (!isPagesPrefix(state.seenIndex.pages, currentPages)) state.seenIndex = undefined;
+}
+
 function handleCacheUpdate(
   qc: QueryClient,
-  query: { queryHash: string; queryKey: readonly unknown[]; state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  query: { queryHash: string; queryKey: readonly unknown[]; state: { data?: unknown; dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
   action: { type: string; manual?: boolean },
 ): void {
   const state = queryStates.get(query);
@@ -283,6 +327,7 @@ function handleCacheUpdate(
     return;
   }
   if (action.type !== "success") return;
+  pruneStaleSeenIndex(state, query.state.data);
   if (action.manual) {
     // Manual setQueryData writes must not clear active TanStack refetch bookkeeping; shift any
     // armed beforeUpdateCount so a subsequent failure cannot falsely satisfy it.
@@ -294,6 +339,7 @@ function handleCacheUpdate(
     if (state) {
       state.inFlightRefetch = undefined;
       state.authoritativeCommit = undefined;
+      state.lastUserSuccessCount = query.state.dataUpdateCount;
     }
   }
   const resyncPending = isResyncPending(query);
@@ -312,9 +358,8 @@ function handleCacheUpdate(
     query.state.error === null &&
     !state.activeRead &&
     !state.continueTimer &&
-    state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES
+    consumeSupersededRetryBudget(state, query.state.dataUpdateCount)
   ) {
-    state.supersededRetries++;
     const token = state.readGen;
     queueMicrotask(() => resumePendingAfterSuccess(qc, query, token));
   }
@@ -344,6 +389,14 @@ export function ensureClientCacheSync(qc: QueryClient): void {
   qc.getQueryCache().subscribe((event) => {
     if (event.type === "removed") {
       abortQueryRead(event.query);
+      const removedState = queryStates.get(event.query);
+      if (removedState) {
+        removedState.seenIndex = undefined;
+        removedState.inFlightRefetch = undefined;
+        removedState.authoritativeCommit = undefined;
+      }
+      const first = (event.query.state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.[0];
+      forgetHeadMeta(first);
       return;
     }
     if (event.type === "updated") {
@@ -371,6 +424,7 @@ export function fenceReplacementCache(qc: QueryClient): void {
     state.tailTracked = false;
     state.pendingGap = false;
     state.supersededRetries = 0;
+    state.lastResyncResumeCount = -1;
     state.resyncClearedGen = state.resyncGen;
     state.inFlightRefetch = undefined;
     state.authoritativeCommit = undefined;
@@ -404,6 +458,7 @@ export function markActiveUnhandledResync(qc: QueryClient, handled: ReadonlySet<
     const state = getQueryState(query);
     state.resyncGen++;
     state.supersededRetries = 0;
+    state.lastResyncResumeCount = query.state.dataUpdateCount;
   }
 }
 
@@ -417,6 +472,7 @@ export function markInactiveBoundedResync(qc: QueryClient, handled: ReadonlySet<
       const state = getQueryState(query);
       state.resyncGen++;
       state.supersededRetries = 0;
+      state.lastResyncResumeCount = query.state.dataUpdateCount;
     }
   }
 }

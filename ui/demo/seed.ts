@@ -79,6 +79,101 @@ export interface DemoState {
   configSeq: number;
 }
 
+type LogInsertListener = (added: readonly LogRecord[], replaced: boolean) => void;
+
+interface LogWatcher {
+  logs: LogRecord[];
+  knownIds: Set<string>;
+  ingestOrder: WeakMap<LogRecord, number>;
+  seq: number;
+  listener?: LogInsertListener;
+}
+
+const logWatchers = new WeakMap<DemoState, LogWatcher>();
+
+function wrapLogsArray(arr: LogRecord[], watcher: LogWatcher): LogRecord[] {
+  const stampAndNotify = (items: readonly LogRecord[]) => {
+    if (items.length === 0) return;
+    for (const r of items) {
+      watcher.knownIds.add(r.id);
+      watcher.ingestOrder.set(r, ++watcher.seq);
+    }
+    watcher.listener?.(items, false);
+  };
+  Object.defineProperties(arr, {
+    push: {
+      configurable: true,
+      writable: true,
+      value(...items: LogRecord[]) {
+        const res = Array.prototype.push.apply(arr, items);
+        stampAndNotify(items);
+        return res;
+      },
+    },
+    unshift: {
+      configurable: true,
+      writable: true,
+      value(...items: LogRecord[]) {
+        const res = Array.prototype.unshift.apply(arr, items);
+        stampAndNotify(items);
+        return res;
+      },
+    },
+    splice: {
+      configurable: true,
+      writable: true,
+      value(start: number, deleteCount?: number, ...items: LogRecord[]) {
+        const res =
+          deleteCount === undefined
+            ? Array.prototype.splice.call(arr, start, arr.length)
+            : Array.prototype.splice.apply(arr, [start, deleteCount, ...items]);
+        stampAndNotify(items);
+        return res;
+      },
+    },
+  });
+  return arr;
+}
+
+function attachLogWatcher(state: DemoState): LogWatcher {
+  const existing = logWatchers.get(state);
+  if (existing) return existing;
+  const watcher: LogWatcher = {
+    logs: state.logs,
+    knownIds: new Set(state.logs.map((r) => r.id)),
+    ingestOrder: new WeakMap(),
+    seq: 0,
+  };
+  wrapLogsArray(watcher.logs, watcher);
+  Object.defineProperty(state, "logs", {
+    enumerable: true,
+    configurable: true,
+    get: () => watcher.logs,
+    set: (next: LogRecord[]) => {
+      const added = next.filter((r) => !watcher.knownIds.has(r.id));
+      for (const r of next) watcher.knownIds.add(r.id);
+      if (added.length > 0) {
+        const batchSeq = ++watcher.seq;
+        for (const r of added) watcher.ingestOrder.set(r, batchSeq);
+      }
+      watcher.logs = wrapLogsArray(next, watcher);
+      watcher.listener?.(added, true);
+    },
+  });
+  logWatchers.set(state, watcher);
+  return watcher;
+}
+
+/** Registers an insertion-time listener for records added to `state.logs`. */
+export function observeDemoLogs(state: DemoState, listener: LogInsertListener): void {
+  attachLogWatcher(state).listener = listener;
+}
+
+/** Monotonic insertion sequence for records added after initial seeding (0 for initial seed). */
+export function getLogIngestSeq(state: DemoState, record: LogRecord): number {
+  return logWatchers.get(state)?.ingestOrder.get(record) ?? 0;
+}
+
 export const iso = (ms: number) => new Date(ms).toISOString().replace("Z", "000Z");
 
 /** A deterministic generator, so the demo looks the same on every start. */
@@ -350,5 +445,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  return { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  const state: DemoState = { startedAt: now, fixtures, edges, profiles, networks, clients, bundles, feeds, devices, logs, alerts, defaultProfile: "default", config, configSeq: 1 };
+  attachLogWatcher(state);
+  return state;
 }

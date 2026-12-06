@@ -5,7 +5,7 @@ import type * as React from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
-import { PAGED_EVENT_GAP_MS, usePagedList } from "@/api/queries/paged";
+import { PAGED_EVENT_GAP_MS, RESYNC_CONTINUE_GAP_MS, usePagedList } from "@/api/queries/paged";
 
 type Item = { id: string; score: number };
 type Page = { items: Item[]; next_cursor: string | null };
@@ -544,6 +544,91 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(idsOf(m4.result.current.data)).toEqual(["11", "10", "9", "8.5", "8", "7", "6", "5"]);
     expect(m4.result.current.error).toBeNull();
     m4.unmount();
+
+    // 5. Paused/pinned list (keep: () => undefined): 4 consecutive successful Load older collisions
+    // followed by 1 pagination failure and 1 successful manual Retry must NOT strand reconnect;
+    // identical repeated manual superseding without user progress still stops at the retry cap.
+    const longBase = Array.from({ length: 24 }, (_, i): [string, number] => [String(24 - i), 24 - i]);
+    const s5 = createScoredSource(makeItems(...longBase), 2);
+    const k5 = ["paused-4-collisions-fail-retry"];
+    const m5 = renderHook(
+      () =>
+        usePagedList<Page>({
+          queryKey: k5,
+          fetchPage: s5.opts(k5).fetchPage,
+          rowKey: (r) => r.id,
+          keep: () => undefined,
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(idsOf(m5.result.current.data)).toEqual(["24", "23"]));
+    await act(() => m5.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m5.result.current.data)).toEqual(["24", "23", "22", "21"]));
+
+    s5.setStore(makeItems(["25", 25], ...longBase.slice(0, 2), ["22.5", 22.5], ...longBase.slice(2)));
+    let headGate = s5.hold("HEAD");
+    act(() => resync(qc));
+    for (let collision = 0; collision < 4; collision++) {
+      await waitFor(() => expect(headGate.signal).toBeDefined());
+      const prevGate = headGate;
+      headGate = s5.hold("HEAD");
+      await act(() => m5.result.current.fetchNextPage());
+      await act(async () => prevGate.release());
+    }
+    // 5th collision: Load older fails at cursor "13" while the 5th resync head is in flight.
+    await waitFor(() => expect(headGate.signal).toBeDefined());
+    const failCursor = idsOf(m5.result.current.data).at(-1)!;
+    s5.setFailCursor(failCursor);
+    await act(() => m5.result.current.fetchNextPage());
+    await waitFor(() => expect(m5.result.current.isFetchNextPageError).toBe(true));
+    const callsBeforeFailedHead = s5.cursors.length;
+    await act(async () => headGate.release());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s5.cursors.length).toBe(callsBeforeFailedHead);
+    expect(m5.result.current.isFetchNextPageError).toBe(true);
+
+    // Manual Retry succeeds -> authoritative reconnect resumes once idle and recovers "22.5".
+    s5.setFailCursor(null);
+    await act(() => m5.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m5.result.current.data)).toContain("22.5"));
+    expect(idsOf(m5.result.current.data)).toContain("25");
+    expect(m5.result.current.error).toBeNull();
+    expect(m5.result.current.isResyncing).toBe(false);
+    expect(qc.getQueryCache().find({ queryKey: k5 })?.isStale()).toBe(false);
+    const settledAfterRetry = s5.cursors.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s5.cursors.length).toBe(settledAfterRetry);
+    m5.unmount();
+
+    // 6. Repeated manual cache mutations without user pagination progress still cap superseded retries.
+    const s6 = createScoredSource(makeItems(...base), 2);
+    const k6 = ["manual-supersede-cap"];
+    const m6 = renderHook(() => usePagedList(s6.opts(k6)), { wrapper });
+    await waitFor(() => expect(idsOf(m6.result.current.data)).toEqual(["10", "9"]));
+    await act(() => m6.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m6.result.current.data)).toEqual(["10", "9", "8", "7"]));
+    let g6 = s6.hold("HEAD");
+    act(() => resync(qc));
+    for (let i = 0; i < 4; i++) {
+      await waitFor(() => expect(g6.signal).toBeDefined());
+      const cur = g6;
+      g6 = s6.hold("HEAD");
+      act(() => {
+        const d = qc.getQueryData<InfiniteData<Page, string | undefined>>(k6);
+        if (d) qc.setQueryData(k6, { pages: [...d.pages], pageParams: [...d.pageParams] });
+      });
+      await act(async () => cur.release());
+    }
+    await waitFor(() => expect(g6.signal).toBeDefined());
+    act(() => {
+      const d = qc.getQueryData<InfiniteData<Page, string | undefined>>(k6);
+      if (d) qc.setQueryData(k6, { pages: [...d.pages], pageParams: [...d.pageParams] });
+    });
+    const beforeCap = s6.cursors.length;
+    await act(async () => g6.release());
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s6.cursors.length).toBe(beforeCap);
+    m6.unmount();
     qc.clear();
   });
 });
@@ -580,6 +665,56 @@ describe("capped authoritative reconnect continuations without polling", () => {
       }
       expect(m.result.current.isResyncing).toBe(false);
       expect(idsOf(m.result.current.data)).toContain("34.5");
+      expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
+    } finally {
+      m.unmount();
+      qc.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([1, 2, 7])("preserves recovery boundary and prunes expired tail when %i full head pages arrive alongside moving live retention", async (newPages) => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    const { qc, wrapper } = makeClient();
+    const base = Array.from({ length: 44 }, (_, i): [string, number] => [String(60 - i), 60 - i]);
+    const src = createScoredSource(makeItems(...base), 2);
+    const key = ["moving-reconnect-live-retention", newPages];
+    const m = renderHook(() => usePagedList(src.opts(key)), { wrapper });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+      for (let page = 1; page < 18; page++) {
+        await act(async () => { await m.result.current.fetchNextPage(); });
+      }
+      const withMissed = [...base];
+      withMissed.splice(26, 0, ["34.5", 34.5]);
+      src.setStore(makeItems(...withMissed));
+      await act(async () => {
+        resync(qc);
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(m.result.current.isResyncing).toBe(true);
+      expect(idsOf(m.result.current.data)).not.toContain("34.5");
+
+      // Advance live retention window past the oldest loaded rows (25..29) while 1/2/7 full head pages arrive.
+      src.setMinScore(30);
+      const newHead = Array.from({ length: 2 * newPages }, (_, i): [string, number] => {
+        const score = 60 + 2 * newPages - i;
+        return [String(score), score];
+      });
+      src.setStore(makeItems(...newHead, ...withMissed));
+      for (let pass = 0; pass < 8 && m.result.current.isResyncing; pass++) {
+        const beforePass = src.cursors.length;
+        await act(async () => { await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS); });
+        // Enforce the 9-request budget per continuation pass even when bridging up to 7 head pages.
+        expect(src.cursors.length - beforePass).toBeLessThanOrEqual(9);
+      }
+      expect(m.result.current.isResyncing).toBe(false);
+      const finalIds = idsOf(m.result.current.data);
+      expect(finalIds).toContain("34.5");
+      expect(finalIds).toContain(String(60 + 2 * newPages));
+      expect(finalIds).toContain("30");
+      expect(finalIds).not.toContain("29");
+      expect(finalIds).not.toContain("25");
       expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
     } finally {
       m.unmount();
@@ -735,9 +870,13 @@ describe("capped authoritative reconnect continuations without polling", () => {
 
         let counting = false;
         let requests = 0;
+        let passes = 0;
         let rowKeyCalls = 0;
         const fetchPage = async (cursor: string | undefined): Promise<Page> => {
-          if (counting) requests++;
+          if (counting) {
+            requests++;
+            if (cursor === undefined) passes++;
+          }
           const start = cursor === undefined ? 0 : (indexById.get(cursor) ?? -1) + 1;
           const items = store.slice(start, start + pageSize);
           const next = start + pageSize < store.length ? items.at(-1)!.id : null;
@@ -757,16 +896,13 @@ describe("capped authoritative reconnect continuations without polling", () => {
         });
 
         counting = true;
-        let passes = 0;
         await act(async () => {
           resync(qc);
-          passes++;
           await vi.advanceTimersByTimeAsync(10);
         });
         while (m.result.current.isResyncing) {
           await act(async () => {
-            passes++;
-            await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS + 10);
+            await vi.advanceTimersByTimeAsync(RESYNC_CONTINUE_GAP_MS);
           });
         }
         const finalIds = new Set(idsOf(m.result.current.data));

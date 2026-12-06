@@ -1,5 +1,5 @@
-// Pure row-key validation and incremental page-position indexing for `usePagedList`, keeping
-// bounded continuation walks linear instead of rescanning verified prefixes or preserved tails.
+// Pure row-key validation, zero-copy verified-key deltas, bounded page-position indexing, and
+// single-pass capped tail assembly for `usePagedList`, keeping continuations linear and leak-free.
 import type { InfiniteData } from "@tanstack/react-query";
 
 /** A page of a list, newest first: each next page starts after the previous page's last row. */
@@ -20,32 +20,65 @@ export interface KeyPos {
   rowIndex: number;
 }
 
+export interface KeySetLookup {
+  has(key: string): boolean;
+}
+
 /**
- * Incremental row-key index carried on `HeadMeta` across continuation passes:
- * - `indexedPages`: exact `ListPage` object references already indexed in `byKey`.
- * - `byKey`: maps `rowKey(row)` to the owning page reference and row index inside that page.
- * Entries for dropped pages are ignored in O(1) when matched against the active page list.
+ * Zero-copy delta over an existing `verifiedKeys` Set, applied only on commit so moving heads
+ * never clone tens of thousands of already-verified keys per pass.
+ */
+export interface VerifiedKeysDelta {
+  base: Set<string>;
+  added: Set<string>;
+  removed: Set<string>;
+}
+
+/**
+ * Bounded row-key index carried on `HeadMeta` only while a continuation is pending:
+ * - `sourcePages`: exact post-commit `pages` array reference for O(1) lookup reuse.
+ * - `pageKeys`: live `ListPage` -> its indexed row keys (used for O(|dropped|) eviction).
+ * - `pageOrder`: live `ListPage` -> its index in `sourcePages`.
+ * - `byKey`: `rowKey(row)` -> owning live page reference and row index.
  */
 export interface PageKeyIndex {
-  indexedPages: Set<ListPage>;
+  sourcePages: readonly ListPage[];
+  pageKeys: Map<ListPage, string[]>;
+  pageOrder: Map<ListPage, number>;
   byKey: Map<string, KeyPos>;
 }
 
 export interface PageLookup {
-  pageOrder: Map<ListPage, number>;
+  pageOrder: ReadonlyMap<ListPage, number>;
+  rangeStart: number;
+  rangeEnd: number;
   byKey: ReadonlyMap<string, KeyPos>;
   overlay: Map<string, KeyPos>;
-  addedPages: ListPage[];
+  addedPageKeys: Map<ListPage, string[]>;
+}
+
+/**
+ * Bounded per-snapshot set of pages already verified clean against a `keep` predicate, compacted
+ * to live committed pages on every commit so moving-window continuations avoid redundant scans.
+ */
+export interface RetainCleanCache {
+  snap: unknown;
+  hasSnapshot: boolean;
+  fn: unknown;
+  cleanPages: Set<ListPage>;
 }
 
 export const DUPLICATE_CURSOR_ERROR = "The server repeated a pagination cursor. Retry to refresh the list.";
+
+const EMPTY_KEY_MAP: Map<string, KeyPos> = new Map();
+const EMPTY_PAGE_KEYS: Map<ListPage, string[]> = new Map();
 
 /** Validates intra-page row uniqueness and optional collision against accepted prefix/step sets without mutating them. */
 export function collectUniqueRowKeys<P extends ListPage>(
   items: P["items"],
   rowKey: (row: P["items"][number]) => string,
-  seen?: ReadonlySet<string>,
-  stepSeen?: ReadonlySet<string>,
+  seen?: KeySetLookup,
+  stepSeen?: KeySetLookup,
 ): Map<string, number> {
   const pageKeys = new Map<string, number>();
   for (let i = 0; i < items.length; i++) {
@@ -62,54 +95,74 @@ export function indexPageKeys<P extends ListPage>(
   page: P,
   rowKey: (row: P["items"][number]) => string,
   target: Map<string, KeyPos>,
-): void {
+): string[] {
+  const keys = new Array<string>(page.items.length);
   for (let i = 0; i < page.items.length; i++) {
-    target.set(rowKey(page.items[i]), { page, rowIndex: i });
+    const key = rowKey(page.items[i]);
+    keys[i] = key;
+    target.set(key, { page, rowIndex: i });
   }
+  return keys;
 }
 
 export function indexPageFromKeyMap(
   page: ListPage,
   keys: ReadonlyMap<string, number>,
   target: Map<string, KeyPos>,
-): void {
+): string[] {
+  const list = new Array<string>(keys.size);
+  let i = 0;
   for (const [key, rowIndex] of keys) {
+    list[i++] = key;
     target.set(key, { page, rowIndex });
   }
+  return list;
 }
 
-/** Ensures every page in `pages` is indexed in `base` (returning a fresh overlay without mutating `base`). */
-export function buildPageLookup<P extends ListPage>(
+/** Reuses `base.pageOrder` in O(1) when `pages` matches `base.sourcePages`, else builds a fresh range lookup. */
+export function buildRangeLookup<P extends ListPage>(
   pages: readonly (P | undefined)[],
+  start: number,
+  end: number,
   rowKey: (row: P["items"][number]) => string,
   base?: PageKeyIndex,
 ): PageLookup {
+  if (base && base.sourcePages === pages) {
+    return {
+      pageOrder: base.pageOrder,
+      rangeStart: start,
+      rangeEnd: end,
+      byKey: base.byKey,
+      overlay: EMPTY_KEY_MAP,
+      addedPageKeys: EMPTY_PAGE_KEYS,
+    };
+  }
   const pageOrder = new Map<ListPage, number>();
   const overlay = new Map<string, KeyPos>();
-  const addedPages: ListPage[] = [];
-  for (let i = 0; i < pages.length; i++) {
+  const addedPageKeys = new Map<ListPage, string[]>();
+  for (let i = start; i < end; i++) {
     const page = pages[i];
     if (!page) continue;
-    pageOrder.set(page, i);
-    if (!base?.indexedPages.has(page)) {
-      indexPageKeys(page, rowKey, overlay);
-      addedPages.push(page);
+    pageOrder.set(page, i - start);
+    if (!base?.pageKeys.has(page)) {
+      addedPageKeys.set(page, indexPageKeys(page, rowKey, overlay));
     }
   }
-  return { pageOrder, byKey: base?.byKey ?? overlay, overlay, addedPages };
+  return { pageOrder, rangeStart: 0, rangeEnd: end - start, byKey: base?.byKey ?? overlay, overlay, addedPageKeys };
 }
 
-/** Finds the deepest (oldest) overlap of `fresh` keys in the lookup's pages in O(|fresh|) time. */
+/** Finds the deepest (oldest) overlap of `fresh` keys within the lookup's active page slice in O(|fresh|) time. */
 export function findOverlapIndexed(
   fresh: Iterable<string>,
-  lookup: Pick<PageLookup, "pageOrder" | "byKey" | "overlay">,
+  lookup: Pick<PageLookup, "pageOrder" | "rangeStart" | "rangeEnd" | "byKey" | "overlay">,
 ): PagePos | null {
   let best: PagePos | null = null;
   for (const key of fresh) {
     const hit = lookup.overlay.get(key) ?? lookup.byKey.get(key);
     if (!hit) continue;
-    const pageIndex = lookup.pageOrder.get(hit.page);
-    if (pageIndex === undefined) continue;
+    const rawIndex = lookup.pageOrder.get(hit.page);
+    if (rawIndex === undefined || rawIndex < lookup.rangeStart || rawIndex >= lookup.rangeEnd) continue;
+    const pageIndex = rawIndex - lookup.rangeStart;
     if (!best || pageIndex > best.pageIndex || (pageIndex === best.pageIndex && hit.rowIndex > best.rowIndex)) {
       best = { pageIndex, rowIndex: hit.rowIndex };
     }
@@ -124,37 +177,67 @@ export function deeperPos(a: PagePos | null, b: PagePos | null): PagePos | null 
   return a;
 }
 
-function compactKeyIndex(indexedPages: Set<ListPage>, byKey: Map<string, KeyPos>, livePages: readonly ListPage[]): void {
-  const live = new Set<ListPage>(livePages);
-  for (const p of indexedPages) {
-    if (!live.has(p)) indexedPages.delete(p);
+/** Evicts every non-live page and its exclusive key mappings in O(|live| + |dropped rows|) with zero `rowKey` calls. */
+export function pruneKeyIndex(index: PageKeyIndex, livePages: readonly ListPage[]): void {
+  const nextOrder = new Map<ListPage, number>();
+  for (let i = 0; i < livePages.length; i++) {
+    const page = livePages[i];
+    if (page) nextOrder.set(page, i);
   }
-  for (const [k, pos] of byKey) {
-    if (!live.has(pos.page)) byKey.delete(k);
+  for (const [page, keys] of index.pageKeys) {
+    if (nextOrder.has(page)) continue;
+    index.pageKeys.delete(page);
+    for (const k of keys) {
+      if (index.byKey.get(k)?.page === page) index.byKey.delete(k);
+    }
+  }
+  index.pageOrder = nextOrder;
+  index.sourcePages = livePages;
+}
+
+export function compactCleanPages(cache: RetainCleanCache, livePages: readonly ListPage[]): void {
+  const live = new Set<ListPage>(livePages);
+  for (const p of cache.cleanPages) {
+    if (!live.has(p)) cache.cleanPages.delete(p);
   }
 }
 
-/** Commits newly indexed pages and key updates into a `PageKeyIndex` only once a refresh succeeds. */
-export function commitKeyIndex(
-  base: PageKeyIndex | undefined,
-  addedPages: readonly ListPage[],
-  overlay: ReadonlyMap<string, KeyPos>,
-  livePages: readonly ListPage[],
-): PageKeyIndex {
-  const indexedPages = base ? base.indexedPages : new Set<ListPage>();
-  const byKey = base ? base.byKey : new Map<string, KeyPos>();
-  for (const page of addedPages) indexedPages.add(page);
-  for (const [key, pos] of overlay) byKey.set(key, pos);
-  if (indexedPages.size > livePages.length * 2 + 32) compactKeyIndex(indexedPages, byKey, livePages);
-  return { indexedPages, byKey };
+export function sameSnapshot(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) return false;
+  const oa = a as Record<string, unknown>;
+  const ob = b as Record<string, unknown>;
+  const keysA = Object.keys(oa);
+  if (keysA.length !== Object.keys(ob).length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(ob, k) || !Object.is(oa[k], ob[k])) return false;
+  }
+  return true;
+}
+
+export function activeCleanPages(
+  cache: RetainCleanCache | undefined,
+  snap: unknown,
+  hasSnapshot: boolean,
+  retain: unknown,
+): Set<ListPage> | undefined {
+  if (!cache) return undefined;
+  if (hasSnapshot && cache.hasSnapshot && sameSnapshot(cache.snap, snap)) return cache.cleanPages;
+  if (!hasSnapshot && !cache.hasSnapshot && cache.fn === retain) return cache.cleanPages;
+  return undefined;
 }
 
 export function collectPagesKeys<P extends ListPage>(
   pages: readonly P[],
+  start: number,
+  end: number,
   rowKey: (row: P["items"][number]) => string,
 ): Set<string> {
   const seen = new Set<string>();
-  for (const page of pages) {
+  for (let i = start; i < end; i++) {
+    const page = pages[i];
+    if (!page) continue;
     for (const item of page.items) seen.add(rowKey(item));
   }
   return seen;
@@ -271,28 +354,35 @@ export function prunePages<P extends ListPage>(data: ListData<P>, keep: (row: No
   return { pages, pageParams };
 }
 
-export function findFirstPruned<P extends ListPage>(
+export function findFirstPrunedRange<P extends ListPage>(
   pages: readonly (P | undefined)[],
+  start: number,
+  end: number,
   keep: (row: P["items"][number]) => boolean,
+  cleanPages?: ReadonlySet<ListPage>,
 ): PagePos | null {
-  for (let j = 0; j < pages.length; j++) {
+  for (let j = start; j < end; j++) {
     const page = pages[j];
-    if (!page) continue;
+    if (!page || cleanPages?.has(page)) continue;
     const rowIndex = page.items.findIndex((row) => !keep(row));
     if (rowIndex !== -1) return { pageIndex: j, rowIndex };
   }
   return null;
 }
 
-export function findLastValid<P extends ListPage>(
+export function findLastValidRange<P extends ListPage>(
   pages: readonly P[],
+  start: number,
+  end: number,
   retain: (row: P["items"][number]) => boolean,
+  cleanPages?: ReadonlySet<ListPage>,
 ): PagePos | null {
-  for (let p = pages.length - 1; p >= 0; p--) {
+  for (let p = end - 1; p >= start; p--) {
     const page = pages[p];
-    if (!page) continue;
+    if (!page || page.items.length === 0) continue;
+    if (cleanPages?.has(page)) return { pageIndex: p - start, rowIndex: page.items.length - 1 };
     for (let i = page.items.length - 1; i >= 0; i--) {
-      if (retain(page.items[i])) return { pageIndex: p, rowIndex: i };
+      if (retain(page.items[i])) return { pageIndex: p - start, rowIndex: i };
     }
   }
   return null;
@@ -303,40 +393,37 @@ export function isAtOrPast(pos: PagePos, target: PagePos): boolean {
 }
 
 function collectRemainingValid<P extends ListPage>(
-  tailPages: readonly P[],
+  tailSource: readonly P[],
+  tailStart: number,
+  throughIndex: number,
   hasSeenKey: (key: string) => boolean,
   retain: (row: P["items"][number]) => boolean,
   rowKey: (row: P["items"][number]) => string,
 ): { items: P["items"]; lastPageIntact: boolean } {
-  const items = tailPages.flatMap((p) => p.items.filter((row) => retain(row) && !hasSeenKey(rowKey(row))));
-  const last = tailPages.at(-1);
+  const items: P["items"] = [];
+  for (let idx = tailStart; idx <= tailStart + throughIndex; idx++) {
+    const page = tailSource[idx];
+    if (!page) continue;
+    for (const row of page.items) {
+      if (retain(row) && !hasSeenKey(rowKey(row))) items.push(row);
+    }
+  }
+  const last = tailSource[tailStart + throughIndex];
   const lastPageIntact = last !== undefined && last.items.length > 0 && last.items.every(retain);
   return { items, lastPageIntact };
 }
 
-function pruneTailRange<P extends ListPage>(
-  tailPages: readonly P[],
-  tailParams: readonly (string | undefined)[],
-  retain: (row: P["items"][number]) => boolean,
-  tailMayPrune: boolean,
-): { pages: P[]; params: (string | undefined)[] } {
-  if (tailPages.length === 0) return { pages: [], params: [] };
-  if (!tailMayPrune) return { pages: [...tailPages], params: [...tailParams] };
-  const pruned = prunePages({ pages: [...tailPages], pageParams: [...tailParams] }, retain);
-  if (pruned.pages[0]?.items.length === 0) return { pages: [], params: [] };
-  return { pages: pruned.pages, params: pruned.pageParams };
-}
-
 function trimMatchedTailPage<P extends ListPage>(args: {
-  tailPages: readonly P[];
+  tailSource: readonly P[];
+  tailStart: number;
   maxOverlap: PagePos;
   authoritative: boolean;
   hasSeenKey: (key: string) => boolean;
   retain: (row: P["items"][number]) => boolean;
   rowKey: (row: P["items"][number]) => string;
 }): { page?: P; stopAfter: boolean } {
-  const { tailPages, maxOverlap, authoritative, hasSeenKey, retain, rowKey } = args;
-  const matched = tailPages[maxOverlap.pageIndex];
+  const { tailSource, tailStart, maxOverlap, authoritative, hasSeenKey, retain, rowKey } = args;
+  const matched = tailSource[tailStart + maxOverlap.pageIndex];
   if (!matched) return { stopAfter: false };
   if (authoritative) {
     const restAll = matched.items.slice(maxOverlap.rowIndex + 1);
@@ -345,7 +432,7 @@ function trimMatchedTailPage<P extends ListPage>(args: {
     const clipped = restAll.some((r) => !retain(r));
     return { page: { ...matched, items: rest, next_cursor: clipped ? null : (matched.next_cursor ?? null) }, stopAfter: clipped };
   }
-  const { items, lastPageIntact } = collectRemainingValid(tailPages.slice(0, maxOverlap.pageIndex + 1), hasSeenKey, retain, rowKey);
+  const { items, lastPageIntact } = collectRemainingValid(tailSource, tailStart, maxOverlap.pageIndex, hasSeenKey, retain, rowKey);
   if (items.length === 0) return { stopAfter: false };
   return {
     page: { ...matched, items, next_cursor: lastPageIntact ? (matched.next_cursor ?? null) : null },
@@ -353,10 +440,120 @@ function trimMatchedTailPage<P extends ListPage>(args: {
   };
 }
 
-/** Preserves untouched provisional tail pages after `maxOverlap` without flattening or rescanning every row. */
-export function sliceRemainingTail<P extends ListPage>(args: {
-  tailPages: readonly P[];
-  tailParams: readonly (string | undefined)[];
+function clearLastTailCursor(
+  outPages: ListPage[],
+  syntheticOffsets: number[],
+  remainingStart: number,
+): void {
+  if (outPages.length <= remainingStart) return;
+  const last = outPages.at(-1);
+  if (!last || last.next_cursor == null) return;
+  const off = outPages.length - 1 - remainingStart;
+  if (!syntheticOffsets.includes(off)) syntheticOffsets.push(off);
+  outPages[outPages.length - 1] = { ...last, next_cursor: null };
+}
+
+function appendTailPage<P extends ListPage>(args: {
+  page: P;
+  param: string | undefined;
+  outPages: P[];
+  outParams: (string | undefined)[];
+  syntheticOffsets: number[];
+  remainingStart: number;
+  tailMayPrune: boolean;
+  retain: (row: P["items"][number]) => boolean;
+  cleanPages?: ReadonlySet<ListPage>;
+}): boolean {
+  const { page, param, outPages, outParams, syntheticOffsets, remainingStart, tailMayPrune, retain, cleanPages } = args;
+  if (!tailMayPrune || cleanPages?.has(page)) {
+    outPages.push(page);
+    outParams.push(param);
+    return false;
+  }
+  const res = prunePage(page, retain);
+  if (res.page) {
+    if (res.page !== page) syntheticOffsets.push(outPages.length - remainingStart);
+    outPages.push(res.page);
+    outParams.push(param);
+  }
+  return res.dropped;
+}
+
+function appendRemainingTail<P extends ListPage>(args: {
+  outPages: P[];
+  outParams: (string | undefined)[];
+  syntheticOffsets: number[];
+  remainingStart: number;
+  tailSource: readonly P[];
+  tailParamSource: readonly (string | undefined)[];
+  startIdx: number;
+  tailEnd: number;
+  resumeCursor: string;
+  tailMayPrune: boolean;
+  retain: (row: P["items"][number]) => boolean;
+  cleanPages?: ReadonlySet<ListPage>;
+}): void {
+  const { outPages, outParams, syntheticOffsets, remainingStart, tailSource, tailParamSource, startIdx, tailEnd, resumeCursor, tailMayPrune, retain, cleanPages } = args;
+  let droppedAny = false;
+  for (let i = startIdx; i < tailEnd; i++) {
+    const page = tailSource[i];
+    if (!page) continue;
+    const param = outPages.length === remainingStart ? resumeCursor : tailParamSource[i];
+    if (appendTailPage({ page, param, outPages, outParams, syntheticOffsets, remainingStart, tailMayPrune, retain, cleanPages })) {
+      droppedAny = true;
+    }
+  }
+  if (droppedAny) clearLastTailCursor(outPages, syntheticOffsets, remainingStart);
+}
+
+function pushPrefixAndSteps<P extends ListPage>(args: {
+  prefixSource: readonly P[];
+  prefixParamSource: readonly (string | undefined)[];
+  prefixStart: number;
+  prefixEnd: number;
+  headOverride?: P;
+  headParamOverride?: string | undefined;
+  stepPages: readonly P[];
+  stepParams: readonly (string | undefined)[];
+}): { outPages: P[]; outParams: (string | undefined)[] } {
+  const { prefixSource, prefixParamSource, prefixStart, prefixEnd, headOverride, headParamOverride, stepPages, stepParams } = args;
+  const outPages: P[] = [];
+  const outParams: (string | undefined)[] = [];
+  for (let i = prefixStart; i < prefixEnd; i++) {
+    const isHead = i === prefixStart && headOverride !== undefined;
+    const p = isHead ? headOverride : prefixSource[i];
+    if (!p) continue;
+    outPages.push(p);
+    outParams.push(isHead ? headParamOverride : prefixParamSource[i]);
+  }
+  const prevLast = outPages.at(-1);
+  const firstStepCursor = stepParams[0];
+  if (prevLast && firstStepCursor !== undefined && prevLast.next_cursor !== firstStepCursor) {
+    outPages[outPages.length - 1] = { ...prevLast, next_cursor: firstStepCursor };
+  }
+  for (let j = 0; j < stepPages.length; j++) {
+    const p = stepPages[j];
+    if (!p) continue;
+    outPages.push(p);
+    outParams.push(stepParams[j]);
+  }
+  return { outPages, outParams };
+}
+
+/** Assembles prefix + step + preserved tail into one final `pages` / `pageParams` pair with minimal allocations. */
+export function assembleCappedPages<P extends ListPage>(args: {
+  prefixSource: readonly P[];
+  prefixParamSource: readonly (string | undefined)[];
+  prefixStart: number;
+  prefixEnd: number;
+  headOverride?: P;
+  headParamOverride?: string | undefined;
+  stepPages: readonly P[];
+  stepParams: readonly (string | undefined)[];
+  tailSource: readonly P[];
+  tailParamSource: readonly (string | undefined)[];
+  tailStart: number;
+  tailEnd: number;
   resumeCursor: string;
   maxOverlap: PagePos | null;
   authoritative: boolean;
@@ -364,62 +561,136 @@ export function sliceRemainingTail<P extends ListPage>(args: {
   tailMayPrune: boolean;
   retain: (row: P["items"][number]) => boolean;
   rowKey: (row: P["items"][number]) => string;
-}): { pages: P[]; params: (string | undefined)[]; syntheticOffsets: number[] } {
-  const { tailPages, tailParams, resumeCursor, maxOverlap, authoritative, hasSeenKey, tailMayPrune, retain, rowKey } = args;
-  const outPages: P[] = [];
-  const outParams: (string | undefined)[] = [];
+  cleanPages?: ReadonlySet<ListPage>;
+}): { pages: P[]; pageParams: (string | undefined)[]; remainingCount: number; syntheticOffsets: number[] } {
+  const { tailSource, tailParamSource, tailStart, tailEnd, resumeCursor, maxOverlap, authoritative, hasSeenKey, tailMayPrune, retain, rowKey, cleanPages } = args;
+  const { outPages, outParams } = pushPrefixAndSteps(args);
+  const remainingStart = outPages.length;
   const syntheticOffsets: number[] = [];
-  const afterStart = maxOverlap ? maxOverlap.pageIndex + 1 : 0;
+  const afterRel = maxOverlap ? maxOverlap.pageIndex + 1 : 0;
+  let stopAfter = false;
   if (maxOverlap) {
-    const trimmed = trimMatchedTailPage({ tailPages, maxOverlap, authoritative, hasSeenKey, retain, rowKey });
+    const trimmed = trimMatchedTailPage({ tailSource, tailStart, maxOverlap, authoritative, hasSeenKey, retain, rowKey });
     if (trimmed.page) {
-      syntheticOffsets.push(outPages.length);
+      syntheticOffsets.push(0);
       outPages.push(trimmed.page);
       outParams.push(resumeCursor);
-      if (trimmed.stopAfter) return { pages: outPages, params: outParams, syntheticOffsets };
+      stopAfter = trimmed.stopAfter;
     }
   }
-  const restTail = pruneTailRange(tailPages.slice(afterStart), tailParams.slice(afterStart), retain, tailMayPrune);
-  for (let i = 0; i < restTail.pages.length; i++) {
-    const page = restTail.pages[i];
-    if (!page) continue;
-    if (page !== tailPages[afterStart + i]) syntheticOffsets.push(outPages.length);
-    outPages.push(page);
-    outParams.push(outPages.length === 1 ? resumeCursor : restTail.params[i]);
+  if (!stopAfter) {
+    appendRemainingTail({
+      outPages,
+      outParams,
+      syntheticOffsets,
+      remainingStart,
+      tailSource,
+      tailParamSource,
+      startIdx: tailStart + afterRel,
+      tailEnd,
+      resumeCursor,
+      tailMayPrune,
+      retain,
+      cleanPages,
+    });
   }
-  return { pages: outPages, params: outParams, syntheticOffsets };
+  return { pages: outPages, pageParams: outParams, remainingCount: outPages.length - remainingStart, syntheticOffsets };
 }
 
-/** Updates carried verified-prefix keys across a head merge without re-hashing unchanged pages. */
+/** Builds a zero-copy lookup view over a `VerifiedKeysDelta`. */
+export function makeVerifiedView(delta: VerifiedKeysDelta): KeySetLookup {
+  if (delta.added.size === 0 && delta.removed.size === 0) return delta.base;
+  return {
+    has: (key: string) => delta.added.has(key) || (!delta.removed.has(key) && delta.base.has(key)),
+  };
+}
+
+/** Computes a zero-copy verified-prefix delta across a head merge without cloning `prevKeys`. */
 export function carryVerifiedKeys<P extends ListPage>(
   prevKeys: Set<string> | undefined,
   overlap: PagePos,
   page: P,
-  rest: P["items"],
   headKeys: ReadonlyMap<string, number>,
   rowKey: (row: P["items"][number]) => string,
-): Set<string> | undefined {
+): VerifiedKeysDelta | undefined {
   if (!prevKeys || overlap.pageIndex !== 0) return undefined;
-  if (rest.length === 0 && headKeys.size === page.items.length) {
-    let allPresent = true;
-    for (const k of headKeys.keys()) {
-      if (!prevKeys.has(k)) {
-        allPresent = false;
-        break;
-      }
-    }
-    if (allPresent) return prevKeys;
+  const added = new Set<string>();
+  for (const k of headKeys.keys()) {
+    if (!prevKeys.has(k)) added.add(k);
   }
-  const next = new Set(prevKeys);
-  for (let i = 0; i <= overlap.rowIndex; i++) next.delete(rowKey(page.items[i]));
-  for (const k of headKeys.keys()) next.add(k);
-  return next;
+  const removed = new Set<string>();
+  if (added.size === 0 && overlap.rowIndex + 1 === headKeys.size && overlap.rowIndex + 1 === page.items.length) {
+    return { base: prevKeys, added, removed };
+  }
+  for (let i = 0; i <= overlap.rowIndex; i++) {
+    const k = rowKey(page.items[i]);
+    if (!headKeys.has(k) && prevKeys.has(k)) removed.add(k);
+  }
+  return { base: prevKeys, added, removed };
+}
+
+function collectRemovedFromItems<R>(
+  items: readonly R[],
+  limit: number,
+  fresh: ReadonlySet<string>,
+  prevKeys: ReadonlySet<string>,
+  rowKey: (row: R) => string,
+  removed: Set<string>,
+): void {
+  for (let i = 0; i < limit; i++) {
+    const k = rowKey(items[i] as R);
+    if (!fresh.has(k) && prevKeys.has(k)) removed.add(k);
+  }
+}
+
+/** Computes a zero-copy verified-prefix delta when a disjoint head bridge joins before or at `oldSplit`. */
+export function carryBridgeVerifiedKeys<P extends ListPage>(args: {
+  prevKeys: Set<string> | undefined;
+  oldPages: readonly P[];
+  overlap: PagePos;
+  oldSplit: number;
+  bridgeKeys: readonly ReadonlyMap<string, number>[];
+  rowKey: (row: P["items"][number]) => string;
+}): VerifiedKeysDelta | undefined {
+  const { prevKeys, oldPages, overlap, oldSplit, bridgeKeys, rowKey } = args;
+  if (!prevKeys || oldSplit === -1 || overlap.pageIndex > oldSplit) return undefined;
+  const fresh = new Set<string>();
+  const added = new Set<string>();
+  for (const map of bridgeKeys) {
+    for (const k of map.keys()) {
+      fresh.add(k);
+      if (!prevKeys.has(k)) added.add(k);
+    }
+  }
+  const removed = new Set<string>();
+  for (let p = 0; p < overlap.pageIndex; p++) {
+    const oldPage = oldPages[p];
+    if (oldPage) collectRemovedFromItems(oldPage.items, oldPage.items.length, fresh, prevKeys, rowKey, removed);
+  }
+  const matched = oldPages[overlap.pageIndex];
+  if (matched) collectRemovedFromItems(matched.items, overlap.rowIndex + 1, fresh, prevKeys, rowKey, removed);
+  return { base: prevKeys, added, removed };
+}
+
+/** Applies a deferred verified-prefix delta plus committed step keys synchronously on commit. */
+export function applyVerifiedKeysDelta(
+  source: VerifiedKeysDelta | Set<string>,
+  stepKeys: ReadonlySet<string>,
+): Set<string> {
+  if (source instanceof Set) {
+    for (const k of stepKeys) source.add(k);
+    return source;
+  }
+  for (const k of source.removed) source.base.delete(k);
+  for (const k of source.added) source.base.add(k);
+  for (const k of stepKeys) source.base.add(k);
+  return source.base;
 }
 
 export async function walkBoundedCursors<P extends ListPage, R>(args: {
   startCursor: string;
   initialSeen: Iterable<string | undefined>;
-  prefixKeys: ReadonlySet<string>;
+  prefixKeys: KeySetLookup;
   maxSteps: number;
   fetchCursor: (cursor: string) => Promise<P>;
   superseded: () => boolean;
@@ -448,6 +719,45 @@ export async function walkBoundedCursors<P extends ListPage, R>(args: {
   return args.onCapped(cursor, stepKeys, stepPages);
 }
 
+function rebindPageKeys(page: ListPage, keys: string[], target: Map<string, KeyPos>): void {
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key !== undefined) target.set(key, { page, rowIndex: i });
+  }
+}
+
+function indexCommittedPage<P extends ListPage>(args: {
+  index: number;
+  actual: ListPage;
+  assembled: ListPage | undefined;
+  stepStart: number;
+  remainingStart: number;
+  stepPages: readonly { page: P; keys: ReadonlyMap<string, number> }[];
+  syntheticIndices: ReadonlySet<number>;
+  pageKeys: Map<ListPage, string[]>;
+  byKey: Map<string, KeyPos>;
+  rowKey: (row: P["items"][number]) => string;
+}): void {
+  const { index, actual, assembled, stepStart, remainingStart, stepPages, syntheticIndices, pageKeys, byKey, rowKey } = args;
+  if (index >= stepStart && index < remainingStart) {
+    const entry = stepPages[index - stepStart];
+    if (entry) pageKeys.set(actual, indexPageFromKeyMap(actual, entry.keys, byKey));
+    return;
+  }
+  if (syntheticIndices.has(index)) {
+    pageKeys.set(actual, indexPageKeys(actual as P, rowKey, byKey));
+    return;
+  }
+  if (pageKeys.has(actual)) return;
+  const reusedKeys = assembled ? pageKeys.get(assembled) : undefined;
+  if (reusedKeys) {
+    pageKeys.set(actual, reusedKeys);
+    rebindPageKeys(actual, reusedKeys, byKey);
+    return;
+  }
+  pageKeys.set(actual, indexPageKeys(actual as P, rowKey, byKey));
+}
+
 export function commitContinuationIndex<P extends ListPage>(args: {
   baseIndex: PageKeyIndex | undefined;
   tailLookup: PageLookup;
@@ -455,33 +765,34 @@ export function commitContinuationIndex<P extends ListPage>(args: {
   remainingStart: number;
   stepPages: readonly { page: P; keys: ReadonlyMap<string, number> }[];
   syntheticOffsets: readonly number[];
+  assembledPages: readonly ListPage[];
   committedPages: readonly ListPage[];
   rowKey: (row: P["items"][number]) => string;
 }): PageKeyIndex {
-  const { baseIndex, tailLookup, stepStart, remainingStart, stepPages, syntheticOffsets, committedPages, rowKey } = args;
-  const overlay = new Map<string, KeyPos>(tailLookup.overlay);
-  const addedPages: ListPage[] = [...tailLookup.addedPages];
-  for (let i = 0; i < stepStart; i++) {
-    const p = committedPages[i];
-    if (p && !baseIndex?.indexedPages.has(p)) {
-      indexPageKeys(p as P, rowKey, overlay);
-      addedPages.push(p);
-    }
+  const { baseIndex, tailLookup, stepStart, remainingStart, stepPages, syntheticOffsets, assembledPages, committedPages, rowKey } = args;
+  const pageKeys = baseIndex ? baseIndex.pageKeys : new Map<ListPage, string[]>();
+  const byKey = baseIndex ? baseIndex.byKey : new Map<string, KeyPos>();
+  const syntheticIndices = new Set<number>();
+  for (const off of syntheticOffsets) syntheticIndices.add(remainingStart + off);
+  for (const [page, keys] of tailLookup.addedPageKeys) pageKeys.set(page, keys);
+  for (const [key, pos] of tailLookup.overlay) byKey.set(key, pos);
+  for (let i = 0; i < committedPages.length; i++) {
+    const actual = committedPages[i];
+    if (!actual) continue;
+    indexCommittedPage({
+      index: i,
+      actual,
+      assembled: assembledPages[i],
+      stepStart,
+      remainingStart,
+      stepPages,
+      syntheticIndices,
+      pageKeys,
+      byKey,
+      rowKey,
+    });
   }
-  for (let j = 0; j < stepPages.length; j++) {
-    const p = committedPages[stepStart + j];
-    const entry = stepPages[j];
-    if (p && entry) {
-      indexPageFromKeyMap(p, entry.keys, overlay);
-      addedPages.push(p);
-    }
-  }
-  for (const off of syntheticOffsets) {
-    const p = committedPages[remainingStart + off];
-    if (p) {
-      indexPageKeys(p as P, rowKey, overlay);
-      addedPages.push(p);
-    }
-  }
-  return commitKeyIndex(baseIndex, addedPages, overlay, committedPages);
+  const index: PageKeyIndex = { sourcePages: committedPages, pageKeys, pageOrder: new Map(), byKey };
+  pruneKeyIndex(index, committedPages);
+  return index;
 }

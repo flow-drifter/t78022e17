@@ -5,13 +5,14 @@ import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
+import { deleteAlertEvidence } from "./investigate";
 import { compareKeyDesc, iso, logCursorKey, seed } from "./seed";
 
-function makeDemo() {
-  const state = seed({ ...wave5, ...core });
+function makeDemo(now = Date.now()) {
+  const state = seed({ ...wave5, ...core }, now);
   const get = (path: string, params: Record<string, string> = {}) =>
-    handle(state, "GET", path, new URLSearchParams(params), undefined);
-  return { state, get };
+    handle(state, "GET", path, new URLSearchParams(params), undefined, now);
+  return { state, get, now };
 }
 
 describe("demo keyset pagination stability", () => {
@@ -169,10 +170,16 @@ describe("demo keyset pagination stability", () => {
     expect(ev(blocked.id, { limit: "20" }).items.some((r) => r.id === "expired-before-first-seen")).toBe(false);
     expect(ev(blocked.id, { limit: "20" }).total).toBe(initialTotal + 1);
 
-    // Deleting the exact row that produced page 1's cursor (and first row of page 2) still pages cleanly.
+    // Expiring source logs from state.logs MUST retain independently stored alert evidence copies.
     const cursorRowId = p1.items.at(-1)!.id;
     const removedOlderId = p2Initial.items[0].id;
     state.logs = state.logs.filter((r) => r.id !== cursorRowId && r.id !== removedOlderId);
+    const p2AfterLogExpiry = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
+    expect(p2AfterLogExpiry.items.map((r) => r.id)).toEqual(p2Initial.items.map((r) => r.id));
+    expect(p2AfterLogExpiry.total).toBe(initialTotal + 1);
+
+    // Deleting copies from the alert's own evidence store removes only that alert's copies and keeps cursors stable.
+    expect(deleteAlertEvidence(state, blocked.id, [cursorRowId, removedOlderId])).toBe(2);
     const p2AfterDelete = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
     expect(p2AfterDelete.items[0].id).toBe(oldestInitial.id);
     expect(p2AfterDelete.items.some((r) => r.id === "late-older-copy" || r.id === cursorRowId || r.id === removedOlderId)).toBe(false);
@@ -193,5 +200,68 @@ describe("demo keyset pagination stability", () => {
     const otherP2 = ev(answered.id, { limit: "2", cursor: otherP1.next_cursor! });
     expect(otherP2.items.some((r) => r.id === "other-alert-late-older")).toBe(false);
     expect(ev(blocked.id, { limit: "10" }).items.some((r) => r.id === "other-alert-late-older")).toBe(false);
+  });
+
+  it("captures evidence at insertion time identically with or without intervening GETs, retains copies across full log expiry, and isolates alert deletion", () => {
+    const fixedNow = Date.parse("2026-11-10T10:30:00Z");
+    const runOrderScenario = (interleaveGet: boolean) => {
+      const { state, get } = makeDemo(fixedNow);
+      const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
+      const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+      const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+      type EvPage = { items: LogRecord[]; next_cursor: string | null; total: number };
+      const ev = (alertId: number, params: Record<string, string> = {}) =>
+        get(`/alerts/${alertId}/evidence`, params).body as EvPage;
+
+      const template = ev(blocked.id, { limit: "1" }).items[0]!;
+      const baseMs = Date.parse(blocked.first_seen) + 30_000;
+      // Insert newer-timestamp copy FIRST, then older-timestamp copy SECOND.
+      const insertedFirst: LogRecord = { ...template, id: "ins-first-newer-ts", ts: iso(baseMs + 20_000), seq: 88_001 };
+      const insertedSecond: LogRecord = { ...template, id: "ins-second-older-ts", ts: iso(baseMs + 5_000), seq: 88_002 };
+
+      state.logs.push(insertedFirst);
+      if (interleaveGet) ev(blocked.id, { limit: "2" });
+      state.logs.push(insertedSecond);
+
+      const page = ev(blocked.id, { limit: "3" });
+      return { state, get, blocked, answered, ev, headIds: page.items.map((r) => r.id), total: page.total };
+    };
+
+    const noGet = runOrderScenario(false);
+    const withGet = runOrderScenario(true);
+    // Insertion order (not GET timing or event timestamp) determines storage ID order identically in both runs.
+    expect(noGet.headIds.slice(0, 2)).toEqual(["ins-second-older-ts", "ins-first-newer-ts"]);
+    expect(noGet.headIds).toEqual(withGet.headIds);
+    expect(noGet.total).toBe(withGet.total);
+
+    // Expiring ALL source logs from state.logs empties GET /logs while preserving independently stored evidence copies.
+    const { state, get, blocked, answered, ev } = noGet;
+    const beforeExpiry = ev(blocked.id, { limit: "20" });
+    const otherBeforeExpiry = ev(answered.id, { limit: "20" });
+    state.logs = [];
+    expect((get("/logs", { limit: "10" }).body as { items: LogRecord[] }).items).toEqual([]);
+    const afterExpiry = ev(blocked.id, { limit: "20" });
+    expect(afterExpiry.items.map((r) => r.id)).toEqual(beforeExpiry.items.map((r) => r.id));
+    expect(afterExpiry.total).toBe(beforeExpiry.total);
+    expect(ev(answered.id, { limit: "20" }).items.map((r) => r.id)).toEqual(otherBeforeExpiry.items.map((r) => r.id));
+
+    // Deleting one alert removes only that alert's stored evidence while leaving sibling alerts intact.
+    const del = handle(state, "DELETE", `/alerts/${blocked.id}`, new URLSearchParams(), undefined, fixedNow);
+    expect(del.status).toBe(204);
+    expect(get(`/alerts/${blocked.id}/evidence`).status).toBe(404);
+    const otherAfterDelete = ev(answered.id, { limit: "20" });
+    expect(otherAfterDelete.items.map((r) => r.id)).toEqual(otherBeforeExpiry.items.map((r) => r.id));
+
+    // Records pushed BEFORE the very first handle() call still preserve insertion order over event timestamps.
+    const early = makeDemo(fixedNow);
+    const seedTpl = early.state.logs[0]!;
+    const preFirst: LogRecord = { ...seedTpl, id: "pre-first-newer-ts", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(fixedNow - 60_000), seq: 99_001 };
+    const preSecond: LogRecord = { ...seedTpl, id: "pre-second-older-ts", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(fixedNow - 120_000), seq: 99_002 };
+    early.state.logs.push(preFirst);
+    early.state.logs.push(preSecond);
+    const earlyAlerts = (early.get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
+    const earlyBlocked = earlyAlerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const earlyEv = early.get(`/alerts/${earlyBlocked.id}/evidence`, { limit: "3" }).body as { items: LogRecord[] };
+    expect(earlyEv.items.slice(0, 2).map((r) => r.id)).toEqual(["pre-second-older-ts", "pre-first-newer-ts"]);
   });
 });

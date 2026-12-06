@@ -1535,6 +1535,123 @@ describe("live and paused", () => {
       expect(paused.reads().length).toBe(pausedCountAfterSettle);
       r2.unmount();
     }));
+
+  it("does not strand reconnect on a pinned query log after 4 Load older collisions, 1 failure, and manual Retry", async () => {
+    const user = userEvent.setup();
+    const baseMs = Date.parse("2026-11-25T01:24:00Z");
+    let rows = Array.from({ length: 18 }, (_, i) => {
+      const n = 18 - i;
+      return makeLogRow(`c-${n}`, new Date(baseMs - i * 10_000).toISOString(), { seq: n });
+    });
+    let holdHead: (() => void) | undefined;
+    let holdArmed = false;
+    let failCursor: string | null = null;
+    const { reads } = mockPagedLogs(() => rows, {
+      pageSize: () => 2,
+      fail: (c) => {
+        const cur = c.query.get("cursor");
+        if (!cur && holdArmed) {
+          holdArmed = false;
+          return new Promise<undefined>((resolve) => {
+            holdHead = () => resolve(undefined);
+          });
+        }
+        if (cur && failCursor === cur) {
+          return reply(503, { error: { code: "unavailable", message: "page temporarily unavailable" } });
+        }
+        return undefined;
+      },
+    });
+    const pinnedUrl = "/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T01:25:00Z&tz=utc";
+    const { queryClient } = renderApp(pinnedUrl);
+    await screen.findByText("c-18.example", undefined, T);
+    await user.click(screen.getByRole("button", { name: "Load older records" }));
+    await screen.findByText("c-15.example", undefined, T);
+
+    const beforeReconnect = reads().length;
+    rows = [
+      ...rows.slice(0, 2),
+      makeLogRow("c-missed-after-4", new Date(baseMs - 15_000).toISOString(), { seq: 99 }),
+      ...rows.slice(2),
+    ];
+    holdArmed = true;
+    act(() => resync(queryClient));
+    for (let collision = 0; collision < 4; collision++) {
+      await waitFor(() => expect(holdHead).toBeDefined(), T);
+      const release = holdHead!;
+      holdHead = undefined;
+      holdArmed = true;
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await waitFor(() => expect(cachedLogPages(queryClient).ids).toHaveLength((collision + 3) * 2), T);
+      act(() => release());
+    }
+    // 5th collision fails Load older while resync head is held; releasing head must surface error without spinning.
+    await waitFor(() => expect(holdHead).toBeDefined(), T);
+    const releaseLast = holdHead!;
+    holdHead = undefined;
+    failCursor = cachedLogPages(queryClient).ids.at(-1)!;
+    await user.click(screen.getByRole("button", { name: "Load older records" }));
+    const errBanner = await screen.findByRole("alert", undefined, T);
+    expect(errBanner).toHaveTextContent("page temporarily unavailable");
+    act(() => releaseLast());
+
+    // Manual Retry of Load older succeeds -> reconnect auto-resumes once idle and recovers missed row.
+    failCursor = null;
+    await user.click(within(errBanner).getByRole("button", { name: /Retry/ }));
+    await screen.findByText("c-missed-after-4.example", undefined, T);
+    for (const call of reads().slice(beforeReconnect)) {
+      expect(call.query.get("from")).toBe("2026-11-25T01:00:00Z");
+      expect(call.query.get("to")).toBe("2026-11-25T01:25:00Z");
+    }
+  });
+
+  it("finishes a moving-head capped reconnect promptly on a live query log while pruning aged-out tail rows", () =>
+    withFakeClock("2026-11-25T01:25:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+      // 20 rows spanning 00:25:02Z..01:24:00Z so oldest rows age out once the live window moves forward by 10s.
+      let rowsOnCore = Array.from({ length: 20 }, (_, i) => {
+        const n = 20 - i;
+        const ts =
+          i >= 18
+            ? new Date(Date.parse("2026-11-25T00:25:02Z") + (19 - i) * 2_000).toISOString()
+            : new Date(Date.parse("2026-11-25T01:24:00Z") - i * 10_000).toISOString();
+        return makeLogRow(`live-r-${n}`, ts, { seq: n });
+      });
+      mockPagedLogs(() => rowsOnCore, { pageSize: () => 2 });
+      const { queryClient } = renderApp("/queries?range=1h&tz=utc");
+      await screen.findByText("live-r-20.example", undefined, T);
+      for (let i = 1; i < 10; i++) {
+        await user.click(screen.getByRole("button", { name: "Load older records" }));
+        await waitFor(() => expect(cachedLogPages(queryClient).ids).toHaveLength((i + 1) * 2), T);
+      }
+      expect(screen.getByText("live-r-1.example")).toBeInTheDocument();
+
+      // Inject a deep missed row past pass 1's 8-page cap, then start reconnect.
+      rowsOnCore = [
+        ...rowsOnCore.slice(0, 17),
+        makeLogRow("live-r-deep", new Date(Date.parse("2026-11-25T01:20:55Z")).toISOString(), { seq: 99 }),
+        ...rowsOnCore.slice(17),
+      ];
+      act(() => resync(queryClient));
+      expect(await screen.findByTestId("resync-pending", undefined, T)).toBeInTheDocument();
+
+      // New full head page arrives AND clock advances 10s (expiring live-r-1 and live-r-2 from the 1h window)
+      // right before the prompt continuation pass fires.
+      rowsOnCore = [
+        makeLogRow("live-head-new-2", "2026-11-25T01:25:08Z", { seq: 202 }),
+        makeLogRow("live-head-new-1", "2026-11-25T01:25:06Z", { seq: 201 }),
+        ...rowsOnCore,
+      ];
+      vi.setSystemTime(Date.now() + 10_000);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      await screen.findByText("live-head-new-2.example", undefined, T);
+      await screen.findByText("live-r-deep.example", undefined, T);
+      await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
+      expect(screen.queryByText("live-r-1.example")).toBeNull();
+      expect(screen.queryByText("live-r-2.example")).toBeNull();
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

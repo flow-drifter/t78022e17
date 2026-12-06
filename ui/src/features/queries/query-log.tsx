@@ -31,11 +31,14 @@ function requestBoundary(d: Date): Date {
   return new Date(toUrlInstant(d));
 }
 
+const KEEP_ALL_ROWS = () => true;
+
 function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string }) => boolean) | undefined {
   if (from === undefined) return undefined;
   const lower = from.getTime();
   const first = since.getTime();
   if (Number.isNaN(lower) || Number.isNaN(first)) return undefined;
+  if (lower <= first) return KEEP_ALL_ROWS;
   return (r) => {
     const t = Date.parse(r.ts);
     return Number.isNaN(t) || t < first || t >= lower;

@@ -28,7 +28,9 @@ import {
   clearActiveQueryRead,
   clearContinueTimer,
   clearMountedErrors,
+  clearQueryTransientCaches,
   clearRefetchCycle,
+  consumeSupersededRetryBudget,
   continueQueryResync,
   ensureClientCacheSync,
   fenceReplacementCache,
@@ -38,7 +40,6 @@ import {
   isResyncPending,
   markActiveUnhandledResync,
   markInactiveBoundedResync,
-  MAX_SUPERSEDED_RESYNC_RETRIES,
   notifyObserversFailed,
   notifyObserversResyncing,
   observerSnapshot,
@@ -83,6 +84,9 @@ export function pagedRefresh(interval?: number, keepMerged = false) {
 
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
+
+/** Yield/backpressure pause between bounded multi-pass reconnect continuation batches. */
+export const RESYNC_CONTINUE_GAP_MS = 150;
 
 /**
  * Coordinates reconnect / `lagged` / core dataset replacement for mounted bounded paged lists.
@@ -164,8 +168,10 @@ function commitHeadData<P extends ListPage>(
   trackTail: boolean,
   clearError: () => void,
 ) {
+  const existingState = queryStates.get(query);
+  if (existingState) existingState.seenIndex = undefined;
   if (bounded) {
-    const state = getQueryState(query);
+    const state = existingState ?? getQueryState(query);
     state.bounded = true;
     state.pendingGap = meta?.pending?.authoritative === true;
     if (trackTail) state.tailTracked = true;
@@ -213,6 +219,8 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
       mode,
       tailTracked: queryStates.get(query)?.tailTracked === true,
       resyncGen: mode === "resync" ? startedResyncGen : undefined,
+      snap,
+      hasSnapshot: callbacks.snapshot !== undefined,
       fetchCursor: (cursor) => callbacks.fetchPage(cursor, signal, snap),
       superseded,
       retain,
@@ -223,6 +231,7 @@ async function executeHeadRead<P extends ListPage, S>(deps: {
       const state = getQueryState(query);
       state.resyncClearedGen = Math.max(state.resyncClearedGen, startedResyncGen);
       state.pendingGap = false;
+      state.lastResyncResumeCount = -1;
     }
     commitHeadData(qc, query, resolved.data, resolved.meta, callbacks.keep !== undefined, resolved.trackTail, () =>
       notifyObserversFailed(qc, hash, null),
@@ -454,7 +463,7 @@ function scheduleResyncContinuation<P extends ListPage>(
       return;
     }
     continueQueryResync(qc, hash);
-  }, PAGED_EVENT_GAP_MS);
+  }, RESYNC_CONTINUE_GAP_MS);
 }
 
 function resyncAfterCancel<P extends ListPage>(args: {
@@ -514,10 +523,9 @@ function finishHeadRead<P extends ListPage>(args: {
     outcome === "superseded" &&
     mode === "resync" &&
     !aborted &&
-    state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES &&
-    canResumeResync(qc, hash, query, token);
+    canResumeResync(qc, hash, query, token) &&
+    consumeSupersededRetryBudget(state);
   if (canRetrySuperseded) {
-    state.supersededRetries++;
     scheduleIdleResync(qc, hash, query, token);
   }
 }
@@ -581,6 +589,7 @@ function handleObserverResync<P extends ListPage>(args: {
   state.bounded = true;
   state.resyncGen++;
   state.supersededRetries = 0;
+  state.lastResyncResumeCount = query.state.dataUpdateCount;
   // Keep cache marked stale while the authoritative resync is in flight so an unmount/remount
   // during disconnect recovery never treats missed updates as fresh.
   void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
@@ -688,7 +697,11 @@ function attachPagedRefresh<P extends ListPage, S>(deps: {
     retryHeadRef.current = null;
     events.stop();
     unregisterObserver();
-    if (!pagedObservers.get(qc)?.get(hash)?.size) abortQueryRead(find());
+    if (!pagedObservers.get(qc)?.get(hash)?.size) {
+      const cached = find();
+      abortQueryRead(cached);
+      clearQueryTransientCaches(cached);
+    }
     unsubscribeTriggers();
   };
 }
