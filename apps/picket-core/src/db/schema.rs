@@ -6,7 +6,7 @@
 //! naming the file and both versions. Core never changes a file's schema in place. A release that
 //! changes a schema bumps its version, so a data directory from before it is refused; it is
 //! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
-//! its own schema version (decision record 0240); moving a configuration across versions is #82's.
+//! its own schema version (decision record 0240); nothing carries a configuration across versions.
 //! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
 //! too.
 //!
