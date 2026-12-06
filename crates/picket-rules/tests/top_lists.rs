@@ -8946,6 +8946,14 @@ fi
                 "[{label}] unexpected stderr on denied outer readdir: {}",
                 String::from_utf8_lossy(&out_fail.stderr)
             );
+            assert!(
+                String::from_utf8_lossy(&out_fail.stderr)
+                    .contains(&format!("selected snapshot {} before retention failed", ids[3]))
+            );
+            assert_eq!(
+                std::fs::read_link(c_out.join("current")).unwrap(),
+                Path::new("snapshots").join(&ids[3])
+            );
             std::fs::set_permissions(&snaps_out, std::fs::Permissions::from_mode(0o700)).unwrap();
             for id in &ids[0..4] {
                 assert_eq!(

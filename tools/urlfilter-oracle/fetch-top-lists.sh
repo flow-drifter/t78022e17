@@ -15,9 +15,9 @@
 #   snapshots/<id>/    the five lists and MANIFEST.tsv
 #   current            a symlink to the snapshot the test reads
 #
-# A snapshot is staged first and published only when every list arrived, so a failed fetch leaves
-# the previous snapshot current. MANIFEST.tsv is UTF-8 and records, per list: name, bytes, SHA-256,
-# the URL the bytes came from and the upstream revision. GitHub-hosted lists are fetched from the
+# A snapshot is staged and verified before selection. If retention fails after selection, the
+# command exits unsuccessfully and reports the selected ID. MANIFEST.tsv is UTF-8 and records
+# each list's name, size in bytes, SHA-256, source URL and upstream revision. GitHub-hosted lists are fetched from the
 # commit the branch pointed at ("git <sha>"), so `reproduce` gets the same bytes back; for the
 # others the revision is the list's own "! Version:" or "! Last modified:" header ("-" without
 # one), and `reproduce` reports when upstream has moved on. The snapshot id is the first 16 hex
@@ -2041,7 +2041,8 @@ publish() { # staging-dir [expected-id] [required-id]
 	esac
 
 	switch_current_coherent "$SNAPSHOTS_DIR/$pub_id" "$pub_snaps_display" || exit 1
-	prune_snapshots_locked "$pub_id" "$pub_snaps_display" || exit 1
+	prune_snapshots_locked "$pub_id" "$pub_snaps_display" ||
+		die "selected snapshot $pub_id before retention failed; retry to finish retention"
 	exec 9>&-
 	exec 7>&-
 	release_enclosing_locks
