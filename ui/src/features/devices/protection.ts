@@ -1,5 +1,5 @@
 import type { ClientDef, NetworkDef, ProfileDef, SeenDevice } from "@/api/types";
-import { inRange, normalizeMac, parseIp, parseRange, rangeContains, type ParsedRange } from "@/lib/net";
+import { inRange, normalizeMac, parseIp, parseRange, rangeContains, type ParsedIp, type ParsedRange } from "@/lib/net";
 import {
   CompiledAdmissions,
   canonicalDeviceIps,
@@ -10,7 +10,9 @@ import {
   evaluateAt,
   lastIpOf,
   namingForCompiled,
+  networkIpOf,
   rangeMatchesForIp,
+  rangesIntersect,
   type CompiledClients,
   type SelectionContext,
   type SelectionOutcome,
@@ -38,6 +40,7 @@ export {
   parseIp,
   parseRange,
   rangeMatchesForIp,
+  rangesIntersect,
   type CompiledClients,
   type SelectionContext,
   type SelectionOutcome,
@@ -300,6 +303,13 @@ export type ProfileStatus =
   | { kind: "missing" }
   | { kind: "unknown"; cause: UnknownCause };
 
+export interface PossibleRangeFallthrough {
+  /** Other profiled client entries whose owned source ranges can catch fallthrough from this names-only entry. */
+  clients: string[];
+  /** True when admission of one or more of those range clients is not known yet. */
+  hasUnknown: boolean;
+}
+
 export interface ClientDraftImpact {
   draftIndex: number;
   /** Seen devices the draft names on one or more addresses (wins naming by MAC or most specific range). */
@@ -328,6 +338,114 @@ export interface ClientDraftImpact {
   savedProfileStatus: ProfileStatus;
   /** Known status of `defaultProfile` (distinguishing `none`, `denies_all`, `missing`, and `unknown` when settings/profiles/networks are unread). */
   defaultProfileStatus: ProfileStatus;
+  /** When `draft` is names-only, other profiled range clients that future matches of `draft` can still fall through to. */
+  possibleRangeFallthrough: PossibleRangeFallthrough;
+  /** When `saved` was names-only, other profiled range clients that future matches of `saved` could fall through to. */
+  savedPossibleRangeFallthrough: PossibleRangeFallthrough;
+}
+
+function findPossibleRangeFallthrough(
+  compiled: CompiledClients,
+  admissions: CompiledAdmissions,
+  entryIndex: number,
+  entry: ClientDef | undefined,
+): PossibleRangeFallthrough {
+  if (entryIndex < 0 || !entry || entry.profile) return { clients: [], hasUnknown: false };
+  const entryOwnedMacs: string[] = [];
+  for (const [m, owner] of compiled.macOwner) {
+    if (owner === entryIndex) entryOwnedMacs.push(m);
+  }
+  const entryOwnedRanges = compiled.ownedRangesByClient.get(entryIndex) ?? [];
+  if (entryOwnedMacs.length === 0 && entryOwnedRanges.length === 0) {
+    return { clients: [], hasUnknown: false };
+  }
+  const clients: string[] = [];
+  let hasUnknown = false;
+  for (const [otherIdx, otherRanges] of compiled.ownedRangesByClient) {
+    if (otherIdx === entryIndex) continue;
+    const other = compiled.clients[otherIdx];
+    if (!other?.profile) continue;
+    let status: "possible" | "unknown" | "no" = "no";
+    if (entryOwnedMacs.length > 0) {
+      const base = admissions.mayAdmitInRanges(other.profile, null, otherRanges);
+      status = base.status;
+      if (status === "no") {
+        for (const m of entryOwnedMacs) {
+          const byMac = admissions.mayAdmitInRanges(other.profile, m, otherRanges);
+          if (byMac.status === "possible") {
+            status = "possible";
+            break;
+          }
+          if (byMac.status === "unknown") status = "unknown";
+        }
+      }
+    } else {
+      // A future query named by one of `entry`'s owned ranges can fall through to a strictly broader
+      // enclosing range owned by `other`.
+      const covered = entryOwnedRanges.filter((dr) =>
+        otherRanges.some(
+          (or) =>
+            or.family === dr.family &&
+            or.prefixLen < dr.prefixLen &&
+            rangeContains(or, networkIpOf(dr)),
+        ),
+      );
+      if (covered.length > 0) {
+        status = admissions.mayAdmitInRanges(other.profile, null, covered).status;
+      }
+    }
+    if (status === "possible" || status === "unknown") {
+      if (other.name) clients.push(other.name);
+      if (status === "unknown") hasUnknown = true;
+    }
+  }
+  return { clients, hasUnknown };
+}
+
+function mayChangeAfterUnknown(
+  mac: string | null,
+  ip: ParsedIp | null,
+  saved: ClientDef,
+  next: ClientDef | null,
+  savedIndex: number,
+  nextIndex: number,
+  beforeCompiled: CompiledClients,
+  beforeAdmissions: CompiledAdmissions,
+  afterCompiled: CompiledClients,
+  afterAdmissions: CompiledAdmissions,
+  defaultProfile: string | null | undefined,
+): boolean {
+  if (ip !== null) {
+    const bf = evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile, { skipUnknownExceptIndex: savedIndex });
+    const af = evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile, { skipUnknownExceptIndex: nextIndex });
+    return (
+      outcomeChanged(bf, af) ||
+      (savedIndex !== -1 && bf.source === "unknown" && bf.unknownClientIndex === savedIndex) ||
+      (nextIndex !== -1 && af.source === "unknown" && af.unknownClientIndex === nextIndex)
+    );
+  }
+  const macDefinitelyWins = (compiled: CompiledClients, admissions: CompiledAdmissions): boolean => {
+    if (mac === null) return false;
+    const idx = compiled.macOwner.get(mac);
+    const c = idx !== undefined ? compiled.clients[idx] : undefined;
+    return Boolean(c?.profile && admissions.check(c.profile, mac, null).status === "admitted");
+  };
+  if (macDefinitelyWins(beforeCompiled, beforeAdmissions) && macDefinitelyWins(afterCompiled, afterAdmissions)) {
+    return false;
+  }
+  const beforeRanges = savedIndex >= 0 ? (beforeCompiled.ownedRangesByClient.get(savedIndex) ?? []) : [];
+  const afterRanges = nextIndex >= 0 ? (afterCompiled.ownedRangesByClient.get(nextIndex) ?? []) : [];
+  const sameRanges =
+    beforeRanges.length === afterRanges.length &&
+    beforeRanges.every((r, idx) => r.key === afterRanges[idx]?.key);
+  if (next !== null && (saved.profile ?? null) === (next.profile ?? null) && sameRanges) return false;
+  const beforeCould = Boolean(
+    saved.profile && beforeRanges.length > 0 && beforeAdmissions.mayAdmitInRanges(saved.profile, mac, beforeRanges).status !== "no",
+  );
+  const afterCould = Boolean(
+    next?.profile && afterRanges.length > 0 && afterAdmissions.mayAdmitInRanges(next.profile, mac, afterRanges).status !== "no",
+  );
+  return beforeCould || afterCould;
 }
 
 function countOwnedMatchers(compiled: CompiledClients, index: number): number {
@@ -401,6 +519,8 @@ export function evaluateClientDraft(
   const draftProfileStatus = summarizeProfileStatus(draft.profile ?? null, afterAdmissions);
   const savedProfileStatus = summarizeProfileStatus(saved?.profile ?? null, beforeAdmissions);
   const defaultProfileStatus = summarizeProfileStatus(defaultProfile, afterAdmissions, "settings");
+  const possibleRangeFallthrough = findPossibleRangeFallthrough(afterCompiled, afterAdmissions, draftIndex, draft);
+  const savedPossibleRangeFallthrough = findPossibleRangeFallthrough(beforeCompiled, beforeAdmissions, savedIndex, saved);
 
   const named: DraftNamedDevice[] = [];
   const profileOnly: DraftProfileOnlyDevice[] = [];
@@ -425,6 +545,8 @@ export function evaluateClientDraft(
       draftProfileStatus,
       savedProfileStatus,
       defaultProfileStatus,
+      possibleRangeFallthrough,
+      savedPossibleRangeFallthrough,
     };
   }
 
@@ -455,8 +577,32 @@ export function evaluateClientDraft(
       const wasUnknownOnSaved = saved !== undefined && savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex;
       const wasTouchedBefore = wasNamedBySaved || wasProfiledBySaved || wasUnknownOnSaved;
       const changedEffectively = outcomeChanged(before, after);
+      const possibleFallthroughUnknown =
+        !draftMatchesSlot &&
+        !wasTouchedBefore &&
+        !changedEffectively &&
+        saved !== undefined &&
+        (before.source === "unknown" || after.source === "unknown") &&
+        mayChangeAfterUnknown(
+          mac,
+          ip,
+          saved,
+          draft,
+          savedIndex,
+          draftIndex,
+          beforeCompiled,
+          beforeAdmissions,
+          afterCompiled,
+          afterAdmissions,
+          defaultProfile,
+        );
 
-      if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively) continue;
+      if (!draftMatchesSlot && !wasTouchedBefore && !changedEffectively && !possibleFallthroughUnknown) continue;
+
+      if (possibleFallthroughUnknown) {
+        unknownSlots.push({ address, outcome: after.source === "unknown" ? after : before });
+        continue;
+      }
 
       if (after.naming?.index === draftIndex) {
         namedSlots.push({
@@ -539,6 +685,8 @@ export function evaluateClientDraft(
     draftProfileStatus,
     savedProfileStatus,
     defaultProfileStatus,
+    possibleRangeFallthrough,
+    savedPossibleRangeFallthrough,
   };
 }
 
@@ -610,7 +758,9 @@ export function evaluateEntryChangeWithSubject(
   const savedIndex = clients.findIndex((c) => c.name === saved.name);
   const beforeCompiled = compileClients(clients);
   const beforeAdmissions = new CompiledAdmissions(beforeCompiled, ctx);
-  const afterList = next === null ? clients.filter((c) => c.name !== saved.name) : clientsWithDraft(clients, next, saved).list;
+  const nextRes = next === null ? null : clientsWithDraft(clients, next, saved);
+  const afterList = nextRes === null ? clients.filter((c) => c.name !== saved.name) : nextRes.list;
+  const nextIndex = nextRes === null ? -1 : nextRes.draftIndex;
   const afterCompiled = compileClients(afterList);
   const afterAdmissions = new CompiledAdmissions(afterCompiled, ctx);
   const changes: EntryDeviceChange[] = [];
@@ -618,23 +768,57 @@ export function evaluateEntryChangeWithSubject(
   let otherNamedCount = 0;
 
   for (const device of devices) {
-    const allSlots = evaluateDeviceSlots(device, beforeCompiled, beforeAdmissions, afterCompiled, afterAdmissions, defaultProfile);
+    const mac = deviceMac(device);
+    const canonicalIps = canonicalDeviceIps(device);
+    const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
+    const allSlotsWithIp = evalSlots.map((slot) => {
+      const ip = slot?.ip ?? null;
+      const address = slot?.label ?? null;
+      return {
+        ip,
+        entry: {
+          address,
+          before: evaluateAt(beforeCompiled, beforeAdmissions, mac, ip, defaultProfile),
+          after: evaluateAt(afterCompiled, afterAdmissions, mac, ip, defaultProfile),
+        },
+      };
+    });
+    const allSlots = allSlotsWithIp.map((s) => s.entry);
     if (subjectDevice && device.key === subjectDevice.key) {
       subject = allSlots;
     } else if (allSlots.some((s) => s.before.naming?.entry.name === saved.name)) {
       otherNamedCount += 1;
     }
-    const addrChanges = allSlots.filter(({ before, after }) =>
-      next === null
-        ? before.naming?.entry.name === saved.name ||
-          before.profileClient?.entry.name === saved.name ||
-          (savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
-          outcomeChanged(before, after)
-        : outcomeChanged(before, after) ||
-          (savedIndex !== -1 &&
-            ((before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
-              (after.source === "unknown" && after.unknownClientIndex === savedIndex))),
-    );
+    const addrChanges = allSlotsWithIp
+      .filter(({ ip, entry: { before, after } }) => {
+        const direct =
+          next === null
+            ? before.naming?.entry.name === saved.name ||
+              before.profileClient?.entry.name === saved.name ||
+              (savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
+              outcomeChanged(before, after)
+            : outcomeChanged(before, after) ||
+              (savedIndex !== -1 && before.source === "unknown" && before.unknownClientIndex === savedIndex) ||
+              (nextIndex !== -1 && after.source === "unknown" && after.unknownClientIndex === nextIndex);
+        if (direct) return true;
+        if (before.source === "unknown" || after.source === "unknown") {
+          return mayChangeAfterUnknown(
+            mac,
+            ip,
+            saved,
+            next,
+            savedIndex,
+            nextIndex,
+            beforeCompiled,
+            beforeAdmissions,
+            afterCompiled,
+            afterAdmissions,
+            defaultProfile,
+          );
+        }
+        return false;
+      })
+      .map((s) => s.entry);
     if (addrChanges.length > 0) {
       changes.push({ device, addresses: addrChanges });
     }
@@ -661,20 +845,28 @@ export function evaluateEntryChange(
   return evaluateEntryChangeWithSubject(saved, next, clients, devices, defaultProfile, ctx).changes;
 }
 
+export interface DefaultDeviceChange extends EntryDeviceChange {
+  /** Unchanged canonical addresses on the same device (e.g. an IPv4 address keeping its client profile while IPv6 loses default). */
+  retained: EntryAddressChange[];
+  /** Canonical addresses on the same device whose before/after outcome is unknown. */
+  unknownAddresses: EntryAddressChange[];
+}
+
 export interface DefaultChangeImpact {
-  /** Seen devices whose effective protection definitely changes when the default profile changes. */
-  changed: EntryDeviceChange[];
-  /** Seen devices whose admission/fallback depends on unread profiles, networks, or missing addresses. */
-  unknown: EntryDeviceChange[];
+  /** Seen devices whose effective protection definitely changes on one or more addresses when the default profile changes. */
+  changed: DefaultDeviceChange[];
+  /** Seen devices with no definite address change whose admission/fallback depends on unread settings, profiles, networks, or missing addresses. */
+  unknown: DefaultDeviceChange[];
 }
 
 /**
- * Computes which seen devices change protection (or have unknown impact due to unread profiles or
- * admission networks) when the default profile changes from `currentDefault` to `nextDefault`,
- * compiling client ranges and admissions once for the entire device list.
+ * Computes which seen devices change protection (or have unknown impact due to unread settings,
+ * profiles, admission networks, or missing addresses) when the default profile changes from
+ * `currentDefault` (`undefined` when settings are unavailable) to `nextDefault`, compiling client
+ * ranges and admissions once for the entire device list.
  */
 export function evaluateDefaultChange(
-  currentDefault: string | null,
+  currentDefault: string | null | undefined,
   nextDefault: string | null,
   clients: readonly ClientDef[],
   devices: readonly SeenDevice[],
@@ -682,14 +874,15 @@ export function evaluateDefaultChange(
 ): DefaultChangeImpact {
   const compiled = compileClients(clients);
   const admissions = new CompiledAdmissions(compiled, ctx);
-  const changed: EntryDeviceChange[] = [];
-  const unknown: EntryDeviceChange[] = [];
+  const changed: DefaultDeviceChange[] = [];
+  const unknown: DefaultDeviceChange[] = [];
   for (const device of devices) {
     const mac = deviceMac(device);
     const canonicalIps = canonicalDeviceIps(device);
     const evalSlots = canonicalIps.length > 0 ? canonicalIps : [null];
     const addrChanges: EntryAddressChange[] = [];
     const addrUnknown: EntryAddressChange[] = [];
+    const addrRetained: EntryAddressChange[] = [];
     for (const slot of evalSlots) {
       const ip = slot?.ip ?? null;
       const address = slot?.label ?? null;
@@ -699,10 +892,15 @@ export function evaluateDefaultChange(
         addrUnknown.push({ address, before, after });
       } else if (outcomeChanged(before, after)) {
         addrChanges.push({ address, before, after });
+      } else {
+        addrRetained.push({ address, before, after });
       }
     }
-    if (addrChanges.length > 0) changed.push({ device, addresses: addrChanges });
-    else if (addrUnknown.length > 0) unknown.push({ device, addresses: addrUnknown });
+    if (addrChanges.length > 0) {
+      changed.push({ device, addresses: addrChanges, retained: addrRetained, unknownAddresses: addrUnknown });
+    } else if (addrUnknown.length > 0) {
+      unknown.push({ device, addresses: addrUnknown, retained: addrRetained, unknownAddresses: addrUnknown });
+    }
   }
   return { changed, unknown };
 }

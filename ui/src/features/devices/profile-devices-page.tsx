@@ -4,7 +4,7 @@ import { Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { useEntities, useSettings } from "@/api/queries";
 import { formatCompact } from "@/lib/format";
 import { Activity } from "./activity";
-import { useSeenDevices } from "./devices-page";
+import { isDeviceListPartial, useSeenDevices } from "./devices-page";
 import { deviceLabel } from "./mac";
 import { devicesUsingProfile } from "./protection";
 
@@ -14,9 +14,11 @@ export function ProfileDevicesPage() {
   const clients = useEntities("clients");
   const settings = useSettings();
   const devices = useSeenDevices();
-  const def = settings.data?.settings.default_profile ?? null;
+  const def = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const entries = (clients.data ?? []).filter((c) => c.profile === profileId);
   const using = devices.data && clients.data && settings.data ? devicesUsingProfile(profileId, devices.data.items) : null;
+  const partial = isDeviceListPartial(devices.data);
+  const inventoryFailed = Boolean(devices.error || clients.error || settings.error);
   return (
     <div className="space-y-4">
       <PageHeader
@@ -31,12 +33,20 @@ export function ProfileDevicesPage() {
       <Panel title="Who gets this profile" description="From the client list and the default profile as they are now. A listener endpoint that names this profile adds the devices that use it; those show under Activity.">
         <div className="space-y-2 text-body">
           <p>
-            {def === profileId ? "It is the default profile: every device no client entry gives a profile gets it." : "It is not the default profile."}{" "}
-            {clients.data === undefined
-              ? ""
-              : entries.length === 0
-                ? "No client entry assigns it."
-                : `${entries.length} client ${entries.length === 1 ? "entry assigns" : "entries assign"} it: `}
+            {settings.error
+              ? "Whether this is the default profile could not be read."
+              : def === undefined
+                ? "Whether this is the default profile is not known yet."
+                : def === profileId
+                  ? "It is the default profile: every device no client entry gives a profile gets it."
+                  : "It is not the default profile."}{" "}
+            {clients.error
+              ? "Which client entries assign it could not be read."
+              : clients.data === undefined
+                ? ""
+                : entries.length === 0
+                  ? "No client entry assigns it."
+                  : `${entries.length} client ${entries.length === 1 ? "entry assigns" : "entries assign"} it: `}
             {entries.map((c, i) => (
               <span key={c.name}>
                 {i > 0 && ", "}
@@ -48,19 +58,36 @@ export function ProfileDevicesPage() {
             {entries.length > 0 && "."}
           </p>
           {using === null ? (
-            <Explain>Which seen devices get it is not known yet.</Explain>
+            <Explain>
+              {inventoryFailed
+                ? devices.error
+                  ? "Seen devices could not be read from core, so which devices get this profile is not known."
+                  : "Which seen devices get this profile could not be read."
+                : "Which seen devices get it is not known yet."}
+            </Explain>
           ) : using.length === 0 ? (
-            <Explain>No device seen in the retained query log gets it.</Explain>
+            <Explain>
+              {partial && devices.data
+                ? `None of the first ${devices.data.items.length} seen devices loaded from core gets it (more exist in the retained query log).`
+                : "No device seen in the retained query log gets it."}
+            </Explain>
           ) : (
-            <ul className="flex flex-wrap gap-x-4 gap-y-1" aria-label="Seen devices that get this profile">
-              {using.map((d) => (
-                <li key={d.key}>
-                  <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} className="underline underline-offset-2">
-                    <SafeText>{deviceLabel(d)}</SafeText>
-                  </Link>
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="flex flex-wrap gap-x-4 gap-y-1" aria-label="Seen devices that get this profile">
+                {using.map((d) => (
+                  <li key={d.key}>
+                    <Link to="/devices/$deviceKey" params={{ deviceKey: d.key }} className="underline underline-offset-2">
+                      <SafeText>{deviceLabel(d)}</SafeText>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+              {partial && devices.data && (
+                <Explain>
+                  Only the first {devices.data.items.length} seen devices were loaded from core, so more devices in the retained query log may also get this profile.
+                </Explain>
+              )}
+            </>
           )}
         </div>
       </Panel>

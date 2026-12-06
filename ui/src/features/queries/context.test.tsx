@@ -229,6 +229,14 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       through: { kind: "default" },
       passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip" }],
     });
+    // When `device` is null, edge `Clients::log_name` would have logged its MAC or client name if it had one,
+    // so there is no unconfigured-MAC ambiguity: `vip` does not admit it and it falls through to default.
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, rangeOnly, vipProfiles, "default", vipNets)).toMatchObject({
+      profileId: "default",
+      through: { kind: "default" },
+      passedOver: [{ entry: "lan", why: "not_admitted", profile: "vip" }],
+    });
+    expect(chooseProfile({ device: null, address: "10.0.0.1" }, rangeOnly, vipProfiles, "default", vipNets).dependsOnMac).toBeUndefined();
   });
 });
 

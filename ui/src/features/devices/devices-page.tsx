@@ -9,7 +9,7 @@ import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Empty, Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge } from "@/components/patterns/pair-badge";
 import { IdSelect } from "@/components/patterns/select";
-import { QueryView } from "@/components/patterns/states";
+import { QueryView, RefetchError } from "@/components/patterns/states";
 import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { Mono, SafeText } from "@/components/patterns/text";
 import { TimeAgo } from "@/components/patterns/time";
@@ -22,7 +22,7 @@ import type { components } from "@/api/schema";
 import { formatCompact } from "@/lib/format";
 import { ConfigRollout, followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
-import { devicesUsingProfile, evaluateDefaultChange, protectionMapFor, type Protection } from "./protection";
+import { canonicalDeviceIps, devicesUsingProfile, evaluateDefaultChange, protectionMapFor, type DefaultDeviceChange, type Protection, type SelectionOutcome } from "./protection";
 
 type DeviceList = components["schemas"]["DeviceList"];
 
@@ -263,6 +263,56 @@ function Clients() {
   );
 }
 
+function describeShortDefaultOutcome(o: SelectionOutcome): string {
+  if (o.source === "client" && o.profileClient) return `profile ${o.profileId} (from ${o.profileClient.entry.name})`;
+  if (o.source === "default" && o.profileId) return `the default profile (${o.profileId})`;
+  if (o.source === "unknown") return "an unknown profile";
+  return "no profile (queries refused)";
+}
+
+function isMixedDefaultChange(c: DefaultDeviceChange): boolean {
+  if (c.retained.length > 0 || c.unknownAddresses.length > 0) return true;
+  const afterKinds = new Set(c.addresses.map((a) => `${a.after.source}:${a.after.profileId ?? ""}`));
+  return afterKinds.size > 1;
+}
+
+function formatPerAddressDefaultEffect(items: DefaultDeviceChange[]): string {
+  const rendered = items.slice(0, 4).map((c) => {
+    const order = new Map<string, number>();
+    canonicalDeviceIps(c.device).forEach((ip, idx) => order.set(ip.label, idx));
+    const parts: { order: number; text: string }[] = [];
+    for (const a of c.retained) {
+      const addr = a.address ? `${a.address} ` : "";
+      parts.push({
+        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
+        text: `${addr}keeps ${describeShortDefaultOutcome(a.before)}`,
+      });
+    }
+    for (const a of c.addresses) {
+      const addr = a.address ? `${a.address} ` : "";
+      const text =
+        a.after.source === "none"
+          ? `${addr}loses ${describeShortDefaultOutcome(a.before)}: queries will be refused`
+          : `${addr}goes from ${describeShortDefaultOutcome(a.before)} to ${describeShortDefaultOutcome(a.after)}`;
+      parts.push({
+        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
+        text,
+      });
+    }
+    for (const a of c.unknownAddresses) {
+      const addr = a.address ? `${a.address} ` : "";
+      parts.push({
+        order: a.address !== null ? (order.get(a.address) ?? 999) : 999,
+        text: `${addr}is not known yet`,
+      });
+    }
+    parts.sort((x, y) => x.order - y.order);
+    return `${deviceLabel(c.device)}: ${parts.map((p) => p.text).join("; ")}`;
+  });
+  const suffix = items.length > 4 ? `; and ${items.length - 4} more` : "";
+  return `Per-address effect: ${rendered.join("; ")}${suffix}.`;
+}
+
 function DefaultProfile() {
   const settings = useSettings();
   const profiles = useEntities("profiles");
@@ -272,10 +322,11 @@ function DefaultProfile() {
   const edges = useEdgeStatuses();
   const save = useSaveSettings();
   const action = useOutcome();
-  const current = settings.data?.settings.default_profile ?? null;
+  // Preserve unavailable settings (`undefined`) instead of collapsing them to explicit `null` ("None (refuse)").
+  const current: string | null | undefined = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const [choice, setChoice] = React.useState<string | null | undefined>(undefined);
-  const next = choice === undefined ? current : choice;
-  const changed = choice !== undefined && choice !== current;
+  const next = choice === undefined ? (current ?? null) : choice;
+  const changed = current !== undefined && choice !== undefined && choice !== current;
   // Who a change of the default reaches: compile clients once and compare current vs next default.
   const defaultImpact = React.useMemo(
     () =>
@@ -285,6 +336,8 @@ function DefaultProfile() {
     [changed, devices.data, clients.data, current, next, profiles.data, networks.data],
   );
   const partial = isDeviceListPartial(devices.data);
+  const mixedChanges = defaultImpact ? defaultImpact.changed.filter(isMixedDefaultChange) : [];
+  const fullChanges = defaultImpact ? defaultImpact.changed.filter((c) => !isMixedDefaultChange(c)) : [];
   const unknownCauseSummary = (() => {
     if (!defaultImpact || defaultImpact.unknown.length === 0) return "";
     const causes = new Set<string>();
@@ -293,6 +346,7 @@ function DefaultProfile() {
         const c = a.after.source === "unknown" ? a.after.unknownCause : a.before.unknownCause;
         if (c === "networks") causes.add("networks are not known yet");
         else if (c === "profiles") causes.add("profiles are not known yet");
+        else if (c === "settings") causes.add("the current default profile is not known yet");
         else if (c === "address") causes.add("source addresses are not known yet");
       }
     }
@@ -305,55 +359,74 @@ function DefaultProfile() {
         return save.mutateAsync({ patch: { default_profile: next } });
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
+  const summaryLine = (() => {
+    if (!defaultImpact) return false;
+    if (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0) {
+      const anyPartialUnknown = defaultImpact.unknown.some((c) => c.retained.length > 0);
+      return `Whether this changes the profile ${anyPartialUnknown ? "on some observed addresses of " : "of "}${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`;
+    }
+    const atLeast = partial || defaultImpact.unknown.length > 0 ? "at least " : "";
+    if (mixedChanges.length === 0) {
+      return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`;
+    }
+    if (fullChanges.length === 0) {
+      return `This changes the profile on some observed addresses of ${atLeast}${mixedChanges.length} seen ${mixedChanges.length === 1 ? "device" : "devices"}, and of any device no client entry gives a profile that connects later.`;
+    }
+    return `This changes the profile of ${atLeast}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} (${fullChanges.length} on all observed addresses${next === null ? ": those queries will be refused" : ""}; ${mixedChanges.length} on some observed addresses only), and of any device no client entry gives a profile that connects later.`;
+  })();
   return (
     <Panel title="Default profile" description="For devices that no listener endpoint and no client entry gives a profile. With none, their queries are refused.">
       <div className="max-w-xl space-y-3">
-        <Field label="Default profile" id="default-profile">
-          {(control) => (
-            <IdSelect
-              {...control}
-              value={next}
-              nullable
-              noneLabel="None (refuse)"
-              disabled={action.busy || settings.isPending}
-              options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))}
-              onChange={(v) => {
-                setChoice(v);
-                action.clear();
-              }}
-            />
-          )}
-        </Field>
-        {changed && (
+        {settings.error && settings.data === undefined ? (
+          <RefetchError error={settings.error} onRetry={() => void settings.refetch()} />
+        ) : (
           <>
-            <ImpactNote
-              unknown={defaultImpact === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
-              lines={[
-                defaultImpact &&
-                  (defaultImpact.changed.length === 0 && defaultImpact.unknown.length > 0
-                    ? `Whether this changes the profile of ${partial ? "at least " : ""}${defaultImpact.unknown.length} seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} is not known yet (${unknownCauseSummary}).`
-                    : `This changes the profile of ${partial || defaultImpact.unknown.length > 0 ? "at least " : ""}${defaultImpact.changed.length} seen ${defaultImpact.changed.length === 1 ? "device" : "devices"} that no client entry gives one${next === null ? ": their queries will be refused" : ""}, and of any such device that connects later.`),
-                defaultImpact &&
-                  defaultImpact.changed.length > 0 &&
-                  defaultImpact.unknown.length > 0 &&
-                  `Whether ${partial ? "at least " : ""}${defaultImpact.unknown.length} other seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} also change is not known yet (${unknownCauseSummary}).`,
-                partial && devices.data && `Only the first ${devices.data.items.length} seen devices were loaded from core; more devices in the retained log may also change.`,
-                "Devices a client entry gives a profile keep it.",
-                "Edges use it once they apply the change; an offline edge follows when it reconnects.",
-              ]}
-            />
-            <div className="flex flex-wrap gap-2">
-              <Button disabled={action.busy} onClick={submit}>
-                Save default profile
-              </Button>
-              <Button variant="ghost" onClick={() => setChoice(undefined)} disabled={action.busy}>
-                Cancel
-              </Button>
-            </div>
+            <Field label="Default profile" id="default-profile">
+              {(control) => (
+                <IdSelect
+                  {...control}
+                  value={next}
+                  nullable
+                  noneLabel={settings.data === undefined ? "Loading…" : "None (refuse)"}
+                  disabled={action.busy || settings.data === undefined}
+                  options={(profiles.data ?? []).map((p) => ({ value: p.id ?? "", label: p.name ? `${p.name} (${p.id})` : p.id }))}
+                  onChange={(v) => {
+                    setChoice(v);
+                    action.clear();
+                  }}
+                />
+              )}
+            </Field>
+            {changed && (
+              <>
+                <ImpactNote
+                  unknown={defaultImpact === null ? "This changes the profile of every device no client entry gives one. How many is not known yet." : null}
+                  lines={[
+                    summaryLine,
+                    mixedChanges.length > 0 && formatPerAddressDefaultEffect(mixedChanges),
+                    defaultImpact &&
+                      defaultImpact.changed.length > 0 &&
+                      defaultImpact.unknown.length > 0 &&
+                      `Whether ${partial ? "at least " : ""}${defaultImpact.unknown.length} other seen ${defaultImpact.unknown.length === 1 ? "device" : "devices"} also change is not known yet (${unknownCauseSummary}).`,
+                    partial && devices.data && `Only the first ${devices.data.items.length} seen devices were loaded from core; more devices in the retained log may also change.`,
+                    mixedChanges.length > 0 ? "Devices and addresses a client entry gives a profile keep it." : "Devices a client entry gives a profile keep it.",
+                    "Edges use it once they apply the change; an offline edge follows when it reconnects.",
+                  ]}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button disabled={action.busy} onClick={submit}>
+                    Save default profile
+                  </Button>
+                  <Button variant="ghost" onClick={() => setChoice(undefined)} disabled={action.busy}>
+                    Cancel
+                  </Button>
+                </div>
+              </>
+            )}
+            <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
+            {!changed && <ConfigRollout followKey={DEFAULT_PROFILE_FOLLOW} title="The default profile's way to the edges" />}
           </>
         )}
-        <OutcomeNote outcome={action.outcome} onDismiss={action.clear} />
-        {!changed && <ConfigRollout followKey={DEFAULT_PROFILE_FOLLOW} title="The default profile's way to the edges" />}
       </div>
     </Panel>
   );

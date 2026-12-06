@@ -76,35 +76,77 @@ function buildDemoDeviceSnapshot(s: DemoState) {
   return { compiled, admissions, clientByName, items };
 }
 
-function demoProtectionAnswer(s: DemoState, path: string): unknown {
+function demoProtectionAnswer(s: DemoState, path: string, q: URLSearchParams, now: number): unknown {
   const m = /^\/devices\/([^/]+)\/protection$/.exec(path);
   if (!m) return undefined;
   const key = decodeURIComponent(m[1]);
-  const { compiled, admissions, clientByName, items } = buildDemoDeviceSnapshot(s);
-  const d = items.find((x) => x.key === key);
-  let subject: Pick<SeenDevice, "key" | "mac" | "addresses">;
-  if (d) {
-    subject = d;
-  } else {
-    const keyMac = normalizeMacKey(key);
-    const named = !keyMac && parseIpExact(key) === null ? clientByName.get(key) : undefined;
-    const firstMac = named?.macs?.[0] ? normalizeMac(named.macs[0]) : null;
-    subject = { key, mac: keyMac ?? firstMac, addresses: parseIpExact(key) ? [key] : [] };
+  const { compiled, admissions, clientByName } = buildDemoDeviceSnapshot(s);
+  const spanS = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+  const rawFrom = q.get("from");
+  const rawTo = q.get("to");
+  const toMs = rawTo ? Date.parse(rawTo) : now;
+  const fromMs = rawFrom ? Date.parse(rawFrom) : toMs - spanS * 1000;
+  const edgeFilter = q.get("edge");
+
+  // Compute historical observed rows and newest logged IP from `s.logs`, matching core
+  // `logs::protection::observed`, independent of live `configured` changes.
+  const groups = new Map<string, { profile: string | null; selected: string | null; edge: string; listener: string; queries: number; last_seen: string }>();
+  let lastIp: string | null = null;
+  let newestIpTuple: { ts: string; edge: string; boot: string; seq: number } | null = null;
+  for (const r of s.logs) {
+    const matchesKey = r.device === key || (!r.device && r.source_addr === key);
+    if (!matchesKey) continue;
+    const t = Date.parse(r.ts);
+    if (t < fromMs || (rawTo ? t >= toMs : t > toMs)) continue;
+    if (edgeFilter && edgeFilter !== "all" && r.edge !== edgeFilter) continue;
+    if (r.source_addr) {
+      const boot = r.boot ?? "";
+      const seq = r.seq ?? 0;
+      if (
+        newestIpTuple === null ||
+        r.ts > newestIpTuple.ts ||
+        (r.ts === newestIpTuple.ts &&
+          (r.edge > newestIpTuple.edge ||
+            (r.edge === newestIpTuple.edge && (boot > newestIpTuple.boot || (boot === newestIpTuple.boot && seq > newestIpTuple.seq)))))
+      ) {
+        newestIpTuple = { ts: r.ts, edge: r.edge, boot, seq };
+        lastIp = r.source_addr;
+      }
+    }
+    const profile = r.profile ?? null;
+    const selected = (r as LogRecord & { selected?: string | null }).selected ?? null;
+    const edge = r.edge ?? "";
+    const listener = r.listener ?? "";
+    const gk = `${profile ?? "\0"}\t${selected ?? "\0"}\t${edge}\t${listener}`;
+    const g = groups.get(gk);
+    if (g) {
+      g.queries += 1;
+      if (r.ts > g.last_seen) g.last_seen = r.ts;
+    } else {
+      groups.set(gk, { profile, selected, edge, listener, queries: 1, last_seen: r.ts });
+    }
   }
-  const configured = d ? d.configured : configuredForCompiled(subject, compiled, admissions, s.defaultProfile);
-  const namingClient = namingForCompiled(subject, compiled)?.entry.name ?? null;
-  const to = new Date().toISOString();
-  const from = new Date(Date.now() - 86_400_000).toISOString();
+  const observed = [...groups.values()].sort((a, b) => (a.last_seen < b.last_seen ? 1 : a.last_seen > b.last_seen ? -1 : b.queries - a.queries));
+
+  // Mirror core `logs::protection::identity`: top-level `client` matches by client name or MAC
+  // ownership only (never by source range for an address-only key like `10.0.20.5`).
+  const entry = clientByName.get(key);
+  const keyMac = normalizeMacKey(key);
+  const mac = keyMac ?? (entry?.macs?.[0] ? normalizeMac(entry.macs[0]) : null);
+  const addresses = parseIpExact(key) !== null ? [key] : lastIp ? [lastIp] : [];
+  const macClientIdx = mac !== null ? compiled.macOwner.get(mac) : undefined;
+  const client = entry?.name ?? (macClientIdx !== undefined ? (compiled.clients[macClientIdx]?.name ?? null) : null);
+  const configured = configuredForCompiled({ key, mac, addresses }, compiled, admissions, s.defaultProfile);
+
+  const from = new Date(fromMs).toISOString();
+  const to = new Date(toMs).toISOString();
   return {
     device: key,
-    client: namingClient ?? configured.client ?? null,
+    client,
     configured,
-    observed:
-      d && d.queries > 0
-        ? [{ profile: configured.profile ?? null, selected: configured.reason === "none" ? null : configured.reason, edge: d.edge ?? "", listener: "plain-53", queries: d.queries, last_seen: d.last_seen ?? to }]
-        : [],
+    observed,
     complete: true,
-    range: { from, to, step_s: 86_400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+    range: { from, to, step_s: spanS, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
   };
 }
 
@@ -476,7 +518,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const { items } = buildDemoDeviceSnapshot(s);
       return ok({ items, total: items.length, complete: true, next_cursor: null });
     }
-    const protection = demoProtectionAnswer(s, path) ?? demoReachAnswer(s, path);
+    const protection = demoProtectionAnswer(s, path, q, now) ?? demoReachAnswer(s, path);
     if (protection !== undefined) return ok(protection);
     if (path === "/feeds") return ok(page(s.feeds));
     if (seg[0] === "feeds" && seg.length === 2) {
@@ -580,31 +622,21 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     const referencingProfiles = (name: string) =>
       s.profiles.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === name));
     if (method === "PUT") {
+      // Mirrors core `config::store::take_id`: a client's name/id never changes on PUT, whether referenced or not.
       if (def.name && def.name !== seg[1]) {
-        const refs = referencingProfiles(seg[1]);
-        if (refs.length > 0) {
-          return {
-            status: 422,
-            body: {
-              error: {
-                code: "validation",
-                message: "validation failed",
-                issues: refs.map((p) => ({
-                  severity: "error",
-                  entity: "profile",
-                  id: p.id,
-                  field: "admitted_sources",
-                  code: "unknown_client",
-                  message: `no client entry "${seg[1]}"`,
-                })),
-              },
+        return {
+          status: 422,
+          body: {
+            error: {
+              code: "invalid",
+              message: `a client id never changes ("${seg[1]}" can't become "${def.name}"); create a new one instead`,
             },
-          };
-        }
+          },
+        };
       }
-      s.clients[i] = { ...def, position: s.clients[i].position };
+      s.clients[i] = { ...def, name: seg[1], position: s.clients[i].position };
       publishConfig(s, now);
-      return ok({ id: def.name, entity: s.clients[i], warnings: [] });
+      return ok({ id: seg[1], entity: s.clients[i], warnings: [] });
     }
     if (method === "DELETE") {
       const refs = referencingProfiles(seg[1]);

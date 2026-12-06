@@ -834,7 +834,9 @@ describe("clients and the default profile", () => {
         ),
       T,
     );
-    expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent("Because earlier entries own all of its MACs and source ranges, its profile assignment does not take effect for any device.");
+    expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+      "Because earlier entries own all of its MACs and source ranges, its own profile assignment does not take effect directly, and no profile currently references this client in admitted sources.",
+    );
     expect(newForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("Their queries get the profile p1.");
 
     await user.click(within(newForm).getByRole("button", { name: "Remove 192.168.1.0/24" }));
@@ -939,7 +941,7 @@ describe("clients and the default profile", () => {
     await waitFor(
       () =>
         expect(secForm.querySelector("[data-slot=impact]")).toHaveTextContent(
-          "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot match any device unless the list order or earlier entries change.",
+          "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot name devices directly unless the list order or earlier entries change.",
         ),
       T,
     );
@@ -998,6 +1000,236 @@ describe("clients and the default profile", () => {
       T,
     );
     expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("0 seen devices");
+  });
+
+  it("disables client name on edit for all clients, preserves missing-IP range fallback and unread /24 siblings, preserves unavailable settings and per-address default clearing, and corrects shadowed/empty-inventory claims", async () => {
+    const user = userEvent.setup();
+    const mac = "02:aa:bb:cc:dd:01";
+    const h = (key: string, addresses: string[] = [key]) => ({
+      key,
+      mac: null,
+      macs: [],
+      addresses,
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 2,
+      blocked: 0,
+      configured: { profile: "default", reason: "default", client: null },
+    });
+
+    // 1) Edit mode makes Name immutable for ALL clients (including unreferenced ones) matching core `take_id`.
+    core();
+    const vEdit = renderApp("/clients/tablet");
+    const editForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    const nameInput = within(editForm).getByLabelText("Name");
+    expect(nameInput).toBeDisabled();
+    expect(nameInput).toHaveValue("tablet");
+    expect(editForm).toHaveTextContent("A client's name cannot be changed after it is created; create a new entry instead.");
+    vEdit.unmount();
+
+    // 2) Named device with no activity/IP: clearing its MAC-assigned profile preserves possible 10/8 range fallback,
+    //    and `Why` distinguishes core's missing-address `none` from an unassigned/no-default refusal.
+    const laptop = { name: "laptop", position: 0, macs: [mac], source_ips: [], profile: "p1", tags: [] };
+    const office = { name: "office", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "p2", tags: [] };
+    const P2 = { ...DEFAULT, id: "p2", name: "Office" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [laptop, office], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, P2], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/devices/laptop/protection",
+        body: {
+          device: "laptop",
+          client: "laptop",
+          configured: { profile: null, reason: "none", client: null },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const vUnseen = renderApp("/devices/laptop");
+    expect(await screen.findByText(/No profile is confirmed by the current configuration without a seen source address/, undefined, T)).toBeInTheDocument();
+    await user.click(await screen.findByLabelText("Profile assigned by the client entry laptop", undefined, T));
+    await user.click(await screen.findByRole("option", { name: /None: use the default profile/ }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "This device goes from profile p1 to an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply).",
+        ),
+      T,
+    );
+    vUnseen.unmount();
+
+    // 3) Unread more-specific /24 may fall through to edited /8: ChangeProfile reports sibling 10.1.2.5 instead of zero.
+    const customVip = { ...DEFAULT, id: "custom-vip", name: "CustomVIP", admitted_sources: [{ network: "custom" }] };
+    const narrow = { name: "narrow", position: 0, macs: [], source_ips: ["10.1.2.0/24"], profile: "custom-vip", tags: [] };
+    const broad = { name: "broad", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: "p1", tags: [] };
+    const dev24 = h("10.1.2.5");
+    const dev8 = { ...h("10.2.0.5"), configured: { profile: "p1", reason: "client_range", client: "broad" } };
+    core([
+      { method: "GET", path: "/devices", body: { items: [dev24, dev8], next_cursor: null, total: 2, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [narrow, broad], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1, P2, customVip], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+      {
+        method: "GET",
+        path: "/devices/10.2.0.5/protection",
+        body: {
+          device: "10.2.0.5",
+          client: null,
+          configured: { profile: "p1", reason: "client_range", client: "broad" },
+          observed: [],
+          complete: true,
+          range: { from: "2026-11-24T00:00:00Z", to: "2026-11-25T00:00:00Z", step_s: 86400, retained_from: null, clipped: false, complete: true, incomplete_reason: null },
+        },
+      },
+    ]);
+    const vFallthrough = renderApp("/devices/10.2.0.5");
+    await user.click(await screen.findByLabelText("Profile assigned by the client entry broad", undefined, T));
+    await user.click(await screen.findByRole("option", { name: "Office (p2)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "The entry broad may also affect 1 other seen device (admission is not fully known yet): 10.1.2.5.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("names no other seen device");
+    vFallthrough.unmount();
+
+    // 4a) Unavailable settings on DefaultProfile shows an error instead of collapsing to explicit null ("None (refuse)").
+    core([{ method: "GET", path: "/settings", status: 500, body: { error: { code: "internal", message: "settings down" } } }]);
+    const vSettingsErr = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    const defaultPanel = screen.getByRole("heading", { name: "Default profile" }).closest("section") as HTMLElement;
+    expect(within(defaultPanel).queryByRole("combobox", { name: "Default profile" })).toBeNull();
+    expect(within(defaultPanel).getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    vSettingsErr.unmount();
+
+    // 4b) Clearing default expresses per-address outcomes when IPv6 loses default while IPv4 keeps its client profile.
+    const lan4 = { name: "lan4", position: 0, macs: [], source_ips: ["192.168.1.0/24"], profile: "p1", tags: [] };
+    const dual = { ...h("dual-box", ["fd00::1", "192.168.1.20"]), dhcp_name: "dual-box" };
+    core([
+      { method: "GET", path: "/devices", body: { items: [dual], next_cursor: null, total: 1, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [lan4], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, P1], next_cursor: null } },
+    ]);
+    const vDualDef = renderApp("/devices?tab=clients");
+    await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(screen.getByRole("combobox", { name: "Default profile" }));
+    await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
+    await waitFor(
+      () =>
+        expect(document.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Per-address effect: dual-box: 192.168.1.20 keeps profile p1 (from lan4); fd00::1 loses the default profile (default): queries will be refused.",
+        ),
+      T,
+    );
+    expect(document.querySelector("[data-slot=impact]")).not.toHaveTextContent("1 seen device that no client entry gives one: their queries will be refused");
+    vDualDef.unmount();
+
+    // 5a) Wholly shadowed names-only entry referenced by a profile still influences admission through client references.
+    const vipRef = { ...DEFAULT, id: "vip", name: "VIP", admitted_sources: [{ client: "shadowed-group" }] };
+    const earlier = { name: "earlier", position: 0, macs: [], source_ips: ["10.0.0.0/8"], profile: "default", tags: [] };
+    const shadowedGroup = { name: "shadowed-group", position: 1, macs: [], source_ips: ["10.0.0.0/8"], profile: null, tags: [] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [earlier, shadowedGroup], next_cursor: null } },
+      { method: "GET", path: "/clients/shadowed-group", body: shadowedGroup },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, vipRef], next_cursor: null } },
+    ]);
+    const vShadowRef = renderApp("/clients/shadowed-group");
+    const shadowForm = await screen.findByRole("form", { name: "Edit client" }, T);
+    await waitFor(
+      () =>
+        expect(shadowForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "Because earlier entries own all of its MACs and source ranges, it cannot name devices directly, but its MACs and source ranges still affect profile admission because VIP references this client in admitted sources.",
+        ),
+      T,
+    );
+    expect(shadowForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("cannot name devices or affect their profile");
+    vShadowRef.unmount();
+
+    // 5b) Empty-inventory names-only /16 under profiled /8 with no default profile explains fallthrough instead of unconditional refusal.
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      { method: "GET", path: "/clients", pure: true, body: { items: [broad], next_cursor: null } },
+      { method: "GET", path: "/settings", body: { ...fx["/settings"], settings: { ...(fx["/settings"]!.settings as Rec), default_profile: null } } },
+    ]);
+    const vEmptyFall = renderApp("/new/client");
+    const newForm = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(newForm).getByLabelText("Source ranges"), "10.1.0.0/16{Enter}");
+    await waitFor(
+      () =>
+        expect(newForm.querySelector("[data-slot=impact]")).toHaveTextContent(
+          "It assigns no profile; matching queries fall through to another matching source range (such as broad) or, if none applies, are refused because no default profile is set.",
+        ),
+      T,
+    );
+    expect(newForm.querySelector("[data-slot=impact]")).not.toHaveTextContent("no default profile is set, so their queries are refused");
+    vEmptyFall.unmount();
+  });
+
+  it("qualifies add-as-client and profile-device empty states when the retained device inventory is partial or unavailable", async () => {
+    const partialDev = {
+      key: "192.168.1.10",
+      mac: null,
+      macs: [],
+      addresses: ["192.168.1.10"],
+      name: null,
+      ptr: null,
+      dhcp_name: null,
+      client: null,
+      edge: EDGE,
+      last_seen: "2026-11-25T01:18:20Z",
+      queries: 1,
+      blocked: 0,
+      configured: { profile: "default", reason: "default", client: null },
+    };
+
+    // 1) Partial inventory on add-as-client (`/new/client?device=missing`) qualifies absence rather than claiming not retained.
+    core([{ method: "GET", path: "/devices", body: { items: [partialDev], next_cursor: null, total: 5000, complete: false } }]);
+    const vAddPartial = renderApp("/new/client?device=10.9.9.9");
+    expect(
+      await screen.findByText(
+        /The device 10\.9\.9\.9 was not in the first 1 seen devices loaded from core \(more exist in the retained query log\), so the form starts empty\./,
+        undefined,
+        T,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is not in the retained query log any more/)).toBeNull();
+    vAddPartial.unmount();
+
+    // 2) Unavailable inventory on add-as-client (`/new/client?device=10.9.9.9`) explains that seen devices could not be read.
+    core([{ method: "GET", path: "/devices", status: 500, body: { error: { code: "internal", message: "boom" } } }]);
+    const vAddErr = renderApp("/new/client?device=10.9.9.9");
+    expect(
+      await screen.findByText(/The seen devices could not be read from core, so details for 10\.9\.9\.9 could not be prefilled and the form starts empty\./, undefined, T),
+    ).toBeInTheDocument();
+    vAddErr.unmount();
+
+    // 3) Partial inventory on profile-devices empty state qualifies that only the first N loaded devices were checked.
+    core([{ method: "GET", path: "/devices", body: { items: [partialDev], next_cursor: null, total: 5000, complete: false } }]);
+    const vProfPartial = renderApp("/profiles/p1/devices");
+    expect(
+      await screen.findByText(/None of the first 1 seen devices loaded from core gets it \(more exist in the retained query log\)\./, undefined, T),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("No device seen in the retained query log gets it.")).toBeNull();
+    vProfPartial.unmount();
+
+    // 4) Unavailable inventory on profile-devices explains that seen devices could not be read.
+    core([{ method: "GET", path: "/devices", status: 500, body: { error: { code: "internal", message: "boom" } } }]);
+    const vProfErr = renderApp("/profiles/p1/devices");
+    expect(
+      await screen.findByText("Seen devices could not be read from core, so which devices get this profile is not known.", undefined, T),
+    ).toBeInTheDocument();
+    vProfErr.unmount();
   });
 
   it("reorders the list, which decides which entry wins", async () => {

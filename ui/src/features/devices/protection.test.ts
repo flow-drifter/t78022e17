@@ -670,4 +670,88 @@ describe("client draft impact preview (edge selection rules)", () => {
     expect(unchangedEval.changes).toEqual([]);
     expect(unchangedEval.otherNamedCount).toBe(1);
   });
+
+  it("matches core wildcard-without-address configured semantics, preserves missing-IP range fallback, includes unread /24 fallthrough siblings, preserves unavailable default settings, and detects empty-inventory range fallthrough", () => {
+    const mac = "02:aa:bb:cc:dd:01";
+    const localNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "onlymac", name: "OnlyMAC", entries: [mac], system: false },
+      { id: "lan4", name: "LAN v4", entries: ["192.168.1.0/24"], system: false },
+      { id: "custom", name: "Custom", entries: ["10.99.0.0/16"], system: false },
+    ];
+    const localProfs: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "p1", admitted_sources: [{ network: "everyone" }] },
+      { id: "p2", admitted_sources: [{ network: "everyone" }] },
+      { id: "mac-vip", admitted_sources: [{ network: "onlymac" }] },
+      { id: "everyone-plus-mac", admitted_sources: [{ network: "everyone" }, { network: "onlymac" }] },
+      { id: "custom-vip", admitted_sources: [{ network: "custom" }] },
+    ];
+    const ctx = { profiles: localProfs, networks: localNets };
+
+    // 1) Known configuration (`configuredSelection`) matches core: wildcard prefixes (`everyone` / `0.0.0.0/0` + `::/0`)
+    //    do not admit when `ip === null`, while direct MAC admission still applies (even alongside `everyone`).
+    const laptop = client("laptop", { macs: [mac], profile: "p1", position: 0 });
+    const unseenLaptop = device("laptop", { mac, addresses: [] });
+    expect(configuredSelection(unseenLaptop, [laptop], "default", ctx)).toEqual({
+      profile: null,
+      reason: "none",
+      client: null,
+    });
+    const laptopDirect = client("laptop", { macs: [mac], profile: "everyone-plus-mac", position: 0 });
+    expect(configuredSelection(unseenLaptop, [laptopDirect], "default", ctx)).toEqual({
+      profile: "everyone-plus-mac",
+      reason: "client_mac",
+      client: "laptop",
+    });
+
+    // 2) Prediction mode: clearing a MAC-assigned profile on an unseen named device preserves possible 10/8 range fallback.
+    const officeRange = client("office", { source_ips: ["10.0.0.0/8"], profile: "p2", position: 1 });
+    const clearWithRange = evaluateEntryChangeWithSubject(laptop, { ...laptop, profile: null }, [laptop, officeRange], [], "default", ctx, unseenLaptop);
+    expect(clearWithRange.subject?.[0]?.before).toMatchObject({ source: "client", profileId: "p1" });
+    expect(clearWithRange.subject?.[0]?.after).toMatchObject({ source: "unknown", unknownCause: "address" });
+    const clearWithoutRange = evaluateEntryChangeWithSubject(laptop, { ...laptop, profile: null }, [laptop], [], "default", ctx, unseenLaptop);
+    expect(clearWithoutRange.subject?.[0]?.after).toMatchObject({ source: "default", profileId: "default" });
+
+    // 3) Unread more-specific /24 may fall through to edited /8: include sibling change instead of reporting zero,
+    //    unless an intermediate /16 definitely intercepts fallthrough.
+    const narrow = client("narrow", { source_ips: ["10.1.2.0/24"], profile: "custom-vip", position: 0 });
+    const broad = client("broad", { source_ips: ["10.0.0.0/8"], profile: "p1", position: 1 });
+    const mid = client("mid", { source_ips: ["10.1.0.0/16"], profile: "default", position: 1 });
+    const devIn24 = device("10.1.2.5", { addresses: ["10.1.2.5"] });
+    const devIn8Only = device("10.2.0.5", { addresses: ["10.2.0.5"] });
+    const unreadCtx = { profiles: localProfs }; // networks unread!
+    const editBroad = evaluateEntryChangeWithSubject(broad, { ...broad, profile: "p2" }, [narrow, broad], [devIn24, devIn8Only], "default", unreadCtx, devIn8Only);
+    expect(editBroad.changes.map((c) => c.device.key)).toEqual(["10.1.2.5", "10.2.0.5"]);
+    const deleteBroad = evaluateEntryChange(broad, null, [narrow, broad], [devIn24, devIn8Only], "default", unreadCtx);
+    expect(deleteBroad.map((c) => c.device.key)).toEqual(["10.1.2.5", "10.2.0.5"]);
+    const blockedByMid = evaluateEntryChangeWithSubject(broad, { ...broad, profile: "p2" }, [narrow, mid, broad], [devIn24, devIn8Only], "default", unreadCtx, devIn8Only);
+    expect(blockedByMid.changes.map((c) => c.device.key)).toEqual(["10.2.0.5"]);
+
+    // 4) evaluateDefaultChange preserves unavailable currentDefault (`undefined`) as unknown(settings)
+    //    and reports per-address retained + changed slots for dual-stack devices.
+    const lan4 = client("lan4", { source_ips: ["192.168.1.0/24"], profile: "p1", position: 0 });
+    const dual = device("dual-box", { addresses: ["fd00::1", "192.168.1.20"] });
+    const unavailableDef = evaluateDefaultChange(undefined, null, [lan4], [dual], ctx);
+    expect(unavailableDef.changed).toHaveLength(0);
+    expect(unavailableDef.unknown).toHaveLength(1);
+    expect(unavailableDef.unknown[0]?.addresses[0]?.before).toMatchObject({ source: "unknown", unknownCause: "settings" });
+    expect(unavailableDef.unknown[0]?.retained.map((r) => r.address)).toEqual(["192.168.1.20"]);
+
+    const clearDefaultDual = evaluateDefaultChange("default", null, [lan4], [dual], ctx);
+    expect(clearDefaultDual.changed).toHaveLength(1);
+    expect(clearDefaultDual.changed[0]?.addresses.map((a) => ({ addr: a.address, after: a.after.source }))).toEqual([
+      { addr: "fd00::1", after: "none" },
+    ]);
+    expect(clearDefaultDual.changed[0]?.retained.map((r) => ({ addr: r.address, profile: r.before.profileId }))).toEqual([
+      { addr: "192.168.1.20", profile: "p1" },
+    ]);
+
+    // 5) Empty-inventory names-only /16 under profiled /8 detects possible range fallthrough even when default is null.
+    const sub16 = client("sub16", { source_ips: ["10.1.0.0/16"], profile: null });
+    const emptyDraft = evaluateClientDraft(sub16, undefined, [broad], [], null, ctx);
+    expect(emptyDraft.possibleRangeFallthrough).toEqual({ clients: ["broad"], hasUnknown: false });
+    const disjointDraft = evaluateClientDraft(client("other", { source_ips: ["172.16.0.0/16"], profile: null }), undefined, [broad], [], null, ctx);
+    expect(disjointDraft.possibleRangeFallthrough).toEqual({ clients: [], hasUnknown: false });
+  });
 });

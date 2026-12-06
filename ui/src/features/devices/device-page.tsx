@@ -18,6 +18,7 @@ import { useEntities, useModifyEntity, useSettings } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { ClientDef, ProfileDef, SeenDevice } from "@/api/types";
 import { formatNumber, formatRelative, formatSeconds } from "@/lib/format";
+import { parseIpExact } from "@/lib/net";
 import { LOOKUP_TIMING, PROFILE_REASON, QUERY_LOG, label } from "@/lib/terms";
 import type { components } from "@/api/schema";
 import { endFollow } from "@/features/rollout/follow";
@@ -100,7 +101,7 @@ function ClientLink({ name }: { name: string }) {
 const MATCHED_BY = { mac: "which lists its MAC address", source_range: "whose source range contains its address" } as const;
 
 /** Which profile, and why (DESIGN §4), by the configuration as it is now. */
-function Why({ p }: { p: Protection }) {
+function Why({ p, defaultProfile, noAddress }: { p: Protection; defaultProfile: string | null | undefined; noAddress: boolean }) {
   if (p.source === "client" && p.entry && p.profileId)
     return (
       <p className="text-body">
@@ -120,6 +121,20 @@ function Why({ p }: { p: Protection }) {
         )}
       </p>
     );
+  if (noAddress && (p.entry?.profile || defaultProfile)) {
+    return (
+      <p className="text-body text-muted-foreground">
+        No profile is confirmed by the current configuration without a seen source address. Once this device sends queries from an IP address, the edge matches its client entry, source ranges, or the default profile.
+      </p>
+    );
+  }
+  if (p.entry?.profile || defaultProfile) {
+    return (
+      <p className="text-body text-critical-foreground">
+        No profile applies by the current configuration (no assigned or default profile admits this device). Its queries are refused.
+      </p>
+    );
+  }
   return (
     <p className="text-body text-critical-foreground">
       No profile applies: {p.entry ? "its client entry assigns none" : "no client entry names this device"} and no default profile is set. Its queries are refused.
@@ -238,6 +253,8 @@ function ChangeProfile({
   const otherNamedCount = evaluation?.otherNamedCount ?? 0;
   const allOthersNamedByEntry = otherChanges.every((c) => c.addresses.every((a) => a.before.naming?.entry.name === entry.name));
   const anyOtherUnknown = otherChanges.some((c) => c.addresses.some((a) => a.before.source === "unknown" || a.after.source === "unknown"));
+  const allOthersUnknown =
+    otherChanges.length > 0 && otherChanges.every((c) => c.addresses.every((a) => a.before.source === "unknown" || a.after.source === "unknown"));
   const ownSlots = evaluation?.subject ?? [];
 
   const describeDeviceOutcome = (o: SelectionOutcome, isBefore: boolean): string => {
@@ -249,7 +266,7 @@ function ChangeProfile({
       if (o.unknownCause === "address") {
         return o.unknownProfile
           ? `an unknown outcome (whether ${o.unknownProfile} admits this device depends on its source address, which is not known yet)`
-          : "an unknown fallback profile (the device's source address is not known yet)";
+          : "an unknown fallback profile (the device's source address is not known yet, so a matching source range may apply)";
       }
       return o.unknownProfile
         ? `an unknown outcome (whether ${o.unknownProfile} admits this device is not known yet)`
@@ -339,9 +356,13 @@ function ChangeProfile({
                   : partial
                     ? `The entry ${entry.name} names no other device among the first ${devices.length} seen devices loaded (more exist in the retained log).`
                     : `The entry ${entry.name} names no other seen device.`
-                : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"}, ${anyOtherUnknown ? "whose admission is not fully known yet" : "which change with it"}: ${otherLabels
-                    .slice(0, 5)
-                    .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`,
+                : allOthersUnknown
+                  ? `The entry ${entry.name} may also ${allOthersNamedByEntry ? "name" : "affect"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"} (admission is not fully known yet): ${otherLabels
+                      .slice(0, 5)
+                      .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`
+                  : `The entry ${entry.name} also ${allOthersNamedByEntry ? "names" : "affects"} ${partial ? "at least " : ""}${otherChanges.length} other seen ${otherChanges.length === 1 ? "device" : "devices"}${anyOtherUnknown ? " (admission for some is not fully known yet)" : ", which change with it"}: ${otherLabels
+                      .slice(0, 5)
+                      .join(", ")}${otherLabels.length > 5 ? ` and ${otherLabels.length - 5} more` : ""}.`,
               partial && `Only the first ${devices.length} seen devices were loaded from core, so more devices in the retained log may also change.`,
               "Edges use the new profile once they apply the change; an offline edge keeps the old one until it reconnects. Answers already cached on devices are not recalled.",
             ]}
@@ -400,6 +421,8 @@ export function DevicePage() {
   }, [compiledClients, prot.data, device]);
   const p = ready && prot.data ? protectionOf(prot.data.configured, seen?.client ?? null, clients.data, profiles.data, namingEntry) : null;
   const partial = isDeviceListPartial(devices.data);
+  const noAddress = device.addresses.length === 0 && parseIpExact(device.key) === null;
+  const defaultProfile = settings.data !== undefined ? (settings.data.settings.default_profile ?? null) : undefined;
   const name = deviceLabel(device);
   return (
     <div className="space-y-4">
@@ -440,7 +463,7 @@ export function DevicePage() {
         ) : (
           <div className="space-y-4">
             <div className="space-y-2">
-              <Why p={p} />
+              <Why p={p} defaultProfile={defaultProfile} noAddress={noAddress} />
               {prot.data && <Observed answer={prot.data} p={p} />}
               {p.profile ? <ProfileSummary profile={p.profile} device={device.key} /> : p.profileId ? <p className="text-small text-critical-foreground">The profile {p.profileId} does not exist.</p> : null}
               <Explain>A listener endpoint that names a profile (a DNS-over-HTTPS path or a DNS-over-TLS name) takes precedence for queries sent to it; what its queries got says where that happened.</Explain>

@@ -241,6 +241,8 @@ function describeDeleteSummary(
         else if (a.after.source === "default") hasDefault = true;
         else if (a.after.source === "none") hasRefused = true;
         else hasUnknown = true;
+      } else if (a.before.source === "unknown" || a.after.source === "unknown") {
+        hasUnknown = true;
       } else {
         hasNamingOnly = true;
       }
@@ -288,14 +290,11 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     });
   }, [clientBody, saved, clients.data, deviceItems, def, profiles.data, networks.data]);
 
-  const referencingProfiles = React.useMemo(
-    () =>
-      saved?.name && profiles.data
-        ? profiles.data.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === saved.name))
-        : [],
-    [saved, profiles.data],
-  );
-  const renameBlocked = Boolean(saved?.name && draftName && draftName !== saved.name && referencingProfiles.length > 0);
+  const referencedByProfiles = React.useMemo(() => {
+    const targetName = saved?.name ?? draftName;
+    if (!targetName || !profiles.data) return [];
+    return profiles.data.filter((p) => (p.admitted_sources ?? []).some((r) => "client" in r && r.client === targetName));
+  }, [saved, draftName, profiles.data]);
 
   if (!devices.data || !clients.data || !impact) {
     return <ImpactNote title="Who this entry reaches" lines={[]} unknown="Which seen devices this entry names is not known yet." />;
@@ -378,6 +377,9 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       if (impact.savedProfileStatus.kind === "unknown") return ` Before this change: ${saved.profile} (admission not known yet).`;
       return ` Before this change: ${saved.profile}.`;
     }
+    if (impact.savedPossibleRangeFallthrough.clients.length > 0) {
+      return ` Before this change: fell through to another matching source range (such as ${formatList(impact.savedPossibleRangeFallthrough.clients, 3)}) or ${def ? `the default (${def})` : "no profile"}.`;
+    }
     if (impact.defaultProfileStatus.kind === "unknown") return "";
     if (impact.defaultProfileStatus.kind === "denies_all" || impact.defaultProfileStatus.kind === "missing") {
       return " Before this change: no profile (fell through).";
@@ -396,7 +398,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       : impact.validMatchers === 0
         ? "None of its MAC addresses or source ranges is complete and valid yet, so it names no device."
         : impact.permanentlyShadowed
-          ? "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot match any device unless the list order or earlier entries change."
+          ? "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot name devices directly unless the list order or earlier entries change."
           : impact.named.length > 0
             ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
             : partial
@@ -536,9 +538,24 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
 
   const profileLine = (() => {
     if (impact.permanentlyShadowed) {
+      if (referencedByProfiles.length > 0) {
+        const refNames = formatList(
+          referencedByProfiles.map((p) => p.name || p.id || ""),
+          4,
+        );
+        const refVerb = referencedByProfiles.length === 1 ? "references" : "reference";
+        return draft.profile
+          ? `Because earlier entries own all of its MACs and source ranges, its own profile assignment does not take effect directly; its MACs and source ranges still affect profile admission because ${refNames} ${refVerb} this client in admitted sources.`
+          : `Because earlier entries own all of its MACs and source ranges, it cannot name devices directly, but its MACs and source ranges still affect profile admission because ${refNames} ${refVerb} this client in admitted sources.`;
+      }
+      if (profiles.data === undefined) {
+        return draft.profile
+          ? "Because earlier entries own all of its MACs and source ranges, its own profile assignment does not take effect directly; whether any profile references this client in admitted sources is not known yet."
+          : "Because earlier entries own all of its MACs and source ranges, it cannot name devices directly; whether any profile references this client in admitted sources is not known yet.";
+      }
       return draft.profile
-        ? "Because earlier entries own all of its MACs and source ranges, its profile assignment does not take effect for any device."
-        : "Because earlier entries own all of its MACs and source ranges, this entry cannot name devices or affect their profile.";
+        ? "Because earlier entries own all of its MACs and source ranges, its own profile assignment does not take effect directly, and no profile currently references this client in admitted sources."
+        : "Because earlier entries own all of its MACs and source ranges, it cannot name devices directly, and no profile currently references this client in admitted sources (it can still affect profile admission if a profile references it later).";
     }
     if (draft.profile) {
       if (namedSlots.length === 0) {
@@ -577,6 +594,27 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
       return `Effective protection for named devices: ${summarizeLabeledOutcomes(namedSlots)}.${beforeLabel}`;
     }
     if (namedSlots.length === 0) {
+      const rangeFallthrough = impact.possibleRangeFallthrough;
+      if (rangeFallthrough.clients.length > 0) {
+        const fallthroughNames = formatList(rangeFallthrough.clients, 4);
+        const unknownSuffix = rangeFallthrough.hasUnknown ? " (whose admission is not known yet)" : "";
+        if (impact.defaultProfileStatus.kind === "unknown") {
+          return `It assigns no profile; matching queries may fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix}, and default fallback protection is not known yet (${unknownCauseText(impact.defaultProfileStatus.cause)}).${beforeLabel}`;
+        }
+        if (impact.defaultProfileStatus.kind === "denies_all") {
+          return `It assigns no profile; matching queries fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or, if none applies, are refused because the default profile (${def}) admits no sources.${beforeLabel}`;
+        }
+        if (impact.defaultProfileStatus.kind === "missing") {
+          return `It assigns no profile; matching queries fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or, if none applies, are refused because the default profile (${def}) does not exist.${beforeLabel}`;
+        }
+        if (impact.defaultProfileStatus.kind === "conditional") {
+          return `It assigns no profile; matching queries fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or the default profile (${def}) when its admitted sources allow them (otherwise refused).${beforeLabel}`;
+        }
+        if (def === null) {
+          return `It assigns no profile; matching queries fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or, if none applies, are refused because no default profile is set.${beforeLabel}`;
+        }
+        return `It assigns no profile; matching queries fall through to another matching source range (such as ${fallthroughNames})${unknownSuffix} or the default profile (${def}).${beforeLabel}`;
+      }
       if (impact.defaultProfileStatus.kind === "unknown") {
         return `It assigns no profile; fallback protection is not known yet (${unknownCauseText(impact.defaultProfileStatus.cause)}).${beforeLabel}`;
       }
@@ -616,15 +654,10 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     draft.macs.map((m) => normalizeMac(m)).find((m): m is string => m !== null) ??
     draft.source_ips.find((ip) => !ip.includes("/") && parseIp(ip) !== null);
 
-  const renameBlockedLine =
-    renameBlocked &&
-    `Core refuses to rename ${saved?.name} while ${referencingProfiles.length === 1 ? "a profile names" : "profiles name"} it in admitted sources: ${referencingProfiles.map((p) => p.name || p.id || "").join(", ")}. Update those profiles first.`;
-
   return (
     <ImpactNote
       title="Who this entry reaches"
       lines={[
-        renameBlockedLine,
         namingLine,
         profileOnlyLine,
         unknownProfileOnlyLine,
@@ -634,7 +667,7 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
         unknownLine,
         profileLine,
         partial && `Only the first ${loadedCount} seen devices were loaded from core (more exist in the retained query log), so counts are at least and other seen devices may also match or change.`,
-        !renameBlocked && "Edges use it once they apply the change; an offline edge follows when it reconnects.",
+        "Edges use it once they apply the change; an offline edge follows when it reconnects.",
       ]}
       action={
         draftName ? (
@@ -676,7 +709,7 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
     source: saved,
     validate,
     save: async (v, { overwrite, base }) => {
-      const body: ClientDef = { ...(saved ?? {}), ...v, name: v.name.trim(), macs: v.macs.map((m) => normalizeMac(m) ?? m) };
+      const body: ClientDef = { ...(saved ?? {}), ...v, name: saved?.name ?? v.name.trim(), macs: v.macs.map((m) => normalizeMac(m) ?? m) };
       const key = clientFollowKey(body.name ?? "");
       // What each edge is served now, to tell the configuration this save produces from it.
       followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
@@ -770,8 +803,26 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
           )
         }
       >
-        <Field label="Name" required help="How this entry appears in the query list and on devices. Rules can match it with $client." {...form.field("name")}>
-          {(control) => <Input {...control} value={v.name} onChange={(e) => form.set("name", e.target.value)} autoComplete="off" className="max-w-md" />}
+        <Field
+          label="Name"
+          required={!saved}
+          help={
+            saved
+              ? "How this entry appears in the query list and on devices. Rules can match it with $client. A client's name cannot be changed after it is created; create a new entry instead."
+              : "How this entry appears in the query list and on devices. Rules can match it with $client."
+          }
+          {...form.field("name")}
+        >
+          {(control) => (
+            <Input
+              {...control}
+              value={saved ? (saved.name ?? "") : v.name}
+              disabled={Boolean(saved)}
+              onChange={(e) => form.set("name", e.target.value)}
+              autoComplete="off"
+              className="max-w-md"
+            />
+          )}
         </Field>
         <Field
           label="MAC addresses"
@@ -872,8 +923,9 @@ export function NewClientPage() {
   const navigate = useNavigate();
   const devices = useSeenDevices();
   const from = search.device ? devices.data?.items.find((d) => d.key === search.device) : undefined;
-  // The form starts from the seen device once it is known; a device that is not found starts empty.
-  const waiting = !!search.device && devices.data === undefined && !devices.error;
+  // Wait only for the first load of seen devices; once a read fails (`errorUpdateCount > 0`),
+  // keep the form mounted so child `useSeenDevices()` calls cannot flip back to loading in a loop.
+  const waiting = !!search.device && devices.data === undefined && !devices.error && devices.errorUpdateCount === 0;
   const profile = search.profile;
   const initial = React.useMemo(() => (from ? { ...newClientOf(from), ...(profile ? { profile } : {}) } : profile ? { profile } : undefined), [from, profile]);
   return (
@@ -889,7 +941,18 @@ export function NewClientPage() {
           {from.mac ? "pinned by its MAC address, which follows the device when its address changes." : "pinned by its source addresses, because the edges did not identify it by a MAC address of its own."}
         </Explain>
       )}
-      {search.device && devices.data && !from && <Explain>The device {escapeControl(search.device)} is not in the retained query log any more, so the form starts empty.</Explain>}
+      {search.device && devices.data && !from && (
+        <Explain>
+          {isDeviceListPartial(devices.data)
+            ? `The device ${escapeControl(search.device)} was not in the first ${devices.data.items.length} seen devices loaded from core (more exist in the retained query log), so the form starts empty.`
+            : `The device ${escapeControl(search.device)} is not in the retained query log any more, so the form starts empty.`}
+        </Explain>
+      )}
+      {search.device && !devices.data && (devices.error || devices.errorUpdateCount > 0) && (
+        <Explain>
+          The seen devices could not be read from core, so details for {escapeControl(search.device)} could not be prefilled and the form starts empty.
+        </Explain>
+      )}
       <Panel>{waiting ? <LoadingState rows={4} /> : <ClientForm initial={initial} onSaved={(name) => void navigate({ to: "/clients/$clientName", params: { clientName: name } })} />}</Panel>
     </div>
   );
@@ -917,8 +980,7 @@ export function ClientPage() {
             <ClientForm
               key={saved.name}
               saved={saved}
-              // A rename moves the page to the entry's new address.
-              onSaved={(name) => name !== clientName && void navigate({ to: "/clients/$clientName", params: { clientName: name }, replace: true })}
+              onSaved={() => undefined}
               onDeleted={() => void navigate({ to: "/devices", search: { tab: "clients" } })}
             />
           )}

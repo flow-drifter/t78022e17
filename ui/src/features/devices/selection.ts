@@ -18,8 +18,23 @@ export interface CompiledClients {
   macOwner: Map<string, number>;
   /** Owned canonical prefixes: each canonical prefix belongs solely to its first owner, even if names-only. */
   ranges: OwnedRange[];
+  /** Owned canonical prefixes grouped by owning client index. */
+  ownedRangesByClient: Map<number, ParsedRange[]>;
   /** Per client name: all its parsed MACs and ranges (for `admitted_sources` `{ client }` refs). */
   membersByName: Map<string, { macs: Set<string>; ranges: ParsedRange[] }>;
+}
+
+/** The network address of a parsed CIDR range as a discriminated `ParsedIp`. */
+export function networkIpOf(r: ParsedRange): ParsedIp {
+  return r.family === 4
+    ? { family: 4, value: typeof r.network === "number" ? r.network : Number(r.network) }
+    : { family: 6, value: typeof r.network === "bigint" ? r.network : BigInt(r.network) };
+}
+
+/** Whether two CIDR ranges share at least one address (same family and one contains the other's network address). */
+export function rangesIntersect(a: ParsedRange, b: ParsedRange): boolean {
+  if (a.family !== b.family) return false;
+  return rangeContains(a, networkIpOf(b)) || rangeContains(b, networkIpOf(a));
 }
 
 /** Builds edge-compatible MAC and canonical-prefix ownership tables in list order. */
@@ -27,6 +42,7 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
   const macOwner = new Map<string, number>();
   const seenPrefixes = new Set<string>();
   const ranges: OwnedRange[] = [];
+  const ownedRangesByClient = new Map<number, ParsedRange[]>();
   const membersByName = new Map<string, { macs: Set<string>; ranges: ParsedRange[] }>();
 
   for (let i = 0; i < clients.length; i++) {
@@ -51,13 +67,16 @@ export function compileClients(clients: readonly ClientDef[]): CompiledClients {
         if (!seenPrefixes.has(net.key)) {
           seenPrefixes.add(net.key);
           ranges.push({ net, raw: r, index: i });
+          const owned = ownedRangesByClient.get(i);
+          if (owned) owned.push(net);
+          else ownedRangesByClient.set(i, [net]);
         }
         member.ranges.push(net);
       }
     }
   }
 
-  return { clients, macOwner, ranges, membersByName };
+  return { clients, macOwner, ranges, ownedRangesByClient, membersByName };
 }
 
 export interface RangeMatch {
@@ -142,6 +161,8 @@ export interface SelectionContext {
 
 const EVERYONE = "everyone";
 const DEFAULT_SOURCES: SourceRef[] = [{ network: EVERYONE }];
+const ALL_V4 = parseRange("0.0.0.0/0");
+const ALL_V6 = parseRange("::/0");
 
 interface CompiledProfileAdmission {
   kind: "all" | "none" | "rules";
@@ -169,6 +190,11 @@ export class CompiledAdmissions {
     this.treatMissingAddressAsDenied = ctx?.treatMissingAddressAsDenied === true;
   }
 
+  /** Whether missing source IP is evaluated as denied (core `configured` semantics) rather than future-query prediction. */
+  isMissingAddressDenied(): boolean {
+    return this.treatMissingAddressAsDenied;
+  }
+
   /** Whether `profileId` is known to exist and admit no sources at all (e.g. `admitted_sources: []`). */
   deniesAll(profileId: string | null | undefined): boolean {
     if (!profileId || !this.profilesById) return false;
@@ -189,21 +215,55 @@ export class CompiledAdmissions {
       return this.assumeWithoutProfiles ? { status: "admitted" } : { status: "unknown", cause: "profiles" };
     }
     const rule = this.getRule(profileId);
-    if (rule === null) return { status: "denied" };
-    if (rule.kind === "none") return { status: "denied" };
-    if (rule.kind === "all") return { status: "admitted" };
+    if (rule === null || rule.kind === "none") return { status: "denied" };
     if (mac !== null && rule.macs.has(mac)) return { status: "admitted" };
     if (ip !== null) {
+      if (rule.kind === "all") return { status: "admitted" };
       for (const r of rule.ranges) {
         if (rangeContains(r, ip)) return { status: "admitted" };
       }
-    } else if (rule.admitsAllV4 && rule.admitsAllV6) {
-      return { status: "admitted" };
-    } else if (!this.treatMissingAddressAsDenied && rule.ranges.length > 0) {
-      return { status: "unknown", cause: "address" };
+      if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
+      return { status: "denied" };
     }
+    // Missing source address (`ip === null`):
+    // - In core's `configured` mode (`treatMissingAddressAsDenied`), `ip_ok` is false even for
+    //   wildcard prefixes (`0.0.0.0/0`, `::/0`, `everyone`), so only direct MAC rules admit.
+    // - In prediction mode, a real future query carries an IPv4 or IPv6 address, so `kind === "all"`
+    //   admits any future address while subnet-restricted rules depend on that unknown address.
+    if (this.treatMissingAddressAsDenied) {
+      if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
+      return { status: "denied" };
+    }
+    if (rule.kind === "all") return { status: "admitted" };
+    if (rule.ranges.length > 0) return { status: "unknown", cause: "address" };
     if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
     return { status: "denied" };
+  }
+
+  /**
+   * Whether `profileId` could admit `(mac, some ip)` for at least one address in `ownedRanges`
+   * (matching core `logs::protection::missing_address_can_change_profile::may_admit`).
+   */
+  mayAdmitInRanges(
+    profileId: string | null | undefined,
+    mac: string | null,
+    ownedRanges: readonly ParsedRange[],
+  ): { status: "possible" | "no" } | { status: "unknown"; cause: "profiles" | "networks" } {
+    if (!profileId || ownedRanges.length === 0) return { status: "no" };
+    if (!this.profilesById) {
+      return this.assumeWithoutProfiles ? { status: "possible" } : { status: "unknown", cause: "profiles" };
+    }
+    const rule = this.getRule(profileId);
+    if (rule === null || rule.kind === "none") return { status: "no" };
+    if (rule.kind === "all") return { status: "possible" };
+    if (mac !== null && rule.macs.has(mac)) return { status: "possible" };
+    for (const r of rule.ranges) {
+      for (const o of ownedRanges) {
+        if (rangesIntersect(o, r)) return { status: "possible" };
+      }
+    }
+    if (rule.hasUnknownNetworks) return { status: "unknown", cause: "networks" };
+    return { status: "no" };
   }
 
   /**
@@ -223,11 +283,13 @@ export class CompiledAdmissions {
     }
     const rule = this.getRule(profileId);
     if (rule === null || rule.kind === "none") return { status: "denied" };
-    if (rule.kind === "all") return { status: "admitted" };
     if (ip !== null) {
+      if (rule.kind === "all") return { status: "admitted" };
       for (const r of rule.ranges) {
         if (rangeContains(r, ip)) return { status: "admitted" };
       }
+    } else if (!this.treatMissingAddressAsDenied && rule.kind === "all") {
+      return { status: "admitted" };
     }
     if (macs.length > 0) {
       const hits = macs.filter((m) => rule.macs.has(m)).length;
@@ -262,12 +324,6 @@ export class CompiledAdmissions {
       this.cache.set(profileId, none);
       return none;
     }
-    // Built-in `everyone` (`0.0.0.0/0`, `::/0`) admits every source.
-    if (refs.some((r) => "network" in r && r.network === EVERYONE)) {
-      const all: CompiledProfileAdmission = { kind: "all", ranges: [], macs: new Set(), admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks: false };
-      this.cache.set(profileId, all);
-      return all;
-    }
 
     const ranges: ParsedRange[] = [];
     const seenRangeKeys = new Set<string>();
@@ -288,6 +344,13 @@ export class CompiledAdmissions {
           for (const m of member.macs) macs.add(m);
           for (const r of member.ranges) addRange(r);
         }
+        continue;
+      }
+      // Built-in `everyone` expands to `0.0.0.0/0` and `::/0`; keep iterating so any explicit MACs
+      // in companion refs are still collected for core's missing-address check.
+      if (ref.network === EVERYONE) {
+        if (ALL_V4) addRange(ALL_V4);
+        if (ALL_V6) addRange(ALL_V6);
         continue;
       }
       if (!this.networksById) {
@@ -311,7 +374,7 @@ export class CompiledAdmissions {
     const admitsAllV6 = ranges.some((r) => r.prefixLen === 0 && r.family === 6);
     const compiledRule: CompiledProfileAdmission =
       admitsAllV4 && admitsAllV6
-        ? { kind: "all", ranges, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks: false }
+        ? { kind: "all", ranges, macs, admitsAllV4: true, admitsAllV6: true, hasUnknownNetworks }
         : !hasUnknownNetworks && ranges.length === 0 && macs.size === 0
           ? { kind: "none", ranges, macs, admitsAllV4: false, admitsAllV6: false, hasUnknownNetworks: false }
           : { kind: "rules", ranges, macs, admitsAllV4, admitsAllV6, hasUnknownNetworks };
@@ -342,6 +405,8 @@ export interface SelectionOutcome {
  * Evaluates edge/core naming and profile selection for a single `(mac, ip)` pair.
  * `defaultProfile === undefined` means settings are unread (unknown fallback, never false refusal);
  * `defaultProfile === null` means settings are loaded with no default profile (refuse).
+ * When `opts.skipUnknownExceptIndex` is set, earlier unknown client entries (other than that index)
+ * are treated as denied so callers can test whether an edited entry is reachable on fallthrough.
  */
 export function evaluateAt(
   compiled: CompiledClients,
@@ -349,10 +414,12 @@ export function evaluateAt(
   mac: string | null,
   ip: ParsedIp | null,
   defaultProfile: string | null | undefined,
+  opts?: { skipUnknownExceptIndex?: number },
 ): SelectionOutcome {
   const macIdx = mac !== null ? compiled.macOwner.get(mac) : undefined;
   const macClient = macIdx !== undefined ? compiled.clients[macIdx] : undefined;
   const rangeMatches = ip !== null ? rangeMatchesForIp(compiled, ip) : [];
+  const skipOtherUnknown = opts?.skipUnknownExceptIndex;
 
   let naming: SelectionOutcome["naming"] = null;
   if (macIdx !== undefined && macClient) {
@@ -375,7 +442,7 @@ export function evaluateAt(
         profileClient: { index: macIdx, entry: macClient, matchedBy: "mac" },
       };
     }
-    if (res.status === "unknown") {
+    if (res.status === "unknown" && (skipOtherUnknown === undefined || macIdx === skipOtherUnknown)) {
       return {
         naming,
         profileId: null,
@@ -400,7 +467,7 @@ export function evaluateAt(
         profileClient: { index, entry: c, matchedBy: "source_range" },
       };
     }
-    if (res.status === "unknown") {
+    if (res.status === "unknown" && (skipOtherUnknown === undefined || index === skipOtherUnknown)) {
       return {
         naming,
         profileId: null,
@@ -413,27 +480,26 @@ export function evaluateAt(
     }
   }
 
+  let defaultOutcome: SelectionOutcome;
   if (defaultProfile === undefined) {
-    return {
+    defaultOutcome = {
       naming,
       profileId: null,
       source: "unknown",
       profileClient: null,
       unknownCause: "settings",
     };
-  }
-  if (defaultProfile !== null) {
+  } else if (defaultProfile !== null) {
     const res = admissions.check(defaultProfile, mac, ip);
     if (res.status === "admitted") {
-      return {
+      defaultOutcome = {
         naming,
         profileId: defaultProfile,
         source: "default",
         profileClient: null,
       };
-    }
-    if (res.status === "unknown") {
-      return {
+    } else if (res.status === "unknown") {
+      defaultOutcome = {
         naming,
         profileId: null,
         source: "unknown",
@@ -441,15 +507,60 @@ export function evaluateAt(
         unknownCause: res.cause,
         unknownProfile: defaultProfile,
       };
+    } else {
+      defaultOutcome = {
+        naming,
+        profileId: null,
+        source: "none",
+        profileClient: null,
+      };
+    }
+  } else {
+    defaultOutcome = {
+      naming,
+      profileId: null,
+      source: "none",
+      profileClient: null,
+    };
+  }
+
+  // In prediction mode with no observed IP address, a device that did not stop at its MAC entry can
+  // still match an owned source-range client once it sends queries from an IP in that range
+  // (mirroring core `logs::protection::missing_address_can_change_profile`).
+  if (ip === null && !admissions.isMissingAddressDenied() && defaultOutcome.source !== "unknown") {
+    let firstRangeUnknown: { cause: "profiles" | "networks"; profile: string; index: number } | null = null;
+    for (const [idx, ownedRanges] of compiled.ownedRangesByClient) {
+      const c = compiled.clients[idx];
+      if (!c?.profile) continue;
+      if (defaultOutcome.source === "default" && defaultOutcome.profileId === c.profile) continue;
+      const res = admissions.mayAdmitInRanges(c.profile, mac, ownedRanges);
+      if (res.status === "possible") {
+        return {
+          naming,
+          profileId: null,
+          source: "unknown",
+          profileClient: null,
+          unknownCause: "address",
+        };
+      }
+      if (res.status === "unknown" && firstRangeUnknown === null && (skipOtherUnknown === undefined || idx === skipOtherUnknown)) {
+        firstRangeUnknown = { cause: res.cause, profile: c.profile, index: idx };
+      }
+    }
+    if (firstRangeUnknown !== null) {
+      return {
+        naming,
+        profileId: null,
+        source: "unknown",
+        profileClient: null,
+        unknownCause: firstRangeUnknown.cause,
+        unknownProfile: firstRangeUnknown.profile,
+        unknownClientIndex: firstRangeUnknown.index,
+      };
     }
   }
 
-  return {
-    naming,
-    profileId: null,
-    source: "none",
-    profileClient: null,
-  };
+  return defaultOutcome;
 }
 
 /**

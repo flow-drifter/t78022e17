@@ -89,13 +89,20 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(devices.find((d) => d.key === "192.168.7.12")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
     // 10.0.20.5 is named by names-only printers with no broader range -> default with client: null (matching core).
     expect(devices.find((d) => d.key === "10.0.20.5")?.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
-    // Device protection endpoint still reports the naming client beside configured.client: null.
-    const prot = request("GET", "/devices/10.0.20.5/protection").body as { client: string | null; configured: { profile?: string | null; reason: string; client?: string | null } };
-    expect(prot.client).toBe("printers");
+    // Device protection endpoint mirrors core's `identity`: an address-only key like `10.0.20.5` has top-level `client: null`,
+    // and historical `observed` comes from `s.logs` (edge `e-office`, listener `doh-lan`, logged profile `default`).
+    const prot = request("GET", "/devices/10.0.20.5/protection").body as {
+      client: string | null;
+      configured: { profile?: string | null; reason: string; client?: string | null };
+      observed: { profile: string | null; edge: string; listener: string; queries: number }[];
+    };
+    expect(prot.client).toBeNull();
     expect(prot.configured).toEqual({ profile: state.defaultProfile, reason: "default", client: null });
+    expect(prot.observed.length).toBeGreaterThan(0);
+    expect(prot.observed[0]).toMatchObject({ profile: "default", edge: "e-office", listener: "doh-lan" });
   });
 
-  it("compiles demo clients once per /devices read, updates named-device MAC identity after edit, honors first-owner ties, and refuses deleting referenced clients", () => {
+  it("compiles demo clients once per /devices read, updates named-device MAC identity after edit, keeps historical observed independent of configured edits, honors first-owner ties, matches core missing-address configured, and refuses invalid renames and referenced deletes", () => {
     // 1) Compiles client ranges once per GET /devices response (not once per device).
     const s1 = seed({ ...wave5, ...core });
     let rangeReads = 0;
@@ -116,7 +123,8 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(s1.devices.length).toBeGreaterThan(1);
     expect(rangeReads).toBe(1);
 
-    // 2) Editing emma-tablet's only MAC derives its updated MAC identity and configured assignment (matching core).
+    // 2) Editing emma-tablet's only MAC and profile updates live configured selection while keeping historical observed
+    //    records from `s.logs` (profile `kids`, edge `e-home`, listener `doh-lan`) unchanged.
     const s2 = seed({ ...wave5, ...core });
     const newMac = "02:aa:bb:cc:dd:01";
     const tablet = s2.clients.find((c) => c.name === "emma-tablet")!;
@@ -127,6 +135,28 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(emma?.macs).toEqual([newMac]);
     expect(emma?.configured).toEqual({ profile: "kids", reason: "client_mac", client: "emma-tablet" });
 
+    expect(handle(s2, "PUT", "/clients/emma-tablet", new URLSearchParams(), { ...tablet, macs: [newMac], profile: "default" }).status).toBe(200);
+    const emmaProt = handle(s2, "GET", "/devices/emma-tablet/protection", new URLSearchParams(), undefined).body as {
+      client: string | null;
+      configured: { profile?: string | null; reason: string; client?: string | null };
+      observed: { profile: string | null; edge: string; listener: string; queries: number }[];
+    };
+    expect(emmaProt.client).toBe("emma-tablet");
+    expect(emmaProt.configured).toEqual({ profile: "default", reason: "client_mac", client: "emma-tablet" });
+    expect(emmaProt.observed.length).toBeGreaterThan(0);
+    expect(emmaProt.observed[0]).toMatchObject({ profile: "kids", edge: "e-home", listener: "doh-lan" });
+
+    // Unseen named client with wildcard (`everyone`) profile and no logs/IP matches core's configured: none.
+    expect(handle(s2, "POST", "/clients", new URLSearchParams(), { name: "unseen-box", macs: ["02:11:22:33:44:99"], source_ips: [], profile: "kids", tags: [] }).status).toBe(200);
+    const unseenProt = handle(s2, "GET", "/devices/unseen-box/protection", new URLSearchParams(), undefined).body as {
+      client: string | null;
+      configured: { profile?: string | null; reason: string; client?: string | null };
+      observed: unknown[];
+    };
+    expect(unseenProt.client).toBe("unseen-box");
+    expect(unseenProt.configured).toEqual({ profile: null, reason: "none", client: null });
+    expect(unseenProt.observed).toEqual([]);
+
     // 3) First-owner MAC tie: adding an earlier client with the same MAC wins over emma-tablet.
     s2.clients.unshift({ name: "earlier-owner", macs: [newMac], source_ips: [], profile: "default", tags: [], position: 0 });
     const devsTied = (handle(s2, "GET", "/devices", new URLSearchParams(), undefined).body as { items: { key: string; client?: string | null; configured: { profile?: string | null; reason: string; client?: string | null } }[] }).items;
@@ -134,14 +164,20 @@ describe("the demo's refusals and seeds (CodeRabbit)", () => {
     expect(emmaTied?.client).toBe("earlier-owner");
     expect(emmaTied?.configured).toEqual({ profile: "default", reason: "client_mac", client: "earlier-owner" });
 
-    // 4) Deleting or renaming a client referenced in a profile's admitted_sources fails with 422 unknown_client.
+    // 4) PUT renaming ANY client (unreferenced OR referenced) is rejected with 422 invalid (`take_id`),
+    //    while deleting a referenced client is rejected with 422 validation `unknown_client`.
+    const printers = s2.clients.find((c) => c.name === "office-printers")!;
+    const unrefRename = handle(s2, "PUT", "/clients/office-printers", new URLSearchParams(), { ...printers, name: "renamed-printers" });
+    expect(unrefRename.status).toBe(422);
+    expect(unrefRename.body).toMatchObject({ error: { code: "invalid" } });
+
     s2.profiles.push({ ...s2.profiles[0]!, id: "vip", name: "VIP", admitted_sources: [{ client: "emma-tablet" }] });
     const delRefused = handle(s2, "DELETE", "/clients/emma-tablet", new URLSearchParams(), undefined);
     expect(delRefused.status).toBe(422);
     expect(delRefused.body).toMatchObject({ error: { issues: [{ code: "unknown_client", id: "vip" }] } });
-    const renameRefused = handle(s2, "PUT", "/clients/emma-tablet", new URLSearchParams(), { ...tablet, name: "renamed-tablet", macs: [newMac] });
-    expect(renameRefused.status).toBe(422);
-    expect(renameRefused.body).toMatchObject({ error: { issues: [{ code: "unknown_client", id: "vip" }] } });
+    const refRename = handle(s2, "PUT", "/clients/emma-tablet", new URLSearchParams(), { ...tablet, name: "renamed-tablet", macs: [newMac] });
+    expect(refRename.status).toBe(422);
+    expect(refRename.body).toMatchObject({ error: { code: "invalid" } });
   });
 
   it("renames the seeded trust store with its own certificates", () => {
