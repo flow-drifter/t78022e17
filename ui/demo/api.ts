@@ -9,7 +9,7 @@ import { withNetworks } from "./networks";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
-import { withSettingsVersion, withSystem } from "./system";
+import { demoRetentionH, withSettingsVersion, withSystem } from "./system";
 import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
@@ -181,8 +181,9 @@ function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>)
   return { ...template, edge: id, name: e.def.name, online: e.online, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), config: c.id, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
-function edgeView(e: DemoState["edges"][number]) {
-  return { ...e.def, status: { conditions: [], edge: e.def.id, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), online: e.online } };
+function edgeView(e: DemoState["edges"][number], s: DemoState) {
+  // The log retention is core's, as the renderer sends it from the settings (#71).
+  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: iso(e.online ? Date.now() - 15_000 : e.lastSeen), online: e.online } };
 }
 
 function detailOf(s: DemoState, r: LogRecord) {
@@ -355,11 +356,11 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const v = s.fixtures["/settings"] as { settings: Record<string, unknown> };
       return ok({ ...v, settings: { ...v.settings, default_profile: s.defaultProfile } });
     }
-    if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e))));
+    if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e, s))));
     if (path === "/edges/pending") return ok(page([]));
     if (seg[0] === "edges" && seg.length === 2) {
       const e = s.edges.find((x) => x.def.id === seg[1]);
-      return e ? ok(edgeView(e)) : notFound("edge");
+      return e ? ok(edgeView(e, s)) : notFound("edge");
     }
     if (seg[0] === "edges" && seg[2] === "status") {
       const st = edgeStatus(s, seg[1], s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
@@ -369,12 +370,16 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);
       const intent = intents(s, "profiles").get(seg[1]);
-      return p ? ok(intent ? profileIntentView(intent) : profileView(p as Record<string, unknown>)) : notFound("profile");
+      // What it runs with is what a read of it answers (its `system` included).
+      return p ? ok(intent ? { ...profileIntentView({ ...intent, system: p.system }), effective: p } : profileView(p as Record<string, unknown>)) : notFound("profile");
     }
     if (seg[0] === "edges" && seg[2] === "resolved") {
       const e = s.edges.find((x) => x.def.id === seg[1]);
+      if (!e) return notFound("edge");
       const intent = intents(s, "edges").get(seg[1]);
-      return e ? ok(intent ? edgeIntentView({ ...intent, logging: { ...(intent.logging as object), retention_h: e.def.logging?.retention_h } }) : edgeResolvedView(edgeView(e) as Record<string, unknown>)) : notFound("edge");
+      const runs = edgeView(e, s) as Record<string, unknown>;
+      const { status: _status, listeners: _listeners, ...def } = runs;
+      return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
     }
     if (path === "/profiles") return ok(page(s.profiles));
     if (seg[0] === "profiles" && seg.length === 2) {

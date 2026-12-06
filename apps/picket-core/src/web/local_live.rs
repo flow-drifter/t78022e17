@@ -10,6 +10,7 @@
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::config::live::View;
@@ -27,6 +28,7 @@ async fn profile_resolved(
         .profiles
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such profile"))?;
+    unreadable(&p.stored, "profile")?;
     let mut v = profile_live::view(&profile_live::managed_of(p), &profile_live::stored_of(p));
     // An intent this release can't resolve leaves the last definition running: `effective`
     // shows it.
@@ -42,11 +44,28 @@ async fn edge_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
         .edges
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such edge"))?;
+    unreadable(&e.stored, "edge")?;
     let mut v = edge_live::view(&edge_live::managed_of(e), &edge_live::stored_of(e));
     if edge_live::running_definition(e).is_err() {
         v.effective = serde_json::to_value(e).unwrap_or_default();
     }
     Ok(Json(v))
+}
+
+/// A view needs an intent it can read: without one, what the entity sets here isn't known, so no
+/// form, copy or read-modify-write may start from it (#71). Its definition is still served by
+/// `GET`; a save of a whole intent replaces the unreadable one.
+fn unreadable(stored: &Option<Value>, what: &str) -> ApiResult<()> {
+    if matches!(stored, Some(Value::String(_))) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "intent_unreadable",
+            format!(
+                "this {what}'s stored settings can't be read, so what it sets here isn't known; it runs with its last definition until a save sets them again"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn draft(body: &Value, what: &str) -> ApiResult<()> {
@@ -64,9 +83,16 @@ async fn profile_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
     Ok(Json(profile_live::view(&managed, &stored)))
 }
 
-async fn edge_draft(ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
+async fn edge_draft(State(s): State<SharedState>, ApiJson(body): ApiJson<Value>) -> ApiResult<Json<View>> {
     draft(&body, "edge")?;
-    let (managed, stored) = edge_live::split(&body);
+    let (mut managed, stored) = edge_live::split(&body);
+    // The log retention is core's, as the renderer sends it (`edges::render`).
+    let retention = crate::edges::render::log_retention_h(&s.config.settings());
+    crate::config::layers::put(
+        &mut managed,
+        "logging.retention_h",
+        Some(serde_json::json!(retention)),
+    );
     Ok(Json(edge_live::view(&managed, &stored)))
 }
 
@@ -92,6 +118,7 @@ pub fn routes() -> Routes {
                 "The profile's stored intent, what it inherits from the code defaults, the definition it runs with, each field's source, and the layers (#71)",
                 "profiles",
             )
+            .err("409", "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.")
             .ok::<View>(),
             profile_resolved,
         )
@@ -113,6 +140,7 @@ pub fn routes() -> Routes {
                 "The edge's stored intent, what it inherits from the code defaults and its platform, the settings it runs with, each setting's source, and the layers (#71)",
                 "edges",
             )
+            .err("409", "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with.")
             .ok::<View>(),
             edge_resolved,
         )

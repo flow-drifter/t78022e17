@@ -25,7 +25,8 @@ function settingsCore() {
   let n = 0;
   const put = (patch: Record<string, unknown>) => {
     const settings = { ...view.settings } as Record<string, unknown>;
-    for (const [k, v] of Object.entries(patch)) settings[k] = v !== null && typeof v === "object" && !Array.isArray(v) ? { ...(settings[k] as object), ...v } : v;
+    // A section's fields merge into it; `null` at the cross-check resets each of its fields (#71).
+    for (const [k, v] of Object.entries(patch)) settings[k] = v === null ? structuredClone((VIEW.settings as Record<string, unknown>)[k]) : typeof v === "object" && !Array.isArray(v) ? { ...(settings[k] as object), ...v } : v;
     view = { ...view, settings: settings as View["settings"], version: (++n).toString(16).padStart(16, "0") };
   };
   const routes: Route[] = [

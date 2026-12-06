@@ -135,7 +135,10 @@ function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileForm
 function ProfileBody({ profile, view }: { profile: ProfileDef; view: ResolvedView }) {
   const id = profile.id ?? "";
   const tab = useTab(TAB_IDS);
-  const api = useProfileForm({ saved: profile, view, onSaved: () => undefined, tab });
+  // The form starts from core's view alone: what the profile runs with and what it sets here, read
+  // together, so its values and their provenance never come from two reads (#71).
+  const current = view.effective as ProfileDef;
+  const api = useProfileForm({ saved: current, view, onSaved: () => undefined, tab });
   const tabs = [
     TAB_IDS[0],
     { id: "protection", label: marked("Protection", api.marks.protection) },

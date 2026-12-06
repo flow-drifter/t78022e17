@@ -5,6 +5,7 @@
 // has no instance to back up, and a recovery would replace its data and restart core.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
+import { edgeRetentionH } from "../src/test/local-core";
 import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
@@ -107,6 +108,12 @@ function system(s: DemoState): SystemState {
     states.set(s, st);
   }
   return st;
+}
+
+/** Core's log retention for every edge, from the demo's settings as they are now (edges/render.rs `log_retention_h`). */
+export function demoRetentionH(s: DemoState): number {
+  const retention = system(s).settings.retention as { query_logs?: string } | undefined;
+  return edgeRetentionH(retention?.query_logs);
 }
 
 /**
@@ -322,6 +329,9 @@ export function withSystem(inner: Inner): Inner {
 
     if (method === "PUT" && path === "/settings") {
       const patch = { ...(body as Rec) };
+      // Core refuses null at a section, but the cross-check's, which resets each of its fields (#71).
+      const nulled = Object.entries(patch).filter(([k, v]) => v === null && !WHOLE.has(k) && k !== "crosscheck" && typeof st.fresh[k] === "object" && st.fresh[k] !== null);
+      if (nulled.length > 0) return refuse(422, "invalid", `${nulled.map(([k]) => k).join(", ")}: a section can't be reset whole; reset its settings one by one`);
       // The default profile and the LAN CA's zones are changed on their own pages (demo/api.ts, demo/network.ts).
       if ("default_profile" in patch || "lanca" in patch) return inner(s, method, rawPath, q, body, now);
       const issues = settingsIssues(patch);

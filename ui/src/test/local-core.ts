@@ -7,6 +7,7 @@
 // A test serves profiles and edges whole, as core reads them back. Their intent is taken to be
 // what differs from what they inherit: what a form of this UI saved, which sends the settings set
 // here only.
+import fixtures from "./fixtures/core.json";
 import { difference, view } from "./feed-core";
 import { isPlain } from "./layers";
 
@@ -53,7 +54,33 @@ function profileDefaults(): Rec {
 
 /** Core's view of a profile's intent (a draft's, or a saved profile's). */
 export function profileIntentView(stored: Rec) {
-  return view(stored, PROFILE_MANAGED, PROFILE_LEAVES, profileDefaults(), null, "profile");
+  return view(normalized(stored, PROFILE_LEAVES, profileDefaults()), PROFILE_MANAGED, PROFILE_LEAVES, profileDefaults(), null, "profile");
+}
+
+/** `v` without empty objects, at any depth: an empty object sets nothing (#71). */
+function pruned(v: unknown): unknown {
+  if (!isPlain(v)) return v;
+  const out: Rec = {};
+  for (const [k, x] of Object.entries(v)) {
+    const y = pruned(x);
+    if (!(isPlain(y) && Object.keys(y).length === 0)) out[k] = y;
+  }
+  return out;
+}
+
+/** An intent as core keeps it (#71): no empty object, and each leaf it sets whole, its other fields the defaults'. */
+function normalized(stored: Rec, leaves: readonly string[], defaults: Rec): Rec {
+  const out = pruned(stored) as Rec;
+  for (const leaf of leaves) if (isPlain(out[leaf])) out[leaf] = { ...(defaults[leaf] as Rec), ...(out[leaf]) };
+  return out;
+}
+
+/** Core's log retention for every edge, as the renderer sends it (edges/render.rs `log_retention_h`): the query-log retention in whole hours, rounded up, at least 1. */
+export function edgeRetentionH(queryLogs: string = (fixtures["/settings"] as { settings: { retention: { query_logs: string } } }).settings.retention.query_logs): number {
+  const m = /^(\d+)([smhd])$/.exec(queryLogs);
+  if (!m) return 72;
+  const secs = Number(m[1]) * { s: 1, m: 60, h: 3600, d: 86_400 }[m[2] as "s" | "m" | "h" | "d"];
+  return Math.max(1, Math.ceil(secs / 3600));
 }
 
 /** Core's view of a profile a test serves whole: its intent is what differs from the defaults. */
@@ -96,8 +123,10 @@ function edgeOwn(entity: Rec): [Rec, Rec] {
 }
 
 /** Core's view of an edge's intent (a draft's, or a saved edge's). */
-export function edgeIntentView(stored: Rec) {
-  const [own, rest] = edgeOwn(stored);
+export function edgeIntentView(stored: Rec, retentionH: number = edgeRetentionH()) {
+  const [own, rest] = edgeOwn(pruned(stored) as Rec);
+  // The log retention is core's, whatever the intent says.
+  own.logging = { ...((own.logging) ?? {}), retention_h: retentionH };
   const v = view({ ...rest, id: own.id }, ["id"], [], edgeDefaults(), platformLayer(own.platform), "edge");
   const merge = (x: Rec) => {
     const out: Rec = { ...x };

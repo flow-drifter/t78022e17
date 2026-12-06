@@ -14,11 +14,23 @@ import { qk, useEntities, useSaveEntity } from "@/api/queries";
 import { StaleEntity } from "@/api/errors";
 import type { Issue, ProfileDef, ResolvedView } from "@/api/types";
 import { COUPLED_FIELDS, deepEqual } from "@/lib/merge";
-import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
+import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
 import { FIELDS, PROFILE_LAYERS, bodyOf, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+
+/** Both sides changed these paths: the reader is asked before mine replaces theirs (#71). */
+class NeedsConfirmation extends Error {
+  constructor(
+    readonly lines: string[],
+    readonly coupled: boolean,
+    /** Each path with what both sides held there when asked. */
+    readonly signature: [string, string][],
+  ) {
+    super("Saving yours replaces a change made elsewhere.");
+  }
+}
 
 /** What a profile's draft is edited from (#71): the profile and core's view of it, read together. */
 interface Snapshot {
@@ -106,6 +118,25 @@ export function useProfileForm({
   const inherited = React.useMemo(() => inheritedValues(view), [view]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
   const [asking, setAsking] = React.useState<{ lines: string[]; coupled: boolean; answer: (ok: boolean) => void } | null>(null);
+  // The question a "Save mine over it" waits on; leaving the page answers no, so no save waits on
+  // a dialog nobody sees.
+  const pendingAnswer = React.useRef<((ok: boolean) => void) | null>(null);
+  React.useEffect(
+    () => () => {
+      pendingAnswer.current?.(false);
+    },
+    [],
+  );
+  const ask = (lines: string[], coupled: boolean) =>
+    new Promise<boolean>((resolve) => {
+      const answer = (ok: boolean) => {
+        pendingAnswer.current = null;
+        setAsking(null);
+        resolve(ok);
+      };
+      pendingAnswer.current = answer;
+      setAsking({ lines, coupled, answer });
+    });
   const [warnings, setWarnings] = React.useState<Issue[]>([]);
 
   // What the draft is edited from: the profile and core's view of it, read together (#71). A save
@@ -146,6 +177,8 @@ export function useProfileForm({
       const mine = bodyOf(values, from.profile);
       // Core's view is read again in the profile's turn of the write queue, so nothing written in
       // between is missed: its intent and what it runs with, together.
+      // Paths both sides changed that the reader confirmed, each with what both sides held then.
+      const confirmed = new Map<string, string>();
       const compose = async (): Promise<ProfileDef> => {
         const now = await getProfileResolved(id);
         const moved = !sameJson(withoutSystem(now.stored), withoutSystem(from.view?.stored)) || !deepEqual(now.effective, from.view?.effective);
@@ -155,24 +188,33 @@ export function useProfileForm({
         // it now (a value set or reset elsewhere stays so), what it changed is its own. The block
         // list, the trial list and the lookup providers are checked together by core, so they are
         // taken from one side as a whole. Where both sides changed the same setting, it is said in
-        // words first.
+        // words first, and asked again if either side's value there moved since.
         const ancestor = bodyOf(fromValues, from.profile);
         const theirs = valuesOf(now.effective as ProfileDef, overridesOf(now.stored));
-        const merged = mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS) as ProfileDef;
         const overlap = overlapsOf(ancestor, mine, now.stored, PROFILE_LAYERS);
-        if (overlap.length > 0) {
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify([at(now.stored, p) ?? null, at(mine, p) ?? null])]);
+        if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
           const coupled = overlap.filter((p) => (COUPLED_FIELDS.profiles ?? []).flat().includes(p));
           const lines = [
             ...(coupled.length > 0 ? changeLines(theirs, { ...theirs, block: values.block, trial_bundles: values.trial_bundles, lookup_providers: values.lookup_providers }) : []),
             ...overlap.filter((p) => !coupled.includes(p)).map((p) => replacedLine(p, values, theirs)),
           ];
-          const ok = await new Promise<boolean>((answer) => setAsking({ lines, coupled: coupled.length > 0, answer }));
-          setAsking(null);
-          if (!ok) throw new KeptOpen();
+          throw new NeedsConfirmation(lines, coupled.length > 0, signature);
         }
-        return merged;
+        return mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS);
       };
-      await write({ id, body: mine, compose }, "Profile saved");
+      for (;;) {
+        try {
+          await write({ id, body: mine, compose }, "Profile saved");
+          break;
+        } catch (e) {
+          if (!(e instanceof NeedsConfirmation)) throw e;
+          // Nothing is written and the profile's write queue is free while the reader decides;
+          // a yes reads the profile again and saves on what it holds then.
+          if (!(await ask(e.lines, e.coupled))) throw new KeptOpen();
+          for (const [p, sig] of e.signature) confirmed.set(p, sig);
+        }
+      }
       // The page reads the profile again before another save can start from it.
       await qc.invalidateQueries({ queryKey: qk.entity("profiles", id) });
       onSaved(id);

@@ -92,7 +92,13 @@ const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<unknown>>>
   feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
   "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
   // #71: a profile's identity, relationships and the behaviour it sets.
-  profiles: (id) => unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } } })).then((v) => v.stored),
+  // Core refuses a view over an intent it can't read; one without an object is refused here, so a
+  // read-modify-write never drops what is set there.
+  profiles: (id) =>
+    unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } } })).then((v) => {
+      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) throw new Error("Core could not read what this profile sets here, so it was not changed.");
+      return v.stored;
+    }),
 };
 
 /** The result of a read-modify-write: the outcome, or null when the change was already there. */

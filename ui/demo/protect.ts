@@ -190,8 +190,8 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
     if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
     if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
     // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
-    intents(s, "profiles").set(id, { ...(def as Record<string, unknown>) });
-    const created = { ...(profileIntentView({ ...(def as Record<string, unknown>) }).effective as ProfileDef), system: false };
+    intents(s, "profiles").set(id, { ...(def as Record<string, unknown>), system: false });
+    const created = { ...(profileIntentView({ ...(def as Record<string, unknown>), system: false }).effective as ProfileDef), system: false };
     s.profiles.push(created);
     followTrials(p, id, [], created.trial_bundles ?? [], now);
     p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
@@ -203,10 +203,12 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
   const before = s.profiles[i];
   if (method === "PUT") {
     // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
-    intents(s, "profiles").set(before.id ?? seg[1], { ...(def as Record<string, unknown>), id: before.id });
-    const after = { ...(profileIntentView({ ...(def as Record<string, unknown>), id: before.id }).effective as ProfileDef), id: before.id, system: before.system };
+    // Kept only once the save is taken: a refused one changes nothing, its view included.
+    const intent = { ...(def as Record<string, unknown>), id: before.id, system: before.system };
+    const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, system: before.system };
     const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
     if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], seg[1]);
+    intents(s, "profiles").set(before.id ?? seg[1], intent);
     const changes = diffOf(before, after);
     s.profiles[i] = after;
     if (Object.keys(changes).length > 0) {

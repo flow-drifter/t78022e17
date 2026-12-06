@@ -251,6 +251,19 @@ describe("deciding a trial", () => {
     expect(puts(c.calls)[0]!.body).not.toHaveProperty("before_answer_budget_ms");
   });
 
+  it("stops nothing while core cannot read what the profile sets here, so nothing it sets is dropped (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }], [
+      { method: "GET", path: "/profiles/kids/resolved", refuses: true, body: () => reply(409, { error: { code: "intent_unreadable", message: "this profile's stored settings can't be read" } }) },
+    ]);
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Stop trial…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    await user.click(within(dialog).getByRole("button", { name: "Stop trial" }));
+    expect(await screen.findByText(/The trial was not stopped/, undefined, T)).toBeInTheDocument();
+    expect(puts(c.calls)).toHaveLength(0);
+  });
+
   it("saves nothing over a profile changed elsewhere: it reads it again and asks again", async () => {
     const user = userEvent.setup();
     const c = core();

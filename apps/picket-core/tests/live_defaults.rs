@@ -369,3 +369,36 @@ async fn a_release_update_changes_inherited_values_only() {
     assert!(v["preset_problem"].is_string(), "{v}");
     assert_eq!(v["effective"]["config"]["rules"].as_array().unwrap().len(), 4, "the definition core runs: {v}");
 }
+
+/// #71: a profile whose stored intent can't be read gives no view, so no form, copy or trial
+/// action starts from it and drops what it sets; it runs with its last definition, and a save of
+/// a whole intent replaces the unreadable one. An edge draft's view has the installation's log
+/// retention, as the renderer sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_profile_intent_gives_no_view_and_edge_drafts_follow_core_s_retention() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    ok(&c, Method::POST, "/profiles", json!({"id": "kids", "name": "Kids", "query_log": "none"})).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE profiles SET intent_json = '{broken' WHERE id = 'kids'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (st, v) = send(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_unreadable", "{v}");
+    let (_, p) = get(&c, "/profiles/kids").await;
+    assert_eq!(p["query_log"], "none", "it runs with its last definition: {p}");
+    // A save of a whole intent replaces it; the view is back, with what the save sets.
+    ok(&c, Method::PUT, "/profiles/kids", json!({"id": "kids", "name": "Kids", "query_log": "none"})).await;
+    let (st, v) = send(&c, Method::GET, "/profiles/kids/resolved", Value::Null).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["provenance"]["query_log"]["source"], "override");
+
+    ok(&c, Method::PUT, "/settings", json!({"retention": {"query_logs": "2d"}})).await;
+    let v = ok(&c, Method::POST, "/edge-drafts/resolve", json!({"platform": "debian", "logging": {"retention_h": 5}})).await;
+    assert_eq!(v["effective"]["logging"]["retention_h"], 48, "{v}");
+    assert_eq!(v["effective"]["overlay_budget_mib"], 4);
+}

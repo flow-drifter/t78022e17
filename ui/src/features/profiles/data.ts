@@ -11,8 +11,20 @@ import { reachOf, type Reach } from "./model";
 export const profileResolvedKey = (id: string) => [...qk.entity("profiles", id), "resolved"] as const;
 
 /** `GET profiles/{id}/resolved`: its intent, what it inherits, what it runs with, and where each field comes from. */
-export function getProfileResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
-  return unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } }, signal }));
+export async function getProfileResolved(id: string, signal?: AbortSignal): Promise<ResolvedView> {
+  return usableIntent(await unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id } }, signal })));
+}
+
+/**
+ * A view whose stored intent can be used: what an entity sets here, as an object (`{}` sets
+ * nothing, and is one). Core refuses a view over an intent it can't read (`intent_unreadable`);
+ * one that still came back without an object would let a copy or a save drop what is set here.
+ */
+export function usableIntent(v: ResolvedView): ResolvedView {
+  if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
+    throw new Error("Core could not read what this sets here, so it is not copied or changed from this page. Retry once core can read it.");
+  }
+  return v;
 }
 
 export function useProfileResolved(id: string | undefined) {

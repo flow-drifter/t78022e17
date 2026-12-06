@@ -402,6 +402,74 @@ describe("a profile's intent changed elsewhere (#71)", () => {
     expect(puts(c.calls)[0]!.body).not.toHaveProperty("query_log");
   });
 
+  it("takes its values and where they come from from one read of core's view, not from an older read of the profile", async () => {
+    const user = userEvent.setup();
+    // Core's view holds the query log set here to none; the profile's own read is older.
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }], [{ method: "GET", path: "/profiles/kids", body: { ...KIDS, query_log: "all" } }]);
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Kids two", query_log: "none" });
+  });
+
+  it("asks again, on what core has then, when a change lands elsewhere while the question is open", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    // While the question is open, nothing holds the profile: another editor sets a value equal
+    // to its default, and resets... nothing: the answer reads the profile again.
+    c.elsewhereIntent("kids", (i) => ({ ...i, response_checks: "skip_after_allow" }));
+    await user.click(within(dialog).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ query_log: "none", response_checks: "skip_after_allow" });
+  });
+
+  it("asks again when the other side's value at a confirmed setting moved meanwhile", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const first = await screen.findByRole("alertdialog", undefined, T);
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(within(first).getByRole("button", { name: "Save mine over it" }));
+    const again = await screen.findByRole("alertdialog", undefined, T);
+    expect(again).toHaveTextContent("Query log: yours, No queries, replaces All queries, set elsewhere.");
+    expect(puts(c.calls)).toHaveLength(0);
+    await user.click(within(again).getByRole("button", { name: "Go back" }));
+    expect(await screen.findByText(/Nothing was saved\. Your changes are still in the form/, undefined, T)).toBeInTheDocument();
+    expect(puts(c.calls)).toHaveLength(0);
+  });
+
+  it("leaves nothing waiting when the page goes while the question is open", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    const first = renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    await screen.findByRole("alertdialog", undefined, T);
+    // The page goes with the question unanswered; the profile's next write is not held up by it.
+    first.unmount();
+    renderApp("/profiles/kids/trials/block-new");
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    await user.click(within(await screen.findByRole("alertdialog", undefined, T)).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ block: ["block-common", "block-new"], query_log: "blocked_and_problems" });
+  });
+
   it("says before saving where both sides set the same setting differently", async () => {
     const user = userEvent.setup();
     const c = core();

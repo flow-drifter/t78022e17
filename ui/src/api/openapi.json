@@ -23598,6 +23598,16 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with."
+          },
           "default": {
             "content": {
               "application/json": {
@@ -29688,6 +29698,16 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`intent_unreadable`: the stored settings can't be read, so no view is given; `GET` still serves the definition it runs with."
           },
           "default": {
             "content": {

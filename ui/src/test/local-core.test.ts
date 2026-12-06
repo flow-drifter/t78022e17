@@ -2,7 +2,7 @@
 // the defaults core's document states.
 import { describe, expect, it } from "vitest";
 import { schemaDefault } from "@/lib/provenance";
-import { edgeIntentView, edgeView, profileIntentView, profileView } from "./local-core";
+import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 
 const without = (v: unknown, keys: string[]) => Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([k]) => !keys.includes(k)));
 
@@ -29,5 +29,19 @@ describe("core's profiles and edges for the tests (#71)", () => {
     expect(e.provenance.overlay_budget_mib?.source).toBe("preset");
     expect((e.stored as Record<string, unknown>).firewall).toEqual({ interfaces: [{ name: "br0" }] });
     expect((e.inherited as Record<string, unknown>).overlay_budget_mib).toBe(16);
+  });
+
+  it("keep an intent as core keeps it: a partial leaf whole, no empty object, and core's log retention (#71)", () => {
+    const p = profileIntentView({ id: "p", ttl: { max: 60 }, block_response: { type: "nxdomain" }, firewall: {}, query_log: "all" });
+    expect(p.stored).toEqual({ id: "p", ttl: { min: 0, max: 60 }, block_response: { type: "nxdomain", ttl: 10 }, query_log: "all" });
+    expect(p.provenance.query_log?.source).toBe("override");
+    expect(p.provenance["firewall.grace_s"]?.source).toBe("default");
+    expect(edgeRetentionH("2d")).toBe(48);
+    expect(edgeRetentionH("90m")).toBe(2);
+    expect(edgeRetentionH("10s")).toBe(1);
+    const e = edgeIntentView({ id: "e", platform: "unifi", cache: { size_mib: 8 }, logging: { retention_h: 5 } }, 48);
+    expect((e.effective.logging as Record<string, unknown>).retention_h).toBe(48);
+    expect(e.provenance["cache.size_mib"]?.source).toBe("override");
+    expect(e.effective.cache).toMatchObject({ size_mib: 8, stale_ttl_s: 30 });
   });
 });

@@ -459,7 +459,12 @@ inherits; a full object sets every field, which is how an older client behaves. 
 effective definition, as before. `GET profiles/{id}/resolved`, `POST profile-drafts/resolve`, `GET
 edges/{id}/resolved` and `POST edge-drafts/resolve` return the view lookup providers have
 (`stored`, `inherited`, `effective`, `provenance`, `chain`). An edge's chain names its platform as
-the preset.
+the preset, and an edge draft's view has the installation's log retention. A profile or an edge
+whose stored intent can't be read has no view (`409 intent_unreadable`): what it sets here isn't
+known, so no form, copy, trial action or read-modify-write starts from it and drops what it sets;
+`GET` still serves the definition it runs with, and a save of a whole intent replaces the
+unreadable one. An intent of `{}` sets nothing and is valid. An edge's `overlay_budget_mib: null`
+set here (the platform's budget, as the definition reads it) is kept through later saves.
 
 **UI:** the profile form and the edge's settings read `/resolved` and mark each setting
 "Default", "From preset …" or "Set here" by core's provenance, with the inherited value beside an
@@ -469,9 +474,13 @@ the default stays one. This replaces `provenanceOf`'s and `edgeProvenance`'s com
 reads the entity's resolved view again in its own turn of the page's write queue and compares its
 stored intent and effective definition with the ones the draft started from: a change made
 elsewhere, one that only sets a value equal to its default included, is asked about rather than
-written over. "Save mine over it" merges path by path from the intents: what the draft didn't
-touch is taken as it is now (a reset made elsewhere stays reset), what it changed is its own, and
-where both changed the same path differently the page names it before saving. Enforcing or
+written over. A form's values and their provenance come from that one view, never from an older
+read of the entity beside it. "Save mine over it" merges path by path from the intents: what the
+draft didn't touch is taken as it is now (a reset made elsewhere stays reset), what it changed is
+its own, and where both changed the same path differently the page names it before saving. While
+the reader decides, nothing holds the entity's write queue; a yes reads the entity again and merges
+on what it holds then, so a change landing meanwhile is kept, and asks again if either side's value
+at a confirmed path moved. Leaving the page answers no. Enforcing or
 stopping a trial reads the profile's intent in the same turn and changes only its bundle lists.
 The edge form takes its platform's budget from core's view (`inherited`), and asks core for a
 draft's when its platform changes.

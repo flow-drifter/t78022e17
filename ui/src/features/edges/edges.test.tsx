@@ -1126,8 +1126,37 @@ describe("an edge's settings", () => {
     await user.click(within(form).getByRole("button", { name: /^Memory/ }));
     const budget = within(form).getByLabelText(/^Memory for recent changes/);
     expect(budget).toHaveAttribute("placeholder", "24");
+    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB, the default");
     await user.type(budget, "8");
     expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB");
+  });
+
+  it("take their values from one read of core's view, not from an older read of the edges (#71)", async () => {
+    const user = userEvent.setup();
+    // Core's view: the cache set here to 32 MiB; the edges' list read is older (8 MiB).
+    const newer = { ...EDGE, cache: { ...(EDGE.cache as object), size_mib: 32 } };
+    const { calls } = networkCore({ edges: [newer], statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: "/edges", body: page([EDGE]) }, { method: "GET", path: `/edges/${EDGE_ID}`, body: EDGE }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", cache: { size_mib: 32 } });
+  });
+
+  it("keep an overlay budget set here to the platform's (null) through a rename (#71)", async () => {
+    const user = userEvent.setup();
+    const view = edgeView(EDGE);
+    const served = { ...view, stored: { ...view.stored, overlay_budget_mib: null } };
+    const { calls } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.clear(within(form).getByLabelText(/^Name/));
+    await user.type(within(form).getByLabelText(/^Name/), "Renamed");
+    await user.click(within(form).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(mutations(calls)[0]!.body).toMatchObject({ name: "Renamed", overlay_budget_mib: null });
   });
 
   it("are not written over a change made elsewhere: a save asks first, whether or not the page has read the change", async () => {

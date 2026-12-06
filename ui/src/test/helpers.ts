@@ -58,16 +58,16 @@ export interface LiveKind {
 const isRec = (v: unknown): v is Rec => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /** The leaf paths where two values differ (objects walked, anything else whole). */
-function differing(a: unknown, b: unknown, prefix = ""): string[] {
+export function differing(a: unknown, b: unknown, prefix = ""): string[] {
   if (isRec(a) && isRec(b)) return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differing(a[k], b[k], prefix ? `${prefix}.${k}` : k));
   return JSON.stringify(a) === JSON.stringify(b) ? [] : [prefix];
 }
 
-function atPath(v: unknown, path: string): unknown {
+export function atPath(v: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((cur, k) => (isRec(cur) ? cur[k] : undefined), v);
 }
 
-function putPath(v: Rec, path: string, x: unknown): Rec {
+export function putPath(v: Rec, path: string, x: unknown): Rec {
   const [head, ...rest] = path.split(".");
   if (head === undefined) return v;
   if (rest.length === 0) return { ...v, [head]: x };

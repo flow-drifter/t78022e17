@@ -18,7 +18,8 @@ import { saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities, 
 import { StaleEntity } from "@/api/errors";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { deepEqual } from "@/lib/merge";
-import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
+import { at, mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
+import { usableIntent } from "@/features/profiles/data";
 import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
@@ -236,11 +237,10 @@ function bodyOf(v: EdgeValues): EdgeDef {
     if (!isInherited(f)) continue;
     let value: unknown;
     if (f === "auto_update" || f === "logging.query_waterfall") value = v[f];
-    else if (f === "overlay_budget_mib") value = wholeNumber(v[f], 1, 4096);
+    // Set here but empty: an explicit null, the platform's budget (it round-trips as stored).
+    else if (f === "overlay_budget_mib") value = v[f].trim() === "" ? null : wholeNumber(v[f], 1, 4096);
     else if (f === "logging.ssd_spool_max_mib") value = v[f].trim() === "" ? null : wholeNumber(v[f], 1, 1_048_576);
     else value = wholeNumber(v[f], NUMBERS[f].min, NUMBERS[f].max) ?? 0;
-    // An emptied overlay budget is not set here: the platform's applies.
-    if (f === "overlay_budget_mib" && value === null) continue;
     const [top, sub] = f.split(".") as [string, string | undefined];
     if (sub === undefined) body[top] = value;
     else body[top] = { ...((body[top]) ?? {}), [sub]: value };
@@ -277,6 +277,17 @@ const EDGE_LAYERS = {
 interface Snapshot {
   edge: EdgeView;
   view: ResolvedView;
+}
+
+/** Both sides changed these paths: the reader is asked before mine replaces theirs (#71). */
+class NeedsConfirmation extends Error {
+  constructor(
+    readonly lines: string[],
+    /** Each path with what both sides held there when asked. */
+    readonly signature: [string, string][],
+  ) {
+    super("Saving yours replaces a change made elsewhere.");
+  }
 }
 
 /** The reader chose not to save over a change made elsewhere: nothing was written. */
@@ -374,7 +385,7 @@ export const edgeResolvedKey = (id: string) => [...qk.edges, id, "resolved"] as 
 export function useEdgeResolved(id: string) {
   return useQuery({
     queryKey: edgeResolvedKey(id),
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } }, signal })),
+    queryFn: async ({ signal }) => usableIntent(await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } }, signal }))),
     enabled: id !== "",
   });
 }
@@ -388,11 +399,32 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const statuses = useEdgeStatuses();
   const save = useEdgeMutation(({ compose }: { compose: () => Promise<EdgeDef> }) => saveEdgeComposed(id, compose));
   const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
-  const snapshot = React.useMemo<Snapshot>(() => ({ edge, view }), [edge, view]);
+  // The form starts from core's view alone: the settings the edge runs with and what it sets here,
+  // read together (#71); the list's read adds only its status and listeners.
+  const current = React.useMemo<EdgeView>(() => ({ ...edge, ...(view.effective as EdgeDef) }), [edge, view]);
+  const snapshot = React.useMemo<Snapshot>(() => ({ edge: current, view }), [current, view]);
+  // The question a "Save mine over it" waits on; leaving the page answers no.
+  const pendingAnswer = React.useRef<((ok: boolean) => void) | null>(null);
+  React.useEffect(
+    () => () => {
+      pendingAnswer.current?.(false);
+    },
+    [],
+  );
+  const ask = (lines: string[]) =>
+    new Promise<boolean>((resolve) => {
+      const answer = (ok: boolean) => {
+        pendingAnswer.current = null;
+        setAsking(null);
+        resolve(ok);
+      };
+      pendingAnswer.current = answer;
+      setAsking({ lines, answer });
+    });
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
-  const start = React.useMemo(() => valuesOf(edge, edgeOverridesOf(view.stored)), [edge, view]);
+  const start = React.useMemo(() => valuesOf(current, edgeOverridesOf(view.stored)), [current, view]);
   const raw = useFormState<EdgeValues, Snapshot>({
     initial: start,
     // What the draft was started from: the edge and core's view of it. A save reads core's view
@@ -406,30 +438,38 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       const key = edgeFollowKey(id);
       const from = base;
       const mine = bodyOf(v);
+      // Paths both sides changed that the reader confirmed, each with what both sides held then.
+      const confirmed = new Map<string, string>();
       const compose = async (): Promise<EdgeDef> => {
-        const now = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } } }));
+        const now = usableIntent(await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } } })));
         const moved = !sameJson(now.stored, from.view.stored) || !deepEqual(now.effective, from.view.effective);
         if (!moved) return mine;
         if (!overwrite) throw new StaleEntity(now.effective);
         // "Save mine over it", path by path: what this draft did not change is taken as core has
         // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
-        // said first.
+        // said first, and asked again if either side's value there moved since.
         const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored)));
         const overlap = overlapsOf(ancestor, mine, now.stored, EDGE_LAYERS);
-        if (overlap.length > 0) {
-          const ok = await new Promise<boolean>((answer) => setAsking({ lines: overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), answer }));
-          setAsking(null);
-          if (!ok) throw new KeptOpen();
+        const signature = overlap.map((p): [string, string] => [p, JSON.stringify([at(now.stored, p) ?? null, at(mine, p) ?? null])]);
+        if (signature.some(([p, sig]) => confirmed.get(p) !== sig)) {
+          throw new NeedsConfirmation(overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), signature);
         }
         return mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS);
       };
-      followConfigChange(key, "Edge settings saved", statuses);
-      try {
-        const outcome = await save.mutateAsync({ compose });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
-      } catch (e) {
-        endFollow(key);
-        throw e;
+      for (;;) {
+        followConfigChange(key, "Edge settings saved", statuses);
+        try {
+          const outcome = await save.mutateAsync({ compose });
+          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+          return;
+        } catch (e) {
+          endFollow(key);
+          if (!(e instanceof NeedsConfirmation)) throw e;
+          // Nothing is written and the edge's write queue is free while the reader decides; a yes
+          // reads the edge again and saves on what it holds then.
+          if (!(await ask(e.lines))) throw new KeptOpen();
+          for (const [p, sig] of e.signature) confirmed.set(p, sig);
+        }
       }
     },
   });
@@ -655,7 +695,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
             help="The most memory for what changed in bundles and lookup verdicts since their last full version."
             provenance={edgeProvenance("overlay_budget_mib", v, live.view)}
             onReset={() => live.reset("overlay_budget_mib")}
-            effective={v.overlay_budget_mib.trim() === "" ? `${overlayDefault(v.platform)} MiB, the default on ${label(PLATFORM, v.platform)}.` : undefined}
+            effective={v.overlay_budget_mib.trim() === "" ? `${String(inheritedAt(live.view, "overlay_budget_mib", v.platform))} MiB, the default on ${label(PLATFORM, v.platform)}.` : undefined}
             {...form.field("overlay_budget_mib")}
           >
             {(control) => <UnitInput {...control} value={v.overlay_budget_mib} onChange={(x) => form.set("overlay_budget_mib", x)} unit="MiB" placeholder={String(inheritedAt(live.view, "overlay_budget_mib", v.platform))} />}
