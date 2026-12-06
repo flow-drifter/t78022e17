@@ -1383,11 +1383,18 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
         json!({"id": "wl", "name": "WL", "provider": "manual", "format": "misp-warninglist"}),
     )
     .await;
+    create_feed(
+        &c,
+        json!({"id": "provider-wl", "name": "Provider", "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/warninglist")}, "format": "misp-warninglist", "enabled": false}),
+    )
+    .await;
     c.state
         .db
         .write(|db| {
             db.execute(
-                "INSERT INTO feed_runs (feed_id, status, version) VALUES ('wl', 'accepted', CAST(x'80' AS TEXT))",
+                "INSERT INTO feed_runs (feed_id, status, version) VALUES
+                 ('wl', 'accepted', CAST(x'80' AS TEXT)), ('provider-wl', 'accepted', CAST(x'80' AS TEXT))",
                 [],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -1395,6 +1402,15 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
         .await
         .unwrap();
 
+    for path in ["/feeds/provider-wl/import?mode=replace", "/feeds/wl/import?format=hosts"] {
+        let refused = ui(&c, Method::POST, path)
+            .header("content-type", "text/plain")
+            .body("entry.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+    }
     let append = ui(&c, Method::POST, "/feeds/wl/file/lines")
         .json(&json!({"lines": ["entry.example"]}))
         .send()
@@ -1404,6 +1420,20 @@ async fn manual_misp_file_writes_do_not_need_the_applied_import_type() {
     let file = json!({"name": "Test", "type": "hostname", "list": ["entry.example"], "version": 1, "description": "test", "matching_attributes": ["hostname"]}).to_string();
     assert_eq!(put_file(&c, "wl", &file, None).await.status(), StatusCode::OK);
     assert_eq!(get_json(&c, "/feeds/wl/file").await["content"], file);
+    c.state
+        .db
+        .write(|db| {
+            db.execute("UPDATE manual_files SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'wl'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let refused = ui(&c, Method::POST, "/feeds/wl/file/lines")
+        .json(&json!({"lines": ["another.example"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test(flavor = "multi_thread")]

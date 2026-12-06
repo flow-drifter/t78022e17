@@ -1000,7 +1000,7 @@ fn conflict(feed: &str, field: &str, message: String) -> SaveError {
 /// An import into an existing feed takes no settings of its own: each setting in the query must
 /// be the feed's (replacing and merging need the same format and `format_options`, feeds.md §4;
 /// the feed keeps its other settings), else `422` naming the field.
-fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), SaveError> {
+pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), SaveError> {
     let refuse = |field: &str, feed: String, query: String| {
         conflict(
             &def.id,
@@ -1252,17 +1252,18 @@ pub async fn import(
     let mut source_gen: Option<i64> = None;
     let mut target_type: Option<String> = None;
     let existing: Option<FeedDef> = match &target {
-        Target::Existing { feed, replace, .. } => {
-            let accepted = manual::accept(state, feed, manual::Operation::Import).await?;
+        Target::Existing {
+            feed,
+            replace,
+            settings,
+            ..
+        } => {
+            let operation = manual::Operation::Import {
+                replace: *replace,
+                settings: settings.clone(),
+            };
+            let accepted = manual::accept(state, feed, operation).await?;
             let def = accepted.def;
-            if !def.is_manual() && *replace {
-                return Err(invalid(
-                    "replacing a provider feed's entries is refused: its next download would undo it; merge instead",
-                ));
-            }
-            if let Target::Existing { settings, .. } = &target {
-                existing_query(&def, settings)?;
-            }
             source_gen = accepted.source_gen;
             target_type = accepted.misp_type;
             Some(def)

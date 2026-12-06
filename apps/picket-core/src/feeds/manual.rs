@@ -196,8 +196,33 @@ pub(crate) struct Accepted {
 }
 
 pub(super) enum Operation {
-    FileWrite,
-    Import,
+    Save,
+    Append,
+    Import {
+        replace: bool,
+        settings: super::transfer::QuerySettings,
+    },
+}
+
+impl Operation {
+    fn validate(&self, def: &crate::config::model::FeedDef) -> Result<(), SaveError> {
+        match self {
+            Self::Import { replace: true, .. } if !def.is_manual() => Err(SaveError::Invalid(
+                "replacing a provider feed's entries is refused: its next download would undo it; merge instead".into(),
+            )),
+            Self::Import { settings, .. } => super::transfer::existing_query(def, settings),
+            _ if !def.is_manual() => Err(SaveError::Invalid(format!(
+                "{:?} is a provider feed: its file comes from its provider",
+                def.id
+            ))),
+            Self::Append if def.format == crate::config::model::FeedFormat::MispWarninglist => {
+                Err(SaveError::Invalid(
+                    "a misp-warninglist feed's file is JSON: lines can't be appended; save the file or import instead".into(),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The feed a write is accepted for ([`Accepted`]), read by its id alone. The runtime's
@@ -213,43 +238,31 @@ pub(super) async fn accept(
         return Err(SaveError::NotFound(feed.to_string()));
     }
     let f = feed.to_string();
-    let read = state
+    let (def, source_gen, row, misp_type) = state
         .db
         .read(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let Some(def) = crate::config::store::load_feed(&tx, &f)? else {
-                return Ok(None);
-            };
+            let tx = c.unchecked_transaction().map_err(anyhow::Error::from)?;
+            let def =
+                crate::config::store::load_feed(&tx, &f)?.ok_or_else(|| SaveError::NotFound(f.clone()))?;
+            operation.validate(&def)?;
             let row = if def.is_manual() { file_row(&tx, &f)? } else { None };
-            let misp_type = if matches!(operation, Operation::Import)
+            let misp_type = if matches!(operation, Operation::Import { .. })
                 && def.format == crate::config::model::FeedFormat::MispWarninglist
             {
-                super::transfer::misp_type_in(&tx, &f)?
+                super::transfer::misp_type_in(&tx, &f).map_err(anyhow::Error::from)?
             } else {
                 None
             };
-            let source_gen = super::store::source_gen(&tx, &f)?;
-            Ok::<_, anyhow::Error>(Some((def, source_gen, row, misp_type)))
+            let source_gen = super::store::source_gen(&tx, &f).map_err(anyhow::Error::from)?;
+            Ok::<_, SaveError>((def, source_gen, row, misp_type))
         })
         .await?;
-    let (def, source_gen, row, misp_type) = read.ok_or_else(|| SaveError::NotFound(feed.to_string()))?;
     Ok(Accepted {
         def,
         source_gen,
         file: file_of(&state.data_dir, row)?,
         misp_type,
     })
-}
-
-/// [`accept`] for a write of a manual feed's file: a provider feed's is `422`.
-pub(crate) async fn check_manual(state: &SharedState, feed: &str) -> Result<Accepted, SaveError> {
-    let accepted = accept(state, feed, Operation::FileWrite).await?;
-    if !accepted.def.is_manual() {
-        return Err(SaveError::Invalid(format!(
-            "{feed:?} is a provider feed: its file comes from its provider"
-        )));
-    }
-    Ok(accepted)
 }
 
 /// The feed's file as a write sees it under the save lock, read with the check that the feed is
@@ -574,7 +587,7 @@ pub async fn save(
     encoding: Option<&str>,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
-    let accepted = check_manual(state, feed).await?;
+    let accepted = accept(state, feed, Operation::Save).await?;
     // A stale or missing base_version is refused before the body is read (against the file read
     // with the feed); it is checked again under the feed's lock, once the feed is known to be
     // the same, and the publishing transaction checks the file is still that one.
@@ -627,13 +640,7 @@ pub async fn append(
     encoding: Option<&str>,
     actor: Actor,
 ) -> Result<SaveResult, SaveError> {
-    let accepted = check_manual(state, feed).await?;
-    if accepted.def.format == crate::config::model::FeedFormat::MispWarninglist {
-        // api.md §7: appends take line formats only.
-        return Err(SaveError::Invalid(
-            "a misp-warninglist feed's file is JSON: lines can't be appended; save the file or import instead".into(),
-        ));
-    }
+    let accepted = accept(state, feed, Operation::Append).await?;
     let (max, body_max) = caps(state);
     let gzip = gzip_of(encoding)?;
     let mut upload = admit(state, body_max)?;
