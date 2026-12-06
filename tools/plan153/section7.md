@@ -16,7 +16,7 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
 | 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired, and a scripted boot that fires them is open. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
-| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). In-window p99 and the comparison with `d309166` are closed unmeasured. `BATCH_RESERVE`: #88. |
+| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query timed out or got the wrong response code (answers weren't compared). The comparison with `d309166` is closed unmeasured, as is a real in-window p99 (a window holds too few queries for one). `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
 #29 stays open for item 2's physical writes and fixed partitions, item 6 on real configs and a
@@ -363,8 +363,9 @@ on the figures above. `d309166` never ran, so what it would have cost is unknown
 build's whole cost is small against the budget and the update rate (about 2.5 HaGeZi revisions a
 day): splitting out `d309166`'s share wouldn't change a decision. Those figures have limits of their
 own. They come from shared x86_64 runners, not the gateway; scheduler CPU can read low (item 1,
-*CPU to the millisecond*); and the in-window p99 was never measured, only the whole run's, which
-stayed at 414–460 µs against 403–454 µs. Item 7's counts from deployed edges: Picket won't have any.
+*CPU to the millisecond*); and no update window held enough queries for a real p99: the table's
+window p99 is one of its slowest few queries, not comparable with a control's (item 1, *The
+window's p99*). The whole run's p99 stayed at 414–460 µs against 403–454 µs. Item 7's counts from deployed edges: Picket won't have any.
 
 For #29, the measurements the method above couldn't make:
 
