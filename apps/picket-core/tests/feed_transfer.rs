@@ -1179,6 +1179,242 @@ async fn queued_import_with_unreadable_evidence(misp: bool, edit: &str) -> Core 
     c
 }
 
+/// Files under the feed stores and their staging directory.
+fn store_files(c: &Core) -> usize {
+    fn walk(p: &std::path::Path) -> usize {
+        std::fs::read_dir(p).map_or(0, |d| {
+            d.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() { walk(&p) } else { 1 }
+                })
+                .sum()
+        })
+    }
+    let reg = c.state.entries.registry();
+    walk(&reg.feeds_root()) + walk(&reg.staging())
+}
+
+/// An `aggregate` provider feed `agg` (a MISP warninglist of type `string`, or a plain list)
+/// after its first run, and the body of an import into it.
+async fn import_target(misp: bool) -> (TestServer, Core, Vec<u8>) {
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| {
+        if misp {
+            Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+        } else {
+            Reply::ok("live.example\n")
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    let content = if misp {
+        create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+            "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+        runs_done(&c, "agg", 1).await;
+        br#"{"type":"string","list":["imported.example"]}"#.to_vec()
+    } else {
+        agg_feed(&c).await;
+        b"imported.example\n".to_vec()
+    };
+    (srv, c, content)
+}
+
+/// An import into `agg` accepted and queued (its run waits behind the heavy lane, held), and a
+/// job that runs it here instead.
+async fn queued_import_job(
+    c: &Core,
+    body: Vec<u8>,
+) -> (picket_core::feeds::ingest::IngestJob, std::sync::Arc<tokio::sync::Notify>) {
+    let gate = block_heavy_lane_with(c, false).await;
+    let (st, v) = import(c, "/feeds/agg/import?mode=merge", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (import, source_gen): (i64, Option<i64>) = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT id, source_gen FROM feed_imports WHERE feed_id = 'agg'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let guard = picket_core::feeds::JobGuard::new(c.state.clone(), "agg");
+    let job = picket_core::feeds::ingest::IngestJob::new(
+        c.state.clone(),
+        "agg",
+        picket_core::feeds::ingest::Work::Import { import, source_gen },
+        guard,
+    );
+    (job, gate)
+}
+
+/// The feed's newest import run: status, gate, blob and its settings' `domains_as`.
+async fn import_run(c: &Core) -> (String, Option<String>, Option<String>, Option<String>) {
+    c.state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT status, gate, blob, json_extract(params_json, '$.domains_as') FROM feed_runs
+                 WHERE feed_id = 'agg' AND kind = 'import' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// The `feed_run` event item of the feed's import run (an event may carry other runs too).
+async fn import_event(rx: &mut tokio::sync::broadcast::Receiver<picket_core::state::UiEvent>) -> Value {
+    loop {
+        let ev = next_event(rx, "feed_run").await;
+        if let Some(r) = ev["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["feed"] == "agg" && r["kind"] == "import")
+        {
+            return r.clone();
+        }
+    }
+}
+
+/// #136: an import's run is published only while its feed reads files as the import was checked
+/// against, as the transaction that would publish it reads the stored configuration. An edit
+/// while the run parsed and joined (here once its segment is written, just before its final
+/// transaction) of the format, of the effective `format_options` (the stored intent alone), or
+/// of a MISP warninglist's list type, or that type's evidence becoming unreadable, stores the run
+/// rejected (`import_stale`) instead, once: nothing published, its segment removed, its record
+/// gone, the rejection's alert and event. An edit that leaves the feed reading files alike
+/// publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_is_published_only_while_its_feed_reads_it() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let accepted = "UPDATE feed_runs SET parse_json = {} WHERE feed_id = 'agg' AND status = 'accepted'";
+    for (case, misp, edit, rejected) in [
+        ("format", false, "UPDATE feeds SET format = 'hosts' WHERE id = 'agg'".to_string(), true),
+        (
+            "effective format_options",
+            false,
+            "UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'".into(),
+            true,
+        ),
+        ("MISP list type", true, accepted.replace("{}", "json_set(parse_json, '$.misp_type', 'cidr')"), true),
+        ("unreadable MISP list type", true, accepted.replace("{}", "CAST(x'80' AS TEXT)"), true),
+        ("a rename", false, "UPDATE feeds SET name = 'Renamed' WHERE id = 'agg'".into(), false),
+    ] {
+        let (_srv, c, content) = import_target(misp).await;
+        let (mut job, gate) = queued_import_job(&c, content).await;
+        let (files, entries_before) = (store_files(&c), entries(&c, "agg"));
+        while !job.applied() {
+            assert_eq!(job.step().await.unwrap(), Step::More, "{case}");
+        }
+        assert!(store_files(&c) > files, "{case}: the run's segment is placed");
+        c.state
+            .db
+            .write(move |db| {
+                db.execute_batch(&edit)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let mut rx = c.state.events.subscribe();
+        assert_eq!(job.step().await.unwrap(), Step::Done, "{case}");
+        drop(job);
+        let (status, gate_name, blob, _) = import_run(&c).await;
+        let event = import_event(&mut rx).await;
+        if rejected {
+            assert_eq!(
+                (status.as_str(), gate_name.as_deref(), blob),
+                ("rejected", Some("import_stale"), None),
+                "{case}"
+            );
+            assert_eq!((&event["status"], &event["gate"]), (&json!("rejected"), &json!("import_stale")), "{case}: {event}");
+            assert_eq!(entries(&c, "agg"), entries_before, "{case}: nothing published");
+            assert_eq!(store_files(&c), files, "{case}: its segment removed");
+            let alert = "SELECT count(*) FROM alerts WHERE feed_id = ?1 AND dedupe_key = 'feed_held:agg'
+                         AND json_extract(details_json, '$.gate') = 'import_stale'";
+            assert_eq!(count(&c, alert, "agg").await, 1, "{case}");
+        } else {
+            assert_eq!((status.as_str(), gate_name), ("accepted", None), "{case}");
+            assert_eq!(event["status"], "accepted", "{case}: {event}");
+            assert!(entries(&c, "agg").iter().any(|e| e.1.contains("imported")), "{case}");
+        }
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND kind = 'import'", "agg").await,
+            1,
+            "{case}: one outcome"
+        );
+        assert_eq!(pending_imports(&c).await, 0, "{case}: its record is gone");
+        gate.notify_one();
+    }
+}
+
+/// #136: an import's run is set up for its feed as the transaction that registers the run reads
+/// it. An edit of the effective `format_options` committed after the run's first read of the
+/// feed and before that transaction (the core database's writer held, so the edit is queued
+/// first) rejects the import (`import_stale`) under the settings that transaction read, never
+/// parsing it under the earlier ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_run_is_set_up_for_its_feed_as_registered() {
+    use picket_core::scheduler::{HeavyJob, Step};
+    let (_srv, c, content) = import_target(false).await;
+    let (mut job, gate) = queued_import_job(&c, content).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let db = c.state.db.clone();
+    let writer = tokio::spawn(async move {
+        db.write(move |_| {
+            started_tx.send(()).unwrap();
+            held.recv().unwrap();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    while started.try_recv().is_err() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let db = c.state.db.clone();
+    let edit = tokio::spawn(async move {
+        db.write(|db| {
+            db.execute(
+                "UPDATE feeds SET intent_json = json_set(intent_json, '$.format_options.domains_as', 'subdomains') WHERE id = 'agg'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    wait_until("the edit queued", || async { c.state.db.pending_writes() >= 1 }).await;
+    let queued = c.state.db.pending_writes();
+    // The run's first read sees the feed before the edit; its registration, queued after the
+    // edit, sees it after.
+    let setup = job.step();
+    let registering = async {
+        wait_until("the run's registration queued", || async {
+            c.state.db.pending_writes() > queued
+        })
+        .await;
+        release.send(()).unwrap();
+    };
+    let (step, ()) = tokio::join!(setup, registering);
+    assert_eq!(step.unwrap(), Step::More);
+    writer.await.unwrap().unwrap();
+    edit.await.unwrap().unwrap();
+    while job.step().await.unwrap() == Step::More {}
+    drop(job);
+    let (status, gate_name, blob, domains_as) = import_run(&c).await;
+    assert_eq!(
+        (status.as_str(), gate_name.as_deref(), blob, domains_as.as_deref()),
+        ("rejected", Some("import_stale"), None, Some("subdomains"))
+    );
+    assert!(!entries(&c, "agg").iter().any(|e| e.1.contains("imported")));
+    assert_eq!(pending_imports(&c).await, 0);
+    gate.notify_one();
+}
+
 /// The early import check does not authorize registration after a concurrent format edit.
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_import_rechecks_its_binding_after_preparing_the_file() {

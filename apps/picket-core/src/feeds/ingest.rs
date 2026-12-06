@@ -49,7 +49,11 @@
 //! checked against) and deletes it in its final transaction, so a received import survives a
 //! full heavy lane and a restart; a feed deleted, created again or retargeted since gets nothing
 //! (the record goes), and one whose format, `format_options` or MISP list type changed since gets
-//! a rejected run (gate `import_stale`) instead of input checked under other settings. An import
+//! a rejected run (gate `import_stale`) instead of input checked under other settings. That is
+//! checked against the feed's effective definition in the transaction that registers the run
+//! (its settings come from that read too) and again in the one that would publish it, before
+//! anything is published: an edit while the run parses or joins leaves its segment unpublished
+//! and removed, and the run is stored rejected the same way, once. An import
 //! whose run keeps failing, or can't be queued, is dropped after [`MAX_IMPORT_ATTEMPTS`] (a run
 //! the heavy lane refuses counts too, [`super::Feeds::submit`]) as a rejected run (gate
 //! `import_dropped`) whose reason counts the runs started and the refusals; deleting its feed
@@ -349,6 +353,20 @@ impl std::fmt::Display for Unreadable {
 }
 
 impl std::error::Error for Unreadable {}
+
+/// The transaction that would publish an import's run found that its feed no longer reads files
+/// as the import was checked against ([`import_binding_refusal`]): it published nothing, and the
+/// run is stored rejected instead (gate `import_stale`, [`IngestJob::finalize`]).
+#[derive(Debug)]
+struct StaleAtPublication(&'static str);
+
+impl std::fmt::Display for StaleAtPublication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for StaleAtPublication {}
 
 /// What a parser thread leaves: the file's rules staged, with their duplicates still to
 /// collapse, and what it counted on the way.
@@ -679,6 +697,9 @@ struct Run {
     /// An import whose feed changed since it was received (gate `import_stale`), or whose
     /// attempts are spent (`import_dropped`): rejected with this gate and reason, unread.
     stale_import: Option<(&'static str, String)>,
+    /// The queued import this run stores, as the transaction that registered the run read it:
+    /// the transaction that would publish the run checks its binding again.
+    import: Option<store::PendingImport>,
     /// The held run this one replaces (status → rejected).
     supersede: Option<i64>,
     new_held_since: Option<Timestamp>,
@@ -733,7 +754,7 @@ pub struct IngestJob {
     guard: super::JobGuard,
 }
 
-fn unreadable_value(error: &rusqlite::Error) -> bool {
+pub(super) fn unreadable_value(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::FromSqlConversionFailure(..)
@@ -742,7 +763,7 @@ fn unreadable_value(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn import_binding_refusal(
+pub(super) fn import_binding_refusal(
     db: &rusqlite::Connection,
     row: &store::PendingImport,
     format: FeedFormat,
@@ -903,6 +924,11 @@ impl IngestJob {
         // is still for the current source generation (no deletion, re-creation or source edit
         // since the check began). Otherwise the job ends with nothing (storage.md §4: a feed
         // created again starts clean; feeds.md §3 "Editing a feed").
+        //
+        // The run is set up for the feed as this transaction has it (its effective definition
+        // from the stored configuration, not the earlier read's), and an import's binding is
+        // checked again against it: an edit between the two reads can't let the import run
+        // under settings it wasn't checked against (#136).
         let feed2 = feed.clone();
         let check_gen = import_id
             .map(|(_, source_gen)| source_gen)
@@ -917,7 +943,12 @@ impl IngestJob {
                         Some(source_gen) => store::source_current(&tx, &feed2, source_gen)?,
                         None => true,
                     };
-                if !current {
+                let def = if current {
+                    crate::config::store::load_feed(&tx, &feed2)?
+                } else {
+                    None
+                };
+                let Some(def) = def else {
                     // An import into a feed deleted, created again or retargeted since it was
                     // received goes with it (feeds.md §4: bound to the feed it was checked for).
                     if let Some((id, sgen)) = import_id {
@@ -925,14 +956,22 @@ impl IngestJob {
                         tx.commit()?;
                     }
                     return Ok::<_, anyhow::Error>(None);
-                }
-                let attempts = match import_id {
-                    Some((id, sgen)) => match store::import_attempt(&tx, id, &feed2, sgen, false)? {
-                        Some(a) => Some(a),
-                        // Stored or dropped meanwhile: nothing to do.
-                        None => return Ok(None),
-                    },
-                    None => None,
+                };
+                let (attempts, import) = match import_id {
+                    Some((id, sgen)) => {
+                        let Some(row) =
+                            store::import_by_id(&tx, id)?.filter(|r| r.feed == feed2 && r.source_gen == sgen)
+                        else {
+                            // Stored or dropped meanwhile: nothing to do.
+                            return Ok(None);
+                        };
+                        let Some(a) = store::import_attempt(&tx, id, &feed2, sgen, false)? else {
+                            return Ok(None);
+                        };
+                        let refusal = import_binding_refusal(&tx, &row, def.format, &def.format_options)?;
+                        (Some(a), Some((row, refusal)))
+                    }
+                    None => (None, None),
                 };
                 tx.execute(
                     "INSERT INTO feed_run_ids(feed_id, at) VALUES (?1, ?2)",
@@ -947,15 +986,23 @@ impl IngestJob {
                 // deletion gets a new one; the deleted feed's is closed).
                 let dir = control::ensure_store(&tx, &feed2)?.dir;
                 tx.commit()?;
-                Ok(Some((id, attempts, dir)))
+                Ok(Some((id, attempts, dir, def, import)))
             })
             .await?;
-        let Some((run_id, attempts, dir)) = run_id else {
+        let Some((run_id, attempts, dir, def, import)) = run_id else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
                 "the feed was deleted or its source changed since this run was queued; nothing to do");
             return Ok(false);
         };
         self.guard.set_run(run_id);
+        let params = IngestParams::of(&def);
+        // The earlier read's refusal stands (a fast rejection); else this transaction's.
+        let import = import.map(|(row, refusal)| {
+            if stale_import.is_none() {
+                stale_import = refusal.map(|why| ("import_stale", why.to_owned()));
+            }
+            row
+        });
         if let Some(a) = attempts.filter(|a| stale_import.is_none() && a.attempts > MAX_IMPORT_ATTEMPTS) {
             // This run started only to reject it: the reason counts the earlier ones.
             stale_import = Some((
@@ -996,6 +1043,7 @@ impl IngestJob {
             outcome: None,
             ratio_reason: None,
             stale_import,
+            import,
             supersede: None,
             new_held_since: None,
             live_open_before: 0,
@@ -1583,6 +1631,9 @@ impl IngestJob {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
         };
+        // An applied import is published only while its feed still reads files as the import
+        // was checked against: checked in the publishing transaction itself (#136).
+        let import_binding = run.import.clone().filter(|_| applied);
         // Only a run that takes a new version of the source ends a hold and resolves `feed_held`
         // (core.md §9 "on the feed's next accepted version"): a download, or the held or rejected
         // download a confirmation or re-gate applies; a re-ingest or sweep leaves a hold waiting.
@@ -1619,7 +1670,7 @@ impl IngestJob {
         let check_gen = self.work.source_gen();
         let coalesced = state.events.coalesced().clone();
         let stores = state.entries.registry().clone();
-        let (ch, bundles, source_ok) = state
+        let written = state
             .db
             .write(move |c| {
                 let (run_id, source, supersede, held_since, drops, redirects_added, redirect_samples) = run_snapshot;
@@ -1634,6 +1685,17 @@ impl IngestJob {
                     // The feed was deleted while the run was in progress: the run fails, having
                     // published nothing, and the purge retires what the feed had (storage.md §4).
                     anyhow::bail!("the feed was deleted while run {run_id} was in progress");
+                }
+                // The import's feed as this transaction has it (its effective definition from
+                // the stored configuration): edited since the import was checked, or during this
+                // run, so it no longer reads files alike, nothing is written or published here,
+                // and the run is stored rejected instead (`StaleAtPublication`).
+                if let Some(row) = &import_binding {
+                    let def = crate::config::store::load_feed(tx, &feed)?
+                        .with_context(|| format!("the feed {feed} is gone"))?;
+                    if let Some(why) = import_binding_refusal(tx, row, def.format, &def.format_options)? {
+                        return Err(anyhow::Error::new(StaleAtPublication(why)));
+                    }
                 }
                 // The store (docs/decisions/0003-feed-storage.md, A feed run, step 7): the delta
                 // after the feed's segments and the new head. A store closed with its feed, or
@@ -1871,7 +1933,30 @@ impl IngestJob {
                 coalesced.feed_run(event);
                 Ok::<_, anyhow::Error>((ch, bundles, source_ok))
             })
-            .await?;
+            .await;
+        let (ch, bundles, source_ok) = match written {
+            Ok(w) => w,
+            Err(e) => match e.downcast::<StaleAtPublication>() {
+                Ok(StaleAtPublication(why)) => {
+                    // Rolled back with nothing written, its segment removed: the run's one
+                    // outcome is the rejection, stored as a stale import's (its record goes,
+                    // freeing the feed's place; the event, alert and metrics say rejected).
+                    tracing::info!(feed = %self.feed, run = run.run_id, reason = why,
+                        "an import's feed changed while it ran; it is stored rejected, unpublished");
+                    run.outcome = Some(Outcome::Rejected {
+                        gate: "import_stale",
+                        reason: why.to_owned(),
+                    });
+                    run.stale_import = Some(("import_stale", why.to_owned()));
+                    run.import = None;
+                    run.blob = None;
+                    run.params = IngestParams::of(&run.def);
+                    self.run = Some(run);
+                    return Box::pin(self.finalize()).await;
+                }
+                Err(e) => return Err(e),
+            },
+        };
         self.guard.finished();
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
             super::maintain::after_publish(&state, &v);

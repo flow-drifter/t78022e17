@@ -1886,4 +1886,63 @@ mod tests {
         );
         assert_eq!(disposition("a b\"c.json"), "attachment; filename=\"abc.json\"");
     }
+
+    /// #136: an import's binding against its feed as a transaction reads it. A MISP list type
+    /// that differs, or evidence of it that can't be read, refuses the import; a database
+    /// error is an error (the transaction rolls back), never a refusal.
+    #[test]
+    fn a_binding_is_refused_on_other_settings_and_fails_on_a_database_error() {
+        let d = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(d.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut c = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = c.transaction().unwrap();
+        crate::config::system::ensure(&tx, d.path()).unwrap();
+        let feed = "canaries";
+        let sgen = crate::feeds::store::new_source_gen(&tx, feed).unwrap();
+        let options = FormatOptions::default();
+        let import = |misp_type: Option<&str>| crate::feeds::store::PendingImport {
+            id: 1,
+            feed: feed.into(),
+            blob: String::new(),
+            source_gen: Some(sgen),
+            binding: crate::feeds::store::ImportBinding {
+                format: FeedFormat::MispWarninglist,
+                format_options: options.clone(),
+                misp_type: misp_type.map(Into::into),
+            },
+        };
+        let check = |tx: &rusqlite::Transaction<'_>, misp_type: Option<&str>, format: FeedFormat| {
+            crate::feeds::ingest::import_binding_refusal(tx, &import(misp_type), format, &options)
+        };
+        let misp = FeedFormat::MispWarninglist;
+        let refused = |r: rusqlite::Result<Option<&'static str>>, says: &str| {
+            let why = r.unwrap().unwrap_or_else(|| panic!("refused: {says}"));
+            assert!(why.contains(says), "{why}");
+        };
+        assert_eq!(check(&tx, None, misp).unwrap(), None, "no applied run: no type");
+        tx.execute(
+            r#"INSERT INTO feed_runs(id, feed_id, status, kind, parse_json) VALUES (10, ?1, 'accepted', 'download', '{"misp_type":"string"}')"#,
+            [feed],
+        )
+        .unwrap();
+        assert_eq!(check(&tx, Some("string"), misp).unwrap(), None);
+        refused(check(&tx, None, misp), "MISP list type changed");
+        refused(check(&tx, Some("cidr"), misp), "MISP list type changed");
+        refused(check(&tx, Some("string"), FeedFormat::Plain), "format");
+        tx.execute("UPDATE feed_runs SET parse_json = NULL WHERE id = 10", [])
+            .unwrap();
+        assert_eq!(check(&tx, None, misp).unwrap(), None, "a null summary: no type");
+        for unreadable in ["CAST(x'80' AS TEXT)", "'not a summary'"] {
+            tx.execute(
+                &format!("UPDATE feed_runs SET parse_json = {unreadable} WHERE id = 10"),
+                [],
+            )
+            .unwrap();
+            refused(check(&tx, Some("string"), misp), "cannot be read");
+        }
+        tx.execute_batch("DROP TABLE feed_runs").unwrap();
+        let e = check(&tx, Some("string"), misp).unwrap_err();
+        assert!(!crate::feeds::ingest::unreadable_value(&e), "{e}");
+    }
 }
