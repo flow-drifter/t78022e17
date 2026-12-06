@@ -8004,6 +8004,35 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn unreadable_list_in_newer_backup_preserves_older_verified_copy_at_its_rank() {
+        let rig = ShellRig::new("redundant-backup-rank");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);
+        let (cache, complete, recent, _, older_b) =
+            seed_keep3_slot_race_cache(&rig, &ids, &manifests, "rank");
+        std::fs::copy(complete.join("old/easylist.txt"), recent.join("old/easylist.txt")).unwrap();
+        let bin = rig.tmp.path().join("unavailable-verifier");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(rig.bin.join("curl"), bin.join("curl")).unwrap();
+        ShellRig::write_exec(
+            &bin.join("sha256sum"),
+            "#!/bin/sh\ncase \"$(pwd -P)\" in */.replacing.*.partial/old) exit 1 ;; esac\nexec /usr/bin/sha256sum \"$@\"\n",
+        );
+        let out = rig.run(
+            &cache,
+            Some(&bin),
+            &[],
+            &["reproduce", manifests[3].to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            verify_snapshot_checked(&complete.join("old")),
+            Ok(Some(ids[0].clone()))
+        );
+        assert!(!older_b.exists(), "A's newer backup ranks ahead of B");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn newline_cache_roots_support_verify_reproduce_and_nested_lock_protection() {
         let rig = ShellRig::new("newline-paths");
         let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);

@@ -1211,7 +1211,11 @@ prune_snapshots_locked() { # current-id display-snaps
 		[ -n "$psl_rec" ] || continue
 		psl_kind="${psl_rec%%"$tab"*}"; psl_rest="${psl_rec#*"$tab"}"
 		psl_id="${psl_rest%%"$tab"*}"; psl_name="${psl_rest#*"$tab"}"
-		has_line "$psl_removed_names" "$psl_name" && continue
+		# A verified sibling can replace a backup whose manifest identified it but
+		# whose lists could not be read. Keep that ID's place in modification order.
+		if has_line "$psl_removed_names" "$psl_name" && ! has_line "$psl_uncertain_names" "$psl_name"; then
+			continue
+		fi
 		if [ "$psl_kind" = "$KIND_UNCERTAIN" ]; then
 			[ "$psl_kept_count" -lt "$keep" ] && psl_uncertain_slot=1
 			continue
