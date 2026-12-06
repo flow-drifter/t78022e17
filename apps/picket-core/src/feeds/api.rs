@@ -978,7 +978,7 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         E::Invalid(m) => ApiError::unprocessable(m),
         E::Issues(issues) => ApiError::from(crate::error::CoreError::Validation(issues)),
         E::Syntax(m) => ApiError::bad_request(m),
-        e @ (E::Conflict { .. } | E::Replaced) => {
+        e @ (E::Conflict { .. } | E::Replaced | E::Edited(_)) => {
             ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string())
         }
         e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
@@ -1404,7 +1404,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id (or given a file) before the import's file was stored. Nothing is stored.",
+                "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. Nothing is stored.",
             ),
             import_new,
         )
@@ -1425,7 +1425,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: base_version isn't the manual feed's current file version (checked again when the import is stored); the manual feed was deleted and created again with its id; or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored.",
+                "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored.",
             ),
             import_into,
         )
@@ -1451,11 +1451,11 @@ pub fn routes() -> Routes {
             .ok::<manual::SaveResult>()
             .err(
                 "404",
-                "`not_found`: no such feed, or it was deleted before the file was stored. Nothing is stored.",
+                "`not_found`: no such feed, or it was deleted before the file was stored (even with the same text or a stale base_version). Nothing is stored.",
             )
             .err(
                 "409",
-                "`conflict`: base_version isn't the file's current version (checked again when the file is stored), or the feed was deleted and created again with its id before the file was stored. Nothing is stored.",
+                "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored.",
             ),
             put_file,
         )
@@ -1474,7 +1474,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: the file changed, or the feed was deleted and created again with its id, before the lines were stored. Nothing is stored.",
+                "`conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored.",
             ),
             append_lines,
         )

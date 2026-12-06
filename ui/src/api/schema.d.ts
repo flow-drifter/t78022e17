@@ -13619,7 +13619,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the id is taken, or the feed the import created was deleted and created again with its id (or given a file) before the import's file was stored. Nothing is stored. */
+            /** @description `conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. Nothing is stored. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -13954,7 +13954,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthenticated"];
-            /** @description `not_found`: no such feed, or it was deleted before the file was stored. Nothing is stored. */
+            /** @description `not_found`: no such feed, or it was deleted before the file was stored (even with the same text or a stale base_version). Nothing is stored. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -13963,7 +13963,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: base_version isn't the file's current version (checked again when the file is stored), or the feed was deleted and created again with its id before the file was stored. Nothing is stored. */
+            /** @description `conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14019,7 +14019,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: the file changed, or the feed was deleted and created again with its id, before the lines were stored. Nothing is stored. */
+            /** @description `conflict`: the feed was deleted and created again with its id, or edited into a misp-warninglist feed, else its file changed, before the lines were stored. Nothing is stored. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -14120,7 +14120,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `conflict`: base_version isn't the manual feed's current file version (checked again when the import is stored); the manual feed was deleted and created again with its id; or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. */
+            /** @description `conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored. */
             409: {
                 headers: {
                     [name: string]: unknown;

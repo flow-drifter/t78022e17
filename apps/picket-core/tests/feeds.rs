@@ -1068,6 +1068,202 @@ async fn a_write_across_a_deletion_or_re_creation_publishes_nothing() {
     }
 }
 
+/// A saved file's version and save time (`PUT feeds/{id}/file`, which must succeed).
+async fn save_ok(c: &Core, feed: &str, content: &str, base: Option<&str>) -> (String, String) {
+    let r = put_file(c, feed, content, base).await;
+    let st = r.status();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{feed}: {v}");
+    (
+        v["version"].as_str().unwrap().to_string(),
+        v["saved_at"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn delete_feed(c: &Core, feed: &str) {
+    let r = ui(c, Method::DELETE, &format!("/feeds/{feed}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{feed}: {}", r.text().await.unwrap());
+}
+
+/// When a test changes a feed under a write in progress.
+#[derive(Clone, Copy, Debug)]
+enum During {
+    /// While the write's body still arrives (it was accepted and spools it).
+    Body,
+    /// While the write waits for the feed's save lock, its body read.
+    Lock,
+}
+
+/// Sends `req` with a body of two parts for a write of `feed`, runs `meanwhile` at `during`, and
+/// answers the write's status and JSON body.
+async fn write_while(
+    c: &Core,
+    req: reqwest::RequestBuilder,
+    feed: &str,
+    (a, b): (&'static str, &'static str),
+    during: During,
+    meanwhile: impl std::future::Future<Output = ()>,
+) -> (StatusCode, Value) {
+    wait_until("staging/ empty", || async { staged(c) == 0 }).await;
+    let r = match during {
+        During::Lock => {
+            let lock = c.state.feeds.save_lock(feed);
+            let held = lock.lock().await;
+            let send = req.body(format!("{a}{b}")).send();
+            let race = async {
+                // The map's reference, this test's and the write's.
+                let l = &lock;
+                wait_until("the write to wait for the save lock", || async move {
+                    Arc::strong_count(l) == 3
+                })
+                .await;
+                meanwhile.await;
+                drop(held);
+            };
+            tokio::join!(send, race).0
+        }
+        During::Body => {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+            let parts = futures_util::stream::unfold(rx, |mut rx| async move {
+                let part = rx.recv().await?;
+                Some((Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes())), rx))
+            });
+            tx.send(a).unwrap();
+            let send = req.body(reqwest::Body::wrap_stream(parts)).send();
+            let race = async {
+                wait_until("the write to spool its body", || async { staged(c) > 0 }).await;
+                meanwhile.await;
+                tx.send(b).unwrap();
+                drop(tx);
+            };
+            tokio::join!(send, race).0
+        }
+    };
+    let r = r.unwrap();
+    (r.status(), r.json().await.unwrap_or(Value::Null))
+}
+
+/// #136: a write that changes nothing is still bound to the feed it was accepted for, and a
+/// feed deleted meanwhile is reported before a stale `base_version`: a save of the file's own
+/// text whose file changed and whose feed was then deleted (`404`), an append of no lines to a
+/// deleted feed (`404`), and a save of the same text to a feed deleted and created again with
+/// its id and given that text again, so the same version (`409`). Nothing is published: the
+/// new feed keeps its own save, and staging/ is left empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_changes_nothing_is_still_bound_to_its_feed() {
+    let c = core_with(None, None).await;
+    let text = "x.example\n";
+    let feed = |id: &str| json!({"id": id, "name": "N", "provider": "manual", "format": "plain"});
+
+    create_feed(&c, feed("stale")).await;
+    let (v1, _) = save_ok(&c, "stale", text, None).await;
+    let req = ui(&c, Method::PUT, "/feeds/stale/file")
+        .base_version(&v1)
+        .header("content-type", "text/plain");
+    let (st, v) = write_while(&c, req, "stale", ("x.exa", "mple\n"), During::Body, async {
+        save_ok(&c, "stale", "y.example\n", Some(v1.as_str())).await;
+        delete_feed(&c, "stale").await;
+    })
+    .await;
+    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+
+    create_feed(&c, feed("none")).await;
+    save_ok(&c, "none", text, None).await;
+    let req = ui(&c, Method::POST, "/feeds/none/file/lines").header("content-type", "application/json");
+    let (st, v) = write_while(&c, req, "none", (r#"{"lines": "#, "[]}"), During::Body, async {
+        delete_feed(&c, "none").await;
+    })
+    .await;
+    assert_eq!((st, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")), "{v}");
+    for id in ["stale", "none"] {
+        assert_eq!(
+            count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", id).await,
+            0,
+            "{id}"
+        );
+    }
+
+    create_feed(&c, feed("again")).await;
+    let (v1, _) = save_ok(&c, "again", text, None).await;
+    let saved = Mutex::new(None);
+    let req = ui(&c, Method::PUT, "/feeds/again/file")
+        .base_version(&v1)
+        .header("content-type", "text/plain");
+    let (st, v) = write_while(&c, req, "again", ("x.exa", "mple\n"), During::Body, async {
+        delete_feed(&c, "again").await;
+        create_feed(&c, feed("again")).await;
+        let (v2, at) = save_ok(&c, "again", text, None).await;
+        assert_eq!(v2, v1, "the same text, the same version");
+        *saved.lock().unwrap() = Some(at);
+    })
+    .await;
+    assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{v}");
+    let file = get_json(&c, "/feeds/again/file").await;
+    assert_eq!(file["version"], v1.as_str());
+    assert_eq!(
+        file["saved_at"].as_str(),
+        saved.lock().unwrap().as_deref(),
+        "the feed created again keeps its own save"
+    );
+    wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
+}
+
+/// #136: a write is published only while its feed still takes it. An append to a feed edited
+/// into a MISP warninglist, and an import into a manual feed edited to another format, while
+/// the body arrives or while the write waits for the save lock, are `409` and change nothing; a
+/// rename meanwhile (an edit that leaves them holding) is fine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_is_published_only_while_its_feed_takes_it() {
+    let c = core_with(None, None).await;
+    for during in [During::Body, During::Lock] {
+        for (append, edit) in [(true, "misp-warninglist"), (true, "plain"), (false, "hosts"), (false, "plain")] {
+            let ok = edit == "plain";
+            let id = format!("{}-{edit}-{during:?}", if append { "lines" } else { "import" }).to_lowercase();
+            create_feed(
+                &c,
+                json!({"id": id, "name": "Old", "provider": "manual", "format": "plain"}),
+            )
+            .await;
+            let (v1, _) = save_ok(&c, &id, "a.example\n", None).await;
+            let (req, parts) = if append {
+                (
+                    ui(&c, Method::POST, &format!("/feeds/{id}/file/lines"))
+                        .header("content-type", "application/json"),
+                    (r#"{"lines": ["b.exa"#, r#"mple"]}"#),
+                )
+            } else {
+                (
+                    ui(&c, Method::POST, &format!("/feeds/{id}/import?mode=merge"))
+                        .base_version(&v1)
+                        .header("content-type", "text/plain"),
+                    ("b.exa", "mple\n"),
+                )
+            };
+            let edited = json!({"name": "Edited", "provider": "manual", "format": edit});
+            let (st, v) = write_while(&c, req, &id, parts, during, async {
+                update_feed(&c, &id, edited).await;
+            })
+            .await;
+            let file = get_json(&c, &format!("/feeds/{id}/file")).await;
+            if ok {
+                assert_eq!(st, StatusCode::OK, "{id}: {v}");
+                assert_ne!(file["version"], v1.as_str(), "{id}");
+                assert!(file["content"].as_str().unwrap().contains("b.example"), "{id}: {file}");
+            } else {
+                assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
+                assert!(v["error"]["message"].as_str().unwrap().contains("edited"), "{id}: {v}");
+                assert_eq!((&file["version"], &file["content"]), (&json!(v1), &json!("a.example\n")), "{id}");
+            }
+            wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
+        }
+    }
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_feed_saves_appends_and_limits() {
     let c = core_with(None, Some(json!({"feeds": {"max_download_mib": 1}}))).await;

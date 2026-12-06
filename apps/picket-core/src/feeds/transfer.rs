@@ -151,19 +151,9 @@ pub fn comment(format: FeedFormat) -> &'static str {
 }
 
 /// The list `type` of the run behind the feed's applied entries (its latest applied run; never a
-/// held, rejected or expiry run), or of its newest run with a blob.
-pub async fn misp_type_of(state: &SharedState, feed: &str) -> Option<String> {
-    let f = feed.to_string();
-    state
-        .db
-        .read(move |c| Ok::<_, anyhow::Error>(misp_type_in(c, &f)))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// [`misp_type_of`] on a connection (inside the caller's read transaction).
-fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
+/// held, rejected or expiry run), or of its newest run with a blob, inside the caller's read
+/// transaction (an import's acceptance, `manual::accept`, and its binding, [`reads_as`]).
+pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
     super::store::accepted_run(c, feed)
         .ok()
         .flatten()
@@ -1260,12 +1250,15 @@ pub async fn import(
         ImportBody::File => manual::file_body_cap(max),
     };
     let gzip = manual::gzip_of(encoding)?;
-    // The target, checked before the body is read, with the source generation it has in the
-    // same read (`manual::accept`): the import is stored only into that feed (feeds.md §4).
+    // The target, checked before the body is read, with the source generation and MISP list
+    // type it has in the same read (`manual::accept`): the import is stored only into that feed,
+    // while it still reads files alike (feeds.md §4).
     let mut source_gen: Option<i64> = None;
+    let mut target_type: Option<String> = None;
     let existing: Option<FeedDef> = match &target {
         Target::Existing { feed, replace, .. } => {
-            let (def, accepted) = manual::accept(state, feed).await?;
+            let accepted = manual::accept(state, feed).await?;
+            let def = accepted.def;
             if !def.is_manual() && *replace {
                 return Err(invalid(
                     "replacing a provider feed's entries is refused: its next download would undo it; merge instead",
@@ -1274,7 +1267,8 @@ pub async fn import(
             if let Target::Existing { settings, .. } = &target {
                 existing_query(&def, settings)?;
             }
-            source_gen = accepted;
+            source_gen = accepted.source_gen;
+            target_type = accepted.misp_type;
             Some(def)
         }
         Target::NewManual { id: Some(id), .. } => {
@@ -1332,18 +1326,33 @@ pub async fn import(
                 .ok_or_else(|| invalid("a new manual feed needs an id (?id=)"))?;
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
-            // The feed this import created is the one it may store its file into: its source
-            // generation is read in the transaction that creates it, so a deletion and
-            // re-creation with its id before the file is stored refuses the import
+            // The feed this import created is the one it may store its file into, while it reads
+            // files as created: its source generation and how it reads files are read in the
+            // transaction that creates it, so a deletion, a re-creation with its id or an edit
+            // of its format before the file is stored refuses the import
             // (`manual::still_current`).
-            let (_, source_gen) = state
+            let (_, (source_gen, binding)) = state
                 .config
                 .apply_reading(
                     EntityKind::Feed,
                     actor.clone(),
                     crate::config::SaveOpts::default(),
                     move |_| Ok(Op::Create(body)),
-                    |tx, out| Ok(super::store::source_gen(tx, &out.id)?),
+                    |tx, out| {
+                        let created = crate::config::store::load_feed(tx, &out.id)
+                            .map_err(crate::error::CoreError::Other)?
+                            .ok_or_else(|| {
+                                crate::error::CoreError::Other(anyhow::anyhow!(
+                                    "the feed created isn't stored"
+                                ))
+                            })?;
+                        let binding = super::store::ImportBinding {
+                            format: created.format,
+                            format_options: created.format_options,
+                            misp_type: None,
+                        };
+                        Ok((super::store::source_gen(tx, &out.id)?, binding))
+                    },
                 )
                 .await
                 .map_err(|e| match e {
@@ -1362,6 +1371,7 @@ pub async fn import(
             // Created without a file: one saved meanwhile refuses the import too.
             let base = manual::Base {
                 source_gen,
+                needs: manual::Needs::Reads(binding),
                 blob: None,
             };
             state.feeds.reload(state).await;
@@ -1387,25 +1397,22 @@ pub async fn import(
             },
             Some(def),
         ) => {
-            let target_type = if def.format == FeedFormat::MispWarninglist {
-                misp_type_of(state, &feed).await
-            } else {
-                None
-            };
             same_format(&def, &made, target_type.as_deref())?;
+            let binding = super::store::ImportBinding {
+                format: def.format,
+                format_options: def.format_options.clone(),
+                misp_type: target_type,
+            };
             if !def.is_manual() {
-                let binding = super::store::ImportBinding {
-                    format: def.format,
-                    format_options: def.format_options.clone(),
-                    misp_type: target_type,
-                };
                 return merge_provider(state, &def, source_gen, binding, made).await;
             }
             let lock = state.feeds.save_lock(&feed);
             let _g = lock.lock().await;
-            let (current, base) = manual::read_current(state, &feed).await?;
-            // Published only into the feed the import was checked against.
-            let base = manual::Base { source_gen, ..base };
+            // The feed the import was checked against, still reading files alike, before its
+            // base_version is: a feed deleted meanwhile is `404`, one created again or edited
+            // `409` (`manual::observe`).
+            let needs = manual::Needs::Reads(binding);
+            let (current, base) = manual::observe(state, &feed, source_gen, needs).await?;
             match (&current, &base_version) {
                 (None, None) => {}
                 (Some(c), Some(b)) if &c.version == b => {}
@@ -1537,26 +1544,8 @@ async fn merge_provider(
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let fmt: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT format, format_options_json FROM feeds WHERE id = ?1",
-                    [&feed],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
             let same_feed = super::store::source_current(&tx, &feed, source_gen)?;
-            let same_format = fmt.is_some_and(|(f, o)| {
-                match (
-                    serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
-                    serde_json::from_str::<FormatOptions>(&o).ok(),
-                ) {
-                    (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b2.format, &b2.format_options),
-                    _ => false,
-                }
-            });
-            let same_type =
-                b2.format != FeedFormat::MispWarninglist || misp_type_in(&tx, &feed) == b2.misp_type;
-            if !(same_feed && same_format && same_type) {
+            if !(same_feed && reads_as(&tx, &feed, &b2)?) {
                 return Ok::<_, anyhow::Error>(Err(Refused::Changed));
             }
             // Imports a source edit left behind can never run (their run drops them): they hold
@@ -1621,6 +1610,35 @@ async fn merge_provider(
         run_queued: true,
         entries: made.entries,
     })
+}
+
+/// True while `feed` reads files as an import was checked against (`b`): the same format and
+/// effective `format_options`, and for a MISP warninglist the list type of its applied run. In
+/// the caller's transaction: a provider-feed merge's acceptance, a manual feed's write
+/// (`manual::Needs::Reads`).
+pub(super) fn reads_as(
+    c: &rusqlite::Connection,
+    feed: &str,
+    b: &super::store::ImportBinding,
+) -> rusqlite::Result<bool> {
+    let fmt: Option<(String, String)> = c
+        .query_row(
+            "SELECT format, format_options_json FROM feeds WHERE id = ?1",
+            [feed],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let same_format = fmt.is_some_and(|(f, o)| {
+        match (
+            serde_json::from_value::<FeedFormat>(Value::String(f)).ok(),
+            serde_json::from_str::<FormatOptions>(&o).ok(),
+        ) {
+            (Some(f), Some(o)) => FormatOptions::reads_alike(f, &o, b.format, &b.format_options),
+            _ => false,
+        }
+    });
+    let same_type = b.format != FeedFormat::MispWarninglist || misp_type_in(c, feed) == b.misp_type;
+    Ok(same_format && same_type)
 }
 
 /// Frees a feed an import took busy, unless its run took it over.

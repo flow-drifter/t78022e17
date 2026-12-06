@@ -6,7 +6,7 @@
 use crate::common;
 use crate::common::FileSave;
 
-use common::feeds::{create_feed, ui, wait_until};
+use common::feeds::{create_feed, ui, update_feed, wait_until};
 use common::{Core, client};
 use jiff::Timestamp;
 use picket_core::config::model::FeedFormat;
@@ -175,6 +175,50 @@ async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
                 get(&c, &format!("/feeds/{id}/file")).await.status(),
                 StatusCode::NOT_FOUND,
                 "the feed created again has no file"
+            );
+        }
+    }
+}
+
+/// #136: an import into a new manual feed stores its file only while the feed it created reads
+/// files as created: an edit of its format after it was created and before its file is stored
+/// refuses the import (`409`), storing nothing; a rename meanwhile is fine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feeds_import_stores_only_while_its_feed_reads_it() {
+    let c = core_with(None).await;
+    let text = b"a.example\n".to_vec();
+    let b3 = blake3::hash(&text).to_hex().to_string();
+    for edit in ["hosts", "plain"] {
+        let ok = edit == "plain";
+        let id = format!("made-{edit}");
+        let (created, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportCreatedFeed);
+        let path = format!("/feeds/import?id={id}&format=plain");
+        let write = import(&c, &path, text.clone());
+        let race = async {
+            created.await.unwrap();
+            update_feed(
+                &c,
+                &id,
+                json!({"name": "Edited", "provider": "manual", "format": edit}),
+            )
+            .await;
+            resume.send(()).unwrap();
+        };
+        let ((st, v), ()) = tokio::join!(write, race);
+        if ok {
+            assert_eq!(st, StatusCode::CREATED, "{id}: {v}");
+            assert_eq!(get_json(&c, &format!("/feeds/{id}/file")).await["content"], "a.example\n");
+        } else {
+            assert_eq!((st, &v["error"]["code"]), (StatusCode::CONFLICT, &json!("conflict")), "{id}: {v}");
+            assert_eq!(
+                count(&c, "SELECT count(*) FROM manual_files WHERE feed_id = ?1", &id).await,
+                0,
+                "{id}"
+            );
+            assert_eq!(
+                count(&c, "SELECT count(*) FROM blobs WHERE blake3 = ?1", &b3).await,
+                0,
+                "{id}: the import's file is never registered"
             );
         }
     }
