@@ -263,13 +263,13 @@ export function followBuildState(opts: {
 export function builtStage(bundle: BundleDef, d: BundleDetail, following?: BuildFollowState): Stage {
   if (d.building || following?.running) return { id: "built", state: "active", detail: "Building now" };
   const unbuilt = feedsUnbuilt(bundle, d);
-  if (following?.failed) return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
+  if (following?.failed) return { id: "built", state: "failed", detail: "The last build failed" };
   if (following?.waiting) {
     if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
     if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
     return { id: "built", state: "waiting", detail: "Waiting for the new build" };
   }
-  if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed; edges keep the previous version" };
+  if (d.status === "failed") return { id: "built", state: "failed", detail: "The last build failed" };
   if (d.status === "never" || !d.built_at) return { id: "built", state: "waiting", detail: "Not built yet" };
   if (unbuilt) return { id: "built", state: "waiting", detail: "The saved feeds are not in a built version yet" };
   return { id: "built", state: "done", detail: formatRelative(d.built_at) };
@@ -368,7 +368,7 @@ export function BundleDelivery({
     built,
     ...(delivered
       ? [
-          settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? `Edges keep the previous version` : "No edge uses it" } as Stage),
+          settledBuild ? publishedStage(edges, publishedTo) : ({ id: "published", state: "waiting", detail: total ? "Waiting for the build" : "No edge uses it" } as Stage),
           settledBuild && publishedTo === total ? appliedStage(edges) : ({ id: "applied", state: "waiting", detail: total ? "After it is published" : "No edge uses it" } as Stage),
         ]
       : []),
@@ -394,7 +394,7 @@ export function BundleDelivery({
             item={{
               tone: "critical",
               title: "The last build failed",
-              effect: "Edges keep the last published version of this bundle. Newer feed content is not delivered.",
+              effect: d.head ? "This build did not update the published version." : "There is no built version to deliver.",
               next: "The build is tried again when its feeds change, or with Build now.",
             }}
             actions={<SafeText multiline className="block w-full font-mono text-small">{d.error}</SafeText>}

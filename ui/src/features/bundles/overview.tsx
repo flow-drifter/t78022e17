@@ -48,7 +48,7 @@ export function buildWords(p: BuildProgress, showDeliveryFailureHint = true): st
       return `Finished${took(p.ms)}`;
     case "failed": {
       const base = `Failed${p.ms === null ? "" : ` after ${formatSeconds(p.ms / 1000)}`}`;
-      return showDeliveryFailureHint ? `${base}. Edges keep the previous version; the reason is under Delivery to edges` : base;
+      return showDeliveryFailureHint ? `${base}. The reason is under Delivery to edges` : base;
     }
     case "superseded":
       return "Replaced by a newer build before it finished";

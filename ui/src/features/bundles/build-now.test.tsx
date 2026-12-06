@@ -85,7 +85,7 @@ describe("Build now follows a build whose events come before its request's answe
     await user.click(buildNow);
     const progress = await screen.findByLabelText("Build progress", undefined, T);
     expect(await within(progress).findByText(/^Failed/, undefined, T)).toBeInTheDocument();
-    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/);
+    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/i);
   }, 20000);
 
   it("stops polling once the build's end was reported", async () => {
@@ -306,7 +306,7 @@ describe("Build now follows a build whose events come before its request's answe
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 400, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeRetryEnd), T);
     expect(within(progress).getByText(/Failed after 2 s/)).toBeInTheDocument();
-    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/i)).toBeNull();
     expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     expect(within(progress).queryByText(/Finished/)).toBeNull();
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
@@ -733,6 +733,8 @@ describe("Build now follows a build whose events come before its request's answe
     const inc2 = "9007199254740994";
     const st: Record<string, unknown> = {
       ...(fixtures["/bundles/block-common/status"] as object),
+      head: null,
+      built_at: null,
       building: true,
       status: "ok",
       error: null,
@@ -767,13 +769,16 @@ describe("Build now follows a build whose events come before its request's answe
     st.request_outcomes = [{ incarnation: inc1, from_seq: 1, to_seq: 1, attempt: 2, outcome: "failed", duration_ms: 1900 }];
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1900, outcome: "ok" })));
     expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
-    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/);
+    expect(progress).toHaveTextContent(/the reason is under Delivery to edges/i);
+    expect(progress).not.toHaveTextContent(/previous version/i);
     const chain = screen.getByRole("list", { name: "Delivery to edges" });
+    expect(chain).not.toHaveTextContent(/previous version/i);
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
 
     // 2. 64 newer successful builds evict seq 1 from retention: banner keeps historical failure
     //    WITHOUT promising details under current Delivery, while Delivery shows `Built: done`.
     st.status = "ok";
+    st.built_at = new Date().toISOString();
     st.error = null;
     st.attempt = 66;
     st.head = "h-evicted-ok";
@@ -789,7 +794,7 @@ describe("Build now follows a build whose events come before its request's answe
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 100, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeEvict), T);
     expect(within(progress).getByText("Failed after 2 s")).toBeInTheDocument();
-    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/i)).toBeNull();
     expect(within(progress).queryByText(/Edges keep the previous version/)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
 
@@ -805,7 +810,7 @@ describe("Build now follows a build whose events come before its request's answe
     act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 150, outcome: "ok" })));
     await waitFor(() => expect(statusReads()).toBeGreaterThan(beforeReplace), T);
     expect(within(progress).getByText("Failed after 2 s")).toBeInTheDocument();
-    expect(within(progress).queryByText(/the reason is under Delivery to edges/)).toBeNull();
+    expect(within(progress).queryByText(/the reason is under Delivery to edges/i)).toBeNull();
     await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
   }, 20000);
 });
