@@ -1,7 +1,9 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
+import { mockApi } from "@/test/mock-api";
+import { renderApp } from "@/test/render";
 import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, reserveFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
@@ -176,6 +178,19 @@ describe("each edge's state for a bundle version", () => {
 });
 
 describe("following a change", () => {
+  it("dismisses the displayed rollout while a later save is in flight", async () => {
+    mockApi();
+    const key = "clients:list";
+    startFollow(key, { what: "First save" });
+    renderApp("/devices?tab=clients");
+    const dismiss = await screen.findByRole("button", { name: "Dismiss" });
+    const pending = reserveFollow(key);
+    fireEvent.click(dismiss);
+    expect(screen.queryByText("First save")).toBeNull();
+    act(() => { startFollow(key, { what: "Second save" }, pending); });
+    expect(await screen.findByText("Second save")).toBeInTheDocument();
+  });
+
   it("is one mechanism under a key: started by the page that saves, read by the page that shows it, ended by the reader", () => {
     const here = renderHook(() => useFollow("client:tablet"));
     const other = renderHook(() => useFollow("bundle:b1"));

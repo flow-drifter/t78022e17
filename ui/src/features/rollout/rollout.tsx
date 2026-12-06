@@ -258,7 +258,7 @@ export function ConfigRollout({ followKey, title = "Delivery to edges" }: { foll
     <section className="space-y-3 rounded-lg border bg-card p-4" data-slot="config-rollout" aria-label={title}>
       <div className="flex items-start justify-between gap-2">
         <h2 className="text-section font-semibold">{title}</h2>
-        <Button type="button" variant="ghost" size="sm" onClick={() => endFollow(followKey)}>
+        <Button type="button" variant="ghost" size="sm" onClick={() => endFollow(followKey, follow.id)}>
           Dismiss
         </Button>
       </div>
