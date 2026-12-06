@@ -413,6 +413,18 @@ fn secs_until(end: Timestamp, now: Timestamp) -> u64 {
     u64::try_from((end - now).as_secs()).unwrap_or(0).max(1)
 }
 
+/// Re-times `device`'s IP allow on `keys` to end at `end`, reckoned on the clock now rather than
+/// when the change was decided (grants, acks and a store write can come between), or ends it if
+/// `end` has passed meanwhile.
+fn retime_to(edge: &Edge, device: &str, keys: &[FwKey], end: Timestamp) {
+    let now = Timestamp::now();
+    if end <= now {
+        edge.fw.revoke_allow(device, keys);
+    } else {
+        edge.fw.retime_allow(device, keys, secs_until(end, now));
+    }
+}
+
 /// The firewall keys of a stored IP allow: a pair per device address it lists (its source
 /// address among them at creation; an address that moved to another device is dropped from the
 /// list, edge-firewall.md §1).
@@ -1032,7 +1044,7 @@ impl Bypass {
             {
                 Ok(keys) => granted.push((keys, prev.cloned())),
                 Err(reason) => {
-                    undo_grants(edge, &text, &granted, now);
+                    undo_grants(edge, &text, &granted);
                     let idx = entries.iter().position(|e| {
                         e.ip.as_deref()
                             .and_then(|x| x.parse::<IpAddr>().ok())
@@ -1106,7 +1118,7 @@ impl Bypass {
             .map_err(crate::diag::cap)
             .and_then(|r| r.map_err(|e| crate::diag::cap_chain(&e)));
         if let Err(e) = r {
-            undo_grants(edge, &text, &granted, now);
+            undo_grants(edge, &text, &granted);
             return Err(Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "storage", e, None));
         }
         drop_moved_after_write(edge, upserts.iter_mut().map(|(a, _)| a));
@@ -1118,8 +1130,7 @@ impl Bypass {
         }
         // A shortened allow lowers its entries' expiry (edge-firewall.md §3).
         for a in &shortened {
-            edge.fw
-                .retime_allow(&a.device, &allow_keys(a), secs_until(a.expires_at, now));
+            retime_to(edge, &a.device, &allow_keys(a), a.expires_at);
         }
         self.rate_add(&text, counted);
         let now = Timestamp::now();
@@ -1490,8 +1501,7 @@ impl Bypass {
         }
         for (a, action) in &changes {
             if a.kind == AllowKind::Ip && action.is_some() {
-                let secs = secs_until(a.expires_at, now);
-                edge.fw.retime_allow(&a.device, &allow_keys(a), secs);
+                retime_to(edge, &a.device, &allow_keys(a), a.expires_at);
             }
         }
     }
@@ -1550,20 +1560,36 @@ fn drop_others_addresses(
     m: &crate::neighbours::Mac,
     map: &crate::neighbours::NeighbourMap,
 ) {
-    let (kept, gone): (Vec<String>, Vec<String>) = n
+    let gone: Vec<String> = n
         .addresses
         .iter()
+        .filter(|x| !owned_by_or_unknown_in(edge, map, x, m))
         .cloned()
-        .partition(|x| owned_by_or_unknown_in(edge, map, x, m));
+        .collect();
     if gone.is_empty() {
         return;
     }
-    let dropped = StoredAllow {
-        addresses: gone,
+    // The snapshot only picks the candidates: the firewall checks each again as it revokes it
+    // (under its lock, as a move's cleanup checks), and one that is the device's again by then
+    // stays listed and covered. One without a key (another family) is checked on the table now.
+    let keys = allow_keys(&StoredAllow {
+        addresses: gone.clone(),
         ..n.clone()
-    };
-    edge.fw.revoke_allow(&n.device, &allow_keys(&dropped));
-    n.addresses = kept;
+    });
+    let moved: Vec<IpAddr> = edge
+        .fw
+        .revoke_moved(&n.device, &keys)
+        .iter()
+        .filter_map(|k| k.src)
+        .collect();
+    let dropped: std::collections::HashSet<String> = gone
+        .into_iter()
+        .filter(|x| match x.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+            Ok(ip) if keys.iter().any(|k| k.src == Some(ip)) => moved.contains(&ip),
+            _ => !owned_by_or_unknown(edge, x, m),
+        })
+        .collect();
+    n.addresses.retain(|x| !dropped.contains(x));
 }
 
 /// Keys, each with the device (its allow's `device`) it was granted to.
@@ -1639,7 +1665,7 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
 /// (and keys it newly covered lose the allow). A key on an address that moved to another device
 /// (`device` is the request's) loses the allow too, rather than getting the previous expiry back
 /// under its new owner (edge-firewall.md §1).
-fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredAllow>)], now: Timestamp) {
+fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredAllow>)]) {
     let still_held = |k: &FwKey| k.src.is_none_or(|ip| edge.fw.device_holds(device, &ip));
     for (keys, prev) in granted {
         match prev {
@@ -1648,8 +1674,7 @@ fn undo_grants(edge: &Edge, device: &str, granted: &[(Vec<FwKey>, Option<StoredA
                 let had = allow_keys(old);
                 let (kept, added): (Vec<FwKey>, Vec<FwKey>) =
                     keys.iter().partition(|k| had.contains(k) && still_held(k));
-                edge.fw
-                    .retime_allow(device, &kept, secs_until(old.expires_at, now));
+                retime_to(edge, device, &kept, old.expires_at);
                 edge.fw.revoke_allow(device, &added);
             }
         }

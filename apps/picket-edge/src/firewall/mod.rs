@@ -440,6 +440,19 @@ struct Flight {
     /// last-seen record is bounded, and can be cleared meanwhile). A move the watch handles
     /// clears it.
     seen: Option<(Mac, u64)>,
+    /// A delete or a shorter `ensure` for the key was queued behind this flight's `ensure` (a
+    /// revoke, a shortening, an undone grant): its ack is followed by a correction, and the
+    /// flight's waiters are settled by the correction's ack, as after a takeover.
+    undercut: bool,
+}
+
+impl Flight {
+    /// Whether its waiters are settled by a correction's ack rather than this flight's own: a
+    /// takeover (a new generation) follows a move's delete, and an undercut one a revoke's or a
+    /// shortening's; a first-discovery adoption needs no more than a plain follow-up.
+    fn awaits_correction(&self) -> bool {
+        self.correct && (self.generation != 0 || self.undercut)
+    }
 }
 
 /// Ops queued while the shadow map's lock is held, so their order in the fast queue follows the
@@ -1074,16 +1087,18 @@ impl FwClient {
                     );
                     let exp = sh.get(&op.key).map_or(want, |e| e.exp());
                     let secs = exp.saturating_sub(now).max(1);
-                    // Only a takeover (a new generation) follows a move's delete; a first-discovery
-                    // adoption needs no more than the plain follow-up below.
-                    if let Some(mut f) = flight.take_if(|f| f.correct && f.generation != 0) {
+                    // Only a takeover or an undercut flight follows a delete
+                    // ([`Flight::awaits_correction`]).
+                    if let Some(mut f) = flight.take_if(|f| f.awaits_correction()) {
                         // A move queued a delete while this op awaited its ack, and a fresh
-                        // current-owner request replaced the revoked flight: the correction
+                        // current-owner request replaced the revoked flight (or a revoke, a
+                        // shortening or an undone grant lowered the key behind it): the correction
                         // follows the delete even if the expiry matches. The flight's waiters
                         // are settled by the correction's own ack, not this one, so a refused
                         // correction can't report success; the key stays unconfirmed (later
                         // answers join the flight) until then.
                         f.correct = false;
+                        f.undercut = false;
                         f.reserved = false; // the map counts the key now
                         f.want = want;
                         f.dns_owner = dns_owner;
@@ -1433,6 +1448,7 @@ impl FwClient {
                         reserved: fresh,
                         generation: 0,
                         seen,
+                        undercut: false,
                     },
                 );
                 if fresh {
@@ -1907,7 +1923,8 @@ impl FwClient {
     }
 
     /// Records a sighting with the next `sightings` count, an owner seen again included (the
-    /// count says when it was last seen), bounded as the neighbour table is.
+    /// count says when it was last seen), bounded as the neighbour table is
+    /// ([`Self::evict_sightings`]).
     fn record_sighting(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, mac: Mac) {
         let at = self.sightings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if let Some(e) = g.get_mut(&ip) {
@@ -1915,9 +1932,31 @@ impl FwClient {
             return;
         }
         if g.len() > crate::neighbours::MAX_ADDRESSES {
-            g.clear();
+            self.evict_sightings(g, at);
         }
         g.insert(ip, (mac, at));
+    }
+
+    /// Makes room in `last_seen` at its bound: keeps the newer half of the sightings, and every
+    /// address an active IP allow lists whatever its age (the allow's device extends it on them,
+    /// and an older owner left in `addr_owner` by a move the watch missed would refuse that).
+    /// What is still over the bound then goes.
+    fn evict_sightings(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, at: u64) {
+        let cutoff = at.saturating_sub(crate::neighbours::MAX_ADDRESSES as u64 / 2);
+        let now = Timestamp::now();
+        let file = self.allows.snapshot();
+        let listed: std::collections::HashSet<IpAddr> = file
+            .allows
+            .iter()
+            .filter(|a| a.kind == picket_api::logs::AllowKind::Ip && a.expires_at > now)
+            .flat_map(|a| a.addresses.iter())
+            .filter_map(|x| x.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+            .collect();
+        g.retain(|ip, &mut (_, seen)| seen > cutoff || listed.contains(ip));
+        if g.len() > crate::neighbours::MAX_ADDRESSES {
+            g.clear();
+        }
     }
 
     /// [`Self::holds`] for the device with key text `device`.
@@ -1954,6 +1993,9 @@ impl FwClient {
                 let restore = old.filter(|e| current_owner.is_none_or(|o| e.allow_owner == Some(o)));
                 let allow = restore.map_or(0, |e| e.allow_exp);
                 let exp = cur.dns_exp.max(allow);
+                if exp < cur.exp() {
+                    self.undercut(k);
+                }
                 if exp <= now {
                     sh.remove(k);
                     out.delete(*k);
@@ -1972,6 +2014,18 @@ impl FwClient {
             }
         }
         out.finish();
+    }
+
+    /// Marks the flight of an answer whose `ensure` for `k` awaits its ack, as a delete or a
+    /// shorter `ensure` for the key is queued behind it: the shadow map takes the answer's expiry
+    /// only with the ack, so the ack is followed by an `ensure` for what the answer wants, even
+    /// when that matches what it carried, and the answer waits for that one ([`Self::complete`]).
+    /// Under the shadow lock, before `inflight`.
+    fn undercut(&self, k: &FwKey) {
+        if let Some(f) = self.inflight().get_mut(k) {
+            f.correct = true;
+            f.undercut = true;
+        }
     }
 
     /// Sets the allow expiry of `keys` (a revoke: `None`; a re-time: the new expiry in seconds
@@ -2003,12 +2057,51 @@ impl FwClient {
         self.write_allow(keys, Some(secs), Some(device), true);
     }
 
+    /// Ends `device`'s IP allow on those of `keys` whose address another device owns now
+    /// ([`Self::holds`]), checked under the shadow lock with the write, as a move's cleanup
+    /// checks, and returns them: a key whose address is `device`'s again is left as it is. For a
+    /// caller that picked `keys` from a snapshot of the neighbour table, which can be older.
+    pub fn revoke_moved(&self, device: &str, keys: &[FwKey]) -> Vec<FwKey> {
+        let owner = owner_of(device);
+        let mut out = Outbox::new(self);
+        let moved = {
+            let mut sh = self.shadow();
+            let moved: Vec<FwKey> = keys
+                .iter()
+                .filter(|k| k.src.is_some_and(|ip| !self.holds(owner, &ip)))
+                .copied()
+                .collect();
+            self.write_allow_in(&mut sh, &mut out, &moved, None, Some(device), false);
+            moved
+        };
+        out.finish();
+        moved
+    }
+
     /// Writes the allow expiry of `keys`; with `device`, only where `device` holds the allow,
     /// and with `on_its_address` also only where the address is still `device`'s.
     fn write_allow(&self, keys: &[FwKey], secs: Option<u64>, device: Option<&str>, on_its_address: bool) {
         if keys.is_empty() {
             return;
         }
+        let mut out = Outbox::new(self);
+        {
+            let mut sh = self.shadow();
+            self.write_allow_in(&mut sh, &mut out, keys, secs, device, on_its_address);
+        }
+        out.finish();
+    }
+
+    /// [`Self::write_allow`] under the shadow lock, the ops queued on `out`.
+    fn write_allow_in(
+        &self,
+        sh: &mut Shadow,
+        out: &mut Outbox<'_>,
+        keys: &[FwKey],
+        secs: Option<u64>,
+        device: Option<&str>,
+        on_its_address: bool,
+    ) {
         // With the firewall out of use the helper is sent nothing, but the shadow map still
         // takes the change: it is what the firewall reconciles to once it is in use again, and a
         // revoke it missed would put the revoked allow back then.
@@ -2016,48 +2109,36 @@ impl FwClient {
         let now = self.now_s();
         let new_allow = secs.map(|s| now + s).unwrap_or(0);
         let guard = device.map(owner_of);
-        let mut out = Outbox::new(self);
-        {
-            let mut sh = self.shadow();
-            for k in keys {
-                let Some(e) = sh.get(k).copied() else { continue };
-                if let Some(owner) = guard {
-                    // A re-time that would keep the allow on longer skips an address another
-                    // device owns now (its move's cleanup takes the entry); one that ends it
-                    // sooner only narrows the device's own allow, and always goes ahead.
-                    let later = new_allow > e.allow_exp;
-                    let moved = on_its_address && later && k.src.is_some_and(|ip| !self.holds(owner, &ip));
-                    if e.allow_owner != Some(owner) || moved {
-                        continue;
-                    }
-                }
-                let old = e.exp();
-                let new = e.dns_exp.max(new_allow);
-                sh.set_exps(k, e.dns_exp, e.dns_owner, new_allow, e.allow_owner, now);
-                if new == old {
+        for k in keys {
+            let Some(e) = sh.get(k).copied() else { continue };
+            if let Some(owner) = guard {
+                // A re-time that would keep the allow on longer skips an address another
+                // device owns now (its move's cleanup takes the entry); one that ends it
+                // sooner only narrows the device's own allow, and always goes ahead.
+                let later = new_allow > e.allow_exp;
+                let moved = on_its_address && later && k.src.is_some_and(|ip| !self.holds(owner, &ip));
+                if e.allow_owner != Some(owner) || moved {
                     continue;
                 }
-                // An answer's `ensure` still awaiting its ack went out before this one lowers
-                // the key, and the shadow map takes its expiry only with the ack: the ack is
-                // followed by an `ensure` for what the answer wants ([`Self::complete`]), even
-                // when that matches what it carried.
-                if send
-                    && new < old
-                    && let Some(f) = self.inflight().get_mut(k)
-                {
-                    f.correct = true;
+            }
+            let old = e.exp();
+            let new = e.dns_exp.max(new_allow);
+            sh.set_exps(k, e.dns_exp, e.dns_owner, new_allow, e.allow_owner, now);
+            if new == old {
+                continue;
+            }
+            if send && new < old {
+                self.undercut(k);
+            }
+            if new <= now {
+                sh.remove(k);
+                if send {
+                    out.delete(*k);
                 }
-                if new <= now {
-                    sh.remove(k);
-                    if send {
-                        out.delete(*k);
-                    }
-                } else if send {
-                    out.ensure(&mut sh, *k, new - now);
-                }
+            } else if send {
+                out.ensure(sh, *k, new - now);
             }
         }
-        out.finish();
     }
 
     /// Re-sends active IP allows from `allows.json` once the clock is synchronised: an ensure for
@@ -3812,6 +3893,7 @@ mod tests {
                 reserved: true,
                 generation: 0,
                 seen: None,
+                undercut: false,
             },
         );
         let mut op = FwClient::op(OpKind::Ensure, k, 600, None);
@@ -4153,6 +4235,7 @@ mod tests {
                 reserved: false,
                 generation: 0,
                 seen: None,
+                undercut: false,
             },
         );
         let mut op = FwClient::op(OpKind::Ensure, k, 600, None);
@@ -4911,6 +4994,156 @@ mod tests {
             "the kernel keeps the answer's entry: {:?}",
             ops_on(&f, &k)
         );
+    }
+
+    /// As above, the answer itself waits for that correction's ack, not the first one: the
+    /// kernel may have dropped the entry by then, and a refused correction mustn't let it out.
+    #[tokio::test]
+    async fn an_answer_whose_key_a_revoke_lowered_waits_for_the_correction() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = [0x02, 0, 0, 0, 0, 1];
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c.grant_allow(&a_text, &[ip], k.dst, 60).await.unwrap();
+        c.shadow().unconfirm(&k);
+        let sent = ops_on(&f, &k).len();
+        let (first, fix) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        f.st().pause_ensure = Some(Arc::clone(&first));
+        let answer = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, a, k.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || ops_on(&f, &k).len() > sent).await);
+        c.revoke_allow(&a_text, &keys);
+        // The correction is held in turn.
+        f.st().pause_ensure = Some(Arc::clone(&fix));
+        first.notify_one();
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)[sent..]
+                .iter()
+                .map(|(ensure, _)| *ensure)
+                .eq([true, false, true]))
+            .await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !answer.is_finished(),
+            "the answer left before the correction was acked"
+        );
+        fix.notify_one();
+        let out = answer.await.unwrap();
+        assert!(!out.servfail(), "{out:?}");
+        assert!(c.live_exp(&k).is_some());
+    }
+
+    /// A grant undone (its ack didn't come in time) while a DNS answer's `ensure` for the same
+    /// key awaits its ack queues a delete behind that `ensure`: the ack is followed by an
+    /// `ensure` for the answer, so the kernel keeps the answer's entry.
+    #[tokio::test]
+    async fn an_undone_grant_while_an_answers_ensure_awaits_its_ack_keeps_the_answers_entry() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let a = [0x02, 0, 0, 0, 0, 1];
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        let a_text = crate::neighbours::format_mac(&a);
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let (out, ()) = tokio::join!(ensure_mac(&c, ip, a, k.dst, 600), async {
+            assert!(until(Duration::from_secs(5), || !ops_on(&f, &k).is_empty()).await);
+            // The helper holds the answer's ensure, so the grant's ack doesn't come in time.
+            assert!(c.grant_allow(&a_text, &[ip], k.dst, 60).await.is_err());
+            pause.notify_one();
+        });
+        assert!(!out.servfail(), "{out:?}");
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(c.live_exp(&k).is_some(), "the answer's entry is live");
+        // The grant's ensure and the undo's delete reach the helper behind the answer's ensure;
+        // an ensure follows.
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)
+                .iter()
+                .any(|(ensure, _)| !ensure))
+            .await,
+            "{:?}",
+            ops_on(&f, &k)
+        );
+        assert!(
+            until(Duration::from_secs(5), || ops_on(&f, &k)
+                .last()
+                .is_some_and(|(ensure, _)| *ensure))
+            .await,
+            "the kernel keeps the answer's entry: {:?}",
+            ops_on(&f, &k)
+        );
+    }
+
+    /// A revoke of the addresses a caller picked from an older snapshot as moved checks each
+    /// again: one that is the device's again keeps its allow, and only one another device owns
+    /// now is revoked and reported.
+    #[tokio::test]
+    async fn a_revoke_of_moved_addresses_spares_one_that_came_back() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0x02, 0, 0, 0, 0, 1], [0x02, 0, 0, 0, 0, 2]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+        let a_text = crate::neighbours::format_mac(&a);
+        let keys = c.grant_allow(&a_text, &[ip], k.dst, 600).await.unwrap();
+        // A snapshot showed the address with b; it is a's again.
+        assert!(c.revoke_moved(&a_text, &keys).is_empty());
+        assert!(c.holds_allow(&a_text, &k));
+        c.neighbours.replace(&[(ip, b)]);
+        assert_eq!(c.revoke_moved(&a_text, &keys), keys);
+        assert!(!c.holds_allow(&a_text, &k));
+    }
+
+    /// Making room in the last-seen record at its bound keeps the sighting of an address an
+    /// active IP allow lists, however old: with the watch's event for a move lost, the allow's
+    /// device can still extend it there once the address has aged out.
+    #[tokio::test]
+    async fn a_sighting_an_active_allow_lists_outlives_the_bound() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b) = ([0xaa, 0, 0, 0, 0, 1], [0xbb, 0, 0, 0, 0, 2]);
+        let x: IpAddr = "192.168.1.50".parse().unwrap();
+        let dst: IpAddr = "100.100.100.100".parse().unwrap();
+        c.neighbours.replace(&[(x, a)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+        // x moves to b; the watch's event for it never arrives.
+        c.neighbours.replace(&[(x, b)]);
+        let b_text = crate::neighbours::format_mac(&b);
+        c.grant_allow(&b_text, &[x], dst, 600).await.unwrap();
+        let mut stored = crate::allows::tests::allow("b-1", picket_api::logs::AllowKind::Ip, 600);
+        stored.device = b_text.clone();
+        stored.source_addr = x.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![x.to_string()];
+        c.allows.upsert(stored).unwrap();
+        c.neighbours.replace(&[]);
+        // Other addresses fill the record past its bound.
+        for i in 0..=crate::neighbours::MAX_ADDRESSES as u32 + 1 {
+            c.saw(
+                IpAddr::from((0x0a00_0000 | i).to_be_bytes()),
+                [0x02, 0, 0, 0, 0, 9],
+            );
+        }
+        assert!(c.last_seen.lock().unwrap().len() <= crate::neighbours::MAX_ADDRESSES + 1);
+        c.grant_allow(&b_text, &[x], dst, 900).await.unwrap();
     }
 
     /// A move the watch handles while an answer's ensure awaits its ack revokes the flight and

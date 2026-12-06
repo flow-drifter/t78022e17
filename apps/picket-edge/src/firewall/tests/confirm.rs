@@ -500,6 +500,7 @@ async fn ops_the_queue_refused_are_failed_even_when_their_caller_panics() {
                 reserved: true,
                 generation: 0,
                 seen: None,
+                undercut: false,
             },
         );
         sh.reserve(1, k.set);
