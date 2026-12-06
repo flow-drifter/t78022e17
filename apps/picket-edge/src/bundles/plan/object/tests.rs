@@ -72,6 +72,7 @@ struct World {
     set_heads: BTreeMap<String, SetHead>,
     outside: u64,
     waitable: u64,
+    pinned: HashMap<*const (), usize>,
     leftover: bool,
     /// Each step its own batch ([`Start::step_by_step`]).
     step_by_step: bool,
@@ -120,6 +121,7 @@ impl World {
             cold_ok: false,
             outside: self.outside,
             waitable: self.waitable,
+            pinned: &self.pinned,
             leftover: self.leftover,
             step_by_step: self.step_by_step,
             split_staged: false,
@@ -1304,6 +1306,7 @@ fn a_whole_step_of_a_running_bundle_is_costed_whole() {
         cold_ok: false,
         outside: 0,
         waitable: 0,
+        pinned: &w.pinned,
         leftover: false,
         step_by_step: false,
         split_staged: false,
@@ -1378,6 +1381,7 @@ fn split_mode_of(w: &World, t: &ActivationTarget, bundle: &str) -> Mode {
         cold_ok: false,
         outside: w.outside,
         waitable: w.waitable,
+        pinned: &w.pinned,
         leftover: w.leftover,
         step_by_step: false,
         split_staged: false,
@@ -1581,4 +1585,527 @@ fn plan_object_classifies_several_and_staged_for_counts() {
     assert_eq!(c_single.by_mode.get("one_batch"), Some(&1));
     assert_eq!(c_single.by_mode.get("several"), None);
     assert_eq!(c_single.by_mode.get("staged"), None);
+}
+
+#[test]
+fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle() {
+    use picket_bundle::alloc::Allowance;
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+    use picket_bundle::matcher::{Cold, LoadedParts};
+    use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
+    use picket_bundle::rich::{EntityCache, RichSegment};
+    use picket_rules::psl::PublicSuffixList;
+
+    let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+    let psl = PublicSuffixList::parse(&psl_text);
+    let cache = EntityCache::new();
+
+    let build_and_load = |name: &str, domain: &str, entity: Option<&str>| {
+        let line = match entity {
+            Some(ent) => format!("||{domain}^$denyallow={ent}.*"),
+            None => format!("||{domain}^"),
+        };
+        let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Subdomains, jiff::Timestamp::now());
+        let mut rules = Vec::new();
+        parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+        let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+        let built = build(&compiled, &BuildOptions::new(name, BundlePurpose::Block)).unwrap();
+        let head_id: Arc<str> = built.head_blob.id.as_str().into();
+        let allowance = Allowance::unlimited();
+        let rich = match built.head.segment(RICH) {
+            Some(id) => load_rich_within_cached(id, &built.blobs[id], &allowance, Some(&cache)).unwrap(),
+            None => Arc::new(RichSegment::empty()),
+        };
+        let mut hot = Vec::new();
+        for s in &built.head.shards {
+            let manifest = built.blobs[&s.base].as_slice();
+            let m = Manifest::from_bytes(manifest).unwrap();
+            let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
+            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let shard = HotShard::load_within(
+                name,
+                Arc::clone(&head_id),
+                built.head.hash_seed,
+                s.base_seq,
+                HotBaseBlobs {
+                    base_id: &s.base,
+                    manifest,
+                    fst,
+                    bf8,
+                },
+                Arc::clone(&rich),
+                &allowance,
+            )
+            .unwrap();
+            hot.push(Arc::new(shard));
+        }
+        let pat_id = built.head.segment(PATTERNS).unwrap();
+        let patterns = PatternsPart::load_within(
+            Arc::clone(&head_id),
+            pat_id,
+            built.blobs[pat_id].as_slice(),
+            picket_bundle::patterns::DEFAULT_BUDGET,
+            Arc::clone(&rich),
+            &allowance,
+        )
+        .unwrap();
+        let bundle = Bundle::assemble(
+            &built.head,
+            head_id,
+            LoadedParts {
+                hot,
+                cold: Cold::None,
+                ip: Vec::new(),
+                patterns,
+            },
+        )
+        .unwrap();
+        (built, bundle)
+    };
+
+    // Active bundles `a` and `b` share the cached entity trie for `corp.*`.
+    let (a_built, a_bundle) = build_and_load("a", "a.example", Some("corp"));
+    let (b_built, b_bundle) = build_and_load("b", "b.example", Some("corp"));
+    // Replacement head for `a` changes hash_seed (forcing WholeStep) and drops the entity.
+    let (mut a_new_built, _) = build_and_load("a", "a2.example", None);
+    a_new_built.head.hash_seed = a_built.head.hash_seed.wrapping_add(1);
+    // Replacement head for `a` that keeps the `corp.*` entity while `b` stays active.
+    let (mut a_keep_entity_built, a_keep_entity_bundle) = build_and_load("a", "a3.example", Some("corp"));
+    a_keep_entity_built.head.hash_seed = a_built.head.hash_seed.wrapping_add(2);
+
+    let shared_trie =
+        a_bundle.memory_usage() + b_bundle.memory_usage() - Bundle::memory_of([&a_bundle, &b_bundle]);
+    assert!(shared_trie > 0);
+    let a_exclusive =
+        to_u64(Bundle::memory_of([&a_bundle, &b_bundle]).saturating_sub(b_bundle.memory_usage()));
+
+    let mut w = World::default();
+    let a_old_id = a_built.head_blob.id.clone();
+    let b_old_id = b_built.head_blob.id.clone();
+    let a_new_id = "head-a-new".to_owned();
+    let a_keep_id = "head-a-keep-entity".to_owned();
+    w.know(&a_built, &a_old_id);
+    w.know(&b_built, &b_old_id);
+    w.know(&a_new_built, &a_new_id);
+    w.know(&a_keep_entity_built, &a_keep_id);
+    let actual_union_keep = to_u64(Bundle::memory_of([&a_keep_entity_bundle, &b_bundle]));
+    w.active.insert("a".into(), Arc::new(a_bundle));
+    w.active.insert("b".into(), Arc::new(b_bundle));
+    w.running.insert("a".into(), a_old_id);
+    w.running.insert("b".into(), b_old_id.clone());
+
+    let home = policy(&[("home", profile(&[], &["a", "b"]))], 64);
+    w.config(&home);
+
+    // 1. Normal plan: `a` changes hash_seed (staged whole replacement) and `b` is dropped at
+    // phase 3; total phase-3 frees must equal `plan.start` without double-subtracting the shared
+    // entity trie.
+    let t = target(&home, &[("a", &a_new_id)]);
+    let plan = w.plan(&t);
+    assert_eq!(plan.outcome, Outcome::Normal);
+    assert_eq!(plan.modes["b"], Mode::Dropped);
+    let total_frees: u64 = plan.steps.iter().map(|st| st.frees).sum();
+    assert_eq!(
+        total_frees, plan.start,
+        "staged + dropped frees must count the shared entity trie once"
+    );
+
+    // 2. Degraded WholeStep on `a` (runs in tier 2 before `b` drops at phase 3): replacing `a`
+    // must free only `a`'s exclusive bytes (NOT the shared trie still owned by `b`), and phase 3
+    // (`b` dropped) frees the remaining memory (`b`'s exclusive + shared trie).
+    let s = Start {
+        target: &t,
+        old: w.old.as_ref(),
+        active: &w.active,
+        heads: &w.heads,
+        sets: &w.sets,
+        set_heads: &w.set_heads,
+        cold_ok: false,
+        outside: 0,
+        waitable: 0,
+        pinned: &w.pinned,
+        leftover: false,
+        step_by_step: false,
+        split_staged: false,
+    };
+    let item_a = Item {
+        id: "a".into(),
+        head_id: a_new_id.as_str().into(),
+        head: &w.heads[&a_new_id],
+        cur: Some(&*w.active["a"]),
+        layer: Layer::None,
+    };
+    let ctx = Ctx {
+        s: &s,
+        items: vec![item_a],
+    };
+    let mut modes = BTreeMap::new();
+    modes.insert("a".into(), Mode::WholeStep(vec![StageReason::HashSeed]));
+    modes.insert("b".into(), Mode::Dropped);
+    let steps = sequence(&ctx, &modes, Shape::Degraded);
+    let whole_step = steps
+        .iter()
+        .find(|st| st.bundle.as_deref() == Some("a") && st.kind == Some(StepKind::Whole))
+        .expect("whole step for a");
+    assert_eq!(
+        whole_step.frees, a_exclusive,
+        "replacing a must not subtract shared trie held by b"
+    );
+    let phase3 = steps.last().expect("phase 3 step");
+    assert_eq!(
+        whole_step.frees + phase3.frees,
+        plan.start,
+        "total planned frees across whole step + phase 3 must equal start"
+    );
+
+    // 3. Replacement of `a` that keeps the shared entity while `b` stays active: `Head` does not
+    // advertise entity hashes and `EntityCache` reuse is opportunistic, so `builds` conservatively
+    // budgets the standalone head hint while `frees` excludes `b`'s shared trie; planned `steady`
+    // is a sound conservative upper bound over the actual allocation union (never undercounting).
+    let t_keep = target(&home, &[("a", &a_keep_id), ("b", &b_old_id)]);
+    let plan_keep = w.plan(&t_keep);
+    assert_eq!(plan_keep.outcome, Outcome::Normal);
+    assert_eq!(plan_keep.modes["b"], Mode::Unchanged);
+    let keep_frees: u64 = plan_keep.steps.iter().map(|st| st.frees).sum();
+    assert_eq!(
+        keep_frees, a_exclusive,
+        "replacing `a` while `b` remains active must free only `a`'s exclusive bytes"
+    );
+    assert!(
+        plan_keep.steady >= actual_union_keep,
+        "planned steady ({}) must conservatively bound the actual allocation union ({actual_union_keep})",
+        plan_keep.steady
+    );
+}
+
+#[test]
+fn cold_settle_unchanged_rich_frees_full_cold_and_keeps_rich_live() {
+    use picket_bundle::alloc::Allowance;
+    use picket_bundle::head::{
+        COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH,
+    };
+    use picket_bundle::matcher::{Cold, ColdPart, LoadedParts};
+    use picket_bundle::page::PAGE_SIZE;
+    use picket_bundle::reader::{
+        ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached,
+    };
+    use picket_bundle::rich::{EntityCache, RichSegment};
+    use picket_rules::compile::Part;
+    use picket_rules::psl::PublicSuffixList;
+
+    let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+    let psl = PublicSuffixList::parse(&psl_text);
+    let cache = EntityCache::new();
+
+    let build_and_load = |name: &str, hot_domain: &str, cold_count: usize| {
+        let mut lines = vec![format!("||{hot_domain}^$denyallow=corp.*")];
+        for i in 0..cold_count {
+            lines.push(format!("||cold{i:04}.example^"));
+        }
+        let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Subdomains, jiff::Timestamp::now());
+        let mut rules = Vec::new();
+        parse_lines(lines.join("\n").as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+        let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+        let mut opts = BuildOptions::new(name, BundlePurpose::Block);
+        let route = |k: &str, _: picket_rules::Flags| {
+            if k.contains("cold") { Part::Cold } else { Part::Hot }
+        };
+        opts.part_of = Some(&route);
+        let built = build(&compiled, &opts).unwrap();
+        let head_id: Arc<str> = built.head_blob.id.as_str().into();
+        let allowance = Allowance::unlimited();
+        let rich = match built.head.segment(RICH) {
+            Some(id) => load_rich_within_cached(id, &built.blobs[id], &allowance, Some(&cache)).unwrap(),
+            None => Arc::new(RichSegment::empty()),
+        };
+        let mut hot = Vec::new();
+        for s in &built.head.shards {
+            let manifest = built.blobs[&s.base].as_slice();
+            let m = Manifest::from_bytes(manifest).unwrap();
+            let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
+            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            hot.push(Arc::new(
+                HotShard::load_within(
+                    name,
+                    Arc::clone(&head_id),
+                    built.head.hash_seed,
+                    s.base_seq,
+                    HotBaseBlobs {
+                        base_id: &s.base,
+                        manifest,
+                        fst,
+                        bf8,
+                    },
+                    Arc::clone(&rich),
+                    &allowance,
+                )
+                .unwrap(),
+            ));
+        }
+        let cold = if built.head.cold_shards.is_empty() {
+            Cold::None
+        } else {
+            let mut shards = Vec::new();
+            for s in &built.head.cold_shards {
+                let manifest = built.blobs[&s.base].as_slice();
+                let m = Manifest::from_bytes(manifest).unwrap();
+                let bf8 = built.blobs[&m.files[COLD_BF8].blake3].as_slice();
+                let index = built.blobs[&m.files[COLD_IDX].blake3].clone();
+                let pages = built.blobs[&m.files[COLD_PAGES].blake3].as_slice();
+                shards.push(Arc::new(
+                    ColdShard::load_within(
+                        name,
+                        Arc::clone(&head_id),
+                        built.head.hash_seed,
+                        s.base_seq,
+                        ColdBaseBlobs {
+                            base_id: &s.base,
+                            manifest,
+                            bf8,
+                            index,
+                        },
+                        &pages[..PAGE_SIZE],
+                        &allowance,
+                    )
+                    .unwrap(),
+                ));
+            }
+            Cold::Loaded(Arc::new(
+                ColdPart::new(&built.head.cold_shard_dir, shards, None).unwrap(),
+            ))
+        };
+        let pat_id = built.head.segment(PATTERNS).unwrap();
+        let patterns = PatternsPart::load_within(
+            Arc::clone(&head_id),
+            pat_id,
+            built.blobs[pat_id].as_slice(),
+            picket_bundle::patterns::DEFAULT_BUDGET,
+            Arc::clone(&rich),
+            &allowance,
+        )
+        .unwrap();
+        let bundle = Bundle::assemble(
+            &built.head,
+            head_id,
+            LoadedParts {
+                hot,
+                cold,
+                ip: Vec::new(),
+                patterns,
+            },
+        )
+        .unwrap();
+        (built, bundle)
+    };
+
+    // Active `a` has a large cold part (exceeding its rich segment size) AND shares entity trie
+    // `corp.*` with active `b`. Target drops `a`'s cold part while keeping `a`'s `rich.json`
+    // identical, and drops `b` at phase 3.
+    let (a_old_built, a_bundle) = build_and_load("a", "a.example", 2500);
+    let (b_old_built, b_bundle) = build_and_load("b", "b.example", 0);
+    let (a_new_built, _) = build_and_load("a", "a.example", 0);
+    assert_eq!(
+        a_old_built.head.segment(RICH),
+        a_new_built.head.segment(RICH),
+        "rich.json must be unchanged across a's cold-only update"
+    );
+    let cold_bytes = match a_bundle.cold() {
+        Cold::Loaded(cp) => to_u64(cp.memory_usage()),
+        _ => panic!("expected loaded cold part on a"),
+    };
+    let old_rich = to_u64(a_bundle.patterns().rich.memory_usage());
+    assert!(
+        cold_bytes >= old_rich,
+        "test requires cold_bytes ({cold_bytes}) >= old_rich ({old_rich})"
+    );
+    let b_exclusive =
+        to_u64(Bundle::memory_of([&a_bundle, &b_bundle]).saturating_sub(a_bundle.memory_usage()));
+
+    let mut w = World::default();
+    let a_old_id = a_old_built.head_blob.id.clone();
+    let b_old_id = b_old_built.head_blob.id.clone();
+    let a_new_id = a_new_built.head_blob.id.clone();
+    w.know(&a_old_built, &a_old_id);
+    w.know(&b_old_built, &b_old_id);
+    w.know(&a_new_built, &a_new_id);
+    w.active.insert("a".into(), Arc::new(a_bundle));
+    w.active.insert("b".into(), Arc::new(b_bundle));
+    w.running.insert("a".into(), a_old_id);
+    w.running.insert("b".into(), b_old_id);
+
+    let home = policy(&[("home", profile(&[], &["a", "b"]))], 64);
+    w.config(&home);
+
+    let t = target(&home, &[("a", &a_new_id)]);
+    let plan = plan_object(&Start {
+        target: &t,
+        old: w.old.as_ref(),
+        active: &w.active,
+        heads: &w.heads,
+        sets: &w.sets,
+        set_heads: &w.set_heads,
+        cold_ok: true,
+        outside: 0,
+        waitable: 0,
+        pinned: &w.pinned,
+        leftover: false,
+        step_by_step: false,
+        split_staged: false,
+    });
+    assert_eq!(plan.outcome, Outcome::Normal);
+    assert_eq!(plan.modes["b"], Mode::Dropped);
+
+    let settle = plan
+        .steps
+        .iter()
+        .find(|st| st.bundle.as_deref() == Some("a") && st.kind == Some(StepKind::ColdSettle))
+        .expect("ColdSettle step for a");
+    assert_eq!(
+        settle.frees, cold_bytes,
+        "unchanged rich.json must not reduce ColdSettle frees by the shared entity trie"
+    );
+
+    let phase3 = plan.steps.last().expect("phase 3 step");
+    assert_eq!(
+        phase3.frees, b_exclusive,
+        "dropping b must free only b's exclusive bytes because a still keeps its shared rich segment live"
+    );
+}
+
+#[test]
+fn drop_layers_after_cold_settle_rich_replace_frees_full_pre_existing_layer() {
+    use picket_bundle::alloc::Allowance;
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+    use picket_bundle::matcher::{Cold, LoadedParts};
+    use picket_bundle::overrides::{OverridesBuilder, OverridesPart};
+    use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
+    use picket_bundle::rich::RichSegment;
+    use picket_bundle::value::Value;
+    use picket_rules::entity::EntityTable;
+    use picket_rules::psl::PublicSuffixList;
+
+    let psl_text: String = (0..120).map(|i| format!("tld{i:03}\n")).collect();
+    let psl = PublicSuffixList::parse(&psl_text);
+
+    let build_and_load = |name: &str, line: &str| {
+        let cfg = ParseConfig::new(Format::Adblock, DomainsAs::Subdomains, jiff::Timestamp::now());
+        let mut rules = Vec::new();
+        parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+        let compiled = compile_rules(&rules, &CompileOptions::new(BundlePurpose::Block, Some(&psl)));
+        let built = build(&compiled, &BuildOptions::new(name, BundlePurpose::Block)).unwrap();
+        let head_id: Arc<str> = built.head_blob.id.as_str().into();
+        let allowance = Allowance::unlimited();
+        let rich = match built.head.segment(RICH) {
+            Some(id) => load_rich_within_cached(id, &built.blobs[id], &allowance, None).unwrap(),
+            None => Arc::new(RichSegment::empty()),
+        };
+        let mut hot = Vec::new();
+        for s in &built.head.shards {
+            let manifest = built.blobs[&s.base].as_slice();
+            let m = Manifest::from_bytes(manifest).unwrap();
+            let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
+            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            hot.push(Arc::new(
+                HotShard::load_within(
+                    name,
+                    Arc::clone(&head_id),
+                    built.head.hash_seed,
+                    s.base_seq,
+                    HotBaseBlobs {
+                        base_id: &s.base,
+                        manifest,
+                        fst,
+                        bf8,
+                    },
+                    Arc::clone(&rich),
+                    &allowance,
+                )
+                .unwrap(),
+            ));
+        }
+        let pat_id = built.head.segment(PATTERNS).unwrap();
+        let patterns = PatternsPart::load_within(
+            Arc::clone(&head_id),
+            pat_id,
+            built.blobs[pat_id].as_slice(),
+            picket_bundle::patterns::DEFAULT_BUDGET,
+            Arc::clone(&rich),
+            &allowance,
+        )
+        .unwrap();
+        let bundle = Bundle::assemble(
+            &built.head,
+            head_id,
+            LoadedParts {
+                hot,
+                cold: Cold::None,
+                ip: Vec::new(),
+                patterns,
+            },
+        )
+        .unwrap();
+        (built, bundle)
+    };
+
+    // Active `a` carries a large rich segment `R` AND a smaller pre-existing activation layer `L`
+    // (`R > L`). Target replaces `a`'s rich segment via `ColdSettle` while dropping `L` at phase 3.
+    let (a_old_built, a_base) = build_and_load("a", "||a.example^$denyallow=corp.*");
+    let (a_new_built, _) = build_and_load("a", "||a.example^");
+    let a_old_id = a_old_built.head_blob.id.clone();
+    let a_new_id = a_new_built.head_blob.id.clone();
+
+    let mut ob = OverridesBuilder::new(
+        BundlePurpose::Block,
+        a_old_built.head.hash_seed,
+        &EntityTable::default(),
+    );
+    ob.key(
+        b"example.override",
+        Value::flags_only(picket_rules::Flags::ALL_ALLOW),
+        [],
+    );
+    let (ov_blob, ov_ref) = ob.finish().unwrap().file.expect("overrides blob");
+    let ov_part = OverridesPart::load_within(
+        a_old_id.as_str().into(),
+        &ov_ref,
+        &ov_blob.bytes,
+        a_old_built.head.hash_seed,
+        &Allowance::unlimited(),
+    )
+    .unwrap();
+    let a_with_layer = a_base.with_overrides(vec![ov_part]).unwrap();
+
+    let rich_bytes = to_u64(a_with_layer.patterns().rich.memory_usage());
+    let layer_bytes = to_u64(a_with_layer.layer_bytes());
+    assert!(
+        rich_bytes > layer_bytes && layer_bytes > 0,
+        "test requires rich_bytes ({rich_bytes}) > layer_bytes ({layer_bytes}) > 0"
+    );
+
+    let mut w = World::default();
+    w.know(&a_old_built, &a_old_id);
+    w.know(&a_new_built, &a_new_id);
+    w.active.insert("a".into(), Arc::new(a_with_layer));
+    w.running.insert("a".into(), a_old_id);
+
+    let home = policy(&[("home", profile(&[], &["a"]))], 64);
+    w.config(&home);
+
+    let t = target(&home, &[("a", &a_new_id)]);
+    let plan = w.plan(&t);
+    assert_eq!(plan.outcome, Outcome::Normal);
+
+    let settle = plan
+        .steps
+        .iter()
+        .find(|st| st.bundle.as_deref() == Some("a") && st.kind == Some(StepKind::ColdSettle))
+        .expect("ColdSettle step replacing a's rich segment");
+    assert_eq!(settle.frees, rich_bytes);
+
+    let phase3 = plan.steps.last().expect("phase 3 step");
+    assert!(
+        phase3.frees >= layer_bytes,
+        "phase 3 frees ({}) must include the full pre-existing layer ({layer_bytes}), not saturate against dropped rich ({rich_bytes})",
+        phase3.frees
+    );
 }
