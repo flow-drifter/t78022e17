@@ -54,8 +54,8 @@ pub struct Runtime {
     pub publisher: Arc<publish::Publisher>,
     pub releases: Arc<releases::Releases>,
     pub spikes: status::SpikeTracker,
-    /// Per-edge CSR admission (`POST /v1/csr`).
-    pub csr: crate::edge_api::api::CsrLimiter,
+    /// CSR admission per registration (`POST /v1/csr`); the commit hook retires ended ones.
+    pub csr: Arc<crate::edge_api::api::CsrLimiter>,
     /// The configuration generation the registry was refreshed from and every edge's config
     /// re-rendered for (the render itself is the publisher's: [`publish::Publisher::idle`]).
     pub config_seen: crate::config::Seen,
@@ -112,13 +112,13 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     // registry stale, so the edge port asks the database, which the commit has reached, until a
     // refresh succeeds; the retry below reads it again. Installed before the first load, which
     // runs on the writer too, so no commit falls between the two.
-    let hub = rt.hub.clone();
+    let (hub, csr) = (rt.hub.clone(), rt.csr.clone());
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
             // Stale while it reads, so admissions ask the database the commit has reached rather
             // than a registry it may be replacing; a refresh that succeeds clears the mark.
             hub.mark_registry_stale();
-            if let Err(e) = hub.refresh_registry(c) {
+            if let Err(e) = follow_registry(&hub, &csr, c) {
                 tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; asking the database until a retry succeeds");
             }
         })),
@@ -180,10 +180,10 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
                 wait = REFRESH_RETRY_MIN;
                 continue;
             }
-            let hub = st.edges.hub.clone();
+            let (hub, csr) = (st.edges.hub.clone(), st.edges.csr.clone());
             match st
                 .db
-                .write(move |c| Ok::<_, anyhow::Error>(hub.refresh_registry(c)?))
+                .write(move |c| Ok::<_, anyhow::Error>(follow_registry(&hub, &csr, c)?))
                 .await
             {
                 Ok(()) => wait = REFRESH_RETRY_MIN,
@@ -618,6 +618,18 @@ pub async fn approve_pending(
     add(config, edge, actor).await
 }
 
+/// Refreshes the key registry from core.db (on the writer: each commit's hook) and retires the
+/// CSR allowances of registrations that ended with it ([`hub::Incarnations`]).
+pub fn follow_registry(
+    hub: &hub::Hub,
+    csr: &crate::edge_api::api::CsrLimiter,
+    c: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    hub.refresh_registry(c)?;
+    csr.retire(&hub.incarnations());
+    Ok(())
+}
+
 /// The registered edge holding `key`, if any (the edge API pins by it).
 pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> {
     let key = normalize_key(key)?;
@@ -641,9 +653,8 @@ pub async fn holds_key(db: &Db, edge: &str, key: &str) -> CoreResult<bool> {
     db.read(move |c| holds_key_on(c, &edge, &key)).await
 }
 
-/// [`holds_key`] on a connection the caller has: on core.db's writer, the answer is ordered with
-/// every configuration commit (the edge API's CSR admission, `edge_api::api::CsrLimiter`).
-pub fn holds_key_on(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
+/// [`holds_key`] on a connection the caller has.
+fn holds_key_on(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
     let key = normalize_key(key)?;
     Ok(c.query_row(
         "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",

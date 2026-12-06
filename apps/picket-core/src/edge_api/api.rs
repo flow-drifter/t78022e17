@@ -121,6 +121,29 @@ fn key_gone() -> Response {
     )
 }
 
+/// `503`: the edge's registration isn't settled yet (the registry follows a commit a moment after
+/// it, or a refresh failed); the edge retries.
+fn unsettled() -> Response {
+    let mut r = error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "the edge's registration is being updated; retry later",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
+}
+
+/// The refusal of a CSR whose registration (`incarnation`) is no longer `peer`'s edge's: `403`
+/// when it ended, `503` while the incarnations are doubted; `None` while it is.
+fn registration_ended(state: &SharedState, peer: &EdgePeer, incarnation: u64) -> Option<Response> {
+    let now = state.edges.hub.incarnations();
+    if now.doubted() {
+        return Some(unsettled());
+    }
+    (now.of(&peer.edge_id, &peer.fingerprint) != Some(incarnation)).then(key_gone)
+}
+
 /// `503` with `Retry-After`: the edge retries the batch.
 fn unavailable(edge: &str, e: &IngestError) -> Response {
     tracing::warn!(edge = %edge, error = %e, "log batch not stored; the edge retries");
@@ -178,23 +201,25 @@ fn clock_refusal() -> Response {
     )
 }
 
-/// CSR admission: each edge's current registration (the edge and the key core.db has for it)
-/// counts in a window of its own (fixed windows), one window per edge.
+/// CSR admission: each registration's allowance, for its incarnation
+/// ([`crate::edges::hub::Incarnations`]: a number that only grows, new with every registration,
+/// kept through edits that leave the edge's key as it was). One window per edge (fixed windows),
+/// counting the incarnation it was opened for.
 ///
-/// A request whose key is the one its edge's window counts takes from it ([`CsrLimiter::admit`]).
-/// Any other key's (a key change, the edge's first CSR in a window, or a replaced key's request
-/// that passed its checks just before the change) is [`CsrAdmission::Unbound`]: core.db is asked,
-/// on its writer, whether that key is the edge's now, and only then does the window follow it
-/// ([`CsrLimiter::bind`]). On the writer that answer is ordered with every key change (a change
-/// commits and refreshes the registry there, in one task), so the window only ever moves to the
-/// key core.db has, never back: a replaced key's late request is refused without counting
-/// anywhere, and the current registration's allowance is never restarted before its window ends.
+/// A CSR is admitted only for the incarnation it began under, while that is still its edge's
+/// ([`CsrLimiter::admit`]). The edge's window follows the incarnation forward only: one opened for
+/// a newer incarnation is never given back to an older one, so an admission that read the
+/// incarnations a moment before a change can't restart the new registration's allowance, and a
+/// new registration (an edge re-created with the same id and key, a key changed away and back)
+/// always starts with a whole one. The commit hook that refreshes the registry retires the
+/// windows of incarnations that ended ([`CsrLimiter::retire`]), so a deleted or replaced
+/// registration's count goes with it.
 ///
-/// Bounded: one window per edge, so key changes add none; the windows held are those of edges
-/// that asked within about the last window, at most the registered edges and the ones deleted
-/// since, and none is refused for lack of room. Ended windows are dropped at most once a window,
-/// so no admission pays for a pass over the others. The lock is taken alone and never held across
-/// an await; [`CsrLimiter::bind`] takes it on the writer, which nothing waits for with it held.
+/// Bounded: at most one window per edge, each for an incarnation that was current when opened;
+/// those of ended incarnations go with the next commit or, at the latest, the window after.
+/// None is refused for room. Ended windows are dropped at most once a window, so no admission
+/// pays for a pass over the others. The lock is taken alone, never held across an await; the
+/// hook takes it on the writer, which nothing waits for with it held.
 #[derive(Default)]
 pub struct CsrLimiter {
     windows: Mutex<CsrWindows>,
@@ -202,17 +227,17 @@ pub struct CsrLimiter {
     pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
 }
 
-/// What [`CsrLimiter`] says of one CSR.
+/// What [`CsrLimiter::admit`] says of one CSR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CsrAdmission {
     /// One CSR taken from the registration's allowance.
     Admitted,
     /// The registration's allowance is spent for this window.
     Spent,
-    /// The edge's window counts another key, or none: ask core.db ([`CsrLimiter::bind`]).
-    Unbound,
-    /// core.db doesn't have the edge registered with this key (any more).
-    NotRegistered,
+    /// The CSR's registration is over (the edge deleted, its key changed, or re-created).
+    Ended,
+    /// The incarnations are doubted (a registry refresh failed): retry later.
+    Unsettled,
 }
 
 /// Tests: the places a CSR can be held ([`CsrLimiter::pause_at`]).
@@ -235,23 +260,15 @@ struct CsrWindows {
     passes: u64,
 }
 
-/// One edge's CSR window: the key it counts, when it began, and the CSRs taken in it.
+/// One edge's CSR window: the incarnation it counts, when it began, and the CSRs taken in it.
 struct CsrWindow {
-    key: String,
+    incarnation: u64,
     start: tokio::time::Instant,
     taken: u32,
 }
 
 impl CsrWindow {
-    fn new(key: &str, now: tokio::time::Instant) -> Self {
-        Self {
-            key: key.to_string(),
-            start: now,
-            taken: 1,
-        }
-    }
-
-    /// Takes one CSR; a window that has ended is followed by the next, for the same key.
+    /// Takes one CSR; a window that has ended is followed by the next, for the same incarnation.
     fn take(&mut self, now: tokio::time::Instant) -> CsrAdmission {
         if now.duration_since(self.start) >= CSR_WINDOW {
             self.start = now;
@@ -268,55 +285,68 @@ impl CsrWindow {
 }
 
 impl CsrLimiter {
-    /// Takes one CSR for `edge` with `key` when the edge's window counts that key; else
-    /// [`CsrAdmission::Unbound`], for [`CsrLimiter::bind`] to settle.
-    pub fn admit(&self, edge: &str, key: &str) -> CsrAdmission {
-        let now = tokio::time::Instant::now();
+    /// Takes one CSR for the registration of `edge` with `key` that began as `incarnation`, while
+    /// `now` (the incarnations, read before the call) still gives it that incarnation.
+    pub fn admit(
+        &self,
+        edge: &str,
+        key: &str,
+        incarnation: u64,
+        now: &crate::edges::hub::Incarnations,
+    ) -> CsrAdmission {
+        if now.doubted() {
+            return CsrAdmission::Unsettled;
+        }
+        if now.of(edge, key) != Some(incarnation) {
+            return CsrAdmission::Ended;
+        }
+        let t = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
-            return CsrAdmission::Spent;
+            return CsrAdmission::Unsettled;
         };
         let w = &mut *g;
-        if w.dropped_at.is_none_or(|t| now.duration_since(t) >= CSR_WINDOW) {
-            w.by_edge.retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
-            w.dropped_at = Some(now);
+        if w.dropped_at.is_none_or(|d| t.duration_since(d) >= CSR_WINDOW) {
+            w.by_edge.retain(|_, e| t.duration_since(e.start) < CSR_WINDOW);
+            w.dropped_at = Some(t);
             w.passes += 1;
         }
         match w.by_edge.get_mut(edge) {
-            Some(e) if e.key == key => e.take(now),
-            _ => CsrAdmission::Unbound,
-        }
-    }
-
-    /// Settles an [`CsrAdmission::Unbound`] CSR. Called on core.db's writer with `current`: whether
-    /// core.db has `edge` registered with `key` now, read in the same writer task, so the answer
-    /// is ordered with every key change. A key core.db has takes the edge's window (a replaced
-    /// key's window ends there) and one CSR from it; any other is refused, counting nowhere.
-    pub fn bind(&self, edge: &str, key: &str, current: bool) -> CsrAdmission {
-        if !current {
-            return CsrAdmission::NotRegistered;
-        }
-        let now = tokio::time::Instant::now();
-        let Ok(mut g) = self.windows.lock() else {
-            return CsrAdmission::Spent;
-        };
-        match g.by_edge.get_mut(edge) {
-            // Bound meanwhile, by another of its CSRs.
-            Some(e) if e.key == key => e.take(now),
+            Some(e) if e.incarnation == incarnation => e.take(t),
+            // Opened for a newer registration: this CSR's is over, whatever `now` said.
+            Some(e) if e.incarnation > incarnation => CsrAdmission::Ended,
             _ => {
-                g.by_edge.insert(edge.to_string(), CsrWindow::new(key, now));
+                w.by_edge.insert(
+                    edge.to_string(),
+                    CsrWindow {
+                        incarnation,
+                        start: t,
+                        taken: 1,
+                    },
+                );
                 CsrAdmission::Admitted
             }
         }
     }
 
-    /// The CSRs `edge` registered with `key` may still have signed in the current window.
-    pub fn remaining(&self, edge: &str, key: &str) -> u32 {
-        let now = tokio::time::Instant::now();
+    /// Drops the windows of incarnations `now` says are over (the commit hook, after the registry
+    /// refresh): a deleted or replaced registration's count goes with it.
+    pub fn retire(&self, now: &crate::edges::hub::Incarnations) {
+        if now.doubted() {
+            return;
+        }
+        if let Ok(mut g) = self.windows.lock() {
+            g.by_edge.retain(|edge, e| !now.ended(edge, e.incarnation));
+        }
+    }
+
+    /// The CSRs `edge`'s registration `incarnation` may still have signed in the current window.
+    pub fn remaining(&self, edge: &str, incarnation: u64) -> u32 {
+        let t = tokio::time::Instant::now();
         let Ok(g) = self.windows.lock() else {
             return 0;
         };
         match g.by_edge.get(edge) {
-            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
+            Some(e) if e.incarnation == incarnation && t.duration_since(e.start) < CSR_WINDOW => {
                 CSR_PER_WINDOW.saturating_sub(e.taken)
             }
             _ => CSR_PER_WINDOW,
@@ -411,17 +441,29 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// CA only for a managed listener assigned to the requesting edge (else `403`), with the subject
 /// and SANs from that listener's config; the CSR supplies only the public key, its signature
 /// checked. A leaf whose names or IPs would cover core's own is refused too, and nothing is signed
-/// while core's wall clock isn't synchronised (`503`). A key replaced or its edge deleted while
-/// the request was pending gets no certificate (`403`; api.md §1 Key change): the registry is
-/// asked again once the body is in, so such a request isn't signed, and the certificate is
-/// released only when core.db, as committed then, still registers the key for the edge
-/// ([`crate::edges::holds_key`]). Each edge's current registration has its own CSR allowance,
-/// which a replaced key's requests never touch ([`CsrLimiter`]).
+/// while core's wall clock isn't synchronised (`503`). The CSR is bound to the registration it
+/// began under (its incarnation, [`crate::edges::hub::Incarnations`]): one deleted, replaced or
+/// re-created while the request was pending gets no certificate (`403`; api.md §1 Key change),
+/// checked once the body is in, at admission, and before release, where core.db as committed
+/// ([`crate::edges::holds_key`]) is read first. Each registration has its own CSR allowance
+/// ([`CsrLimiter`]).
 pub async fn csr(
     State(state): State<SharedState>,
     Extension(peer): Extension<EdgePeer>,
     body: Body,
 ) -> Response {
+    // The registration this CSR is for: its incarnation now. Everything below needs it still to
+    // be the edge's, so a CSR begun under a registration since deleted, replaced, or re-created
+    // with the same id and key gets nothing from the one after. Not settled yet (the registry
+    // follows a commit a moment after it, or a refresh failed): retry.
+    let Some(incarnation) = state
+        .edges
+        .hub
+        .incarnations()
+        .of(&peer.edge_id, &peer.fingerprint)
+    else {
+        return unsettled();
+    };
     let body = state.edges.csr.watched(body);
     let bytes = match tokio::time::timeout(BODY_DEADLINE, axum::body::to_bytes(body, MAX_CSR_BODY)).await {
         Ok(Ok(b)) => b,
@@ -442,10 +484,13 @@ pub async fn csr(
     };
     // The body may have taken up to BODY_DEADLINE since `still_pinned` let the request in: a key
     // replaced or deleted meanwhile is refused here, before anything is signed or counted. The
-    // registry may lag a commit for a moment; the release below reads core.db, and the allowance
-    // is the registration's own, so that moment neither releases nor costs a replacement anything.
+    // registry may lag a commit for a moment; the admission and the release below check the
+    // registration again, so that moment neither releases nor costs a replacement anything.
     if !super::pinned(&state, &peer).await {
         return key_gone();
+    }
+    if let Some(r) = registration_ended(&state, &peer, incarnation) {
+        return r;
     }
     let req: CsrRequest = match serde_json::from_slice(&bytes) {
         Ok(r) => r,
@@ -465,33 +510,16 @@ pub async fn csr(
         return clock_refusal();
     }
     state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
-    let admission = match state.edges.csr.admit(&peer.edge_id, &peer.fingerprint) {
-        // The edge's window counts another key, or none: whether this key is the edge's now is
-        // read on core.db's writer, ordered with every key change, and the window follows only a
-        // key core.db has (`CsrLimiter`). Signing stays off the writer.
-        CsrAdmission::Unbound => {
-            let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
-            let settled = state
-                .db
-                .write(move |c| {
-                    let current = crate::edges::holds_key_on(c, &edge, &key)?;
-                    Ok::<_, crate::error::CoreError>(st.edges.csr.bind(&edge, &key, current))
-                })
-                .await;
-            match settled {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::warn!(edge = %peer.edge_id, error = %e, "CSR refused: its registration can't be read");
-                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
-                }
-            }
-        }
-        a => a,
-    };
-    match admission {
+    let now = state.edges.hub.incarnations();
+    match state
+        .edges
+        .csr
+        .admit(&peer.edge_id, &peer.fingerprint, incarnation, &now)
+    {
         CsrAdmission::Admitted => {}
-        CsrAdmission::NotRegistered => return key_gone(),
-        CsrAdmission::Spent | CsrAdmission::Unbound => {
+        CsrAdmission::Ended => return key_gone(),
+        CsrAdmission::Unsettled => return unsettled(),
+        CsrAdmission::Spent => {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -544,11 +572,14 @@ pub async fn csr(
     match signed {
         Ok(None) => clock_refusal(),
         Ok(Some(Ok(cert))) => {
-            // The registration must still authorise the key when the certificate is released,
-            // as core.db has it committed (not the registry, which a commit refreshes only after
-            // it commits): a key change or deletion committed before this read drops it (api.md
-            // §1 Key change). A read on a reader connection: signing stays off the writer, and the
-            // read sees every commit made before it starts.
+            // The registration the CSR began under must still be the edge's when the certificate
+            // is released (api.md §1 Key change). First core.db as committed (a reader sees every
+            // commit made before it starts; the registry follows a commit only a moment after it),
+            // then, read after it, the incarnation: a commit's refresh gives the incarnations in
+            // commit order, so if the CSR's is still the edge's, no commit before the database
+            // read ended it but the last, which the database read shows. A deletion and a
+            // re-creation with the same id and key, or a key changed away and back, end it.
+            // Signing and these reads stay off the writer.
             state.edges.csr.paused_at(CsrPoint::AfterSigning).await;
             match crate::edges::holds_key(&state.db, &peer.edge_id, &peer.fingerprint).await {
                 Ok(true) => {}
@@ -560,6 +591,10 @@ pub async fn csr(
                     tracing::warn!(edge = %peer.edge_id, error = %e, "listener certificate dropped: its registration can't be read");
                     return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
                 }
+            }
+            if let Some(r) = registration_ended(&state, &peer, incarnation) {
+                tracing::info!(edge = %peer.edge_id, listener = %req.listener, "listener certificate dropped: its registration ended");
+                return r;
             }
             // What the listener serves shows once the edge reports it (`cert_roots`,
             // lanca::rotation), not when core signs: the edge may never install it.

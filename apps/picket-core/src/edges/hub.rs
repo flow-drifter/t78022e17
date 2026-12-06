@@ -21,6 +21,14 @@
 //!   by a token bucket ([`HELLO_BURST`], [`HELLO_REFILL`]), so a reconnect loop can't add boots
 //!   or tie up the writer; a hello takes a token only once its key is checked
 //!   ([`Hub::register`]), so a replaced key can't spend the edge's share.
+//! - **Incarnations:** each registration (an edge registered with a key) has a number from a
+//!   counter that only grows, given by the refresh that first finds it ([`Incarnations`]). A
+//!   refresh runs on the writer with every commit, so a deletion and a re-creation with the same
+//!   id and key, or a key changed away and back, give a new number, and an edit that leaves the
+//!   edge's key as it was keeps it. What must not outlive its registration (a CSR's certificate
+//!   and allowance, `edge_api::api`) is bound to the number. After a refresh fails, which
+//!   registrations changed meanwhile isn't known: the numbers are doubted until the next refresh
+//!   that succeeds, which gives every registration a new one.
 //! - Every map here holds at most one entry per registered edge.
 
 use std::collections::HashMap;
@@ -194,6 +202,39 @@ pub struct Registered {
     pub fingerprint: String,
 }
 
+/// Each registered edge's registration and its incarnation ([`Hub::incarnations`]), as the last
+/// refresh that succeeded found them.
+#[derive(Clone, Debug, Default)]
+pub struct Incarnations {
+    by_edge: HashMap<String, (String, u64)>,
+    /// The next number to give: every number below it has been given.
+    next: u64,
+    /// A refresh failed since: what changed meanwhile isn't known.
+    doubted: bool,
+}
+
+impl Incarnations {
+    /// The incarnation of `edge` registered with `key`, while that is its registration; `None`
+    /// otherwise, or while the numbers are doubted.
+    pub fn of(&self, edge: &str, key: &str) -> Option<u64> {
+        if self.doubted {
+            return None;
+        }
+        self.by_edge.get(edge).filter(|(k, _)| k == key).map(|(_, n)| *n)
+    }
+
+    /// True while a refresh that failed left the numbers doubted.
+    pub fn doubted(&self) -> bool {
+        self.doubted
+    }
+
+    /// True when `incarnation` of `edge` is over: given before this snapshot and not the edge's
+    /// now. An incarnation never returns, so this holds for good.
+    pub fn ended(&self, edge: &str, incarnation: u64) -> bool {
+        incarnation < self.next && self.by_edge.get(edge).map(|(_, n)| *n) != Some(incarnation)
+    }
+}
+
 /// Where the registry stood when an admission read the database ([`Hub::registry_generation`]):
 /// its refreshes, and the notes each edge has had since the last one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -221,6 +262,8 @@ pub struct Hub {
     /// Set when a commit's refresh failed: the registry may still hold a key the commit replaced
     /// or deleted, so admissions ask the database instead until a refresh succeeds.
     registry_stale: AtomicBool,
+    /// Each registration's incarnation, replaced whole by each refresh (lock-free to read).
+    incarnations: ArcSwap<Incarnations>,
     sessions_replaced: AtomicU64,
     /// When each edge's last heartbeat was stored (monotonic).
     stored_heartbeat: Mutex<HashMap<String, tokio::time::Instant>>,
@@ -239,6 +282,7 @@ impl Default for Hub {
             registry: Default::default(),
             registry_gen: Default::default(),
             registry_stale: AtomicBool::new(false),
+            incarnations: Default::default(),
             sessions_replaced: AtomicU64::new(0),
             stored_heartbeat: Default::default(),
             heartbeat_every_ms: AtomicU64::new(picket_api::duration::as_millis_u64(HEARTBEAT_STORE_EVERY)),
@@ -256,8 +300,33 @@ impl Hub {
     // -- registry ----------------------------------------------------------------------------
 
     /// Re-reads the registered keys; closes the sessions of edges whose key went away or
-    /// changed (api.md §1 Key change: the old key is refused from now on).
+    /// changed (api.md §1 Key change: the old key is refused from now on), and gives each new
+    /// registration its incarnation ([`Incarnations`]). A refresh that fails leaves the
+    /// incarnations doubted until one succeeds.
     pub fn refresh_registry(&self, c: &Connection) -> rusqlite::Result<()> {
+        let r = self.read_registry(c);
+        if r.is_err() {
+            let _g = self
+                .registry_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = self.incarnations.load_full();
+            if !now.doubted {
+                self.incarnations.store(Arc::new(Incarnations {
+                    doubted: true,
+                    ..Incarnations::clone(&now)
+                }));
+            }
+        }
+        r
+    }
+
+    /// Each registration's incarnation now: a lock-free snapshot.
+    pub fn incarnations(&self) -> Arc<Incarnations> {
+        self.incarnations.load_full()
+    }
+
+    fn read_registry(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare("SELECT id, name, key_sha256 FROM edges")?;
         let mut map: HashMap<String, Registered> = HashMap::new();
         let mut unreadable = None;
@@ -329,6 +398,28 @@ impl Hub {
             g.refreshes += 1;
             g.notes = Default::default();
             self.registry_stale.store(false, Ordering::Release);
+            // An unchanged registration keeps its number; a new one (a new edge, a new key, an
+            // edge re-created) gets the next. After a failed refresh, every one gets a new number.
+            let was = self.incarnations.load_full();
+            let mut next = was.next;
+            let mut by_edge = HashMap::with_capacity(by_id.len());
+            for (id, fp) in &by_id {
+                let kept = was
+                    .by_edge
+                    .get(id)
+                    .filter(|(k, _)| !was.doubted && k == fp)
+                    .map(|(_, n)| *n);
+                let n = kept.unwrap_or_else(|| {
+                    next += 1;
+                    next - 1
+                });
+                by_edge.insert(id.clone(), (fp.clone(), n));
+            }
+            self.incarnations.store(Arc::new(Incarnations {
+                by_edge,
+                next,
+                doubted: false,
+            }));
         }
         if let Ok(mut s) = self.sessions.lock() {
             s.retain(|edge, slot| {
