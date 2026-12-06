@@ -156,6 +156,7 @@ HT_STATUS_ALLOWED_KEYS = (
     "profile_params",
     "machine",
     "settle_s",
+    "sample_interval_ms",
     "core_exe_name",
     "core_pid",
     "launcher_pid",
@@ -170,6 +171,87 @@ HT_STATUS_ALLOWED_KEYS = (
     "shutdown_exit_code",
     "reason",
 )
+
+HT_FAILURE_ALLOWED_KEYS = (
+    "requested",
+    "collected",
+    "verified_restarted_run",
+    "pipeline_verified",
+    "raw_core_exit_code",
+    "raw_compressor_exit_code",
+    "raw_compressor_stderr_clean",
+    "raw_archive_verified",
+    "raw_decompress_exit_code",
+    "interpret_exit_code",
+    "interpret_stderr_clean",
+    "compress_exit_code",
+    "archive_verified",
+    "print_exit_code",
+    "print_stderr_clean",
+    "profile",
+    "settle_s",
+    "reason",
+)
+
+HT_FAILURE_REASONS = {
+    "invalid settle_s",
+    "profiled core binary SHA-256 mismatch",
+    "heaptrack workload run failed or tools missing",
+    "raw recorder core or compressor exited non-zero or logged errors",
+    "raw compressor did not finish at recorder EOF",
+    "restarted core profile run count or run-1.json check failed",
+    "invalid heaptrack workload run-1.json",
+    "invalid heaptrack workload run-1.json structure",
+    "heaptrack run repeat index mismatch",
+    "heaptrack run commit SHA mismatch",
+    "heaptrack run harness_rev mismatch",
+    "heaptrack run edge binary SHA-256 mismatch",
+    "heaptrack run profile mismatch",
+    "heaptrack run invalid provenance metadata",
+    "heaptrack run missing provenance meta",
+    "missing settled_core or errors in heaptrack run",
+    "restarted core process/drain/clock/shutdown verification failed",
+    "missing or ambiguous raw heaptrack trace file",
+    "zstd unavailable to verify raw heaptrack archive",
+    "raw zstd heaptrack archive integrity check failed",
+    "gzip unavailable to verify raw heaptrack archive",
+    "raw gzip heaptrack archive integrity check failed",
+    "unsupported raw heaptrack archive format",
+    "raw heaptrack decompression failed or produced empty trace",
+    "malformed raw heaptrack x record",
+    "malformed raw heaptrack x length",
+    "raw heaptrack x length mismatch",
+    "unreadable raw uncompressed trace",
+    "raw heaptrack trace missing lowercase x executable record",
+    "raw lowercase x executable is not picket-core",
+    "raw lowercase x executable path does not match target core binary",
+    "raw lowercase x executable path cannot be resolved",
+    "raw lowercase x executable missing on disk for digest check",
+    "raw lowercase x executable SHA-256 does not match target core binary",
+    "heaptrack_interpret binary not found",
+    "heaptrack_interpret exited non-zero or logged parse/diagnostic errors",
+    "unreadable interpreted trace",
+    "interpreted trace is missing or empty",
+    "malformed heaptrack version header",
+    "malformed heaptrack allocation info record",
+    "malformed heaptrack allocation info hex fields",
+    "malformed heaptrack allocation event",
+    "malformed heaptrack allocation event index",
+    "malformed heaptrack clock record",
+    "interpreted trace lacks valid version record",
+    "interpreted trace X command does not match expected target",
+    "interpreted trace recorded zero genuine allocations",
+    "interpreted trace lacks clock timestamp records",
+    "compressor binary not found for interpreted trace",
+    "heaptrack archive compression failed",
+    "compressed heaptrack archive integrity check failed",
+    "heaptrack_print binary not found",
+    "heaptrack_print failed or reported archive diagnostics",
+    "sanitization or typed parse check failed on heaptrack outputs",
+    "invalid Massif timeline after heaptrack_print",
+    "massif timeline failed executable, non-zero heap, or settled-window coverage checks",
+    "heaptrack finalization failed",
+}
 
 PROFILE_BIND_KEYS = (
     "name",
@@ -205,9 +287,11 @@ MIN_CGROUP_MEM_BYTES = MIN_MEM_MIB * 1024 * 1024
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,40}$")
 UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._/@:+-]+$")
 SAFE_TEXT_RE = re.compile(r"^[A-Za-z0-9 ._/@:+(),\[\]-]+$")
+SAFE_DIAG_RE = re.compile(r"^[A-Za-z0-9 ._/:<>()+,\[\]-]+$")
 LOADAVG_RE = re.compile(r"^\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?(?:\s+\d+/\d+\s+\d+)?$")
 STDERR_DIAG_ERROR_RE = re.compile(
     r"error|fail|corrupt|truncat|unexpected|premature|cannot|could\s+not|invalid|unknown|parse|abort|fatal|warning\s*:|broken\s+pipe|no\s+space",
@@ -220,10 +304,37 @@ INTERP_STDERR_ALLOWED_RE = re.compile(
 INTERP_ALLOCS_RE = re.compile(r"^allocations:\s+(\d+)$")
 SUMMARY_RUNTIME_RE = re.compile(r"total\s+runtime\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE)
 SUMMARY_CALLS_RE = re.compile(r"calls\s+to\s+allocation\s+functions\s*:\s*([0-9]+)", re.IGNORECASE)
+SUMMARY_TEMP_RE = re.compile(r"temporary\s+memory\s+allocations\s*:\s*([0-9]+)", re.IGNORECASE)
 SUMMARY_PEAK_RE = re.compile(
     r"peak\s+heap\s+memory\s+consumption\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B|[KMGTP])",
     re.IGNORECASE,
 )
+SUMMARY_PEAK_RSS_RE = re.compile(
+    r"peak\s+RSS[^:]*:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B|[KMGTP])",
+    re.IGNORECASE,
+)
+SUMMARY_LEAKED_RE = re.compile(
+    r"total\s+memory\s+leaked\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B|[KMGTP])",
+    re.IGNORECASE,
+)
+CANONICAL_SIZE_UNITS = {
+    "b": "B",
+    "k": "K",
+    "m": "M",
+    "g": "G",
+    "t": "T",
+    "p": "P",
+    "kb": "KB",
+    "mb": "MB",
+    "gb": "GB",
+    "tb": "TB",
+    "pb": "PB",
+    "kib": "KiB",
+    "mib": "MiB",
+    "gib": "GiB",
+    "tib": "TiB",
+    "pib": "PiB",
+}
 SAFE_MAPPING_NAME_RE = re.compile(
     r"^(?:<core-bin>|<work>/[A-Za-z0-9._/-]+|<file>/[A-Za-z0-9._-]+|/(?:usr|lib|lib64|etc|dev)/[A-Za-z0-9._/@:+-]+|\[[A-Za-z0-9:_-]+\]|anon_inode:[A-Za-z0-9:._-]+)(?: \(deleted\))?$"
 )
@@ -286,26 +397,31 @@ def strict_int(
     return val
 
 
-def med_range(vals: list[float]) -> dict[str, Any] | None:
+def med_range(vals: list[float], *, decimals: int = 3) -> dict[str, Any] | None:
     if not vals:
         return None
     med = statistics.median(vals)
     lo = min(vals)
     hi = max(vals)
-    spread = ((hi - lo) / med * 100.0) if med > 0.0 else 0.0
+    if med > 0.0:
+        spread: float | None = round((hi - lo) / med * 100.0, 2)
+    elif hi == 0.0 and lo == 0.0:
+        spread = 0.0
+    else:
+        spread = None
     return {
-        "median": round(med, 3),
-        "min": round(lo, 3),
-        "max": round(hi, 3),
-        "spread_pct": round(spread, 3),
-        "values": [round(v, 3) for v in vals],
+        "median": round(med, decimals),
+        "min": round(lo, decimals),
+        "max": round(hi, decimals),
+        "spread_pct": spread,
+        "values": [round(v, decimals) for v in vals],
     }
 
 
-def fmt_mr(m: dict[str, Any] | None) -> str:
+def fmt_mr(m: dict[str, Any] | None, *, decimals: int = 2) -> str:
     if not m:
-        return "-"
-    return f"{m['median']:.2f} [{m['min']:.2f}–{m['max']:.2f}]"
+        return "missing"
+    return f"{m['median']:.{decimals}f} [{m['min']:.{decimals}f}–{m['max']:.{decimals}f}]"
 
 
 def check_privacy_text(text: str, label: str) -> list[str]:
@@ -545,40 +661,105 @@ def cmd_supervise_heaptrack(args: argparse.Namespace) -> int:
     return 0
 
 
-def validate_heaptrack_summary_text(text: str) -> tuple[bool, str | None]:
-    """Verify heaptrack_print summary text has positive runtime, positive alloc calls, and positive peak heap."""
+def _parse_size_match(match: re.Match[str] | None, *, require_positive: bool = False) -> tuple[float, str] | None:
+    if not match:
+        return None
+    try:
+        val = float(match.group(1))
+    except ValueError:
+        return None
+    unit = CANONICAL_SIZE_UNITS.get(match.group(2).lower())
+    if unit is None or not math.isfinite(val):
+        return None
+    if require_positive and val <= 0.0:
+        return None
+    if val < 0.0:
+        return None
+    return val, unit
+
+
+def parse_heaptrack_summary_typed(text: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse strictly typed numeric metrics from heaptrack_print summary (never copying raw paths/lines)."""
     if not text.strip():
-        return False, "heaptrack summary is empty"
+        return None, "heaptrack summary is empty"
     m_rt = SUMMARY_RUNTIME_RE.search(text)
     if not m_rt:
-        return False, "heaptrack summary missing total runtime"
+        return None, "heaptrack summary missing total runtime"
     try:
         rt_s = float(m_rt.group(1))
     except ValueError:
-        return False, "heaptrack summary has invalid runtime"
+        return None, "heaptrack summary has invalid runtime"
     if not math.isfinite(rt_s) or rt_s <= 0.0:
-        return False, "heaptrack summary has non-positive runtime"
+        return None, "heaptrack summary has non-positive runtime"
 
     m_calls = SUMMARY_CALLS_RE.search(text)
     if not m_calls:
-        return False, "heaptrack summary missing allocation call count"
+        return None, "heaptrack summary missing allocation call count"
     try:
         calls = int(m_calls.group(1))
     except ValueError:
-        return False, "heaptrack summary has invalid allocation call count"
+        return None, "heaptrack summary has invalid allocation call count"
     if calls <= 0:
-        return False, "heaptrack summary recorded zero allocation calls"
+        return None, "heaptrack summary recorded zero allocation calls"
 
-    m_peak = SUMMARY_PEAK_RE.search(text)
-    if not m_peak:
-        return False, "heaptrack summary missing peak heap memory consumption"
-    try:
-        peak_val = float(m_peak.group(1))
-    except ValueError:
-        return False, "heaptrack summary has invalid peak heap consumption"
-    if not math.isfinite(peak_val) or peak_val <= 0.0:
-        return False, "heaptrack summary recorded zero peak heap consumption"
-    return True, None
+    peak = _parse_size_match(SUMMARY_PEAK_RE.search(text), require_positive=True)
+    if peak is None:
+        return None, "heaptrack summary missing or zero peak heap memory consumption"
+
+    temp_allocs: int | None = None
+    m_temp = SUMMARY_TEMP_RE.search(text)
+    if m_temp:
+        try:
+            tv = int(m_temp.group(1))
+            if tv >= 0:
+                temp_allocs = tv
+        except ValueError:
+            pass
+
+    peak_rss = _parse_size_match(SUMMARY_PEAK_RSS_RE.search(text))
+    leaked = _parse_size_match(SUMMARY_LEAKED_RE.search(text))
+
+    return (
+        {
+            "total_runtime_s": round(rt_s, 3),
+            "allocation_calls": calls,
+            "temporary_allocations": temp_allocs,
+            "peak_heap_value": round(peak[0], 2),
+            "peak_heap_unit": peak[1],
+            "peak_rss_value": round(peak_rss[0], 2) if peak_rss else None,
+            "peak_rss_unit": peak_rss[1] if peak_rss else None,
+            "leaked_value": round(leaked[0], 2) if leaked else None,
+            "leaked_unit": leaked[1] if leaked else None,
+        },
+        None,
+    )
+
+
+def render_canonical_heaptrack_summary(parsed: dict[str, Any]) -> str:
+    """Render canonical heaptrack summary strictly from typed numeric fields (no raw source paths)."""
+    lines = [
+        "Debuggee command was: <core-bin>",
+        f"total runtime: {parsed['total_runtime_s']:.2f}s.",
+        f"calls to allocation functions: {parsed['allocation_calls']}",
+    ]
+    if parsed.get("temporary_allocations") is not None:
+        lines.append(f"temporary memory allocations: {parsed['temporary_allocations']}")
+    lines.append(
+        f"peak heap memory consumption: {parsed['peak_heap_value']:.2f}{parsed['peak_heap_unit']}"
+    )
+    if parsed.get("peak_rss_value") is not None and parsed.get("peak_rss_unit"):
+        lines.append(
+            f"peak RSS (including heaptrack overhead): {parsed['peak_rss_value']:.2f}{parsed['peak_rss_unit']}"
+        )
+    if parsed.get("leaked_value") is not None and parsed.get("leaked_unit"):
+        lines.append(f"total memory leaked: {parsed['leaked_value']:.2f}{parsed['leaked_unit']}")
+    return "\n".join(lines) + "\n"
+
+
+def validate_heaptrack_summary_text(text: str) -> tuple[bool, str | None]:
+    """Verify heaptrack_print summary text has positive runtime, positive alloc calls, and positive peak heap."""
+    parsed, reason = parse_heaptrack_summary_typed(text)
+    return parsed is not None, reason
 
 
 def extract_raw_exe_identity(raw_uncompressed: Path) -> tuple[str | None, str | None]:
@@ -717,12 +898,18 @@ def massif_number(value: str) -> float:
     return number
 
 
-def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
-    """Parse Massif snapshots, command header, line schema, and settled-window coverage."""
-    time_unit = None
+def massif_int(value: str) -> int:
+    if not value.isdigit():
+        raise ValueError("invalid Massif integer")
+    return int(value)
+
+
+def parse_massif_snapshots_typed(text: str) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """Parse strictly typed Massif headers and snapshots, discarding raw stack/source lines."""
+    time_unit: str | None = None
     cmd_exe: str | None = None
-    snapshots: list[dict[str, float]] = []
-    cur: dict[str, float] | None = None
+    snapshots: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
     for raw_line in text.splitlines():
         s = raw_line.strip()
         if not s:
@@ -739,15 +926,63 @@ def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float
         elif s.startswith("snapshot="):
             if cur is not None and "time" in cur and "mem_heap_B" in cur:
                 snapshots.append(cur)
-            cur = {"snapshot": massif_number(s.split("=", 1)[1])}
+            cur = {
+                "snapshot": massif_int(s.split("=", 1)[1]),
+                "mem_heap_extra_B": 0,
+                "mem_stacks_B": 0,
+            }
         elif cur is not None and "=" in s:
             k, v = s.split("=", 1)
-            if k in ("time", "mem_heap_B", "mem_heap_extra_B", "mem_stacks_B"):
+            if k == "time":
                 cur[k] = massif_number(v)
+            elif k in ("mem_heap_B", "mem_heap_extra_B", "mem_stacks_B"):
+                cur[k] = massif_int(v)
     if cur is not None and "time" in cur and "mem_heap_B" in cur:
         snapshots.append(cur)
 
-    scale_to_s = {"ms": 1e-3, "s": 1.0, "us": 1e-6}.get(time_unit)
+    prev_snap: int | None = None
+    prev_time: float | None = None
+    for snap in snapshots:
+        si = snap["snapshot"]
+        st = snap["time"]
+        if prev_snap is not None and si <= prev_snap:
+            raise ValueError("non-increasing Massif snapshot index")
+        if prev_time is not None and st + 1e-12 < prev_time:
+            raise ValueError("decreasing Massif snapshot timestamp")
+        prev_snap = si
+        prev_time = st
+
+    return cmd_exe, time_unit, snapshots
+
+
+def render_canonical_massif(time_unit: str, snapshots: list[dict[str, Any]]) -> str:
+    """Render Massif output strictly from typed numeric snapshots (zero raw source paths/symbols)."""
+    if time_unit not in ("s", "ms", "us"):
+        raise ValueError("unsupported Massif time_unit")
+    lines = [
+        "desc: heaptrack",
+        "cmd: <core-bin>",
+        f"time_unit: {time_unit}",
+    ]
+    for snap in snapshots:
+        lines.extend(
+            [
+                "#-----------",
+                f"snapshot={int(snap['snapshot'])}",
+                f"time={snap['time']:.6g}",
+                f"mem_heap_B={int(snap['mem_heap_B'])}",
+                f"mem_heap_extra_B={int(snap.get('mem_heap_extra_B', 0))}",
+                f"mem_stacks_B={int(snap.get('mem_stacks_B', 0))}",
+                "heap_tree=empty",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def parse_massif_timeline(text: str, win_start_s: float | None, win_end_s: float | None) -> dict[str, Any]:
+    """Parse Massif snapshots, command header, line schema, and settled-window coverage."""
+    cmd_exe, time_unit, snapshots = parse_massif_snapshots_typed(text)
+    scale_to_s = {"ms": 1e-3, "s": 1.0, "us": 1e-6}.get(time_unit or "")
     peak_mib = max((x["mem_heap_B"] / 1_048_576.0 for x in snapshots), default=0.0)
     end_mib = snapshots[-1]["mem_heap_B"] / 1_048_576.0 if snapshots else 0.0
     valid_win = (
@@ -803,27 +1038,36 @@ def sanitize_heaptrack_file(
     raw_path: Path,
     out_path: Path,
     kind: str,
-    scratch_root: str | None,
-    repo_root: str | None,
+    _scratch_root: str | None,
+    _repo_root: str | None,
 ) -> tuple[int, list[str]]:
     if not raw_path.is_file():
         return 1, ["raw heaptrack input file missing"]
     raw = raw_path.read_text(encoding="utf-8", errors="replace")
-    cleaned = sanitize_text(raw, scratch_root, repo_root)
-    if not cleaned.strip():
-        return 1, [f"sanitized heaptrack {kind} is empty"]
+    if not raw.strip():
+        return 1, [f"raw heaptrack {kind} is empty"]
     if kind == "summary":
-        ok, reason = validate_heaptrack_summary_text(cleaned)
-        if not ok:
+        parsed, reason = parse_heaptrack_summary_typed(raw)
+        if parsed is None:
             return 1, [reason or "invalid heaptrack summary"]
+        canonical = render_canonical_heaptrack_summary(parsed)
     elif kind == "massif":
-        if "snapshot=" not in cleaned or "mem_heap_B=" not in cleaned:
-            return 1, ["heaptrack massif lacks expected snapshot markers"]
-    leaks = check_privacy_text(cleaned, f"heaptrack:{kind}")
+        try:
+            cmd_exe, time_unit, snapshots = parse_massif_snapshots_typed(raw)
+        except ValueError as exc:
+            return 1, [f"invalid heaptrack massif ({exc})"]
+        if cmd_exe not in ("picket-core", "<core-bin>"):
+            return 1, ["heaptrack massif cmd header does not match picket-core"]
+        if time_unit not in ("s", "ms", "us") or not snapshots:
+            return 1, ["heaptrack massif lacks supported time_unit or snapshots"]
+        canonical = render_canonical_massif(time_unit, snapshots)
+    else:
+        return 1, ["unsupported heaptrack file kind"]
+    leaks = check_privacy_text(canonical, f"heaptrack:{kind}")
     if leaks:
         return 2, leaks
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(cleaned, encoding="utf-8")
+    out_path.write_text(canonical, encoding="utf-8")
     return 0, []
 
 
@@ -869,28 +1113,147 @@ def discover_heaptrack_interpret(explicit: str | None) -> str | None:
     return None
 
 
+def _validate_mix_obj(mix: Any, ctx: str, errors: list[str]) -> dict[str, Any] | None:
+    """Validate query mix as strictly typed numeric weights / qtype pairs (no arbitrary strings)."""
+    if not isinstance(mix, dict) or not mix:
+        errors.append(f"{ctx}: missing or invalid mix object")
+        return None
+    out: dict[str, Any] = {}
+    for k, v in sorted(mix.items()):
+        if not isinstance(k, str) or not SAFE_TOKEN_RE.match(k):
+            errors.append(f"{ctx}: invalid mix key")
+            return None
+        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) >= 0.0:
+            out[k] = v
+        elif k == "qtypes" and isinstance(v, list) and v:
+            pairs: list[list[Any]] = []
+            for item in v:
+                if (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and isinstance(item[0], int)
+                    and not isinstance(item[0], bool)
+                    and item[0] >= 0
+                    and not isinstance(item[1], bool)
+                    and isinstance(item[1], (int, float))
+                    and math.isfinite(float(item[1]))
+                    and float(item[1]) >= 0.0
+                ):
+                    pairs.append([item[0], float(item[1])])
+                else:
+                    errors.append(f"{ctx}: invalid mix.qtypes entry")
+                    return None
+            out[k] = pairs
+        else:
+            errors.append(f"{ctx}: invalid mix value")
+            return None
+    return out
+
+
 def _select_profile_params(prof: Any) -> dict[str, Any] | None:
     if not isinstance(prof, dict):
         return None
-    return {k: prof[k] for k in PROFILE_BIND_KEYS if k in prof}
+    out: dict[str, Any] = {}
+    for k in PROFILE_BIND_KEYS:
+        if k not in prof:
+            continue
+        v = prof[k]
+        if k == "name":
+            if not isinstance(v, str) or v not in ("standard", "fanout", "quick", "tls"):
+                return None
+            out[k] = v
+        elif k == "restart":
+            if not isinstance(v, bool):
+                return None
+            out[k] = v
+        else:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0.0:
+                return None
+            out[k] = v
+    return out
 
 
 def _select_machine_summary(mobj: Any) -> dict[str, Any] | None:
     if not isinstance(mobj, dict):
         return None
+    arch = mobj.get("arch")
+    kernel = mobj.get("kernel")
+    cpus = mobj.get("cpus")
+    mem_mib = mobj.get("mem_total_mib")
+    if arch is not None and (not isinstance(arch, str) or not SAFE_TOKEN_RE.match(arch)):
+        return None
+    if kernel is not None and (not isinstance(kernel, str) or not SAFE_TOKEN_RE.match(kernel)):
+        return None
+    if cpus is not None and (isinstance(cpus, bool) or not isinstance(cpus, int) or cpus < 0):
+        return None
+    if mem_mib is not None and (isinstance(mem_mib, bool) or not isinstance(mem_mib, int) or mem_mib < 0):
+        return None
+    cg_cpu = _norm_cgroup(mobj.get("cgroup_cpu_max"))
+    cg_mem = _norm_cgroup(mobj.get("cgroup_memory_max"))
+    if cg_cpu is not None and not SAFE_TEXT_RE.match(cg_cpu):
+        return None
+    if cg_mem is not None and not SAFE_TOKEN_RE.match(cg_mem):
+        return None
     return {
-        "arch": mobj.get("arch"),
-        "kernel": mobj.get("kernel"),
-        "cpus": mobj.get("cpus"),
-        "mem_total_mib": mobj.get("mem_total_mib"),
-        "cgroup_cpu_max": _norm_cgroup(mobj.get("cgroup_cpu_max")),
-        "cgroup_memory_max": _norm_cgroup(mobj.get("cgroup_memory_max")),
+        "arch": arch,
+        "kernel": kernel,
+        "cpus": cpus,
+        "mem_total_mib": mem_mib,
+        "cgroup_cpu_max": cg_cpu,
+        "cgroup_memory_max": cg_mem,
     }
 
 
 def _write_ht_status(ht_dir: Path, doc: dict[str, Any]) -> None:
     ht_dir.mkdir(parents=True, exist_ok=True)
     filtered = {k: doc[k] for k in HT_STATUS_ALLOWED_KEYS if k in doc}
+    (ht_dir / "status.json").write_text(json.dumps(filtered, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_ht_failure(ht_dir: Path, doc: dict[str, Any], reason: str) -> None:
+    """Write strictly whitelisted failure status (only booleans, numeric rcs, and allowlisted reason)."""
+    ht_dir.mkdir(parents=True, exist_ok=True)
+    for stale in (ht_dir / "restarted-core-summary.txt", ht_dir / "restarted-core-massif.txt"):
+        if stale.exists():
+            stale.unlink()
+    safe_reason = reason if reason in HT_FAILURE_REASONS else "heaptrack finalization failed"
+    settle_val = doc.get("settle_s")
+    safe_settle = (
+        float(settle_val)
+        if not isinstance(settle_val, bool)
+        and isinstance(settle_val, (int, float))
+        and math.isfinite(float(settle_val))
+        and float(settle_val) > 0.0
+        else None
+    )
+    out: dict[str, Any] = {
+        "requested": True,
+        "collected": False,
+        "verified_restarted_run": bool(doc.get("verified_restarted_run") is True),
+        "pipeline_verified": False,
+        "profile": "standard",
+        "settle_s": safe_settle,
+        "reason": safe_reason,
+    }
+    for rc_k in (
+        "raw_core_exit_code",
+        "raw_compressor_exit_code",
+        "raw_decompress_exit_code",
+        "interpret_exit_code",
+        "compress_exit_code",
+        "print_exit_code",
+    ):
+        v = doc.get(rc_k)
+        out[rc_k] = v if isinstance(v, int) and not isinstance(v, bool) else None
+    for b_k in (
+        "raw_compressor_stderr_clean",
+        "raw_archive_verified",
+        "interpret_stderr_clean",
+        "archive_verified",
+        "print_stderr_clean",
+    ):
+        out[b_k] = bool(doc.get(b_k) is True)
+    filtered = {k: out[k] for k in HT_FAILURE_ALLOWED_KEYS if k in out}
     (ht_dir / "status.json").write_text(json.dumps(filtered, indent=2) + "\n", encoding="utf-8")
 
 
@@ -937,8 +1300,7 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     }
 
     if not math.isfinite(settle_s) or settle_s <= 0.0:
-        doc["reason"] = "invalid settle_s"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "invalid settle_s")
         return 1
 
     raw_core_rc = _read_rc_file(ht_work / "raw-core.rc")
@@ -951,100 +1313,120 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     if args.core_bin and args.core_sha256:
         core_bin_path = Path(args.core_bin)
         if not core_bin_path.is_file() or sha256_file(core_bin_path) != args.core_sha256:
-            doc["reason"] = "profiled core binary SHA-256 mismatch"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "profiled core binary SHA-256 mismatch")
             return 1
 
     if args.workload_ok != 1:
-        doc["reason"] = "heaptrack workload run failed or tools missing"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack workload run failed or tools missing")
         return 1
 
     if raw_core_rc != 0 or raw_comp_rc != 0 or not raw_comp_stderr_clean:
-        doc["reason"] = "raw recorder core or compressor exited non-zero or logged errors"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw recorder core or compressor exited non-zero or logged errors")
         return 1
 
     if _read_rc_file(ht_work / "raw-eof.ok") != 1:
-        doc["reason"] = "raw compressor did not finish at recorder EOF"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw compressor did not finish at recorder EOF")
         return 1
 
     run_count = _read_rc_file(ht_work / "run-count")
     wrapper_pid = _read_rc_file(ht_work / "restarted-wrapper-pid")
-    run_json_path = ht_work / "workload" / "run-1.json"
-    if run_count != 2 or wrapper_pid is None or wrapper_pid <= 0 or not run_json_path.is_file():
-        doc["reason"] = "restarted core profile run count or run-1.json check failed"
-        _write_ht_status(ht_dir, doc)
+    wl_dir = ht_work / "workload"
+    run_json_path = wl_dir / "run-1.json"
+    extra_runs = (
+        [p for p in wl_dir.glob("run-*.json") if p.is_file() and p.name != "run-1.json"]
+        if wl_dir.is_dir()
+        else []
+    )
+    if (
+        run_count != 2
+        or wrapper_pid is None
+        or wrapper_pid <= 0
+        or not run_json_path.is_file()
+        or bool(extra_runs)
+    ):
+        _write_ht_failure(ht_dir, doc, "restarted core profile run count or run-1.json check failed")
         return 1
 
     try:
         run_doc = load_json_strict(run_json_path)
     except Exception:
-        doc["reason"] = "invalid heaptrack workload run-1.json"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "invalid heaptrack workload run-1.json")
         return 1
 
     if not isinstance(run_doc, dict):
-        doc["reason"] = "invalid heaptrack workload run-1.json structure"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "invalid heaptrack workload run-1.json structure")
+        return 1
+
+    rep_val = run_doc.get("repeat")
+    if isinstance(rep_val, bool) or not isinstance(rep_val, int) or rep_val != 1:
+        _write_ht_failure(ht_dir, doc, "heaptrack run repeat index mismatch")
         return 1
 
     run_meta = run_doc.get("meta")
     meta_errs: list[str] = []
     if isinstance(run_meta, dict):
         if run_meta.get("commit") != args.target_sha:
-            doc["reason"] = "heaptrack run commit SHA mismatch"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "heaptrack run commit SHA mismatch")
             return 1
-        if args.harness_sha:
-            hrev = run_meta.get("harness_rev")
-            if not isinstance(hrev, str) or len(hrev) < 7 or not args.harness_sha.startswith(hrev):
-                doc["reason"] = "heaptrack run harness_rev mismatch"
-                _write_ht_status(ht_dir, doc)
-                return 1
+        hrev = run_meta.get("harness_rev")
+        if not isinstance(hrev, str) or not HEX_PREFIX_RE.match(hrev):
+            _write_ht_failure(ht_dir, doc, "heaptrack run harness_rev mismatch")
+            return 1
+        if args.harness_sha and not args.harness_sha.startswith(hrev):
+            _write_ht_failure(ht_dir, doc, "heaptrack run harness_rev mismatch")
+            return 1
         if args.edge_sha256:
             edge_obj = run_meta.get("edge")
             if not isinstance(edge_obj, dict) or edge_obj.get("sha256") != args.edge_sha256:
-                doc["reason"] = "heaptrack run edge binary SHA-256 mismatch"
-                _write_ht_status(ht_dir, doc)
+                _write_ht_failure(ht_dir, doc, "heaptrack run edge binary SHA-256 mismatch")
                 return 1
         prof_obj = run_meta.get("profile")
-        if not isinstance(prof_obj, dict) or prof_obj.get("name") != "standard" or prof_obj.get("restart") is not True:
-            doc["reason"] = "heaptrack run profile mismatch"
-            _write_ht_status(ht_dir, doc)
+        sel_prof = _select_profile_params(prof_obj)
+        if not isinstance(prof_obj, dict) or sel_prof is None or prof_obj.get("name") != "standard" or prof_obj.get("restart") is not True:
+            _write_ht_failure(ht_dir, doc, "heaptrack run profile mismatch")
             return 1
+        harness_name = run_meta.get("harness")
+        gen_name = run_meta.get("generator")
         ht_seed = strict_int(run_meta, "seed", "heaptrack.meta", meta_errs, non_negative=True)
         ht_inputs = _validate_inputs_list(run_meta.get("inputs"), "heaptrack.meta", meta_errs)
-        if meta_errs or ht_seed is None or ht_inputs is None:
-            doc["reason"] = "heaptrack run invalid seed or inputs metadata"
-            _write_ht_status(ht_dir, doc)
+        ht_mix = _validate_mix_obj(run_meta.get("mix"), "heaptrack.meta", meta_errs)
+        sel_mach = _select_machine_summary(run_meta.get("machine"))
+        if (
+            meta_errs
+            or ht_seed is None
+            or ht_inputs is None
+            or ht_mix is None
+            or sel_mach is None
+            or not isinstance(harness_name, str)
+            or not SAFE_TOKEN_RE.match(harness_name)
+            or not isinstance(gen_name, str)
+            or not SAFE_TOKEN_RE.match(gen_name)
+        ):
+            _write_ht_failure(ht_dir, doc, "heaptrack run invalid provenance metadata")
             return 1
         doc.update(
             {
-                "harness": run_meta.get("harness"),
-                "harness_rev": run_meta.get("harness_rev"),
-                "generator": run_meta.get("generator"),
+                "harness": harness_name,
+                "harness_rev": hrev,
+                "generator": gen_name,
                 "seed": ht_seed,
                 "inputs": [
                     {"feed": f, "format": fmt, "rules": r, "bytes": b, "sha256": s}
                     for f, fmt, r, b, s in ht_inputs
                 ],
-                "mix": run_meta.get("mix"),
-                "profile_params": _select_profile_params(prof_obj),
-                "machine": _select_machine_summary(run_meta.get("machine")),
+                "mix": ht_mix,
+                "profile_params": sel_prof,
+                "machine": sel_mach,
             }
         )
     else:
-        doc["reason"] = "heaptrack run missing provenance meta"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack run missing provenance meta")
         return 1
 
     sc = run_doc.get("settled_core")
     run_errs = run_doc.get("errors")
     if not isinstance(sc, dict) or not isinstance(run_errs, list):
-        doc["reason"] = "missing settled_core or errors in heaptrack run"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "missing settled_core or errors in heaptrack run")
         return 1
 
     chk_errors: list[str] = []
@@ -1061,28 +1443,22 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     log_resets = strict_int(sc, "drain_log_resets", "heaptrack", chk_errors, non_negative=True)
     dur = strict_float(sc, "duration_s", "heaptrack", chk_errors, non_negative=True)
     nsamp = strict_int(sc, "samples", "heaptrack", chk_errors, non_negative=True)
+    iv_ms = strict_int(sc, "sample_interval_ms", "heaptrack", chk_errors, non_negative=True)
     ws = strict_float(sc, "window_start_since_core_start_s", "heaptrack", chk_errors, non_negative=True)
     we = strict_float(sc, "window_end_since_core_start_s", "heaptrack", chk_errors, non_negative=True)
-
-    doc.update(
-        {
-            "core_exe_name": sc.get("core_exe_name"),
-            "core_pid": pid,
-            "launcher_pid": launcher_pid,
-            "core_start_clock_verified": sc.get("core_start_clock_verified") is True,
-            "window_start_since_core_start_s": ws,
-            "window_end_since_core_start_s": we,
-            "drain_quiet_samples": quiet_samples,
-            "drain_scrape_failures": scrape_failures,
-            "drain_log_resets": log_resets,
-            "shutdown_graceful": sc.get("shutdown_graceful") is True,
-            "shutdown_forced": sc.get("shutdown_forced") is True,
-            "shutdown_exit_code": sc.get("shutdown_exit_code"),
-        }
-    )
+    sd_rc = strict_int(sc, "shutdown_exit_code", "heaptrack", chk_errors, non_negative=True)
 
     pid_linked = (launcher_pid == wrapper_pid and pid != wrapper_pid) or (
         launcher_pid is None and pid == wrapper_pid
+    )
+    min_dur_s = settle_s * 0.8
+    clock_span_ok = (
+        ws is not None
+        and we is not None
+        and dur is not None
+        and 0.0 <= ws < we
+        and (we - ws) >= min_dur_s
+        and abs((we - ws) - dur) <= max(0.5, 0.1 * dur)
     )
     run_ok = (
         not chk_errors
@@ -1093,9 +1469,9 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         and pid_linked
         and pids_seen == 1
         and sc.get("core_start_clock_verified") is True
-        and ws is not None
-        and we is not None
-        and 0.0 <= ws < we
+        and clock_span_ok
+        and iv_ms is not None
+        and 1 <= iv_ms <= 60_000
         and sc.get("drain_deadline_hit") is False
         and sc.get("drain_quiet_met") is True
         and sc.get("drain_heartbeat_seen") is True
@@ -1104,24 +1480,40 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         and log_resets == 0
         and sc.get("shutdown_graceful") is True
         and sc.get("shutdown_forced") is False
+        and sd_rc == 0
         and dur is not None
-        and dur >= settle_s * 0.8
+        and dur >= min_dur_s
         and nsamp is not None
         and nsamp >= max(2, int(settle_s * 2))
     )
     if not run_ok:
-        doc["reason"] = "restarted core process/drain/clock/shutdown verification failed"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "restarted core process/drain/clock/shutdown verification failed")
         return 1
 
-    doc["verified_restarted_run"] = True
+    doc.update(
+        {
+            "core_exe_name": "picket-core",
+            "core_pid": pid,
+            "launcher_pid": launcher_pid,
+            "core_start_clock_verified": True,
+            "sample_interval_ms": iv_ms,
+            "window_start_since_core_start_s": round(ws, 3) if ws is not None else None,
+            "window_end_since_core_start_s": round(we, 3) if we is not None else None,
+            "drain_quiet_samples": quiet_samples,
+            "drain_scrape_failures": scrape_failures,
+            "drain_log_resets": log_resets,
+            "shutdown_graceful": True,
+            "shutdown_forced": False,
+            "shutdown_exit_code": 0,
+            "verified_restarted_run": True,
+        }
+    )
 
     raw_candidates = sorted(
         p for p in ht_work.glob("picket-core-run-2.raw*") if p.is_file() and p.stat().st_size > 0
     )
     if len(raw_candidates) != 1:
-        doc["reason"] = "missing or ambiguous raw heaptrack trace file"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "missing or ambiguous raw heaptrack trace file")
         return 1
     raw_file = raw_candidates[0]
 
@@ -1132,30 +1524,26 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     if raw_file.name.endswith(".raw.zst"):
         zstd_bin = shutil.which("zstd")
         if not zstd_bin:
-            doc["reason"] = "zstd unavailable to verify raw heaptrack archive"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "zstd unavailable to verify raw heaptrack archive")
             return 1
         with raw_verify_err.open("wb") as errf:
             vrc = subprocess.run([zstd_bin, "-t", str(raw_file)], stdout=subprocess.DEVNULL, stderr=errf).returncode
         doc["raw_archive_verified"] = vrc == 0 and stderr_is_clean(raw_verify_err)
         if not doc["raw_archive_verified"]:
-            doc["reason"] = "raw zstd heaptrack archive integrity check failed"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "raw zstd heaptrack archive integrity check failed")
             return 1
         with raw_uncompressed.open("wb") as outf, raw_decomp_err.open("wb") as errf:
             drc = subprocess.run([zstd_bin, "-dc", str(raw_file)], stdout=outf, stderr=errf).returncode
     elif raw_file.name.endswith(".raw.gz"):
         gzip_bin = shutil.which("gzip")
         if not gzip_bin:
-            doc["reason"] = "gzip unavailable to verify raw heaptrack archive"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "gzip unavailable to verify raw heaptrack archive")
             return 1
         with raw_verify_err.open("wb") as errf:
             vrc = subprocess.run([gzip_bin, "-t", str(raw_file)], stdout=subprocess.DEVNULL, stderr=errf).returncode
         doc["raw_archive_verified"] = vrc == 0 and stderr_is_clean(raw_verify_err)
         if not doc["raw_archive_verified"]:
-            doc["reason"] = "raw gzip heaptrack archive integrity check failed"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "raw gzip heaptrack archive integrity check failed")
             return 1
         with raw_uncompressed.open("wb") as outf, raw_decomp_err.open("wb") as errf:
             drc = subprocess.run([gzip_bin, "-dc", str(raw_file)], stdout=outf, stderr=errf).returncode
@@ -1164,8 +1552,7 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         shutil.copyfile(raw_file, raw_uncompressed)
         drc = 0
     else:
-        doc["reason"] = "unsupported raw heaptrack archive format"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "unsupported raw heaptrack archive format")
         return 1
 
     doc["raw_decompress_exit_code"] = drc
@@ -1175,48 +1562,40 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         or not raw_uncompressed.is_file()
         or raw_uncompressed.stat().st_size == 0
     ):
-        doc["reason"] = "raw heaptrack decompression failed or produced empty trace"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw heaptrack decompression failed or produced empty trace")
         return 1
 
     # Validate lowercase `x <hex_len> <real_exe_path>` (actual /proc/self/exe, not spoofable argv `X`).
     raw_exe_path, raw_exe_err = extract_raw_exe_identity(raw_uncompressed)
     if raw_exe_err or not raw_exe_path:
-        doc["reason"] = raw_exe_err or "missing raw lowercase x executable record"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, raw_exe_err or "raw heaptrack trace missing lowercase x executable record")
         return 1
     raw_exe_p = Path(raw_exe_path)
-    doc["raw_exe_basename"] = raw_exe_p.name
     if raw_exe_p.name != "picket-core":
-        doc["reason"] = "raw lowercase x executable is not picket-core"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw lowercase x executable is not picket-core")
         return 1
     if args.core_bin:
         try:
             if raw_exe_p.resolve() != Path(args.core_bin).resolve():
-                doc["reason"] = "raw lowercase x executable path does not match target core binary"
-                _write_ht_status(ht_dir, doc)
+                _write_ht_failure(ht_dir, doc, "raw lowercase x executable path does not match target core binary")
                 return 1
         except OSError:
-            doc["reason"] = "raw lowercase x executable path cannot be resolved"
-            _write_ht_status(ht_dir, doc)
+            _write_ht_failure(ht_dir, doc, "raw lowercase x executable path cannot be resolved")
             return 1
     if not raw_exe_p.is_file():
-        doc["reason"] = "raw lowercase x executable missing on disk for digest check"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw lowercase x executable missing on disk for digest check")
         return 1
     actual_exe_sha = sha256_file(raw_exe_p)
-    doc["raw_exe_sha256"] = actual_exe_sha
     if args.core_sha256 and actual_exe_sha != args.core_sha256:
-        doc["reason"] = "raw lowercase x executable SHA-256 does not match target core binary"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "raw lowercase x executable SHA-256 does not match target core binary")
         return 1
+    doc["raw_exe_basename"] = "picket-core"
+    doc["raw_exe_sha256"] = actual_exe_sha
 
     # Step 2: Run heaptrack_interpret explicitly; allowlist-check stderr AND trace structure.
     interpret_bin = discover_heaptrack_interpret(args.interpret_bin)
     if not interpret_bin:
-        doc["reason"] = "heaptrack_interpret binary not found"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack_interpret binary not found")
         return 1
     interpreted_txt = ht_work / "interpreted.txt"
     interp_err = ht_work / "heaptrack-interpret.stderr"
@@ -1226,19 +1605,17 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     interp_clean, _ = check_interpret_stderr(interp_err)
     doc["interpret_stderr_clean"] = interp_clean
     if irc != 0 or not interp_clean:
-        doc["reason"] = "heaptrack_interpret exited non-zero or logged parse/diagnostic errors"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack_interpret exited non-zero or logged parse/diagnostic errors")
         return 1
 
     trace_chk = validate_interpreted_trace(interpreted_txt, "picket-core")
-    doc["trace_executable"] = trace_chk["executable"]
+    if not trace_chk["valid"]:
+        _write_ht_failure(ht_dir, doc, trace_chk["reason"])
+        return 1
+    doc["trace_executable"] = "picket-core"
     doc["trace_positive_alloc_infos"] = trace_chk["positive_alloc_infos"]
     doc["trace_alloc_events"] = trace_chk["alloc_events"]
     doc["trace_clock_events"] = trace_chk["clock_events"]
-    if not trace_chk["valid"]:
-        doc["reason"] = trace_chk["reason"]
-        _write_ht_status(ht_dir, doc)
-        return 1
 
     # Step 3: Compress interpreted trace explicitly and verify final archive integrity.
     compressor_choice = args.compressor
@@ -1246,8 +1623,7 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         compressor_choice = "zstd" if shutil.which("zstd") else "gzip"
     comp_bin = shutil.which(compressor_choice)
     if not comp_bin:
-        doc["reason"] = "compressor binary not found for interpreted trace"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "compressor binary not found for interpreted trace")
         return 1
     ext = "zst" if Path(comp_bin).name.startswith("zstd") else "gz"
     final_prof = ht_work / f"picket-core-run-2.{ext}"
@@ -1256,8 +1632,7 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         crc = subprocess.run([comp_bin, "-c"], stdin=inf, stdout=outf, stderr=errf).returncode
     doc["compress_exit_code"] = crc
     if crc != 0 or not stderr_is_clean(comp_err) or not final_prof.is_file() or final_prof.stat().st_size == 0:
-        doc["reason"] = "heaptrack archive compression failed"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack archive compression failed")
         return 1
 
     arch_verify_err = ht_work / "archive-verify.stderr"
@@ -1265,15 +1640,13 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         avrc = subprocess.run([comp_bin, "-t", str(final_prof)], stdout=subprocess.DEVNULL, stderr=errf).returncode
     doc["archive_verified"] = avrc == 0 and stderr_is_clean(arch_verify_err)
     if not doc["archive_verified"]:
-        doc["reason"] = "compressed heaptrack archive integrity check failed"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "compressed heaptrack archive integrity check failed")
         return 1
 
     # Step 4: Run heaptrack_print explicitly and check exit status + stderr diagnostics.
     print_bin = args.print_bin or shutil.which("heaptrack_print")
     if not print_bin or not os.path.isfile(print_bin) or not os.access(print_bin, os.X_OK):
-        doc["reason"] = "heaptrack_print binary not found"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack_print binary not found")
         return 1
     summary_raw = ht_work / "summary-raw.txt"
     massif_raw = ht_work / "massif-raw.txt"
@@ -1296,31 +1669,22 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
     doc["print_exit_code"] = prc
     doc["print_stderr_clean"] = stderr_is_clean(print_stderr_path)
     if prc != 0 or not doc["print_stderr_clean"]:
-        doc["reason"] = "heaptrack_print failed or reported archive diagnostics"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "heaptrack_print failed or reported archive diagnostics")
         return 1
 
-    # Step 5: Sanitize, verify positive allocations/executable/coverage, and privacy-check outputs.
+    # Step 5: Generate canonical typed summary and Massif outputs (zero raw paths or markers).
     out_sum = ht_dir / "restarted-core-summary.txt"
     out_mas = ht_dir / "restarted-core-massif.txt"
     rc_s, _ = sanitize_heaptrack_file(summary_raw, out_sum, "summary", args.scratch_root, args.repo_root)
     rc_m, _ = sanitize_heaptrack_file(massif_raw, out_mas, "massif", args.scratch_root, args.repo_root)
     if rc_s != 0 or rc_m != 0:
-        for p in (out_sum, out_mas):
-            if p.exists():
-                p.unlink()
-        doc["reason"] = "sanitization or marker/privacy check failed on heaptrack outputs"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "sanitization or typed parse check failed on heaptrack outputs")
         return 1
 
     try:
         ma = parse_massif_timeline(out_mas.read_text(encoding="utf-8", errors="replace"), ws, we)
     except Exception:
-        for p in (out_sum, out_mas):
-            if p.exists():
-                p.unlink()
-        doc["reason"] = "invalid Massif timeline after heaptrack_print"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "invalid Massif timeline after heaptrack_print")
         return 1
 
     in_win_mr = ma.get("in_window_heap_mib")
@@ -1335,11 +1699,7 @@ def cmd_finalize_heaptrack(args: argparse.Namespace) -> int:
         or not isinstance(in_win_mr, dict)
         or in_win_mr.get("max", 0.0) <= 0.0
     ):
-        for p in (out_sum, out_mas):
-            if p.exists():
-                p.unlink()
-        doc["reason"] = "massif timeline failed executable, non-zero heap, or settled-window coverage checks"
-        _write_ht_status(ht_dir, doc)
+        _write_ht_failure(ht_dir, doc, "massif timeline failed executable, non-zero heap, or settled-window coverage checks")
         return 1
 
     doc["pipeline_verified"] = True
@@ -1820,10 +2180,11 @@ def validate_commit_summary_files(
                 if meta.get("label") != short:
                     errors.append(f"{ctx}/summary.json: label mismatch")
                 hrev = meta.get("harness_rev")
-                if not isinstance(hrev, str) or len(hrev) < 7 or not harness_sha.startswith(hrev):
+                if not isinstance(hrev, str) or not HEX_PREFIX_RE.match(hrev) or not harness_sha.startswith(hrev):
                     errors.append(f"{ctx}/summary.json: harness_rev mismatch")
                 seed_v = strict_int(meta, "seed", f"{ctx}/summary.json.meta", errors, non_negative=True)
                 in_list = _validate_inputs_list(meta.get("inputs"), f"{ctx}/summary.json.meta", errors)
+                mix_v = _validate_mix_obj(meta.get("mix"), f"{ctx}/summary.json.meta", errors)
                 core_b = _validate_binary_obj(
                     meta.get("core"), artifact_hashes.get(f"{short}/picket-core"), f"{ctx}/summary.json.meta", "core", errors
                 )
@@ -1832,14 +2193,16 @@ def validate_commit_summary_files(
                 )
                 _validate_machine_obj(meta.get("machine"), machine_kv, f"{ctx}/summary.json.meta", errors)
                 prof_meta = meta.get("profile")
-                if not isinstance(prof_meta, dict):
-                    errors.append(f"{ctx}/summary.json: missing meta.profile")
+                sel_prof = _select_profile_params(prof_meta)
+                sel_mach = _select_machine_summary(meta.get("machine"))
+                if not isinstance(prof_meta, dict) or sel_prof is None:
+                    errors.append(f"{ctx}/summary.json: missing or invalid meta.profile")
                 else:
                     if prof_meta.get("name") != profile:
                         errors.append(f"{ctx}/summary.json: profile name mismatch")
                     if prof_meta.get("restart") is not expect_restart:
                         errors.append(f"{ctx}/summary.json: profile restart flag mismatch")
-                if None not in (seed_v, in_list, core_b, edge_b) and isinstance(prof_meta, dict):
+                if None not in (seed_v, in_list, mix_v, core_b, edge_b, sel_prof, sel_mach):
                     assert in_list is not None
                     clean_meta = {
                         "harness": meta.get("harness"),
@@ -1849,13 +2212,14 @@ def validate_commit_summary_files(
                         "commit": full_sha,
                         "core": core_b,
                         "edge": edge_b,
-                        "profile": _select_profile_params(prof_meta),
+                        "profile": sel_prof,
                         "seed": seed_v,
+                        "mix": mix_v,
                         "inputs": [
                             {"feed": f, "format": fmt, "rules": r, "bytes": b, "sha256": s}
                             for f, fmt, r, b, s in in_list
                         ],
-                        "machine": _select_machine_summary(meta.get("machine")),
+                        "machine": sel_mach,
                     }
             mets = sj.get("metrics")
             if not isinstance(mets, dict) or not mets:
@@ -1868,16 +2232,24 @@ def validate_commit_summary_files(
                         continue
                     if mval.get("unit") != req_unit:
                         errors.append(f"{ctx}/summary.json: canonical unit mismatch for {req_metric}")
-                    strict_float(mval, "median", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
-                    strict_float(mval, "min", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
-                    strict_float(mval, "max", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
-                    strict_float(mval, "spread_pct", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    m_med = strict_float(mval, "median", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    m_min = strict_float(mval, "min", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    m_max = strict_float(mval, "max", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
+                    if None not in (m_med, m_min, m_max):
+                        assert m_med is not None and m_min is not None and m_max is not None
+                        if not (m_min <= m_med + 1e-6 and m_med <= m_max + 1e-6):
+                            errors.append(f"{ctx}/summary.json: unordered min/median/max for {req_metric}")
+                    if mval.get("spread_pct") is not None:
+                        strict_float(mval, "spread_pct", f"{ctx}/summary.json.{req_metric}", errors, non_negative=True)
                     vals = mval.get("values")
                     if (
                         not isinstance(vals, list)
                         or len(vals) != expected_n
                         or any(
-                            isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x))
+                            isinstance(x, bool)
+                            or not isinstance(x, (int, float))
+                            or not math.isfinite(float(x))
+                            or float(x) < 0.0
                             for x in vals
                         )
                     ):
@@ -1916,11 +2288,12 @@ def _validate_repeat_meta_binding(
     if rm.get("commit") != full_sha or rm.get("label") != short:
         errors.append(f"{ctx}: repeat commit/label provenance mismatch")
     hrev = rm.get("harness_rev")
-    if not isinstance(hrev, str) or len(hrev) < 7 or not harness_sha.startswith(hrev):
+    if not isinstance(hrev, str) or not HEX_PREFIX_RE.match(hrev) or not harness_sha.startswith(hrev):
         errors.append(f"{ctx}: repeat harness_rev provenance mismatch")
     _validate_binary_obj(rm.get("core"), artifact_hashes.get(f"{short}/picket-core"), f"{ctx}.meta", "core", errors)
     _validate_binary_obj(rm.get("edge"), artifact_hashes.get(f"{short}/picket-edge"), f"{ctx}.meta", "edge", errors)
     r_inputs = _validate_inputs_list(rm.get("inputs"), f"{ctx}.meta", errors)
+    _validate_mix_obj(rm.get("mix"), f"{ctx}.meta", errors)
     r_seed = strict_int(rm, "seed", f"{ctx}.meta", errors, non_negative=True)
     _validate_machine_obj(rm.get("machine"), machine_kv, f"{ctx}.meta", errors)
     r_prof = rm.get("profile")
@@ -1954,15 +2327,37 @@ def _check_summary_aggregate_matches(
         mval = mets.get(key)
         if not isinstance(mval, dict):
             continue
+        raw_vals = mval.get("values")
+        if isinstance(raw_vals, list) and len(raw_vals) == len(vals):
+            for idx, (got_v, exp_v) in enumerate(zip(raw_vals, vals)):
+                if (
+                    isinstance(got_v, bool)
+                    or not isinstance(got_v, (int, float))
+                    or not math.isfinite(float(got_v))
+                    or abs(float(got_v) - exp_v) > 0.01
+                ):
+                    errors.append(f"{ctx}: summary.json {key}.values[{idx}] disagrees with repeat order/value")
+                    break
         exp_med = statistics.median(vals)
         exp_min = min(vals)
         exp_max = max(vals)
-        exp_spread = ((exp_max - exp_min) / exp_med * 100.0) if exp_med > 0.0 else 0.0
-        for field, exp in (("median", exp_med), ("min", exp_min), ("max", exp_max), ("spread_pct", exp_spread)):
+        for field, exp in (("median", exp_med), ("min", exp_min), ("max", exp_max)):
             got = mval.get(field)
             if isinstance(got, (int, float)) and not isinstance(got, bool) and math.isfinite(float(got)):
-                if abs(float(got) - exp) > 0.05:
+                if abs(float(got) - exp) > 0.01:
                     errors.append(f"{ctx}: summary.json {key}.{field} disagrees with repeat values")
+        if exp_med > 0.0:
+            exp_spread = (exp_max - exp_min) / exp_med * 100.0
+            got_sp = mval.get("spread_pct")
+            if isinstance(got_sp, (int, float)) and not isinstance(got_sp, bool) and math.isfinite(float(got_sp)):
+                if abs(float(got_sp) - exp_spread) > 0.05:
+                    errors.append(f"{ctx}: summary.json {key}.spread_pct disagrees with repeat values")
+
+
+def _fmt_metric_num(val: float, unit: str) -> str:
+    if unit == "samples":
+        return f"{val:.1f}"
+    return f"{val:.2f}"
 
 
 def _render_canonical_summary_md(
@@ -1980,9 +2375,12 @@ def _render_canonical_summary_md(
         "|---|---|---:|---:|---:|---:|",
     ]
     for mname, mobj in recomputed_summary["metrics"].items():
+        unit = mobj["unit"]
+        sp = mobj.get("spread_pct")
+        sp_s = f"{sp:.2f}" if isinstance(sp, (int, float)) and not isinstance(sp, bool) else "n/a"
         lines.append(
-            f"| `{mname}` | {mobj['unit']} | {mobj['median']:.3f} | {mobj['min']:.3f} | "
-            f"{mobj['max']:.3f} | {mobj['spread_pct']:.2f} |"
+            f"| `{mname}` | {unit} | {_fmt_metric_num(mobj['median'], unit)} | "
+            f"{_fmt_metric_num(mobj['min'], unit)} | {_fmt_metric_num(mobj['max'], unit)} | {sp_s} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -1993,6 +2391,8 @@ def _render_canonical_compare_md(
     target_short: str,
     base_summary: dict[str, Any],
     target_summary: dict[str, Any],
+    base_raw_medians: dict[str, float],
+    target_raw_medians: dict[str, float],
 ) -> str:
     phase = "post-restart" if profile == "standard" else "no-restart control"
     lines = [
@@ -2005,13 +2405,39 @@ def _render_canonical_compare_md(
             continue
         bm = base_summary["metrics"][mname]
         tm = target_summary["metrics"][mname]
-        delta = tm["median"] - bm["median"]
-        pct = (delta / bm["median"] * 100.0) if bm["median"] > 0.0 else 0.0
+        unit = bm["unit"]
+        b_raw = base_raw_medians.get(mname, float(bm["median"]))
+        t_raw = target_raw_medians.get(mname, float(tm["median"]))
+        delta = t_raw - b_raw
+        if b_raw > 0.0:
+            pct_s = f"{(delta / b_raw * 100.0):+.2f}%"
+        elif t_raw == 0.0:
+            pct_s = "+0.00%"
+        else:
+            pct_s = "n/a (from 0)"
+        delta_s = f"{delta:+.1f}" if unit == "samples" else f"{delta:+.2f}"
         lines.append(
-            f"| `{mname}` | {bm['unit']} | {bm['median']:.3f} [{bm['min']:.3f}–{bm['max']:.3f}] | "
-            f"{tm['median']:.3f} [{tm['min']:.3f}–{tm['max']:.3f}] | {delta:+.3f} | {pct:+.2f}% |"
+            f"| `{mname}` | {unit} | {_fmt_metric_num(bm['median'], unit)} "
+            f"[{_fmt_metric_num(bm['min'], unit)}–{_fmt_metric_num(bm['max'], unit)}] | "
+            f"{_fmt_metric_num(tm['median'], unit)} "
+            f"[{_fmt_metric_num(tm['min'], unit)}–{_fmt_metric_num(tm['max'], unit)}] | "
+            f"{delta_s} | {pct_s} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def _sanitize_diag_list(entries: list[str], fallback: str) -> list[str]:
+    clean: list[str] = []
+    for entry in entries:
+        if (
+            isinstance(entry, str)
+            and SAFE_DIAG_RE.match(entry)
+            and not check_privacy_text(entry, "diag")
+        ):
+            clean.append(entry)
+        else:
+            clean.append(fallback)
+    return clean
 
 
 def _write_private_diag(out_dir: Path, errors: list[str], privacy_errors: list[str]) -> None:
@@ -2021,8 +2447,8 @@ def _write_private_diag(out_dir: Path, errors: list[str], privacy_errors: list[s
     os.chmod(diag_dir, 0o700)
     doc = {
         "complete": False,
-        "validation_errors": errors,
-        "privacy_errors": privacy_errors,
+        "validation_errors": _sanitize_diag_list(errors, "validation rule failed"),
+        "privacy_errors": _sanitize_diag_list(privacy_errors, "privacy rule triggered"),
     }
     p = diag_dir / "failure-summary.json"
     p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
@@ -2130,6 +2556,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 
         profile_baseline_binding: dict[str, Any] | None = None
         recomputed_commit_summaries: dict[str, dict[str, Any]] = {}
+        raw_commit_medians: dict[str, dict[str, float]] = {}
+        repeat_smaps_by_short: dict[str, list[dict[str, Any]]] = {}
 
         for short, full_sha in commit_pairs:
             cdir = pdir / short
@@ -2183,11 +2611,10 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             file_med: list[float] = []
             settle_dur: list[float] = []
             settle_samples: list[float] = []
-            cat_rss: dict[str, list[float]] = {}
-            cat_anon: dict[str, list[float]] = {}
+            repeat_smaps: list[dict[str, Any]] = []
             top_sample: list[dict[str, Any]] = []
             contended: list[str] = []
-            interval_ms = 0
+            interval_ms: int | None = None
 
             for rep in range(1, expected_n + 1):
                 rel = Path(profile) / short / f"run-{rep}.json"
@@ -2206,7 +2633,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 if not isinstance(d, dict):
                     errors.append(f"{ctx}: invalid JSON root")
                     continue
-                if d.get("repeat") != rep:
+                rep_field = d.get("repeat")
+                if isinstance(rep_field, bool) or rep_field != rep:
                     errors.append(f"{ctx}: repeat field mismatch")
                 run_errs = d.get("errors")
                 if not isinstance(run_errs, list):
@@ -2269,7 +2697,13 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 
                 iv = strict_int(sc, "sample_interval_ms", ctx, errors, non_negative=True)
                 if iv is not None:
-                    interval_ms = iv
+                    if iv < 1 or iv > 60_000:
+                        errors.append(f"{ctx}: sample_interval_ms must be between 1 and 60000")
+                        iv = None
+                    elif interval_ms is None:
+                        interval_ms = iv
+                    elif interval_ms != iv:
+                        errors.append(f"{ctx}: inconsistent sample_interval_ms across repeats")
                 if sc.get("drain_deadline_hit") is not False:
                     errors.append(f"{ctx}: drain hit deadline before settling")
                 if sc.get("drain_quiet_met") is not True:
@@ -2287,6 +2721,9 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors.append(f"{ctx}: core shutdown was not graceful")
                 if sc.get("shutdown_forced") is not False:
                     errors.append(f"{ctx}: core shutdown required forced termination")
+                sd_rc = strict_int(sc, "shutdown_exit_code", ctx, errors, non_negative=True)
+                if sd_rc is not None and sd_rc != 0:
+                    errors.append(f"{ctx}: core shutdown exit code is not 0")
 
                 if sc.get("core_exe_name") != "picket-core":
                     errors.append(f"{ctx}: settled core_exe_name is not picket-core")
@@ -2302,13 +2739,16 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors.append(f"{ctx}: profiled child start clock not verified")
                 ws_run = strict_float(sc, "window_start_since_core_start_s", ctx, errors, non_negative=True)
                 we_run = strict_float(sc, "window_end_since_core_start_s", ctx, errors, non_negative=True)
-                if ws_run is not None and we_run is not None and not (ws_run < we_run):
-                    errors.append(f"{ctx}: invalid settled window bounds")
-
                 dur = strict_float(sc, "duration_s", ctx, errors, non_negative=True)
                 nsamp = strict_int(sc, "samples", ctx, errors, non_negative=True)
                 if dur is not None and dur < min_duration_s:
                     errors.append(f"{ctx}: settled window too short ({dur:.2f}s < {min_duration_s:.2f}s)")
+                if ws_run is not None and we_run is not None:
+                    clock_span = we_run - ws_run
+                    if not (ws_run < we_run) or clock_span < min_duration_s:
+                        errors.append(f"{ctx}: invalid or too-short settled window clock span")
+                    elif dur is not None and abs(clock_span - dur) > max(0.5, 0.1 * dur):
+                        errors.append(f"{ctx}: settled window clock span disagrees with duration_s")
                 if nsamp is not None and nsamp < min_samples:
                     errors.append(f"{ctx}: too few settled samples ({nsamp} < {min_samples})")
 
@@ -2329,15 +2769,63 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 f_end = strict_float(sc, "rss_file_end_mib", ctx, errors, non_negative=True)
                 sh_med = strict_float(sc, "rss_shmem_median_mib", ctx, errors, non_negative=True)
 
+                order_ok = True
+                if None not in (h_start, h_end):
+                    assert h_start is not None and h_end is not None
+                    if h_start > h_end + 1e-6:
+                        errors.append(f"{ctx}: hwm_start_mib exceeds hwm_end_mib")
+                        order_ok = False
+                if None not in (r_min, r_med, r_max, r_start, r_end):
+                    assert r_min is not None and r_med is not None and r_max is not None
+                    assert r_start is not None and r_end is not None
+                    if not (
+                        r_min <= r_med + 1e-6
+                        and r_med <= r_max + 1e-6
+                        and r_min <= r_start + 1e-6
+                        and r_start <= r_max + 1e-6
+                        and r_min <= r_end + 1e-6
+                        and r_end <= r_max + 1e-6
+                    ):
+                        errors.append(f"{ctx}: unordered settled RSS min/median/max/start/end")
+                        order_ok = False
+                if None not in (a_min, a_med, a_max, a_end):
+                    assert a_min is not None and a_med is not None and a_max is not None and a_end is not None
+                    if not (
+                        a_min <= a_med + 1e-6
+                        and a_med <= a_max + 1e-6
+                        and a_min <= a_end + 1e-6
+                        and a_end <= a_max + 1e-6
+                    ):
+                        errors.append(f"{ctx}: unordered settled RSS anon min/median/max/end")
+                        order_ok = False
+                if None not in (f_min, f_med, f_max, f_end):
+                    assert f_min is not None and f_med is not None and f_max is not None and f_end is not None
+                    if not (
+                        f_min <= f_med + 1e-6
+                        and f_med <= f_max + 1e-6
+                        and f_min <= f_end + 1e-6
+                        and f_end <= f_max + 1e-6
+                    ):
+                        errors.append(f"{ctx}: unordered settled RSS file min/median/max/end")
+                        order_ok = False
+                if None not in (r_max, h_end):
+                    assert r_max is not None and h_end is not None
+                    if r_max > h_end + 0.05:
+                        errors.append(f"{ctx}: settled rss_max_mib exceeds hwm_end_mib")
+                        order_ok = False
+                if None not in (h_end, hv):
+                    assert h_end is not None and hv is not None
+                    if h_end > hv + 0.05:
+                        errors.append(f"{ctx}: settled hwm_end_mib exceeds run.core.hwm")
+                        order_ok = False
+
                 clean_smaps = validate_and_select_smaps(sc.get("smaps"), ctx, errors)
                 if clean_smaps is not None:
-                    for cname, ct in clean_smaps["categories"].items():
-                        cat_rss.setdefault(cname, []).append(ct["rss_kib"] / 1024.0)
-                        cat_anon.setdefault(cname, []).append(ct["anonymous_kib"] / 1024.0)
+                    repeat_smaps.append(clean_smaps)
                     if not top_sample:
                         top_sample = clean_smaps["top_mappings"]
 
-                if None not in (
+                if order_ok and sd_rc == 0 and None not in (
                     hv,
                     iv,
                     qs,
@@ -2400,7 +2888,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                             "restarted": expect_restart,
                             "shutdown_graceful": True,
                             "shutdown_forced": False,
-                            "shutdown_exit_code": 0,
+                            "shutdown_exit_code": sd_rc,
                             "core_exe_name": "picket-core",
                             "pids_seen": 1,
                             "pid_matches_expected": True,
@@ -2432,6 +2920,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     }
                     publish_files[rel] = json.dumps(public_repeat, indent=2) + "\n"
 
+            repeat_smaps_by_short[short] = repeat_smaps
+
             if len(rss_med) != expected_n or len(hwm) != expected_n:
                 errors.append(
                     f"{profile}/{short}: incomplete valid settled repeat count ({len(rss_med)}/{expected_n})"
@@ -2450,24 +2940,27 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     errors,
                 )
 
-                # Recompute canonical public summary.json and summary.md from validated repeats.
+                # Recompute canonical public summary.json and summary.md from validated raw repeats.
                 recomputed_metrics: dict[str, dict[str, Any]] = {}
-                for mname, munit, mvals in (
-                    ("run.core.hwm", "MiB", hwm),
-                    ("settle.core.hwm", "MiB", settle_hwm),
-                    ("settle.core.rss_median", "MiB", rss_med),
-                    ("settle.core.rss_min", "MiB", rss_min),
-                    ("settle.core.rss_max", "MiB", rss_max),
-                    ("settle.core.rss_start", "MiB", rss_start),
-                    ("settle.core.rss_end", "MiB", rss_end),
-                    ("settle.core.rss_anon_median", "MiB", anon_med),
-                    ("settle.core.rss_file_median", "MiB", file_med),
-                    ("settle.core.duration", "s", settle_dur),
-                    ("settle.core.samples", "samples", settle_samples),
+                commit_raw_med: dict[str, float] = {}
+                for mname, munit, mvals, dec in (
+                    ("run.core.hwm", "MiB", hwm, 3),
+                    ("settle.core.hwm", "MiB", settle_hwm, 3),
+                    ("settle.core.rss_median", "MiB", rss_med, 3),
+                    ("settle.core.rss_min", "MiB", rss_min, 3),
+                    ("settle.core.rss_max", "MiB", rss_max, 3),
+                    ("settle.core.rss_start", "MiB", rss_start, 3),
+                    ("settle.core.rss_end", "MiB", rss_end, 3),
+                    ("settle.core.rss_anon_median", "MiB", anon_med, 3),
+                    ("settle.core.rss_file_median", "MiB", file_med, 3),
+                    ("settle.core.duration", "s", settle_dur, 3),
+                    ("settle.core.samples", "samples", settle_samples, 1),
                 ):
-                    mr = med_range(mvals)
+                    mr = med_range(mvals, decimals=dec)
                     assert mr is not None
                     recomputed_metrics[mname] = {"unit": munit, **mr}
+                    commit_raw_med[mname] = statistics.median(mvals)
+                raw_commit_medians[short] = commit_raw_med
                 recomputed_summary = {
                     "meta": clean_meta,
                     "runs": expected_n,
@@ -2488,7 +2981,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 "condition": "drained (quiet confirmed and post-load edge heartbeat received)",
                 "sample_interval_ms": interval_ms,
                 "duration_s": med_range(settle_dur),
-                "samples": med_range(settle_samples),
+                "samples": med_range(settle_samples, decimals=1),
                 "run_core_hwm_mib": med_range(hwm),
                 "settle_core_hwm_mib": med_range(settle_hwm),
                 "settle_rss_median_mib": med_range(rss_med),
@@ -2498,11 +2991,46 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 "settle_rss_end_mib": med_range(rss_end),
                 "settle_anon_median_mib": med_range(anon_med),
                 "settle_file_median_mib": med_range(file_med),
-                "smaps_rss_mib": {k: med_range(v) for k, v in sorted(cat_rss.items())},
-                "smaps_anon_mib": {k: med_range(v) for k, v in sorted(cat_anon.items())},
+                "smaps_evidence": "present" if len(repeat_smaps) == expected_n else "missing",
+                "smaps_rss_mib": None,
+                "smaps_anon_mib": None,
                 "contended": contended,
-                "sample_top_mappings": top_sample,
+                "sample_top_mappings": top_sample if len(repeat_smaps) == expected_n else None,
             }
+
+        # Include all observed mapping categories across all repeats of the profile, keeping
+        # missing smaps evidence (None) strictly distinct from known zero-KiB categories (0.0).
+        profile_smaps_cats = sorted(
+            {
+                cname
+                for sm_list in repeat_smaps_by_short.values()
+                for sm in sm_list
+                for cname in sm["categories"].keys()
+            }
+        )
+        for short, _ in commit_pairs:
+            if short not in summary["profiles"][profile]:
+                continue
+            sm_list = repeat_smaps_by_short.get(short, [])
+            if len(sm_list) == expected_n:
+                summary["profiles"][profile][short]["smaps_rss_mib"] = {
+                    cname: med_range(
+                        [
+                            sm["categories"][cname]["rss_kib"] / 1024.0 if cname in sm["categories"] else 0.0
+                            for sm in sm_list
+                        ]
+                    )
+                    for cname in profile_smaps_cats
+                }
+                summary["profiles"][profile][short]["smaps_anon_mib"] = {
+                    cname: med_range(
+                        [
+                            sm["categories"][cname]["anonymous_kib"] / 1024.0 if cname in sm["categories"] else 0.0
+                            for sm in sm_list
+                        ]
+                    )
+                    for cname in profile_smaps_cats
+                }
 
         if len(shorts) == 2 and base_short in recomputed_commit_summaries and target_short in recomputed_commit_summaries:
             publish_files[Path(profile) / f"compare-{base_short}-{target_short}.md"] = (
@@ -2512,13 +3040,16 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                     target_short,
                     recomputed_commit_summaries[base_short],
                     recomputed_commit_summaries[target_short],
+                    raw_commit_medians[base_short],
+                    raw_commit_medians[target_short],
                 )
             )
 
-    # Validate heaptrack attribution status (schema-selected), binary digest, full binding to standard, massif.
+    # Validate heaptrack attribution ONLY when requested; omit all heaptrack files when disabled.
     ht_requested = args.heaptrack_requested == 1
     ht_status_rel = Path("heaptrack/status.json")
-    ht_status_path = out_dir / ht_status_rel
+    ht_sum_rel = Path("heaptrack/restarted-core-summary.txt")
+    ht_mas_rel = Path("heaptrack/restarted-core-massif.txt")
     ht_info: dict[str, Any] = {
         "requested": ht_requested,
         "collected": False,
@@ -2529,50 +3060,54 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         "massif_alignment": None,
         "reason": "not requested" if not ht_requested else "missing heaptrack/status.json",
     }
-    if ht_status_path.is_file():
-        raw_ht_st = ht_status_path.read_text(encoding="utf-8", errors="replace")
-        privacy_errors.extend(check_privacy_text(raw_ht_st, str(ht_status_rel)))
-        try:
-            loaded = json.loads(raw_ht_st, parse_constant=_reject_nonfinite)
-            if isinstance(loaded, dict):
-                unknown_ht = set(loaded.keys()) - set(HT_STATUS_ALLOWED_KEYS)
-                if unknown_ht:
-                    errors.append("heaptrack/status.json: unknown non-schema field present")
-                selected_ht = {k: loaded[k] for k in HT_STATUS_ALLOWED_KEYS if k in loaded}
-                ht_info.update(selected_ht)
-                publish_files[ht_status_rel] = json.dumps(selected_ht, indent=2) + "\n"
-            else:
-                errors.append("heaptrack/status.json: root must be a JSON object")
-        except Exception:
-            errors.append("heaptrack/status.json: invalid JSON")
-    elif ht_requested:
-        errors.append("heaptrack: requested but heaptrack/status.json is missing")
-
-    ht_sum_rel = Path("heaptrack/restarted-core-summary.txt")
-    ht_mas_rel = Path("heaptrack/restarted-core-massif.txt")
-    ht_info["summary_present"] = (out_dir / ht_sum_rel).is_file()
-    ht_info["massif_present"] = (out_dir / ht_mas_rel).is_file()
-    ht_summary_ok = False
-    ht_summary_reason: str | None = None
-    if ht_info["summary_present"]:
-        sum_text = (out_dir / ht_sum_rel).read_text(encoding="utf-8", errors="replace")
-        privacy_errors.extend(check_privacy_text(sum_text, str(ht_sum_rel)))
-        ht_summary_ok, ht_summary_reason = validate_heaptrack_summary_text(sum_text)
-        publish_files[ht_sum_rel] = sum_text
-    if ht_info["massif_present"]:
-        massif_text = (out_dir / ht_mas_rel).read_text(encoding="utf-8", errors="replace")
-        privacy_errors.extend(check_privacy_text(massif_text, str(ht_mas_rel)))
-        try:
-            ht_info["massif_alignment"] = parse_massif_timeline(
-                massif_text,
-                ht_info.get("window_start_since_core_start_s"),
-                ht_info.get("window_end_since_core_start_s"),
-            )
-            publish_files[ht_mas_rel] = massif_text
-        except (OSError, ValueError, TypeError, OverflowError):
-            errors.append(f"{ht_mas_rel}: invalid Massif timeline")
 
     if ht_requested:
+        ht_status_path = out_dir / ht_status_rel
+        selected_ht: dict[str, Any] | None = None
+        if ht_status_path.is_file():
+            raw_ht_st = ht_status_path.read_text(encoding="utf-8", errors="replace")
+            privacy_errors.extend(check_privacy_text(raw_ht_st, str(ht_status_rel)))
+            try:
+                loaded = json.loads(raw_ht_st, parse_constant=_reject_nonfinite)
+                if isinstance(loaded, dict):
+                    unknown_ht = set(loaded.keys()) - set(HT_STATUS_ALLOWED_KEYS)
+                    if unknown_ht:
+                        errors.append("heaptrack/status.json: unknown non-schema field present")
+                    selected_ht = {k: loaded[k] for k in HT_STATUS_ALLOWED_KEYS if k in loaded}
+                    ht_info.update(selected_ht)
+                else:
+                    errors.append("heaptrack/status.json: root must be a JSON object")
+            except Exception:
+                errors.append("heaptrack/status.json: invalid JSON")
+        else:
+            errors.append("heaptrack: requested but heaptrack/status.json is missing")
+
+        ht_info["summary_present"] = (out_dir / ht_sum_rel).is_file()
+        ht_info["massif_present"] = (out_dir / ht_mas_rel).is_file()
+        ht_summary_ok = False
+        ht_summary_reason: str | None = None
+        if ht_info["summary_present"]:
+            sum_text = (out_dir / ht_sum_rel).read_text(encoding="utf-8", errors="replace")
+            privacy_errors.extend(check_privacy_text(sum_text, str(ht_sum_rel)))
+            parsed_ht_sum, ht_summary_reason = parse_heaptrack_summary_typed(sum_text)
+            if parsed_ht_sum is not None:
+                ht_summary_ok = True
+                publish_files[ht_sum_rel] = render_canonical_heaptrack_summary(parsed_ht_sum)
+        if ht_info["massif_present"]:
+            massif_text = (out_dir / ht_mas_rel).read_text(encoding="utf-8", errors="replace")
+            privacy_errors.extend(check_privacy_text(massif_text, str(ht_mas_rel)))
+            try:
+                cmd_exe, m_unit, m_snaps = parse_massif_snapshots_typed(massif_text)
+                ht_info["massif_alignment"] = parse_massif_timeline(
+                    massif_text,
+                    ht_info.get("window_start_since_core_start_s"),
+                    ht_info.get("window_end_since_core_start_s"),
+                )
+                if cmd_exe in ("picket-core", "<core-bin>") and m_unit in ("s", "ms", "us") and m_snaps:
+                    publish_files[ht_mas_rel] = render_canonical_massif(m_unit, m_snaps)
+            except (OSError, ValueError, TypeError, OverflowError):
+                errors.append(f"{ht_mas_rel}: invalid Massif timeline")
+
         if ht_info.get("target_sha") != args.target_sha:
             errors.append("heaptrack/status.json: target_sha mismatch")
         if ht_info.get("profile") != "standard":
@@ -2587,8 +3122,25 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack/status.json: raw lowercase x executable is not picket-core")
         if exp_edge_sha and ht_info.get("edge_sha256") != exp_edge_sha:
             errors.append("heaptrack/status.json: edge_sha256 mismatch with artifact-hashes.txt")
-        # Bind heaptrack profile repeat strictly to standard target binary, harness, seed, inputs, runner, profile params.
-        if isinstance(standard_target_meta, dict):
+
+        ht_hrev = ht_info.get("harness_rev")
+        if not isinstance(ht_hrev, str) or not HEX_PREFIX_RE.match(ht_hrev) or not args.harness_sha.startswith(ht_hrev):
+            errors.append("heaptrack/status.json: invalid harness_rev")
+        if not isinstance(ht_info.get("harness"), str) or not SAFE_TOKEN_RE.match(ht_info["harness"]):
+            errors.append("heaptrack/status.json: invalid harness")
+        if not isinstance(ht_info.get("generator"), str) or not SAFE_TOKEN_RE.match(ht_info["generator"]):
+            errors.append("heaptrack/status.json: invalid generator")
+        _validate_mix_obj(ht_info.get("mix"), "heaptrack/status.json", errors)
+        _validate_inputs_list(ht_info.get("inputs"), "heaptrack/status.json", errors)
+        if _select_profile_params(ht_info.get("profile_params")) != ht_info.get("profile_params"):
+            errors.append("heaptrack/status.json: invalid profile_params")
+        if _select_machine_summary(ht_info.get("machine")) != ht_info.get("machine"):
+            errors.append("heaptrack/status.json: invalid machine summary")
+
+        # Require standard target campaign metadata; never skip provenance binding when meta is null/missing.
+        if not isinstance(standard_target_meta, dict):
+            errors.append("heaptrack: missing standard target campaign metadata for provenance binding")
+        else:
             if ht_info.get("harness") != standard_target_meta.get("harness"):
                 errors.append("heaptrack/status.json: harness mismatch with standard campaign")
             if ht_info.get("harness_rev") != standard_target_meta.get("harness_rev"):
@@ -2609,6 +3161,9 @@ def cmd_summarize(args: argparse.Namespace) -> int:
         ht_settle = strict_float(ht_info, "settle_s", "heaptrack/status.json", errors, non_negative=True)
         if ht_settle is not None and abs(ht_settle - settle_s) > 1e-6:
             errors.append("heaptrack/status.json: settle_s mismatch")
+        ht_iv = strict_int(ht_info, "sample_interval_ms", "heaptrack/status.json", errors, non_negative=True)
+        if ht_iv is not None and (ht_iv < 1 or ht_iv > 60_000):
+            errors.append("heaptrack/status.json: sample_interval_ms must be between 1 and 60000")
         if not ht_info.get("collected"):
             errors.append("heaptrack/status.json: profile not collected")
         if not ht_info.get("verified_restarted_run"):
@@ -2621,6 +3176,9 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             errors.append("heaptrack: profiled core shutdown was not graceful")
         if ht_info.get("shutdown_forced") is not False:
             errors.append("heaptrack: profiled core shutdown required forced termination")
+        ht_sd_rc = strict_int(ht_info, "shutdown_exit_code", "heaptrack/status.json", errors, non_negative=True)
+        if ht_sd_rc is not None and ht_sd_rc != 0:
+            errors.append("heaptrack: profiled core shutdown exit code is not 0")
         ht_lr = strict_int(ht_info, "drain_log_resets", "heaptrack/status.json", errors, non_negative=True)
         if ht_lr is not None and ht_lr != 0:
             errors.append("heaptrack: log counter reset observed during profiled drain")
@@ -2655,8 +3213,8 @@ def cmd_summarize(args: argparse.Namespace) -> int:
 
         ws = strict_float(ht_info, "window_start_since_core_start_s", "heaptrack/status.json", errors, non_negative=True)
         we = strict_float(ht_info, "window_end_since_core_start_s", "heaptrack/status.json", errors, non_negative=True)
-        if ws is not None and we is not None and not (ws < we):
-            errors.append("heaptrack: invalid settled window bounds relative to core start")
+        if ws is not None and we is not None and (not (ws < we) or (we - ws) < min_duration_s):
+            errors.append("heaptrack: invalid or too-short settled window bounds relative to core start")
         if not ht_info["summary_present"]:
             errors.append("heaptrack: missing sanitized restarted-core-summary.txt")
         elif not ht_summary_ok:
@@ -2684,6 +3242,9 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 if ma.get("covers_window_end") is not True:
                     errors.append("heaptrack: massif timeline ends before settled window end")
 
+        if selected_ht is not None and not errors:
+            publish_files[ht_status_rel] = json.dumps(selected_ht, indent=2) + "\n"
+
     summary["heaptrack"] = ht_info
 
     # Render report.md strictly from schema-approved data (never raw upstream content).
@@ -2704,9 +3265,10 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             lines.append(
                 f"### Commit `{short}` ({entry['valid_settled_runs']}/{entry['expected_runs']} valid settled runs)\n"
             )
+            iv_label = f"{entry['sample_interval_ms']} ms" if entry["sample_interval_ms"] is not None else "missing"
             lines.append(
-                f"- Settle condition: {entry['condition']} (interval {entry['sample_interval_ms']} ms, "
-                f"duration {fmt_mr(entry['duration_s'])} s, samples {fmt_mr(entry['samples'])})"
+                f"- Settle condition: {entry['condition']} (interval {iv_label}, "
+                f"duration {fmt_mr(entry['duration_s'])} s, samples {fmt_mr(entry['samples'], decimals=1)})"
             )
             lines.append(
                 f"- Contended phases: {', '.join(entry['contended']) if entry['contended'] else 'none'}\n"
@@ -2722,7 +3284,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             )
             lines.append(f"| `settle.core.rss_anon_median` | {fmt_mr(entry['settle_anon_median_mib'])} |")
             lines.append(f"| `settle.core.rss_file_median` | {fmt_mr(entry['settle_file_median_mib'])} |\n")
-            if entry["smaps_rss_mib"]:
+            if entry["smaps_evidence"] == "present" and isinstance(entry["smaps_rss_mib"], dict):
                 lines.append(
                     "| `/proc/<pid>/smaps` category | RSS median [min–max] (MiB) | "
                     "Anonymous median [min–max] (MiB) |"
@@ -2734,9 +3296,13 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                         f"{fmt_mr(entry['smaps_anon_mib'][cname])} |"
                     )
                 lines.append("")
+            else:
+                lines.append("- `/proc/<pid>/smaps` breakdown: missing\n")
 
     lines.append("## Heaptrack allocation attribution\n")
-    if (
+    if not ht_requested:
+        lines.append("- **Status**: not requested.\n")
+    elif (
         ht_info.get("collected")
         and ht_info.get("verified_restarted_run")
         and ht_info.get("pipeline_verified")

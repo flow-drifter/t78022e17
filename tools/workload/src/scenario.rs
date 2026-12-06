@@ -1734,6 +1734,60 @@ async fn drain_counters(core: &Core) -> (Option<f64>, Option<f64>) {
     )
 }
 
+/// Scrapes both drain counters from one `/metrics` response before the absolute `deadline`.
+async fn drain_counters_before(core: &Core, deadline: Instant) -> (Option<f64>, Option<f64>) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return (None, None);
+    }
+    tokio::time::timeout(remaining, drain_counters(core))
+        .await
+        .unwrap_or((None, None))
+}
+
+/// Observes single-response drain counters while bounding the initial scrape, every later scrape,
+/// and every inter-observation sleep by the absolute `max_s` deadline.
+async fn run_drain(
+    core: &Core,
+    quiet_s: f64,
+    heartbeat_wait_s: f64,
+    max_s: f64,
+    poll_interval: Duration,
+) -> (Instant, DrainTracker, bool, bool) {
+    let t = Instant::now();
+    let deadline = t + Duration::from_secs_f64(max_s.max(0.0));
+    let (initial_logs, initial_queries) = drain_counters_before(core, deadline).await;
+    let initial_logs_at = Instant::now();
+    let mut drain_tracker = DrainTracker::new(
+        t,
+        quiet_s,
+        heartbeat_wait_s,
+        max_s,
+        initial_queries,
+        initial_logs,
+        initial_logs_at,
+    );
+    let (drain_quiet_met, drain_deadline_hit) = loop {
+        let now = Instant::now();
+        if let Some(done) = drain_tracker.done(now) {
+            break done;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            break (drain_tracker.quiet_met(), true);
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+        let before_scrape = Instant::now();
+        if let Some(done) = drain_tracker.done(before_scrape) {
+            break done;
+        }
+        let (logs, queries) = drain_counters_before(core, deadline).await;
+        let logs_at = Instant::now();
+        drain_tracker.observe(logs_at, logs, queries);
+    };
+    (t, drain_tracker, drain_quiet_met, drain_deadline_hit)
+}
+
 /// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
 /// polling and the probes; `stop` ends the sending early.
 #[cfg(test)]
@@ -2268,27 +2322,14 @@ async fn run_once(
     // ended, seen as a confirmed advance in the edge's query count, so the counts read below are
     // final. Scrape failures are missing evidence, never heartbeats or quiet zeros.
     let from = sampler.now_ms();
-    let t = Instant::now();
-    let (initial_logs, initial_queries) = drain_counters(&inst.api).await;
-    let initial_logs_at = Instant::now();
-    let mut drain_tracker = DrainTracker::new(
-        t,
+    let (t, drain_tracker, drain_quiet_met, drain_deadline_hit) = run_drain(
+        &inst.api,
         p.drain_quiet_s,
         HEARTBEAT_WAIT_S,
         p.drain_max_s,
-        initial_queries,
-        initial_logs,
-        initial_logs_at,
-    );
-    let (drain_quiet_met, drain_deadline_hit) = loop {
-        if let Some(done) = drain_tracker.done(Instant::now()) {
-            break done;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let (logs, queries) = drain_counters(&inst.api).await;
-        let logs_at = Instant::now();
-        drain_tracker.observe(logs_at, logs, queries);
-    };
+        Duration::from_millis(250),
+    )
+    .await;
     let heartbeat = drain_tracker.heartbeat_seen;
     if drain_deadline_hit {
         r.errors.push(format!(
@@ -3749,6 +3790,115 @@ mod tests {
         let port = spawn_mock_metrics_server("picket_log_records_total 12\npicket_queries_total 37\n");
         let api = Core::new_http_for_test(port).unwrap();
         assert_eq!(drain_counters(&api).await, (Some(12.0), Some(37.0)));
+    }
+
+    #[tokio::test]
+    async fn drain_bounds_initial_scrape_later_scrape_and_sleep_by_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn spawn_scripted_metrics(
+            steps: Vec<(Duration, Option<&'static str>)>,
+        ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_w = hits.clone();
+            std::thread::spawn(move || {
+                for (delay, body) in steps {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    hits_w.fetch_add(1, Ordering::Relaxed);
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    if let Some(b) = body {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            b.len(),
+                            b
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            });
+            (port, hits)
+        }
+
+        // 1. Initial scrape hangs far past drain_max_s: must stop at the absolute deadline.
+        let (p1, _) = spawn_scripted_metrics(vec![(Duration::from_secs(5), None)]);
+        let api1 = Core::new_http_for_test(p1).unwrap();
+        let t1 = Instant::now();
+        let (_, tr1, q1, d1) = run_drain(&api1, 0.05, 5.0, 0.2, Duration::from_millis(50)).await;
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "initial scrape overshot deadline: {:?}",
+            t1.elapsed()
+        );
+        assert!(d1 && !q1 && tr1.scrape_failures >= 1);
+
+        // 2. Initial scrape succeeds, second scrape hangs: must stop at the absolute deadline.
+        let (p2, _) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+            (Duration::from_secs(5), None),
+        ]);
+        let api2 = Core::new_http_for_test(p2).unwrap();
+        let t2 = Instant::now();
+        let (_, tr2, q2, d2) = run_drain(&api2, 0.05, 5.0, 0.25, Duration::from_millis(30)).await;
+        assert!(
+            t2.elapsed() < Duration::from_secs(1),
+            "later scrape overshot deadline: {:?}",
+            t2.elapsed()
+        );
+        assert!(d2 && !q2 && tr2.scrape_failures >= 1);
+
+        // 3. Inter-observation sleep larger than remaining time: capped to deadline, no extra scrape.
+        let (p3, hits3) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 10\npicket_queries_total 50\n"),
+            ),
+        ]);
+        let api3 = Core::new_http_for_test(p3).unwrap();
+        let t3 = Instant::now();
+        let (_, _, _, d3) = run_drain(&api3, 0.05, 5.0, 0.18, Duration::from_secs(3)).await;
+        assert!(
+            t3.elapsed() < Duration::from_secs(1),
+            "sleep overshot deadline: {:?}",
+            t3.elapsed()
+        );
+        assert!(d3);
+        assert_eq!(
+            hits3.load(Ordering::Relaxed),
+            1,
+            "must not launch a scrape past deadline"
+        );
+
+        // 4. Healthy single-response quiet + heartbeat completes before deadline with 2 responses total.
+        let (p4, hits4) = spawn_scripted_metrics(vec![
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 12\npicket_queries_total 100\n"),
+            ),
+            (
+                Duration::ZERO,
+                Some("picket_log_records_total 12\npicket_queries_total 105\n"),
+            ),
+        ]);
+        let api4 = Core::new_http_for_test(p4).unwrap();
+        let (_, tr4, q4, d4) = run_drain(&api4, 0.03, 5.0, 2.0, Duration::from_millis(40)).await;
+        assert!(q4 && !d4 && tr4.heartbeat_seen && tr4.scrape_failures == 0);
+        assert_eq!(hits4.load(Ordering::Relaxed), 2);
     }
 
     #[test]

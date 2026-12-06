@@ -15,6 +15,7 @@
 #                   deleted at the end unless --keep)
 #   --bins DIR      reuse binaries from DIR/<short-commit>/picket-{core,edge} when present
 #   --harness BIN   reuse a prebuilt picket-workload binary instead of building the harness
+#   --harness-rev R immutable harness revision passed to picket-workload (default: HEAD full SHA)
 #   --settle-s S    fixed post-drain settled window in seconds (default 0: disabled)
 #   --keep          keep the scratch directory
 #
@@ -30,6 +31,7 @@ out=""
 scratch=""
 bins=""
 harness_bin=""
+harness_rev=""
 settle_s=""
 keep=0
 commits=()
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --scratch) scratch="$2"; shift 2 ;;
     --bins) bins="$2"; shift 2 ;;
     --harness) harness_bin="$2"; shift 2 ;;
+    --harness-rev) harness_rev="$2"; shift 2 ;;
     --settle-s) settle_s="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
@@ -115,7 +118,9 @@ run_child() {
 
 mkdir -p "$scratch/bins" "$out"
 rustc_v=$(rustc --version)
-harness_rev=$(git -C "$repo" rev-parse --short HEAD)
+if [[ -z "$harness_rev" ]]; then
+  harness_rev=$(git -C "$repo" rev-parse HEAD)
+fi
 
 labels=()
 for c in "${commits[@]}"; do

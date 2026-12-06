@@ -276,6 +276,7 @@ if ! run_logged "$diag_dir/standard.log" \
     --settle-s "$settle_s" \
     --bins "$bins_dir" \
     --harness "$harness_bin" \
+    --harness-rev "$harness_sha" \
     --out "$out_dir/standard" \
     --scratch "$run_scratch/scratch-standard" \
     "${commits[@]}"; then
@@ -293,6 +294,7 @@ if (( fanout_repeats > 0 )); then
       --settle-s "$settle_s" \
       --bins "$bins_dir" \
       --harness "$harness_bin" \
+      --harness-rev "$harness_sha" \
       --out "$out_dir/fanout" \
       --scratch "$run_scratch/scratch-fanout" \
       "${commits[@]}"; then
@@ -305,9 +307,9 @@ fi
 # Supervises libheaptrack_preload.so + raw compressor concurrently over a non-blocking O_RDWR
 # guarded FIFO so early compressor failure (e.g. exit 73) can never deadlock preload's FIFO open
 # or be masked behind core's exit status.
-ht_dir="$out_dir/heaptrack"
-mkdir -p "$ht_dir"
 if [[ "$run_heaptrack" == "1" ]]; then
+  ht_dir="$out_dir/heaptrack"
+  mkdir -p "$ht_dir"
   ht_work="$run_scratch/heaptrack"
   mkdir -p "$ht_work"
   chmod 700 "$ht_work"
@@ -365,7 +367,7 @@ WRAPPER
           --out "$ht_work/workload" \
           --label "${target_short}-heaptrack" \
           --commit "$target_sha" \
-          --harness-rev "${harness_sha:0:7}" \
+          --harness-rev "$harness_sha" \
           --profile standard \
           --repeat 1 \
           --settle-s "$settle_s" \
@@ -396,19 +398,6 @@ WRAPPER
   if (( fin_rc >= 128 )); then
     exit "$fin_rc"
   fi
-else
-  cat > "$ht_dir/status.json" <<EOF
-{
-  "requested": false,
-  "collected": false,
-  "verified_restarted_run": false,
-  "pipeline_verified": false,
-  "target_sha": "$target_sha",
-  "profile": "standard",
-  "settle_s": $settle_s,
-  "reason": "not requested"
-}
-EOF
 fi
 
 echo "loadavg_end=$(cat /proc/loadavg)" >> "$out_dir/machine.txt"
