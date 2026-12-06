@@ -1,7 +1,7 @@
 # Plan 153 §7: what the hosted-runner campaign measured, and what it couldn't
 
 Issue #29. The raw output of each run is under `results/`, with its machine metadata, and
-[`results/summary.md`](results/summary.md) holds every figure below for both runs, generated from
+[`results/summary.md`](results/summary.md) holds the hosted figures for both runs, generated from
 those files by `summarise.py`. The tables here are trimmed from it, and a prose figure is either in
 it or worked out from figures that are, as the text says; one that disagrees with `summary.md` is
 an error in this file. Items 1, 2 and 4–7 quote the x86_64 run unless they say otherwise. Times are
@@ -17,9 +17,9 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
 | 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow needs real deployments. |
 | 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Not settled.** No baseline ran, and the window p99 of an update isn't comparable with its control's. `BATCH_RESERVE`: #88. |
-| 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Not settled.** The cold rounds timed reads, not CPU, on a runner that isn't a gateway. |
+| 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
-#29 stays open for items 1 and 3, item 2's physical writes and fixed partitions, item 6 on real
+#29 stays open for item 1, item 2's physical writes and fixed partitions, item 6 on real
 configs, and item 7 from deployed edges; "What would settle the rest", at the end, lists the method
 each needs. Decision record 0190 records the settled outcomes.
 
@@ -180,34 +180,47 @@ which, under those caps, says nothing about fixed partitions. So front-coded aga
 device, and exact against slot-only at 4 MiB a bundle where exact overlays compact twice as often,
 are open.
 
-## Item 3 — the cold probe, on arm64
+## Item 3 — cold-probe CPU on the supported gateway
 
-A 1.09M-key layout (the HaGeZi and TIF lists together) in one shard and in sixteen, and the
-282k-key old revision, each as legacy pages and as front-coded pages with 16-row restarts. The
-warm rounds decode every query fifteen times; the cold rounds probe eight times, after
-`POSIX_FADV_DONTNEED`, with `mincore` showing no page resident before a round and, after it, none
-beyond the round's own probe pages. That doesn't prove every probe was cold: a page read ahead for
-one probe that a later probe of the same round wanted counts as expected, and that probe found it
-warm. The drive's own cache can't be flushed from userspace.
+The UniFi gateway has four Cortex-A73 cores and an internal NVMe SSD. On this device,
+front coding added about 5 µs of thread CPU to an end-to-end cold hit in all three layouts.
+End-to-end misses cost less than 2 µs of CPU at the median with either format because the
+resident filter can answer a miss without reading a page.
 
-| layout | pages B, legacy → front-coded | 4 KiB pages | warm ns/probe, legacy → front-coded (hit / miss) | cold µs/probe, legacy → front-coded (hit / miss) | probes a round |
-|---|---|---|---|---|---|
-| 1.09M keys, 1 shard | 40,022,016 → 13,012,992 | 9770 → 3176 | 824 → 2068 / 803 → 1973 | 118.8 → 116.9 / 118.5 → 117.7 | 250 + 250 |
-| 1.09M keys, 16 shards | 39,858,176 → 15,007,744 | 9715 → 3648 | 817 → 1972 / 834 → 1935 | 118.6 → 115.5 / 118.3 → 112.3 | 250 + 250 |
-| 282k keys, 1 shard | 10,358,784 → 3,719,168 | 2528 → 907 | 561 → 1698 / 562 → 1616 | 107.9 → 108.1 / 108.8 → 108.3 | 89 + 87 |
+Each cell gives the median [min–max] of round means, in **µs per probe**. Warm decode used
+15 rounds over preselected in-memory pages. Each cold case used eight accepted rounds.
+The forced-read path bypassed the filter. The end-to-end path included hashing, shard selection,
+the overlay and filter, and (for front-coded positives) the production separator directory and
+page reader. Legacy positives used the reconstructed hash-page reader. CPU uses the thread clock.
+Wall time includes storage waits.
 
-(Ranges for every cell are in `summary.md`.)
+| Keys / shards | Measurement | Legacy hit | Front-coded hit | Legacy miss | Front-coded miss |
+|---|---|---:|---:|---:|---:|
+| 1.09M / 1 | Warm decode CPU | 1.66 [1.64–2.14] | 5.11 [5.08–5.77] | 1.68 [1.67–1.71] | 4.96 [4.95–5.03] |
+| 1.09M / 1 | Forced-read CPU | 15.38 [15.11–15.76] | 20.14 [19.83–21.17] | 15.29 [15.04–15.99] | 20.04 [19.94–21.37] |
+| 1.09M / 1 | End-to-end CPU | 15.59 [15.49–15.91] | 20.59 [20.34–21.42] | 1.44 [1.36–1.54] | 1.53 [1.48–1.58] |
+| 1.09M / 1 | End-to-end wall | 75.77 [75.26–77.22] | 80.99 [80.45–84.43] | 2.52 [2.46–2.65] | 2.60 [2.55–2.72] |
+| 1.09M / 16 | Warm decode CPU | 1.69 [1.68–1.72] | 4.90 [4.88–5.02] | 1.72 [1.71–1.79] | 4.86 [4.84–4.95] |
+| 1.09M / 16 | Forced-read CPU | 15.62 [15.38–17.15] | 20.22 [19.83–20.91] | 15.63 [15.21–16.12] | 20.16 [19.82–20.98] |
+| 1.09M / 16 | End-to-end CPU | 16.14 [15.82–19.88] | 21.46 [20.17–23.98] | 0.74 [0.70–0.86] | 0.74 [0.67–0.77] |
+| 1.09M / 16 | End-to-end wall | 77.46 [76.17–82.43] | 82.73 [81.82–86.52] | 0.71 [0.67–0.84] | 0.71 [0.64–0.74] |
+| 282k / 1 | Warm decode CPU | 1.63 [1.62–1.64] | 4.85 [4.81–4.89] | 1.64 [1.63–1.67] | 4.75 [4.73–4.77] |
+| 282k / 1 | Forced-read CPU | 16.16 [15.76–17.10] | 21.42 [20.44–22.48] | 16.54 [16.01–17.37] | 20.97 [20.64–22.32] |
+| 282k / 1 | End-to-end CPU | 18.68 [16.62–19.56] | 23.79 [21.25–24.69] | 0.94 [0.86–1.13] | 0.92 [0.79–1.05] |
+| 282k / 1 | End-to-end wall | 80.96 [77.76–90.10] | 85.95 [82.87–87.68] | 0.82 [0.73–0.99] | 0.78 [0.69–0.91] |
 
-**What it shows.** Front-coded files hold about a third as many pages. Warm, a front-coded page
-decodes 2.3–3.0× slower — about 2 µs a probe against 0.6–0.8 µs — because a probe walks up to
-sixteen restart rows. Cold, a probe takes 108–119 µs of wall time on either layout, and the two
-differ by less than the spread between rounds. The 8-bit filter, which both layouts carry, kept
-99.6% of the misses (33,458 of 33,606 in one shard) from reading the disk at all.
+The cold rounds used 72 hits / 72 misses per round for the large single shard, 91 / 91 for
+sixteen shards, and 22 / 20 for the small shard. The probe evicted its own synced files before
+each round and required zero resident pages. Target pages within each file were at least
+33 × 4 KiB apart, beyond the filesystem device's 128 KiB readahead. Each layout accepted
+64 cold rounds and rejected zero across both formats, paths and query classes. These measurements
+control the OS page cache. The SSD controller's internal cache state is unknown.
 
-**What it can't show.** The rule asks for cold-probe *CPU*, and the cold rounds took CPU from
-`/proc/self/stat`, whose 10 ms ticks are coarser than a round's whole CPU: 10 of the 12 cold
-CPU medians read zero. The wall times are mostly the runner's virtual disk. And the runner isn't
-a UniFi-class Cortex-A53 with its own NVMe, which is the machine the item is about.
+To reproduce, run only `arm-cold-probe keys_scale1.txt keys_old.txt <fresh NVMe directory>
+--inpage-rounds 15 --cold-rounds 8` with util-linux `fincore` on PATH. Build and input hashes,
+storage, frequency, memory and load are in the [gateway metadata](results/2026-12-06-unifi/machine_arm.txt).
+The [raw samples](results/2026-12-06-unifi/arm_cold_probe.json) also include forced-read wall time.
+The earlier hosted arm64 run remains in the [hosted summary](results/summary.md).
 
 ## Item 4 — IP range deltas, JSON lines against binary
 
@@ -361,8 +374,6 @@ For #29, the measurements the method above couldn't make:
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
   16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
   exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run.
-- **Item 3 on the hardware.** On a UniFi-class Cortex-A53 with its NVMe, time each cold round with
-  `CLOCK_THREAD_CPUTIME_ID`, and add an end-to-end lookup through `cold.idx` and the filter.
 - **Rich-rule CPU in context.** Change `rich.json` inside a realistic activation and compare it with
   the same activation unchanged on the same build, the segment's drop outside the timer.
 - **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
@@ -370,15 +381,9 @@ For #29, the measurements the method above couldn't make:
 - **Item 7 from deployed edges**, once there are some, and a scripted boot that fires the counters
   that never did (an `answer_rule` taint needs an allow change beside it).
 
-**Harness defects to fix before the next campaign.** A review of the harnesses found these. None
-is fixed here, because the harnesses stay as the recorded runs used them, and each says whether
-it could have touched a recorded figure:
-- The cold probe keeps a round whose `mincore` check finds a resident page, rather than rejecting
-  it, and indexes `mincore` by 4 KiB file page, which is wrong on a kernel with larger pages. Not
-  here: no round found a resident page before it or an extra one after it, which a 64 KiB-page
-  kernel would also have shown. The after-round check can't see readahead onto a page a later
-  probe of the same round wanted (above), so check residency before each probe, or space probes
-  beyond the readahead window.
+**Harness defects to fix before the next campaign.** The gateway run above fixes the hosted cold probe's
+tick clock and residency checks. The remaining findings from the hosted campaign follow.
+
 - Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
   it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
   changes or a read fails.
@@ -401,5 +406,4 @@ it could have touched a recorded figure:
 `run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check
 fails closed. `run_unifi_arm.sh`, for the gateway run, predates those fixes: it skips the
 companion variants and the in-process checks, names its files apart from what `summarise.py`
-reads, and times cold rounds with the same ticks, so it needs the item 3 change before it can
-settle anything. The harness changes the rest would need are new work, not fixes to this run.
+reads. The gateway item 3 run invoked the probe directly. The harness changes the rest would need are new work, not fixes to this run.
