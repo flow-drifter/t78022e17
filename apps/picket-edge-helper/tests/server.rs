@@ -984,3 +984,319 @@ async fn dump_peer_disconnect_during_capture_cancels_foreign_cleanup_and_release
     assert_eq!(r["data"]["entries"].as_array().unwrap().len(), 1);
     assert_eq!(h.b.members("picket4").len(), 1);
 }
+
+#[tokio::test]
+async fn dump_write_half_close_and_pipelining_deliver_replies_while_full_hangup_cancels() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        admin_conns: 6,
+        ..admin_cfg()
+    });
+    let host = Elem::host_pair(
+        Ipv4Addr::new(192, 168, 1, 20).into(),
+        Ipv4Addr::new(93, 184, 216, 40).into(),
+    );
+    let foreign = Elem {
+        ip: Ipv4Addr::new(10, 9, 0, 0).into(),
+        cidr: Some(24),
+        ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+        cidr2: Some(24),
+    };
+    assert!(
+        h.b.ipset_add(&[SetOp {
+            set: "picket4",
+            elem: host,
+            timeout: Some(300),
+        }])
+        .iter()
+        .all(Result::is_ok)
+    );
+
+    // Part A: one-shot `dump` followed immediately by write-half close (`SHUT_WR`) while capture
+    // is in flight still delivers the full dump reply to the open read half.
+    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_a_hook = Arc::clone(&gate_a);
+    h.b.st().on_list_after = Some(Box::new(move |_| {
+        let (m, cv) = &*gate_a_hook;
+        let mut g = m.lock().unwrap();
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "part A gate released in time");
+    }));
+
+    let mut half = Client::connect(&h).await;
+    half.send("dump", json!({"set": "picket4", "limit": 10})).await;
+    // Half-close write side immediately (valid one-shot client still reading its reply).
+    half.s.shutdown().await.unwrap();
+
+    let wait_a = Arc::clone(&gate_a);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_a;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let (m, cv) = &*gate_a;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    let reply = half.recv().await.expect("half-closed client must receive reply");
+    assert_eq!(
+        reply["type"], "dump",
+        "half-closed client must receive reply: {reply}"
+    );
+    assert_eq!(reply["data"]["entries"].as_array().unwrap().len(), 1);
+    // Server closes cleanly after delivering the reply.
+    assert!(
+        half.closed().await,
+        "server must close cleanly after delivering reply"
+    );
+
+    // Part B: write-half close (`SHUT_WR`) followed later by full socket drop STILL detects full
+    // hangup and cancels foreign cleanup before it runs.
+    assert!(
+        h.b.ipset_add(&[SetOp {
+            set: "picket4",
+            elem: foreign,
+            timeout: Some(300),
+        }])
+        .iter()
+        .all(Result::is_ok)
+    );
+    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_b_hook = Arc::clone(&gate_b);
+    {
+        let mut st = h.b.st();
+        st.ctl_del_calls = 0;
+        st.on_list_after = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_b_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "part B gate released in time");
+        }));
+    }
+    let mut half_then_drop = Client::connect(&h).await;
+    half_then_drop
+        .send("dump", json!({"set": "picket4", "limit": 10}))
+        .await;
+    let wait_b = Arc::clone(&gate_b);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_b;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    // First half-close, then fully drop the client socket.
+    half_then_drop.s.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(half_then_drop);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    {
+        let (m, cv) = &*gate_b;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        h.b.st().ctl_del_calls,
+        0,
+        "full close after write-half close must cancel foreign cleanup"
+    );
+    assert_eq!(h.b.members("picket4").len(), 2);
+
+    // Part C: ordinary pipelining (`dump` + `status` sent together) delivers both responses in order.
+    let mut pipe = Client::connect(&h).await;
+    let id1 = pipe.send("dump", json!({"set": "picket4", "limit": 10})).await;
+    let id2 = pipe.send("status", json!({})).await;
+    let r1 = pipe.recv().await.expect("pipelined dump reply");
+    let r2 = pipe.recv().await.expect("pipelined status reply");
+    assert_eq!(r1["type"], "dump", "{r1}");
+    assert_eq!(r1["id"], id1);
+    assert_eq!(r2["type"], "status", "{r2}");
+    assert_eq!(r2["id"], id2);
+    assert_eq!(h.b.members("picket4").len(), 1);
+}
+
+#[tokio::test]
+async fn dump_full_pipelined_buffer_still_detects_full_hangup_and_server_shutdown_cancels() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    let h = harness(ServerConfig {
+        dump_timeout: Duration::from_secs(5),
+        admin_conns: 6,
+        ..admin_cfg()
+    });
+    let host = Elem::host_pair(
+        Ipv4Addr::new(192, 168, 1, 21).into(),
+        Ipv4Addr::new(93, 184, 216, 41).into(),
+    );
+    let foreign = Elem {
+        ip: Ipv4Addr::new(10, 10, 0, 0).into(),
+        cidr: Some(24),
+        ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+        cidr2: Some(24),
+    };
+    assert!(
+        h.b.ipset_add(&[
+            SetOp {
+                set: "picket4",
+                elem: host,
+                timeout: Some(300),
+            },
+            SetOp {
+                set: "picket4",
+                elem: foreign,
+                timeout: Some(300),
+            },
+        ])
+        .iter()
+        .all(Result::is_ok)
+    );
+
+    // Part A: fill the peer's pipelined socket buffer until `WouldBlock`, then drop the socket
+    // mid-capture. Full hangup (`EPOLLHUP`/`EPIPE`) must still fire without reading pipelined bytes.
+    let gate_a = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_a_hook = Arc::clone(&gate_a);
+    {
+        let mut st = h.b.st();
+        st.ctl_del_calls = 0;
+        st.on_list_after = Some(Box::new(move |_| {
+            let (m, cv) = &*gate_a_hook;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            let (_g, wait) = cv
+                .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+                .unwrap();
+            assert!(!wait.timed_out(), "pipelined-buffer gate released in time");
+        }));
+    }
+
+    let mut full_pipe = Client::connect(&h).await;
+    full_pipe
+        .send("dump", json!({"set": "picket4", "limit": 10}))
+        .await;
+    let wait_a = Arc::clone(&gate_a);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_a;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Saturate the kernel Unix-socket buffer with valid pipelined `status` frames (bounded!).
+    let mut one_status = BytesMut::new();
+    codec()
+        .encode(
+            Bytes::from(serde_json::to_vec(&json!({"type": "status", "id": 99, "data": {}})).unwrap()),
+            &mut one_status,
+        )
+        .unwrap();
+    let chunk = one_status.repeat(64);
+    let mut pushed = 0usize;
+    while pushed < 8 << 20 {
+        match full_pipe.s.try_write(&chunk) {
+            Ok(0) => break,
+            Ok(n) => pushed += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("unexpected write error while filling pipelined buffer: {e}"),
+        }
+    }
+    assert!(pushed > 0, "must have queued pipelined unread bytes");
+
+    // Full drop with saturated pipelined buffer still cancels foreign cleanup immediately.
+    drop(full_pipe);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let (m, cv) = &*gate_a;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        h.b.st().ctl_del_calls,
+        0,
+        "full hangup behind saturated pipelined buffer must cancel foreign cleanup"
+    );
+    assert_eq!(h.b.members("picket4").len(), 2);
+
+    // Prove no dump slot leaked after Part A (a fresh dump of `picket6` succeeds immediately).
+    let mut check = Client::connect(&h).await;
+    let r = check.call("dump", json!({"set": "picket6", "limit": 10})).await;
+    assert_eq!(r["type"], "dump", "dump slot must be free after full hangup: {r}");
+
+    // Part B: server shutdown during capture cancels foreign cleanup immediately and frees slot.
+    let gate_b = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_b_hook = Arc::clone(&gate_b);
+    h.b.st().on_list_after = Some(Box::new(move |_| {
+        let (m, cv) = &*gate_b_hook;
+        let mut g = m.lock().unwrap();
+        g.0 = true;
+        cv.notify_all();
+        let (_g, wait) = cv
+            .wait_timeout_while(g, Duration::from_secs(2), |s| !s.1)
+            .unwrap();
+        assert!(!wait.timed_out(), "shutdown gate released in time");
+    }));
+    let mut alive = Client::connect(&h).await;
+    alive.send("dump", json!({"set": "picket4", "limit": 10})).await;
+    let wait_b = Arc::clone(&gate_b);
+    tokio::task::spawn_blocking(move || {
+        let (m, cv) = &*wait_b;
+        let mut g = m.lock().unwrap();
+        while !g.0 {
+            g = cv.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    h._stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let (m, cv) = &*gate_b;
+        let mut g = m.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        h.b.st().ctl_del_calls,
+        0,
+        "server shutdown during capture must cancel foreign cleanup"
+    );
+    assert_eq!(h.b.members("picket4").len(), 2);
+}

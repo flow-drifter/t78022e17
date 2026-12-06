@@ -21,6 +21,7 @@
 //! - **Events** go to connections that said `hello` with `events: true`.
 
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,9 +34,10 @@ use picket_api::helper::{
     DeleteRequest, DumpRequest, EnsureRequest, HelloRequest, HelloResponse, HelperError, MAX_FRAME,
     PROTO_VERSION, SetFull, SetStatus, StatusResponse, error_code, kind, sets,
 };
+use rustix::net::SendFlags;
 use serde::{Deserialize, Deserializer, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -174,22 +176,52 @@ impl Reply {
     }
 }
 
-/// Resolves once the peer closes/resets its socket, violates the max frame size while a request
-/// is running, or server `shutdown` fires, preserving any valid pipelined bytes in `buf`.
-async fn peer_closed(rd: &mut OwnedReadHalf, buf: &mut BytesMut, shutdown: &mut watch::Receiver<bool>) {
-    loop {
-        if buf.len() >= MAX_FRAME + 4 {
-            match shutdown.changed().await {
-                Ok(()) | Err(_) => return,
-            }
+/// Returns `true` when the peer can no longer receive bytes (`EPIPE`/`ECONNRESET` on a
+/// zero-length non-blocking `send` with `MSG_NOSIGNAL`), distinguishing full hangup (or
+/// read-half close) from a write-half close (`SHUT_WR`) where the peer is still reading our reply.
+fn is_peer_hangup(fd: BorrowedFd<'_>) -> bool {
+    matches!(
+        rustix::net::send(fd, &[], SendFlags::NOSIGNAL | SendFlags::DONTWAIT),
+        Err(e) if e != rustix::io::Errno::AGAIN && e != rustix::io::Errno::INTR
+    )
+}
+
+fn open_hangup_watch(stream: &UnixStream) -> io::Result<UnixStream> {
+    let dup = rustix::io::fcntl_dupfd_cloexec(stream, 0).map_err(io::Error::from)?;
+    let std_sock = std::os::unix::net::UnixStream::from(dup);
+    std_sock.set_nonblocking(true)?;
+    UnixStream::from_std(std_sock)
+}
+
+/// Resolves once the peer fully disconnects (closes its read side) or server `shutdown` fires,
+/// without reading from `stream` or accumulating pipelined user bytes.
+///
+/// A peer that sends a complete one-shot request and calls `shutdown(SHUT_WR)` keeps its read
+/// half open (`send(0)` succeeds), so this watcher stays pending and the reply is delivered.
+/// Watching a `CLOEXEC`-duplicated descriptor keeps readiness clearing isolated from the main
+/// connection's `UnixStream` and still observes `EPOLLHUP` even when unread pipelined bytes sit
+/// in the receive buffer.
+async fn peer_hangup(stream: &UnixStream, shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() || is_peer_hangup(stream.as_fd()) {
+        return;
+    }
+    let Ok(watch) = open_hangup_watch(stream) else {
+        // Under fd exhaustion (`EMFILE`), avoid discarding half-closed peers; wait for shutdown
+        // and let the dump deadline bound the request.
+        match shutdown.changed().await {
+            Ok(()) | Err(_) => return,
         }
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            r = rd.read_buf(buf) => match r {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {}
-            },
+    };
+    let probe = watch.async_io(Interest::WRITABLE, || {
+        if is_peer_hangup(watch.as_fd()) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::WouldBlock.into())
         }
+    });
+    tokio::select! {
+        _ = shutdown.changed() => {}
+        _ = probe => {}
     }
 }
 
@@ -418,12 +450,7 @@ impl<B: Backend> Server<B> {
                     Ok(Some(f)) => {
                         started = None;
                         let reply = self
-                            .handle_with_peer(
-                                uid,
-                                &f,
-                                &mut mailbox,
-                                peer_closed(&mut rd, &mut buf, &mut shutdown),
-                            )
+                            .handle_with_peer(uid, &f, &mut mailbox, peer_hangup(wr.as_ref(), &mut shutdown))
                             .await;
                         drop(f);
                         if reply.peer_closed {
