@@ -1291,9 +1291,10 @@ function triggerMountRefresh<P extends ListPage>(
   refresh: (onlyIfStale: boolean) => Promise<void>,
 ): void {
   if (initialQuery && pendingResync.has(initialQuery) && initialQuery.state.fetchStatus !== "idle") {
-    void initialQuery.promise?.finally(() => {
+    const afterFetch = () => {
       if (!signal.aborted) void refresh(true);
-    });
+    };
+    void initialQuery.promise?.then(afterFetch, afterFetch);
     return;
   }
   void refresh(true);

@@ -6,6 +6,8 @@ import { act, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { focusManager, hashKey, onlineManager, QueryClient, QueryClientProvider, type InfiniteData } from "@tanstack/react-query";
 import { resync } from "@/api/events";
+import { toApiError } from "@/api/errors";
+import { session } from "@/api/session";
 import { mockApi, type Call } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { W5 } from "@/test/core-w5";
@@ -253,6 +255,44 @@ describe("joining a fresh first page to the loaded pages (withHead)", () => {
 });
 
 describe("a paged list past its first page still shows new rows, reading only its first page", () => {
+  it("reports a failed next page to a sibling that mounts during reconnect", async () => {
+    const { qc, wrapper } = makePagedClient();
+    let holdHead = false;
+    let releaseHead: (() => void) | undefined;
+    let expire: (() => void) | undefined;
+    const opts = {
+      queryKey: ["logs", "sibling-expiry"],
+      rowKey: byId,
+      keep: () => () => true,
+      fetchPage: async (cursor: string | undefined) => {
+        if (cursor === undefined) {
+          if (holdHead) await new Promise<void>((resolve) => { releaseHead = resolve; });
+          return page(["10", "9"], "9");
+        }
+        if (cursor === "9") return page(["8", "7"], "7");
+        await new Promise<void>((resolve) => { expire = resolve; });
+        throw toApiError(new Response("", { status: 401 }), { error: { code: "session_expired", message: "session expired" } });
+      },
+    };
+    const first = await mountTwoPages(wrapper, opts);
+    holdHead = true;
+    await act(async () => { resync(qc); });
+    act(() => { void first.result.current.fetchNextPage(); });
+    await waitFor(() => expect(expire).toBeDefined());
+    const second = renderHook(() => usePagedList(opts), { wrapper });
+    try {
+      await act(async () => expire?.());
+      await waitFor(() => expect(session.get()).toBe("expired"));
+      expect(second.result.current.error?.message).toBe("session expired");
+    } finally {
+      first.unmount();
+      second.unmount();
+      await act(async () => releaseHead?.());
+      qc.clear();
+      session.set("ok");
+    }
+  });
+
 
   it("and for the query log: the focus reads the newest records with older ones loaded, keeping them", async () => {
     const user = userEvent.setup();
