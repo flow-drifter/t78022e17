@@ -76,6 +76,44 @@ pub struct Neighbours {
     map: ArcSwap<NeighbourMap>,
     events: broadcast::Sender<NeighbourEvent>,
     available: AtomicBool,
+    /// The owner each address had when it left the table ([`Self::departed`]). Changes to the
+    /// table record their departures and store the new table under this lock, so a read under
+    /// it sees the two agree.
+    departed: std::sync::Mutex<Departed>,
+}
+
+/// The owners of addresses that left the table, each with the order it left in, bounded as the
+/// table is: past the bound, the older half goes.
+#[derive(Default)]
+struct Departed {
+    by_ip: HashMap<IpAddr, (Mac, u64)>,
+    seq: u64,
+}
+
+impl Departed {
+    /// Notes `events`, which take the table to `next`: an address they take out of it departed
+    /// with its owner then, and one they put (back) in it hasn't.
+    fn note(&mut self, events: &[NeighbourEvent], next: &NeighbourMap) {
+        for e in events {
+            match *e {
+                NeighbourEvent::Lost { mac, ip } if !next.by_ip.contains_key(&ip) => {
+                    self.seq += 1;
+                    self.by_ip.insert(ip, (mac, self.seq));
+                }
+                NeighbourEvent::Gained { ip, .. } => {
+                    self.by_ip.remove(&ip);
+                }
+                NeighbourEvent::Lost { .. } => {}
+            }
+        }
+        if self.by_ip.len() > MAX_ADDRESSES {
+            let mut seqs: Vec<u64> = self.by_ip.values().map(|&(_, s)| s).collect();
+            let from = seqs.len() - MAX_ADDRESSES / 2;
+            let (_, floor, _) = seqs.select_nth_unstable(from);
+            let floor = *floor;
+            self.by_ip.retain(|_, &mut (_, s)| s >= floor);
+        }
+    }
 }
 
 impl Neighbours {
@@ -84,6 +122,7 @@ impl Neighbours {
             map: ArcSwap::from_pointee(NeighbourMap::default()),
             events: broadcast::channel(1024).0,
             available: AtomicBool::new(false),
+            departed: std::sync::Mutex::new(Departed::default()),
         })
     }
 
@@ -95,6 +134,21 @@ impl Neighbours {
     /// sees an IPv4 client) is looked up as IPv4.
     pub fn mac_of(&self, ip: &IpAddr) -> Option<Mac> {
         self.map.load().by_ip.get(&ip.to_canonical()).copied()
+    }
+
+    /// The owner an address had when it last left the table, while it stays out of it: the
+    /// latest owner the table knew, whatever order its events reach their subscribers in. Read
+    /// with the table under the lock its changes take, so the two agree.
+    pub fn departed(&self, ip: &IpAddr) -> Option<Mac> {
+        let ip = ip.to_canonical();
+        let d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.map.load().by_ip.contains_key(&ip) {
+            return None;
+        }
+        d.by_ip.get(&ip).map(|&(mac, _)| mac)
     }
 
     pub fn addresses_of(&self, mac: &Mac) -> Vec<IpAddr> {
@@ -126,7 +180,13 @@ impl Neighbours {
         for c in changes {
             apply_one(&mut next, *c, &mut events);
         }
+        let mut d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.note(&events, &next);
         self.map.store(Arc::new(next));
+        drop(d);
         for e in events {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -156,7 +216,13 @@ impl Neighbours {
                 events.push(NeighbourEvent::Lost { mac: *mac, ip: *ip });
             }
         }
+        let mut d = self
+            .departed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        d.note(&events, &next);
         self.map.store(Arc::new(next));
+        drop(d);
         for e in events {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -336,6 +402,38 @@ fn remove_from_mac(map: &mut NeighbourMap, mac: &Mac, ip: &IpAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An address taken out of the table departs with its owner then; a move doesn't make it
+    /// depart, and its return ends its departure. Past the bound, the older half goes.
+    #[test]
+    fn departures_follow_the_table() {
+        let n = Neighbours::new();
+        let (a, b) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let (x, y): (IpAddr, IpAddr) = ("192.168.1.50".parse().unwrap(), "192.168.1.51".parse().unwrap());
+        n.apply(&[Change::Upsert { ip: x, mac: a }]);
+        assert_eq!(n.departed(&x), None, "in the table");
+        n.apply(&[Change::Upsert { ip: x, mac: b }]);
+        assert_eq!(n.departed(&x), None, "a move");
+        n.apply(&[Change::Remove { ip: x }]);
+        assert_eq!(n.departed(&x), Some(b));
+        n.apply(&[Change::Upsert { ip: x, mac: a }]);
+        assert_eq!(n.departed(&x), None, "back");
+        n.replace(&[(y, a)]);
+        assert_eq!(n.departed(&x), Some(a), "gone from a dump");
+        n.apply(&[Change::Upsert { ip: x, mac: b }, Change::Remove { ip: x }]);
+        assert_eq!(n.departed(&x), Some(b), "in and out in one batch");
+        n.apply(&[Change::Remove { ip: y }]);
+        for i in 0..MAX_ADDRESSES as u32 {
+            let ip = IpAddr::from((0x0a00_0000 | i).to_be_bytes());
+            n.apply(&[Change::Upsert { ip, mac: a }, Change::Remove { ip }]);
+        }
+        let d = n.departed.lock().unwrap();
+        assert!(d.by_ip.len() <= MAX_ADDRESSES);
+        assert!(!d.by_ip.contains_key(&x), "the oldest went");
+        assert!(d.by_ip.contains_key(&IpAddr::from(
+            (0x0a00_0000 | (MAX_ADDRESSES as u32 - 1)).to_be_bytes()
+        )));
+    }
     use netlink_packet_route::neighbour::NeighbourHeader;
 
     fn msg(ip: IpAddr, mac: Option<Mac>, state: NeighbourState) -> NeighbourMessage {
