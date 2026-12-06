@@ -18,7 +18,12 @@
 //! the response matches the complete non-empty IPv4 inventory just collected from
 //! `RTM_GETADDR(AF_INET)` (optionally accompanied by strictly validated kernel-shaped `AF_MCTP`
 //! `RTM_NEWADDR` records with matching 1-byte `IFA_LOCAL` and `IFA_ADDRESS` EIDs on
-//! `CONFIG_MCTP=y` hosts, never mixed with `AF_INET6`). Ordinary IPv4/IPv6 address records without
+//! `CONFIG_MCTP=y` hosts or structurally valid 1-byte `IFA_LOCAL` `AF_PHONET` `RTM_NEWADDR`
+//! records on `CONFIG_PHONET=y` hosts, never mixed with `AF_INET6`). Valid non-UTF-8 Linux
+//! interface names (`IFLA_IFNAME`) and IPv4 address labels (`IFA_LABEL`) are decoded as raw bytes
+//! without failing the whole dump, preserving local-address and broadcast exclusions while never
+//! entering lossy display names into `table.names` or `InterfaceReport` so only exact permitted
+//! UTF-8 interface names may authorize admission. Ordinary IPv4/IPv6 address records without
 //! any endpoint (`IFA_LOCAL` / `IFA_ADDRESS`) or with interface index 0 fail closed rather than
 //! being ignored. Table mappings, freshness deadlines (`MAX_MAPPING_AGE` and any in-flight
 //! refresh's `DUMP_TIMEOUT`), `last_success_ms`, `last_attempt_ms`, local-address enforcement
@@ -84,16 +89,18 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, BytesMut};
 use futures_util::{FutureExt, Stream, StreamExt, ready};
 use netlink_packet_route::address::{AddressAttribute, AddressHeader, AddressMessage};
-use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkInfo, LinkLayerType, LinkMessage};
+use netlink_packet_route::link::{
+    LinkAttribute, LinkFlags, LinkHeader, LinkInfo, LinkLayerType, LinkMessage,
+};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::packet_core::{
     DecodeError, ErrorMessage, NLM_F_ACK_TLVS, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
     NetlinkBuffer, NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
-    NlaBuffer,
+    NlaBuffer, Parseable, ParseableParametrized,
 };
 use rtnetlink::proto::{NetlinkCodec, NetlinkMessageCodec};
 use rtnetlink::sys::{AsyncSocket, Socket, SocketAddr, TokioSocket, protocols::NETLINK_ROUTE};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use picket_api::session::{
     Interface, InterfaceReport, MAX_INTERFACE_ADDRESSES, MAX_INTERFACES, MAX_REPORT_ADDRESSES,
@@ -748,6 +755,10 @@ pub struct Interfaces {
     /// True while a refresh attempt is actively in flight.
     refreshing: AtomicBool,
     refresh_now: Notify,
+    /// Monotonic counter incremented (after releasing `state.write()`) whenever a fresh, complete
+    /// (`!local_addrs_truncated`) local-address table is published, allowing bypass re-checks to
+    /// resume expansions deferred while local membership was uncertain.
+    complete_inventory: watch::Sender<u64>,
     /// Test-only counter of owned `InterfaceReport` clones performed by report readers.
     #[cfg(test)]
     report_clones: AtomicU64,
@@ -762,11 +773,13 @@ impl Interfaces {
     }
 
     fn with_clock(clock: Monotonic) -> Arc<Self> {
+        let (complete_inventory, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refreshing: AtomicBool::new(false),
             refresh_now: Notify::new(),
+            complete_inventory,
             #[cfg(test)]
             report_clones: AtomicU64::new(0),
             #[cfg(test)]
@@ -838,6 +851,9 @@ impl Interfaces {
         let retired_table = std::mem::replace(&mut st.table, table);
         drop(st);
         drop(retired_table);
+        if !local_addrs_truncated {
+            self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// Applies a synthetic healthy refresh from benign link/address fixtures (tests).
@@ -1030,6 +1046,7 @@ impl Interfaces {
         let retired_table = std::mem::replace(&mut st.table, table);
         drop(st);
         drop(retired_table);
+        self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// Linearizes refresh start under `state.write()`: samples `started_ms`, computes
@@ -1237,6 +1254,9 @@ impl Interfaces {
                 candidate,
                 table,
             ));
+            if !local_addrs_truncated {
+                self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
+            }
             return Ok(());
         }
     }
@@ -1381,9 +1401,24 @@ impl Interfaces {
         self.name_of_in(&snap, index)
     }
 
-    /// Classifies whether `ip` is known to be one of the edge's own addresses, known not to be,
-    /// or uncertain because the latest table exceeded [`MAX_ENTRIES`] distinct local addresses.
-    /// Preserves last-known local addresses and truncation uncertainty across failed refreshes.
+    /// True when the interface table is currently fresh (within `MAX_MAPPING_AGE` and any
+    /// in-flight deadline) and did not omit local addresses beyond [`MAX_ENTRIES`], so missing
+    /// addresses in `table.addrs` can be proved non-local.
+    pub fn has_fresh_complete_local_table(&self) -> bool {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        !st.local_addrs_truncated && st.is_fresh(self.clock.elapsed_ms())
+    }
+
+    /// Subscribes to notifications emitted whenever a fresh, complete local-address table is
+    /// published (strictly after releasing `state.write()`).
+    pub fn subscribe_complete_inventory(&self) -> watch::Receiver<u64> {
+        self.complete_inventory.subscribe()
+    }
+
+    /// Classifies whether `ip` is known to be one of the edge's own addresses, verified not to be
+    /// against a fresh complete local-address table, or uncertain because the table has not loaded
+    /// yet, is stale/unavailable after a failed or expired refresh, or omitted local addresses
+    /// beyond [`MAX_ENTRIES`]. Preserves positive exclusions (`Local`) across failed refreshes.
     pub fn local_membership(&self, ip: IpAddr) -> LocalMembership {
         let ip = ip.to_canonical();
         if ip.is_loopback() {
@@ -1392,7 +1427,7 @@ impl Interfaces {
         let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
         if st.table.addrs.contains_key(&ip) {
             LocalMembership::Local
-        } else if st.local_addrs_truncated {
+        } else if st.local_addrs_truncated || !st.is_fresh(self.clock.elapsed_ms()) {
             LocalMembership::Uncertain
         } else {
             LocalMembership::NotLocal
@@ -1758,10 +1793,208 @@ impl NetlinkMessageCodec for StrictNetlinkCodec {
 }
 
 const NETLINK_HEADER_LEN: usize = 16;
+const RTM_NEWLINK: u16 = 16;
+const LINK_HEADER_LEN: usize = 16;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_IFALIAS: u16 = 29;
+const IFLA_PROP_LIST: u16 = 52;
+const IFLA_ALT_IFNAME: u16 = 53;
 const RTM_NEWADDR: u16 = 20;
 const ADDRESS_HEADER_LEN: usize = 8;
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
+const IFA_LABEL: u16 = 3;
+/// Linux `IFNAMSIZ` (up to 15 non-NUL bytes plus NUL terminator).
+const IFNAMSIZ: usize = 16;
+/// Linux `IFALIASZ` (up to 255 non-NUL bytes plus NUL terminator).
+const IFALIASZ: usize = 256;
+/// Linux `ALTIFNAMSIZ` (up to 127 non-NUL bytes plus NUL terminator).
+const ALTIFNAMSIZ: usize = 128;
+
+/// Reads one strictly framed NLA from `tail`, enforcing valid header/payload length and 4-byte
+/// alignment padding, and returns `(nla, remaining_tail)`.
+fn next_nla<'a>(tail: &'a [u8], what: &str) -> Result<(NlaBuffer<&'a [u8]>, &'a [u8]), DecodeError> {
+    let nla = NlaBuffer::new_checked(tail)?;
+    let len = usize::from(nla.length());
+    let step = if len == tail.len() {
+        len
+    } else {
+        let aligned =
+            align4(len).ok_or_else(|| DecodeError::from(format!("{what} NLA alignment overflow")))?;
+        if aligned > tail.len() {
+            return Err(DecodeError::from(format!(
+                "truncated {what} NLA alignment padding"
+            )));
+        }
+        aligned
+    };
+    Ok((nla, &tail[step..]))
+}
+
+/// Validates a raw netlink C-string attribute payload without requiring UTF-8: strips at most one
+/// trailing NUL byte and rejects empty (unless `allow_empty`), oversized, or interior-NUL values.
+fn strip_cstr_bytes<'a>(
+    payload: &'a [u8],
+    max_size: usize,
+    allow_empty: bool,
+    what: &str,
+) -> Result<&'a [u8], DecodeError> {
+    let raw = payload.strip_suffix(&[0]).unwrap_or(payload);
+    if !allow_empty && raw.is_empty() {
+        return Err(DecodeError::from(format!("empty {what}")));
+    }
+    if raw.len() >= max_size {
+        return Err(DecodeError::from(format!(
+            "oversized {what} ({} bytes >= {max_size})",
+            raw.len()
+        )));
+    }
+    if raw.contains(&0) {
+        return Err(DecodeError::from(format!("interior NUL in {what}")));
+    }
+    Ok(raw)
+}
+
+fn has_invalid_dev_name_bytes(raw: &[u8]) -> bool {
+    raw == b"."
+        || raw == b".."
+        || raw
+            .iter()
+            .any(|&b| b == b'/' || matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkName {
+    /// Exact valid UTF-8 Linux interface name, eligible for policy matching and inventory display.
+    Utf8(String),
+    /// Valid Linux interface name containing non-UTF-8 bytes; never used as a policy key or lossy
+    /// display name.
+    NonUtf8(Vec<u8>),
+}
+
+/// Validates Linux kernel `dev_valid_name` rules on raw `IFLA_IFNAME` bytes without requiring
+/// UTF-8, preserving exact UTF-8 names for policy admission and isolating non-UTF-8 names so
+/// lossy display names can never authorize admission.
+fn parse_ifname_bytes(payload: &[u8]) -> Result<LinkName, DecodeError> {
+    let raw = strip_cstr_bytes(payload, IFNAMSIZ, false, "IFLA_IFNAME")?;
+    if has_invalid_dev_name_bytes(raw) {
+        return Err(DecodeError::from("invalid characters in IFLA_IFNAME"));
+    }
+    match std::str::from_utf8(raw) {
+        Ok(s) => Ok(LinkName::Utf8(s.to_owned())),
+        Err(_) => Ok(LinkName::NonUtf8(raw.to_vec())),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DumpLink {
+    header: LinkHeader,
+    name: Option<LinkName>,
+    mac: Option<String>,
+    kind: Option<String>,
+}
+
+/// Strictly decodes an `RTM_NEWLINK` payload while accepting valid non-UTF-8 Linux interface
+/// names (`IFLA_IFNAME`), aliases (`IFLA_IFALIAS`), and alternate names (`IFLA_PROP_LIST` /
+/// `IFLA_ALT_IFNAME`). Every NLA is validated for framing and 4-byte alignment, conflicting
+/// duplicate `IFLA_IFNAME` attributes are rejected, and all other link attributes undergo full
+/// `LinkAttribute::parse_with_param` validation.
+fn parse_dump_link_payload(payload: &[u8]) -> Result<DumpLink, DecodeError> {
+    let header = LinkHeader::parse(payload)?;
+    let mut tail = payload
+        .get(LINK_HEADER_LEN..)
+        .ok_or_else(|| DecodeError::from("truncated RTM_NEWLINK payload"))?;
+    let mut name: Option<LinkName> = None;
+    let mut mac = None;
+    let mut kind = None;
+    while !tail.is_empty() {
+        let (nla, rest) = next_nla(tail, "RTM_NEWLINK")?;
+        match nla.kind() {
+            IFLA_IFNAME => {
+                if nla.nested_flag() {
+                    return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_IFNAME"));
+                }
+                let parsed = parse_ifname_bytes(nla.value())?;
+                if name.as_ref().is_some_and(|prev| prev != &parsed) {
+                    return Err(DecodeError::from("conflicting duplicate IFLA_IFNAME attributes"));
+                }
+                name = Some(parsed);
+            }
+            IFLA_IFALIAS => {
+                if nla.nested_flag() {
+                    return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_IFALIAS"));
+                }
+                let _ = strip_cstr_bytes(nla.value(), IFALIASZ, true, "IFLA_IFALIAS")?;
+            }
+            IFLA_PROP_LIST => {
+                let mut prop_tail = nla.value();
+                while !prop_tail.is_empty() {
+                    let (prop, prop_rest) = next_nla(prop_tail, "IFLA_PROP_LIST")?;
+                    if prop.kind() == IFLA_ALT_IFNAME {
+                        if prop.nested_flag() {
+                            return Err(DecodeError::from("unexpected NLA_F_NESTED on IFLA_ALT_IFNAME"));
+                        }
+                        let raw = strip_cstr_bytes(prop.value(), ALTIFNAMSIZ, false, "IFLA_ALT_IFNAME")?;
+                        if has_invalid_dev_name_bytes(raw) {
+                            return Err(DecodeError::from("invalid characters in IFLA_ALT_IFNAME"));
+                        }
+                    }
+                    prop_tail = prop_rest;
+                }
+            }
+            _ => match LinkAttribute::parse_with_param(&nla, header.interface_family)? {
+                LinkAttribute::Address(b) => mac = mac_text(&b),
+                LinkAttribute::LinkInfo(infos) => {
+                    kind = infos.iter().find_map(|i| match i {
+                        LinkInfo::Kind(k) => Some(k.to_string()),
+                        _ => None,
+                    });
+                }
+                _ => {}
+            },
+        }
+        tail = rest;
+    }
+    Ok(DumpLink {
+        header,
+        name,
+        mac,
+        kind,
+    })
+}
+
+/// Strictly decodes an `AF_INET` / `AF_INET6` `RTM_NEWADDR` payload while tolerating valid
+/// non-UTF-8 `IFA_LABEL` bytes (which Linux `inet_fill_ifaddr` emits for IPv4 addresses on
+/// non-UTF-8 interfaces) so local-address and directed-broadcast exclusions are preserved.
+fn parse_dump_ip_address_payload(payload: &[u8]) -> Result<AddressMessage, DecodeError> {
+    let header = AddressHeader::parse(payload)?;
+    let mut tail = payload
+        .get(ADDRESS_HEADER_LEN..)
+        .ok_or_else(|| DecodeError::from("truncated IP RTM_NEWADDR payload"))?;
+    let mut attributes = Vec::new();
+    while !tail.is_empty() {
+        let (nla, rest) = next_nla(tail, "IP RTM_NEWADDR")?;
+        if nla.kind() == IFA_LABEL {
+            if nla.nested_flag() {
+                return Err(DecodeError::from("unexpected NLA_F_NESTED on IFA_LABEL"));
+            }
+            let raw = strip_cstr_bytes(nla.value(), IFNAMSIZ, false, "IFA_LABEL")?;
+            if has_invalid_dev_name_bytes(raw) {
+                return Err(DecodeError::from("invalid characters in IFA_LABEL"));
+            }
+            if let Ok(label) = std::str::from_utf8(raw) {
+                attributes.push(AddressAttribute::Label(label.to_owned()));
+            }
+        } else {
+            attributes.push(AddressAttribute::parse(&nla)?);
+        }
+        tail = rest;
+    }
+    let mut msg = AddressMessage::default();
+    msg.header = header;
+    msg.attributes = attributes;
+    Ok(msg)
+}
 
 /// Validates a Linux `AF_MCTP` `RTM_NEWADDR` payload (`net/mctp/device.c:mctp_fill_addrinfo`):
 /// `ifaddrmsg` with `ifa_family == AF_MCTP`, `ifa_prefixlen == 0`, non-zero `ifa_index`, strict
@@ -1792,19 +2025,12 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
     let mut local_eid: Option<u8> = None;
     let mut addr_eid: Option<u8> = None;
     while !tail.is_empty() {
-        let nla = NlaBuffer::new_checked(tail)?;
-        let len = usize::from(nla.length());
-        let step = if len == tail.len() {
-            len
-        } else {
-            let aligned = align4(len).ok_or_else(|| DecodeError::from("AF_MCTP NLA alignment overflow"))?;
-            if aligned > tail.len() {
-                return Err(DecodeError::from("truncated AF_MCTP NLA alignment padding"));
-            }
-            aligned
-        };
+        let (nla, rest) = next_nla(tail, "AF_MCTP")?;
         match nla.kind() {
             IFA_LOCAL => {
+                if nla.nested_flag() {
+                    return Err(DecodeError::from("unexpected NLA_F_NESTED on AF_MCTP IFA_LOCAL"));
+                }
                 let [eid] = nla.value() else {
                     return Err(DecodeError::from(format!(
                         "invalid AF_MCTP IFA_LOCAL length {}",
@@ -1817,6 +2043,11 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
                 local_eid = Some(*eid);
             }
             IFA_ADDRESS => {
+                if nla.nested_flag() {
+                    return Err(DecodeError::from(
+                        "unexpected NLA_F_NESTED on AF_MCTP IFA_ADDRESS",
+                    ));
+                }
                 let [eid] = nla.value() else {
                     return Err(DecodeError::from(format!(
                         "invalid AF_MCTP IFA_ADDRESS length {}",
@@ -1832,7 +2063,7 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
             }
             _ => {}
         }
-        tail = &tail[step..];
+        tail = rest;
     }
     match (local_eid, addr_eid) {
         (Some(local), Some(addr)) if local == addr => Ok(()),
@@ -1846,14 +2077,78 @@ fn validate_mctp_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
     }
 }
 
-/// Wire message type for rtnetlink dumps: delegates every standard route message to
-/// [`RouteNetlinkMessage`] while strictly parsing `AF_MCTP` `RTM_NEWADDR` records that Linux
-/// emits alongside `AF_INET` during `PF_UNSPEC` `rtnl_dump_all` fallback on IPv4-only hosts with
-/// `CONFIG_MCTP=y`.
+/// Validates a Linux `AF_PHONET` `RTM_NEWADDR` payload (`net/phonet/pn_netlink.c:fill_addr`):
+/// `ifaddrmsg` with `ifa_family == AF_PHONET`, `ifa_prefixlen == 0`, non-zero `ifa_index`, strict
+/// NLA framing, mandatory 1-byte `IFA_LOCAL` Phonet address, and no `IFA_ADDRESS` attribute.
+fn validate_phonet_address_payload(payload: &[u8]) -> Result<(), DecodeError> {
+    let header = AddressHeader::parse(payload)?;
+    if header.family != AddressFamily::Phonet {
+        return Err(DecodeError::from(format!(
+            "expected AF_PHONET address header, got {:?}",
+            header.family
+        )));
+    }
+    if header.prefix_len != 0 {
+        return Err(DecodeError::from(format!(
+            "invalid AF_PHONET prefix length {}",
+            header.prefix_len
+        )));
+    }
+    if header.index == 0 {
+        return Err(DecodeError::from(
+            "invalid AF_PHONET address with interface index 0",
+        ));
+    }
+    let mut tail = payload
+        .get(ADDRESS_HEADER_LEN..)
+        .ok_or_else(|| DecodeError::from("truncated AF_PHONET address payload"))?;
+    let mut local_addr: Option<u8> = None;
+    while !tail.is_empty() {
+        let (nla, rest) = next_nla(tail, "AF_PHONET")?;
+        match nla.kind() {
+            IFA_LOCAL => {
+                if nla.nested_flag() {
+                    return Err(DecodeError::from(
+                        "unexpected NLA_F_NESTED on AF_PHONET IFA_LOCAL",
+                    ));
+                }
+                let [addr] = nla.value() else {
+                    return Err(DecodeError::from(format!(
+                        "invalid AF_PHONET IFA_LOCAL length {}",
+                        nla.value().len()
+                    )));
+                };
+                if local_addr.is_some_and(|prev| prev != *addr) {
+                    return Err(DecodeError::from(
+                        "conflicting duplicate AF_PHONET IFA_LOCAL addresses",
+                    ));
+                }
+                local_addr = Some(*addr);
+            }
+            IFA_ADDRESS => {
+                return Err(DecodeError::from(
+                    "unexpected IFA_ADDRESS in AF_PHONET address record",
+                ));
+            }
+            _ => {}
+        }
+        tail = rest;
+    }
+    local_addr
+        .map(|_| ())
+        .ok_or_else(|| DecodeError::from("AF_PHONET address missing 1-byte IFA_LOCAL"))
+}
+
+/// Wire message type for rtnetlink dumps: strictly parses `RTM_NEWLINK` with raw-byte
+/// `IFLA_IFNAME` handling, `AF_INET`/`AF_INET6` `RTM_NEWADDR` with raw-byte `IFA_LABEL` handling,
+/// and kernel-shaped `AF_MCTP` / `AF_PHONET` `RTM_NEWADDR` records emitted alongside `AF_INET`
+/// during Linux's `PF_UNSPEC` `rtnl_dump_all` fallback on IPv4-only hosts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DumpRouteMessage {
     Route(RouteNetlinkMessage),
+    Link(DumpLink),
     MctpAddress,
+    PhonetAddress,
 }
 
 impl From<RouteNetlinkMessage> for DumpRouteMessage {
@@ -1866,14 +2161,15 @@ impl NetlinkSerializable for DumpRouteMessage {
     fn message_type(&self) -> u16 {
         match self {
             Self::Route(msg) => msg.message_type(),
-            Self::MctpAddress => RTM_NEWADDR,
+            Self::Link(_) => RTM_NEWLINK,
+            Self::MctpAddress | Self::PhonetAddress => RTM_NEWADDR,
         }
     }
 
     fn buffer_len(&self) -> usize {
         match self {
             Self::Route(msg) => msg.buffer_len(),
-            Self::MctpAddress => 0,
+            Self::Link(_) | Self::MctpAddress | Self::PhonetAddress => 0,
         }
     }
 
@@ -1888,11 +2184,25 @@ impl NetlinkDeserializable for DumpRouteMessage {
     type Error = DecodeError;
 
     fn deserialize(header: &NetlinkHeader, payload: &[u8]) -> Result<Self, Self::Error> {
-        if header.message_type == RTM_NEWADDR
-            && payload.first().copied() == Some(u8::from(AddressFamily::Mctp))
-        {
-            validate_mctp_address_payload(payload)?;
-            return Ok(Self::MctpAddress);
+        if header.message_type == RTM_NEWLINK {
+            return parse_dump_link_payload(payload).map(Self::Link);
+        }
+        if header.message_type == RTM_NEWADDR {
+            match payload.first().copied() {
+                Some(f) if f == u8::from(AddressFamily::Mctp) => {
+                    validate_mctp_address_payload(payload)?;
+                    return Ok(Self::MctpAddress);
+                }
+                Some(f) if f == u8::from(AddressFamily::Phonet) => {
+                    validate_phonet_address_payload(payload)?;
+                    return Ok(Self::PhonetAddress);
+                }
+                Some(f) if f == u8::from(AddressFamily::Inet) || f == u8::from(AddressFamily::Inet6) => {
+                    return parse_dump_ip_address_payload(payload)
+                        .map(|msg| Self::Route(RouteNetlinkMessage::NewAddress(msg)));
+                }
+                _ => {}
+            }
         }
         RouteNetlinkMessage::deserialize(header, payload).map(Self::Route)
     }
@@ -1988,18 +2298,79 @@ fn ack_tail_valid(flags: u16, tail: &[u8]) -> bool {
 struct LinkCollector<'a> {
     table: &'a mut Table,
     found: &'a mut Vec<Link>,
-    seen: HashSet<u32>,
+    seen: HashMap<u32, LinkName>,
     truncated: bool,
 }
 
 impl LinkCollector<'_> {
+    fn record_dump_link(&mut self, l: &DumpLink) -> anyhow::Result<()> {
+        let index = l.header.index;
+        if index == 0 {
+            anyhow::bail!("link record has interface index zero");
+        }
+        let link_name = l
+            .name
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("link record has no interface name"))?;
+        if let Some(prev) = self.seen.get(&index) {
+            if prev != link_name {
+                anyhow::bail!("link dump returned conflicting names for interface index {index}");
+            }
+            return Ok(());
+        }
+        if self.seen.len() < MAX_ENTRIES {
+            self.seen.insert(index, link_name.clone());
+        }
+        match link_name {
+            LinkName::Utf8(name) => {
+                if self.table.names.contains_key(&index) || self.table.names.len() < MAX_ENTRIES {
+                    self.table.names.insert(index, name.as_str().into());
+                }
+                if self.found.len() < MAX_ENTRIES {
+                    let flags = l.header.flags;
+                    self.found.push(Link {
+                        index,
+                        up: flags.contains(LinkFlags::Up),
+                        carrier: flags.contains(LinkFlags::LowerUp),
+                        kind: l.kind.clone().unwrap_or_else(|| {
+                            if flags.contains(LinkFlags::Loopback) {
+                                "loopback".into()
+                            } else if l.header.link_layer_type == LinkLayerType::Ether {
+                                "ethernet".into()
+                            } else {
+                                "other".into()
+                            }
+                        }),
+                        mac: l.mac.clone(),
+                        name: name.clone(),
+                    });
+                } else {
+                    self.truncated = true;
+                }
+            }
+            LinkName::NonUtf8(_) => {
+                // Valid Linux non-UTF-8 interface names must never poison other links or local
+                // address exclusions, and must never enter `table.names` or `InterfaceReport` via
+                // a lossy display name so only exact permitted UTF-8 names authorize admission.
+                self.truncated = true;
+            }
+        }
+        Ok(())
+    }
+
     fn record(&mut self, l: &LinkMessage) -> anyhow::Result<()> {
-        let mut name = None;
+        let mut name: Option<LinkName> = None;
         let mut mac = None;
         let mut kind = None;
         for a in &l.attributes {
             match a {
-                LinkAttribute::IfName(n) => name = Some(n.clone()),
+                LinkAttribute::IfName(n) => {
+                    let parsed = parse_ifname_bytes(n.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if name.as_ref().is_some_and(|prev| prev != &parsed) {
+                        anyhow::bail!("conflicting duplicate IFLA_IFNAME attributes");
+                    }
+                    name = Some(parsed);
+                }
                 LinkAttribute::Address(b) => mac = mac_text(b),
                 LinkAttribute::LinkInfo(infos) => {
                     kind = infos.iter().find_map(|i| match i {
@@ -2010,41 +2381,12 @@ impl LinkCollector<'_> {
                 _ => {}
             }
         }
-        let name = name
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("link record has no interface name"))?;
-        let index = l.header.index;
-        if index == 0 {
-            anyhow::bail!("link record has interface index zero");
-        }
-        if self.table.names.contains_key(&index) || self.table.names.len() < MAX_ENTRIES {
-            self.table.names.insert(index, name.as_str().into());
-        }
-        if !self.seen.contains(&index) {
-            if self.found.len() < MAX_ENTRIES {
-                self.seen.insert(index);
-                let flags = l.header.flags;
-                self.found.push(Link {
-                    index,
-                    up: flags.contains(LinkFlags::Up),
-                    carrier: flags.contains(LinkFlags::LowerUp),
-                    kind: kind.unwrap_or_else(|| {
-                        if flags.contains(LinkFlags::Loopback) {
-                            "loopback".into()
-                        } else if l.header.link_layer_type == LinkLayerType::Ether {
-                            "ethernet".into()
-                        } else {
-                            "other".into()
-                        }
-                    }),
-                    mac,
-                    name,
-                });
-            } else {
-                self.truncated = true;
-            }
-        }
-        Ok(())
+        self.record_dump_link(&DumpLink {
+            header: l.header.clone(),
+            name,
+            mac,
+            kind,
+        })
     }
 }
 
@@ -2220,10 +2562,11 @@ where
     let mut collector = LinkCollector {
         table: t,
         found,
-        seen: HashSet::new(),
+        seen: HashMap::new(),
         truncated: false,
     };
     collect_dump(stream, unsolicited, "link", None, |inner| match inner {
+        DumpRouteMessage::Link(l) => collector.record_dump_link(&l),
         DumpRouteMessage::Route(RouteNetlinkMessage::NewLink(l)) => collector.record(&l),
         other => anyhow::bail!("link dump returned unexpected message: {other:?}"),
     })
@@ -2362,8 +2705,9 @@ enum AddressFamilyPass<'a> {
     Ipv4(&'a mut V4Evidence),
     /// `RTM_GETADDR(AF_INET6)`: accepts Linux's `PF_UNSPEC` `rtnl_dump_all` fallback only when
     /// it reproduces the complete non-empty IPv4 inventory from the preceding `AF_INET` pass
-    /// (optionally accompanied by strictly validated `AF_MCTP` records on `CONFIG_MCTP=y` hosts,
-    /// never mixed with `AF_INET6` and never accepting MCTP without the complete IPv4 fallback).
+    /// (optionally accompanied by strictly validated `AF_MCTP` or `AF_PHONET` records, never mixed
+    /// with `AF_INET6` and never accepting non-IP fallback records without the complete IPv4
+    /// fallback).
     Ipv6 { v4_fallback: Option<&'a V4Evidence> },
 }
 
@@ -2383,7 +2727,7 @@ where
         AddressFamilyPass::Ipv6 { .. } => ("IPv6 address", AddressFamily::Inet6),
     };
     let mut saw_requested_family = false;
-    let mut saw_mctp_fallback = false;
+    let mut saw_non_ip_fallback: Option<&'static str> = None;
     let mut v4_fallback: Option<V4FallbackMatcher<'_>> = None;
     let outcome = collect_dump(
         stream,
@@ -2391,21 +2735,29 @@ where
         what,
         Some(expected_req),
         |inner| match inner {
-            DumpRouteMessage::MctpAddress => match &pass {
-                AddressFamilyPass::Ipv6 {
-                    v4_fallback: Some(expected_v4),
-                } if !expected_v4.is_empty() => {
-                    if saw_requested_family {
-                        anyhow::bail!("{what} dump mixed AF_MCTP fallback and AF_INET6 records");
+            DumpRouteMessage::MctpAddress | DumpRouteMessage::PhonetAddress => {
+                let family_name = match inner {
+                    DumpRouteMessage::MctpAddress => "AF_MCTP",
+                    DumpRouteMessage::PhonetAddress => "AF_PHONET",
+                    _ => unreachable!(),
+                };
+                match &pass {
+                    AddressFamilyPass::Ipv6 {
+                        v4_fallback: Some(expected_v4),
+                    } if !expected_v4.is_empty() => {
+                        if saw_requested_family {
+                            anyhow::bail!("{what} dump mixed {family_name} fallback and AF_INET6 records");
+                        }
+                        // On IPv4-only Linux hosts with `CONFIG_MCTP=y` or `CONFIG_PHONET=y`,
+                        // `PF_UNSPEC` `rtnl_dump_all` emits non-IP `RTM_NEWADDR` records alongside
+                        // `inet_dump_ifaddr`. Track them here and still require the complete
+                        // matching IPv4 inventory before accepting.
+                        saw_non_ip_fallback.get_or_insert(family_name);
+                        Ok(())
                     }
-                    // On IPv4-only Linux hosts with `CONFIG_MCTP=y`, `PF_UNSPEC` `rtnl_dump_all`
-                    // calls `inet_dump_ifaddr` and `mctp_dump_addrinfo`. Track MCTP here and
-                    // still require the complete matching IPv4 inventory before accepting.
-                    saw_mctp_fallback = true;
-                    Ok(())
+                    _ => anyhow::bail!("{what} dump returned unexpected {family_name} address record"),
                 }
-                _ => anyhow::bail!("{what} dump returned unexpected AF_MCTP address record"),
-            },
+            }
             DumpRouteMessage::Route(RouteNetlinkMessage::NewAddress(a)) => match &mut pass {
                 AddressFamilyPass::Ipv6 {
                     v4_fallback: Some(expected_v4),
@@ -2423,7 +2775,7 @@ where
                     Ok(())
                 }
                 pass => {
-                    if v4_fallback.is_some() || saw_mctp_fallback {
+                    if v4_fallback.is_some() || saw_non_ip_fallback.is_some() {
                         anyhow::bail!("{what} dump mixed fallback and {:?} records", a.header.family);
                     }
                     let parsed = collector.record(&a, expected_family)?;
@@ -2438,8 +2790,10 @@ where
         },
     )
     .await?;
-    if saw_mctp_fallback && v4_fallback.is_none() {
-        anyhow::bail!("{what} dump returned AF_MCTP without matching IPv4 fallback inventory");
+    if let Some(family_name) = saw_non_ip_fallback
+        && v4_fallback.is_none()
+    {
+        anyhow::bail!("{what} dump returned {family_name} without matching IPv4 fallback inventory");
     }
     if let Some(matcher) = v4_fallback {
         matcher.verify_complete(what)?;
@@ -2956,7 +3310,12 @@ mod tests {
         assert!(ifs.is_local("10.10.0.1".parse().unwrap()));
         assert!(ifs.is_local("127.0.0.1".parse().unwrap()));
         assert!(!crate::bypass::allowable_ip(old_own, &ifs));
-        assert!(crate::bypass::allowable_ip(client_old, &ifs));
+        assert_eq!(ifs.local_membership(client_old), LocalMembership::Uncertain);
+        assert_eq!(ifs.local_membership(new_own), LocalMembership::Uncertain);
+        assert!(!crate::bypass::allowable_ip(client_old, &ifs));
+        assert!(!crate::bypass::allowable_ip(new_own, &ifs));
+        assert!(crate::bypass::firewall_target_ip(client_old, &ifs));
+        assert!(!crate::bypass::firewall_target_ip(old_own, &ifs));
         assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
         assert!(ifs.is_local_broadcast(Ipv4Addr::new(10, 10, 0, 255)));
         assert_eq!(
@@ -8697,5 +9056,788 @@ mod tests {
         assert_eq!(forced_stamp, rec_stamp);
         assert_eq!(forced.unwrap().items.len(), 16);
         assert_eq!(ifs.report_clone_count_for_test(), 4);
+    }
+
+    #[test]
+    fn stale_and_never_loaded_local_membership_fail_closed_while_preserving_exclusions_and_confirmation() {
+        let own4: IpAddr = "192.168.1.1".parse().unwrap();
+        let own6: IpAddr = "fd00::1".parse().unwrap();
+        let new_own4: IpAddr = "192.168.9.1".parse().unwrap();
+        let ext4: IpAddr = "93.184.216.34".parse().unwrap();
+        let ext6: IpAddr = "2001:db8::42".parse().unwrap();
+
+        // 1. Never-loaded inventory fails closed for misses (`Uncertain`) while preserving
+        // loopback exclusion and firewall answer confirmation (`firewall_target_ip`).
+        let ifs = Interfaces::with_manual_clock();
+        let mut complete_rx = ifs.subscribe_complete_inventory();
+        assert!(!ifs.has_fresh_complete_local_table());
+        assert_eq!(
+            ifs.local_membership("127.0.0.1".parse().unwrap()),
+            LocalMembership::Local
+        );
+        assert_eq!(
+            ifs.local_membership("::1".parse().unwrap()),
+            LocalMembership::Local
+        );
+        for ip in [own4, new_own4, ext4, ext6] {
+            assert_eq!(ifs.local_membership(ip), LocalMembership::Uncertain);
+            assert!(!ifs.is_local(ip));
+            assert!(!crate::bypass::allowable_ip(ip, &ifs));
+            assert!(crate::bypass::firewall_target_ip(ip, &ifs));
+        }
+
+        // 2. Fresh complete dump proves non-membership and notifies `complete_inventory`.
+        ifs.apply_refresh(dump_for(vec![link(2, "br0")], vec![(own4, 24, 2), (own6, 64, 2)]));
+        assert!(complete_rx.has_changed().unwrap());
+        let epoch1 = *complete_rx.borrow_and_update();
+        assert!(epoch1 >= 1);
+        assert!(ifs.has_fresh_complete_local_table());
+        assert_eq!(ifs.local_membership(own4), LocalMembership::Local);
+        assert_eq!(ifs.local_membership(own6), LocalMembership::Local);
+        assert_eq!(ifs.local_membership(ext4), LocalMembership::NotLocal);
+        assert!(crate::bypass::allowable_ip(ext4, &ifs));
+        assert!(!crate::bypass::firewall_target_ip(own4, &ifs));
+        assert!(crate::bypass::firewall_target_ip(ext4, &ifs));
+
+        // 3. Stale-complete (`mark_unavailable()` with `local_addrs_truncated == false`):
+        // prior positive exclusions remain `Local`, misses (including newly acquired `new_own4`
+        // and `ext4`) become `Uncertain` (failing closed for `allowable_ip`), confirmation keeps
+        // accepting external destinations, and `complete_inventory` does NOT advance.
+        ifs.mark_unavailable();
+        assert!(!ifs.local_addrs_uncertain());
+        assert!(!ifs.has_fresh_complete_local_table());
+        assert!(!complete_rx.has_changed().unwrap());
+        assert_eq!(ifs.local_membership(own4), LocalMembership::Local);
+        assert_eq!(ifs.local_membership(own6), LocalMembership::Local);
+        assert!(ifs.is_local(own4));
+        assert!(ifs.is_local(own6));
+        assert!(!crate::bypass::allowable_ip(own4, &ifs));
+        assert!(!crate::bypass::firewall_target_ip(own4, &ifs));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+        for ip in [new_own4, ext4, ext6] {
+            assert_eq!(ifs.local_membership(ip), LocalMembership::Uncertain);
+            assert!(!ifs.is_local(ip));
+            assert!(!crate::bypass::allowable_ip(ip, &ifs));
+            assert!(crate::bypass::firewall_target_ip(ip, &ifs));
+        }
+
+        // 4. Truncated fresh dump does NOT bump `complete_inventory` and keeps misses `Uncertain`.
+        let mut trunc = dump_for(vec![link(2, "br0")], vec![(own4, 24, 2)]);
+        trunc.local_addrs_truncated = true;
+        ifs.apply_refresh(trunc);
+        assert!(!ifs.has_fresh_complete_local_table());
+        assert!(!complete_rx.has_changed().unwrap());
+        assert_eq!(ifs.local_membership(own4), LocalMembership::Local);
+        assert_eq!(ifs.local_membership(ext4), LocalMembership::Uncertain);
+        assert!(!crate::bypass::allowable_ip(ext4, &ifs));
+
+        // 5. Monotonic expiration (`MAX_MAPPING_AGE + 1ms`) without any writer call also turns
+        // stale-complete misses into `Uncertain` while preserving `Local` exclusions.
+        ifs.apply_refresh(dump_for(vec![link(2, "br0")], vec![(own4, 24, 2)]));
+        assert!(complete_rx.has_changed().unwrap());
+        let _ = *complete_rx.borrow_and_update();
+        assert!(ifs.has_fresh_complete_local_table());
+        assert!(crate::bypass::allowable_ip(ext4, &ifs));
+
+        ifs.advance_clock(MAX_MAPPING_AGE + Duration::from_millis(1));
+        assert!(!ifs.has_fresh_complete_local_table());
+        assert_eq!(ifs.local_membership(own4), LocalMembership::Local);
+        assert!(ifs.is_local(own4));
+        assert_eq!(ifs.local_membership(new_own4), LocalMembership::Uncertain);
+        assert_eq!(ifs.local_membership(ext4), LocalMembership::Uncertain);
+        assert!(!crate::bypass::allowable_ip(new_own4, &ifs));
+        assert!(!crate::bypass::allowable_ip(ext4, &ifs));
+        assert!(crate::bypass::firewall_target_ip(ext4, &ifs));
+
+        // 6. Fresh complete recovery incorporating `new_own4` bumps `complete_inventory`, marks
+        // `new_own4` `Local`, and restores `NotLocal` / `allowable_ip` for `ext4`.
+        ifs.apply_refresh(dump_for(
+            vec![link(2, "br0"), link(3, "br1")],
+            vec![(own4, 24, 2), (new_own4, 24, 3)],
+        ));
+        assert!(complete_rx.has_changed().unwrap());
+        let _ = *complete_rx.borrow_and_update();
+        assert!(ifs.has_fresh_complete_local_table());
+        assert_eq!(ifs.local_membership(new_own4), LocalMembership::Local);
+        assert!(!crate::bypass::allowable_ip(new_own4, &ifs));
+        assert_eq!(ifs.local_membership(ext4), LocalMembership::NotLocal);
+        assert!(crate::bypass::allowable_ip(ext4, &ifs));
+    }
+
+    fn raw_link_frame(index: u32, nlas: &[u8], flags: u16, seq: u32) -> Vec<u8> {
+        use rtnetlink::packet_core::Emitable;
+
+        let hdr = LinkHeader {
+            index,
+            link_layer_type: LinkLayerType::Ether,
+            flags: LinkFlags::Up | LinkFlags::LowerUp,
+            ..Default::default()
+        };
+        let total = NETLINK_HEADER_LEN + hdr.buffer_len() + nlas.len();
+        let mut raw = vec![0u8; total];
+        let mut nb = NetlinkBuffer::new(&mut raw);
+        nb.set_length(u32::try_from(total).unwrap());
+        nb.set_message_type(RTM_NEWLINK);
+        nb.set_flags(flags);
+        nb.set_sequence_number(seq);
+        nb.set_port_number(0);
+        hdr.emit(&mut raw[NETLINK_HEADER_LEN..NETLINK_HEADER_LEN + hdr.buffer_len()]);
+        raw[NETLINK_HEADER_LEN + hdr.buffer_len()..].copy_from_slice(nlas);
+        raw
+    }
+
+    fn raw_addr_frame(
+        family: AddressFamily,
+        index: u32,
+        prefix_len: u8,
+        nlas: &[u8],
+        flags: u16,
+        seq: u32,
+    ) -> Vec<u8> {
+        use rtnetlink::packet_core::Emitable;
+
+        let hdr = AddressHeader {
+            family,
+            prefix_len,
+            index,
+            ..Default::default()
+        };
+        let total = NETLINK_HEADER_LEN + hdr.buffer_len() + nlas.len();
+        let mut raw = vec![0u8; total];
+        let mut nb = NetlinkBuffer::new(&mut raw);
+        nb.set_length(u32::try_from(total).unwrap());
+        nb.set_message_type(RTM_NEWADDR);
+        nb.set_flags(flags);
+        nb.set_sequence_number(seq);
+        nb.set_port_number(0);
+        hdr.emit(&mut raw[NETLINK_HEADER_LEN..NETLINK_HEADER_LEN + hdr.buffer_len()]);
+        raw[NETLINK_HEADER_LEN + hdr.buffer_len()..].copy_from_slice(nlas);
+        raw
+    }
+
+    fn phonet_addr_frame(index: u32, addr: u8, flags: u16, seq: u32) -> Vec<u8> {
+        let nlas = encode_nla(IFA_LOCAL, &[addr]);
+        raw_addr_frame(AddressFamily::Phonet, index, 0, &nlas, flags, seq)
+    }
+
+    #[tokio::test]
+    async fn non_utf8_interface_names_preserve_valid_links_and_exclusions_without_lossy_admission() {
+        use rtnetlink::packet_core::{NLA_F_NESTED, NLM_F_MULTIPART};
+
+        let br0_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let non_utf8_ip4 = Ipv4Addr::new(10, 99, 0, 1);
+        let non_utf8_ip6: IpAddr = "fd99::1".parse().unwrap();
+        let ext4: IpAddr = "93.184.216.34".parse().unwrap();
+
+        // Build `br0` with non-UTF-8 `IFLA_IFALIAS` and non-UTF-8 `IFLA_ALT_IFNAME`, plus an
+        // unrelated valid Linux link named `b"eth\xff0\0"` (lossy display would be `"eth\u{fffd}0"`).
+        let mut br0_nlas = encode_nla(IFLA_IFNAME, b"br0\0");
+        br0_nlas.extend_from_slice(&encode_nla(IFLA_IFALIAS, b"uplink \xff alias\0"));
+        let prop_inner = encode_nla(IFLA_ALT_IFNAME, b"alt\xfe0\0");
+        br0_nlas.extend_from_slice(&encode_nla(IFLA_PROP_LIST | NLA_F_NESTED, &prop_inner));
+
+        let non_utf8_link_nlas = encode_nla(IFLA_IFNAME, b"eth\xff0\0");
+
+        // IPv4 address for index 9 carries a non-UTF-8 `IFA_LABEL` matching Linux `inet_fill_ifaddr`.
+        let mut non_utf8_v4_nlas = encode_nla(IFA_ADDRESS, &non_utf8_ip4.octets());
+        non_utf8_v4_nlas.extend_from_slice(&encode_nla(IFA_LOCAL, &non_utf8_ip4.octets()));
+        non_utf8_v4_nlas.extend_from_slice(&encode_nla(IFA_LABEL, b"eth\xff0\0"));
+
+        let sock = FakeNetlinkSocket::scripted(
+            move |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    raw_link_frame(2, &br0_nlas, NLM_F_MULTIPART, seq),
+                    raw_link_frame(9, &non_utf8_link_nlas, NLM_F_MULTIPART, seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+            move |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(
+                        addr_nlmsg(
+                            2,
+                            24,
+                            vec![
+                                AddressAttribute::Address(IpAddr::V4(br0_ip)),
+                                AddressAttribute::Local(IpAddr::V4(br0_ip)),
+                            ],
+                            NLM_F_MULTIPART,
+                        ),
+                        seq,
+                    ),
+                    raw_addr_frame(
+                        AddressFamily::Inet,
+                        9,
+                        24,
+                        &non_utf8_v4_nlas,
+                        NLM_F_MULTIPART,
+                        seq,
+                    ),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+            move |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(
+                        addr_nlmsg(
+                            9,
+                            64,
+                            vec![AddressAttribute::Address(non_utf8_ip6)],
+                            NLM_F_MULTIPART,
+                        ),
+                        seq,
+                    ),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+        );
+        let dump = dump_on_socket(sock)
+            .await
+            .expect("valid non-UTF-8 interface name and label must not poison dump");
+        let ifs = Interfaces::with_manual_clock();
+        ifs.apply_refresh(dump);
+
+        // Valid UTF-8 link `br0` keeps full admission and classification.
+        assert!(ifs.available());
+        assert!(!ifs.local_addrs_uncertain());
+        assert!(ifs.has_fresh_complete_local_table());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert_eq!(ifs.interface_of(IpAddr::V4(br0_ip)).as_deref(), Some("br0"));
+        assert_eq!(
+            ifs.interface_for_client("192.168.1.42".parse().unwrap())
+                .as_deref(),
+            Some("br0")
+        );
+
+        // Non-UTF-8 link 9 NEVER gets a lossy name for admission or classification.
+        assert_eq!(ifs.name_of(9), None);
+        assert_eq!(ifs.interface_of(IpAddr::V4(non_utf8_ip4)), None);
+        assert_eq!(ifs.interface_of(non_utf8_ip6), None);
+        assert_eq!(ifs.interface_for_client("10.99.0.42".parse().unwrap()), None);
+
+        // Local-address and directed-broadcast exclusions for link 9 ARE preserved.
+        assert!(ifs.is_local(IpAddr::V4(non_utf8_ip4)));
+        assert!(ifs.is_local(non_utf8_ip6));
+        assert!(!crate::bypass::allowable_ip(IpAddr::V4(non_utf8_ip4), &ifs));
+        assert!(!crate::bypass::allowable_ip(non_utf8_ip6, &ifs));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(10, 99, 0, 255)));
+        assert!(crate::bypass::allowable_ip(ext4, &ifs));
+
+        // Report exposes only exact valid UTF-8 interfaces (never a lossy `"eth\u{fffd}0"` name)
+        // and marks `truncated = true` because the non-UTF-8 link was omitted from the report.
+        let report = ifs.report().expect("report present");
+        assert!(report.available);
+        assert!(report.truncated);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].name, "br0");
+        assert!(report.items.iter().all(|i| !i.name.contains('\u{fffd}')));
+
+        // Negative cases: malformed or ambiguous link/label records must still fail closed.
+        let bad_link_frames: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            (
+                "empty IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "interior NUL in IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"br0\0evil\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "oversized IFLA_IFNAME (>= IFNAMSIZ)",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"0123456789abcdef\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "slash in IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"eth/0\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "whitespace in IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"eth 0\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "dotdot IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"..\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "NLA_F_NESTED on IFLA_IFNAME",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME | NLA_F_NESTED, b"eth\xff0\0"),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "conflicting duplicate IFLA_IFNAME in one link message",
+                vec![raw_link_frame(
+                    9,
+                    &[
+                        encode_nla(IFLA_IFNAME, b"br0\0"),
+                        encode_nla(IFLA_IFNAME, b"eth\xff0\0"),
+                    ]
+                    .concat(),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "conflicting names for same link index across records",
+                vec![
+                    raw_link_frame(9, &encode_nla(IFLA_IFNAME, b"br0\0"), NLM_F_MULTIPART, 1),
+                    raw_link_frame(9, &encode_nla(IFLA_IFNAME, b"eth\xff0\0"), NLM_F_MULTIPART, 1),
+                ],
+            ),
+            (
+                "malformed IFLA_MTU on non-UTF-8 link",
+                vec![raw_link_frame(
+                    9,
+                    &[encode_nla(IFLA_IFNAME, b"eth\xff0\0"), encode_nla(4, &[0x01])].concat(),
+                    NLM_F_MULTIPART,
+                    1,
+                )],
+            ),
+            (
+                "NLM_F_DUMP_INTR on non-UTF-8 link",
+                vec![raw_link_frame(
+                    9,
+                    &encode_nla(IFLA_IFNAME, b"eth\xff0\0"),
+                    NLM_F_MULTIPART | NLM_F_DUMP_INTR,
+                    1,
+                )],
+            ),
+        ];
+
+        for (label, mut link_frames) in bad_link_frames {
+            let sock = FakeNetlinkSocket::scripted(
+                move |seq| {
+                    for f in &mut link_frames {
+                        let mut nb = NetlinkBuffer::new(f.as_mut_slice());
+                        nb.set_sequence_number(seq);
+                    }
+                    link_frames.push(encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq));
+                    vec![FakeRecv::Datagram(concat_aligned(&link_frames))]
+                },
+                |seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        done_nlmsg(0, NLM_F_MULTIPART),
+                        seq,
+                    ))]
+                },
+                |seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        done_nlmsg(0, NLM_F_MULTIPART),
+                        seq,
+                    ))]
+                },
+            );
+            assert!(dump_on_socket(sock).await.is_err(), "{label} must fail closed");
+        }
+
+        // Malformed `IFA_LABEL` (interior NUL) and malformed `IFA_LOCAL` alongside non-UTF-8 label
+        // must fail closed on IPv4 address dumps.
+        let bad_addr_nlas: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "interior NUL in IFA_LABEL",
+                [
+                    encode_nla(IFA_LOCAL, &non_utf8_ip4.octets()),
+                    encode_nla(IFA_LABEL, b"eth\0bad\0"),
+                ]
+                .concat(),
+            ),
+            (
+                "malformed 3-byte IFA_LOCAL with non-UTF-8 IFA_LABEL",
+                [
+                    encode_nla(IFA_LOCAL, &[10, 99, 0]),
+                    encode_nla(IFA_LABEL, b"eth\xff0\0"),
+                ]
+                .concat(),
+            ),
+        ];
+        for (label, bad_nlas) in bad_addr_nlas {
+            let sock = FakeNetlinkSocket::scripted(
+                |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        raw_addr_frame(AddressFamily::Inet, 2, 24, &bad_nlas, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                },
+                |seq| {
+                    vec![FakeRecv::Datagram(encode_nlmsg(
+                        done_nlmsg(0, NLM_F_MULTIPART),
+                        seq,
+                    ))]
+                },
+            );
+            assert!(dump_on_socket(sock).await.is_err(), "{label} must fail closed");
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_and_phonet_fallback_succeeds_and_rejects_malformed_or_mixed_records() {
+        use rtnetlink::packet_core::{NLA_F_NESTED, NLM_F_MULTIPART};
+
+        let lan4: IpAddr = "192.168.1.1".parse().unwrap();
+        let extra4: IpAddr = "10.9.9.9".parse().unwrap();
+        let lan6: IpAddr = "fd00::1".parse().unwrap();
+
+        let clean_links = |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(link_nlmsg(2, "br0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(link_nlmsg(8, "phonet0", NLM_F_MULTIPART), seq),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+        let v4_addrs = move |seq: u32| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        };
+
+        // 1. Positive: IPv4-only fallback containing complete IPv4 inventory + valid 1-byte
+        // `IFA_LOCAL` `AF_PHONET` record (and alongside valid `AF_MCTP`) succeeds cleanly.
+        let sock_ok = FakeNetlinkSocket::scripted(clean_links, v4_addrs, move |seq| {
+            vec![FakeRecv::Datagram(concat_aligned(&[
+                encode_nlmsg(
+                    addr_nlmsg(
+                        2,
+                        24,
+                        vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                        NLM_F_MULTIPART,
+                    ),
+                    seq,
+                ),
+                phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                mctp_addr_frame(8, 0x08, NLM_F_MULTIPART, seq),
+                encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+            ]))]
+        });
+        let dump_ok = dump_on_socket(sock_ok)
+            .await
+            .expect("verified IPv4-only fallback with valid AF_PHONET record must succeed");
+        let ifs = Interfaces::with_manual_clock();
+        ifs.apply_refresh(dump_ok);
+        assert!(ifs.available());
+        assert_eq!(ifs.name_of(2).as_deref(), Some("br0"));
+        assert!(ifs.is_local(lan4));
+        assert!(ifs.is_local_broadcast(Ipv4Addr::new(192, 168, 1, 255)));
+
+        // 2. Negative: malformed Phonet records, Phonet without complete matching IPv4 fallback,
+        // Phonet mixed with AF_INET6, Phonet on AF_INET, and interrupted Phonet fallback must all
+        // fail closed.
+        type RecvBuilder = Box<dyn Fn(u32) -> Vec<FakeRecv> + Send>;
+        let bad_v6_cases: Vec<(&str, RecvBuilder)> = vec![
+            (
+                "AF_PHONET missing IFA_LOCAL",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(AddressFamily::Phonet, 8, 0, &[], NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET 4-byte IFA_LOCAL",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(
+                            AddressFamily::Phonet,
+                            8,
+                            0,
+                            &encode_nla(IFA_LOCAL, &[192, 168, 1, 1]),
+                            NLM_F_MULTIPART,
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET conflicting duplicate IFA_LOCAL",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(
+                            AddressFamily::Phonet,
+                            8,
+                            0,
+                            &[encode_nla(IFA_LOCAL, &[0x10]), encode_nla(IFA_LOCAL, &[0x20])].concat(),
+                            NLM_F_MULTIPART,
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET unexpected IFA_ADDRESS",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(
+                            AddressFamily::Phonet,
+                            8,
+                            0,
+                            &[encode_nla(IFA_LOCAL, &[0x10]), encode_nla(IFA_ADDRESS, &[0x10])].concat(),
+                            NLM_F_MULTIPART,
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET non-zero prefix length",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(
+                            AddressFamily::Phonet,
+                            8,
+                            8,
+                            &encode_nla(IFA_LOCAL, &[0x10]),
+                            NLM_F_MULTIPART,
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET interface index 0",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        phonet_addr_frame(0, 0x10, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET NLA_F_NESTED on IFA_LOCAL",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        raw_addr_frame(
+                            AddressFamily::Phonet,
+                            8,
+                            0,
+                            &encode_nla(IFA_LOCAL | NLA_F_NESTED, &[0x10]),
+                            NLM_F_MULTIPART,
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET without IPv4 fallback inventory",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET with mismatched IPv4 fallback record",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(extra4), AddressAttribute::Local(extra4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET mixed with AF_INET6 (Phonet then IPv6)",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET mixed with AF_INET6 (IPv6 then Phonet)",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(2, 64, vec![AddressAttribute::Address(lan6)], NLM_F_MULTIPART),
+                            seq,
+                        ),
+                        phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+            (
+                "AF_PHONET with NLM_F_DUMP_INTR",
+                Box::new(move |seq| {
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(
+                            addr_nlmsg(
+                                2,
+                                24,
+                                vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                                NLM_F_MULTIPART,
+                            ),
+                            seq,
+                        ),
+                        phonet_addr_frame(8, 0x10, NLM_F_MULTIPART | NLM_F_DUMP_INTR, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
+        ];
+
+        for (label, v6_responder) in bad_v6_cases {
+            let sock = FakeNetlinkSocket::scripted(clean_links, v4_addrs, v6_responder);
+            assert!(dump_on_socket(sock).await.is_err(), "{label} must fail closed");
+        }
+
+        // AF_PHONET during `RTM_GETADDR(AF_INET)` must always fail closed.
+        let sock_v4_phonet = FakeNetlinkSocket::scripted(
+            clean_links,
+            move |seq| {
+                vec![FakeRecv::Datagram(concat_aligned(&[
+                    encode_nlmsg(
+                        addr_nlmsg(
+                            2,
+                            24,
+                            vec![AddressAttribute::Address(lan4), AddressAttribute::Local(lan4)],
+                            NLM_F_MULTIPART,
+                        ),
+                        seq,
+                    ),
+                    phonet_addr_frame(8, 0x10, NLM_F_MULTIPART, seq),
+                    encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                ]))]
+            },
+            |seq| {
+                vec![FakeRecv::Datagram(encode_nlmsg(
+                    done_nlmsg(0, NLM_F_MULTIPART),
+                    seq,
+                ))]
+            },
+        );
+        assert!(
+            dump_on_socket(sock_v4_phonet).await.is_err(),
+            "AF_PHONET record during AF_INET dump must fail closed"
+        );
     }
 }
