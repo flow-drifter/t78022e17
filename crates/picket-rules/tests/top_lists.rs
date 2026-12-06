@@ -3184,6 +3184,51 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn dangling_current_only_recovers_its_exact_target() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let rig = ShellRig::new("exact-target");
+        let (ids, manifests) = rig.build_snapshot_fixtures(&["v1"]);
+        let id = &ids[0];
+        for (label, shell) in [("dash", "/bin/sh"), ("bash", "bash")] {
+            let cache = rig.tmp.path().join(label);
+            let current = cache.join("current");
+            let manifest = current.join(MANIFEST_NAME);
+            let snapshot = cache.join("snapshots").join(id);
+            let backup = cache.join("snapshots").join(format!(".hold.{id}.offline"));
+            assert!(rig.repro(&cache, &manifests[0]).status.success());
+            fs::rename(&snapshot, &backup).unwrap();
+            fs::remove_file(&current).unwrap();
+            let recover = || {
+                rig.run_with_shell(
+                    shell,
+                    &cache,
+                    Some(&rig.bin),
+                    &[],
+                    &["reproduce", manifest.to_str().unwrap()],
+                )
+            };
+            for suffix in ["\n", "\n\n"] {
+                let target = PathBuf::from(format!("snapshots/{id}{suffix}"));
+                symlink(&target, &current).unwrap();
+                assert!(
+                    !recover().status.success(),
+                    "{label} recovered a different target"
+                );
+                assert_eq!(fs::read_link(&current).unwrap(), target);
+                assert!(backup.join(MANIFEST_NAME).is_file());
+                assert!(!snapshot.exists());
+                fs::remove_file(&current).unwrap();
+            }
+            symlink(format!("snapshots/{id}"), &current).unwrap();
+            assert!(recover().status.success());
+            assert!(manifest.is_file());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn dangling_current_and_rollback_failure_preserve_backups() {
         let rig = ShellRig::new("backup-safety");
         let (ids, manifests) = rig.build_snapshot_fixtures(&["v1"]);

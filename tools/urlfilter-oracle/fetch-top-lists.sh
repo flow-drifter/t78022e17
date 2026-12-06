@@ -534,6 +534,12 @@ basename_to() { # path -> sets path_base
 	path_base="${bt_raw%"${nl}x"}"
 }
 
+readlink_to() { # symlink -> sets link_target
+	link_target=""
+	rlt_raw=$(readlink -- "$1" 2>/dev/null && printf 'x') || return 1
+	link_target="${rlt_raw%"${nl}x"}"
+}
+
 absolutize_path_to() { # path -> sets abs_path
 	apt_path="$1"
 	case "$apt_path" in
@@ -780,8 +786,8 @@ recover_dangling_current_locked() { # [out-manifest] [required-id] [display-snap
 	recovered_snapshot_id=""
 	check_root_snapshots_coherent "$rdcl_display" || return 1
 	[ -L "./$CURRENT_LINK" ] && [ ! -e "./$CURRENT_LINK" ] || return 0
-	rdcl_cur_target=$(readlink -- "./$CURRENT_LINK" 2>/dev/null || true)
-	case "$rdcl_cur_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${rdcl_cur_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
+	readlink_to "./$CURRENT_LINK" || return 1
+	case "$link_target" in "$SNAPSHOTS_DIR"/*) rdcl_target_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) return 0 ;; esac
 	is_hex_len "$rdcl_target_id" 16 || return 0
 	[ -z "$rdcl_required_id" ] || [ "$rdcl_target_id" = "$rdcl_required_id" ] || return 0
 	rdcl_dest="./$SNAPSHOTS_DIR/$rdcl_target_id"
@@ -858,8 +864,8 @@ targets_dangling_current_manifest() { # manifest-arg cache-root
 	basename_to "$tdcm_arg" || return 1
 	[ "$path_base" = "$MANIFEST_NAME" ] || return 1
 	[ -L "$tdcm_root/$CURRENT_LINK" ] && [ ! -e "$tdcm_root/$CURRENT_LINK" ] || return 1
-	tdcm_link=$(readlink -- "$tdcm_root/$CURRENT_LINK" 2>/dev/null || true)
-	case "$tdcm_link" in "$SNAPSHOTS_DIR"/*) tdcm_id="${tdcm_link#"$SNAPSHOTS_DIR"/}" ;; *) return 1 ;; esac
+	readlink_to "$tdcm_root/$CURRENT_LINK" || return 1
+	case "$link_target" in "$SNAPSHOTS_DIR"/*) tdcm_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) return 1 ;; esac
 	is_hex_len "$tdcm_id" 16 || return 1
 	dirname_to "$tdcm_arg" || return 1
 	strip_path_suffixes_to "$path_dir"
@@ -933,8 +939,8 @@ capture_recovery_backup_manifest_anchored() { # missing-kind arg-base out-copy d
 		case "$crma_kind" in
 		"$CURRENT_LINK")
 			if parent_snapshots_matches_fd 8 && [ -L "../$CURRENT_LINK" ] && [ ! -e "../$CURRENT_LINK" ]; then
-				crma_link=$(readlink -- "../$CURRENT_LINK" 2>/dev/null || true)
-				case "$crma_link" in "$SNAPSHOTS_DIR"/*) crma_target_id="${crma_link#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
+				readlink_to "../$CURRENT_LINK" || return 1
+				case "$link_target" in "$SNAPSHOTS_DIR"/*) crma_target_id="${link_target#"$SNAPSHOTS_DIR"/}" ;; *) ;; esac
 			fi
 			;;
 		id:*)
@@ -1356,7 +1362,11 @@ publish() { # staging-dir [expected-id] [required-id]
 		clear_staging_vars
 		echo "same bytes as snapshot $pub_id"
 	elif [ -e "$pub_dest" ] || [ -L "$pub_dest" ]; then
-		pub_cur_target=""; [ -L "./$CURRENT_LINK" ] && pub_cur_target=$(readlink -- "./$CURRENT_LINK" 2>/dev/null || true)
+		pub_cur_target=""
+		if [ -L "./$CURRENT_LINK" ]; then
+			readlink_to "./$CURRENT_LINK" || exit 1
+			pub_cur_target="$link_target"
+		fi
 		pub_cur_id=$(stat -L -c "$STAT_ID_FMT" -- "./$CURRENT_LINK" 2>/dev/null || true)
 		pub_dest_id=$(stat -L -c "$STAT_ID_FMT" -- "$pub_dest" 2>/dev/null || true)
 		if [ "$pub_cur_target" = "$SNAPSHOTS_DIR/$pub_id" ] || { [ -n "$pub_cur_id" ] && [ "$pub_cur_id" = "$pub_dest_id" ]; }; then
