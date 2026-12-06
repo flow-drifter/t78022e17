@@ -416,17 +416,18 @@ impl Hub {
         boot: &str,
     ) -> Result<SessionHandle, Refused> {
         let mut sessions = self.sessions.lock().map_err(|_| Refused::NotRegistered)?;
-        if !self.pins(edge, fingerprint) {
-            return Err(Refused::NotRegistered);
-        }
-        // The stale mark is set under the sessions lock held here, and moves the refresh count on.
-        if self.registry_stale() {
-            let now = self
+        {
+            // One view of the registry: a refresh replaces the map, moves the count on and clears
+            // the stale mark under this lock, a note replaces the map under it, and the stale mark
+            // is set under it (and the sessions lock held here). So the pin, the mark and the
+            // count read below are the same registry's, never an old pin with a newer mark.
+            let g = self
                 .registry_gen
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .refreshes;
-            if confirmed.is_none_or(|g| g.refreshes != now) {
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.pins(edge, fingerprint)
+                || (self.registry_stale() && confirmed.is_none_or(|c| c.refreshes != g.refreshes))
+            {
                 return Err(Refused::NotRegistered);
             }
         }
