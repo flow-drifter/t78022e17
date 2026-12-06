@@ -4,6 +4,7 @@
 import fixtures from "@/test/fixtures/core.json";
 import w5 from "@/test/fixtures/w5.json";
 import { T, entityStore, impact, optionsOf, page, tab, type Rec } from "@/test/helpers";
+import { profileIntentView, profileView } from "@/test/local-core";
 import { mockApi, mutations, type Call, type Route } from "@/test/mock-api";
 
 export { T, impact, optionsOf, page, tab, type Rec };
@@ -35,9 +36,11 @@ export const trialMetric = (profile: string, bundle: string, counts: number[], e
 
 /** A core that keeps a profile list: reads, replaces, creates and deletes. `elsewhere` changes a profile behind the page's back. */
 export function core(initial: Rec[] = [DEFAULT, VALIDATOR, KIDS], extra: Route[] = []) {
-  const profiles = entityStore("profiles", initial);
+  // Profiles store their intent (#71): core's view of it answers `/resolved`, and reads get what
+  // each runs with.
+  const profiles = entityStore("profiles", initial, { view: profileIntentView, intentOf: (e) => profileView(e).stored });
   const api = mockApi([...extra, ...profiles.routes, { method: "GET", path: "/bundles", body: page(BUNDLES) }, { method: "GET", path: "/clients", body: page(CLIENTS) }]);
-  return { ...api, elsewhere: profiles.elsewhere, profile: profiles.get };
+  return { ...api, elsewhere: profiles.elsewhere, elsewhereIntent: profiles.elsewhereIntent, intent: profiles.intent, profile: profiles.get };
 }
 
 export const puts = (calls: Call[]) => mutations(calls).filter((c) => c.method === "PUT" && c.path.startsWith("/profiles/"));

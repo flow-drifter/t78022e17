@@ -19,6 +19,7 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/api/errors";
+import { deepEqual } from "@/lib/merge";
 import { StaleEntity, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef, TrialResults } from "@/api/types";
 import { formatNumber, formatTime } from "@/lib/format";
@@ -71,9 +72,14 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
         async () => {
           try {
             // Sent only while the profile is still the one this page showed: never merged here.
-            // Its intent (#71): the bundles moved, its behaviour as it sets it, nothing it inherits.
-            const view = await getProfileResolved(id);
-            await save.mutateAsync({ id, body: intentOf(next, view.stored), base: profile });
+            // Read in the profile's turn of the write queue, with its intent (#71): the bundles
+            // moved, its behaviour as it sets it now, nothing it inherits.
+            const compose = async () => {
+              const now = await getProfileResolved(id);
+              if (!deepEqual(now.effective, profile)) throw new StaleEntity(now.effective);
+              return intentOf(next, now.stored);
+            };
+            await save.mutateAsync({ id, body: next, compose });
             return false;
           } catch (e) {
             endFollow(key);

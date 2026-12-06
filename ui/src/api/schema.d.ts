@@ -9122,7 +9122,7 @@ export interface components {
                 max_per_minute?: number | null;
                 negative?: boolean | null;
                 sinkhole?: boolean | null;
-            };
+            } | null;
             /** @description The profile for clients no DoH path, DoT name or client entry assigns (edge.md §5). */
             default_profile?: (string | null) | null;
             dnssec?: {

@@ -14,6 +14,9 @@ function storedKeys(schema: JSONSchema | undefined, path: string[] = []): string
   const s = deref(schema, openapiRoot);
   const variants = s.anyOf ?? [];
   const nullable = variants.some((v) => typeof v === "object" && v.type === "null");
+  // A section `null` resets whole (#71: the cross-check), stored per field: its fields are the keys.
+  const section = path.length === 1 && FIELD_KEYS.includes(path[0] ?? "") ? variants.find((v) => typeof v === "object" && v.type === "object") : undefined;
+  if (section && typeof section === "object") return Object.entries(section.properties ?? {}).flatMap(([k, v]) => storedKeys(v, [...path, k]));
   if (nullable) return [path.join(".")];
   return Object.entries(s.properties ?? {}).flatMap(([k, v]) => storedKeys(v, [...path, k]));
 }

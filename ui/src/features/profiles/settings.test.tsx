@@ -371,6 +371,54 @@ describe("a profile changed elsewhere", () => {
   });
 });
 
+describe("a profile's intent changed elsewhere (#71)", () => {
+  it("does not drop a value set elsewhere that equals its default: a rename asks first, and saving mine keeps it", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    // Elsewhere, the query log is set here to what it inherits: nothing a read of the profile shows.
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    expect(await screen.findByText("Not saved: this was changed elsewhere after you opened it.", undefined, T)).toBeInTheDocument();
+    expect(puts(c.calls)).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(document.querySelector("[data-slot=replace-confirm]")).toBeNull();
+    expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Kids two", query_log: "all" });
+  });
+
+  it("does not bring back a value reset elsewhere when saving mine over it", async () => {
+    const user = userEvent.setup();
+    const c = core([DEFAULT, VALIDATOR, { ...KIDS, query_log: "none" }]);
+    renderApp("/profiles/kids?tab=settings");
+    await user.type(await screen.findByLabelText("Name", undefined, T), " two");
+    // Elsewhere, the query log is reset: it inherits again.
+    c.elsewhereIntent("kids", (i) => Object.fromEntries(Object.entries(i).filter(([k]) => k !== "query_log")));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Kids two" });
+    expect(puts(c.calls)[0]!.body).not.toHaveProperty("query_log");
+  });
+
+  it("says before saving where both sides set the same setting differently", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp("/profiles/kids?tab=settings");
+    await screen.findByLabelText("Name", undefined, T);
+    await user.click(within(await optionsOf(user, "Query log")).getByRole("option", { name: "No queries" }));
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "blocked_and_problems" }));
+    await user.click(screen.getByRole("button", { name: "Save profile" }));
+    await user.click(await screen.findByRole("button", { name: "Save mine over it" }, T));
+    const dialog = await screen.findByRole("alertdialog", { name: "Saving yours replaces a change made elsewhere" }, T);
+    expect(dialog).toHaveTextContent("Query log: yours, No queries, replaces Blocked and problem queries, set elsewhere.");
+    await user.click(within(dialog).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ query_log: "none" });
+  });
+});
+
 describe("deleting a profile", () => {
   it("says what still names the profile instead of offering a delete core refuses", async () => {
     core();

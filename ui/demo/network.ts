@@ -3,6 +3,8 @@
 // offline edge), a key waiting for approval, edge conditions and history, and a LAN CA whose
 // zones can be changed. It wraps the rest of the demo's API (`inner`): what it does not answer
 // itself it passes on, and it adds what the edges report to the edge reads.
+import { intents } from "./intents";
+import { edgeIntentView } from "../src/test/local-core";
 import { createHash, X509Certificate } from "node:crypto";
 import type { EdgeDef, ListenerDef } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
@@ -635,7 +637,12 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
     if (method === "PUT" && seg[0] === "edges" && seg.length === 2) {
       const e = s.edges.find((x) => x.def.id === seg[1]);
       if (!e) return refuse(404, "not_found", "no such edge");
-      e.def = { ...e.def, ...(body as EdgeDef), id: e.def.id, status: e.def.status } as typeof e.def;
+      // The body is the edge's intent (#71): it is kept, and the edge runs with what it resolves to,
+      // its settings' objects whole (an edit of one field keeps the others). The log retention is core's.
+      const intent = { ...(body as Record<string, unknown>), id: e.def.id };
+      intents(s, "edges").set(e.def.id ?? seg[1], intent);
+      const runs = edgeIntentView(intent).effective as Record<string, unknown>;
+      e.def = { ...e.def, ...runs, logging: { ...(runs.logging as object), retention_h: e.def.logging?.retention_h }, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();
       return ok({ id: seg[1], entity: e.def, warnings: [] });
     }

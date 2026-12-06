@@ -4,7 +4,8 @@
 //! paths such as `web.port`, or whole objects such as `resolver`). A missing row means the
 //! default, so a setting nobody set follows a release's new default (#71). The UI API reads the
 //! whole nested [`Settings`] and writes a partial nested object; `null` at a setting key resets
-//! it to its default, and `null` at a section (`{"crosscheck": null}`) resets every key in it.
+//! it to its default. `null` at the cross-check's section (`{"crosscheck": null}`, [`NULL_RESETS`])
+//! resets each of its keys; at any other section it is refused.
 //!
 //! Cross-entity rules (`default_profile`, `dnssec.group`, `web.names` under `lanca.zones`,
 //! the cross-check resolver's independence from the upstreams) are checked with the whole model
@@ -81,6 +82,11 @@ pub const KEYS: &[&str] = &[
     "edges.min_firmware",
     "default_profile",
 ];
+
+/// Sections stored per field that `null` resets whole in a patch (`{"crosscheck": null}`): the
+/// cross-check was one key before #71, and a reset of it stays one. `null` at any other section
+/// is refused, as before.
+pub const NULL_RESETS: &[&str] = &["crosscheck"];
 
 /// Keys a plain settings patch may not change: `lanca.zones` stays with the LAN CA's root, so
 /// only a rotation changes it, with the new root (core.md §11, `lanca::rotation`).
@@ -709,8 +715,9 @@ fn collect_changes(v: &Value, prefix: &str, out: &mut Vec<RowChange>) -> Result<
             out.push((key, if val.is_null() { None } else { Some(val.clone()) }));
         } else if KEYS.iter().any(|known| known.starts_with(&section)) && val.is_object() {
             collect_changes(val, &key, out)?;
-        } else if val.is_null() && KEYS.iter().any(|known| known.starts_with(&section)) {
-            // A section reset: every key under it back to its default.
+        } else if val.is_null() && NULL_RESETS.contains(&key.as_str()) {
+            // A section stored per field that a patch may reset whole: every key under it back
+            // to its default (#71).
             out.extend(
                 KEYS.iter()
                     .filter(|known| known.starts_with(&section))
@@ -1169,6 +1176,16 @@ mod tests {
             rows.iter()
                 .all(|(k, v)| k.starts_with("crosscheck.") && v.is_none())
         );
+        // Only the cross-check's: a null section anywhere else is refused, as before #71.
+        for section in ["web", "retention", "dnssec", "alerts"] {
+            assert!(
+                apply_patch(&s4, &serde_json::json!({section: null}), false).is_err(),
+                "{section}"
+            );
+        }
+        // A field reset stays a field reset.
+        let (_, rows) = apply_patch(&s4, &serde_json::json!({"crosscheck": {"group": null}}), false).unwrap();
+        assert_eq!(rows, [("crosscheck.group".to_string(), None)]);
     }
 
     #[test]

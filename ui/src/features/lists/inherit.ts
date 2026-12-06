@@ -318,6 +318,31 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
 }
 
 /**
+ * The slots both sides changed from `base`, each to something else: where "Save mine over it"
+ * (`mergeIntents`) replaces a change made elsewhere, for the page to say before it saves (#71).
+ * `together` counts as one slot, named by each of its fields either side changed.
+ */
+export function overlapsOf(base: unknown, mine: unknown, theirs: unknown, layers: Layers): string[] {
+  const b = flat(base, layers);
+  const m = flat(mine, layers);
+  const t = flat(theirs, layers);
+  const slots = slotsOf([...new Set([...Object.keys(b), ...Object.keys(m), ...Object.keys(t)])]);
+  const together = layers.together ?? [];
+  const joined = together.flatMap((k) => {
+    const paths = slots.get(k) ?? [];
+    slots.delete(k);
+    return paths;
+  });
+  const out: string[] = [];
+  for (const paths of [...slots.values(), joined]) {
+    const [sb, sm, st] = [inSlot(b, paths), inSlot(m, paths), inSlot(t, paths)];
+    if (sameJson(sm, sb) || sameJson(st, sb) || sameJson(sm, st)) continue;
+    out.push(...paths.filter((p) => !sameJson(inSlot(m, [p]), inSlot(b, [p])) || !sameJson(inSlot(t, [p]), inSlot(b, [p]))));
+  }
+  return [...new Set(out)].sort(byPath);
+}
+
+/**
  * The values a form shows on top of what is inherited now: `inherited` (over `display`, what a
  * control shows where nothing is inherited, such as a module's own defaults), the managed fields
  * as the form has them, and each path set here with the form's value.

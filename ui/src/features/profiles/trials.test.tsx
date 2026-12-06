@@ -237,6 +237,20 @@ describe("deciding a trial", () => {
     expect(screen.queryByRole("button", { name: "Enforce…" })).toBeNull();
   });
 
+  it("enforces on the profile's intent as core has it then, keeping what was set elsewhere (#71)", async () => {
+    const user = userEvent.setup();
+    const c = core();
+    renderApp(TRIAL);
+    await user.click(await screen.findByRole("button", { name: "Enforce…" }, T));
+    const dialog = await screen.findByRole("alertdialog", undefined, T);
+    // Set elsewhere to what it inherits: nothing the page shows changes.
+    c.elsewhereIntent("kids", (i) => ({ ...i, query_log: "all" }));
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ block: ["block-common", "block-new"], trial_bundles: [], query_log: "all" });
+    expect(puts(c.calls)[0]!.body).not.toHaveProperty("before_answer_budget_ms");
+  });
+
   it("saves nothing over a profile changed elsewhere: it reads it again and asks again", async () => {
     const user = userEvent.setup();
     const c = core();

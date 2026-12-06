@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mutations, reply } from "@/test/mock-api";
+import { profileIntentView } from "@/test/local-core";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
 import { DEFAULT, KIDS, T, VALIDATOR, core, impact, puts, tab } from "./testing";
@@ -76,6 +77,23 @@ describe("creating a profile", () => {
     expect(within(blocks).getByRole("link", { name: "block-common" })).toBeInTheDocument();
     // A copied trial has not started: it starts when the copy is saved.
     expect(screen.getByRole("group", { name: "Bundles on trial" })).toHaveTextContent("Starts when the profile is saved");
+  });
+
+  it("waits for the source overrides before offering to create a copy", async () => {
+    const user = userEvent.setup();
+    const source = { ...KIDS, query_log: "none" };
+    let available = false;
+    const { calls } = core([source], [{
+      method: "GET", path: "/profiles/kids/resolved", refuses: true,
+      body: () => available ? profileIntentView(source) : reply(503, { error: { code: "unavailable", message: "Source settings unavailable" } }),
+    }]);
+    renderApp("/new/profile?from=kids");
+    const retry = await screen.findByRole("button", { name: "Retry" }, T);
+    expect(screen.queryByRole("button", { name: "Create profile" })).toBeNull();
+    available = true;
+    await user.click(retry);
+    await user.click(await screen.findByRole("button", { name: "Create profile" }, T));
+    await waitFor(() => expect(mutations(calls).find((c) => c.path === "/profiles")?.body).toHaveProperty("query_log", "none"), T);
   });
 
   it("puts core's problem on its field, in the summary, and marks the field", async () => {

@@ -204,6 +204,17 @@ fn leaves(v: &Value, prefix: &str, declared: &[&str], out: &mut Vec<String>) {
     }
 }
 
+/// `v` without the empty objects it holds at any depth: an empty object sets nothing (#71), so an
+/// intent that carries one (`"firewall": {}`) inherits the whole object, as one that leaves it out.
+pub fn prune_empty(v: &mut Value) {
+    if let Value::Object(o) = v {
+        for x in o.values_mut() {
+            prune_empty(x);
+        }
+        o.retain(|_, x| !x.as_object().is_some_and(Map::is_empty));
+    }
+}
+
 /// A stored intent's first path outside `known`, at any depth down to a declared leaf (`leaves`:
 /// its path and the keys it may hold), by dotted path: a field no release reads is refused
 /// rather than stored.

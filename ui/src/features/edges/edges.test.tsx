@@ -10,6 +10,7 @@ import type { ChartLine, EdgeStatusView, EdgeView, ListenerDef } from "@/api/typ
 import { mutations, reply, type Call, type Route } from "@/test/mock-api";
 import { renderApp } from "@/test/render";
 import { clearFollows } from "@/features/rollout/follow";
+import { edgeView } from "@/test/local-core";
 import { CONFIG, EDGE, EDGE_B, EDGE_ID, LISTENER, STATUS, edgeStatus, networkCore, page, releaseState } from "@/features/network/testing";
 import { inventoryWords } from "@/features/network/interface-inventory";
 import { cpuPercent, firewallFill, spoolAge } from "./charts";
@@ -1114,6 +1115,21 @@ describe("an edge's settings", () => {
     expect(screen.queryByRole("region", { name: "These settings' way to the edge" })).toBeNull();
   });
 
+  it("take the platform's budget from core's view, not from this page's own numbers (#71)", async () => {
+    const user = userEvent.setup();
+    // Core says this edge's platform gives 24 MiB.
+    const view = edgeView(EDGE);
+    const served = { ...view, inherited: { ...(view.inherited as object), overlay_budget_mib: 24 } };
+    networkCore({ statuses: { [EDGE_ID]: edgeStatus() } }, [{ method: "GET", path: `/edges/${EDGE_ID}/resolved`, body: served }]);
+    renderApp(`/edges/${EDGE_ID}?tab=settings`);
+    const form = await screen.findByRole("form", { name: "Edge settings" }, T);
+    await user.click(within(form).getByRole("button", { name: /^Memory/ }));
+    const budget = within(form).getByLabelText(/^Memory for recent changes/);
+    expect(budget).toHaveAttribute("placeholder", "24");
+    await user.type(budget, "8");
+    expect(budget.closest("[data-slot=field]")).toHaveTextContent("24 MiB");
+  });
+
   it("are not written over a change made elsewhere: a save asks first, whether or not the page has read the change", async () => {
     const user = userEvent.setup();
     const { calls, state } = networkCore({ statuses: { [EDGE_ID]: edgeStatus() } });
@@ -1131,7 +1147,8 @@ describe("an edge's settings", () => {
     // the draft started from, so it asks again rather than passing against the latest read.
     await waitFor(() => expect(queryClient.getQueryData<EdgeView[]>(qk.edges)?.[0]?.auto_update).toBe(false), T);
     await user.click(within(form).getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === `/edges/${EDGE_ID}`).length).toBeGreaterThanOrEqual(2), T);
+    // The save reads core's view of the edge again in its turn (#71).
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === `/edges/${EDGE_ID}/resolved`).length).toBeGreaterThanOrEqual(3), T);
     expect(mutations(calls)).toHaveLength(0);
     expect(within(form).getByText("Not saved: this was changed elsewhere after you opened it.")).toBeInTheDocument();
     await user.click(within(form).getByRole("button", { name: "Save mine over it" }));

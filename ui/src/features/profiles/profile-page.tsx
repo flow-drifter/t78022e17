@@ -12,7 +12,7 @@ import { ConfirmImpact } from "@/components/patterns/impact";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
 import { Explain, PageHeader, Panel } from "@/components/patterns/page";
 import { PairBadge, PairBadges } from "@/components/patterns/pair-badge";
-import { LoadingState, QueryView } from "@/components/patterns/states";
+import { QueryView } from "@/components/patterns/states";
 import { StatusBadge } from "@/components/patterns/status";
 import { ObjectTabs, tabPanelProps, useTab } from "@/components/patterns/tabs";
 import { SafeText } from "@/components/patterns/text";
@@ -245,8 +245,6 @@ export function NewProfilePage() {
   const source = useEntity("profiles", search.from);
   // The copy sets here what the original sets, and inherits what it inherits (#71).
   const sourceView = useProfileResolved(search.from);
-  // The form starts from the copied profile once it is read; one that cannot be read starts empty.
-  const waiting = !!search.from && ((source.data === undefined && !source.error) || (sourceView.data === undefined && !sourceView.error));
   const initial = React.useMemo(() => (source.data ? copyOf(source.data) : undefined), [source.data]);
   const initialOverrides = React.useMemo(() => (source.data && sourceView.data ? overridesOf(sourceView.data.stored) : undefined), [source.data, sourceView.data]);
   return (
@@ -256,13 +254,22 @@ export function NewProfilePage() {
         crumbs={[{ label: "Profiles", to: "/profiles" }, { label: "New profile" }]}
         description="A profile is the protection a set of devices gets. It reaches no device until a client entry assigns it, it is made the default, or a device uses its DoH URL or DoT name."
       />
-      {source.data && (
-        <Explain>
-          Started as a copy of <SafeText>{source.data.name || source.data.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
-        </Explain>
-      )}
-      {search.from && source.error && !source.data ? <Explain>The profile to copy could not be read, so the form starts empty.</Explain> : null}
-      {waiting ? <LoadingState rows={6} /> : <NewProfileForm key={source.data?.id ?? ""} initial={initial} initialOverrides={initialOverrides} />}
+      {search.from ? (
+        <QueryView query={source} what="The profile to copy" rows={6}>
+          {(profile) => (
+            <QueryView query={sourceView} what="The source profile’s settings" rows={6}>
+              {() => (
+                <>
+                  <Explain>
+                    Started as a copy of <SafeText>{profile.name || profile.id}</SafeText>: everything but its name and id. The two profiles are separate from here on.
+                  </Explain>
+                  <NewProfileForm key={profile.id} initial={initial} initialOverrides={initialOverrides} />
+                </>
+              )}
+            </QueryView>
+          )}
+        </QueryView>
+      ) : <NewProfileForm />}
     </div>
   );
 }

@@ -145,6 +145,21 @@ describe("the settings draft", () => {
     expect(puts(calls)[0]!.body).toEqual({ web: { port: null } });
   });
 
+  it("marks a setting core stores Set here even at its default, and its Reset sends null (#71)", async () => {
+    const user = userEvent.setup();
+    // The cross-check is stored per field: here `enabled`, explicitly false, which is its default.
+    const stored = { ...VIEW, stored: ["crosscheck.enabled"] };
+    const { calls } = mockApi([{ method: "GET", path: "/settings", body: stored }, { method: "PUT", path: "/settings", body: VIEW }, ...NET]);
+    renderApp("/settings?tab=dnssec");
+    const field = (await screen.findByLabelText("Cross-check", undefined, T)).closest("[data-slot=field]") as HTMLElement;
+    expect(within(field).getByText("Set here")).toBeInTheDocument();
+    await user.click(within(field).getByRole("button", { name: /^Reset/ }));
+    expect(within(field).getByText("Default")).toBeInTheDocument();
+    await save(user);
+    await waitFor(() => expect(puts(calls)).toHaveLength(1), T);
+    expect(puts(calls)[0]!.body).toEqual({ crosscheck: null });
+  });
+
   it("sends the version the draft was edited from; when the settings moved, reads them again, keeps the draft and says what changed", async () => {
     const user = userEvent.setup();
     const core = settingsCore();

@@ -14,6 +14,7 @@ import { LISTED, hex, iso, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { deviceAnswers, type EntryFor } from "../src/test/device-answers";
 import { resolveLayers } from "../src/test/layers";
+import { intents } from "./intents";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
 /** The demo's client matcher: a MAC, else an IPv4 address in an entry's range (the app's own matcher has IPv6 too). */
@@ -367,11 +368,13 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);
-      return p ? ok(profileView(p as Record<string, unknown>)) : notFound("profile");
+      const intent = intents(s, "profiles").get(seg[1]);
+      return p ? ok(intent ? profileIntentView(intent) : profileView(p as Record<string, unknown>)) : notFound("profile");
     }
     if (seg[0] === "edges" && seg[2] === "resolved") {
       const e = s.edges.find((x) => x.def.id === seg[1]);
-      return e ? ok(edgeResolvedView(edgeView(e) as Record<string, unknown>)) : notFound("edge");
+      const intent = intents(s, "edges").get(seg[1]);
+      return e ? ok(intent ? edgeIntentView({ ...intent, logging: { ...(intent.logging as object), retention_h: e.def.logging?.retention_h } }) : edgeResolvedView(edgeView(e) as Record<string, unknown>)) : notFound("edge");
     }
     if (path === "/profiles") return ok(page(s.profiles));
     if (seg[0] === "profiles" && seg.length === 2) {

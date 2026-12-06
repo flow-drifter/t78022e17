@@ -409,10 +409,16 @@ override nobody made, and an admin who explicitly set the default value was show
   `browser_list`. Objects merge key by key (`firewall.grace_s` set, `firewall.add_entries`
   inherited).
 - **Leaves:** `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl` (`min`
-  and `max` are one range): each is set or inherited whole.
+  and `max` are one range): each is set or inherited whole. One sent with some of its fields is
+  stored whole, the others as the definition reads them (a blocked reply's lifetime of 10 s), so
+  `GET profiles/{id}` and the resolved view agree, and a later default never mixes into it.
+- **Empty objects** set nothing: `"firewall": {}` is stored as left out and keeps inheriting,
+  through any later save. The same holds for edges.
 - **Storage:** `profiles.intent_json` holds the overrides; `body_json` holds the effective
-  definition, which readers such as the lookup receipts' SQL use. Both are written with every save
-  and brought in line at every start (`config::store::refresh_effective`).
+  definition, which readers such as the lookup receipts' SQL use. Both are written with every save;
+  at a start, a row is rewritten only where what it holds differs from what its intent resolves to
+  (`config::store::refresh_effective`), so a start with nothing new writes nothing. A row with no
+  recorded intent adopts every inheritable field as its stored body holds it.
 - **Validation:** unknown fields are refused at every depth, a leaf's included. A release default
   that would make a profile invalid beside a field it sets (`firewall.confirm_before_answer` with
   answers no longer opening the firewall, say) leaves the profile on its last definition, with a
@@ -429,13 +435,17 @@ override nobody made, and an admin who explicitly set the default value was show
 - **Managed:** `id`, `name`, `key`, `created_at` and `platform` itself; what names this host's own
   interfaces and networks (`firewall.interfaces`, `firewall.always_reachable`,
   `firewall.exempt_sources`, and `unifi`, whose port-53 redirect names interfaces); and
-  `logging.retention_h`, which always follows core's `retention.query_logs`.
+  `logging.retention_h`, which always follows core's `retention.query_logs`: a read of the edge and
+  its resolved view show what the renderer sends (48 h for a 48-hour retention), whatever a body
+  says.
 - **Inherited:** `auto_update`, `bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`,
   `cache`, `limits`, `logging`'s spool and batch settings (`query_waterfall` included) and
   `firewall.ack_wait_ms`, key by key.
 - **Storage:** `edges.intent_json`; `settings_json` holds the effective settings. As for
-  profiles, both are written with every save and at every start, and a definition a new default
-  would make invalid keeps its last settings.
+  profiles, both are written with every save and only where they differ at a start, and a
+  definition a new default would make invalid keeps its last settings. A row with no recorded
+  intent adopts its settings as `settings_json` holds them, so an explicit `query_waterfall: false`
+  stays set there.
 - **Runtime:** core already resolves edge configs centrally for publication. An inherited change
   at the start of a new release renders a new config for every edge that inherits it, and each
   activates it as for an edit. Memory budget defaults need the care decision record 0230 asks for:
@@ -455,7 +465,16 @@ the preset.
 "Default", "From preset …" or "Set here" by core's provenance, with the inherited value beside an
 override and Reset. They send the identity, the relationships and the paths set here only, so
 saving an unrelated edit never turns an inherited value into an override, and an override equal to
-the default stays one. This replaces `provenanceOf`'s and `edgeProvenance`'s comparisons.
+the default stays one. This replaces `provenanceOf`'s and `edgeProvenance`'s comparisons. A save
+reads the entity's resolved view again in its own turn of the page's write queue and compares its
+stored intent and effective definition with the ones the draft started from: a change made
+elsewhere, one that only sets a value equal to its default included, is asked about rather than
+written over. "Save mine over it" merges path by path from the intents: what the draft didn't
+touch is taken as it is now (a reset made elsewhere stays reset), what it changed is its own, and
+where both changed the same path differently the page names it before saving. Enforcing or
+stopping a trial reads the profile's intent in the same turn and changes only its bundle lists.
+The edge form takes its platform's budget from core's view (`inherited`), and asks core for a
+draft's when its platform changes.
 
 **Settings: keep, with one fix.** Settings already behave as live defaults: they store sparse
 rows, a missing row is the default, and `SettingsView.stored` gives the UI real provenance. They
@@ -464,7 +483,11 @@ changing one field (`max_per_minute`, say) stored the rest too, and later defaul
 longer reached them. It is now stored per field, as `dnssec.*` is: `crosscheck.enabled`,
 `crosscheck.group`, `crosscheck.negative`, `crosscheck.sinkhole`, `crosscheck.dedupe_window` and
 `crosscheck.max_per_minute`. A patch may still send `{"crosscheck": {…}}`: each key it holds is
-one row. `{"crosscheck": null}` resets the section, every key in it (any section resets this way).
+one row, and `{"crosscheck": {"group": null}}` resets one field. `{"crosscheck": null}` resets every
+field, as resetting the one key did before; `null` at any other section is still refused, and the
+OpenAPI document says so (`SettingsPatch.crosscheck` alone admits `null`). The Settings page marks
+the cross-check "Set here" while any of its fields is stored, a default-valued one included, and its
+Reset sends `null`.
 
 **Rejected for now: a per-profile `lists.profile_recheck_interval`.** The installation-wide value
 must stay the bound ("Browser-list rebuild pacing" below), so an override could only slow a

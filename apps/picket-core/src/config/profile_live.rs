@@ -9,7 +9,10 @@
 //!   `response_checks`, `firewall`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
 //!   `private_reverse`, `traffic_alerts`, `browser_list`.
 //! - **Leaves**: `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl`
-//!   (`min` and `max` are one range), each set or inherited whole.
+//!   (`min` and `max` are one range), each set or inherited whole. One set with some of its
+//!   fields is stored whole, the others as `ProfileDef` reads them, so a read of the profile and
+//!   its resolved view agree and a later default never mixes into it.
+//! - **Empty objects** set nothing: `"firewall": {}` is stored as left out, and inherits.
 //! - **Overrides**: what the profile stores. A release that changes a default changes every
 //!   profile that doesn't set the field; `query_log` among them, so release notes call such a
 //!   change out.
@@ -81,7 +84,8 @@ fn with_managed(v: &Value, managed: &Map<String, Value>) -> Value {
     v
 }
 
-/// Resolves a profile from its managed fields and stored overrides.
+/// Resolves a profile from its managed fields and stored overrides. The definition's `stored` is
+/// the intent as it is kept: without empty objects, each leaf it sets whole.
 pub fn resolve(managed: &Map<String, Value>, stored: &Value) -> Result<(ProfileDef, Resolved), String> {
     if !stored.is_object() {
         return Err("profile: what it sets must be a JSON object".into());
@@ -90,10 +94,20 @@ pub fn resolve(managed: &Map<String, Value>, stored: &Value) -> Result<(ProfileD
     if let Some(k) = layers::unknown_path(stored, &defaults, LEAVES, "") {
         return Err(format!("profile: unknown field {k:?}"));
     }
-    let r = layers::resolve_with(&defaults, None, stored, &leaf_paths());
+    let mut stored = stored.clone();
+    layers::prune_empty(&mut stored);
+    let r = layers::resolve_with(&defaults, None, &stored, &leaf_paths());
     let mut def: ProfileDef =
         serde_json::from_value(with_managed(&r.effective, managed)).map_err(|e| format!("profile: {e}"))?;
-    def.stored = Some(stored.clone());
+    // A leaf set here is kept whole, as the definition reads it.
+    let read = serde_json::to_value(&def).map_err(|e| format!("profile: {e}"))?;
+    for (leaf, _) in LEAVES {
+        if layers::at(&stored, leaf).is_some() {
+            layers::put(&mut stored, leaf, layers::at(&read, leaf).cloned());
+        }
+    }
+    let r = layers::resolve_with(&defaults, None, &stored, &leaf_paths());
+    def.stored = Some(stored);
     Ok((def, r))
 }
 
@@ -119,6 +133,13 @@ pub fn stored_of(p: &ProfileDef) -> Value {
         return s.clone();
     }
     split(&serde_json::to_value(p).unwrap_or_else(|_| json!({}))).1
+}
+
+/// The intent a row with none adopts (decision record 0220, "Adoption of earlier data"): every
+/// inheritable field its stored body holds, as the row holds it, so a value the definition
+/// doesn't write out (a blocked reply's absent address) is taken as the row has it.
+pub fn adopted(body: &Value) -> Value {
+    split(body).1
 }
 
 /// The profile resolved from its intent with this release's defaults.
@@ -177,11 +198,22 @@ pub fn refreshed(p: ProfileDef) -> ProfileDef {
 /// `GET profiles/{id}/resolved` and `POST profile-drafts/resolve`: the intent, what it inherits,
 /// what it runs with, and where each field comes from.
 pub fn view(managed: &Map<String, Value>, stored: &Value) -> View {
-    let r = layers::resolve_with(&defaults(), None, stored, &leaf_paths());
+    // What a read of the profile returns, where the intent resolves: the two never disagree.
+    let (r, stored, effective) = match resolve(managed, stored) {
+        Ok((def, r)) => {
+            let stored = def.stored.clone().unwrap_or_else(|| stored.clone());
+            (r, stored, serde_json::to_value(&def).unwrap_or_default())
+        }
+        Err(_) => {
+            let r = layers::resolve_with(&defaults(), None, stored, &leaf_paths());
+            let effective = with_managed(&r.effective, managed);
+            (r, stored.clone(), effective)
+        }
+    };
     View {
-        stored: with_managed(stored, managed),
+        stored: with_managed(&stored, managed),
         inherited: r.inherited,
-        effective: with_managed(&r.effective, managed),
+        effective,
         provenance: r.provenance,
         chain: vec![
             Layer {

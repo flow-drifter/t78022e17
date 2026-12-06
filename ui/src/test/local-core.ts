@@ -24,11 +24,13 @@ function without(v: unknown, keys: string[]): Rec {
 }
 
 /** Only the keys `known` has, at any depth. */
-function known(v: Rec, shape: Rec): Rec {
+function known(v: Rec, shape: Rec, leaves: readonly string[] = [], prefix = ""): Rec {
   const out: Rec = {};
   for (const [k, x] of Object.entries(v)) {
     if (!Object.hasOwn(shape, k)) continue;
-    out[k] = isPlain(x) && isPlain(shape[k]) ? known(x, shape[k]) : x;
+    const path = prefix ? `${prefix}.${k}` : k;
+    // A declared leaf is kept whole: a blocked reply's addresses are its own.
+    out[k] = isPlain(x) && isPlain(shape[k]) && !leaves.includes(path) ? known(x, shape[k], leaves, path) : x;
   }
   return out;
 }
@@ -57,9 +59,10 @@ export function profileIntentView(stored: Rec) {
 /** Core's view of a profile a test serves whole: its intent is what differs from the defaults. */
 export function profileView(entity: Rec) {
   const own = Object.fromEntries(Object.entries(entity).filter(([k]) => PROFILE_MANAGED.includes(k)));
-  const rest = known(without(entity, PROFILE_MANAGED), profileDefaults());
+  const rest = known(without(entity, PROFILE_MANAGED), profileDefaults(), PROFILE_LEAVES);
   const overrides = (difference(profileDefaults(), rest, PROFILE_LEAVES) as Rec | undefined) ?? {};
-  return profileIntentView({ ...own, ...overrides });
+  // What it runs with is what a read of it answers: the two never disagree (#71).
+  return { ...profileIntentView({ ...own, ...overrides }), effective: entity };
 }
 
 /** `EdgeSettings`' defaults (config/model.rs), less the edge's own fields. */
@@ -112,5 +115,8 @@ export function edgeView(entity: Rec) {
   // An older capture's null overlay budget meant the platform's.
   if (served.overlay_budget_mib === null) delete served.overlay_budget_mib;
   const overrides = (difference(inherited, served, []) as Rec | undefined) ?? {};
-  return edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...((overrides.firewall) ?? {}), ...((own.firewall) ?? {}) } } : {}) });
+  const v = edgeIntentView({ ...own, ...overrides, ...(isPlain(own.firewall) || isPlain(overrides.firewall) ? { firewall: { ...((overrides.firewall) ?? {}), ...((own.firewall) ?? {}) } } : {}) });
+  // What it runs with is what a read of it answers, less what the list adds for display.
+  const { status: _status, listeners: _listeners, ...def } = entity;
+  return { ...v, effective: def };
 }

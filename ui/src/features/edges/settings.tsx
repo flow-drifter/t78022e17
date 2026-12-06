@@ -14,7 +14,11 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { client, unwrap } from "@/api/http";
-import { saveEdge, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
+import { saveEdgeComposed, useEdgeInterfaceCheck, useEdgeMutation, useEntities, useSettings } from "@/api/queries";
+import { StaleEntity } from "@/api/errors";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { deepEqual } from "@/lib/merge";
+import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import type { EdgeDef, EdgeStatusView, EdgeView, ListenerDef, NetworkRef, ResolvedView } from "@/api/types";
 import { QueryView } from "@/components/patterns/states";
 import { useQuery } from "@tanstack/react-query";
@@ -95,9 +99,11 @@ export function edgeOverridesOf(stored: unknown): string[] {
 
 /** What the edge inherits at a path (core's `inherited`), the overlay budget from the draft's platform. */
 function inheritedAt(view: Pick<ResolvedView, "inherited"> | undefined, path: InheritedField, platform: Platform): unknown {
-  if (path === "overlay_budget_mib") return overlayDefault(platform);
   let cur: unknown = view?.inherited;
   for (const k of path.split(".")) cur = cur !== null && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
+  // The platform's budget as core states it (its preset layer); this release's numbers only while
+  // core's view is not read.
+  if (path === "overlay_budget_mib") return typeof cur === "number" ? cur : overlayDefault(platform);
   return cur === undefined ? schemaDefault("EdgeDef", path) : cur;
 }
 
@@ -260,6 +266,36 @@ export function edgeProvenance(path: InheritedField, v: Pick<EdgeValues, "$overr
   return { source: "override", inherited: typeof x === "number" ? withUnit(x, NUMBERS[path].unit) : undefined };
 }
 
+/** An edge's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
+const EDGE_LAYERS = {
+  managed: ["id", "name", "key", "platform", "created_at", "unifi"],
+  sent: ["name", "key", "platform", "unifi"],
+  presetGives: () => false,
+} as const;
+
+/** What an edge's draft is edited from (#71): the edge and core's view of it, read together. */
+interface Snapshot {
+  edge: EdgeView;
+  view: ResolvedView;
+}
+
+/** The reader chose not to save over a change made elsewhere: nothing was written. */
+class KeptOpen extends Error {
+  constructor() {
+    super("Nothing was saved. Your changes are still in the form, and what was changed elsewhere is still in place.");
+  }
+}
+
+/** `POST edge-drafts/resolve` for a platform: what an edge on it inherits, while the draft's platform is not the saved one's. */
+function useDraftPlatformView(platform: Platform, enabled: boolean) {
+  return useQuery({
+    queryKey: ["edge-draft", platform],
+    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edge-drafts/resolve", { body: { platform }, signal })),
+    enabled,
+    staleTime: Infinity,
+  });
+}
+
 /** Live defaults for the edge form (#71): what Reset brings back, and marking a change as set here. */
 interface EdgeLive {
   view: ResolvedView | undefined;
@@ -350,23 +386,46 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
   const providers = useEntities("lookup-providers");
   const settings = useSettings();
   const statuses = useEdgeStatuses();
-  const save = useEdgeMutation(({ body, base }: { body: EdgeDef; base?: EdgeView }) => saveEdge(id, body, base));
+  const save = useEdgeMutation(({ compose }: { compose: () => Promise<EdgeDef> }) => saveEdgeComposed(id, compose));
+  const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
+  const snapshot = React.useMemo<Snapshot>(() => ({ edge, view }), [edge, view]);
   const remove = useEdgeMutation(() => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } })), { removes: true });
   const out = useOutcome();
   const [deleting, setDeleting] = React.useState(false);
   const start = React.useMemo(() => valuesOf(edge, edgeOverridesOf(view.stored)), [edge, view]);
-  const raw = useFormState<EdgeValues, EdgeView>({
+  const raw = useFormState<EdgeValues, Snapshot>({
     initial: start,
-    // The edge the draft was started from: a save checks that its settings are still the ones
-    // core has (its status and listeners change by themselves and are not compared), so a change
-    // made elsewhere is asked about instead of written over.
-    source: edge,
+    // What the draft was started from: the edge and core's view of it. A save reads core's view
+    // again in the edge's turn of the write queue and checks its intent and settings are still
+    // those (its status and listeners change by themselves and are not compared), so a change made
+    // elsewhere, one that only sets a value equal to its default included, is asked about instead
+    // of written over.
+    source: snapshot,
     validate: (v) => validateEdge(v, id, listeners.data),
     save: async (v, { overwrite, base }) => {
       const key = edgeFollowKey(id);
+      const from = base;
+      const mine = bodyOf(v);
+      const compose = async (): Promise<EdgeDef> => {
+        const now = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id } } }));
+        const moved = !sameJson(now.stored, from.view.stored) || !deepEqual(now.effective, from.view.effective);
+        if (!moved) return mine;
+        if (!overwrite) throw new StaleEntity(now.effective);
+        // "Save mine over it", path by path: what this draft did not change is taken as core has
+        // it now (a value set or reset elsewhere stays so); where both changed a setting, it is
+        // said first.
+        const ancestor = bodyOf(valuesOf(from.edge, edgeOverridesOf(from.view.stored)));
+        const overlap = overlapsOf(ancestor, mine, now.stored, EDGE_LAYERS);
+        if (overlap.length > 0) {
+          const ok = await new Promise<boolean>((answer) => setAsking({ lines: overlap.map((p) => `${Object.hasOwn(LABELS, p) ? LABELS[p] : p}: yours replaces what was set elsewhere.`), answer }));
+          setAsking(null);
+          if (!ok) throw new KeptOpen();
+        }
+        return mergeIntents(ancestor, mine, now.stored, EDGE_LAYERS);
+      };
       followConfigChange(key, "Edge settings saved", statuses);
       try {
-        const outcome = await save.mutateAsync({ body: bodyOf(v), base: overwrite ? undefined : base });
+        const outcome = await save.mutateAsync({ compose });
         followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
       } catch (e) {
         endFollow(key);
@@ -391,10 +450,15 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
       mark(field, !(field === "overlay_budget_mib" && value === ""));
     },
   };
+  // What the draft's platform gives: core's view of this edge while it keeps its platform, core's
+  // view of a draft on another one once it is changed (its preset layer, the overlay budget).
+  const savedPlatform = view.chain.find((l) => l.layer === "preset")?.id ?? edge.platform;
+  const draftView = useDraftPlatformView(raw.values.platform, raw.values.platform !== savedPlatform);
+  const platformView = raw.values.platform === savedPlatform ? view : (draftView.data ?? undefined);
   const live: EdgeLive = {
-    view,
+    view: platformView,
     reset: (path) => {
-      raw.set(path, inheritedText(view, path, raw.values.platform));
+      raw.set(path, inheritedText(platformView, path, raw.values.platform));
       mark(path, false);
     },
   };
@@ -465,7 +529,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           <SettingField
             label="Software updates"
             help="Whether the edge installs a new Picket release by itself when core offers one. When off, the update waits for the Install button on this page."
-            provenance={edgeProvenance("auto_update", v, view)}
+            provenance={edgeProvenance("auto_update", v, live.view)}
             onReset={() => live.reset("auto_update")}
             {...form.field("auto_update")}
           >
@@ -589,12 +653,12 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           <SettingField
             label={LABELS.overlay_budget_mib ?? "Overlay budget"}
             help="The most memory for what changed in bundles and lookup verdicts since their last full version."
-            provenance={edgeProvenance("overlay_budget_mib", v, view)}
+            provenance={edgeProvenance("overlay_budget_mib", v, live.view)}
             onReset={() => live.reset("overlay_budget_mib")}
             effective={v.overlay_budget_mib.trim() === "" ? `${overlayDefault(v.platform)} MiB, the default on ${label(PLATFORM, v.platform)}.` : undefined}
             {...form.field("overlay_budget_mib")}
           >
-            {(control) => <UnitInput {...control} value={v.overlay_budget_mib} onChange={(x) => form.set("overlay_budget_mib", x)} unit="MiB" placeholder={String(overlayDefault(v.platform))} />}
+            {(control) => <UnitInput {...control} value={v.overlay_budget_mib} onChange={(x) => form.set("overlay_budget_mib", x)} unit="MiB" placeholder={String(inheritedAt(live.view, "overlay_budget_mib", v.platform))} />}
           </SettingField>
           <NumberSetting
             form={form}
@@ -631,7 +695,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
 
         <FormSection title="Query log delivery" advanced description="How the edge sends its query log to core, and how much it keeps while core cannot be reached." notes={logNotes} errors={errorsIn(form, "logging")}>
           <GroupError form={form} name="logging" />
-          <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
+          <SettingField label="Record request waterfalls" help="Keep operation timings with each query its profile logs. This increases log size." provenance={edgeProvenance("logging.query_waterfall", v, live.view)} onReset={() => live.reset("logging.query_waterfall")} {...form.field("logging.query_waterfall")}>
             {(control) => <Checkbox {...control} checked={v["logging.query_waterfall"]} onCheckedChange={(c) => form.set("logging.query_waterfall", c === true)} />}
           </SettingField>
           <SettingField
@@ -652,7 +716,7 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
           <SettingField
             label={LABELS["logging.ssd_spool_max_mib"] ?? "SSD space for waiting log records"}
             help="The same on the edge's SSD, where it has one."
-            provenance={edgeProvenance("logging.ssd_spool_max_mib", v, view)}
+            provenance={edgeProvenance("logging.ssd_spool_max_mib", v, live.view)}
             onReset={() => live.reset("logging.ssd_spool_max_mib")}
             effective={v["logging.ssd_spool_max_mib"].trim() === "" ? "No limit beyond the SSD's free space." : undefined}
             {...form.field("logging.ssd_spool_max_mib")}
@@ -680,6 +744,28 @@ function EdgeSettingsForm({ edge, view, status, statusLoading, active, guard, on
         <ImpactNote lines={edgeImpact(v, edge)} />
       </FormShell>
       <OutcomeNote outcome={out.outcome} onDismiss={out.clear} />
+      <AlertDialog open={asking !== null} onOpenChange={(o) => !o && asking?.answer(false)}>
+        <AlertDialogContent data-slot="replace-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Saving yours replaces a change made elsewhere</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2 text-body text-foreground">
+                <p>Since you opened this edge, settings you changed were also changed elsewhere. Saving yours does this:</p>
+                <ul className="list-disc space-y-0.5 pl-5">
+                  {(asking?.lines ?? []).map((l) => (
+                    <li key={l}>{l}</li>
+                  ))}
+                </ul>
+                <p className="text-small text-muted-foreground">To keep the other change, go back and choose Load the latest, then make your changes again.</p>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel onClick={() => asking?.answer(false)}>Go back</AlertDialogCancel>
+            <AlertDialogAction onClick={() => asking?.answer(true)}>Save mine over it</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <ConfirmImpact
         open={deleting}
         onOpenChange={setDeleting}

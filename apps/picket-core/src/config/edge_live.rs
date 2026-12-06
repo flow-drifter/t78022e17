@@ -18,7 +18,7 @@
 //! new configuration. Memory budgets are where that needs care (decision record 0230): a release
 //! that raises one raises it on every edge that doesn't set it.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::layers::{self, Resolved};
 use super::live::{Layer, View};
@@ -69,12 +69,8 @@ pub fn split(body: &Value) -> (Value, Value) {
             layers::put(&mut stored, p, None);
         }
     }
-    // An object left empty by taking its managed fields out sets nothing.
-    if let Some(o) = stored.as_object_mut() {
-        o.retain(|k, v| {
-            !(v.as_object().is_some_and(Map::is_empty) && ["firewall", "logging"].contains(&k.as_str()))
-        });
-    }
+    // An empty object sets nothing, one left empty by taking its managed fields out included.
+    layers::prune_empty(&mut stored);
     (managed, stored)
 }
 
@@ -109,10 +105,12 @@ pub fn resolve(managed: &Value, stored: &Value) -> Result<(EdgeDef, Resolved), S
     if let Some(k) = layers::unknown_path(stored, &defaults(), &[], "") {
         return Err(format!("edge: unknown setting {k:?}"));
     }
-    let (r, _) = layered(managed, stored);
+    let mut stored = stored.clone();
+    layers::prune_empty(&mut stored);
+    let (r, _) = layered(managed, &stored);
     let mut def: EdgeDef =
         serde_json::from_value(with_managed(&r.effective, managed)).map_err(|e| format!("edge: {e}"))?;
-    def.stored = Some(stored.clone());
+    def.stored = Some(stored);
     Ok((def, r))
 }
 
@@ -182,11 +180,19 @@ pub fn refreshed(e: EdgeDef) -> EdgeDef {
 /// `GET edges/{id}/resolved` and `POST edge-drafts/resolve`: the intent, what it inherits from
 /// the defaults and its platform, what it runs with, and where each setting comes from.
 pub fn view(managed: &Value, stored: &Value) -> View {
+    let mut stored = stored.clone();
+    layers::prune_empty(&mut stored);
+    let stored = &stored;
     let (r, (id, title, _)) = layered(managed, stored);
+    // What a read of the edge returns, where the intent resolves: the two never disagree.
+    let resolved_effective = match resolve(managed, stored) {
+        Ok((def, _)) => serde_json::to_value(&def).ok(),
+        Err(_) => None,
+    };
     View {
         stored: with_managed(stored, managed),
         inherited: r.inherited,
-        effective: with_managed(&r.effective, managed),
+        effective: resolved_effective.unwrap_or_else(|| with_managed(&r.effective, managed)),
         provenance: r.provenance,
         chain: vec![
             Layer {

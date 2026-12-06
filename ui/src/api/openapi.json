@@ -16684,85 +16684,93 @@
             "type": "object"
           },
           "crosscheck": {
-            "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked.",
-            "properties": {
-              "dedupe_window": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "1d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "enabled": {
-                "anyOf": [
-                  {
-                    "default": false,
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "group": {
-                "anyOf": [
-                  {
-                    "default": null,
-                    "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8).",
-                    "type": [
-                      "string",
-                      "null"
+            "anyOf": [
+              {
+                "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked.",
+                "properties": {
+                  "dedupe_window": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Duration",
+                        "default": "1d"
+                      },
+                      {
+                        "type": "null"
+                      }
                     ],
-                    "x-picket-ref": "upstream_group"
+                    "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
                   },
-                  {
-                    "type": "null"
+                  "enabled": {
+                    "anyOf": [
+                      {
+                        "default": false,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "group": {
+                    "anyOf": [
+                      {
+                        "default": null,
+                        "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8).",
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "x-picket-ref": "upstream_group"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8)."
+                  },
+                  "max_per_minute": {
+                    "anyOf": [
+                      {
+                        "default": 60,
+                        "format": "uint32",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "negative": {
+                    "anyOf": [
+                      {
+                        "default": true,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "sinkhole": {
+                    "anyOf": [
+                      {
+                        "default": true,
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
-                ],
-                "description": "The upstream group that answers the cross-check: all DoT or DoH members, asked in the\ngroup's order. Each member must be independent of every upstream that forwards queries\n(a profile's or a forward zone's group): another operator, IP and registrable TLS domain,\nand not one of them (core.md §8)."
+                },
+                "type": "object"
               },
-              "max_per_minute": {
-                "anyOf": [
-                  {
-                    "default": 60,
-                    "format": "uint32",
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "negative": {
-                "anyOf": [
-                  {
-                    "default": true,
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "sinkhole": {
-                "anyOf": [
-                  {
-                    "default": true,
-                    "type": "boolean"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
+              {
+                "type": "null"
               }
-            },
-            "type": "object"
+            ],
+            "description": "The cross-check of unsigned answers (core.md §8). Off by default: the resolver sees every\nname checked."
           },
           "default_profile": {
             "anyOf": [

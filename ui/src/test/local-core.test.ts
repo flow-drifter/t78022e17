@@ -28,6 +28,6 @@ describe("core's profiles and edges for the tests (#71)", () => {
     expect(e.provenance["cache.size_mib"]?.source).toBe("override");
     expect(e.provenance.overlay_budget_mib?.source).toBe("preset");
     expect((e.stored as Record<string, unknown>).firewall).toEqual({ interfaces: [{ name: "br0" }] });
-    expect((e.effective as Record<string, unknown>).overlay_budget_mib).toBe(16);
+    expect((e.inherited as Record<string, unknown>).overlay_budget_mib).toBe(16);
   });
 });

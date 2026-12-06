@@ -87,6 +87,8 @@ interface SystemState {
   settings: Rec;
   /** The captured settings, for a key that is reset. */
   fresh: Rec;
+  /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
+  stored: Set<string>;
   secrets: { name: string; has_value: boolean }[];
 }
 
@@ -99,6 +101,7 @@ function system(s: DemoState): SystemState {
     st = {
       fresh,
       settings: structuredClone(fresh),
+      stored: new Set((s.fixtures["/settings"] as { stored?: string[] }).stored ?? []),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
     };
     states.set(s, st);
@@ -128,18 +131,24 @@ export const DEMO_SECRETS = [
   "nextdns_api_key",
 ];
 
-/** The settings core stores as one value each although they are objects (settings.rs `KEYS`). */
-const WHOLE = new Set(["crosscheck", "resolver", "default_profile"]);
+/** The settings core stores as one value each although they are objects (settings.rs `KEYS`). The cross-check is stored per field (#71). */
+const WHOLE = new Set(["resolver", "default_profile"]);
 
-/** Applies a nested partial settings object the way core does: each named key replaced, `null` back to the default. */
+/** Applies a nested partial settings object the way core does: each named key replaced, `null` back to the default (`{"crosscheck": null}`: each of its fields). */
 function applyPatch(st: SystemState, patch: Rec) {
   for (const [section, v] of Object.entries(patch)) {
     if (WHOLE.has(section) || v === null || typeof v !== "object" || Array.isArray(v)) {
       st.settings[section] = v === null ? structuredClone(st.fresh[section]) : v;
+      for (const k of [...st.stored]) if (k === section || k.startsWith(`${section}.`)) st.stored.delete(k);
+      if (v !== null) st.stored.add(section);
       continue;
     }
     const now = { ...((st.settings[section] as Rec | undefined) ?? {}) };
-    for (const [field, value] of Object.entries(v as Rec)) now[field] = value === null ? structuredClone((st.fresh[section] as Rec | undefined)?.[field]) : value;
+    for (const [field, value] of Object.entries(v as Rec)) {
+      now[field] = value === null ? structuredClone((st.fresh[section] as Rec | undefined)?.[field]) : value;
+      if (value === null) st.stored.delete(`${section}.${field}`);
+      else st.stored.add(`${section}.${field}`);
+    }
     st.settings[section] = now;
   }
 }
@@ -263,7 +272,7 @@ export function withSystem(inner: Inner): Inner {
       const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
       if (a.status !== 200) return a;
       const v = a.body as { settings: Rec };
-      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca } });
+      return ok({ ...v, settings: { ...st.settings, default_profile: v.settings.default_profile, lanca: v.settings.lanca }, stored: [...st.stored].sort() });
     };
 
     if (method === "GET") {

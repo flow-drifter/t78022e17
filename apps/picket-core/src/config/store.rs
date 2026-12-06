@@ -155,15 +155,33 @@ pub fn refresh_effective(tx: &Transaction<'_>, modules: &crate::modules::Catalog
     for g in m.upstream_groups.values().filter(|g| !unreadable(&g.stored)) {
         write_group(tx, g)?;
     }
-    // Profiles and edges (#71, `profile_live`, `edge_live`), the same way: a row with no
-    // recorded intent gets one, holding every value it has as set here.
+    // Profiles and edges (#71, `profile_live`, `edge_live`), the same way: a row whose effective
+    // definition or intent differs from what it holds (a release's new default, a row with no
+    // recorded intent) is written; the others are left as they are.
     let m = load_parts(tx, Some(EntityKind::Profile))?;
+    let mut held = tx.prepare("SELECT body_json, intent_json FROM profiles WHERE id = ?1")?;
     for p in m.profiles.values().filter(|p| !unreadable(&p.stored)) {
-        write_profile(tx, p)?;
+        let now = profile_row(p)?;
+        let was: Option<(String, Option<String>)> = held
+            .query_row([&p.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if was.as_ref() != Some(&(now.0.clone(), Some(now.1.clone()))) {
+            write_profile(tx, p)?;
+        }
     }
     let m = load_parts(tx, Some(EntityKind::Edge))?;
+    let mut held = tx.prepare("SELECT settings_json, intent_json FROM edges WHERE id = ?1")?;
     for e in m.edges.values().filter(|e| !unreadable(&e.stored)) {
-        write_edge(tx, e)?;
+        let now = (
+            to_json(&e.settings)?,
+            intent_text(&e.stored, || super::edge_live::stored_of(e))?,
+        );
+        let was: Option<(String, Option<String>)> = held
+            .query_row([&e.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if was.as_ref() != Some(&(now.0.clone(), Some(now.1.clone()))) {
+            write_edge(tx, e)?;
+        }
     }
     Ok(changed)
 }
@@ -260,20 +278,30 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             "SELECT id, name, key_sha256, platform, settings_json, created_at, intent_json FROM edges",
         )?;
         let rows = st.query_map([], |r| {
+            let raw: Option<String> = r.get(4)?;
+            let intent: Option<String> = r.get(6)?;
+            // A row with no recorded intent adopts what its settings hold, as written there (an
+            // explicit `query_waterfall: false` included).
+            let adopted = intent
+                .is_none()
+                .then(|| raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()))
+                .flatten()
+                .map(|v| super::edge_live::split(&v).1);
             Ok(EdgeDef {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 key: r.get(2)?,
                 platform: parse_enum(&r.get::<_, String>(3)?),
-                settings: json("edge settings", r.get(4)?),
+                settings: json("edge settings", raw),
                 created_at: r.get(5)?,
-                stored: intent_json(r.get(6)?),
+                stored: intent_json(intent).or(adopted),
             })
         })?;
         for e in rows {
             // Live defaults (#71): resolved again from its intent with this release's defaults
-            // and its platform's.
-            let e = super::edge_live::refreshed(e?);
+            // and its platform's. The log retention is core's, as every edge's config has it.
+            let mut e = super::edge_live::refreshed(e?);
+            e.settings.logging.retention_h = crate::edges::render::log_retention_h(&m.settings);
             m.edges.insert(e.id.clone(), e);
         }
     }
@@ -344,11 +372,17 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for row in rows {
             let (id, name, system, body, intent) = row?;
+            // A row with no recorded intent adopts what its body holds, as written there.
+            let adopted = intent
+                .is_none()
+                .then(|| serde_json::from_str::<Value>(&body).ok())
+                .flatten()
+                .map(|b| super::profile_live::adopted(&b));
             let mut p: ProfileDef = json("profile body", Some(body));
             p.id = id;
             p.name = name;
             p.system = system != 0;
-            p.stored = intent_json(intent);
+            p.stored = intent_json(intent).or(adopted);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             let p = super::profile_live::refreshed(p);
             m.profiles.insert(p.id.clone(), p);
@@ -736,25 +770,28 @@ pub fn write_client(tx: &Transaction<'_>, c: &ClientDef) -> Result<()> {
 
 /// Writes a profile's row: its effective definition and its intent (#71, `profile_live`).
 pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
+    let (body, intent) = profile_row(p)?;
+    tx.execute(
+        "INSERT INTO profiles(id, name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json,
+            intent_json = excluded.intent_json",
+        params![p.id, p.name, p.system as i64, body, intent],
+    )?;
+    Ok(())
+}
+
+/// A profile's `body_json` and `intent_json`, as [`write_profile`] writes them.
+fn profile_row(p: &ProfileDef) -> Result<(String, String)> {
     let mut body = serde_json::to_value(p)?;
     if let Value::Object(m) = &mut body {
         m.remove("id");
         m.remove("name");
         m.remove("system");
     }
-    tx.execute(
-        "INSERT INTO profiles(id, name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json,
-            intent_json = excluded.intent_json",
-        params![
-            p.id,
-            p.name,
-            p.system as i64,
-            serde_json::to_string(&body)?,
-            intent_text(&p.stored, || super::profile_live::stored_of(p))?
-        ],
-    )?;
-    Ok(())
+    Ok((
+        serde_json::to_string(&body)?,
+        intent_text(&p.stored, || super::profile_live::stored_of(p))?,
+    ))
 }
 
 /// Writes an upstream's row (its effective definition, preset and intent). A group's owned

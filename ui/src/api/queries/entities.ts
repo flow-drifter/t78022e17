@@ -60,20 +60,23 @@ export { StaleEntity };
  * only while the entity still equals it; otherwise it throws `StaleEntity` and writes nothing.
  * `check` replaces that comparison where the form was edited from something else than the
  * entity's read (a lookup provider's stored intent, #12): it runs in the queue and throws
- * `StaleEntity` itself.
+ * `StaleEntity` itself. `compose` replaces both the comparison and `body`: it runs in the queue,
+ * reads what it needs, throws `StaleEntity` itself, and answers the body to send.
  */
 export function useSaveEntity<K extends EntityKind>(kind: K) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, body, base, flags, check }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void> }) =>
+    mutationFn: ({ id, body, base, flags, check, compose }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void>; compose?: () => Promise<EntityTypes[K]> }) =>
       id
         ? serialised(entityKey(kind, id), async () => {
             if (check) await check();
-            else if (base !== undefined) {
+            else if (base !== undefined && !compose) {
               const current = await getEntity(kind, id);
               if (!deepEqual(current, base)) throw new StaleEntity(current);
             }
-            return updateEntity(kind, id, body, flags);
+            // A save whose body depends on what core has now (#71: a profile's intent merged with
+            // a change made elsewhere) reads it here, in the entity's turn, and checks it itself.
+            return updateEntity(kind, id, compose ? await compose() : body, flags);
           })
         : serialised(entityKey(kind, entityId(kind, body)), () => createEntity(kind, body)),
     onSettled: () => invalidateConfig(qc, kind),

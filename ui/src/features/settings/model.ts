@@ -242,10 +242,14 @@ export function changedKeys(base: Values, values: Values): string[] {
  * What a save sends for each changed key: its whole value, or `null` (remove the stored row) for
  * a key that was Reset and still holds the default.
  */
-export function changesOf(base: Values, values: Values): Record<string, unknown> {
+export function changesOf(base: Values, values: Values, stored: readonly string[] = []): Record<string, unknown> {
   const reset = resetKeys(values);
+  // A Reset key core stores is sent as null even where its value already is the default (an
+  // explicit `false` set here, #71): the save removes the row, so it follows the default again.
+  const isStored = (k: string) => stored.some((x) => x === k || x.startsWith(`${k}.`));
+  const keys = [...new Set([...changedKeys(base, values), ...reset.filter((k) => isStored(k) && isDefault(k, values[k]))])];
   return Object.fromEntries(
-    changedKeys(base, values).map((k) => {
+    keys.map((k) => {
       if (reset.includes(k) && isDefault(k, values[k])) return [k, null];
       if (FIELD_KEYS.includes(k)) return [k, changedFieldsOf(base[k], values[k])];
       return [k, values[k]];

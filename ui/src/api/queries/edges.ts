@@ -110,6 +110,14 @@ export function saveEdge(id: string, body: EdgeDef, base?: EdgeView): Promise<un
   });
 }
 
+/**
+ * Saves an edge with a body worked out in its turn of the write queue (#71): `compose` reads what
+ * core has now, throws `StaleEntity` itself where the edge changed, and answers the body to send.
+ */
+export function saveEdgeComposed(id: string, compose: () => Promise<EdgeDef>): Promise<unknown> {
+  return serialised(`edges/${id}`, async () => unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id } }, body: await compose() })));
+}
+
 /** Revokes a temporary allow on an edge. The revoke waits until the edge reports it done. */
 export async function revokeAllow(edge: string, allow: string) {
   return request("POST", `/edges/${encodeURIComponent(edge)}/allows/${encodeURIComponent(allow)}/revoke`, { body: {} });

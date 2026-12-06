@@ -10,14 +10,21 @@ import { usePageDraftGuard } from "@/components/patterns/drafts";
 import type { SectionNote } from "@/components/patterns/form";
 import { useFormState, type FormApi } from "@/components/patterns/form-shell";
 import type { Provenance } from "@/components/patterns/setting-field";
-import { getEntity } from "@/api/entities";
 import { qk, useEntities, useSaveEntity } from "@/api/queries";
+import { StaleEntity } from "@/api/errors";
 import type { Issue, ProfileDef, ResolvedView } from "@/api/types";
-import { COUPLED_FIELDS, mergeKeepingMine } from "@/lib/merge";
+import { COUPLED_FIELDS, deepEqual } from "@/lib/merge";
+import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { endFollow, followEffects } from "@/features/rollout/follow";
 import { followConfigChange, useEdgeStatuses } from "@/features/rollout/rollout";
 import { getProfileResolved, profileFollowKey } from "./data";
-import { FIELDS, bodyOf, changeLines, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+import { FIELDS, PROFILE_LAYERS, bodyOf, changeLines, replacedLine, withoutSystem, changedFields, defaultOf, fieldOf, hiddenWhy, inheritedValues, overrideKey, overridesOf, provenanceOf, validateProfile, valueWords, valuesOf, withOverride, type ProfileField, type ProfileTab, type ProfileValues } from "./model";
+
+/** What a profile's draft is edited from (#71): the profile and core's view of it, read together. */
+interface Snapshot {
+  profile: ProfileDef;
+  view: ResolvedView | undefined;
+}
 
 /** The reader chose not to save over a change made elsewhere: nothing was written, the choice stays open. */
 class KeptOpen extends Error {
@@ -98,13 +105,18 @@ export function useProfileForm({
   // What the profile inherits: Reset brings it back, and "Set here" says it beside the value.
   const inherited = React.useMemo(() => inheritedValues(view), [view]);
   const existingIds = React.useMemo(() => (profiles.data ?? []).map((p) => p.id ?? ""), [profiles.data]);
-  const [asking, setAsking] = React.useState<{ lines: string[]; answer: (ok: boolean) => void } | null>(null);
+  const [asking, setAsking] = React.useState<{ lines: string[]; coupled: boolean; answer: (ok: boolean) => void } | null>(null);
   const [warnings, setWarnings] = React.useState<Issue[]>([]);
 
-  const form = useFormState<ProfileValues, ProfileDef | undefined>({
+  // What the draft is edited from: the profile and core's view of it, read together (#71). A save
+  // checks core still has both, the intent included, so a value set elsewhere that equals its
+  // default is not written over unseen.
+  const snapshot = React.useMemo<Snapshot | undefined>(() => (saved ? { profile: saved, view } : undefined), [saved, view]);
+
+  const form = useFormState<ProfileValues, Snapshot | undefined>({
     initial: start,
-    // The entity the form's draft was edited from (`base` below) is what a save checks core still has.
-    source: saved,
+    // The snapshot the form's draft was edited from (`base` below) is what a save checks core still has.
+    source: snapshot,
     validate: (x) => validateProfile(x, { creating, existingIds }),
     save: async (values, { overwrite, base }) => {
       const key = profileFollowKey(values.id);
@@ -129,28 +141,38 @@ export function useProfileForm({
         return;
       }
       const id = saved.id ?? "";
-      let against = base ?? saved;
-      let body = bodyOf(values, against);
-      if (overwrite) {
-        // "Save mine over it": the reader's changes on top of what core has now. The block list,
-        // the trial list and the lookup providers are checked together by core, so they are taken
-        // from one side as a whole; when that replaces a change made elsewhere (an enforcement,
-        // say), it is said in words first.
-        const [current, currentView] = await Promise.all([getEntity("profiles", id), getProfileResolved(id)]);
-        const theirs = valuesOf(current, overridesOf(currentView.stored));
-        const merged = mergeKeepingMine(valuesOf(against, savedOverrides), values, theirs, COUPLED_FIELDS.profiles);
-        if (merged.replaced.length > 0) {
-          const ok = await new Promise<boolean>((answer) => setAsking({ lines: changeLines(theirs, merged.value), answer }));
+      const from = base ?? { profile: saved, view };
+      const fromValues = valuesOf(from.profile, overridesOf(from.view?.stored));
+      const mine = bodyOf(values, from.profile);
+      // Core's view is read again in the profile's turn of the write queue, so nothing written in
+      // between is missed: its intent and what it runs with, together.
+      const compose = async (): Promise<ProfileDef> => {
+        const now = await getProfileResolved(id);
+        const moved = !sameJson(withoutSystem(now.stored), withoutSystem(from.view?.stored)) || !deepEqual(now.effective, from.view?.effective);
+        if (!moved) return mine;
+        if (!overwrite) throw new StaleEntity(now.effective);
+        // "Save mine over it", path by path: what this draft did not change is taken as core has
+        // it now (a value set or reset elsewhere stays so), what it changed is its own. The block
+        // list, the trial list and the lookup providers are checked together by core, so they are
+        // taken from one side as a whole. Where both sides changed the same setting, it is said in
+        // words first.
+        const ancestor = bodyOf(fromValues, from.profile);
+        const theirs = valuesOf(now.effective as ProfileDef, overridesOf(now.stored));
+        const merged = mergeIntents(ancestor, mine, now.stored, PROFILE_LAYERS) as ProfileDef;
+        const overlap = overlapsOf(ancestor, mine, now.stored, PROFILE_LAYERS);
+        if (overlap.length > 0) {
+          const coupled = overlap.filter((p) => (COUPLED_FIELDS.profiles ?? []).flat().includes(p));
+          const lines = [
+            ...(coupled.length > 0 ? changeLines(theirs, { ...theirs, block: values.block, trial_bundles: values.trial_bundles, lookup_providers: values.lookup_providers }) : []),
+            ...overlap.filter((p) => !coupled.includes(p)).map((p) => replacedLine(p, values, theirs)),
+          ];
+          const ok = await new Promise<boolean>((answer) => setAsking({ lines, coupled: coupled.length > 0, answer }));
           setAsking(null);
           if (!ok) throw new KeptOpen();
         }
-        // What either side sets here stays set, but what this draft reset (#71).
-        const dropped = savedOverrides.filter((o) => !values.$overrides.includes(o));
-        const kept = [...new Set([...values.$overrides, ...theirs.$overrides])].filter((o) => !dropped.includes(o));
-        against = current;
-        body = bodyOf({ ...merged.value, $overrides: kept.sort((a, b) => a.localeCompare(b)) }, current);
-      }
-      await write({ id, body, base: against }, "Profile saved");
+        return merged;
+      };
+      await write({ id, body: mine, compose }, "Profile saved");
       // The page reads the profile again before another save can start from it.
       await qc.invalidateQueries({ queryKey: qk.entity("profiles", id) });
       onSaved(id);
@@ -257,10 +279,14 @@ export function useProfileForm({
           <AlertDialogTitle>Saving yours replaces a change made elsewhere</AlertDialogTitle>
           <AlertDialogDescription asChild>
             <div className="space-y-2 text-body text-foreground">
-              <p>
-                Since you opened this profile, its block bundles, bundles on trial or lookup providers were changed elsewhere, and you changed them too. Core checks these three together, so yours replace all three. Compared with
-                what is in place now, saving yours does this:
-              </p>
+              {asking?.coupled ? (
+                <p>
+                  Since you opened this profile, its block bundles, bundles on trial or lookup providers were changed elsewhere, and you changed them too. Core checks these three together, so yours replace all three. Compared with
+                  what is in place now, saving yours does this:
+                </p>
+              ) : (
+                <p>Since you opened this profile, settings you changed were also changed elsewhere. Compared with what is in place now, saving yours does this:</p>
+              )}
               <ul className="list-disc space-y-0.5 pl-5">
                 {(asking?.lines ?? []).map((l) => (
                   <li key={l}>{l}</li>

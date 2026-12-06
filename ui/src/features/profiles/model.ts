@@ -62,6 +62,28 @@ export interface ProfileValues {
 /** A profile's identity and relationships: never inherited, always sent. */
 export const PROFILE_MANAGED = ["id", "name", "admitted_sources", "allow", "block", "upstream_group", "forward_zones", "lookup_providers", "trial_bundles"] as const;
 
+/** A profile's intent as "Save mine over it" merges it (features/lists/inherit.ts `mergeIntents`). */
+export const PROFILE_LAYERS = {
+  managed: [...PROFILE_MANAGED, "system"],
+  sent: PROFILE_MANAGED,
+  together: ["block", "trial_bundles", "lookup_providers"],
+  leaves: ["block_response", "ttl"],
+  presetGives: () => false,
+} as const;
+
+/** A stored intent without `system`, which core sets and a save never sends. */
+export function withoutSystem(v: unknown): unknown {
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return v;
+  return Object.fromEntries(Object.entries(v).filter(([k]) => k !== "system"));
+}
+
+/** A setting both sides changed, in words: what saving the draft's value replaces. */
+export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileValues): string {
+  const f = fieldOf(path);
+  const label = f ? FIELDS[f].label : path;
+  return `${label}: yours, ${valueWords(path, mine)}, replaces ${valueWords(path, theirs)}, set elsewhere.`;
+}
+
 /** The objects a profile sets or inherits whole. */
 export const PROFILE_LEAVES = ["block_response", "ttl"] as const;
 

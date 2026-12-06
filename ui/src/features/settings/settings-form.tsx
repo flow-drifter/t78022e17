@@ -61,7 +61,7 @@ export function useSettingsForm(view: SettingsView | undefined): SettingsFormApi
     validate,
     save: async (values, { overwrite }) => {
       setMovedUnread(false);
-      const changes = changesOf(base, values);
+      const changes = changesOf(base, values, view?.stored);
       if (Object.keys(changes).length === 0) return;
       let version = overwrite ? undefined : baseVersion;
       for (let attempt = 1; ; attempt++) {

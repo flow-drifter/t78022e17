@@ -43,6 +43,8 @@ impl Handler for Edge {
     }
 
     fn store(m: &mut Model, id: &str, mut e: EdgeDef, _cx: &mut Decode) -> CoreResult<()> {
+        // The log retention is core's, whatever the body says (`edges::render`).
+        e.settings.logging.retention_h = crate::edges::render::log_retention_h(&m.settings);
         e.created_at = match m.edges.get(id) {
             Some(old) => old.created_at.clone(),
             None => Some(crate::util::now_ts()),

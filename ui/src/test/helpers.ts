@@ -35,6 +35,10 @@ export interface EntityStore {
   elsewhere: (id: string, change: (e: Rec) => Rec) => void;
   /** Takes an entity away as a write to another entity does (a provider's save that deletes feeds). */
   remove: (id: string) => void;
+  /** Changes what an entity of a kind that stores its intent sets, behind the page's back (#71). */
+  elsewhereIntent: (id: string, change: (intent: Rec) => Rec) => void;
+  /** The intent such an entity stores now. */
+  intent: (id: string) => Rec | undefined;
 }
 
 /**
@@ -42,23 +46,75 @@ export interface EntityStore {
  * and the writes that change them, each answered with core's `Outcome`. A page under test then
  * reads back what it saved, and a test can change an entity elsewhere.
  */
-export function entityStore(kind: string, initial: Rec[]): EntityStore {
-  let items = initial;
+/**
+ * A kind that stores its intent (#71: profiles): what it sets here (`view(intent)` is core's
+ * resolved view of one), and the intent a served entity is taken to have.
+ */
+export interface LiveKind {
+  view: (intent: Rec) => { stored: unknown; effective: unknown };
+  intentOf: (entity: Rec) => Rec;
+}
+
+const isRec = (v: unknown): v is Rec => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** The leaf paths where two values differ (objects walked, anything else whole). */
+function differing(a: unknown, b: unknown, prefix = ""): string[] {
+  if (isRec(a) && isRec(b)) return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => differing(a[k], b[k], prefix ? `${prefix}.${k}` : k));
+  return JSON.stringify(a) === JSON.stringify(b) ? [] : [prefix];
+}
+
+function atPath(v: unknown, path: string): unknown {
+  return path.split(".").reduce<unknown>((cur, k) => (isRec(cur) ? cur[k] : undefined), v);
+}
+
+function putPath(v: Rec, path: string, x: unknown): Rec {
+  const [head, ...rest] = path.split(".");
+  if (head === undefined) return v;
+  if (rest.length === 0) return { ...v, [head]: x };
+  return { ...v, [head]: putPath(isRec(v[head]) ? v[head] : {}, rest.join("."), x) };
+}
+
+export function entityStore(kind: string, initial: Rec[], live?: LiveKind): EntityStore {
+  // A kind that stores its intent keeps it, and answers reads with what it runs with (#71).
+  const intents = new Map<string, Rec>(live ? initial.map((e) => [String(e.id), live.intentOf(e)]) : []);
+  const effective = (e: Rec) => (live ? (live.view(intents.get(String(e.id)) ?? live.intentOf(e)).effective as Rec) : e);
+  let items = live ? initial.map(effective) : initial;
   const one = new RegExp(`^/${kind}/[^/]+$`);
   const idOf = (c: Call) => decodeURIComponent(c.path.split("/")[2] ?? "");
   const find = (c: Call) => items.find((e) => e.id === idOf(c));
   const missing = () => reply(404, { error: { code: "not_found", message: `no such ${kind}` } });
+  /** Stores what a write sends: the intent of a live kind, the entity of another. */
+  const written = (id: string, body: Rec): Rec => {
+    if (!live) return body;
+    intents.set(id, { ...body, id });
+    return effective({ id });
+  };
   return {
     routes: [
       { method: "GET", path: `/${kind}`, pure: true, body: () => page(items) },
       { method: "GET", path: one, pure: true, body: (c: Call) => find(c) ?? missing() },
+      ...(live
+        ? [
+            {
+              method: "GET",
+              path: new RegExp(`^/${kind}/[^/]+/resolved$`),
+              pure: true,
+              body: (c: Call) => {
+                const e = find(c);
+                return e ? live.view(intents.get(String(e.id)) ?? live.intentOf(e)) : missing();
+              },
+            } satisfies Route,
+          ]
+        : []),
       {
         method: "PUT",
         path: one,
         body: (c: Call) => {
           if (!find(c)) return missing();
-          items = items.map((e) => (e.id === idOf(c) ? (c.body as Rec) : e));
-          return { id: idOf(c), entity: c.body, warnings: [] };
+          const id = idOf(c);
+          const entity = written(id, c.body as Rec);
+          items = items.map((e) => (e.id === id ? entity : e));
+          return { id, entity, warnings: [] };
         },
       },
       {
@@ -66,8 +122,9 @@ export function entityStore(kind: string, initial: Rec[]): EntityStore {
         path: `/${kind}`,
         status: 201,
         body: (c: Call) => {
-          items = [...items, c.body as Rec];
-          return { id: (c.body as Rec).id, entity: c.body, warnings: [] };
+          const entity = written(String((c.body as Rec).id), c.body as Rec);
+          items = [...items, entity];
+          return { id: (c.body as Rec).id, entity, warnings: [] };
         },
       },
       {
@@ -77,6 +134,7 @@ export function entityStore(kind: string, initial: Rec[]): EntityStore {
           if (!find(c)) return missing();
           const id = idOf(c);
           items = items.filter((e) => e.id !== id);
+          intents.delete(id);
           return { id, entity: null, warnings: [] };
         },
       },
@@ -84,10 +142,27 @@ export function entityStore(kind: string, initial: Rec[]): EntityStore {
     list: () => items,
     get: (id) => items.find((e) => e.id === id),
     elsewhere: (id, change) => {
-      items = items.map((e) => (e.id === id ? change(e) : e));
+      items = items.map((e) => {
+        if (e.id !== id) return e;
+        const next = change(e);
+        if (!live) return next;
+        // Another editor's save: what it changed is set there; the rest of the intent stays.
+        let intent = intents.get(id) ?? live.intentOf(e);
+        for (const p of differing(e, next)) intent = putPath(intent, p, atPath(next, p));
+        intents.set(id, intent);
+        return effective(next);
+      });
     },
     remove: (id) => {
       items = items.filter((e) => e.id !== id);
+      intents.delete(id);
     },
+    elsewhereIntent: (id, change) => {
+      const e = items.find((x) => x.id === id);
+      if (!live || !e) return;
+      intents.set(id, change(intents.get(id) ?? live.intentOf(e)));
+      items = items.map((x) => (x.id === id ? effective(x) : x));
+    },
+    intent: (id) => intents.get(id),
   };
 }
