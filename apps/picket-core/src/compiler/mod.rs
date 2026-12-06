@@ -803,12 +803,15 @@ fn damaged_key_set(cx: &BuildCx, bundle: &str, why: &str) {
     let (b, w) = (bundle.to_string(), why.to_string());
     let st = cx.clone();
     let reg = cx.keys.registry().clone();
+    // The write may run after this task is gone (a stop): it holds the directory's lock.
+    let lock = Arc::clone(&cx.lock);
     tokio::spawn(async move {
         // On the writer, in order with the commits: a full build that replaced the key set
         // meanwhile cleared the mark, and the row stays as it left it.
         let r = st
             .db
             .write(move |c| {
+                let _held = &lock;
                 if reg.is_damaged(&b) {
                     crate::store::keys::set_damaged(c, &b, Some(&w))?;
                 }
