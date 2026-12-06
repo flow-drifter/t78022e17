@@ -4114,6 +4114,38 @@ mod manifest_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn managed_readers_require_a_readable_lock_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let rig = ShellRig::new("searchable-managed-cache");
+        let (_, manifests) = rig.build_snapshot_fixtures(&["s1"]);
+        let cache = rig.tmp.path().join("cache");
+        assert!(rig.repro(&cache, &manifests[0]).status.success());
+        let snapshots = cache.join("snapshots");
+        let current = cache.join("current");
+        let manifest = current.join(MANIFEST_NAME);
+        let perms = std::fs::metadata(&snapshots).unwrap().permissions();
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o111)).unwrap();
+        if std::fs::File::open(&snapshots).is_ok() {
+            // A privileged process can open and lock the directory.
+            std::fs::set_permissions(&snapshots, perms).unwrap();
+            return;
+        }
+        let readable_manifest = std::fs::read(&manifest);
+        let rust = open_snapshot(&current, true);
+        let verify = rig.run(&cache, None, &[], &["verify", current.to_str().unwrap()]);
+        let reproduce = rig.repro(&rig.tmp.path().join("other"), &manifest);
+        std::fs::set_permissions(&snapshots, perms).unwrap();
+        assert!(readable_manifest.is_ok());
+        assert!(rust.is_err());
+        for result in [verify, reproduce] {
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("not a readable directory"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn renamed_recreated_cache_inode_convergence_and_failing_flock_propagation() {
         let rig = ShellRig::new("inode-converge-flock-err");
         let (ids, manifests) = rig.build_snapshot_fixtures(&["s1", "s2", "s3", "s4"]);

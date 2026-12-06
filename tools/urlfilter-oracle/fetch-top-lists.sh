@@ -296,7 +296,7 @@ switch_current() { # cache-dir rel-target
 
 is_real_dir() {
 	ird_path="$1"
-	[ ! -L "$ird_path" ] && [ -d "$ird_path" ] && [ -r "$ird_path" ]
+	[ ! -L "$ird_path" ] && [ -d "$ird_path" ]
 }
 
 # Restores directory permissions only (never regular or hard-linked files) before removing a tree.
@@ -802,7 +802,7 @@ acquire_shared_lock_fd8() { # lock-dir
 	asl_dir="$1"
 	[ ! -L "$asl_dir" ] || { err "$asl_dir must be a directory, not a symlink"; return 2; }
 	[ -e "$asl_dir" ] || return 1
-	is_real_dir "$asl_dir" || { err "$asl_dir is not a readable directory"; return 2; }
+	is_real_dir "$asl_dir" && [ -r "$asl_dir" ] || { err "$asl_dir is not a readable directory"; return 2; }
 	asl_pre_id=$(stat -c "$STAT_ID_FMT" -- "$asl_dir" 2>/dev/null) || return 1
 	exec 8<"$asl_dir"
 	asl_fd_id=$(stat -c "$STAT_ID_FMT" - <&8 2>/dev/null) || { exec 8>&-; err "could not inspect $asl_dir"; return 2; }
