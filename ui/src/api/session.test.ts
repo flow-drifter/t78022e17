@@ -471,6 +471,28 @@ describe("a check's owner", () => {
     expect(session.generation()).toBe(g);
   });
 
+  it("a retired answer leaves the next owner's first check ready to send", async () => {
+    vi.useFakeTimers();
+    try {
+      let answer!: (c: Confirmation) => void;
+      session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
+      const old = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      const ask = vi.fn().mockResolvedValue({ view: B });
+      session.setConfirmer(ask);
+      answer({ view: A });
+      await expect(old).resolves.toBe("unknown");
+
+      const current = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ask).toHaveBeenCalledTimes(1);
+      await expect(current).resolves.toBe("ok");
+    } finally {
+      await vi.runAllTimersAsync();
+      vi.useRealTimers();
+    }
+  });
+
   it("detaching ends only its own owner", () => {
     const detachFirst = session.setConfirmer(() => Promise.resolve(null));
     session.setConfirmer(() => Promise.resolve({ view: A }));
@@ -484,3 +506,124 @@ describe("a check's owner", () => {
   });
 });
 
+describe("the newest 401 that signed the page out", () => {
+  it("a second one, sent after a read that shows another session, keeps the page out whichever lands last", () => {
+    // The read lands last.
+    noteSessionView(A, session.mark());
+    noteUnauthenticated("session_expired", session.mark());
+    const read = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    noteSessionView(B, read);
+    expect(session.get()).toBe("expired");
+
+    // The read lands first: the page is signed in again, then the second 401 signs it out again.
+    session.reset();
+    session.setConfirmer(() => Promise.resolve(core()));
+    noteSessionView(A, session.mark());
+    noteUnauthenticated("session_expired", session.mark());
+    const read2 = session.mark();
+    const second = session.mark();
+    noteSessionView(B, read2);
+    expect(session.get()).toBe("ok");
+    noteUnauthenticated("session_expired", second);
+    expect(session.get()).toBe("expired");
+    // It concerned B: B again keeps the page out, another session signs it in.
+    noteSessionView({ ...B, expires_at: "y" }, session.mark());
+    expect(session.get()).toBe("expired");
+    noteSessionView({ ...B, created_at: "2026-11-24T04:00:00.000000Z" }, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
+  it("an older one doesn't move what a later read must come after", () => {
+    noteSessionView(A, session.mark());
+    const older = session.mark();
+    noteUnauthenticated("session_expired", session.mark());
+    noteUnauthenticated("session_expired", older);
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
+  it("a sign-out made here gets no lock from a 401 after it, and no read undoes it", () => {
+    noteSessionView(A, session.mark());
+    session.set("signed_out");
+    noteUnauthenticated("unauthenticated", session.mark());
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("signed_out");
+  });
+});
+
+describe("a retired owner's check", () => {
+  it("waiting for a cookie change, ends as soon as the owner is replaced", async () => {
+    const change = renewal();
+    const old = session.confirm();
+    let done = false;
+    void old.then(() => (done = true));
+    // It is waiting for the change now.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false);
+    session.setConfirmer(() => Promise.resolve({ view: A }));
+    await vi.waitFor(() => expect(done).toBe(true));
+    await expect(old).resolves.toBe("unknown");
+    change.ok();
+    await change.done;
+  });
+
+  it("waiting for its paced turn, ends as soon as the owner is detached, its timer cleared", async () => {
+    vi.useFakeTimers();
+    try {
+      const detach = session.setConfirmer(() => Promise.resolve({ view: A }));
+      await session.confirm();
+      const second = session.confirm();
+      await vi.advanceTimersByTimeAsync(300);
+      await second;
+      // The third check waits its turn (500 ms after the second).
+      const waiting = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      detach();
+      await expect(waiting).resolves.toBe("unknown");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answered before it was replaced, doesn't make the next owner's first check wait", async () => {
+    vi.useFakeTimers();
+    try {
+      session.setConfirmer(() => Promise.resolve({ view: A }));
+      await session.confirm();
+      const second = session.confirm();
+      await vi.advanceTimersByTimeAsync(300);
+      await second;
+      // Its next check would wait 500 ms; the new owner's first doesn't.
+      const ask = vi.fn().mockResolvedValue({ view: A });
+      session.setConfirmer(ask);
+      const first = session.confirm();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ask).toHaveBeenCalledTimes(1);
+      await expect(first).resolves.toBe("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("asks while a check waits to be sent", () => {
+  it("are covered by that one check", async () => {
+    vi.useFakeTimers();
+    try {
+      await session.confirm();
+      expect(checks).toBe(1);
+      // The next check waits its turn; ten asks come meanwhile.
+      const waiting = session.confirm();
+      for (let i = 0; i < 10; i++) void session.confirm();
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(waiting).resolves.toBe("ok");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(checks).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

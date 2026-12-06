@@ -573,6 +573,12 @@ export function useEventStream(enabled = true): ConnectionState {
         opened = true;
         setState("open");
         backoff = MIN_BACKOFF;
+        // Core is reachable again and took the session: when no read of it has answered yet (the
+        // startup read and the checks got none, offline) and none is out, ask, without counting as
+        // activity. Its view becomes what the page shows (the sign-out). A page that read its
+        // session asks nothing more.
+        const read = qc.getQueryState(qk.session);
+        if (read?.data === undefined && read?.fetchStatus !== "fetching") void session.confirm();
         if (wasOpen) resync(qc);
         else invalidateFresh(qc, { predicate: (q) => keptByEvents(q.queryKey) || q.meta?.readOnOpen === true });
         wasOpen = true;
