@@ -1946,4 +1946,124 @@ describe("client draft impact preview (edge selection rules)", () => {
       profileClient: { entry: { name: "broad-22" } },
     });
   });
+
+  it("proves correlated identical/subsuming unread-network shadowing unreachable while preserving different-admission, gap, and tie controls", () => {
+    const unreadProfs: ProfileDef[] = [
+      { id: "office", admitted_sources: [{ network: "office" }] },
+      { id: "office-copy", admitted_sources: [{ network: "office" }] },
+      { id: "office-sup", admitted_sources: [{ network: "office" }, { network: "corp" }] },
+      { id: "other-unread", admitted_sources: [{ network: "other" }] },
+    ];
+    const draft8 = client("broad-office", { source_ips: ["10.0.0.0/8"], profile: "office" });
+    const seenInLeft = device("left", { mac: null, addresses: ["10.0.0.5"], client: "left" });
+
+    // 1) Two /9 -> office covering /8 -> office with unread network `office`: proven unreachable, seen device shadowed (not unknown).
+    const sameIdHalves = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "office", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "office", position: 1 }),
+    ];
+    const sameRes = evaluateClientDraft(draft8, undefined, sameIdHalves, [seenInLeft], null, {
+      profiles: unreadProfs,
+      networks: undefined,
+    });
+    expect(sameRes.reachability).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+    expect(sameRes.unknown).toHaveLength(0);
+    expect(sameRes.shadowed).toHaveLength(1);
+    expect(sameRes.shadowed[0]?.addresses[0]?.reason).toBe("more_specific_range");
+
+    // 2) Distinct profile IDs with identical or superset unread `admitted_sources` also prove /8 unreachable.
+    const subsumingHalves = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "office-copy", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "office-sup", position: 1 }),
+    ];
+    expect(
+      evaluateClientDraft(draft8, undefined, subsumingHalves, [], null, {
+        profiles: unreadProfs,
+        networks: undefined,
+      }).reachability,
+    ).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+
+    // 3) Control: genuinely different unread admission on one /9 stays unknown, and seen device stays unknown.
+    const diffHalves = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "other-unread", position: 0 }),
+      client("right", { source_ips: ["10.128.0.0/9"], profile: "office", position: 1 }),
+    ];
+    const diffRes = evaluateClientDraft(draft8, undefined, diffHalves, [seenInLeft], null, {
+      profiles: unreadProfs,
+      networks: undefined,
+    });
+    expect(diffRes.reachability).toMatchObject({
+      canName: false,
+      profile: "unknown",
+      profileUnknownCause: "networks",
+    });
+    expect(diffRes.unknown).toHaveLength(1);
+
+    // 4) Control: incomplete coverage (gap 10.192.0.0/10) stays reachable for naming and unknown for profile.
+    const gapClients = [
+      client("left", { source_ips: ["10.0.0.0/9"], profile: "office", position: 0 }),
+      client("quarter", { source_ips: ["10.128.0.0/10"], profile: "office", position: 1 }),
+    ];
+    expect(
+      evaluateClientDraft(draft8, undefined, gapClients, [], null, {
+        profiles: unreadProfs,
+        networks: undefined,
+      }).reachability,
+    ).toMatchObject({
+      canName: true,
+      profile: "unknown",
+      profileUnknownCause: "networks",
+    });
+
+    // 5) Control: same-prefix tie is permanently shadowed and unreachable even with unread networks.
+    const tieClients = [client("first", { source_ips: ["10.0.0.0/8"], profile: null, position: 0 })];
+    const tieRes = evaluateClientDraft(draft8, undefined, tieClients, [], null, {
+      profiles: unreadProfs,
+      networks: undefined,
+    });
+    expect(tieRes.permanentlyShadowed).toBe(true);
+    expect(tieRes.reachability).toMatchObject({ canName: false, profile: "unreachable" });
+
+    // 6) Control: unread `/profiles` still proves same-profile-ID full coverage unreachable, while differing ID stays unknown.
+    expect(
+      evaluateClientDraft(draft8, undefined, sameIdHalves, [], null, {
+        profiles: undefined,
+        networks: undefined,
+      }).reachability,
+    ).toMatchObject({ canName: false, profile: "unreachable" });
+    expect(
+      evaluateClientDraft(draft8, undefined, diffHalves, [], null, {
+        profiles: undefined,
+        networks: undefined,
+      }).reachability,
+    ).toMatchObject({ canName: false, profile: "unknown", profileUnknownCause: "profiles" });
+
+    // 7) IPv6 identical-admission unread-network shadowing (/32 covered by two /33 -> office).
+    const draftV6 = client("broad-v6", { source_ips: ["2001:db8::/32"], profile: "office" });
+    const v6Halves = [
+      client("v6-lo", { source_ips: ["2001:db8::/33"], profile: "office", position: 0 }),
+      client("v6-hi", { source_ips: ["2001:db8:8000::/33"], profile: "office", position: 1 }),
+    ];
+    expect(
+      evaluateClientDraft(draftV6, undefined, v6Halves, [], null, {
+        profiles: unreadProfs,
+        networks: undefined,
+      }).reachability,
+    ).toEqual({
+      canName: false,
+      profile: "unreachable",
+      allOwnedRangesCoveredForNaming: true,
+      profileOnlyByFallthrough: false,
+    });
+  });
 });

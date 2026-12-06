@@ -885,6 +885,7 @@ function findPossibleRangeFallthrough(
 
       const macProfileIds: string[] = [];
       const macProfileSet = new Set<string>();
+      const seenAncProfiles: string[] = [];
       let ancId = u.parent;
       while (ancId >= 0 && rem.length > 0) {
         const anc = nodes[ancId];
@@ -894,8 +895,12 @@ function findPossibleRangeFallthrough(
         if (otherIdx === entryIndex) continue;
         const other = compiled.clients[otherIdx];
         if (!other?.profile) continue;
+        if (seenAncProfiles.some((p) => admissions.ruleSubsumes(p, other.profile))) {
+          continue;
+        }
         if (!admissions.hasProfiles()) {
           record(otherIdx, "unknown");
+          seenAncProfiles.push(other.profile);
           continue;
         }
         const rule = admissions.getRuleInfo(other.profile);
@@ -928,6 +933,7 @@ function findPossibleRangeFallthrough(
         if (!matchedHere && rule.hasUnknownNetworks) {
           record(otherIdx, "unknown");
         }
+        seenAncProfiles.push(other.profile);
         rem = sp.remaining;
       }
     }
@@ -1023,6 +1029,82 @@ function computeDraftReachability(
     };
   }
   if (!admissions.hasProfiles()) {
+    // Even without loaded profile definitions, if `entry` owns no MACs and every address of its
+    // owned ranges is covered by more-specific entries assigning the exact same profile ID, any
+    // source admitted by that profile stops at the covering descendant and any source denied by it
+    // also fails here.
+    if (ownedMacs.length === 0) {
+      const coveredBySameProfileId = <T,>(
+        nodes: readonly ForestNodeLike<T>[],
+        ownNodeIds: readonly number[],
+        ops: FamilyIntervalOps<T>,
+      ): boolean => {
+        if (ownNodeIds.length === 0) return true;
+        const consumed = new Map<number, T[]>();
+        const ensure = (rootId: number) => {
+          if (consumed.has(rootId)) return;
+          const stack: { id: number; expanded: boolean }[] = [{ id: rootId, expanded: false }];
+          while (stack.length > 0) {
+            const top = stack.pop();
+            if (!top || consumed.has(top.id)) continue;
+            const v = nodes[top.id];
+            if (!v) {
+              consumed.set(top.id, []);
+              continue;
+            }
+            if (!top.expanded) {
+              stack.push({ id: top.id, expanded: true });
+              for (let i = v.children.length - 1; i >= 0; i--) {
+                const cid = v.children[i];
+                if (cid !== undefined && !consumed.has(cid)) stack.push({ id: cid, expanded: false });
+              }
+              continue;
+            }
+            const vNative = ops.nativeOf(v.interval);
+            if (vNative.length === 0) {
+              consumed.set(top.id, []);
+              continue;
+            }
+            if (v.range.index !== entryIndex && compiled.clients[v.range.index]?.profile === entry.profile) {
+              consumed.set(top.id, vNative);
+              continue;
+            }
+            const desc: T[] = [];
+            for (const cid of v.children) {
+              const cc = consumed.get(cid);
+              if (cc && cc.length > 0) ops.appendDisjoint(desc, cc);
+            }
+            consumed.set(top.id, desc);
+          }
+        };
+        for (const ownId of ownNodeIds) {
+          const u = nodes[ownId];
+          if (!u) continue;
+          const uNative = ops.nativeOf(u.interval);
+          if (uNative.length === 0) continue;
+          if (u.children.length === 0) return false;
+          const desc: T[] = [];
+          for (const cid of u.children) {
+            ensure(cid);
+            const cc = consumed.get(cid);
+            if (cc && cc.length > 0) ops.appendDisjoint(desc, cc);
+          }
+          if (desc.length === 0 || ops.split(uNative, desc).remaining.length > 0) return false;
+        }
+        return true;
+      };
+      if (
+        coveredBySameProfileId(forest.v4Nodes, ownV4, V4_OPS) &&
+        coveredBySameProfileId(forest.v6Nodes, ownV6, V6_OPS)
+      ) {
+        return {
+          canName,
+          profile: "unreachable",
+          allOwnedRangesCoveredForNaming,
+          profileOnlyByFallthrough: false,
+        };
+      }
+    }
     return {
       canName,
       profile: "unknown",
@@ -1062,6 +1144,16 @@ function computeDraftReachability(
 
   // 2) Owned range path: check whether any native IP in an owned range escapes more-specific
   //    descendants' admissions and can be admitted by `draftRule` (by IP or by MAC).
+  const draftUnknownNets = draftRule.unknownNetworkIds;
+  const coversDraftUnknowns = (rule: CompiledProfileAdmission): boolean => {
+    if (draftUnknownNets.size === 0) return false;
+    if (rule.unknownNetworkIds.size < draftUnknownNets.size) return false;
+    for (const netId of draftUnknownNets) {
+      if (!rule.unknownNetworkIds.has(netId)) return false;
+    }
+    return true;
+  };
+
   const checkFamilyProfileReach = <T,>(
     nodes: readonly ForestNodeLike<T>[],
     ownNodeIds: readonly number[],
@@ -1070,6 +1162,7 @@ function computeDraftReachability(
     if (ownNodeIds.length === 0) return "unreachable";
     const certainConsumed = new Map<number, T[]>();
     const upperConsumed = new Map<number, T[]>();
+    const unknownNetConsumed = draftRule.hasUnknownNetworks ? new Map<number, T[]>() : null;
 
     const ensureSubtreeConsumed = (rootId: number) => {
       if (certainConsumed.has(rootId)) return;
@@ -1082,6 +1175,7 @@ function computeDraftReachability(
         if (!v) {
           certainConsumed.set(top.id, []);
           upperConsumed.set(top.id, []);
+          unknownNetConsumed?.set(top.id, []);
           continue;
         }
         if (!top.expanded) {
@@ -1098,36 +1192,49 @@ function computeDraftReachability(
         if (vNative.length === 0) {
           certainConsumed.set(top.id, []);
           upperConsumed.set(top.id, []);
+          unknownNetConsumed?.set(top.id, []);
           continue;
         }
         const descCertain: T[] = [];
         const descUpper: T[] = [];
+        const descUnknownNet: T[] = [];
         for (const cid of v.children) {
           const cc = certainConsumed.get(cid);
           if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
           const uc = upperConsumed.get(cid);
           if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
+          if (unknownNetConsumed) {
+            const unc = unknownNetConsumed.get(cid);
+            if (unc && unc.length > 0) ops.appendDisjoint(descUnknownNet, unc);
+          }
         }
         if (v.range.index === entryIndex) {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
+          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
         const other = compiled.clients[v.range.index];
         if (!other?.profile) {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
+          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
         const rule = admissions.getRuleInfo(other.profile);
         if (rule === null || rule.kind === "none") {
           certainConsumed.set(top.id, descCertain);
           upperConsumed.set(top.id, descUpper);
+          unknownNetConsumed?.set(top.id, descUnknownNet);
           continue;
         }
-        if (rule.kind === "all") {
+        // Correlated identical/subsuming admission (including unread networks): any `(mac, ip)`
+        // admitted by `draftRule` is already intercepted at `v`, and any denied by `v` also fails
+        // `draftRule`, so `v` consumes 100% of `vNative` for `draftRule`'s reachability.
+        if (rule.kind === "all" || admissions.ruleSubsumes(other.profile, entry.profile)) {
           certainConsumed.set(top.id, vNative);
           upperConsumed.set(top.id, vNative);
+          unknownNetConsumed?.set(top.id, vNative);
           continue;
         }
         const availCertain = descCertain.length > 0 ? ops.split(vNative, descCertain).remaining : vNative;
@@ -1142,6 +1249,18 @@ function computeDraftReachability(
             : descUpper;
         certainConsumed.set(top.id, nextCertain);
         upperConsumed.set(top.id, nextUpper);
+        if (unknownNetConsumed) {
+          if (coversDraftUnknowns(rule)) {
+            unknownNetConsumed.set(top.id, vNative);
+          } else {
+            const nextUnk = sp.intersected
+              ? sp.remaining.length === 0
+                ? vNative
+                : ops.union(descUnknownNet, sp.admitted)
+              : descUnknownNet;
+            unknownNetConsumed.set(top.id, nextUnk);
+          }
+        }
       }
     };
 
@@ -1187,22 +1306,31 @@ function computeDraftReachability(
 
       let possibleAvail: T[];
       let certainAvail: T[];
+      let unknownNetAvail: T[] = uNative;
       if (u.children.length === 0) {
         possibleAvail = uNative;
         certainAvail = uNative;
       } else {
         const descCertain: T[] = [];
         const descUpper: T[] = [];
+        const descUnknownNet: T[] = [];
         for (const cid of u.children) {
           ensureSubtreeConsumed(cid);
           const cc = certainConsumed.get(cid);
           if (cc && cc.length > 0) ops.appendDisjoint(descCertain, cc);
           const uc = upperConsumed.get(cid);
           if (uc && uc.length > 0) ops.appendDisjoint(descUpper, uc);
+          if (unknownNetConsumed) {
+            const unc = unknownNetConsumed.get(cid);
+            if (unc && unc.length > 0) ops.appendDisjoint(descUnknownNet, unc);
+          }
         }
         possibleAvail = descCertain.length > 0 ? ops.split(uNative, descCertain).remaining : uNative;
         if (possibleAvail.length === 0) continue;
         certainAvail = descUpper.length > 0 ? ops.split(uNative, descUpper).remaining : uNative;
+        if (unknownNetConsumed) {
+          unknownNetAvail = descUnknownNet.length > 0 ? ops.split(uNative, descUnknownNet).remaining : uNative;
+        }
       }
 
       if (draftRule.kind === "all") {
@@ -1333,7 +1461,7 @@ function computeDraftReachability(
         }
       }
 
-      if (draftRule.hasUnknownNetworks) {
+      if (draftRule.hasUnknownNetworks && unknownNetAvail.length > 0) {
         familyUnknown = true;
       }
     }

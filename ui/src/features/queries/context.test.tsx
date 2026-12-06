@@ -720,6 +720,95 @@ describe("the profile the client list gives a source, in the edge's order (unit)
     expect(resKeep.possibleMacOverride).toBeUndefined();
     expect(elapsedKeep).toBeLessThan(1000);
   });
+
+  it("reuses compiled rule/piece outcomes across 4,096 MACs, 110 nested IPv6 ranges, and 640 client groups (shared, copy, copy-plus-delta, deep, and small controls)", () => {
+    const mkMac = (i: number) =>
+      `02:aa:${((i >> 16) & 0xff).toString(16).padStart(2, "0")}:${((i >> 8) & 0xff).toString(16).padStart(2, "0")}:${(i & 0xff).toString(16).padStart(2, "0")}:01`;
+    const all4096 = Array.from({ length: 4096 }, (_, i) => mkMac(i));
+    const groupRefs: { client: string }[] = [];
+    const baseClients: ClientDef[] = [client("room", all4096, ["2001:db8::/17"], "only-first")];
+    const baseProfiles: ProfileDef[] = [{ ...stock, id: "only-first", admitted_sources: [{ network: "m0" }] }];
+    const baseNets: NetworkDef[] = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "m0", name: "M0", entries: [mkMac(0)], system: false },
+    ];
+    for (let g = 0; g < 640; g++) {
+      const name = `grp-${g}`;
+      groupRefs.push({ client: name });
+      baseClients.push(client(name, [mkMac(10000 + g)], [`2001:db9:${g.toString(16)}::/48`], null));
+      baseProfiles.push({ ...stock, id: `grp-prof-${g}`, admitted_sources: [{ client: name }] });
+    }
+
+    // 1) Shared rule across 110 nested IPv6 ranges:
+    const sharedClients = [
+      ...baseClients,
+      ...Array.from({ length: 110 }, (_, d) => client(`v6-${d}`, [], [`2001:db8::/${18 + d}`], "shared-rule")),
+    ];
+    const sharedProfiles = [...baseProfiles, { ...stock, id: "shared-rule", admitted_sources: groupRefs }];
+    const tShared = performance.now();
+    const resShared = chooseProfile({ device: "room", address: "2001:db8::1" }, sharedClients, sharedProfiles, null, baseNets);
+    expect(performance.now() - tShared).toBeLessThan(500);
+    expect(resShared.dependsOnMac).toMatchObject({ profile: "only-first", entry: "room", reason: "partial_macs" });
+    expect(new Set(resShared.feasibleProfiles)).toEqual(new Set(["only-first", "shared-rule"]));
+
+    // 2) Copy control: 110 distinct profile IDs copying the same 640 client-group refs:
+    const copyProfiles = [
+      ...baseProfiles,
+      ...Array.from({ length: 110 }, (_, d) => ({ ...stock, id: `copy-p-${d}`, admitted_sources: groupRefs.map((x) => ({ ...x })) })),
+    ];
+    const copyClients = [
+      ...baseClients,
+      ...Array.from({ length: 110 }, (_, d) => client(`v6-${d}`, [], [`2001:db8::/${18 + d}`], `copy-p-${d}`)),
+    ];
+    const tCopy = performance.now();
+    const resCopy = chooseProfile({ device: "room", address: "2001:db8::1" }, copyClients, copyProfiles, null, baseNets);
+    expect(performance.now() - tCopy).toBeLessThan(500);
+    expect(new Set(resCopy.feasibleProfiles)).toEqual(new Set(["only-first", "copy-p-109"]));
+
+    // 3) Copy-plus-delta control: 110 distinct profiles each sharing 640 groups + 1 unique unconfigured MAC:
+    const deltaNets = [
+      ...baseNets,
+      ...Array.from({ length: 110 }, (_, d) => ({ id: `dnet-${d}`, name: `D${d}`, entries: [mkMac(30000 + d)], system: false })),
+    ];
+    const deltaProfiles = [
+      ...baseProfiles,
+      ...Array.from({ length: 110 }, (_, d) => ({ ...stock, id: `dp-${d}`, admitted_sources: [...groupRefs, { network: `dnet-${d}` }] })),
+    ];
+    const deltaClients = [
+      ...baseClients,
+      ...Array.from({ length: 110 }, (_, d) => client(`v6-${d}`, [], [`2001:db8::/${18 + d}`], `dp-${d}`)),
+    ];
+    const tDelta = performance.now();
+    const resDelta = chooseProfile({ device: "room", address: "2001:db8::1" }, deltaClients, deltaProfiles, null, deltaNets);
+    expect(performance.now() - tDelta).toBeLessThan(500);
+    expect(resDelta.feasibleProfiles).toHaveLength(111);
+
+    // 4) Deep distinct control: 110 nested IPv6 ranges each admitting a distinct MAC of `room`:
+    const deepNets = [
+      ...baseNets,
+      ...Array.from({ length: 110 }, (_, d) => ({ id: `deep-net-${d}`, name: `Deep${d}`, entries: [mkMac(1 + d)], system: false })),
+    ];
+    const deepProfiles = [
+      { ...stock, id: "only-first", admitted_sources: [{ network: "m0" }] },
+      ...Array.from({ length: 110 }, (_, d) => ({ ...stock, id: `deep-p-${d}`, admitted_sources: [{ network: `deep-net-${d}` }] })),
+    ];
+    const deepClients = [
+      client("room", all4096, ["2001:db8::/17"], "only-first"),
+      ...Array.from({ length: 110 }, (_, d) => client(`v6-${d}`, [], [`2001:db8::/${18 + d}`], `deep-p-${d}`)),
+    ];
+    const tDeep = performance.now();
+    const resDeep = chooseProfile({ device: "room", address: "2001:db8::1" }, deepClients, deepProfiles, null, deepNets);
+    expect(performance.now() - tDeep).toBeLessThan(500);
+    expect(resDeep.feasibleProfiles).toHaveLength(111);
+
+    // 5) Small control: 2-MAC partial room + /32 fallback:
+    const smallClients = [
+      client("room", [mkMac(0), mkMac(1)], ["10.0.0.0/24"], "only-first"),
+      client("newer", [], ["10.0.0.5/32"], "default"),
+    ];
+    const resSmall = chooseProfile({ device: "room", address: "10.0.0.5" }, smallClients, [stock, baseProfiles[0]!], "default", baseNets);
+    expect(new Set(resSmall.feasibleProfiles)).toEqual(new Set(["only-first", "default"]));
+  });
 });
 
 describe("the record's page", () => {
@@ -1414,6 +1503,147 @@ describe("the record's page", () => {
     const why = await panel("Why this profile");
     await within(why).findByText(/This differs from the profile applied then/, {}, T);
     expect(why).not.toHaveTextContent(/record does not hold the device.s MAC/);
+  });
+
+  it("renders all distinct feasible paths for multi-path historical MAC+range records and bounds large-fleet alternatives", async () => {
+    const macA = "02:00:00:00:01:01";
+    const macB = "02:00:00:00:01:02";
+    const macC = "02:00:00:00:01:03";
+    const macD = "02:00:00:00:01:04";
+    const macU = "02:00:00:00:01:99";
+    const cidr24 = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+    const cidr32 = `${record.source_addr}/32`;
+
+    const allowA = { ...stock, id: "allow-a", name: "AllowA", admitted_sources: [{ network: "net-a" }] };
+    const allowU = { ...stock, id: "allow-u", name: "AllowU", admitted_sources: [{ network: "net-u" }] };
+    const profQ = { ...stock, id: "prof-q", name: "ProfQ", admitted_sources: [{ network: "net-a" }] };
+    const profR = { ...stock, id: "prof-r", name: "ProfR", admitted_sources: [{ network: "everyone" }] };
+    const profS = { ...stock, id: "prof-s", name: "ProfS", admitted_sources: [{ network: "everyone" }] };
+    const appliedProf = { ...stock, id: record.profile, name: "Applied", admitted_sources: [{ network: "everyone" }] };
+    const nets = [
+      { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+      { id: "net-a", name: "NetA", entries: [macA], system: false },
+      { id: "net-u", name: "NetU", entries: [macU], system: false },
+    ];
+
+    // Scenario A: former /24 owner (`record.device`) now has [A, B] -> allow-a (admitting A only),
+    // /32 (`newer`) supplies `record.profile` for B and MAC-less path, plus `other1 -> prof-r` and `other2 -> prof-s`.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, appliedProf, allowA, profR, profS]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA, macB], source_ips: [cidr24], tags: [], profile: "allow-a" },
+          { name: "newer", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: record.profile },
+          { name: "other1", position: 2, macs: [macC], source_ips: [], tags: [], profile: "prof-r" },
+          { name: "other2", position: 3, macs: [macD], source_ips: [], tags: [], profile: "prof-s" },
+        ]),
+      },
+    ]);
+    const vA = renderApp(`/queries/${recordId(2)}`);
+    const whyA = await panel("Why this profile");
+    const nowA = (await within(whyA).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowA).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+    expect(nowA).toHaveTextContent(
+      `Another MAC of ${record.device}, or a source-range match without ${record.device}'s MAC, gets profile ${record.profile} through client entry newer (its source range ${cidr32} holds the address).`,
+    );
+    expect(nowA).toHaveTextContent("listed on another client entry such as other1 (profile prof-r) or other2 (profile prof-s).");
+    expect(whyA).not.toHaveTextContent("This differs from the profile applied then.");
+    vA.unmount();
+
+    // Scenario B1 (reverse): /32 (`newer`) admits unconfigured MAC (`allow-u`), default = `default`,
+    // `record.device` has [A] -> `prof-q` (full MAC admission), plus `other1 -> prof-r` and `other2 -> prof-s`.
+    // When `record.profile` is applied by `other2` (or reachable as `allow-u`), all distinct paths render truthfully with no spurious diff.
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, appliedProf, allowU, profQ, profR]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA], source_ips: [cidr24], tags: [], profile: "prof-q" },
+          { name: "newer", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: "allow-u" },
+          { name: "other1", position: 2, macs: [macC], source_ips: [], tags: [], profile: "prof-r" },
+          { name: "other2", position: 3, macs: [macD], source_ips: [], tags: [], profile: record.profile },
+        ]),
+      },
+    ]);
+    const vB1 = renderApp(`/queries/${recordId(2)}`);
+    const whyB1 = await panel("Why this profile");
+    const nowB1 = (await within(whyB1).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowB1).toHaveTextContent("the profile allow-u admits a MAC address that is not listed on another client entry.");
+    expect(nowB1).toHaveTextContent(
+      `On the source-range path, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
+    );
+    expect(nowB1).toHaveTextContent(
+      `If the device carries ${record.device}'s MAC, it gets profile prof-q through client entry ${record.device} (by MAC).`,
+    );
+    expect(nowB1).toHaveTextContent(`other2 (profile ${record.profile}) or other1 (profile prof-r).`);
+    expect(whyB1).not.toHaveTextContent("This differs from the profile applied then.");
+    vB1.unmount();
+
+    // Scenario B2 (combined partial MAC + unconfigured MAC): `record.device` has [A, B] -> `allow-a`,
+    // `newer` /32 -> `allow-u`, default = `default`, plus `other1 -> prof-r` and `other2 -> prof-s` (none matching `record.profile` -> diff notice shown).
+    mockApi([
+      { method: "GET", path: "/profiles", body: page([stock, appliedProf, allowA, allowU, profR, profS]) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      {
+        method: "GET",
+        path: "/clients",
+        body: page([
+          { name: record.device, position: 0, macs: [macA, macB], source_ips: [cidr24], tags: [], profile: "allow-a" },
+          { name: "newer", position: 1, macs: [], source_ips: [cidr32], tags: [], profile: "allow-u" },
+          { name: "other1", position: 2, macs: [macC], source_ips: [], tags: [], profile: "prof-r" },
+          { name: "other2", position: 3, macs: [macD], source_ips: [], tags: [], profile: "prof-s" },
+        ]),
+      },
+    ]);
+    const vB2 = renderApp(`/queries/${recordId(2)}`);
+    const whyB2 = await panel("Why this profile");
+    const nowB2 = (await within(whyB2).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowB2).toHaveTextContent(`the profile allow-a admits some of the MACs of the client entry ${record.device}, not all.`);
+    expect(nowB2).toHaveTextContent(`Another MAC of ${record.device} gets the default profile (default).`);
+    expect(nowB2).toHaveTextContent(
+      `If the record matched by source range without ${record.device}'s MAC, an admitted unconfigured MAC gets profile allow-u through client entry newer (its source range ${cidr32} holds the address); otherwise it gets the default profile (default).`,
+    );
+    expect(nowB2).toHaveTextContent("other1 (profile prof-r) or other2 (profile prof-s).");
+    expect(whyB2).toHaveTextContent("This differs from the profile applied then.");
+    vB2.unmount();
+
+    // Large fleet bounded rendering: 10 distinct configured MAC alternatives where the last matches `record.profile`:
+    // prioritizes `record.profile` into the shown slice, bounds rendered list to 4, and summarizes remaining count.
+    const fleetProfiles = [
+      stock,
+      appliedProf,
+      ...Array.from({ length: 9 }, (_, i) => ({ ...stock, id: `fleet-p-${i}`, name: `Fleet${i}`, admitted_sources: [{ network: "everyone" }] })),
+    ];
+    const fleetClients = [
+      { name: record.device, position: 0, macs: [], source_ips: [cidr32], tags: [], profile: "default" },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        name: `fleet-c-${i}`,
+        position: i + 1,
+        macs: [`02:00:00:00:02:${i.toString(16).padStart(2, "0")}`],
+        source_ips: [],
+        tags: [],
+        profile: `fleet-p-${i}`,
+      })),
+      { name: "fleet-match", position: 10, macs: ["02:00:00:00:02:ff"], source_ips: [], tags: [], profile: record.profile },
+    ];
+    mockApi([
+      { method: "GET", path: "/profiles", body: page(fleetProfiles) },
+      { method: "GET", path: "/networks", body: page(nets) },
+      { method: "GET", path: "/clients", body: page(fleetClients) },
+    ]);
+    const vFleet = renderApp(`/queries/${recordId(2)}`);
+    const whyFleet = await panel("Why this profile");
+    const nowFleet = (await within(whyFleet).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+    expect(nowFleet).toHaveTextContent(`fleet-match (profile ${record.profile})`);
+    expect(nowFleet).toHaveTextContent("or 6 more configured MAC alternatives");
+    expect(nowFleet.textContent).not.toContain("fleet-c-8");
+    expect(whyFleet).not.toHaveTextContent("This differs from the profile applied then.");
+    vFleet.unmount();
   });
 
   it("says what is known to have changed since: core's built versions and the profile's journal, and what it does not cover", async () => {

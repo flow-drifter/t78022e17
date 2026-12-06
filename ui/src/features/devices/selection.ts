@@ -452,6 +452,10 @@ export interface CompiledProfileAdmission {
   admitsAllV4: boolean;
   admitsAllV6: boolean;
   hasUnknownNetworks: boolean;
+  /** Canonical deduplicated `admitted_sources` keys (e.g. `c:<name>`, `n:<id>`) for exact subsumption even with unread networks. */
+  canonicalRefKeys?: ReadonlySet<string>;
+  /** Unread network IDs referenced by this rule (empty when networks are loaded or unused). */
+  unknownNetworkIds: ReadonlySet<string>;
   /** Lazily cached check for at least one MAC in `macPieces` not owned by any client entry. */
   hasUnconfiguredMac?: boolean;
   /** Lazily cached per-piece unconfigured MAC sets (shares unconfigured subsets across profiles). */
@@ -530,6 +534,7 @@ const DENY_ALL_RULE: CompiledProfileAdmission = {
   admitsAllV4: false,
   admitsAllV6: false,
   hasUnknownNetworks: false,
+  unknownNetworkIds: EMPTY_MAC_SET,
   hasUnconfiguredMac: false,
 };
 
@@ -648,6 +653,30 @@ export class CompiledAdmissions {
     if (!profileId || !this.profilesById) return false;
     const rule = this.getRule(profileId);
     return rule !== null && rule.kind !== "all" && rule.hasUnknownNetworks;
+  }
+
+  /**
+   * Whether `childProfileId` is guaranteed to admit every `(mac, ip)` admitted by `targetProfileId`,
+   * even when profile or network definitions are unread (identical profile ID, identical compiled
+   * admission rule, unconditional admission, or canonical source-ref superset).
+   */
+  ruleSubsumes(childProfileId: string | null | undefined, targetProfileId: string | null | undefined): boolean {
+    if (!targetProfileId) return true;
+    if (!childProfileId) return false;
+    if (childProfileId === targetProfileId) return true;
+    if (!this.profilesById) return this.assumeWithoutProfiles;
+    const targetRule = this.getRule(targetProfileId);
+    if (targetRule === null || targetRule.kind === "none") return true;
+    const childRule = this.getRule(childProfileId);
+    if (childRule === null || childRule.kind === "none") return false;
+    if (childRule === targetRule || childRule.kind === "all") return true;
+    const targetKeys = targetRule.canonicalRefKeys;
+    const childKeys = childRule.canonicalRefKeys;
+    if (!targetKeys || !childKeys || targetKeys.size > childKeys.size) return false;
+    for (const k of targetKeys) {
+      if (!childKeys.has(k)) return false;
+    }
+    return true;
   }
 
   /** Checks whether `profileId` admits `(mac, ip)`, distinguishing denied vs unread dependencies or missing address/MAC. */
@@ -1208,6 +1237,7 @@ export class CompiledAdmissions {
     const macSources: { key: string; macs: ReadonlySet<string> }[] = [];
     let hasEveryone = false;
     let hasUnknownNetworks = false;
+    let unknownNetSet: Set<string> | null = null;
 
     for (const { key, ref } of canonicalRefs) {
       if ("client" in ref) {
@@ -1224,6 +1254,8 @@ export class CompiledAdmissions {
       const piece = this.getNetworkPiece(ref.network);
       if (piece === null) {
         hasUnknownNetworks = true;
+        if (!unknownNetSet) unknownNetSet = new Set<string>();
+        unknownNetSet.add(ref.network);
         continue;
       }
       if (piece.v4Intervals.length > 0) v4Sources.push({ key, ivs: piece.v4Intervals, count: piece.v4Count });
@@ -1475,6 +1507,8 @@ export class CompiledAdmissions {
       admitsAllV4,
       admitsAllV6,
       hasUnknownNetworks,
+      canonicalRefKeys: refKeysSet,
+      unknownNetworkIds: unknownNetSet ?? EMPTY_MAC_SET,
     };
     this.ruleBySourceKey.set(sourceKey, compiledRule);
     this.cache.set(profileId, compiledRule);
@@ -1532,6 +1566,8 @@ export function evaluateAt(
     }
   }
 
+  const skippedUnknownProfiles: string[] = [];
+
   if (macIdx !== undefined && macClient && macClient.profile) {
     const res = admissions.check(macClient.profile, mac, ip);
     if (res.status === "admitted") {
@@ -1542,16 +1578,19 @@ export function evaluateAt(
         profileClient: { index: macIdx, entry: macClient, matchedBy: "mac" },
       };
     }
-    if (res.status === "unknown" && (skipOtherUnknown === undefined || macIdx === skipOtherUnknown)) {
-      return {
-        naming,
-        profileId: null,
-        source: "unknown",
-        profileClient: null,
-        unknownCause: res.cause,
-        unknownProfile: macClient.profile,
-        unknownClientIndex: macIdx,
-      };
+    if (res.status === "unknown") {
+      if (skipOtherUnknown === undefined || macIdx === skipOtherUnknown) {
+        return {
+          naming,
+          profileId: null,
+          source: "unknown",
+          profileClient: null,
+          unknownCause: res.cause,
+          unknownProfile: macClient.profile,
+          unknownClientIndex: macIdx,
+        };
+      }
+      skippedUnknownProfiles.push(macClient.profile);
     }
   }
 
@@ -1567,16 +1606,24 @@ export function evaluateAt(
         profileClient: { index, entry: c, matchedBy: "source_range" },
       };
     }
-    if (res.status === "unknown" && (skipOtherUnknown === undefined || index === skipOtherUnknown)) {
-      return {
-        naming,
-        profileId: null,
-        source: "unknown",
-        profileClient: null,
-        unknownCause: res.cause,
-        unknownProfile: c.profile,
-        unknownClientIndex: index,
-      };
+    if (res.status === "unknown") {
+      // Conditioning on an earlier unknown entry denying `(mac, ip)` also implies any later entry
+      // whose admission is subsumed by it (identical profile/rule or subset of refs) denies `(mac, ip)`.
+      if (skippedUnknownProfiles.some((p) => admissions.ruleSubsumes(p, c.profile))) {
+        continue;
+      }
+      if (skipOtherUnknown === undefined || index === skipOtherUnknown) {
+        return {
+          naming,
+          profileId: null,
+          source: "unknown",
+          profileClient: null,
+          unknownCause: res.cause,
+          unknownProfile: c.profile,
+          unknownClientIndex: index,
+        };
+      }
+      skippedUnknownProfiles.push(c.profile);
     }
   }
 
@@ -1598,7 +1645,10 @@ export function evaluateAt(
         source: "default",
         profileClient: null,
       };
-    } else if (res.status === "unknown") {
+    } else if (
+      res.status === "unknown" &&
+      !skippedUnknownProfiles.some((p) => admissions.ruleSubsumes(p, defaultProfile))
+    ) {
       defaultOutcome = {
         naming,
         profileId: null,

@@ -12,8 +12,22 @@
 // whenever the logged identity could have matched by MAC or by source range.
 import { normalizeMac, normalizeMacKey } from "@/components/patterns/inputs";
 import type { ClientDef, NetworkDef, ProfileDef } from "@/api/types";
-import { parseIp, parseIpExact, rangeContains, v4PiecesContainPoint, v6PiecesContainPoint } from "@/lib/net";
-import { CompiledAdmissions, compileClients, rangeMatchesForIp, ruleHasMac } from "@/features/devices/selection";
+import {
+  parseIp,
+  parseIpExact,
+  rangeContains,
+  v4IntervalsContainPoint,
+  v6IntervalsContainPoint,
+  type V4Interval,
+  type V6Interval,
+} from "@/lib/net";
+import {
+  CompiledAdmissions,
+  compileClients,
+  rangeMatchesForIp,
+  ruleHasMac,
+  type CompiledProfileAdmission,
+} from "@/features/devices/selection";
 
 export type PassedOver = {
   entry: string;
@@ -31,6 +45,15 @@ export type SingleThrough =
   | { kind: "mac_or_range_entry"; entry: string; range: string }
   | { kind: "default" }
   | { kind: "none" };
+
+export interface PathOutcome {
+  /** Profile chosen on this path, or null when refused. */
+  profile: string | null;
+  /** How the profile (or refusal) is reached on this path. */
+  through: SingleThrough;
+  /** True when this outcome only triggers for an unconfigured MAC admitted by `profile`. */
+  byUnconfiguredMac?: boolean;
+}
 
 export interface ProfileChoice {
   /** The profile chosen; null when no step gives one (the edge refuses the query). */
@@ -91,7 +114,13 @@ export interface ProfileChoice {
     dependsOnMac?: { profile: string; entry: string; reason: "unconfigured_mac" };
     /** All profile IDs reachable on the MAC-less / unconfigured-MAC range path. */
     reachableProfiles?: string[];
+    /** Distinct concrete outcomes along the MAC-less / unconfigured-MAC range path. */
+    outcomes?: PathOutcome[];
   };
+  /** Distinct concrete outcomes across the named client's own configured MACs when MAC-uncertain. */
+  ownedMacOutcomes?: PathOutcome[];
+  /** Distinct concrete outcomes along the range / MAC-less / unconfigured-MAC path when MAC-uncertain. */
+  rangeOutcomes?: PathOutcome[];
   /** Complete set of concrete profile IDs reachable across all feasible paths for this record. */
   feasibleProfiles?: string[];
   /** True when an admission check on a feasible path returned `unknown`, preventing a definite difference claim. */
@@ -174,6 +203,171 @@ export function chooseProfile(
         : [];
   const dependsEntryName = (macOrRangeAmbiguous ? named.name : macEntry?.name) ?? (hasClientName ? (source.device ?? "") : "");
 
+  // Per-call caches keyed by compiled rule and shared interval/MAC pieces so deep nested ranges
+  // (e.g. 110 nested IPv6 prefixes referencing 640 client groups) evaluate each rule/piece once.
+  const ipAdmittedByRule = new Map<CompiledProfileAdmission, boolean>();
+  const v4PieceHit = new Map<readonly V4Interval[], boolean>();
+  const v6PieceHit = new Map<readonly V6Interval[], boolean>();
+
+  const ruleAdmitsParsedIp = (rule: CompiledProfileAdmission): boolean => {
+    const cached = ipAdmittedByRule.get(rule);
+    if (cached !== undefined) return cached;
+    let ok = false;
+    if (rule.kind === "all") {
+      ok = parsedIp !== null;
+    } else if (rule.kind !== "none" && parsedIp !== null) {
+      if (parsedIp.family === 4) {
+        for (const piece of rule.v4Pieces) {
+          let hit = v4PieceHit.get(piece);
+          if (hit === undefined) {
+            hit = v4IntervalsContainPoint(piece, parsedIp.value);
+            v4PieceHit.set(piece, hit);
+          }
+          if (hit) {
+            ok = true;
+            break;
+          }
+        }
+      } else {
+        for (const piece of rule.v6Pieces) {
+          let hit = v6PieceHit.get(piece);
+          if (hit === undefined) {
+            hit = v6IntervalsContainPoint(piece, parsedIp.value);
+            v6PieceHit.set(piece, hit);
+          }
+          if (hit) {
+            ok = true;
+            break;
+          }
+        }
+      }
+    }
+    ipAdmittedByRule.set(rule, ok);
+    return ok;
+  };
+
+  const ruleAdmitsIpOrAll = (rule: CompiledProfileAdmission): boolean =>
+    rule.kind === "all" || (parsedIp !== null && ruleAdmitsParsedIp(rule));
+
+  type CandidateCheckResult =
+    | { status: "admitted" | "denied" | "unknown" }
+    | { status: "depends_on_mac"; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" };
+
+  const makeCandidateChecker = (
+    pathMacs: readonly string[],
+    macPresenceUncertain: boolean,
+    pathAllowUnconf: boolean,
+  ): ((profileId: string) => CandidateCheckResult) => {
+    const byRule = new Map<CompiledProfileAdmission, CandidateCheckResult>();
+    const macSet = pathMacs.length > 0 ? new Set(pathMacs) : null;
+    const pieceOverlapsCache = macSet ? new Map<ReadonlySet<string>, boolean>() : null;
+
+    const pieceOverlaps = (piece: ReadonlySet<string>): boolean => {
+      if (!macSet || !pieceOverlapsCache) return false;
+      const cached = pieceOverlapsCache.get(piece);
+      if (cached !== undefined) return cached;
+      let hit = false;
+      if (piece.size <= macSet.size) {
+        for (const m of piece) {
+          if (macSet.has(m)) {
+            hit = true;
+            break;
+          }
+        }
+      } else {
+        for (const m of macSet) {
+          if (piece.has(m)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      pieceOverlapsCache.set(piece, hit);
+      return hit;
+    };
+
+    return (profileId: string): CandidateCheckResult => {
+      const rule = admissions.getRuleInfo(profileId);
+      if (rule === null || rule.kind === "none") return { status: "denied" };
+      const cached = byRule.get(rule);
+      if (cached) return cached;
+
+      let res: CandidateCheckResult;
+      if (ruleAdmitsIpOrAll(rule)) {
+        res = { status: "admitted" };
+      } else {
+        let hitPieces: ReadonlySet<string>[] | null = null;
+        if (macSet && rule.macPieces.length > 0) {
+          for (const piece of rule.macPieces) {
+            if (pieceOverlaps(piece)) {
+              if (!hitPieces) hitPieces = [piece];
+              else hitPieces.push(piece);
+              if (macPresenceUncertain) break;
+            }
+          }
+        }
+        if (hitPieces && macSet) {
+          if (macPresenceUncertain) {
+            res = { status: "depends_on_mac", reason: "mac_or_range" };
+          } else if (hitPieces.length === 1) {
+            const only = hitPieces[0];
+            let allHit = Boolean(only && only.size >= macSet.size);
+            if (allHit && only) {
+              for (const m of macSet) {
+                if (!only.has(m)) {
+                  allHit = false;
+                  break;
+                }
+              }
+            }
+            res = allHit ? { status: "admitted" } : { status: "depends_on_mac", reason: "partial_macs" };
+          } else {
+            let totalHitCap = 0;
+            for (const p of hitPieces) totalHitCap += p.size;
+            if (totalHitCap < macSet.size) {
+              res = { status: "depends_on_mac", reason: "partial_macs" };
+            } else if (macSet.size * hitPieces.length <= totalHitCap) {
+              let allHit = true;
+              for (const m of macSet) {
+                let found = false;
+                for (const p of hitPieces) {
+                  if (p.has(m)) {
+                    found = true;
+                    break;
+                  }
+                }
+                if (!found) {
+                  allHit = false;
+                  break;
+                }
+              }
+              res = allHit ? { status: "admitted" } : { status: "depends_on_mac", reason: "partial_macs" };
+            } else {
+              const matched = new Set<string>();
+              for (const p of hitPieces) {
+                for (const m of p) {
+                  if (macSet.has(m)) matched.add(m);
+                }
+              }
+              res = matched.size === macSet.size ? { status: "admitted" } : { status: "depends_on_mac", reason: "partial_macs" };
+            }
+          }
+        } else if (pathAllowUnconf && admissions.hasUnconfiguredAdmittedMac(rule)) {
+          res = { status: "depends_on_mac", reason: "unconfigured_mac" };
+        } else if (rule.hasUnknownNetworks) {
+          res = { status: "unknown" };
+        } else {
+          res = { status: "denied" };
+        }
+      }
+      byRule.set(rule, res);
+      return res;
+    };
+  };
+
+  const mainChecker = makeCandidateChecker(candidateMacs, macOrRangeAmbiguous, allowUnconfiguredMac);
+  const macLessChecker = makeCandidateChecker([], false, true);
+
   const passedOver: PassedOver[] = [];
   const tryEntry = (
     entry: ClientDef,
@@ -186,10 +380,7 @@ export function chooseProfile(
       passedOver.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
       return null;
     }
-    const a = admissions.checkCandidateMacs(entry.profile, candidateMacs, parsedIp, {
-      macPresenceUncertain: macOrRangeAmbiguous,
-      allowUnconfiguredMac,
-    });
+    const a = mainChecker(entry.profile);
     if (a.status === "admitted") return { profile: entry.profile };
     if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
     passedOver.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
@@ -202,6 +393,119 @@ export function chooseProfile(
     if (a.kind === "range_entry" && b.kind === "range_entry") return a.entry === b.entry && a.range === b.range;
     if (a.kind === "mac_or_range_entry" && b.kind === "mac_or_range_entry") return a.entry === b.entry && a.range === b.range;
     return true;
+  };
+
+  const singleThroughKey = (t: SingleThrough): string => {
+    if (t.kind === "mac_entry") return `m:${t.entry}`;
+    if (t.kind === "range_entry") return `r:${t.entry}:${t.range}`;
+    if (t.kind === "mac_or_range_entry") return `mr:${t.entry}:${t.range}`;
+    return t.kind;
+  };
+
+  interface FallthroughTable {
+    ipWinnerPos: number;
+    ipFallbackProfile: string | null;
+    ipFallbackEntry: string;
+    ipFallbackThrough: SingleThrough;
+    firstUnknownPos: number;
+    defaultUnknownOnIp: boolean;
+    macFallthroughWinner: Map<string, { profile: string; entry: string; range: string; pos: number }>;
+  }
+
+  let cachedFallthroughTable: FallthroughTable | null = null;
+  const getFallthroughTable = (): FallthroughTable => {
+    if (cachedFallthroughTable) return cachedFallthroughTable;
+
+    let ipWinnerPos = byRangeAll.length;
+    let ipFallbackProfile: string | null = null;
+    let ipFallbackEntry = "";
+    let ipFallbackThrough: SingleThrough = { kind: "none" };
+    let firstUnknownPos = byRangeAll.length;
+    let defaultUnknownOnIp = false;
+
+    for (let k = 0; k < byRangeAll.length; k++) {
+      const match = byRangeAll[k];
+      const c = match ? compiled.clients[match.index] : undefined;
+      if (!c?.profile) continue;
+      const rule = admissions.getRuleInfo(c.profile);
+      if (!rule || rule.kind === "none") continue;
+      if (ruleAdmitsParsedIp(rule)) {
+        ipWinnerPos = k;
+        ipFallbackProfile = c.profile;
+        ipFallbackEntry = c.name ?? "";
+        ipFallbackThrough = { kind: "range_entry", entry: c.name ?? "", range: match?.range ?? "" };
+        break;
+      }
+      if (firstUnknownPos === byRangeAll.length && rule.hasUnknownNetworks) {
+        firstUnknownPos = k;
+      }
+    }
+    if (ipFallbackProfile === null && defaultProfile) {
+      const defRule = admissions.getRuleInfo(defaultProfile);
+      if (defRule && defRule.kind !== "none") {
+        if (ruleAdmitsIpOrAll(defRule)) {
+          ipFallbackProfile = defaultProfile;
+          ipFallbackEntry = "";
+          ipFallbackThrough = { kind: "default" };
+        } else if (defRule.hasUnknownNetworks) {
+          defaultUnknownOnIp = true;
+        }
+      }
+    }
+
+    const macFallthroughWinner = new Map<string, { profile: string; entry: string; range: string; pos: number }>();
+    const seenFallthroughRules = new Set<CompiledProfileAdmission>();
+    const seenFallthroughPieces = new Set<ReadonlySet<string>>();
+    const macScanLimit = Math.min(ipWinnerPos, firstUnknownPos);
+    for (let k = 0; k < macScanLimit; k++) {
+      const match = byRangeAll[k];
+      const c = match ? compiled.clients[match.index] : undefined;
+      if (!c?.profile) continue;
+      const rule = admissions.getRuleInfo(c.profile);
+      if (!rule || rule.macPieces.length === 0 || seenFallthroughRules.has(rule)) continue;
+      seenFallthroughRules.add(rule);
+      const entryName = c.name ?? "";
+      const rangeStr = match?.range ?? "";
+      for (const piece of rule.macPieces) {
+        if (seenFallthroughPieces.has(piece)) continue;
+        seenFallthroughPieces.add(piece);
+        for (const m of piece) {
+          if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
+            macFallthroughWinner.set(m, { profile: c.profile, entry: entryName, range: rangeStr, pos: k });
+          }
+        }
+      }
+    }
+    if (
+      ipWinnerPos === byRangeAll.length &&
+      firstUnknownPos === byRangeAll.length &&
+      ipFallbackProfile === null &&
+      defaultProfile
+    ) {
+      const rule = admissions.getRuleInfo(defaultProfile);
+      if (rule && rule.macPieces.length > 0 && !seenFallthroughRules.has(rule)) {
+        for (const piece of rule.macPieces) {
+          if (seenFallthroughPieces.has(piece)) continue;
+          seenFallthroughPieces.add(piece);
+          for (const m of piece) {
+            if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
+              macFallthroughWinner.set(m, { profile: defaultProfile, entry: "", range: "", pos: byRangeAll.length });
+            }
+          }
+        }
+      }
+    }
+
+    cachedFallthroughTable = {
+      ipWinnerPos,
+      ipFallbackProfile,
+      ipFallbackEntry,
+      ipFallbackThrough,
+      firstUnknownPos,
+      defaultUnknownOnIp,
+      macFallthroughWinner,
+    };
+    return cachedFallthroughTable;
   };
 
   // Reuse `byRangeAll` and compiled interval/MAC admission lookup once for `parsedIp` instead of
@@ -220,67 +524,8 @@ export function chooseProfile(
     unconditionalPassedOver: PassedOver[];
     annotatePassedOver: (list: readonly PassedOver[]) => PassedOver[];
   } => {
-    const ipAdmittedCache = new Map<string, boolean>();
-    const profileAdmitsIp = (profileId: string): boolean => {
-      const cached = ipAdmittedCache.get(profileId);
-      if (cached !== undefined) return cached;
-      const rule = admissions.getRuleInfo(profileId);
-      const ok =
-        rule !== null &&
-        rule.kind !== "none" &&
-        (rule.kind === "all" ||
-          (parsedIp !== null &&
-            (parsedIp.family === 4
-              ? v4PiecesContainPoint(rule.v4Pieces, parsedIp.value)
-              : v6PiecesContainPoint(rule.v6Pieces, parsedIp.value))));
-      ipAdmittedCache.set(profileId, ok);
-      return ok;
-    };
-
-    let ipWinnerPos = byRangeAll.length;
-    let ipFallbackProfile: string | null = null;
-    let ipFallbackEntry = "";
-    for (let k = 0; k < byRangeAll.length; k++) {
-      const match = byRangeAll[k];
-      const c = match ? compiled.clients[match.index] : undefined;
-      if (c?.profile && profileAdmitsIp(c.profile)) {
-        ipWinnerPos = k;
-        ipFallbackProfile = c.profile;
-        ipFallbackEntry = c.name ?? "";
-        break;
-      }
-    }
-    if (ipFallbackProfile === null && defaultProfile && profileAdmitsIp(defaultProfile)) {
-      ipFallbackProfile = defaultProfile;
-    }
-
-    const macFallthroughWinner = new Map<string, { profile: string; entry: string; pos: number }>();
-    for (let k = 0; k < ipWinnerPos; k++) {
-      const match = byRangeAll[k];
-      const c = match ? compiled.clients[match.index] : undefined;
-      if (!c?.profile) continue;
-      const rule = admissions.getRuleInfo(c.profile);
-      if (!rule || rule.macPieces.length === 0) continue;
-      for (const piece of rule.macPieces) {
-        for (const m of piece) {
-          if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
-            macFallthroughWinner.set(m, { profile: c.profile, entry: c.name ?? "", pos: k });
-          }
-        }
-      }
-    }
-    if (ipWinnerPos === byRangeAll.length && ipFallbackProfile === null && defaultProfile) {
-      const rule = admissions.getRuleInfo(defaultProfile);
-      if (rule && rule.macPieces.length > 0) {
-        for (const piece of rule.macPieces) {
-          for (const m of piece) {
-            if (compiled.macOwner.has(m) && !macFallthroughWinner.has(m)) {
-              macFallthroughWinner.set(m, { profile: defaultProfile, entry: "", pos: byRangeAll.length });
-            }
-          }
-        }
-      }
-    }
+    const table = getFallthroughTable();
+    const { ipWinnerPos, ipFallbackProfile, ipFallbackEntry, macFallthroughWinner } = table;
 
     const isDifferentSameProfileSupplier = (supplierKind: "mac" | "range" | "default", supplierEntry: string): boolean => {
       if (choiceProfileId === null) return false;
@@ -297,19 +542,60 @@ export function chooseProfile(
       return choiceThrough.kind !== "default";
     };
 
+    // For multi-piece owner rules queried across many MACs, invert into a bounded Set of owned MACs
+    // once rather than scanning all 640 pieces for every MAC.
+    const ownerRuleMacCount = new Map<CompiledProfileAdmission, number>();
+    for (const [, ownerIdx] of compiled.macOwner) {
+      if (skipOwnerIdx !== undefined && ownerIdx === skipOwnerIdx) continue;
+      const owner = compiled.clients[ownerIdx];
+      if (!owner?.profile) continue;
+      const rule = admissions.getRuleInfo(owner.profile);
+      if (rule && rule.kind === "rules" && rule.macPieces.length > 8) {
+        ownerRuleMacCount.set(rule, (ownerRuleMacCount.get(rule) ?? 0) + 1);
+      }
+    }
+    const ownerRuleAdmittedSet = new Map<CompiledProfileAdmission, Set<string>>();
+    let materializedOwnerEntries = 0;
+    const MAX_OWNER_RULE_ENTRIES = 65536;
+    for (const [rule, count] of ownerRuleMacCount) {
+      if (count * rule.macPieces.length > rule.macUpperBound && materializedOwnerEntries + Math.min(rule.macUpperBound, compiled.macOwner.size) <= MAX_OWNER_RULE_ENTRIES) {
+        const set = new Set<string>();
+        for (const piece of rule.macPieces) {
+          for (const m of piece) {
+            if (compiled.macOwner.has(m)) set.add(m);
+          }
+        }
+        ownerRuleAdmittedSet.set(rule, set);
+        materializedOwnerEntries += set.size;
+      }
+    }
+    const ownerRuleHasMac = (rule: CompiledProfileAdmission, m: string): boolean => {
+      const fast = ownerRuleAdmittedSet.get(rule);
+      if (fast) return fast.has(m);
+      return ruleHasMac(rule, m);
+    };
+
     let conflict: { profile: string; entry: string; macClient: string; ownerIdx: number; stopPos: number } | null = null;
-    const overridesByProfile = new Map<string, { profile: string; entry: string; macClient: string }>();
+    const overridesByProfile = new Map<string, { override: { profile: string; entry: string; macClient: string }; isIpFallback: boolean }>();
     const allConfiguredMacProfileSet = new Set<string>();
     let alternateMacAttribution: { entry: string; macClient: string } | undefined;
     let minStopPos = Number.POSITIVE_INFINITY;
     const admittedRangeEntries = new Set<string>();
 
-    const recordOverride = (profile: string, entry: string, macClient: string, ownerIdx: number, stopPos: number) => {
+    const recordOverride = (
+      profile: string,
+      entry: string,
+      macClient: string,
+      ownerIdx: number,
+      stopPos: number,
+      isIpFallback: boolean,
+    ) => {
       if (!conflict) {
         conflict = { profile, entry, macClient, ownerIdx, stopPos };
       }
-      if (!overridesByProfile.has(profile)) {
-        overridesByProfile.set(profile, { profile, entry, macClient });
+      const existing = overridesByProfile.get(profile);
+      if (!existing || (existing.isIpFallback && !isIpFallback)) {
+        overridesByProfile.set(profile, { override: { profile, entry, macClient }, isIpFallback });
       }
     };
 
@@ -319,13 +605,13 @@ export function chooseProfile(
       if (owner?.profile) {
         const rule = admissions.getRuleInfo(owner.profile);
         if (rule !== null && rule.kind !== "none") {
-          const admitted = rule.kind === "all" || ruleHasMac(rule, configuredMac) || (parsedIp !== null && profileAdmitsIp(owner.profile));
+          const admitted = rule.kind === "all" || ownerRuleHasMac(rule, configuredMac) || (parsedIp !== null && ruleAdmitsParsedIp(rule));
           if (admitted) {
             minStopPos = -1;
             allConfiguredMacProfileSet.add(owner.profile);
             const ownerName = owner.name ?? "";
             if (owner.profile !== choiceProfileId) {
-              recordOverride(owner.profile, ownerName, ownerName, ownerIdx, -1);
+              recordOverride(owner.profile, ownerName, ownerName, ownerIdx, -1, false);
             } else if (!alternateMacAttribution && isDifferentSameProfileSupplier("mac", ownerName)) {
               alternateMacAttribution = { entry: ownerName, macClient: ownerName };
             }
@@ -341,7 +627,7 @@ export function chooseProfile(
         allConfiguredMacProfileSet.add(ft.profile);
         const ownerName = owner?.name ?? "";
         if (ft.profile !== choiceProfileId) {
-          recordOverride(ft.profile, ft.entry, ownerName, ownerIdx, ft.pos);
+          recordOverride(ft.profile, ft.entry, ownerName, ownerIdx, ft.pos, false);
         } else if (
           !alternateMacAttribution &&
           isDifferentSameProfileSupplier(ft.entry ? "range" : "default", ft.entry)
@@ -360,7 +646,7 @@ export function chooseProfile(
         allConfiguredMacProfileSet.add(ipFallbackProfile);
         const ownerName = owner?.name ?? "";
         if (ipFallbackProfile !== choiceProfileId) {
-          recordOverride(ipFallbackProfile, ipFallbackEntry, ownerName, ownerIdx, ipWinnerPos);
+          recordOverride(ipFallbackProfile, ipFallbackEntry, ownerName, ownerIdx, ipWinnerPos, true);
         } else if (
           !alternateMacAttribution &&
           isDifferentSameProfileSupplier(ipFallbackEntry ? "range" : "default", ipFallbackEntry)
@@ -370,40 +656,80 @@ export function chooseProfile(
       }
     }
 
+    const ruleAdmitsEligibleMac = new Map<CompiledProfileAdmission, boolean>();
+    const pieceHasEligibleMac = new Map<ReadonlySet<string>, boolean>();
     const profileAdmitsEligibleConfiguredMac = (profileId: string): boolean => {
       const rule = admissions.getRuleInfo(profileId);
       if (!rule || rule.macPieces.length === 0) return false;
+      const cached = ruleAdmitsEligibleMac.get(rule);
+      if (cached !== undefined) return cached;
+      let ok = false;
       if (rule.macUpperBound <= compiled.macOwner.size) {
         for (const piece of rule.macPieces) {
-          for (const m of piece) {
-            const ownerIdx = compiled.macOwner.get(m);
-            if (ownerIdx !== undefined && (skipOwnerIdx === undefined || ownerIdx !== skipOwnerIdx)) {
-              return true;
+          let pieceOk = pieceHasEligibleMac.get(piece);
+          if (pieceOk === undefined) {
+            pieceOk = false;
+            for (const m of piece) {
+              const ownerIdx = compiled.macOwner.get(m);
+              if (ownerIdx !== undefined && (skipOwnerIdx === undefined || ownerIdx !== skipOwnerIdx)) {
+                pieceOk = true;
+                break;
+              }
             }
+            pieceHasEligibleMac.set(piece, pieceOk);
           }
-        }
-        return false;
-      }
-      for (const [m, ownerIdx] of compiled.macOwner) {
-        if (skipOwnerIdx !== undefined && ownerIdx === skipOwnerIdx) continue;
-        if (ruleHasMac(rule, m)) return true;
-      }
-      return false;
-    };
-
-    const annotatePassedOver = (list: readonly PassedOver[]): PassedOver[] => {
-      let rangeCursor = 0;
-      return list.map((p) => {
-        let pos: number | undefined;
-        for (let k = rangeCursor; k < byRangeAll.length; k++) {
-          const match = byRangeAll[k];
-          const c = match ? compiled.clients[match.index] : undefined;
-          if (c && (c.name ?? "") === p.entry) {
-            pos = k;
-            rangeCursor = k + 1;
+          if (pieceOk) {
+            ok = true;
             break;
           }
         }
+      } else {
+        for (const piece of rule.macPieces) {
+          let pieceOk = pieceHasEligibleMac.get(piece);
+          if (pieceOk === undefined) {
+            pieceOk = false;
+            if (piece.size <= compiled.macOwner.size) {
+              for (const m of piece) {
+                const ownerIdx = compiled.macOwner.get(m);
+                if (ownerIdx !== undefined && (skipOwnerIdx === undefined || ownerIdx !== skipOwnerIdx)) {
+                  pieceOk = true;
+                  break;
+                }
+              }
+            } else {
+              for (const [m, ownerIdx] of compiled.macOwner) {
+                if (skipOwnerIdx !== undefined && ownerIdx === skipOwnerIdx) continue;
+                if (piece.has(m)) {
+                  pieceOk = true;
+                  break;
+                }
+              }
+            }
+            pieceHasEligibleMac.set(piece, pieceOk);
+          }
+          if (pieceOk) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      ruleAdmitsEligibleMac.set(rule, ok);
+      return ok;
+    };
+
+    const firstRangePosByName = new Map<string, number>();
+    for (let k = 0; k < byRangeAll.length; k++) {
+      const match = byRangeAll[k];
+      const c = match ? compiled.clients[match.index] : undefined;
+      const name = c?.name ?? "";
+      if (c && !firstRangePosByName.has(name)) {
+        firstRangePosByName.set(name, k);
+      }
+    }
+
+    const annotatePassedOver = (list: readonly PassedOver[]): PassedOver[] => {
+      return list.map((p) => {
+        const pos = firstRangePosByName.get(p.entry);
         if (p.why === "not_admitted" && p.profile && (admittedRangeEntries.has(p.entry) || profileAdmitsEligibleConfiguredMac(p.profile))) {
           return { ...p, conditionalOnMac: true, conditionalReason: "mac_admits" };
         }
@@ -417,7 +743,7 @@ export function chooseProfile(
     const unconditionalPassedOver = annotatedPassedOver.filter((p) => !p.conditionalOnMac);
     return {
       conflict,
-      possibleMacOverrides: [...overridesByProfile.values()],
+      possibleMacOverrides: [...overridesByProfile.values()].map((x) => x.override),
       allConfiguredMacProfiles: [...allConfiguredMacProfileSet],
       alternateMacAttribution,
       annotatedPassedOver,
@@ -426,112 +752,206 @@ export function chooseProfile(
     };
   };
 
-  // Computes the exact set of profile IDs reachable on the MAC-less / unconfigured-MAC range path
-  // (walking past `unconfigured_mac` entries to later range entries and default, while subtracting
-  // unconfigured MAC sets already intercepted by earlier entries).
-  const collectRangeReachableProfiles = (): { profiles: string[]; hasUnknown: boolean } => {
+  // Computes the exact set of profile IDs and concrete outcomes reachable on the MAC-less /
+  // unconfigured-MAC range path (walking past `unconfigured_mac` entries to later range entries
+  // and default, while subtracting unconfigured MAC sets already intercepted by earlier entries).
+  const collectRangeReachableProfiles = (): { profiles: string[]; outcomes: PathOutcome[]; hasUnknown: boolean } => {
     const out = new Set<string>();
+    const outcomes: PathOutcome[] = [];
+    const seenOutcomeKeys = new Set<string>();
+    const pushOutcome = (o: PathOutcome) => {
+      const k = `${o.profile ?? ""}\0${singleThroughKey(o.through)}\0${o.byUnconfiguredMac ? "u" : "d"}`;
+      if (seenOutcomeKeys.has(k)) return;
+      seenOutcomeKeys.add(k);
+      outcomes.push(o);
+      if (o.profile) out.add(o.profile);
+    };
     let hasUnknown = false;
+    const seenUnconfRules = new Set<CompiledProfileAdmission>();
     const coveredUnconfPieces = new Set<ReadonlySet<string>>();
-    const hasUncoveredUnconf = (profileId: string): boolean => {
-      const rule = admissions.getRuleInfo(profileId);
-      if (!rule) return false;
+    const coveredUnconfPieceList: ReadonlySet<string>[] = [];
+    let coveredUnconfUnion: Set<string> | null = null;
+    const hasUncoveredUnconf = (rule: CompiledProfileAdmission): boolean => {
+      if (seenUnconfRules.has(rule)) return false;
+      seenUnconfRules.add(rule);
       const pieces = admissions.getUnconfiguredMacPieces(rule);
       if (pieces.length === 0) return false;
       if (coveredUnconfPieces.size === 0) {
-        for (const p of pieces) coveredUnconfPieces.add(p);
+        for (const p of pieces) {
+          if (!coveredUnconfPieces.has(p)) {
+            coveredUnconfPieces.add(p);
+            coveredUnconfPieceList.push(p);
+          }
+        }
         return true;
       }
-      const prevPieces = [...coveredUnconfPieces];
+      const prevCount = coveredUnconfPieceList.length;
+      if (prevCount > 8 && !coveredUnconfUnion) {
+        coveredUnconfUnion = new Set<string>();
+        for (const p of coveredUnconfPieceList) {
+          for (const m of p) coveredUnconfUnion.add(m);
+        }
+      }
       let uncovered = false;
       for (const piece of pieces) {
         if (coveredUnconfPieces.has(piece)) continue;
-        for (const m of piece) {
-          if (prevPieces.every((s) => !s.has(m))) {
-            uncovered = true;
-            break;
+        if (coveredUnconfUnion) {
+          for (const m of piece) {
+            if (!coveredUnconfUnion.has(m)) {
+              uncovered = true;
+              break;
+            }
+          }
+        } else {
+          for (const m of piece) {
+            let covered = false;
+            for (let i = 0; i < prevCount; i++) {
+              if (coveredUnconfPieceList[i]?.has(m)) {
+                covered = true;
+                break;
+              }
+            }
+            if (!covered) {
+              uncovered = true;
+              break;
+            }
           }
         }
         if (uncovered) break;
       }
-      for (const p of pieces) coveredUnconfPieces.add(p);
+      for (const p of pieces) {
+        if (!coveredUnconfPieces.has(p)) {
+          coveredUnconfPieces.add(p);
+          coveredUnconfPieceList.push(p);
+          if (coveredUnconfUnion) {
+            for (const m of p) coveredUnconfUnion.add(m);
+          }
+        }
+      }
       return uncovered;
     };
 
-    for (const { index } of byRangeAll) {
+    for (const { index, range } of byRangeAll) {
       const entry = clients[index];
       if (!entry?.profile || admissions.isMissing(entry.profile)) continue;
-      const a = admissions.checkCandidateMacs(entry.profile, [], parsedIp, {
-        macPresenceUncertain: false,
-        allowUnconfiguredMac: true,
-      });
+      const a = macLessChecker(entry.profile);
       if (a.status === "admitted") {
-        out.add(entry.profile);
-        return { profiles: [...out], hasUnknown };
+        pushOutcome({ profile: entry.profile, through: { kind: "range_entry", entry: entry.name ?? "", range } });
+        return { profiles: [...out], outcomes, hasUnknown };
       }
       if (a.status === "depends_on_mac" && a.reason === "unconfigured_mac") {
-        if (hasUncoveredUnconf(entry.profile)) out.add(entry.profile);
+        const rule = admissions.getRuleInfo(entry.profile);
+        if (rule && hasUncoveredUnconf(rule)) {
+          pushOutcome({
+            profile: entry.profile,
+            through: { kind: "range_entry", entry: entry.name ?? "", range },
+            byUnconfiguredMac: true,
+          });
+        }
         continue;
       }
       if (a.status === "unknown") hasUnknown = true;
     }
     if (defaultProfile && !admissions.isMissing(defaultProfile)) {
-      const a = admissions.checkCandidateMacs(defaultProfile, [], parsedIp, {
-        macPresenceUncertain: false,
-        allowUnconfiguredMac: true,
-      });
+      const a = macLessChecker(defaultProfile);
       if (a.status === "admitted") {
-        out.add(defaultProfile);
-      } else if (a.status === "depends_on_mac" && a.reason === "unconfigured_mac") {
-        if (hasUncoveredUnconf(defaultProfile)) out.add(defaultProfile);
-      } else if (a.status === "unknown") {
-        hasUnknown = true;
+        pushOutcome({ profile: defaultProfile, through: { kind: "default" } });
+        return { profiles: [...out], outcomes, hasUnknown };
       }
+      if (a.status === "depends_on_mac" && a.reason === "unconfigured_mac") {
+        const rule = admissions.getRuleInfo(defaultProfile);
+        if (rule && hasUncoveredUnconf(rule)) {
+          pushOutcome({ profile: defaultProfile, through: { kind: "default" }, byUnconfiguredMac: true });
+        }
+        pushOutcome({ profile: null, through: { kind: "none" } });
+        return { profiles: [...out], outcomes, hasUnknown };
+      }
+      if (a.status === "unknown") {
+        hasUnknown = true;
+      } else {
+        pushOutcome({ profile: null, through: { kind: "none" } });
+      }
+    } else {
+      pushOutcome({ profile: null, through: { kind: "none" } });
     }
-    return { profiles: [...out], hasUnknown };
+    return { profiles: [...out], outcomes, hasUnknown };
   };
 
-  const collectOwnedNamedMacProfiles = (): { profiles: string[]; hasUnknown: boolean } => {
-    if (!named || ownedNamedMacs.length === 0) return { profiles: [], hasUnknown: false };
+  const collectOwnedNamedMacProfiles = (): { profiles: string[]; outcomes: PathOutcome[]; hasUnknown: boolean } => {
+    if (!named || ownedNamedMacs.length === 0) return { profiles: [], outcomes: [], hasUnknown: false };
     const out = new Set<string>();
+    const outcomes: PathOutcome[] = [];
+    const seenOutcomeKeys = new Set<string>();
+    const pushOutcome = (o: PathOutcome) => {
+      const k = `${o.profile ?? ""}\0${singleThroughKey(o.through)}`;
+      if (seenOutcomeKeys.has(k)) return;
+      seenOutcomeKeys.add(k);
+      outcomes.push(o);
+      if (o.profile) out.add(o.profile);
+    };
     let hasUnknown = false;
-    const rangesAfterMac = byRangeAll.filter((x) => x.index !== namedIdx);
-    for (const m of ownedNamedMacs) {
-      let resolved = false;
-      if (named.profile && !admissions.isMissing(named.profile)) {
-        const res = admissions.check(named.profile, m, parsedIp);
-        if (res.status === "admitted") {
-          out.add(named.profile);
-          resolved = true;
-        } else if (res.status === "unknown") {
-          hasUnknown = true;
-          resolved = true;
+
+    const namedProfile = named.profile && !admissions.isMissing(named.profile) ? named.profile : null;
+    const namedRule = namedProfile ? admissions.getRuleInfo(namedProfile) : null;
+    const namedAdmitsAllOwned = namedRule !== null && namedRule.kind !== "none" && ruleAdmitsIpOrAll(namedRule);
+    if (namedProfile && namedAdmitsAllOwned) {
+      pushOutcome({ profile: namedProfile, through: { kind: "mac_entry", entry: named.name ?? "" } });
+      return { profiles: [...out], outcomes, hasUnknown: false };
+    }
+
+    // Build a bounded lookup set for `namedRule` when it has many MAC pieces to avoid O(M * P).
+    let namedRuleOwnedSet: Set<string> | null = null;
+    if (namedRule && namedRule.kind === "rules" && namedRule.macPieces.length > 8 && ownedNamedMacs.length * namedRule.macPieces.length > namedRule.macUpperBound) {
+      const ownedSet = new Set(ownedNamedMacs);
+      namedRuleOwnedSet = new Set<string>();
+      for (const piece of namedRule.macPieces) {
+        for (const m of piece) {
+          if (ownedSet.has(m)) namedRuleOwnedSet.add(m);
         }
-      }
-      if (resolved) continue;
-      for (const { index } of rangesAfterMac) {
-        const entry = clients[index];
-        if (!entry?.profile || admissions.isMissing(entry.profile)) continue;
-        const res = admissions.check(entry.profile, m, parsedIp);
-        if (res.status === "admitted") {
-          out.add(entry.profile);
-          resolved = true;
-          break;
-        }
-        if (res.status === "unknown") {
-          hasUnknown = true;
-          resolved = true;
-          break;
-        }
-      }
-      if (resolved) continue;
-      if (defaultProfile && !admissions.isMissing(defaultProfile)) {
-        const res = admissions.check(defaultProfile, m, parsedIp);
-        if (res.status === "admitted") out.add(defaultProfile);
-        else if (res.status === "unknown") hasUnknown = true;
       }
     }
-    return { profiles: [...out], hasUnknown };
+    const namedAdmitsMac = (m: string): boolean => {
+      if (!namedRule || namedRule.kind === "none") return false;
+      if (namedRuleOwnedSet) return namedRuleOwnedSet.has(m);
+      return ruleHasMac(namedRule, m);
+    };
+
+    let table: FallthroughTable | null = null;
+    for (const m of ownedNamedMacs) {
+      if (namedProfile && namedRule && namedRule.kind !== "none") {
+        if (namedAdmitsMac(m)) {
+          pushOutcome({ profile: namedProfile, through: { kind: "mac_entry", entry: named.name ?? "" } });
+          continue;
+        }
+        if (namedRule.hasUnknownNetworks) {
+          hasUnknown = true;
+          continue;
+        }
+      }
+      if (!table) table = getFallthroughTable();
+      const ft = table.macFallthroughWinner.get(m);
+      if (ft) {
+        pushOutcome({
+          profile: ft.profile,
+          through: ft.pos < byRangeAll.length ? { kind: "range_entry", entry: ft.entry, range: ft.range } : { kind: "default" },
+        });
+        continue;
+      }
+      if (table.firstUnknownPos < table.ipWinnerPos) {
+        hasUnknown = true;
+        continue;
+      }
+      if (table.ipFallbackProfile !== null) {
+        pushOutcome({ profile: table.ipFallbackProfile, through: table.ipFallbackThrough });
+        continue;
+      }
+      if (table.defaultUnknownOnIp) {
+        hasUnknown = true;
+        continue;
+      }
+      pushOutcome({ profile: null, through: { kind: "none" } });
+    }
+    return { profiles: [...out], outcomes, hasUnknown };
   };
 
   const mergeFeasible = (
@@ -583,12 +1003,16 @@ export function chooseProfile(
       return choice;
     }
     const rangeReach = collectRangeReachableProfiles();
-    const ownMacReach = macOrRangeAmbiguous ? collectOwnedNamedMacProfiles() : { profiles: [], hasUnknown: false };
+    const ownMacReach = macOrRangeAmbiguous
+      ? collectOwnedNamedMacProfiles()
+      : { profiles: [], outcomes: [] as PathOutcome[], hasUnknown: false };
     const hasUnknownFeasible = rangeReach.hasUnknown || ownMacReach.hasUnknown;
 
     if (compiled.macOwner.size === 0) {
       return {
         ...choice,
+        ...(choice.dependsOnMac && ownMacReach.outcomes.length > 0 ? { ownedMacOutcomes: ownMacReach.outcomes } : {}),
+        ...(choice.dependsOnMac ? { rangeOutcomes: rangeReach.outcomes } : {}),
         feasibleProfiles: mergeFeasible(
           choice.profileId ? [choice.profileId] : undefined,
           ownMacReach.profiles,
@@ -618,11 +1042,26 @@ export function chooseProfile(
       allConfiguredMacProfiles,
     );
     if (choice.dependsOnMac) {
+      const filteredOverrides = possibleMacOverrides.filter(
+        (o) =>
+          !(
+            o.macClient !== o.entry &&
+            rangeReach.outcomes.some(
+              (ro) =>
+                !ro.byUnconfiguredMac &&
+                ro.profile === o.profile &&
+                ((ro.through.kind === "range_entry" && ro.through.entry === o.entry) ||
+                  (ro.through.kind === "default" && o.entry === "")),
+            )
+          ),
+      );
       return {
         ...choice,
         passedOver: annotatedPassedOver,
-        ...(possibleMacOverrides.length > 0
-          ? { possibleMacOverride: possibleMacOverrides[0], possibleMacOverrides }
+        ...(ownMacReach.outcomes.length > 0 ? { ownedMacOutcomes: ownMacReach.outcomes } : {}),
+        rangeOutcomes: rangeReach.outcomes,
+        ...(filteredOverrides.length > 0
+          ? { possibleMacOverride: filteredOverrides[0], possibleMacOverrides: filteredOverrides }
           : {}),
         feasibleProfiles,
         ...(hasUnknownFeasible ? { hasUnknownFeasibleProfile: true } : {}),
@@ -640,6 +1079,7 @@ export function chooseProfile(
           through: { kind: "none" },
           passedOver: unconditionalPassedOver,
           ...(hasPathDiff ? { pathPassedOver: { mac: macPathPassed, range: annotatedPassedOver } } : {}),
+          rangeOutcomes: rangeReach.outcomes,
           ...(possibleMacOverrides.length > 0 ? { possibleMacOverrides } : {}),
           feasibleProfiles,
           ...(hasUnknownFeasible ? { hasUnknownFeasibleProfile: true } : {}),
@@ -695,10 +1135,7 @@ export function chooseProfile(
         rangePassed.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
         continue;
       }
-      const a = admissions.checkCandidateMacs(entry.profile, [], parsedIp, {
-        macPresenceUncertain: false,
-        allowUnconfiguredMac: true,
-      });
+      const a = macLessChecker(entry.profile);
       if (a.status === "admitted") {
         return { profile: entry.profile, through: { kind: "range_entry", entry: entry.name ?? "", range }, passedOver: rangePassed };
       }
@@ -716,10 +1153,7 @@ export function chooseProfile(
       if (admissions.isMissing(defaultProfile)) {
         return { profile: null, through: { kind: "none" }, passedOver: rangePassed, defaultPassedOver: "profile_missing" };
       }
-      const a = admissions.checkCandidateMacs(defaultProfile, [], parsedIp, {
-        macPresenceUncertain: false,
-        allowUnconfiguredMac: true,
-      });
+      const a = macLessChecker(defaultProfile);
       if (a.status === "admitted") {
         return { profile: defaultProfile, through: { kind: "default" }, passedOver: rangePassed };
       }
@@ -756,7 +1190,13 @@ export function chooseProfile(
     }
     const rawFallback = evalMacLessRangePath(macEntry.name ?? "");
     const rangeReach = collectRangeReachableProfiles();
-    const ownMacReach = choice.dependsOnMac ? collectOwnedNamedMacProfiles() : { profiles: choice.profileId ? [choice.profileId] : [], hasUnknown: false };
+    const ownMacReach = choice.dependsOnMac
+      ? collectOwnedNamedMacProfiles()
+      : {
+          profiles: choice.profileId ? [choice.profileId] : [],
+          outcomes: [{ profile: choice.profileId, through: choice.through }],
+          hasUnknown: false,
+        };
     const hasUnknownFeasible = rangeReach.hasUnknown || ownMacReach.hasUnknown;
     const hasOtherConfiguredMacOwners = compiled.macOwner.size > ownedNamedMacs.length;
 
@@ -768,6 +1208,7 @@ export function chooseProfile(
     let annotatedFallback: NonNullable<ProfileChoice["possibleRangeFallback"]> = {
       ...rawFallback,
       reachableProfiles: rangeReach.profiles,
+      outcomes: rangeReach.outcomes,
     };
     let macConflict: { profile: string; entry: string; macClient: string } | null = null;
     let macOverrides: { profile: string; entry: string; macClient: string }[] = [];
@@ -789,12 +1230,25 @@ export function chooseProfile(
       }
       allConfiguredMacProfiles = hidden.allConfiguredMacProfiles;
       if (hidden.conflict) {
-        macConflict = {
-          profile: hidden.conflict.profile,
-          entry: hidden.conflict.entry,
-          macClient: hidden.conflict.macClient,
-        };
-        macOverrides = hidden.possibleMacOverrides;
+        const filteredMacOverrides = choice.dependsOnMac
+          ? hidden.possibleMacOverrides.filter(
+              (o) =>
+                !(
+                  o.macClient !== o.entry &&
+                  rangeReach.outcomes.some(
+                    (ro) =>
+                      !ro.byUnconfiguredMac &&
+                      ro.profile === o.profile &&
+                      ((ro.through.kind === "range_entry" && ro.through.entry === o.entry) ||
+                        (ro.through.kind === "default" && o.entry === "")),
+                  )
+                ),
+            )
+          : hidden.possibleMacOverrides;
+        if (filteredMacOverrides.length > 0) {
+          macConflict = filteredMacOverrides[0] ?? null;
+          macOverrides = filteredMacOverrides;
+        }
       } else {
         altMacAttr = hidden.alternateMacAttribution;
       }
@@ -820,6 +1274,7 @@ export function chooseProfile(
       ...choice,
       passedOver: annotatedChoicePassed,
       ...(pathPassedOver ? { pathPassedOver } : {}),
+      ...(choice.dependsOnMac && ownMacReach.outcomes.length > 0 ? { ownedMacOutcomes: ownMacReach.outcomes } : {}),
       ...(rangeDiffers ? { possibleRangeFallback: annotatedFallback } : {}),
       ...(macConflict ? { possibleMacOverride: macConflict, possibleMacOverrides: macOverrides } : {}),
       ...(!macConflict && altMacAttr ? { alternateMacAttribution: altMacAttr } : {}),
@@ -839,6 +1294,10 @@ export function chooseProfile(
     const evalPath = (pathMacs: readonly string[], pathAllowUnconf: boolean, firstMacEntry: ClientDef | undefined): PathChoice => {
       const pathPassed: PassedOver[] = [];
       const macOwnerName = firstMacEntry?.name ?? "";
+      const pathChecker =
+        pathMacs.length === 0 && pathAllowUnconf
+          ? macLessChecker
+          : makeCandidateChecker(pathMacs, false, pathAllowUnconf);
       const tryPathEntry = (
         entry: ClientDef,
       ): { profile: string } | { dependsOnMac: string; reason: "partial_macs" | "mac_or_range" | "unconfigured_mac" } | null => {
@@ -850,10 +1309,7 @@ export function chooseProfile(
           pathPassed.push({ entry: entry.name ?? "", why: "profile_missing", profile: entry.profile });
           return null;
         }
-        const a = admissions.checkCandidateMacs(entry.profile, pathMacs, parsedIp, {
-          macPresenceUncertain: false,
-          allowUnconfiguredMac: pathAllowUnconf,
-        });
+        const a = pathChecker(entry.profile);
         if (a.status === "admitted") return { profile: entry.profile };
         if (a.status === "depends_on_mac") return { dependsOnMac: entry.profile, reason: a.reason };
         pathPassed.push({ entry: entry.name ?? "", why: "not_admitted", profile: entry.profile });
@@ -881,10 +1337,7 @@ export function chooseProfile(
         if (admissions.isMissing(defaultProfile)) {
           return { profileId: null, through: { kind: "none" }, passedOver: pathPassed, defaultPassedOver: "profile_missing" };
         }
-        const a = admissions.checkCandidateMacs(defaultProfile, pathMacs, parsedIp, {
-          macPresenceUncertain: false,
-          allowUnconfiguredMac: pathAllowUnconf,
-        });
+        const a = pathChecker(defaultProfile);
         if (a.status === "admitted") return { profileId: defaultProfile, through: { kind: "default" }, passedOver: pathPassed };
         if (a.status === "depends_on_mac") {
           const dependsEntry = a.reason === "unconfigured_mac" ? (namedClient.name ?? "") : macOwnerName || (namedClient.name ?? "");
@@ -904,7 +1357,11 @@ export function chooseProfile(
     const rangeReach = collectRangeReachableProfiles();
     const ownMacReach = macChoice.dependsOnMac
       ? collectOwnedNamedMacProfiles()
-      : { profiles: macChoice.profileId ? [macChoice.profileId] : [], hasUnknown: false };
+      : {
+          profiles: macChoice.profileId ? [macChoice.profileId] : [],
+          outcomes: [{ profile: macChoice.profileId, through: macChoice.through }],
+          hasUnknown: false,
+        };
     const hasUnknownFeasible = rangeReach.hasUnknown || ownMacReach.hasUnknown;
     const hasOtherConfiguredMacOwners = compiled.macOwner.size > ownedNamedMacs.length;
     const rangeEntryName = rangeChoice.through.kind === "range_entry" ? rangeChoice.through.entry : "";
@@ -913,7 +1370,17 @@ export function chooseProfile(
       : null;
     const extraShadowedOverrides = hiddenForShadowed
       ? hiddenForShadowed.possibleMacOverrides.filter(
-          (o) => !(o.macClient !== o.entry && o.profile === rangeChoice.profileId && o.entry === rangeEntryName),
+          (o) =>
+            !(
+              o.macClient !== o.entry &&
+              rangeReach.outcomes.some(
+                (ro) =>
+                  !ro.byUnconfiguredMac &&
+                  ro.profile === o.profile &&
+                  ((ro.through.kind === "range_entry" && ro.through.entry === o.entry) ||
+                    (ro.through.kind === "default" && o.entry === "")),
+              )
+            ),
         )
       : [];
     const annotatedCommonPassed = hiddenForShadowed ? hiddenForShadowed.annotatedPassedOver : commonPassed;
@@ -928,6 +1395,8 @@ export function chooseProfile(
         ...macChoice,
         passedOver: annotatedCommonPassed,
         ...(pathPassedOver ? { pathPassedOver } : {}),
+        ownedMacOutcomes: ownMacReach.outcomes,
+        rangeOutcomes: rangeReach.outcomes,
         ...(extraShadowedOverrides.length > 0
           ? { possibleMacOverride: extraShadowedOverrides[0], possibleMacOverrides: extraShadowedOverrides }
           : {}),
@@ -940,6 +1409,8 @@ export function chooseProfile(
         ...rangeChoice,
         passedOver: annotatedCommonPassed,
         ...(pathPassedOver ? { pathPassedOver } : {}),
+        ownedMacOutcomes: ownMacReach.outcomes,
+        rangeOutcomes: rangeReach.outcomes,
         ...(extraShadowedOverrides.length > 0
           ? { possibleMacOverride: extraShadowedOverrides[0], possibleMacOverrides: extraShadowedOverrides }
           : {}),
@@ -953,6 +1424,8 @@ export function chooseProfile(
         through: { kind: "none" },
         passedOver: annotatedCommonPassed,
         ...(pathPassedOver ? { pathPassedOver } : {}),
+        ownedMacOutcomes: ownMacReach.outcomes,
+        rangeOutcomes: rangeReach.outcomes,
         ...(extraShadowedOverrides.length > 0
           ? { possibleMacOverride: extraShadowedOverrides[0], possibleMacOverrides: extraShadowedOverrides }
           : {}),
@@ -1031,10 +1504,7 @@ export function chooseProfile(
     if (admissions.isMissing(defaultProfile)) {
       return attachHistoricalRangeFallback(finish({ profileId: null, through: { kind: "none" }, passedOver, defaultPassedOver: "profile_missing" }));
     }
-    const a = admissions.checkCandidateMacs(defaultProfile, candidateMacs, parsedIp, {
-      macPresenceUncertain: macOrRangeAmbiguous,
-      allowUnconfiguredMac,
-    });
+    const a = mainChecker(defaultProfile);
     if (a.status === "admitted") return attachHistoricalRangeFallback(finish({ profileId: defaultProfile, through: { kind: "default" }, passedOver }));
     if (a.status === "depends_on_mac") {
       return attachHistoricalRangeFallback(

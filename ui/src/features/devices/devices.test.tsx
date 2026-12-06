@@ -2013,6 +2013,73 @@ describe("clients and the default profile", () => {
     await waitFor(() => expect(impact3()).toHaveTextContent("It still applies to a device that matches later."), T);
     expect(impact3()).toHaveTextContent("Their queries get the profile p1.");
     v3.unmount();
+
+    // 4) Correlated identical-admission unread-network shadowing: two /9 -> office covering /8 -> office
+    //    when /networks fails is still proven unreachable, whereas differing unread admission stays unknown.
+    const officeProf = { ...P1, id: "office", name: "Office", admitted_sources: [{ network: "office-net" }] };
+    const otherUnreadProf = { ...P1, id: "other-unread", name: "OtherUnread", admitted_sources: [{ network: "other-net" }] };
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "left", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: "office", tags: [] },
+            { name: "right", position: 1, macs: [], source_ips: ["10.128.0.0/9"], profile: "office", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, officeProf, otherUnreadProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v4 = renderApp("/new/client");
+    const f4 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f4).getByLabelText(/Name/), "broad8-office");
+    await user.type(within(f4).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f4).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Office (office)" }));
+    const impact4 = () => f4.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(
+      () =>
+        expect(impact4()).toHaveTextContent(
+          "More specific entries already handle every address it covers, so profile office cannot take effect through this entry unless those entries change.",
+        ),
+      T,
+    );
+    expect(impact4()).not.toHaveTextContent("is not known yet");
+    v4.unmount();
+
+    // Control: differing unread admission on `left` keeps fallthrough unknown.
+    core([
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null, total: 0, complete: true } },
+      {
+        method: "GET",
+        path: "/clients",
+        pure: true,
+        body: {
+          items: [
+            { name: "left", position: 0, macs: [], source_ips: ["10.0.0.0/9"], profile: "other-unread", tags: [] },
+            { name: "right", position: 1, macs: [], source_ips: ["10.128.0.0/9"], profile: "office", tags: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/profiles", body: { items: [DEFAULT, officeProf, otherUnreadProf], next_cursor: null } },
+      { method: "GET", path: "/networks", status: 500, body: { error: { code: "internal", message: "boom" } } },
+    ]);
+    const v5 = renderApp("/new/client");
+    const f5 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f5).getByLabelText(/Name/), "broad8-office-ctrl");
+    await user.type(within(f5).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f5).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Office (office)" }));
+    const impact5 = () => f5.querySelector("[data-slot=impact]") as HTMLElement;
+    await waitFor(() => expect(impact5()).toHaveTextContent("is not known yet"), T);
+    expect(impact5()).not.toHaveTextContent("cannot take effect");
+    v5.unmount();
   });
 
   it("reorders the list, which decides which entry wins", async () => {
