@@ -100,8 +100,29 @@ interface Owner {
 }
 let owner: Owner | null = null;
 
-function newOwner(ask: () => Promise<Confirmation>): Owner {
-  return { ask, views: new Set(), recheckWait: 0, lastCheck: -Infinity, retired: false, onRetire: new Set() };
+/**
+ * A mounted shell's way to check the session and its listeners, in the order shells attached
+ * (`setConfirmer`). The newest still attached is the current one; when it detaches while an older
+ * one is still mounted (an overlap of shell lifetimes in one page: a remount, React's StrictMode
+ * double mount), the older one resumes under a new owner, so checks started before stay retired.
+ * Each browser tab is its own runtime with its own registrations.
+ */
+interface Registration {
+  readonly ask: () => Promise<Confirmation>;
+  readonly views: Set<(view: SessionView) => void>;
+}
+const registrations: Registration[] = [];
+let ownerFor: Registration | null = null;
+
+function newOwner(reg: Registration): Owner {
+  return { ask: reg.ask, views: reg.views, recheckWait: 0, lastCheck: -Infinity, retired: false, onRetire: new Set() };
+}
+
+/** The newest registration, as a new owner (the one before retired), or none. */
+function resumeNewest() {
+  const top = registrations.at(-1) ?? null;
+  ownerFor = top;
+  replaceOwner(top ? newOwner(top) : null);
 }
 
 function retire(o: Owner) {
@@ -288,23 +309,28 @@ function apply(code: string, sentAt: number) {
 const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
 
 /**
- * Signed out by a 401 about one session, and a request sent after that 401 shows another: the
- * browser holds a replacement (another tab's sign-in or password change), and the page is signed
- * in again. Which session the 401 concerned is the newest view from a request sent before it
- * (`lock.about`, refined by late replies). The same session, one the page doesn't know, or no lock
- * (a sign-out made here) keep the page signed out: that 401 may be the session's end.
+ * Signed out by a 401, the page is signed in again by a view of a session from a request sent
+ * after that 401 (`currentSeq > lock.seq`), in one of two ways:
+ *
+ * - Fresh: the request was sent after the 401 arrived (`lock.receivedThrough`). The cookie the
+ *   browser holds now names a live session, whichever it is (the same one, a replacement, or one
+ *   the page didn't know): that settles it, whatever earlier replies still say.
+ * - Sent before the 401 arrived: it may have been answered before that 401's session ended. It
+ *   signs the page in only when it shows another session than the one the 401 concerned (the
+ *   newest view from a request sent before the 401: `lock.about`, refined by late replies), and only
+ *   once no earlier read that could still change `lock.about` is out, so the page stays signed out
+ *   meanwhile rather than opening and closing again. The same session, or one the page doesn't
+ *   know, keep it signed out: that 401 may be the session's end.
+ *
+ * No lock (a sign-out made here) keeps the page signed out.
  */
 function unlockReplacement() {
-  if (lock && currentSeq > lock.seq && lock.about && current && !sameSession(lock.about, current)) {
-    // Evidence from a request sent after the 401 arrived is fresh: it settles the question. Older
-    // evidence waits for any earlier read still out, which may show the 401 concerned this very
-    // session: the page stays signed out meanwhile, rather than opening and closing again.
-    const fresh = currentSeq > lock.receivedThrough;
-    if (!fresh && evidenceOut(lock)) return;
-    released = fresh ? null : lock;
-    lock = null;
-    setState("ok");
-  }
+  if (!lock || !current || currentSeq <= lock.seq) return;
+  const fresh = currentSeq > lock.receivedThrough;
+  if (!fresh && !(lock.about && !sameSession(lock.about, current) && !evidenceOut(lock))) return;
+  released = fresh ? null : lock;
+  lock = null;
+  setState("ok");
 }
 
 /**
@@ -425,20 +451,30 @@ export const session = {
     return new Promise((resolve) => settledWaiters.add(resolve));
   },
   /**
-   * Sets how the page asks core about its session without counting as activity (`confirm`), as a
-   * new owner: confirmations started under the one before change nothing from now on. null: none.
+   * Attaches how a shell asks core about its session without counting as activity (`confirm`), as
+   * the current owner: confirmations started under the one before change nothing from now on. The
+   * returned function detaches it: if it was current, the newest shell still attached resumes under
+   * a new owner (`Registration`); one attached since stays current. null detaches every shell.
    */
   setConfirmer(fn: (() => Promise<Confirmation>) | null): () => void {
-    const mine = fn ? newOwner(fn) : null;
-    replaceOwner(mine);
-    // Detaching ends this owner only: one set since stays.
+    if (!fn) {
+      registrations.length = 0;
+      resumeNewest();
+      return () => undefined;
+    }
+    const mine: Registration = { ask: fn, views: new Set() };
+    registrations.push(mine);
+    resumeNewest();
     return () => {
-      if (owner === mine) replaceOwner(null);
+      const at = registrations.indexOf(mine);
+      if (at < 0) return;
+      registrations.splice(at, 1);
+      if (ownerFor === mine) resumeNewest();
     };
   },
-  /** Hears each view of the cookie held now that a confirmation of the current owner told of. */
+  /** Hears each view of the cookie held now that a confirmation of the current shell's told of, for as long as that shell is attached. */
   onConfirmedView(fn: (view: SessionView) => void): () => void {
-    const views = owner?.views;
+    const views = ownerFor?.views;
     views?.add(fn);
     return () => void views?.delete(fn);
   },
@@ -561,7 +597,8 @@ export const session = {
     localFrom = seq + 1;
     changing = 0;
     queue = Promise.resolve();
-    replaceOwner(null);
+    registrations.length = 0;
+    resumeNewest();
     lock = null;
     released = null;
     readsOut.clear();

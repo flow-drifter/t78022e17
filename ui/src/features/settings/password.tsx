@@ -5,7 +5,7 @@ import * as React from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { qk, useSession } from "@/api/queries";
+import { qk, useSession, useSessionDetails } from "@/api/queries";
 import { session as sessionState } from "@/api/session";
 import { Field } from "@/components/patterns/field";
 import { OutcomeNote, useOutcome } from "@/components/patterns/outcome";
@@ -44,22 +44,22 @@ export function passwordRefusal(e: unknown): string {
 }
 
 function SessionFacts() {
-  const s = useSession();
+  const { query: s, view } = useSessionDetails();
   return (
     <Panel
       title="This browser's sign-in"
       description="It ends after its inactivity time without a request from any open tab, at its latest end however active, at sign-out, when the password changes and when picket-core restarts. The times are set under Access."
     >
-      {s.data ? (
+      {view ? (
         <Facts
           items={[
-            ["Account", s.data.user],
-            ["Signed in", formatTime(s.data.created_at)],
-            ["Ends at the latest", formatTime(s.data.expires_at)],
-            ["Ends after inactivity of", formatSeconds(s.data.idle_timeout_s)],
+            ["Account", view.user],
+            ["Signed in", formatTime(view.created_at)],
+            ["Ends at the latest", formatTime(view.expires_at)],
+            ["Ends after inactivity of", formatSeconds(view.idle_timeout_s)],
           ]}
         />
-      ) : s.isPending ? (
+      ) : !s.isError ? (
         <Skeleton className="h-16 w-full" />
       ) : (
         <ErrorState error={s.error} onRetry={() => void s.refetch()} />

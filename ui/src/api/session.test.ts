@@ -359,11 +359,16 @@ describe("a page a 401 signed out", () => {
     expect(session.get()).toBe("ok");
   });
 
-  it("stays signed out when the later request shows the same session: that 401 may be its end", () => {
+  it("stays signed out when a request sent before the 401 arrived shows the same session (that 401 may be its end); a fresh one signs it in", () => {
     noteSessionView(A, session.mark());
-    noteUnauthenticated("session_expired", session.mark());
-    noteSessionView({ ...A, expires_at: "y" }, session.mark());
+    const refused = session.mark();
+    const later = session.mark();
+    noteUnauthenticated("session_expired", refused);
+    noteSessionView({ ...A, expires_at: "y" }, later);
     expect(session.get()).toBe("expired");
+    // Sent after the 401 arrived: the session lives, whatever the 401 said.
+    noteSessionView({ ...A, expires_at: "z" }, session.mark());
+    expect(session.get()).toBe("ok");
   });
 
   it("stays signed out when the request that shows another session was sent before the 401's", () => {
@@ -380,9 +385,14 @@ describe("a page a 401 signed out", () => {
     noteSessionView(B, session.mark());
     expect(session.get()).toBe("signed_out");
     session.reset();
-    noteUnauthenticated("session_expired", session.mark());
-    noteSessionView(B, session.mark());
+    const refused = session.mark();
+    const later = session.mark();
+    noteUnauthenticated("session_expired", refused);
+    noteSessionView(B, later);
     expect(session.get()).toBe("expired");
+    // A fresh read: the cookie the browser holds names a live session.
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
   });
 });
 
@@ -512,12 +522,14 @@ describe("the newest 401 that signed the page out", () => {
     noteSessionView(A, session.mark());
     noteUnauthenticated("session_expired", session.mark());
     const read = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
+    const second = session.mark();
+    const sameAfter = session.mark();
+    noteUnauthenticated("session_expired", second);
     noteSessionView(B, read);
     expect(session.get()).toBe("expired");
-
-    // The delayed read identified the cookie already in use at the second 401.
-    noteSessionView(B, session.mark());
+    // The delayed read identified the cookie already in use at the second 401; another read of
+    // it, sent before that 401 arrived, keeps the page out.
+    noteSessionView(B, sameAfter);
     expect(session.get()).toBe("expired");
 
     // The read lands first: the page is signed in again, then the second 401 signs it out again.
@@ -526,22 +538,25 @@ describe("the newest 401 that signed the page out", () => {
     noteSessionView(A, session.mark());
     noteUnauthenticated("session_expired", session.mark());
     const read2 = session.mark();
-    const second = session.mark();
+    const second2 = session.mark();
+    const sameB = session.mark();
+    const otherC = session.mark();
     noteSessionView(B, read2);
     expect(session.get()).toBe("ok");
-    noteUnauthenticated("session_expired", second);
+    noteUnauthenticated("session_expired", second2);
     expect(session.get()).toBe("expired");
-    // It concerned B: B again keeps the page out, another session signs it in.
-    noteSessionView({ ...B, expires_at: "y" }, session.mark());
+    // It concerned B: B again (sent before it arrived) keeps the page out, another session signs it in.
+    noteSessionView({ ...B, expires_at: "y" }, sameB);
     expect(session.get()).toBe("expired");
-    noteSessionView({ ...B, created_at: "2026-11-24T04:00:00.000000Z" }, session.mark());
+    noteSessionView({ ...B, created_at: "2026-11-24T04:00:00.000000Z" }, otherC);
     expect(session.get()).toBe("ok");
   });
 
   it.each([true, false])("uses the session view from before the 401 when the startup reply arrives first: %s", (startupFirst) => {
     const startup = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
+    const refused = session.mark();
     const latest = session.mark();
+    noteUnauthenticated("session_expired", refused);
     if (startupFirst) {
       noteSessionView(A, startup);
       noteSessionView(B, latest);
@@ -557,8 +572,10 @@ describe("the newest 401 that signed the page out", () => {
   it("keeps the newest evidence about the session that got the 401", () => {
     const oldest = session.mark();
     noteSessionView(B, session.mark());
-    noteUnauthenticated("session_expired", session.mark());
-    noteSessionView(B, session.mark());
+    const refused = session.mark();
+    const later = session.mark();
+    noteUnauthenticated("session_expired", refused);
+    noteSessionView(B, later);
     expect(noteSessionView(A, oldest)).toBe(false);
     expect(session.view()).toEqual(B);
     expect(session.get()).toBe("expired");
@@ -573,15 +590,17 @@ describe("the newest 401 that signed the page out", () => {
     expect(noteSessionView(B, beforeChange)).toBe(false);
     expect(session.view()).toBeNull();
     expect(session.get()).toBe("expired");
-    // Nor can it unlock once a later view arrives: the 401 still concerned A, and A is shown again.
+    // A read sent after the change shows the new cookie works: that, not the late view, signs it in.
     noteSessionView(A, session.mark());
-    expect(session.get()).toBe("expired");
+    expect(session.get()).toBe("ok");
   });
 
   it("a late view of the same session as a later one keeps the page out", () => {
     const startup = session.mark();
-    noteUnauthenticated("session_expired", session.mark());
-    noteSessionView(B, session.mark());
+    const refused = session.mark();
+    const later = session.mark();
+    noteUnauthenticated("session_expired", refused);
+    noteSessionView(B, later);
     expect(noteSessionView(B, startup)).toBe(false);
     expect(session.get()).toBe("expired");
   });
@@ -710,6 +729,56 @@ describe("the newest 401 that signed the page out", () => {
       session.trackRead(session.mark());
       session.reset();
       expect(session.pendingWaits().reads).toBe(0);
+    });
+
+    it.each([
+      ["the earlier check, then the fresh read", "check"],
+      ["the fresh read, then the earlier check", "fresh"],
+    ])("a fresh read showing B signs the page in, the earlier check showing B or not: %s", (_, first) => {
+      // A held; a check (passive, out), the 401's request and a read sent; the 401 arrives, then
+      // the read (B), held back while the check is out; then a read sent after the 401 arrived.
+      noteSessionView(A, session.mark());
+      const p = session.mark();
+      const checkDone = session.trackRead(p);
+      const i = session.mark();
+      const r = session.mark();
+      noteUnauthenticated("session_expired", i);
+      noteSessionView(B, r);
+      expect(session.get()).toBe("expired");
+      const fresh = session.mark();
+      if (first === "check") {
+        noteSessionView(B, p);
+        checkDone();
+        expect(session.get()).toBe("expired");
+        noteSessionView(B, fresh);
+      } else {
+        noteSessionView(B, fresh);
+        expect(session.get()).toBe("ok");
+        noteSessionView(B, p);
+        checkDone();
+      }
+      expect(session.get()).toBe("ok");
+      expect(session.view()).toEqual(B);
+    });
+
+    it("a fresh read that gets no answer, or a newer decisive 401, leaves the page out", () => {
+      noteSessionView(A, session.mark());
+      const p = session.mark();
+      const checkDone = session.trackRead(p);
+      const i = session.mark();
+      const r = session.mark();
+      noteUnauthenticated("session_expired", i);
+      noteSessionView(B, r);
+      const freshDone = session.trackRead(session.mark());
+      freshDone();
+      expect(session.get()).toBe("expired");
+      noteSessionView(B, p);
+      checkDone();
+      // A newer 401, sent after a fresh read went out, arrives before it: that read isn't fresh for it.
+      const fresh = session.mark();
+      noteUnauthenticated("session_expired", session.mark());
+      noteSessionView(B, fresh);
+      expect(session.get()).toBe("expired");
     });
 
     it("a later read alone never restores the lock a replacement released", () => {
@@ -922,5 +991,49 @@ describe("what checks leave behind", () => {
     expect(session.pendingWaits().settled).toBe(0);
     change.ok();
     await change.done;
+  });
+});
+
+describe("shells whose lifetimes overlap in one page", () => {
+  it("the newer detaching first: the older resumes, under a new owner; the newer's check out stays retired", async () => {
+    const toldOlder: unknown[] = [];
+    const detachOlder = session.setConfirmer(() => Promise.resolve({ view: A }));
+    session.onConfirmedView((v) => toldOlder.push(v));
+    let answerNewer!: (c: Confirmation) => void;
+    const detachNewer = session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answerNewer = resolve)));
+    const newerCheck = session.confirm();
+    await vi.waitFor(() => expect(answerNewer).toBeDefined());
+    detachNewer();
+    await expect(newerCheck).resolves.toBe("unknown");
+    answerNewer({ view: B });
+    expect(session.view()).toBeNull();
+    // The older shell's checks go again, and its listener hears them.
+    await expect(session.confirm()).resolves.toBe("ok");
+    expect(toldOlder).toEqual([A]);
+    // Detached too: the attachment before both (this file's own) is current again.
+    detachOlder();
+    const before = checks;
+    await expect(session.confirm()).resolves.toBe("ok");
+    expect(checks).toBe(before + 1);
+  });
+
+  it("the older detaching first: the newer stays current, its check out undisturbed", async () => {
+    const detachOlder = session.setConfirmer(() => Promise.resolve({ view: A }));
+    let answer!: (c: Confirmation) => void;
+    session.setConfirmer(() => new Promise<Confirmation>((resolve) => (answer = resolve)));
+    const check = session.confirm();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    detachOlder();
+    answer({ view: B });
+    await expect(check).resolves.toBe("ok");
+    expect(session.view()).toEqual(B);
+  });
+
+  it("a StrictMode double mount (attach, detach, attach) leaves the second attachment current", async () => {
+    const first = session.setConfirmer(() => Promise.resolve({ view: A }));
+    first();
+    session.setConfirmer(() => Promise.resolve({ view: B }));
+    await expect(session.confirm()).resolves.toBe("ok");
+    expect(session.view()).toEqual(B);
   });
 });

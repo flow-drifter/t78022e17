@@ -960,16 +960,17 @@ describe("a second 401 while the page is signed out", () => {
 describe("a later read of the session the newest 401 concerned", () => {
   const signInDialog = () => screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ });
 
-  it("the read that showed it lands last: a read sent after both, showing that same session, keeps the page out", async () => {
+  it("the read that showed it lands last: the page stays out; a read sent after both 401s arrived, showing B live, signs it in", async () => {
     const held = await threeReads(false);
     await act(async () => held.attention());
     expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
     await act(async () => held.identity());
     await act(async () => held.session());
-    // A read sent after both shows B, the session the second 401 concerned: the page stays out.
-    await act(() => held.queryClient.invalidateQueries({ queryKey: qk.session }).catch(() => undefined));
     await new Promise((r) => setTimeout(r, 300));
     expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
+    // Fresh: sent after the 401s arrived, it shows B is live, whatever they said.
+    await act(() => held.queryClient.invalidateQueries({ queryKey: qk.session }).catch(() => undefined));
+    await waitFor(() => expect(signInDialog()).toBeNull(), T);
   });
 
   it("the read that showed it lands between the two 401s: signed in, it reads again, and the 401 that is older news is checked; core keeps B", async () => {
@@ -1048,7 +1049,7 @@ describe("a 401 while the startup read of the session is still out", () => {
  * an ordinary read of the session (answered B), each held until the test answers it. Requests sent
  * after them are answered `later` (B, or no answer: core out of reach).
  */
-async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offline" = "offline", extra: Parameters<typeof mockApi>[0] = []) {
+async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offline" | "held" = "offline", extra: Parameters<typeof mockApi>[0] = []) {
   const SESSION_B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
   const held: Record<string, () => void> = {};
   let phase: "startup" | "holding" | "after" = "startup";
@@ -1056,7 +1057,8 @@ async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offli
   const offline = () => {
     throw new TypeError("Failed to fetch");
   };
-  const after = () => (later === "B" ? SESSION_B : offline());
+  // "held": a read of the session sent then is answered B when the test says (`fresh`).
+  const after = () => (later === "held" ? new Promise((resolve) => (held.fresh = () => resolve(SESSION_B))) : later === "B" ? SESSION_B : offline());
   mockApi([
     ...extra,
     {
@@ -1078,7 +1080,7 @@ async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offli
       body: () => {
         if (identityReads++ === 0) return IDENTITY;
         if (phase === "holding") return new Promise((resolve) => (held.identity = () => resolve(expired())));
-        return later === "B" ? IDENTITY : offline();
+        return later === "offline" ? offline() : IDENTITY;
       },
     },
   ]);
@@ -1101,7 +1103,9 @@ async function replyOrder(check: typeof SESSION | "offline", later: "B" | "offli
     SESSION_B,
     shown,
     dialog,
-    answer: async (name: "check" | "identity" | "read") => {
+    /** Whether that request was sent (and is held). */
+    sent: (name: "check" | "identity" | "read" | "fresh") => held[name] !== undefined,
+    answer: async (name: "check" | "identity" | "read" | "fresh") => {
       await act(async () => held[name]!());
       await new Promise((r) => setTimeout(r, 50));
       shown.push(dialog() !== null);
@@ -1167,6 +1171,25 @@ describe("a 401 between a check and a read of the session, Settings open", () =>
     await settle();
     expect(r.dialog()).toBeNull();
     expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
+  });
+
+  it.each([
+    ["the earlier check (B), then the fresh read", ["check", "fresh"] as const],
+    ["the fresh read, then the earlier check (B)", ["fresh", "check"] as const],
+  ])("a read sent after the 401 arrived, showing B, signs the page in for good, whichever lands first: %s", async (_, last) => {
+    const B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+    const r = await replyOrder(B, "held");
+    await r.answer("identity");
+    await r.answer("read");
+    // Held back: the earlier check is still out.
+    expect(r.dialog()).not.toBeNull();
+    act(() => void r.queryClient.invalidateQueries({ queryKey: qk.session }));
+    await waitFor(() => expect(r.sent("fresh")).toBe(true), T);
+    for (const name of last) await r.answer(name);
+    await settle();
+    expect(r.dialog()).toBeNull();
+    expect(r.signedIn()).toContain(formatTime(r.SESSION_B.created_at));
+    noFlash(r.shown);
   });
 
   it("a sign-out made after a fresh read signed the page in stays one when the earlier check replies", async () => {
@@ -1262,6 +1285,65 @@ describe("a startup with core out of reach", () => {
     await screen.findByRole("status", { name: /Connected/ }, T);
     await new Promise((r) => setTimeout(r, 300));
     expect(gets(calls, "/session")).toHaveLength(1);
+  });
+});
+
+describe("shells mounted in one page", () => {
+  const checks = (calls: Call[]) => gets(calls, "/session").filter((c) => c.query.get("activity") === "false").length;
+
+  it("in StrictMode (mounted, cleaned up, mounted again), the shell's broken socket is checked", async () => {
+    const { calls } = mockApi();
+    renderApp("/system", { strict: true });
+    await screen.findByRole("button", { name: "Sign out" }, T);
+    act(() => socket().onclose?.({ code: 1006 }));
+    await waitFor(() => expect(checks(calls)).toBe(1), T);
+  });
+
+  it.each([
+    ["the newer unmounts first: the older resumes its checks; the newer's check out changes nothing", "newer"],
+    ["the older unmounts first: the newer goes on", "older"],
+  ])("two shells: %s", async (_, first) => {
+    let answerHeld: (() => void) | null = null;
+    const { calls } = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: (c: Call) =>
+          c.query.get("activity") === "false" && answerHeld === null
+            ? new Promise((resolve) => (answerHeld = () => resolve({ ...SESSION, created_at: "2026-11-24T03:00:00.000000Z" })))
+            : SESSION,
+      },
+    ]);
+    const older = renderApp("/system");
+    await waitFor(() => expect(older.queryClient.getQueryData(qk.session)).toEqual(SESSION), T);
+    const olderSocket = socket();
+    const newer = renderApp("/system");
+    await waitFor(() => expect(newer.queryClient.getQueryData(qk.session)).toEqual(SESSION), T);
+    const newerSocket = socket();
+    // The newer shell's socket breaks: its check goes out and is held.
+    act(() => newerSocket.onclose?.({ code: 1006 }));
+    await waitFor(() => expect(answerHeld).not.toBeNull(), T);
+    const remaining = first === "newer" ? older : newer;
+    (first === "newer" ? newer : older).unmount();
+    if (first === "newer") {
+      // The newer shell's check answers after it unmounted: nothing of it reaches the older one.
+      await act(async () => answerHeld!());
+      expect(remaining.queryClient.getQueryData(qk.session)).toEqual(SESSION);
+      // The older shell's socket breaks twice: each time, a check.
+      const before = checks(calls);
+      const sockets = FakeWebSocket.instances.length;
+      act(() => olderSocket.onclose?.({ code: 1006 }));
+      await waitFor(() => expect(checks(calls)).toBe(before + 1), T);
+      // Its reconnect: a socket the older shell opens.
+      await waitFor(() => expect(FakeWebSocket.instances.length).toBe(sockets + 1), T);
+      act(() => socket().onclose?.({ code: 1006 }));
+      await waitFor(() => expect(checks(calls)).toBe(before + 2), T);
+    } else {
+      // The newer shell's check is still its own: its answer reaches it.
+      await act(async () => answerHeld!());
+      await waitFor(() => expect(remaining.queryClient.getQueryData(qk.session)).toEqual({ ...SESSION, created_at: "2026-11-24T03:00:00.000000Z" }), T);
+    }
   });
 });
 

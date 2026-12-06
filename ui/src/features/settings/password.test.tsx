@@ -83,6 +83,24 @@ describe("Settings → Password", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("drops the old session times when a confirmed password change cannot be reread", async () => {
+    let changed = false;
+    mockApi([
+      { method: "GET", path: "/session", refuses: true, body: () => changed ? refusal(503, "unavailable", "session unavailable") : SESSION },
+      { method: "POST", path: "/account/password", body: () => { changed = true; return reply(204, undefined); } },
+    ]);
+    const app = renderApp("/settings?tab=password");
+    await waitFor(() => expect(app.queryClient.getQueryData(qk.session)).toEqual(SESSION), T);
+    const form = await fill(userEvent.setup(), "the old password", "a new long password");
+    await within(form).findByText(/Password changed\. Every other browser/, undefined, T);
+    await waitFor(() => expect(app.queryClient.getQueryState(qk.session)?.status).toBe("error"), T);
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible();
+    const panel = screen.getByText("This browser's sign-in").closest("section") as HTMLElement;
+    expect(within(panel).queryByText("Signed in")).toBeNull();
+    expect(within(panel).getByRole("button", { name: /retry/i })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("a wrong current password is said in words, and the typed passwords stay", async () => {
     const user = userEvent.setup();
     mockApi([{ method: "POST", path: "/account/password", refuses: true, body: () => refusal(403, "forbidden", "the current password is wrong") }]);

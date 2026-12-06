@@ -1145,7 +1145,11 @@ end.
   answer. While a read of the session sent before that `401` (an ordinary read or the page's own
   check) is still out and may show it concerned the same session, the page stays signed out rather
   than opening and closing again. It opens once that read shows another session or gets no answer,
-  or at once on a read sent after the `401` arrived.
+  or at once on a read sent after the `401` arrived: such a fresh read showing any live session
+  settles it, the same session included. Settings shows the session's times only for the cookie
+  held now: after a password change whose re-read fails, the old times give way to a retry. When
+  shell lifetimes overlap in one page (a remount, StrictMode), the newest mounted shell does the
+  checks, and an older one still mounted takes over when it unmounts.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).

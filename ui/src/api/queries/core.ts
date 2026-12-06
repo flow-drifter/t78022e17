@@ -1,4 +1,5 @@
 // Core itself: identity, settings, the LAN CA rotation, config issues, secrets, jobs. (System area.)
+import { useSyncExternalStore } from "react";
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { ApiError } from "../errors";
@@ -45,6 +46,15 @@ export function useSession() {
     staleTime: Infinity,
     retry: false,
   });
+}
+
+/** Session dates belong to the current cookie. A confirmed rotation retires the previous
+ * view even when the next GET fails and the query still holds its last successful response. */
+export function useSessionDetails() {
+  const query = useSession();
+  useSyncExternalStore((listener) => session.subscribe(listener), session.generation);
+  const view = query.data && session.view();
+  return { query, view };
 }
 
 /**
