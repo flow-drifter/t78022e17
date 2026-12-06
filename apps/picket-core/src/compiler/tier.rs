@@ -419,11 +419,8 @@ impl HoldRow {
         self.proposed == proposal
             && (self.status == "done"
                 || self.status == "failed"
-                || crate::util::parse_stored_ts(&self.started_at).is_none_or(|t| {
-                    let hold = jiff::SignedDuration::try_from(DRY_RUN_HOLD)
-                        .unwrap_or(jiff::SignedDuration::from_mins(30));
-                    picket_api::time::saturating_add(t, hold) <= now
-                }))
+                || crate::util::parse_stored_ts(&self.started_at)
+                    .is_none_or(|t| t.checked_add(DRY_RUN_HOLD).is_ok_and(|end| now >= end)))
     }
 }
 
@@ -1358,6 +1355,21 @@ pub fn last_dry_run(c: &Connection, bundle: &str) -> rusqlite::Result<Option<Dry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_near_the_clock_limit_still_requires_thirty_minutes() {
+        let end = jiff::Timestamp::from_second(jiff::Timestamp::MAX.as_second()).unwrap();
+        let mut row = HoldRow {
+            proposed: "split".into(),
+            status: "running".into(),
+            started_at: crate::util::ts(&(end - std::time::Duration::from_secs(1))),
+            released: None,
+        };
+        assert!(!row.releases("split", jiff::Timestamp::MAX));
+        row.started_at = crate::util::ts(&(end - DRY_RUN_HOLD));
+        assert!(!row.releases("split", end - std::time::Duration::from_nanos(1)));
+        assert!(row.releases("split", end));
+    }
 
     fn keys_db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
