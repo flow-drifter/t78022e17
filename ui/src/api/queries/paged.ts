@@ -13,6 +13,7 @@ import {
 import {
   assertDistinctOlderPage,
   collectUniqueRowKeys,
+  commitHeadMeta,
   DUPLICATE_CURSOR_ERROR,
   forgetHeadMeta,
   rememberHeadMeta,
@@ -35,7 +36,9 @@ import {
   hasPendingGap,
   isReplacementPending,
   isResyncPending,
+  markActiveUnhandledResync,
   markInactiveBoundedResync,
+  MAX_SUPERSEDED_RESYNC_RETRIES,
   notifyObserversFailed,
   notifyObserversResyncing,
   observerSnapshot,
@@ -81,8 +84,6 @@ export function pagedRefresh(interval?: number, keepMerged = false) {
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
 
-const MAX_SUPERSEDED_RESYNC_RETRIES = 4;
-
 /**
  * Coordinates reconnect / `lagged` / core dataset replacement for mounted bounded paged lists.
  * - On `replaced = true`, discards cached rows and fences queries against head-merge until the
@@ -107,6 +108,7 @@ export function resyncPagedLists(qc: QueryClient, replaced = false): Set<string>
       if (resyncObserverGroup(entries)) handled.add(hash);
     }
   }
+  markActiveUnhandledResync(qc, handled);
   markInactiveBoundedResync(qc, handled);
   return handled;
 }
@@ -172,9 +174,10 @@ function commitHeadData<P extends ListPage>(
   qc.setQueryData<ListData<P>>(query.queryKey, result);
   // Attach metadata only for bounded (`keep`) lists and onto the post-structural-sharing
   // page 0 reference actually stored in the cache.
-  const committed = query.state.data?.pages[0];
+  const committedPages = query.state.data?.pages;
+  const committed = committedPages?.[0];
   if (committed) {
-    if (meta && bounded) rememberHeadMeta(committed, meta);
+    if (meta && bounded) commitHeadMeta(committedPages, meta);
     else forgetHeadMeta(committed);
   }
   notifyObserversResyncing(qc, query.queryHash, hasPendingGap(query));
@@ -254,7 +257,7 @@ async function fetchAuthoritativeHeadPage<P extends ListPage>(args: {
   if (signal.aborted) return head;
   const headKeys = collectUniqueRowKeys(head.items, rowKey);
   if (state && query && cycle && state.inFlightRefetch === cycle) {
-    cycle.seenRowKeys = headKeys;
+    cycle.seenRowKeys = new Set(headKeys.keys());
     state.authoritativeCommit = {
       cycle,
       beforeUpdateCount: query.state.dataUpdateCount,
@@ -277,7 +280,7 @@ async function fetchRefetchOlderPage<P extends ListPage>(
   if (signal.aborted) return page;
   const pageKeys = assertDistinctOlderPage(page, pageParam, cycle.seenCursors, cycle.seenRowKeys, rowKey);
   cycle.seenCursors.add(pageParam);
-  for (const key of pageKeys) cycle.seenRowKeys.add(key);
+  for (const key of pageKeys.keys()) cycle.seenRowKeys.add(key);
   return page;
 }
 
@@ -497,9 +500,8 @@ function finishHeadRead<P extends ListPage>(args: {
   mode: RefreshMode;
   outcome: HeadReadOutcome;
   aborted: boolean;
-  errorCountBefore: number;
 }): void {
-  const { qc, hash, query, state, token, mode, outcome, aborted, errorCountBefore } = args;
+  const { qc, hash, query, state, token, mode, outcome, aborted } = args;
   clearActiveQueryRead(query, token);
   if (outcome === "committed") {
     state.supersededRetries = 0;
@@ -512,7 +514,6 @@ function finishHeadRead<P extends ListPage>(args: {
     outcome === "superseded" &&
     mode === "resync" &&
     !aborted &&
-    query.state.errorUpdateCount === errorCountBefore &&
     state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES &&
     canResumeResync(qc, hash, query, token);
   if (canRetrySuperseded) {
@@ -542,13 +543,12 @@ function createReadRunner<P extends ListPage, S>(deps: {
     const readCtrl = new AbortController();
     const token = ++state.readGen;
     state.activeRead = { ctrl: readCtrl, token };
-    const errorCountBefore = query.state.errorUpdateCount;
     let outcome: HeadReadOutcome = "superseded";
     try {
       outcome = await executeHeadRead({ qc, hash, signal: readCtrl.signal, query, find, callbacks, mode });
       return outcome;
     } finally {
-      finishHeadRead({ qc, hash, query, state, token, mode, outcome, aborted: readCtrl.signal.aborted, errorCountBefore });
+      finishHeadRead({ qc, hash, query, state, token, mode, outcome, aborted: readCtrl.signal.aborted });
     }
   };
   const resyncHead = (query: CachedPagedQuery<P>) => {

@@ -74,7 +74,9 @@ export interface PagedObserverEntry {
   setResyncing: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
-export type TrackedQueryState = { state: { dataUpdateCount: number; fetchStatus?: string; status?: string } };
+export const MAX_SUPERSEDED_RESYNC_RETRIES = 4;
+
+export type TrackedQueryState = { state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } };
 
 export const queryStates = new WeakMap<object, PagedQueryState>();
 const syncedClients = new WeakSet<QueryClient>();
@@ -241,17 +243,35 @@ export function resyncObserverGroup(entries: ReadonlySet<PagedObserverEntry>): b
   return false;
 }
 
-export function continueQueryResync(qc: QueryClient, hash: string): void {
+export function continueQueryResync(qc: QueryClient, hash: string): boolean {
   const entries = pagedObservers.get(qc)?.get(hash);
-  if (!entries) return;
+  if (!entries) return false;
   for (const entry of observerSnapshot(entries)) {
-    if (entry.onContinueResync()) return;
+    if (entry.onContinueResync()) return true;
+  }
+  return false;
+}
+
+function resumePendingAfterSuccess(
+  qc: QueryClient,
+  query: { queryHash: string; queryKey: readonly unknown[]; state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
+  token: number,
+): void {
+  if (qc.getQueryCache().get(query.queryHash) !== query) return;
+  const state = queryStates.get(query);
+  if (!state || state.readGen !== token || state.activeRead !== undefined || state.continueTimer !== undefined) return;
+  if (isReplacementPending(query) || !isResyncPending(query)) return;
+  if (query.state.fetchStatus !== "idle" || query.state.error !== null || query.state.status === "error") return;
+  const entries = pagedObservers.get(qc)?.get(query.queryHash);
+  if (!entries || entries.size === 0) return;
+  if (!continueQueryResync(qc, query.queryHash)) {
+    void qc.invalidateQueries({ queryKey: query.queryKey, exact: true });
   }
 }
 
 function handleCacheUpdate(
   qc: QueryClient,
-  query: { queryHash: string; queryKey: readonly unknown[]; state: { dataUpdateCount: number; fetchStatus?: string; status?: string } },
+  query: { queryHash: string; queryKey: readonly unknown[]; state: { dataUpdateCount: number; fetchStatus?: string; status?: string; error?: unknown } },
   action: { type: string; manual?: boolean },
 ): void {
   const state = queryStates.get(query);
@@ -276,11 +296,46 @@ function handleCacheUpdate(
       state.authoritativeCommit = undefined;
     }
   }
-  if (isReplacementPending(query) || isResyncPending(query)) {
+  const resyncPending = isResyncPending(query);
+  const replacementPending = isReplacementPending(query);
+  if (replacementPending || resyncPending) {
     void qc.invalidateQueries({ queryKey: query.queryKey, exact: true, refetchType: "none" });
   }
   notifyObserversResyncing(qc, query.queryHash, hasPendingGap(query));
   clearObserversFailedBefore(qc, query.queryHash, query, query.state.dataUpdateCount);
+  if (
+    !action.manual &&
+    state &&
+    resyncPending &&
+    !replacementPending &&
+    query.state.fetchStatus === "idle" &&
+    query.state.error === null &&
+    !state.activeRead &&
+    !state.continueTimer &&
+    state.supersededRetries < MAX_SUPERSEDED_RESYNC_RETRIES
+  ) {
+    state.supersededRetries++;
+    const token = state.readGen;
+    queueMicrotask(() => resumePendingAfterSuccess(qc, query, token));
+  }
+}
+
+function enforceReplacementSetState(
+  query: { state: { data?: unknown; error?: unknown }; setState: (s: Record<string, unknown>) => void; invalidate: () => void },
+  actionState: { fetchStatus?: string },
+): void {
+  const state = queryStates.get(query);
+  if (!state || state.replacementGen <= state.replacementClearedGen) return;
+  if (query.state.data !== undefined) {
+    query.setState({
+      data: undefined,
+      dataUpdatedAt: 0,
+      status: query.state.error ? "error" : "pending",
+      isInvalidated: true,
+    });
+  } else if (actionState.fetchStatus === "idle") {
+    query.invalidate();
+  }
 }
 
 export function ensureClientCacheSync(qc: QueryClient): void {
@@ -292,10 +347,9 @@ export function ensureClientCacheSync(qc: QueryClient): void {
       return;
     }
     if (event.type === "updated") {
-      // Cancellation restores the last manual write, including its pre-replacement freshness.
-      if (event.action.type === "setState" && event.action.state.fetchStatus === "idle") {
-        const state = queryStates.get(event.query);
-        if (state && state.replacementGen > state.replacementClearedGen) event.query.invalidate();
+      // Guard against TanStack cancel({ revert: true }) restoring pre-replacement data or freshness.
+      if (event.action.type === "setState") {
+        enforceReplacementSetState(event.query, event.action.state as { fetchStatus?: string });
       }
       const action = event.action as { type: string; manual?: boolean };
       handleCacheUpdate(qc, event.query, action);
@@ -321,10 +375,35 @@ export function fenceReplacementCache(qc: QueryClient): void {
     state.inFlightRefetch = undefined;
     state.authoritativeCommit = undefined;
     state.seenIndex = undefined;
+    // Cancel in-flight fetches without revert BEFORE clearing data/error so a subsequent
+    // cancelQueries({ silent: true }) (which defaults revert: true) cannot restore old state.
+    void query.cancel({ silent: true, revert: false });
     if (query.state.data !== undefined || hadPendingReplacement) state.replacementGen++;
-    if (query.state.data !== undefined || query.state.error !== null) {
-      query.setState({ data: undefined, dataUpdatedAt: 0, status: "pending", error: null, isInvalidated: true });
+    if (query.state.data !== undefined || query.state.error !== null || query.state.fetchStatus !== "idle") {
+      query.setState({
+        data: undefined,
+        dataUpdatedAt: 0,
+        status: "pending",
+        error: null,
+        fetchStatus: "idle",
+        fetchFailureCount: 0,
+        fetchFailureReason: null,
+        isInvalidated: true,
+      });
     }
+  }
+}
+
+export function markActiveUnhandledResync(qc: QueryClient, handled: ReadonlySet<string>): void {
+  const byHash = pagedObservers.get(qc);
+  if (!byHash) return;
+  for (const hash of observerSnapshot(byHash.keys())) {
+    if (handled.has(hash)) continue;
+    const query = qc.getQueryCache().get(hash);
+    if (!query || isReplacementPending(query) || query.state.data === undefined) continue;
+    const state = getQueryState(query);
+    state.resyncGen++;
+    state.supersededRetries = 0;
   }
 }
 

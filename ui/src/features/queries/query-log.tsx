@@ -135,7 +135,7 @@ export function QueryLogPage() {
           const sentFrom = new Date(bounds.from);
           return windowFilter(sentFrom, readSentFrom(qc, queryKey, sentFrom));
         }
-      : undefined,
+      : () => undefined,
     interval: inv.refetchInterval || undefined,
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });

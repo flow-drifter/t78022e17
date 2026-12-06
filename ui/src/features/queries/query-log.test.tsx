@@ -1450,6 +1450,91 @@ describe("live and paused", () => {
       await screen.findByText("r-deep-missed.example", undefined, T);
       await waitFor(() => expect(screen.queryByTestId("resync-pending")).toBeNull(), T);
     }));
+
+  it("completes reconnect on pinned and paused query-log routes when Load older is clicked before busy render without polling or dropping bounds", () =>
+    withFakeClock("2026-11-25T01:25:00Z", async () => {
+      const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+      const baseMs = Date.parse("2026-11-25T01:24:00Z");
+      const buildRows = () =>
+        Array.from({ length: 6 }, (_, i) => {
+          const n = 6 - i;
+          return makeLogRow(`q-${n}`, new Date(baseMs - i * 10_000).toISOString(), { seq: n });
+        });
+
+      // 1. Pinned route (/queries?from=...&to=...): Load older clicked immediately after resync.
+      let pinnedRows = buildRows();
+      const pinned = mockPagedLogs(() => pinnedRows, { pageSize: () => 2 });
+      const pinnedUrl = "/queries?from=2026-11-25T01:00:00Z&to=2026-11-25T01:25:00Z&tz=utc";
+      const r1 = renderApp(pinnedUrl);
+      await screen.findByText("q-6.example", undefined, T);
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("q-3.example", undefined, T);
+
+      const pinnedBefore = pinned.reads().length;
+      pinnedRows = [
+        ...pinnedRows.slice(0, 2),
+        makeLogRow("q-pinned-missed", new Date(baseMs - 15_000).toISOString(), { seq: 99 }),
+        ...pinnedRows.slice(2),
+      ];
+      const pinnedOlder = screen.getByRole("button", { name: "Load older records" });
+      act(() => {
+        resync(r1.queryClient);
+        pinnedOlder.click();
+      });
+      await screen.findByText("q-pinned-missed.example", undefined, T);
+      await screen.findByText("q-1.example", undefined, T);
+      const pinnedAfter = pinned.reads().slice(pinnedBefore);
+      expect(pinnedAfter.length).toBeGreaterThanOrEqual(2);
+      for (const call of pinnedAfter) {
+        expect(call.query.get("from")).toBe("2026-11-25T01:00:00Z");
+        expect(call.query.get("to")).toBe("2026-11-25T01:25:00Z");
+      }
+      // Pinned route must not start live polling after reconnect settles.
+      const pinnedCountAfterSettle = pinned.reads().length;
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(pinned.reads().length).toBe(pinnedCountAfterSettle);
+      r1.unmount();
+
+      // 2. Paused route (/queries?range=1h -> click Live -> Paused): same immediate Load older collision.
+      let pausedRows = buildRows();
+      const paused = mockPagedLogs(() => pausedRows, { pageSize: () => 2 });
+      const r2 = renderApp("/queries?range=1h&tz=utc");
+      await screen.findByText("q-6.example", undefined, T);
+      await user.click(screen.getByRole("button", { name: "Live" }));
+      await screen.findByRole("button", { name: "Paused" }, T);
+      await waitFor(() => expect(paused.reads().at(-1)!.query.get("to")).not.toBeNull(), T);
+      const frozenFrom = paused.reads().at(-1)!.query.get("from");
+      const frozenTo = paused.reads().at(-1)!.query.get("to");
+
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("q-3.example", undefined, T);
+
+      const pausedBefore = paused.reads().length;
+      pausedRows = [
+        ...pausedRows.slice(0, 2),
+        makeLogRow("q-paused-missed", new Date(baseMs - 15_000).toISOString(), { seq: 99 }),
+        ...pausedRows.slice(2),
+      ];
+      const pausedOlder = screen.getByRole("button", { name: "Load older records" });
+      act(() => {
+        resync(r2.queryClient);
+        pausedOlder.click();
+      });
+      await screen.findByText("q-paused-missed.example", undefined, T);
+      await screen.findByText("q-1.example", undefined, T);
+      const pausedAfter = paused.reads().slice(pausedBefore);
+      expect(pausedAfter.length).toBeGreaterThanOrEqual(2);
+      for (const call of pausedAfter) {
+        expect(call.query.get("from")).toBe(frozenFrom);
+        expect(call.query.get("to")).toBe(frozenTo);
+      }
+      // Paused route stays paused with zero polling after reconnect completes.
+      expect(screen.getByRole("button", { name: "Paused" })).toBeInTheDocument();
+      const pausedCountAfterSettle = paused.reads().length;
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(paused.reads().length).toBe(pausedCountAfterSettle);
+      r2.unmount();
+    }));
 });
 
 describe("a record (GET logs/{id})", () => {

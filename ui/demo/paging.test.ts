@@ -114,4 +114,84 @@ describe("demo keyset pagination stability", () => {
     expect(d1.items.map((r) => r.id)).toEqual([12, 11, 10]);
     expect(d2.items.map((r) => r.id)).toEqual([9, 8, 7]);
   });
+
+  it("paginates GET /alerts/{id}/evidence by monotonic storage id across late older copies, deletions, retention, and separate alerts", () => {
+    const { state, get } = makeDemo();
+    const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
+    const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+    expect(blocked).toBeDefined();
+    expect(answered).toBeDefined();
+
+    type EvPage = { items: LogRecord[]; next_cursor: string | null; total: number };
+    const ev = (alertId: number, params: Record<string, string> = {}) =>
+      get(`/alerts/${alertId}/evidence`, params).body as EvPage;
+
+    // Page 1 (limit=2) gives the 2 newest-stored copies + cursor; page 2 gives the next 2.
+    const p1 = ev(blocked.id, { limit: "2" });
+    const initialTotal = p1.total;
+    expect(initialTotal).toBeGreaterThanOrEqual(4);
+    expect(p1.items).toHaveLength(2);
+    expect(p1.next_cursor).toBeTruthy();
+    const p2Initial = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
+    expect(p2Initial.items).toHaveLength(2);
+    const oldestInitial = p2Initial.items.at(-1)!;
+
+    // Newly stored copy with an OLDER event timestamp (>= first_seen) lands FIRST on refresh
+    // and stays strictly ahead of page 1's earlier cursor (matching core's alert_evidence.id DESC).
+    const firstSeenMs = Date.parse(blocked.first_seen);
+    const lateOlder: LogRecord = {
+      ...oldestInitial,
+      id: "late-older-copy",
+      ts: iso(firstSeenMs + 1_000),
+      seq: 77_001,
+    };
+    state.logs.push(lateOlder);
+    state.logs.sort((a, b) => compareKeyDesc(logCursorKey(a), logCursorKey(b)));
+
+    const refreshedP1 = ev(blocked.id, { limit: "2" });
+    expect(refreshedP1.total).toBe(initialTotal + 1);
+    expect(refreshedP1.items[0].id).toBe("late-older-copy");
+    expect(refreshedP1.items[1].id).toBe(p1.items[0].id);
+
+    const p2AfterLate = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
+    expect(p2AfterLate.items.map((r) => r.id)).toEqual(p2Initial.items.map((r) => r.id));
+    expect(p2AfterLate.items.some((r) => r.id === "late-older-copy")).toBe(false);
+
+    // Retention (first_seen): a matching record older than alert.first_seen is excluded.
+    const beforeRetention: LogRecord = {
+      ...oldestInitial,
+      id: "expired-before-first-seen",
+      ts: iso(firstSeenMs - 60_000),
+      seq: 77_002,
+    };
+    state.logs.push(beforeRetention);
+    expect(ev(blocked.id, { limit: "20" }).items.some((r) => r.id === "expired-before-first-seen")).toBe(false);
+    expect(ev(blocked.id, { limit: "20" }).total).toBe(initialTotal + 1);
+
+    // Deleting the exact row that produced page 1's cursor (and first row of page 2) still pages cleanly.
+    const cursorRowId = p1.items.at(-1)!.id;
+    const removedOlderId = p2Initial.items[0].id;
+    state.logs = state.logs.filter((r) => r.id !== cursorRowId && r.id !== removedOlderId);
+    const p2AfterDelete = ev(blocked.id, { limit: "2", cursor: p1.next_cursor! });
+    expect(p2AfterDelete.items[0].id).toBe(oldestInitial.id);
+    expect(p2AfterDelete.items.some((r) => r.id === "late-older-copy" || r.id === cursorRowId || r.id === removedOlderId)).toBe(false);
+
+    // Separate alert maintains independent storage-ID ordering without disturbing the first alert.
+    const otherP1 = ev(answered.id, { limit: "1" });
+    expect(otherP1.total).toBe(2);
+    expect(otherP1.next_cursor).toBeTruthy();
+    const otherLate: LogRecord = {
+      ...otherP1.items[0],
+      id: "other-alert-late-older",
+      ts: iso(Date.parse(answered.first_seen) + 500),
+      seq: 77_003,
+    };
+    state.logs.push(otherLate);
+    const otherRefreshed = ev(answered.id, { limit: "1" });
+    expect(otherRefreshed.items[0].id).toBe("other-alert-late-older");
+    const otherP2 = ev(answered.id, { limit: "2", cursor: otherP1.next_cursor! });
+    expect(otherP2.items.some((r) => r.id === "other-alert-late-older")).toBe(false);
+    expect(ev(blocked.id, { limit: "10" }).items.some((r) => r.id === "other-alert-late-older")).toBe(false);
+  });
 });

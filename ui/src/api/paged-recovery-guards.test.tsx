@@ -345,6 +345,100 @@ describe("replacement row discarding (Decision 0240)", () => {
     m2.unmount();
     qc.clear();
   });
+
+  it("does not restore old data or old errors via cancel rollback when replacement interrupts Load older or Retry", async () => {
+    const { qc, wrapper } = makeClient();
+
+    // 1. Replacement interrupting an in-flight Load older keeps raw cache & view empty across failure, unmount, and late resolution.
+    const k1 = ["replace-interrupt-older"];
+    const s1 = createScoredSource(makeItems(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6], ["5", 5]), 2);
+    const m1 = renderHook(() => usePagedList(s1.opts(k1)), { wrapper });
+    await waitFor(() => expect(idsOf(m1.result.current.data)).toEqual(["10", "9"]));
+    await act(() => m1.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m1.result.current.data)).toEqual(["10", "9", "8", "7"]));
+
+    const oldNext = s1.hold("7");
+    act(() => {
+      void m1.result.current.fetchNextPage();
+    });
+    await waitFor(() => expect(oldNext.signal).toBeDefined());
+
+    s1.setStore(makeItems(["10", 10], ["9", 9], ["2", 2], ["1", 1]));
+    const replHead = s1.hold("HEAD");
+    s1.setFailAll("replacement unavailable");
+    act(() => resync(qc, true));
+    await waitFor(() => expect(replHead.signal).toBeDefined());
+    expect(qc.getQueryData(k1)).toBeUndefined();
+    expect(m1.result.current.data).toBeUndefined();
+    expect(m1.result.current.isPending).toBe(true);
+    expect(m1.result.current.error).toBeNull();
+
+    // Late resolution of the cancelled old Load older must not re-populate old rows.
+    await act(async () => oldNext.release());
+    expect(qc.getQueryData(k1)).toBeUndefined();
+    expect(m1.result.current.data).toBeUndefined();
+
+    // Failing replacement read surfaces the new error with raw cache still empty across unmount/remount.
+    await act(async () => replHead.release());
+    await waitFor(() => expect(m1.result.current.error?.message).toBe("replacement unavailable"));
+    expect(qc.getQueryData(k1)).toBeUndefined();
+    expect(m1.result.current.data).toBeUndefined();
+    m1.unmount();
+    expect(qc.getQueryData(k1)).toBeUndefined();
+
+    const m1b = renderHook(() => usePagedList(s1.opts(k1)), { wrapper });
+    expect(m1b.result.current.data).toBeUndefined();
+    await waitFor(() => expect(m1b.result.current.error?.message).toBe("replacement unavailable"));
+    expect(m1b.result.current.data).toBeUndefined();
+    expect(qc.getQueryData(k1)).toBeUndefined();
+    s1.setFailAll(null);
+    await act(() => m1b.result.current.refetch());
+    await waitFor(() => expect(idsOf(m1b.result.current.data)).toEqual(["10", "9"]));
+    m1b.unmount();
+
+    // 2. Replacement interrupting Retry of a failed old-dataset Load older clears the old error while pending.
+    const k2 = ["replace-interrupt-retry"];
+    const s2 = createScoredSource(makeItems(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]), 2);
+    const m2 = renderHook(() => usePagedList(s2.opts(k2)), { wrapper });
+    await waitFor(() => expect(idsOf(m2.result.current.data)).toEqual(["10", "9"]));
+    await act(() => m2.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m2.result.current.data)).toEqual(["10", "9", "8", "7"]));
+
+    s2.setFailCursor("7");
+    await act(() => m2.result.current.fetchNextPage());
+    await waitFor(() => expect(m2.result.current.isFetchNextPageError).toBe(true));
+    expect(m2.result.current.error?.message).toBe("cursor 7 failed");
+
+    const retryGate = s2.hold("7");
+    act(() => {
+      void m2.result.current.fetchNextPage();
+    });
+    await waitFor(() => expect(retryGate.signal).toBeDefined());
+
+    s2.setFailCursor(null);
+    s2.setStore(makeItems(["10", 10], ["9", 9], ["2", 2], ["1", 1]));
+    const replHead2 = s2.hold("HEAD");
+    act(() => resync(qc, true));
+    await waitFor(() => expect(replHead2.signal).toBeDefined());
+    expect(qc.getQueryData(k2)).toBeUndefined();
+    expect(m2.result.current.data).toBeUndefined();
+    expect(m2.result.current.isPending).toBe(true);
+    expect(m2.result.current.isError).toBe(false);
+    expect(m2.result.current.error).toBeNull();
+
+    await act(async () => retryGate.release());
+    expect(qc.getQueryData(k2)).toBeUndefined();
+    expect(m2.result.current.isPending).toBe(true);
+    expect(m2.result.current.error).toBeNull();
+
+    await act(async () => replHead2.release());
+    await waitFor(() => expect(idsOf(m2.result.current.data)).toEqual(["10", "9"]));
+    expect(m2.result.current.error).toBeNull();
+    await act(() => m2.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m2.result.current.data)).toEqual(["10", "9", "2", "1"]));
+    m2.unmount();
+    qc.clear();
+  });
 });
 
 describe("superseded ordinary resync auto-completion on non-polling lists", () => {
@@ -412,7 +506,44 @@ describe("superseded ordinary resync auto-completion on non-polling lists", () =
     expect(s3.cursors.length).toBe(callsBeforeRelease);
     expect(m3.result.current.isFetchNextPageError).toBe(true);
     expect(m3.result.current.error?.message).toBe("cursor 7 failed");
+
+    // Once the user retries Load older and it succeeds, the pending authoritative reconnect resumes
+    // automatically once idle and closes the interior gap without any error loop.
+    s3.setFailCursor(null);
+    await act(() => m3.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m3.result.current.data)).toContain("8.5"));
+    expect(idsOf(m3.result.current.data)).toEqual(["11", "10", "9", "8.5", "8", "7", "6", "5"]);
+    expect(m3.result.current.error).toBeNull();
+    expect(m3.result.current.isResyncing).toBe(false);
+    expect(qc.getQueryCache().find({ queryKey: ["auto-resync-error"] })?.isStale()).toBe(false);
+    const settledCalls = s3.cursors.length;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s3.cursors.length).toBe(settledCalls);
     m3.unmount();
+
+    // 4. Same pagination failure + successful Retry finishing BEFORE the held resync head settles
+    // must still resume the authoritative pass once idle and close the interior gap.
+    const s4 = createScoredSource(makeItems(...base), 2);
+    const m4 = renderHook(() => usePagedList(s4.opts(["auto-resync-retry-before-head"])), { wrapper });
+    await waitFor(() => expect(idsOf(m4.result.current.data)).toEqual(["10", "9"]));
+    await act(() => m4.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m4.result.current.data)).toEqual(["10", "9", "8", "7"]));
+
+    s4.setStore(makeItems(["11", 11], ...base.slice(0, 2), ["8.5", 8.5], ...base.slice(2)));
+    const h4 = s4.hold("HEAD");
+    s4.setFailCursor("7");
+    act(() => resync(qc));
+    await waitFor(() => expect(h4.signal).toBeDefined());
+    await act(() => m4.result.current.fetchNextPage());
+    await waitFor(() => expect(m4.result.current.isFetchNextPageError).toBe(true));
+    s4.setFailCursor(null);
+    await act(() => m4.result.current.fetchNextPage());
+    await waitFor(() => expect(idsOf(m4.result.current.data)).toContain("5"));
+    await act(async () => h4.release());
+    await waitFor(() => expect(idsOf(m4.result.current.data)).toContain("8.5"));
+    expect(idsOf(m4.result.current.data)).toEqual(["11", "10", "9", "8.5", "8", "7", "6", "5"]);
+    expect(m4.result.current.error).toBeNull();
+    m4.unmount();
     qc.clear();
   });
 });
@@ -533,5 +664,99 @@ describe("capped authoritative reconnect continuations without polling", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps continuation scanning linear across small (20-page) and large (512-page) capped reconnects", async () => {
+    async function measureContinuation(totalPages: number, pageSize: number) {
+      vi.useFakeTimers({ shouldAdvanceTime: false });
+      try {
+        const { qc, wrapper } = makeClient();
+        const key = ["perf-continuation", totalPages, pageSize];
+        const totalRows = totalPages * pageSize;
+        const base: Item[] = Array.from({ length: totalRows }, (_, i) => ({
+          id: `row-${totalRows - i}`,
+          score: totalRows - i,
+        }));
+        const initialPages: Page[] = [];
+        const initialParams: (string | undefined)[] = [];
+        for (let p = 0; p < totalPages; p++) {
+          const items = base.slice(p * pageSize, (p + 1) * pageSize);
+          initialPages.push({ items, next_cursor: p + 1 < totalPages ? (items.at(-1)?.id ?? null) : null });
+          initialParams.push(p === 0 ? undefined : base[p * pageSize - 1]?.id);
+        }
+
+        // Inject one mid-range and one deep final-page missed row so every pass has real work.
+        const midIdx = Math.floor(totalRows / 2);
+        const deepIdx = totalRows - Math.min(2, pageSize);
+        const store = [...base];
+        store.splice(deepIdx, 0, { id: "missed-deep", score: 0.5 });
+        store.splice(midIdx, 0, { id: "missed-mid", score: totalRows / 2 + 0.5 });
+        const indexById = new Map<string, number>();
+        for (const [i, item] of store.entries()) indexById.set(item.id, i);
+
+        let counting = false;
+        let requests = 0;
+        let rowKeyCalls = 0;
+        const fetchPage = async (cursor: string | undefined): Promise<Page> => {
+          if (counting) requests++;
+          const start = cursor === undefined ? 0 : (indexById.get(cursor) ?? -1) + 1;
+          const items = store.slice(start, start + pageSize);
+          const next = start + pageSize < store.length ? items.at(-1)!.id : null;
+          return { items, next_cursor: next };
+        };
+        const rowKey = (r: Item) => {
+          if (counting) rowKeyCalls++;
+          return r.id;
+        };
+
+        const m = renderHook(() => usePagedList<Page>({ queryKey: key, fetchPage, rowKey, keep: () => undefined }), { wrapper });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        act(() => {
+          qc.setQueryData<InfiniteData<Page, string | undefined>>(key, { pages: initialPages, pageParams: initialParams });
+        });
+
+        counting = true;
+        let passes = 0;
+        await act(async () => {
+          resync(qc);
+          passes++;
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        while (m.result.current.isResyncing) {
+          await act(async () => {
+            passes++;
+            await vi.advanceTimersByTimeAsync(PAGED_EVENT_GAP_MS + 10);
+          });
+        }
+        const finalIds = new Set(idsOf(m.result.current.data));
+        expect(finalIds.has("missed-mid")).toBe(true);
+        expect(finalIds.has("missed-deep")).toBe(true);
+        expect(finalIds.size).toBe(store.length);
+        expect(m.result.current.isResyncing).toBe(false);
+        expect(qc.getQueryCache().find({ queryKey: key })?.isStale()).toBe(false);
+        m.unmount();
+        qc.clear();
+        return { requests, passes, rowKeyCalls, totalRows };
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    const small = await measureContinuation(20, 100);
+    const large = await measureContinuation(512, 100);
+
+    // 512 pages at 8 boundary steps/pass completes in ~64 passes and ~575 requests without quadratic rescanning.
+    expect(small.passes).toBe(3);
+    expect(large.passes).toBeGreaterThanOrEqual(63);
+    expect(large.passes).toBeLessThanOrEqual(65);
+    expect(large.requests).toBeLessThanOrEqual(585);
+    // Linear work: rowKey calls scale O(cached + fetched rows), not O(pages^2 * pageSize) (~19.6M).
+    const smallPerRow = small.rowKeyCalls / (small.totalRows + small.requests * 100);
+    const largePerRow = large.rowKeyCalls / (large.totalRows + large.requests * 100);
+    expect(smallPerRow).toBeLessThan(2.5);
+    expect(largePerRow).toBeLessThan(2.5);
+    expect(large.rowKeyCalls).toBeLessThan(300_000);
   });
 });

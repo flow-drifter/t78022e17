@@ -79,6 +79,9 @@ interface Investigate {
   rules: Rule[];
   /** When each manual list gained a rule: a new run of the feed each time. */
   appends: Record<string, number[]>;
+  /** Monotonic storage IDs assigned per alert (`alertId -> Map<recordId, evidenceRowId>`). */
+  evidenceIds: Map<number, Map<string, number>>;
+  nextEvidenceId: number;
 }
 
 const states = new WeakMap<DemoState, Investigate>();
@@ -339,7 +342,9 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const first = s.profiles.find((p) => p.id === "default");
   if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
 
-  return { allows, history, reraise: new Map(), results, queue, rules, appends: {} };
+  const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, appends: {}, evidenceIds: new Map(), nextEvidenceId: 1 };
+  for (const a of s.alerts) syncAlertEvidence(inv, s, a);
+  return inv;
 }
 
 /** Moves the demo forward to `now`: revokes confirmed, allows past their expiry, resolved alerts raised again. */
@@ -398,23 +403,53 @@ function copiesOf(s: DemoState, a: Alert, slackMs = 0): LogRecord[] {
 
 const count = (keys: string[]) => keys.reduce<Record<string, number>>((m, k) => ({ ...m, [k]: (m[k] ?? 0) + 1 }), {});
 
-/** `GET alerts/{id}/evidence`: copies newest first, the counts on the first page, the examples of a wire mismatch. */
-function evidence(s: DemoState, a: Alert, q: URLSearchParams) {
+interface EvidenceRow {
+  rowId: number;
+  record: LogRecord;
+}
+
+/**
+ * Synchronizes an alert's stored evidence copies against currently retained log records,
+ * assigning monotonically increasing storage IDs per alert as copies arrive (matching core's
+ * `alert_evidence.id DESC` pagination regardless of event timestamp).
+ */
+function syncAlertEvidence(inv: Investigate, s: DemoState, a: Alert): EvidenceRow[] {
+  const matched = copiesOf(s, a);
+  let byRecord = inv.evidenceIds.get(a.id);
+  if (!byRecord) {
+    byRecord = new Map<string, number>();
+    inv.evidenceIds.set(a.id, byRecord);
+  }
+  const activeIds = new Set<string>(matched.map((r) => r.id));
+  for (const existingId of byRecord.keys()) {
+    if (!activeIds.has(existingId)) byRecord.delete(existingId);
+  }
+  const unseen = matched.filter((r) => !byRecord.has(r.id));
+  unseen.sort((x, y) => compareKeyDesc(logCursorKey(y), logCursorKey(x)));
+  for (const r of unseen) {
+    byRecord.set(r.id, inv.nextEvidenceId++);
+  }
+  return matched.map((record) => ({ rowId: byRecord.get(record.id) ?? 0, record }));
+}
+
+/** `GET alerts/{id}/evidence`: copies newest stored first, the counts on the first page, the examples of a wire mismatch. */
+function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) {
   const d = (a.details ?? {}) as Rec;
   if (a.kind === "wire_mismatch") {
     const captured = s.fixtures["/alerts/{wire_mismatch}/evidence"] as { examples: { record: Rec }[] };
     const examples = captured.examples.map((e) => ({ ...e, record: { ...e.record, edge: a.edge, ts: a.first_seen }, at: a.first_seen }));
     return { items: [], next_cursor: null, total: 0, examples, counts: {}, incomplete: false, answers: [], rule: null };
   }
-  const copies = copiesOf(s, a);
-  const page = pageByKey(copies, q, logCursorKey);
+  const rows = syncAlertEvidence(inv, s, a);
+  const copies = rows.map((e) => e.record);
+  const page = pageByKey(rows, q, (e) => padId(e.rowId));
   const first = !q.get("cursor");
   const answers =
     a.kind === "dnssec_bogus" && first
       ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
       : [];
   return {
-    items: page.items.map((r) => ({ ...r, age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
+    items: page.items.map(({ record: r }) => ({ ...r, age_s: null, answer_id: null, received_at: null, lookups: [], versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
     next_cursor: page.next_cursor,
     total: copies.length,
     examples: [],
@@ -522,13 +557,16 @@ export function withInvestigate(inner: Inner): Inner {
         const ids = new Set(((body as { ids?: unknown[] } | undefined)?.ids ?? []).map(Number));
         const before = s.alerts.length;
         s.alerts = s.alerts.filter((a) => !ids.has(a.id));
-        for (const id of ids) inv.reraise.delete(id);
+        for (const id of ids) {
+          inv.reraise.delete(id);
+          inv.evidenceIds.delete(id);
+        }
         return ok({ deleted: before - s.alerts.length });
       }
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
       if (method === "GET" && seg.length === 2) return ok({ alert: a, history: inv.history.get(a.id) ?? [] });
-      if (method === "GET" && seg[2] === "evidence") return ok(evidence(s, a, q));
+      if (method === "GET" && seg[2] === "evidence") return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
           a.state = "resolved";
@@ -540,6 +578,7 @@ export function withInvestigate(inner: Inner): Inner {
       if (method === "DELETE" && seg.length === 2) {
         s.alerts = s.alerts.filter((x) => x !== a);
         inv.reraise.delete(a.id);
+        inv.evidenceIds.delete(a.id);
         return done;
       }
       return pass();
