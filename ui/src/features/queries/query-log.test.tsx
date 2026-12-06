@@ -310,6 +310,58 @@ describe("live and paused", () => {
     }
   });
 
+  it("preserves the explicit draft instant across an ambiguous DST hour until that field changes", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    window.localStorage.removeItem("picket.tz");
+    // 2026-10-25 in Europe/Berlin: clocks fall back so 02:30 occurs at both 00:30Z (CEST) and 01:30Z (CET).
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-10-25T10:00:00Z") });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      mockApi();
+      const { router } = renderApp("/queries?range=24h&tz=utc");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      await user.click(screen.getByRole("button", { name: "Time range: Last 24 hours" }));
+      const fromInput = await screen.findByLabelText("From", undefined, T);
+      const toInput = screen.getByLabelText("To");
+
+      // Enter the second occurrence (01:30Z) in UTC.
+      fireEvent.change(fromInput, { target: { value: "2026-10-25T01:30:00" } });
+      fireEvent.change(toInput, { target: { value: "2026-10-25T03:00:00" } });
+
+      // Converting to Berlin shows 02:30 without claiming the first occurrence is used or losing 01:30Z.
+      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+      expect(fromInput).toHaveValue("2026-10-25T02:30");
+      expect(toInput).toHaveValue("2026-10-25T04:00");
+      expect(screen.queryByText(/happened twice in this zone/)).toBeNull();
+
+      // Converting back to UTC without editing From preserves 01:30Z (does not shift to 00:30Z).
+      await user.click(screen.getByRole("button", { name: "UTC" }));
+      expect(fromInput).toHaveValue("2026-10-25T01:30");
+
+      // Switching back to Berlin and applying submits the preserved second occurrence 01:30:00Z.
+      await user.click(screen.getByRole("button", { name: /Europe\/Berlin/ }));
+      await user.click(screen.getByRole("button", { name: "Apply interval" }));
+      await waitFor(
+        () => expect(router.state.location.search).toMatchObject({ from: "2026-10-25T01:30:00Z", to: "2026-10-25T03:00:00Z" }),
+        T,
+      );
+
+      // Once the user edits From directly in Berlin, local wall-clock parsing and ambiguity warning take over.
+      await user.click(screen.getByRole("button", { name: /Time range:/ }));
+      const editedFrom = await screen.findByLabelText("From", undefined, T);
+      fireEvent.change(editedFrom, { target: { value: "2026-10-25T02:45:00" } });
+      expect(screen.getByText(/happened twice in this zone/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "UTC" }));
+      expect(editedFrom).toHaveValue("2026-10-25T00:45");
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
   it("refreshes bounds before the first resumed fetch after being paused", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, now: CAPTURED });
     try {
@@ -391,13 +443,121 @@ describe("live and paused", () => {
     }
   });
 
-  it("prunes aged-out rows from cached query pages across overlapping head refreshes while keeping pagination inside the window", async () => {
+  it("keys followed Today and Yesterday windows by calendar day and zone across midnight", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    window.localStorage.removeItem("picket.tz");
+    // 22:59:50Z is 23:59:50 in Europe/Berlin (10 s before local midnight on 2026-11-30).
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-29T22:59:50Z") });
+    try {
+      const { calls } = mockApi();
+      const first = renderApp("/queries?range=today");
+      await screen.findByRole("table", { name: "Queries" }, T);
+      const reads = () => gets(calls, "/logs");
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
+      const todayKeys = () => first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+      expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z");
+
+      // Cross Berlin midnight: a separate cache key is created and fetched for the new local day.
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
+      expect(reads().at(-1)!.query.get("to")).toBeNull();
+      expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z");
+      first.unmount();
+
+      // Yesterday in UTC across UTC midnight (23:59:50Z -> 00:00:21Z) also switches key and bounds.
+      vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
+      const beforeYesterday = reads().length;
+      const second = renderApp("/queries?range=yesterday&tz=utc");
+      await waitFor(() => expect(reads().length).toBeGreaterThan(beforeYesterday), T);
+      expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z");
+      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
+      const yKeys = () => second.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
+      expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z");
+
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z"), T);
+      expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
+      expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z");
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
+  it("prunes against the rounded request boundary and preserves actual request start across slow-response pause/resume", async () => {
+    // Fractional clock (.750Z): the request sends whole-second from=01:00:00Z, not 01:00:00.750Z.
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00.750Z") });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (n: number, qname: string, tsIso: string): Rec => ({ ...template, id: `rf-${n}`, seq: n, qname, ts: tsIso });
+      const initialRows = [
+        makeRow(3, "keep.example", "2026-11-25T01:05:00.000Z"),
+        makeRow(2, "boundary-mid.example", "2026-11-25T01:00:02.000Z"),
+        makeRow(1, "boundary-frac.example", "2026-11-25T01:00:00.500Z"),
+      ];
+      let releaseFirst: ((v: unknown) => void) | undefined;
+      let callsSeen = 0;
+      mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            callsSeen += 1;
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const items = initialRows.filter((r) => Date.parse(String(r.ts)) >= fromMs);
+            if (callsSeen === 1) {
+              return new Promise((resolve) => {
+                releaseFirst = () => resolve({ items, next_cursor: null });
+              });
+            }
+            return { items, next_cursor: null };
+          },
+        },
+      ]);
+      renderApp("/queries?range=15m&tz=utc");
+      await waitFor(() => expect(releaseFirst).toBeDefined(), T);
+
+      // Complete the first response 5 seconds later so dataUpdatedAt is 01:15:05.750Z (5 s after request start).
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      await act(async () => {
+        releaseFirst?.(undefined);
+      });
+      // Both boundary-frac (01:00:00.500Z, between sent 01:00:00Z and fractional 01:00:00.750Z) and
+      // boundary-mid (01:00:02Z) are inside the actual sent request boundary and must stay visible.
+      const table = await screen.findByRole("table", { name: "Queries" }, T);
+      expect(within(table).getByText("keep.example")).toBeInTheDocument();
+      expect(within(table).getByText("boundary-mid.example")).toBeInTheDocument();
+      expect(within(table).getByText("boundary-frac.example")).toBeInTheDocument();
+
+      // Pause 1 s later, then resume 4 s later (within 15 s staleTime so the cached 15m data is reused).
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      await user.click(screen.getByRole("button", { name: "Live" }));
+      const paused = await screen.findByRole("button", { name: "Paused" }, T);
+      await act(() => vi.advanceTimersByTimeAsync(4_000));
+      await user.click(paused);
+
+      // Resumed window starts at 01:00:10Z: using actual request start (01:00:00Z, not dataUpdatedAt-15m
+      // 01:00:05Z or fractional 01:00:00.750Z) drops both aged-out boundary rows immediately.
+      const rows = () => within(screen.getByRole("table", { name: "Queries" }));
+      await waitFor(() => expect(rows().queryByText("boundary-mid.example")).toBeNull(), T);
+      expect(rows().queryByText("boundary-frac.example")).toBeNull();
+      expect(rows().getByText("keep.example")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("revalidates pruned boundary pages for late-ingested records and keeps head-merge semantics when one merged page remains", async () => {
     const base = Date.parse("2026-11-25T01:15:00Z");
     vi.useFakeTimers({ shouldAdvanceTime: true, now: base });
     try {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
-      const makeRow = (n: number, tsIso: string): Rec => ({ ...template, id: `r-${n}`, seq: n, qname: `q${n}.example`, ts: tsIso });
+      const makeRow = (n: number, tsIso: string, id = `r-${n}`): Rec => ({ ...template, id, seq: n, qname: `${id}.example`, ts: tsIso });
       // Every row starts inside [01:00:00Z, 01:15:00Z]: 6 rows across 3 pages of 2.
       let allRows: Rec[] = [
         makeRow(6, "2026-11-25T01:14:00Z"),
@@ -413,7 +573,9 @@ describe("live and paused", () => {
           path: "/logs",
           body: (c: Call) => {
             const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
-            const inRange = allRows.filter((r) => Date.parse(String(r.ts)) >= fromMs);
+            const inRange = [...allRows]
+              .filter((r) => Date.parse(String(r.ts)) >= fromMs)
+              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
             const cursor = c.query.get("cursor");
             const start = cursor ? inRange.findIndex((r) => r.id === cursor) + 1 : 0;
             const slice = inRange.slice(start, start + 2);
@@ -423,13 +585,13 @@ describe("live and paused", () => {
         },
       ]);
       const { queryClient } = renderApp("/queries?range=15m&tz=utc");
-      await screen.findByText("q6.example", undefined, T);
+      await screen.findByText("r-6.example", undefined, T);
       // Load page 2 (rows 4 and 3): rows 2 and 1 remain behind next_cursor "r-3" inside the window.
       await user.click(screen.getByRole("button", { name: "Load older records" }));
-      await screen.findByText("q3.example", undefined, T);
+      await screen.findByText("r-3.example", undefined, T);
       expect(screen.getByRole("button", { name: "Load older records" })).toBeInTheDocument();
 
-      const cachedIds = () => {
+      const cached = () => {
         const entry = queryClient.getQueriesData<InfiniteData<{ items: { id: string }[]; next_cursor: string | null }>>({ queryKey: ["logs"] })[0]?.[1];
         return {
           ids: entry?.pages.flatMap((p) => p.items.map((r) => r.id)) ?? [],
@@ -442,26 +604,53 @@ describe("live and paused", () => {
       // All loaded rows (7..3) remain in the window, so pagination ("r-3") is preserved.
       allRows = [makeRow(7, "2026-11-25T01:15:20Z"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await screen.findByText("q7.example", undefined, T);
-      expect(cachedIds()).toEqual({ ids: ["r-7", "r-6", "r-5", "r-4", "r-3"], pages: 2, next: "r-3" });
+      await screen.findByText("r-7.example", undefined, T);
+      expect(cached()).toEqual({ ids: ["r-7", "r-6", "r-5", "r-4", "r-3"], pages: 2, next: "r-3" });
       expect(screen.getByRole("button", { name: "Load older records" })).toBeInTheDocument();
 
-      // Step 2: jump clock so window starts at 01:05:00Z (r-3 at 01:04:00Z ages out; r-4 at 01:08:00Z stays).
-      allRows = [makeRow(8, "2026-11-25T01:19:50Z"), ...allRows];
+      // Step 2 (boundary revalidation): late-ingested r-3b (01:06) and r-3c (01:05:30) arrive between
+      // retained r-4 (01:08) and pruned r-3 (01:04). Jumping window start to 01:05:00Z prunes r-3 and
+      // revalidates page 2 from cursor "r-5", surfacing r-3b and preserving next_cursor "r-3b" for r-3c.
+      allRows = [
+        makeRow(8, "2026-11-25T01:19:50Z"),
+        makeRow(31, "2026-11-25T01:06:00Z", "r-3b"),
+        makeRow(32, "2026-11-25T01:05:30Z", "r-3c"),
+        ...allRows,
+      ];
       vi.setSystemTime(new Date("2026-11-25T01:19:30Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await screen.findByText("q8.example", undefined, T);
-      await waitFor(() => expect(cachedIds().ids).toEqual(["r-8", "r-7", "r-6", "r-5", "r-4"]), T);
-      expect(cachedIds().next).toBeNull();
-      expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
+      await screen.findByText("r-8.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-8", "r-7", "r-6", "r-5", "r-4", "r-3b"], pages: 2, next: "r-3b" }), T);
+      expect(screen.getByText("r-3b.example")).toBeInTheDocument();
+      expect(screen.queryByText("r-3.example")).toBeNull();
+      // Pagination within the retained window still loads r-3c behind cursor "r-3b".
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("r-3c.example", undefined, T);
+      expect(cached()).toEqual({ ids: ["r-8", "r-7", "r-6", "r-5", "r-4", "r-3b", "r-3c"], pages: 3, next: null });
 
-      // Step 3: jump clock so window starts at 01:10:00Z (r-4 at 01:08:00Z ages out too, dropping page 2).
+      // Step 3: jump clock so window starts at 01:10:00Z (r-4, r-3b, r-3c all age out, leaving one merged page of 5 rows).
       allRows = [makeRow(9, "2026-11-25T01:24:50Z"), ...allRows];
       vi.setSystemTime(new Date("2026-11-25T01:24:30Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
-      await screen.findByText("q9.example", undefined, T);
-      await waitFor(() => expect(cachedIds().ids).toEqual(["r-9", "r-8", "r-7", "r-6", "r-5"]), T);
-      expect(cachedIds().pages).toBe(1);
+      await screen.findByText("r-9.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null }), T);
+
+      // Step 4 (single merged page poll): on the next poll while all 5 rows remain valid, head-merge
+      // semantics are preserved instead of replacing the 5 rows with the 2-row server head [r-10, r-9].
+      allRows = [makeRow(10, "2026-11-25T01:25:10Z"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-10.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null }), T);
+
+      // Step 5 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:13:30) arrives between
+      // r-6 (01:14) and r-5 (01:12); advancing window start to 01:13:00Z prunes r-5 and recovers r-5b.
+      allRows = [makeRow(11, "2026-11-25T01:28:10Z"), makeRow(51, "2026-11-25T01:13:30Z", "r-5b"), ...allRows];
+      vi.setSystemTime(new Date("2026-11-25T01:27:30Z"));
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-11.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
+      expect(screen.getByText("r-5b.example")).toBeInTheDocument();
+      expect(screen.queryByText("r-5.example")).toBeNull();
     } finally {
       vi.useRealTimers();
     }

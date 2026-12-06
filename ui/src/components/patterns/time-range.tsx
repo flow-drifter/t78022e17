@@ -297,26 +297,40 @@ export function TimeRangeBar({ value, onChange, zone, onZoneChange, resolved, fo
 
 const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
+interface DraftField {
+  text: string;
+  /** Preserved exact instant (from initial bounds or zone conversion) until the user edits this field. */
+  instant: Date | null;
+}
+
+function makeField(d: Date, zone: Zone): DraftField {
+  const whole = new Date(toUrlInstant(d));
+  return { text: toInputValue(whole, zone), instant: whole };
+}
+
+function convertField(field: DraftField, fromZone: Zone, toZone: Zone): DraftField {
+  const date = field.instant ?? fromInputValue(field.text, fromZone)?.date ?? null;
+  return date ? makeField(date, toZone) : { text: field.text, instant: null };
+}
+
 function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone; onApply: (r: TimeRange) => void }) {
-  const [from, setFrom] = React.useState(() => toInputValue(resolved.from, zone));
-  const [to, setTo] = React.useState(() => toInputValue(resolved.to, zone));
+  const [from, setFrom] = React.useState<DraftField>(() => makeField(resolved.from, zone));
+  const [to, setTo] = React.useState<DraftField>(() => makeField(resolved.to, zone));
   const [dirty, setDirty] = React.useState(false);
   const [shownZone, setShownZone] = React.useState(zone);
   if (shownZone !== zone) {
     setShownZone(zone);
     if (!dirty) {
-      setFrom(toInputValue(resolved.from, zone));
-      setTo(toInputValue(resolved.to, zone));
+      setFrom(makeField(resolved.from, zone));
+      setTo(makeField(resolved.to, zone));
     } else {
-      const prevFrom = fromInputValue(from, shownZone);
-      const prevTo = fromInputValue(to, shownZone);
-      if (prevFrom) setFrom(toInputValue(prevFrom.date, zone));
-      if (prevTo) setTo(toInputValue(prevTo.date, zone));
+      setFrom(convertField(from, shownZone, zone));
+      setTo(convertField(to, shownZone, zone));
     }
   }
   const id = React.useId();
-  const f = fromInputValue(from, zone);
-  const t = fromInputValue(to, zone);
+  const f = from.instant ? { date: from.instant, adjusted: false, ambiguous: false } : fromInputValue(from.text, zone);
+  const t = to.instant ? { date: to.instant, adjusted: false, ambiguous: false } : fromInputValue(to.text, zone);
   const problem = !f ? "From is not a date and time." : !t ? "To is not a date and time." : f.date.getTime() >= t.date.getTime() ? "To must be after From." : null;
   const adjusted = (f?.adjusted && "From") || (t?.adjusted && "To") || null;
   const twice = (f?.ambiguous && "From") || (t?.ambiguous && "To") || null;
@@ -337,9 +351,9 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
             id={`${id}-from`}
             type="datetime-local"
             step={1}
-            value={from}
+            value={from.text}
             onChange={(e) => {
-              setFrom(e.target.value);
+              setFrom({ text: e.target.value, instant: null });
               setDirty(true);
             }}
           />
@@ -350,9 +364,9 @@ function ExactForm({ resolved, zone, onApply }: { resolved: Resolved; zone: Zone
             id={`${id}-to`}
             type="datetime-local"
             step={1}
-            value={to}
+            value={to.text}
             onChange={(e) => {
-              setTo(e.target.value);
+              setTo({ text: e.target.value, instant: null });
               setDirty(true);
             }}
           />

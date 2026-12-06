@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ExternalLinkIcon, SearchIcon, XIcon } from "lucide-react";
 import { ErrorState, LoadingState, PagedListError } from "@/components/patterns/states";
@@ -19,13 +19,17 @@ import { useEntities, usePagedList } from "@/api/queries";
 import { client, unwrap } from "@/api/http";
 import type { LogRecord } from "@/api/types";
 import { DECISION, options } from "@/lib/terms";
-import { formatInstant, resolveRange, toInputValue, type TimeRange, type Zone } from "@/lib/time-range";
+import { formatInstant, toInputValue, toUrlInstant, type Zone } from "@/lib/time-range";
 import { DecisionBadge, RecordFlags } from "./evidence";
 import { reasonWords } from "./reason";
 import { RecordView } from "./record";
 import { addressKey, filterCount, logFilters, sourcesDisagree, type QueriesSearch } from "./search";
 
 const ANY = "__any__";
+
+function requestBoundary(d: Date): Date {
+  return new Date(toUrlInstant(d));
+}
 
 function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string }) => boolean) | undefined {
   if (from === undefined) return undefined;
@@ -38,10 +42,30 @@ function windowFilter(from: Date | undefined, since: Date): ((row: { ts: string 
   };
 }
 
-function earliestWindowFrom(range: TimeRange, zone: Zone, following: boolean, currentFrom: Date, cachedAt: number | undefined): Date {
-  if (!following || !cachedAt) return currentFrom;
-  const cachedFrom = resolveRange(range, cachedAt, zone).from;
-  return cachedFrom.getTime() < currentFrom.getTime() ? cachedFrom : currentFrom;
+/**
+ * The earliest `from` instant actually sent to core for each followed query list in a QueryClient.
+ * Stored by actual request start (not response completion `dataUpdatedAt`) so slow responses or
+ * short pause/resume cycles never shift `since` past rows already loaded in the cache.
+ */
+const sentWindowStarts = new WeakMap<QueryClient, Map<string, number>>();
+
+function recordSentFrom(qc: QueryClient, listKey: string, queryKey: readonly unknown[], sentFromMs: number) {
+  if (Number.isNaN(sentFromMs)) return;
+  let byKey = sentWindowStarts.get(qc);
+  if (!byKey) {
+    byKey = new Map<string, number>();
+    sentWindowStarts.set(qc, byKey);
+  }
+  const prev = byKey.get(listKey);
+  const hasCached = qc.getQueryData(queryKey) !== undefined;
+  if (prev === undefined || !hasCached || sentFromMs < prev) {
+    byKey.set(listKey, sentFromMs);
+  }
+}
+
+function readSentFrom(qc: QueryClient, listKey: string, fallback: Date): Date {
+  const saved = sentWindowStarts.get(qc)?.get(listKey);
+  return saved !== undefined ? new Date(saved) : fallback;
 }
 
 /**
@@ -86,29 +110,32 @@ export function QueryLogPage() {
   const disagree = sourcesDisagree(search);
   const byAddress = addressKey(search.device);
   // A followed window moves on while older pages stay loaded (only the first page is read again):
-  // rows that left it are pruned from cached pages on head refreshes and hidden immediately in view.
-  // `since` is the window's start when this list was first read.
+  // rows that left it are pruned/revalidated in cached pages on head refreshes and hidden in view
+  // against the whole-second request boundary actually sent to core.
   const queryKey = ["logs", filters, inv.key] as const;
   const listKey = JSON.stringify([filters, inv.key]);
-  const [since, setSince] = React.useState(() => ({
-    key: listKey,
-    from: earliestWindowFrom(inv.range, inv.zone, inv.following, inv.interval.from, qc.getQueryState(queryKey)?.dataUpdatedAt),
-  }));
-  const sinceFrom =
-    since.key === listKey
-      ? since.from
-      : earliestWindowFrom(inv.range, inv.zone, inv.following, inv.interval.from, qc.getQueryState(queryKey)?.dataUpdatedAt);
-  if (since.key !== listKey) setSince({ key: listKey, from: sinceFrom });
+  const windowFrom = requestBoundary(inv.interval.from);
+  const sinceFrom = readSentFrom(qc, listKey, windowFrom);
   const q = usePagedList({
     queryKey,
-    fetchPage: (cursor, signal) => unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...inv.bounds(), cursor, limit: 100 } }, signal })),
+    snapshot: () => inv.bounds(),
+    fetchPage: (cursor, signal, bounds) => {
+      const active = bounds ?? inv.bounds();
+      if (inv.following) recordSentFrom(qc, listKey, queryKey, Date.parse(active.from));
+      return unwrap(client.GET("/api/ui/v1/logs", { params: { query: { ...filters, ...active, cursor, limit: 100 } }, signal }));
+    },
     rowKey: (r) => r.id,
-    keep: inv.following ? (_at) => windowFilter(new Date(inv.bounds().from), sinceFrom) : undefined,
+    keep: inv.following
+      ? (bounds) => {
+          const sentFrom = new Date(bounds.from);
+          return windowFilter(sentFrom, readSentFrom(qc, listKey, sentFrom));
+        }
+      : undefined,
     interval: inv.refetchInterval || undefined,
   });
   const apply = (s: QueriesSearch) => void navigate({ to: "/queries", search: s });
   const open = (id: string | undefined) => void navigate({ to: "/queries", search: { ...search, record: id } });
-  const records = inWindow(q.data?.pages.flatMap((p) => p.items) ?? [], inv.following ? inv.interval.from : undefined, sinceFrom);
+  const records = inWindow(q.data?.pages.flatMap((p) => p.items) ?? [], inv.following ? windowFrom : undefined, sinceFrom);
   const narrowed = filterCount(search);
   // The record last opened: where focus returns when the sheet closes after a page load with it open.
   const lastRecord = React.useRef(search.record);

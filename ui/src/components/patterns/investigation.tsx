@@ -110,11 +110,12 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
   }, [resolved, range, following, zone]);
 
-  // A followed calendar window's day boundaries depend on the effective timezone, so switching
-  // timezone keys and refetches it separately; rolling windows have timezone-independent bounds.
+  // A followed calendar window's day boundaries depend on both the effective timezone and the
+  // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
+  // windows have timezone-independent bounds.
   const key = following
     ? presetSeconds(range.preset) === null
-      ? `${range.preset}:${zone}`
+      ? `${range.preset}:${zone}:${toUrlInstant(resolved.from)}`
       : range.preset
     : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
   const linkSearch = React.useCallback((scope: Scope = {}) => contextSearch(range, { edge: edge === "all" ? undefined : edge, ...scope }, zone), [range, edge, zone]);
