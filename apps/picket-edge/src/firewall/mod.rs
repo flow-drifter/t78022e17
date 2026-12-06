@@ -435,7 +435,7 @@ struct Flight {
     reserved: bool,
     generation: u64,
     /// The device the neighbour table had the address as when an answer last checked the key
-    /// against it, and the `sightings` count then: the owner the ack is checked against if the
+    /// against it, and that observation's order ([`FwClient::next_sighting`]): the owner the ack is checked against if the
     /// address has left the table by then, unless a sighting since says otherwise (the
     /// last-seen record is bounded, and can be cleared meanwhile). A move the watch handles
     /// clears it.
@@ -599,8 +599,9 @@ pub struct FwClient {
     /// found in the table (a move the watch missed is then still known), each with the
     /// `sightings` count it made. Locked last, and never with `addr_owner`.
     last_seen: Mutex<HashMap<IpAddr, (Mac, u64)>>,
-    /// Sightings recorded in `last_seen` so far: an answer's flight notes the count when it saw
-    /// its address, so whichever of the two saw the address last is known ([`Self::ack_owner`]).
+    /// Owner observations made so far, each numbered in turn: a sighting recorded in `last_seen`
+    /// and an answer's flight carry the number of theirs, so whichever saw the address last is
+    /// known ([`Self::ack_owner`]).
     sightings: AtomicU64,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
@@ -1356,7 +1357,7 @@ impl FwClient {
             // The table has the address as this answer's device's: the flight keeps that owner,
             // so a move the watch missed doesn't leave the device it left as the owner the ack
             // is checked against should the address age out before it.
-            seen = Some((current, self.sightings.load(std::sync::atomic::Ordering::SeqCst)));
+            seen = Some((current, self.next_sighting()));
             // The neighbour table can learn a MAC before maintenance handles its
             // `Gained`: an unowned (seeded) entry is adopted on first discovery here
             // too, as [`Self::neighbour_event`] would, but never after a known move.
@@ -1903,12 +1904,13 @@ impl FwClient {
         self.record_sighting(&mut g, ip, mac);
     }
 
-    /// [`Self::saw`] for an owner an answer's flight saw when the `sightings` count was `since`:
-    /// not over a sighting recorded after that.
+    /// [`Self::saw`] for an owner an answer's flight saw in the observation `since`, recorded
+    /// with that observation's order (an ack can come after a later observation by another
+    /// flight, which must still come out the newer), and not over a sighting recorded after it.
     fn saw_since(&self, ip: IpAddr, mac: Mac, since: u64) {
         let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
         if g.get(&ip).is_none_or(|&(_, at)| at <= since) {
-            self.record_sighting(&mut g, ip, mac);
+            self.put_sighting(&mut g, ip, mac, since);
         }
     }
 
@@ -1922,17 +1924,27 @@ impl FwClient {
         }
     }
 
-    /// Records a sighting with the next `sightings` count, an owner seen again included (the
-    /// count says when it was last seen), bounded as the neighbour table is
-    /// ([`Self::evict_sightings`]).
+    /// The order of an owner observation: each one gets its own, the query path's included (an
+    /// atomic add, no allocation), so no two compare equal.
+    fn next_sighting(&self) -> u64 {
+        self.sightings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Records a sighting as the latest observation, an owner seen again included (the count says
+    /// when it was last seen), bounded as the neighbour table is ([`Self::evict_sightings`]).
     fn record_sighting(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, mac: Mac) {
-        let at = self.sightings.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let at = self.next_sighting();
+        self.put_sighting(g, ip, mac, at);
+    }
+
+    /// Records `mac` as seen with `ip` in the observation `at`.
+    fn put_sighting(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, ip: IpAddr, mac: Mac, at: u64) {
         if let Some(e) = g.get_mut(&ip) {
             *e = (mac, at);
             return;
         }
         if g.len() > crate::neighbours::MAX_ADDRESSES {
-            self.evict_sightings(g, at);
+            self.evict_sightings(g);
         }
         g.insert(ip, (mac, at));
     }
@@ -1941,8 +1953,11 @@ impl FwClient {
     /// address an active IP allow lists whatever its age (the allow's device extends it on them,
     /// and an older owner left in `addr_owner` by a move the watch missed would refuse that).
     /// What is still over the bound then goes.
-    fn evict_sightings(&self, g: &mut HashMap<IpAddr, (Mac, u64)>, at: u64) {
-        let cutoff = at.saturating_sub(crate::neighbours::MAX_ADDRESSES as u64 / 2);
+    fn evict_sightings(&self, g: &mut HashMap<IpAddr, (Mac, u64)>) {
+        let cutoff = self
+            .sightings
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .saturating_sub(crate::neighbours::MAX_ADDRESSES as u64 / 2);
         let now = Timestamp::now();
         let file = self.allows.snapshot();
         let listed: std::collections::HashSet<IpAddr> = file
@@ -5190,7 +5205,7 @@ mod tests {
             });
             assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
             assert!(
-                !b_granted(&c, &k, &b),
+                !dns_granted(&c, &k, &b),
                 "b's grant is back on the address m holds (clear: {clear})"
             );
         }
@@ -5221,14 +5236,57 @@ mod tests {
         });
         assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
         assert!(
-            !b_granted(&c, &k, &b),
+            !dns_granted(&c, &k, &b),
             "b's grant is on the address m was seen with since"
         );
     }
 
-    /// Whether `b` holds a live DNS grant on `k`.
-    fn b_granted(c: &FwClient, k: &FwKey, b: &Mac) -> bool {
-        let owner = Some(owner_of(&crate::neighbours::format_mac(b)));
+    /// Two answers for one address, to two destinations, each checked against the table while
+    /// it had a different owner (a move the watch missed in between): the earlier answer's ack,
+    /// coming first, records its owner with its own observation's order, so the later answer's
+    /// ack, once the address has left the table, still finds its own observation the newer.
+    #[tokio::test]
+    async fn an_earlier_answers_ack_does_not_outrank_a_later_answers_owner() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let (k1, k2) = (
+            pkey("192.168.1.50", "100.100.100.100"),
+            pkey("192.168.1.50", "100.100.100.101"),
+        );
+        let ip = k1.src.unwrap();
+        c.neighbours.replace(&[(ip, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip });
+        let pause = Arc::new(Notify::new());
+        f.st().pause_ensure = Some(Arc::clone(&pause));
+        let first = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, b, k1.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || !ops_on(&f, &k1).is_empty()).await);
+        // ip moves to m; the watch's event for it never arrives. m answers too, its ensure
+        // queued behind b's, which the helper holds.
+        c.neighbours.replace(&[(ip, m)]);
+        let second = {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move { ensure_mac(&c, ip, m, k2.dst, 600).await })
+        };
+        assert!(until(Duration::from_secs(5), || c.inflight().contains_key(&k2)).await);
+        c.neighbours.replace(&[]);
+        pause.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert!(dns_granted(&c, &k1, &b), "b's answer, checked while ip was b's");
+        assert!(
+            dns_granted(&c, &k2, &m),
+            "m's answer, checked later while ip was m's"
+        );
+    }
+
+    /// Whether `mac`'s device holds a live DNS grant on `k`.
+    fn dns_granted(c: &FwClient, k: &FwKey, mac: &Mac) -> bool {
+        let owner = Some(owner_of(&crate::neighbours::format_mac(mac)));
         let now = c.now_s();
         c.shadow()
             .live(k, now)
