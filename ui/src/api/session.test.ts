@@ -759,6 +759,22 @@ describe("a page a 401 signed out", () => {
     expect(checks).toBe(0);
   });
 
+  it("requires a fresh check after two decisive 401s arrive in reverse request order", async () => {
+    noteSessionView(A, session.mark());
+    const earlier = session.mark();
+    const later = session.mark();
+    noteUnauthenticated("session_expired", later);
+    const between = session.mark();
+    noteUnauthenticated("unauthenticated", earlier);
+    core = () => null;
+    noteSessionView(B, between);
+    await idle();
+    expect(session.get()).toBe("expired");
+    expect(checks).toBe(1);
+    noteSessionView(B, session.mark());
+    expect(session.get()).toBe("ok");
+  });
+
   it("a failed or unreadable read sent after it arrived changes nothing", async () => {
     locked();
     expect(noteSessionView("<html>unavailable</html>", session.mark())).toBe(false);

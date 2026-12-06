@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk, useSession } from "@/api/queries";
-import { noteSessionView, session, SKIPPED, type SessionMark, type SessionState, type SessionView } from "@/api/session";
+import { isSessionView, noteSessionView, session, SKIPPED, type SessionMark, type SessionState } from "@/api/session";
 
 // Signing in and out with core's cookie session (API-NEEDS A-21, docs/decisions/0009):
 // POST /session {user, password}, DELETE /session, and GET /session once at startup, which tells
@@ -68,7 +68,11 @@ export function SignInDialog() {
       // A new cookie: 401s for the one this browser held before are about a replaced cookie, and
       // the page is signed in before any later cookie change is sent (api/session.ts).
       await session.changeCookie(
-        () => request<SessionView>("POST", "/session", { body: { user: "admin", password } }),
+        async () => {
+          const view = await request("POST", "/session", { body: { user: "admin", password } });
+          if (!isSessionView(view)) throw new Error("Core returned an unreadable session. Try signing in again.");
+          return view;
+        },
         (view) => {
           // The successful response supersedes any startup read sent with the old cookie.
           void queryClient.cancelQueries({ queryKey: qk.session, exact: true });

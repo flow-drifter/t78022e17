@@ -58,6 +58,101 @@ const expired = () => reply(401, { error: { code: "session_expired", message: "t
 const socket = () => FakeWebSocket.instances.at(-1)!;
 const gets = (calls: Call[], path: string) => calls.filter((c) => c.method === "GET" && c.path === path);
 
+it("keeps the shell locked when sign-in returns an HTML success page", async () => {
+  const user = userEvent.setup();
+  const { calls } = mockApi([
+    { method: "GET", path: "/session", refuses: true, body: () => expired() },
+    { method: "POST", path: "/session", headers: { "content-type": "text/html" }, body: () => reply(200, "<html>Unavailable</html>") },
+  ]);
+  const { queryClient } = renderApp("/system");
+  const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+  const before = session.mark();
+  await user.type(within(dialog).getByLabelText("Admin password"), "admin password");
+  await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/session/i);
+  expect(document.querySelector("[inert]")).toBeTruthy();
+  expect(session.isCurrent(before)).toBe(true);
+  expect(session.view()).toBeNull();
+  expect(queryClient.getQueryData(qk.session)).toBeUndefined();
+  expect(calls.filter((c) => c.method === "POST" && c.path === "/session")).toHaveLength(1);
+});
+
+it("signs in after an unreadable sign-in answer once a valid one comes", async () => {
+  const user = userEvent.setup();
+  let posts = 0;
+  let signedIn = false;
+  mockApi([
+    { method: "GET", path: "/session", refuses: true, body: () => (signedIn ? SESSION : expired()) },
+    {
+      method: "POST",
+      path: "/session",
+      refuses: true,
+      // The first answer is a page, not a session view (sent as text); the second is core's.
+      body: () => {
+        if (posts++ === 0) return reply(200, "<html>Unavailable</html>");
+        signedIn = true;
+        return SESSION;
+      },
+    },
+  ]);
+  renderApp("/system");
+  const dialog = await screen.findByRole("dialog", { name: "Your session ended" }, T);
+  await user.type(within(dialog).getByLabelText("Admin password"), "admin password");
+  await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/session/i);
+  await user.click(within(dialog).getByRole("button", { name: "Sign in" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
+  expect(session.view()).toEqual(SESSION);
+  expect(await screen.findByRole("button", { name: "Sign out" }, T)).toBeVisible();
+});
+
+it("two 401s arriving in reverse order: a read sent between their arrivals asks for one paced check, and only its answer signs the page in", async () => {
+  const B = { ...SESSION, created_at: "2026-11-24T02:30:00.000000Z", expires_at: "2026-11-24T14:30:00.000000Z" };
+  const NOTHING = { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: 0, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" };
+  const held: Record<string, () => void> = {};
+  let hold = false;
+  let identityReads = 0;
+  const { calls } = mockApi([
+    {
+      method: "GET",
+      path: "/session",
+      refuses: true,
+      body: (c: Call) => {
+        if (c.query.get("activity") === "false") return new Promise((resolve) => (held.check = () => resolve(B)));
+        return hold ? new Promise((resolve) => (held.read = () => resolve(B))) : SESSION;
+      },
+    },
+    { method: "GET", path: "/attention", refuses: true, body: () => (hold ? new Promise((resolve) => (held.earlier = () => resolve(expired()))) : NOTHING) },
+    { method: "GET", path: "/identity", refuses: true, body: () => (identityReads++ > 0 && hold ? new Promise((resolve) => (held.later = () => resolve(expired()))) : IDENTITY) },
+  ]);
+  const { queryClient } = renderApp("/system");
+  await screen.findByRole("button", { name: "Sign out" }, T);
+  hold = true;
+  // Sent in this order: the attention summary (earlier), core's identity (later).
+  act(() => void queryClient.invalidateQueries({ queryKey: ["alerts", "attention"] }));
+  await waitFor(() => expect(held.earlier).toBeDefined(), T);
+  act(() => void queryClient.invalidateQueries({ queryKey: qk.identity }));
+  await waitFor(() => expect(held.later).toBeDefined(), T);
+  // The later one's 401 arrives first; a read of the session goes out; then the earlier one's.
+  await act(async () => held.later!());
+  expect(await screen.findByRole("dialog", { name: "Your session ended" }, T)).toBeInTheDocument();
+  act(() => void queryClient.invalidateQueries({ queryKey: qk.session }));
+  await waitFor(() => expect(held.read).toBeDefined(), T);
+  await act(async () => held.earlier!());
+  // The read, sent before that 401 arrived, shows B: not enough; it asks for one check.
+  await act(async () => held.read!());
+  const checks = () => gets(calls, "/session").filter((c) => c.query.get("activity") === "false");
+  await waitFor(() => expect(checks()).toHaveLength(1), T);
+  expect(screen.getByRole("dialog", { name: "Your session ended" })).toBeInTheDocument();
+  await new Promise((r) => setTimeout(r, 400));
+  expect(checks()).toHaveLength(1);
+  // The check, sent after both arrived, finds B: signed in, showing B.
+  await act(async () => held.check!());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: /Sign in to Picket|Your session ended/ })).toBeNull(), T);
+  expect(queryClient.getQueryData(qk.session)).toEqual(B);
+  expect(checks()).toHaveLength(1);
+});
+
 it("keeps the authenticated session when the startup session read finishes after sign-in", async () => {
   const user = userEvent.setup();
   let finishInitial!: (response: unknown) => void;

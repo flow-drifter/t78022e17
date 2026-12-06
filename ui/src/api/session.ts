@@ -230,19 +230,13 @@ function checked(o: Owner) {
 const RETIRED: unique symbol = Symbol("retired");
 
 /**
- * What signed the page out after a decisive 401: when that request was sent, what it signed the
- * page out as, and the last request already sent when it arrived (`receivedThrough`). A 401 names
+ * The last request already sent when the most recent decisive 401 arrived. A 401 names
  * no session, so no reply to a request sent before it arrived can show that the session it ended
  * is no longer the browser's: only a successful read of the session sent after it arrived signs the
  * page in again (`viewWhileLocked`), or a sign-in here (`session.set`). A sign-out made here leaves
  * no lock: nothing a read shows undoes it.
  */
-interface Lock {
-  seq: number;
-  receivedThrough: number;
-  state: SessionState;
-}
-let lock: Lock | null = null;
+let lockedThrough: number | null = null;
 /**
  * A readable view from a request sent before the lock's 401 arrived came in (another tab may have
  * replaced the cookie): one check of the session, sent after it arrived, is wanted to decide. Set
@@ -262,8 +256,8 @@ function setState(next: SessionState) {
   notify();
 }
 
-/** A 401's code, from a request sent at `sentAt` (Infinity: order unknown), signs the page out. */
-function apply(code: string, sentAt: number) {
+/** A decisive 401 signs the page out. */
+function apply(code: string) {
   const receivedThrough = seq;
   const was = state;
   if (code === "session_expired") setState("expired");
@@ -272,7 +266,15 @@ function apply(code: string, sentAt: number) {
   else if (code === "unauthenticated" && state !== "expired") setState("signed_out");
   if (state === "ok") return;
   // The newest such 401 is what a read must come after. A sign-out made here (no lock) stays one.
-  if (was === "ok" || (lock !== null && sentAt >= lock.seq)) lock = { seq: sentAt, receivedThrough, state };
+  if (was === "ok" || lockedThrough !== null) lockedThrough = receivedThrough;
+}
+
+export function isSessionView(value: unknown): value is SessionView {
+  if (!value || typeof value !== "object") return false;
+  const view = value as Partial<SessionView>;
+  return typeof view.user === "string" && typeof view.provider === "string" &&
+    typeof view.created_at === "string" && typeof view.expires_at === "string" &&
+    typeof view.idle_timeout_s === "number" && Number.isInteger(view.idle_timeout_s) && view.idle_timeout_s >= 0;
 }
 
 const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user === b.user && a.provider === b.provider && a.created_at === b.created_at;
@@ -284,9 +286,9 @@ const sameSession = (a: Partial<SessionView>, b: Partial<SessionView>) => a.user
  * check is arranged (`lockCheckWanted`, `session.confirm`), paced like any other.
  */
 function viewWhileLocked(sentAt: number) {
-  if (!lock || state === "ok") return;
-  if (sentAt > lock.receivedThrough) {
-    lock = null;
+  if (lockedThrough === null || state === "ok") return;
+  if (sentAt > lockedThrough) {
+    lockedThrough = null;
     lockCheckWanted = false;
     setState("ok");
     return;
@@ -324,7 +326,7 @@ export const session = {
   },
   /** A deliberate change of state (a sign-out confirmed, a sign-in): nothing a later read shows undoes it. */
   set(next: SessionState) {
-    lock = null;
+    lockedThrough = null;
     lockCheckWanted = false;
     setState(next);
   },
@@ -467,7 +469,7 @@ export const session = {
             outcome = "unknown";
           } else if ("ended" in answer) {
             if (decisive(mark)) {
-              apply(answer.ended, mark.seq);
+              apply(answer.ended);
               outcome = "ended";
             } else {
               // A change made meanwhile: what it ended is unclear; ask again after it.
@@ -526,7 +528,7 @@ export const session = {
     queue = Promise.resolve();
     registrations.length = 0;
     resumeNewest();
-    lock = null;
+    lockedThrough = null;
     lockCheckWanted = false;
     confirming = null;
     confirmingFor = null;
@@ -546,7 +548,7 @@ export const session = {
  */
 export function noteUnauthenticated(code: string, mark?: SessionMark) {
   if (code !== "session_expired" && code !== "unauthenticated") return;
-  if (mark === undefined || decisive(mark)) apply(code, mark?.seq ?? Infinity);
+  if (mark === undefined || decisive(mark)) apply(code);
   else void session.confirm();
 }
 
@@ -571,12 +573,10 @@ export function noteSessionView(view: unknown, mark?: SessionMark): boolean {
   const sentAt = mark?.seq ?? ++seq;
   // Sent with a cookie a change here replaced: about that cookie only.
   if (sentAt < localFrom) return false;
-  const v = (view && typeof view === "object" ? view : {}) as Partial<SessionView>;
-  if (typeof v.user !== "string" || typeof v.provider !== "string" || typeof v.created_at !== "string") return false;
-  const shown = v as SessionView;
+  if (!isSessionView(view)) return false;
   if (sentAt >= currentSeq) {
-    if (current !== null && !sameSession(current, shown)) newCookie(sentAt);
-    current = shown;
+    if (current !== null && !sameSession(current, view)) newCookie(sentAt);
+    current = view;
     currentSeq = sentAt;
   }
   // Signed out by a 401: a fresh view signs the page in (as the view held now), an older one asks.

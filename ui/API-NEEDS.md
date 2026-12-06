@@ -1137,17 +1137,19 @@ end.
   nothing, whichever session it shows. Such a read instead arranges one check of the session
   (`activity=false`, paced like the others), sent after the `401` arrived, and that check decides.
   A failed or unreadable answer (an HTML page, say) changes nothing, and nothing polls. A sign-out
-  made here keeps the page signed out, and a newer `401` moves the cut-off. When the event socket
-  connects and no read of the session has answered yet (core was out of reach at startup), the
-  page checks the session then. If that read is still out, the page waits for it, and runs one
-  check only if it settles without an answer. When the page is signed in again, the view that
-  signed it in stays its session view even if the re-read that follows gets no answer. A session
-  view that can't be read leaves what the page knows of the session as it is. Settings shows the
-  session's times only for the cookie held now: after a password change whose re-read fails, the
-  old times give way to a retry. A password change also cancels a read of the session still out
-  (sent with the cookie before) and reads it again for the new cookie. When shell lifetimes
-  overlap in one page (a remount, StrictMode), the newest mounted shell does the checks, and an
-  older one still mounted takes over when it unmounts.
+  made here keeps the page signed out. The cut-off is the arrival of the latest decisive `401`,
+  whatever order the requests were sent in. When the event socket connects and no read of the
+  session has answered yet (core was out of reach at startup), the page checks the session then.
+  If that read is still out, the page waits for it, and runs one check only if it settles without
+  an answer. When the page is signed in again, the view that signed it in stays its session view
+  even if the re-read that follows gets no answer. A session view that can't be read (a page, or
+  one missing any of its fields) leaves what the page knows of the session as it is. A sign-in
+  whose answer isn't a readable session view keeps the page signed out and says so; signing in
+  again works. Settings shows the session's times only for the cookie held now: after a password
+  change whose re-read fails, the old times give way to a retry. A password change also cancels a
+  read of the session still out (sent with the cookie before) and reads it again for the new
+  cookie. When shell lifetimes overlap in one page (a remount, StrictMode), the newest mounted
+  shell does the checks, and an older one still mounted takes over when it unmounts.
 - Sign-in, password change and sign-out change the session cookie. A tab sends them one at a
   time, in the order asked, and applies each one's outcome to the page before sending the next,
   so a late answer never overrides a later change (`api/session.ts` `changeCookie`).
