@@ -263,14 +263,21 @@ impl Sessions {
         })
     }
 
-    /// Runs `f` while holding the session store lock if `key` is still current under `limits`
-    /// (without counting as a use), ordering `f` atomically with sign-out, password changes,
-    /// eviction and expiry. `f` must be synchronous and non-blocking: never await or wait on
-    /// backpressure inside it.
-    pub fn if_current<T>(&self, key: &Key, limits: Limits, f: impl FnOnce() -> T) -> Option<T> {
+    /// Runs `f` while holding the session store lock if `key` is still current under the limits
+    /// returned by `limits` (without counting as a use), ordering `f` atomically with sign-out,
+    /// password changes, eviction and expiry. Both `limits` and `f` run under the store lock and
+    /// must be synchronous, non-blocking, and free of locks that could invert with the session
+    /// store (never await or wait on backpressure inside either).
+    pub fn if_current<T>(
+        &self,
+        key: &Key,
+        limits: impl FnOnce() -> Limits,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
         let Ok(mut s) = self.store.lock() else {
             return None;
         };
+        let limits = limits();
         let now = self.clock.instant();
         let e = s.map.get(key)?;
         if !live(e, now, limits) {
@@ -766,13 +773,30 @@ mod tests {
 
         // Valid session runs the closure without extending idle timeout (60m).
         tokio::time::advance(Duration::from_secs(40 * 60)).await;
-        assert_eq!(s.if_current(&auth.key, LIMITS, || 42), Some(42));
+        assert_eq!(s.if_current(&auth.key, || LIMITS, || 42), Some(42));
         tokio::time::advance(Duration::from_secs(21 * 60)).await;
         assert_eq!(
-            s.if_current(&auth.key, LIMITS, || panic!("expired session must not run")),
+            s.if_current(&auth.key, || LIMITS, || panic!("expired session must not run")),
             None
         );
         assert_eq!(s.check(&tok, LIMITS, false), Check::Ended);
+        assert_eq!(s.count(), 0);
+
+        // Current limits are read inside the store lock: shortening them rejects immediately.
+        let (_, auth_short) = s.create(admin(), s.generation(), LIMITS).unwrap();
+        tokio::time::advance(Duration::from_secs(400)).await;
+        let shortened = Limits {
+            idle: Duration::from_secs(300),
+            lifetime: LIMITS.lifetime,
+        };
+        assert_eq!(
+            s.if_current(
+                &auth_short.key,
+                || shortened,
+                || { panic!("session expired under shortened limits must not run") }
+            ),
+            None
+        );
         assert_eq!(s.count(), 0);
 
         // Concurrent `end` is ordered with `if_current` under the store lock.
@@ -787,20 +811,24 @@ mod tests {
             ended_tx.send(()).unwrap();
         });
         assert_eq!(
-            s.if_current(&auth2.key, LIMITS, || {
-                entered_tx.send(()).unwrap();
-                assert!(
-                    ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
-                    "invalidation cannot finish while if_current holds the store lock"
-                );
-                "enqueued"
-            }),
+            s.if_current(
+                &auth2.key,
+                || LIMITS,
+                || {
+                    entered_tx.send(()).unwrap();
+                    assert!(
+                        ended_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+                        "invalidation cannot finish while if_current holds the store lock"
+                    );
+                    "enqueued"
+                }
+            ),
             Some("enqueued")
         );
         assert_eq!(ended_rx.recv_timeout(Duration::from_secs(5)), Ok(()));
         ender.join().unwrap();
         assert_eq!(
-            s.if_current(&auth2.key, LIMITS, || panic!("revoked session must not run")),
+            s.if_current(&auth2.key, || LIMITS, || panic!("revoked session must not run")),
             None
         );
     }
