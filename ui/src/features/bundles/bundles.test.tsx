@@ -558,8 +558,7 @@ describe("adding feeds to a bundle", () => {
       }),
     ).toEqual({ waiting: true });
 
-    // A Build now that failed on an unrelated superseding definition (`def-B`) must NOT settle
-    // an active follow bound to `saved-def-A`.
+    // The attempt belongs to B even when a tier hold still uses A's effective definition.
     expect(
       followBuildState({
         id: "b-ads",
@@ -568,7 +567,7 @@ describe("adding feeds to a bundle", () => {
           ...failedPrev,
           incarnation: "42",
           attempt: 4,
-          attempt_definition_hash: "def-B",
+          attempt_definition_hash: "saved-def-A",
           attempt_saved_definition_hash: "def-B",
           request_outcomes: [{ incarnation: "42", from_seq: 2, to_seq: 2, attempt: 4, outcome: "failed", duration_ms: 300 }],
         },

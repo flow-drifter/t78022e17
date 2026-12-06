@@ -106,6 +106,8 @@ export function followBuildState(opts: {
 }): BuildFollowState | undefined {
   const { id, bundle, d, follow, baseline, fromPreSave, sawBuilding, buildingSeenAt, report, build } = opts;
   const unbuilt = feedsUnbuilt(bundle, d);
+  const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
+  const failedSaveHash = d.attempt_saved_definition_hash ?? d.attempt_definition_hash;
 
   // A Build now request newer than (or without) a followed save governs the built stage while it
   // is in flight or failed for this target; once it succeeds (or fails/recovers for a different
@@ -118,13 +120,8 @@ export function followBuildState(opts: {
       case "queued":
         return { waiting: true };
       case "failed": {
-        const targetDefHash = follow?.effects?.build_definitions?.[id] ?? null;
-        const matchedFollowFailure =
-          targetDefHash === null ||
-          d.attempt_definition_hash === targetDefHash ||
-          d.attempt_saved_definition_hash === targetDefHash;
         if (
-          !matchedFollowFailure ||
+          (targetDefHash !== null && failedSaveHash !== targetDefHash) ||
           (d.status === "ok" &&
             build.ask.requestId &&
             buildRequestResult(build.ask.requestId, d, build.ask.answered)?.kind === "failed")
@@ -159,14 +156,10 @@ export function followBuildState(opts: {
   // failed effective-tier attempt with its originating saved definition so first-build failures
   // stay visible; successful proposal delivery still checks `built_definition_hash` so held builds
   // remain distinct from the actual proposed split.
-  const targetDefHash = follow.effects?.build_definitions?.[id] ?? null;
   const builtHash = d.built_definition_hash ?? null;
   const attemptHash = d.attempt_definition_hash ?? null;
-  const attemptSavedHash = d.attempt_saved_definition_hash ?? null;
   const wrongAttemptDef = targetDefHash !== null && attemptHash !== null && attemptHash !== targetDefHash;
   const wrongBuiltDef = targetDefHash !== null && builtHash !== targetDefHash;
-  const matchedAttemptDef =
-    targetDefHash !== null && (attemptHash === targetDefHash || attemptSavedHash === targetDefHash);
 
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
@@ -209,7 +202,7 @@ export function followBuildState(opts: {
     if (targetDefHash !== null) {
       // With a write-bound definition hash, require positive hash attribution (`attempt_definition_hash`
       // or `attempt_saved_definition_hash`); missing or mismatched hashes must not settle this follow.
-      if (!matchedAttemptDef) return { waiting: true };
+      if (failedSaveHash !== targetDefHash) return { waiting: true };
       const isNewFailure =
         attemptAdvanced ||
         failedAtChanged ||
