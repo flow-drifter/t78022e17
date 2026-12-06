@@ -606,6 +606,9 @@ pub struct FwClient {
     /// and an answer's flight carry the number of theirs, so whichever saw the address last is
     /// known ([`Self::ack_owner`]).
     sightings: AtomicU64,
+    /// Run once between an answer's observation order and its table read (tests).
+    #[cfg(test)]
+    between_order_and_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     neighbours: Arc<Neighbours>,
     interfaces: Arc<Interfaces>,
     conditions: Arc<Conditions>,
@@ -711,6 +714,8 @@ impl FwClient {
             addr_owner: Mutex::new(HashMap::new()),
             last_seen: Mutex::new(HashMap::with_capacity(SIGHTING_ROOM)),
             sightings: AtomicU64::new(0),
+            #[cfg(test)]
+            between_order_and_read: Mutex::new(None),
             neighbours,
             interfaces,
             conditions,
@@ -1347,6 +1352,11 @@ impl FwClient {
         let hyst = a.grace.min(60u64.max(fw_timeout / 4));
         let dns_owner = a.mac.filter(|_| k.src.is_some()).map(|_| owner);
         let mut seen = None;
+        // The observation's order is taken before the table is read: a sighting recorded
+        // after it (a lookup that found a move in the table meanwhile) comes out the newer,
+        // and one recorded before it read a table no newer than this read.
+        let at = self.next_sighting();
+        self.between_order_and_read();
         // Without a MAC for `src` the requester can't be told from the address's last
         // owner; the pair is keyed by the address alone, and a later `Gained` for
         // another MAC still removes it (it's not adopted after a known move).
@@ -1360,7 +1370,6 @@ impl FwClient {
             // The table has the address as this answer's device's: the flight keeps that owner,
             // so a move the watch missed doesn't leave the device it left as the owner the ack
             // is checked against should the address age out before it.
-            let at = self.next_sighting();
             seen = Some((current, at));
             self.note_sighting(src, current, at);
             // The neighbour table can learn a MAC before maintenance handles its
@@ -1928,6 +1937,18 @@ impl FwClient {
             self.record_sighting(&mut g, ip, mac);
         }
     }
+
+    /// Runs what a test put between an answer's observation order and its table read.
+    #[cfg(test)]
+    fn between_order_and_read(&self) {
+        let hook = self.between_order_and_read.lock().unwrap().take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn between_order_and_read(&self) {}
 
     /// The order of an owner observation: each one gets its own, the query path's included (an
     /// atomic add, no allocation), so no two compare equal.
@@ -5310,6 +5331,37 @@ mod tests {
         assert!(
             dns_granted(&c, &k2, &m),
             "m's answer, checked later while ip was m's"
+        );
+    }
+
+    /// A lookup that finds a move in the table (the watch's event lost) while an answer is
+    /// between taking its observation's order and reading the table records the newer sighting,
+    /// and the address then ages out: the answer reads the table after all that, and its ack is
+    /// checked against the lookup's sighting, which no observation of the answer's outranks.
+    #[tokio::test]
+    async fn a_sighting_while_an_answer_reads_the_table_keeps_its_order() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (b, m) = ([0x02, 0, 0, 0, 0, 2], [0x02, 0, 0, 0, 0, 3]);
+        let k = pkey("192.168.1.50", "100.100.100.100");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip });
+        let hook = {
+            let c = Arc::clone(&c);
+            Box::new(move || {
+                c.neighbours.replace(&[(ip, m)]);
+                assert_eq!(c.owner_mac(&ip), Some(m));
+                c.neighbours.replace(&[]);
+            })
+        };
+        *c.between_order_and_read.lock().unwrap() = Some(hook);
+        ensure_mac(&c, ip, b, k.dst, 600).await;
+        assert!(until(Duration::from_secs(5), || !c.inflight().contains_key(&k)).await);
+        assert!(
+            !dns_granted(&c, &k, &b),
+            "b's grant outranks the sighting of m made after its order"
         );
     }
 
