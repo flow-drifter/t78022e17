@@ -2462,8 +2462,8 @@ command -p curl "${args[@]}" 3<"$STUB_CURL_SRC/$source" 4<"$STUB_CURL_SRC/extra"
         {
             std::fs::write(rig.upstream.join(source), bytes).unwrap();
         }
-        for shell in ["dash", "bash"] {
-            let cache = rig.tmp.path().join(shell);
+        for (label, shell) in [("sh", "/bin/sh"), ("bash", "bash")] {
+            let cache = rig.tmp.path().join(label);
             let output = rig.run_with_shell(
                 shell,
                 &cache,
@@ -2518,9 +2518,9 @@ fi
 [ "$name" != "${FAIL_LIST:-}" ] || exit 18
 "#,
         );
-        for shell in ["dash", "bash"] {
-            let cache = rig.tmp.path().join(shell);
-            let other = rig.tmp.path().join(format!("{shell}-other"));
+        for (label, shell) in [("sh", "/bin/sh"), ("bash", "bash")] {
+            let cache = rig.tmp.path().join(label);
+            let other = rig.tmp.path().join(format!("{label}-other"));
             let run = |dir: &Path, env: &[(&str, &str)], args: &[&str]| {
                 rig.run_with_shell(shell, dir, Some(&rig.bin), env, args)
             };
@@ -2548,7 +2548,7 @@ fi
                 assert_eq!(std::fs::read_dir(cache.join("snapshots")).unwrap().count(), 1);
                 rig.assert_verify_agrees(shell, &current, true);
             }
-            let glob_manifest = rig.tmp.path().join(format!("{shell}-literal-url.tsv"));
+            let glob_manifest = rig.tmp.path().join(format!("{label}-literal-url.tsv"));
             let input = std::fs::read_to_string(&manifest).unwrap();
             let literal = input.replace("/easylist/easylist.txt", "/easylist/{missing,easylist.txt}");
             assert_ne!(input, literal);

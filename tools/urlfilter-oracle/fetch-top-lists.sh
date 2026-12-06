@@ -666,14 +666,15 @@ pin_root_and_snapshots_fds() { # root-dir display-snaps
 	return 0
 }
 
+err_snapshots_detached() { # display-snaps
+	esd_display="$1"
+	err "snapshots directory detached from original cache root: $esd_display"
+}
+
 # Verifies fail-closed that CWD (`.`) is still the pinned original cache root (FD 7),
 # `./snapshots` inside that root is a real non-symlink directory, its dev:ino still matches
 # the exclusively locked FD 9 (`stage_snaps_id`), and any enclosing lock FDs remain coherent.
 # Never resolves `..` from FD 9.
-err_snapshots_detached() { # display-snaps
-	err "snapshots directory detached from original cache root: $1"
-}
-
 check_root_snapshots_coherent() { # display-snaps
 	crsc_display="$1"
 	crsc_dot_id=$(stat_id . || true)
@@ -2309,10 +2310,9 @@ collect_enclosing_managed_snapshots() { # canonical-abs-dir [max-depth]
 		cems_child="${cems_cur##*/}"
 		cems_parent="${cems_cur%/*}"
 		[ -n "$cems_parent" ] || cems_parent="/"
-		if [ "${cems_parent##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$cems_parent"; then
-			if is_managed_snapshot_entry_name "$cems_child" || parent_has_current "$cems_parent"; then
-				prepend_cand_lock "$cems_parent" "$cems_max" "$cems_abs" || return 1
-			fi
+		if [ "${cems_parent##*/}" = "$SNAPSHOTS_DIR" ] && is_real_dir "$cems_parent" &&
+			{ is_managed_snapshot_entry_name "$cems_child" || parent_has_current "$cems_parent"; }; then
+			prepend_cand_lock "$cems_parent" "$cems_max" "$cems_abs" || return 1
 		fi
 		[ "$cems_parent" != "/" ] || break
 		cems_cur="$cems_parent"
