@@ -1372,10 +1372,23 @@ impl Bypass {
                     {
                         drop_others_addresses(edge, &mut n, &m, &snap);
                         if let Ok(ip) = n.target.parse::<IpAddr>().map(|i| i.to_canonical()) {
+                            // A listed address whose entry the device no longer holds is granted
+                            // again: its entry was taken while the address was another device's,
+                            // and a write that would have stopped listing it failed.
+                            let in_use = edge.fw.needed();
+                            let lacks = |x: &IpAddr| {
+                                let k = FwKey {
+                                    set: SetId::pair(ip.is_ipv4()),
+                                    src: Some(x.to_canonical()),
+                                    dst: ip,
+                                };
+                                in_use && !edge.fw.holds_allow(&n.device, &k)
+                            };
                             let added: Vec<IpAddr> = current
                                 .iter()
                                 .filter(|x| {
-                                    x.is_ipv4() == ip.is_ipv4() && !n.addresses.contains(&x.to_string())
+                                    x.is_ipv4() == ip.is_ipv4()
+                                        && (!n.addresses.contains(&x.to_string()) || lacks(x))
                                 })
                                 .copied()
                                 .collect();
@@ -1399,7 +1412,9 @@ impl Bypass {
                                     match r {
                                         Ok(keys) => {
                                             granted.extend(keys.into_iter().map(|k| (n.device.clone(), k)));
-                                            n.addresses.push(x.to_string());
+                                            if !n.addresses.contains(&x.to_string()) {
+                                                n.addresses.push(x.to_string());
+                                            }
                                             expanded = true;
                                         }
                                         Err(e) => {

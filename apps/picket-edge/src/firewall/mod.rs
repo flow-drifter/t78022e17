@@ -744,6 +744,15 @@ impl FwClient {
         self.shadow().live(k, now).map(|e| e.exp())
     }
 
+    /// Whether the device with key text `device` holds a live IP allow on `k`.
+    pub fn holds_allow(&self, device: &str, k: &FwKey) -> bool {
+        let now = self.now_s();
+        let owner = owner_of(device);
+        self.shadow()
+            .live(k, now)
+            .is_some_and(|e| e.allow_owner == Some(owner) && e.allow_exp > now)
+    }
+
     /// Live keys in the shadow map (tests, `status`).
     pub fn live_count(&self) -> usize {
         let now = self.now_s();

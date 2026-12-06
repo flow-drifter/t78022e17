@@ -1503,6 +1503,52 @@ async fn a_refused_new_address_leaves_the_devices_other_new_address_covered() {
     e.r.shutdown().await;
 }
 
+/// edge.md §12: a device re-check grants again an address its IP allow lists, and the device
+/// holds, whose entry the device has lost: what an extension leaves when it takes the entry off
+/// an address another device holds and then can't write the allow that stops listing it, once
+/// the address is the device's again. It stays listed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_address_whose_entry_was_taken_is_covered_again_by_a_recheck() {
+    use picket_edge::neighbours::{Change, format_mac};
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let a = [0x02, 0, 0, 0, 0, 0x0a];
+    let x: IpAddr = "127.0.0.1".parse().unwrap();
+    edge.neighbours.apply(&[Change::Upsert { ip: x, mac: a }]);
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"ip": "1.2.3.4", "expires_at": now() + 600}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let id = v[0]["allow_id"].as_str().unwrap().to_owned();
+    let stored = || edge.allows.list().into_iter().find(|s| s.allow_id == id).unwrap();
+    let device = format_mac(&a);
+    edge.fw
+        .revoke_allow(&device, &picket_edge::bypass::allow_keys(&stored()));
+    assert!(
+        wait_until(T, || !h.has("picket4", Some("127.0.0.1"), "1.2.3.4")).await,
+        "{:?}",
+        h.members("picket4")
+    );
+    edge.bypass.recheck_device(&edge, &device).await;
+    assert!(
+        h.has("picket4", Some("127.0.0.1"), "1.2.3.4"),
+        "{:?}",
+        h.members("picket4")
+    );
+    assert_eq!(stored().addresses, vec!["127.0.0.1".to_owned()]);
+    e.r.shutdown().await;
+}
+
 /// An address that moves to another device while a new or extended IP allow waits for the
 /// helper's ack isn't listed by the allow the request stores, and its new owner gets no entry
 /// from it (edge.md §12; edge-firewall.md §1). The device's other address stays covered.
