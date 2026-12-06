@@ -215,11 +215,10 @@ Automatic GitHub Actions runs for pull requests are temporarily paused. The PR c
 described below resume when the triggers are restored. Pushes to `main`, scheduled runs,
 and manual runs are still enabled.
 
-`.github/workflows/ci.yml` runs on GitHub Actions. Its first job, **Changes and lint**, picks the
-jobs a change needs from the paths it touches (`dorny/paths-filter`: a PR's diff against its
-base; on `main`, the diff since the commit before the push; changing `ci.yml` picks every job)
-and runs the cheap checks before anything long starts: typos (`_typos.toml`) and, when workflows
-change, zizmor (`.github/zizmor.yml`). Weekly runs pick every job.
+`ci` and `packages` temporarily run their full suites on pushes to `main`, including docs-only
+pushes. Each workflow finishes its active run and keeps only the newest pending push.
+The first CI job, **Changes and lint**, runs typos and zizmor before the builds start.
+Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
 `edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension`, `container`, `codeql` or `codeql-fuzz`.
 
@@ -227,7 +226,7 @@ Draft PRs run spelling, shell and workflow lint. Changes to the main Rust worksp
 formatting check, and dependency changes get a vulnerability review. Marking a PR ready for
 review starts the full set of checks selected by its diff, including affected package tests.
 
-| Job | Runs when | What |
+| Job | Selection when filtering by path | What |
 |---|---|---|
 | Rust (x86_64) | Rust sources, manifests, fixtures, toolchain | rustfmt (including the generated lookup modules), Clippy, and rustdoc with broken-link checks. The schedule tests, doctests and affected storage-bench and provider checks run independently. Eight cargo-nextest shards share one build of the remaining non-edge tests. |
 | Edge tests (arm64) | the edge apps or the crates they link | Eight native `ubuntu-24.04-arm` shards share one build of `EDGE_PACKAGES`. The first shard also runs the waterfall allocation measurement and uses `scripts/helper-kernel-tests.sh` to verify real-kernel completion under both legacy and nft iptables. |
@@ -240,12 +239,11 @@ review starts the full set of checks selected by its diff, including affected pa
 | Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
 | Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes |
 | Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities |
-| CodeQL (rust, javascript-typescript) | language changes pushed to `main`, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
-| CodeQL (rust, fuzz workspaces) | scan configuration changes pushed to `main`, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
+| CodeQL (rust, javascript-typescript) | All `main` builds, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
+| CodeQL (rust, fuzz workspaces) | All `main` builds, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
 
-A PR's new push cancels its older run; every push to `main` runs to completion (one concurrency
-group per commit), so routing by diff never skips a merge. In Picket CI, `ubuntu-latest` uses hybrid runners and
+In Picket CI, `ubuntu-latest` uses hybrid runners and
 `ubuntu-26.04` uses cloud runners only. Draft PR change selection, the `CI` gate, dependency review
 and the SonarQube sync use `ubuntu-slim` (1 CPU, 15-minute job cap, no Rust toolchain).
 Ready-PR change selection uses `ubuntu-26.04`, and native edge tests use `ubuntu-24.04-arm`. The cross-build stays alongside the
@@ -282,9 +280,7 @@ cargo-fuzz): `scripts/fuzz.sh build rules`, then `scripts/fuzz.sh check rules` o
 [0011](docs/decisions/0011-fuzz-execution.md) describes.
 
 `.github/workflows/packages.yml` checks the assembled packages (#166) with
-`scripts/check-packages.sh`. It runs on pushes to `main` that change shipped code, on PRs that
-change package inputs (including the root Cargo manifest), weekly, and by hand.
-Extension test-only changes run the browser suite. Docker-only changes run the container smoke test.
+`scripts/check-packages.sh`. It runs on pushes to `main`, weekly, and by hand.
 The package workflow runs the following stages.
 
 - **A, B** (one job): the UI, the extension packages, core's `.deb` and the x86_64 edge release

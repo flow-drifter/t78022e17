@@ -28,10 +28,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  # A PR's new push cancels its older run. Pushes to main each get their own group: a shared group
-  # would replace a waiting run, and the next run, routed by its own diff, would not test the
-  # replaced push's changes. Manual runs (per job group) and the weekly run get their own too.
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  # Main pushes share one running slot and one replaceable pending slot. Each runs the full suite.
+  group: ci-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
@@ -77,18 +75,13 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # Which jobs a change needs. PRs: the PR's diff against its base. Pushes to main: exactly the
-      # pushed range, by SHA (by branch name, paths-filter would read origin/main, which a later
-      # push may already have moved). Weekly and manual runs select everything (below), so they
-      # skip this. Changing this workflow selects every job.
+      # Only PRs select jobs from their diff. A main build also covers superseded pushes.
       - name: Select jobs by changed paths
         id: filter
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           token: ''  # git diff, not the GitHub API
-          base: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
-          ref: ${{ github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.sha || '' }}
           predicate-quantifier: some-with-excludes
           list-files: json
           filters: |
@@ -274,10 +267,9 @@ jobs:
           CODEQL_JS: ${{ steps.filter.outputs.codeql_js }}
           CODEQL_FUZZ: ${{ steps.filter.outputs.codeql_fuzz }}
         run: |
-          # PRs and pushes follow the changed paths. Weekly runs select every group.
+          # Pushes to main and weekly runs select every group.
           case "$EVENT" in
             pull_request) if [ "$DRAFT" = true ]; then mode=draft; else mode=paths; fi ;;
-            push) mode=paths ;;
             workflow_dispatch) mode=${PICKED:-all} ;;
             *) mode=all ;;
           esac
@@ -315,11 +307,11 @@ jobs:
         run: typos
 
       - name: Install zizmor (pinned prebuilt)
-        if: steps.filter.outputs.workflows == 'true' || github.event_name == 'schedule' || inputs.jobs == 'all'
+        if: &lint-workflows github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.workflows == 'true'
         run: scripts/install-ci-tool.sh zizmor
 
       - name: zizmor (workflow security)
-        if: steps.filter.outputs.workflows == 'true' || github.event_name == 'schedule' || inputs.jobs == 'all'
+        if: *lint-workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: zizmor --format=github .
@@ -989,9 +981,9 @@ jobs:
           FUZZ_FILES: ${{ needs.changes.outputs.fuzz_files }}
           CACHE_PREFIX: ${{ needs.changes.outputs.fuzz_cache_prefix }}
         run: |
-          # PRs and pushes: by the changed paths. Weekly and manual runs: every workspace.
+          # An unrestricted list selects every workspace for pushes, weekly and manual runs.
           list=-
-          if [ "$EVENT" = pull_request ] || [ "$EVENT" = push ]; then
+          if [ "$EVENT" = pull_request ]; then
             list="$RUNNER_TEMP/changed.txt"
             printf '%s' "${FUZZ_FILES:-[]}" | jq -r '.[]' > "$list"
           fi
@@ -1346,7 +1338,7 @@ jobs:
 
       - *cancel-run
 
-  # CodeQL publishes from main. The weekly run scans every scope.
+  # CodeQL publishes from main. Push and weekly runs scan every scope.
   # An explicit status check lets CodeQL run after a lint failure. CI still reports the failure.
   codeql-rust:
     name: CodeQL (rust)
@@ -1406,7 +1398,7 @@ jobs:
         with:
           category: /language:javascript-typescript
 
-  # Scan the harnesses on main when their scan configuration changes, weekly, and on demand.
+  # Scan the harnesses on main pushes, weekly, and on demand.
   codeql-fuzz:
     name: CodeQL (rust, fuzz workspaces)
     needs: changes
