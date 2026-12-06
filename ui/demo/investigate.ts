@@ -442,7 +442,7 @@ function appendCapturedRows(
   for (const r of batch) {
     if (store.seenIds.has(r.id)) continue;
     store.seenIds.add(r.id);
-    store.rows.push({ rowId: inv.nextEvidenceId++, record: { ...r } });
+    store.rows.push({ rowId: inv.nextEvidenceId++, record: structuredClone(r) });
   }
 }
 

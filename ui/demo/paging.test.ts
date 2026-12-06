@@ -116,6 +116,19 @@ describe("demo keyset pagination stability", () => {
     expect(d2.items.map((r) => r.id)).toEqual([9, 8, 7]);
   });
 
+  it("keeps the answers captured in alert evidence when the source record changes", () => {
+    const { state, get } = makeDemo();
+    const alerts = (get("/alerts").body as { items: Alert[] }).items;
+    const blocked = alerts.find((a) => a.kind === "category_blocked")!;
+    const path = `/alerts/${blocked.id}/evidence`;
+    const first = (get(path).body as { items: LogRecord[] }).items[0];
+    const source = { ...first, id: "mutable-source", answers: ["192.0.2.1"] };
+    state.logs.push(source);
+    source.answers[0] = "192.0.2.2";
+    const copies = (get(path).body as { items: LogRecord[] }).items;
+    expect(copies.find((r) => r.id === source.id)?.answers).toEqual(["192.0.2.1"]);
+  });
+
   it("paginates GET /alerts/{id}/evidence by monotonic storage id across late older copies, deletions, retention, and separate alerts", () => {
     const { state, get } = makeDemo();
     const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
