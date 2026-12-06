@@ -531,21 +531,33 @@ async fn scrub_step_inner(cx: &MaintainCx, after_select: impl FnOnce(u64)) -> Re
                 std::slice::from_ref(&work.seg),
                 &e,
             );
-            // A closed store is never rebuilt, so persist its damage mark immediately in SQLite
-            // so future scrubs, backups and restarts skip it.
+            // A closed store is never rebuilt, so try to persist its damage mark immediately in
+            // SQLite so future scrubs, backups and restarts skip it. A transient write error must
+            // not abort the scrub pass or rest the stores: the in-memory mark already skips `dir`
+            // in this pass and the damage watcher retries SQLite persistence.
             let dir = work.dir;
             let closed = work.closed || reg.view(dir).is_some_and(|v| v.closed_run.is_some());
             if closed && reg.is_damaged(dir) {
                 let why = reg.damage(dir).unwrap_or_else(|| e.to_string());
                 let reg2 = reg.clone();
-                cx.db
+                if let Err(err) = cx
+                    .db
                     .write(move |c| {
                         if reg2.is_damaged(dir) {
                             control::set_closed_damaged(c, dir, &why)?;
                         }
                         Ok::<_, anyhow::Error>(())
                     })
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(
+                        feed = %work.feed,
+                        dir,
+                        error = %format!("{err:#}"),
+                        "cannot persist a damaged closed feed store during scrub; the watcher retries"
+                    );
+                    reg.notify_damage();
+                }
             }
         }
         Err(e) => {
@@ -870,6 +882,173 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(healthy_checked, now, "healthy store must be scrubbed next");
+        assert!(!scrub_step(&cx).await.unwrap(), "no other segments are due");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scrub_keeps_moving_when_closed_store_damage_persistence_fails_transiently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let (fs, mem_fs) = mem();
+        let reg = Registry::new(fs.clone(), Path::new("/d"));
+        let key_reg = KeyRegistry::new(fs, Path::new("/d"));
+        let time = ManualTime::new();
+        let clock = Arc::new(Clock::with_time(Some(time.clone())));
+
+        let (closed_a, closed_b, healthy_dir) = {
+            let reg = reg.clone();
+            db.write(move |c| {
+                let closed_a = ensure_store(c, "deleted-a")?.dir;
+                let seg_a = crate::store::control::tests::placed(
+                    &reg,
+                    closed_a,
+                    "10-b.seg",
+                    SegKind::Base,
+                    4,
+                    vec![name(1, "a.example", 4)],
+                );
+                publish_run(
+                    c,
+                    closed_a,
+                    0,
+                    Some(&seg_a),
+                    &Head {
+                        run: 4,
+                        open: [1, 0, 0],
+                        listed: [None; 3],
+                        dropped_min: [None; 3],
+                    },
+                )?;
+                close_store(c, "deleted-a", 5)?;
+
+                let closed_b = ensure_store(c, "deleted-b")?.dir;
+                let seg_b = crate::store::control::tests::placed(
+                    &reg,
+                    closed_b,
+                    "11-b.seg",
+                    SegKind::Base,
+                    6,
+                    vec![name(2, "b.example", 6)],
+                );
+                publish_run(
+                    c,
+                    closed_b,
+                    0,
+                    Some(&seg_b),
+                    &Head {
+                        run: 6,
+                        open: [1, 0, 0],
+                        listed: [None; 3],
+                        dropped_min: [None; 3],
+                    },
+                )?;
+                close_store(c, "deleted-b", 7)?;
+
+                let healthy_dir = ensure_store(c, "healthy")?.dir;
+                let seg_h = crate::store::control::tests::placed(
+                    &reg,
+                    healthy_dir,
+                    "12-b.seg",
+                    SegKind::Base,
+                    8,
+                    vec![name(3, "c.example", 8)],
+                );
+                publish_run(
+                    c,
+                    healthy_dir,
+                    0,
+                    Some(&seg_h),
+                    &Head {
+                        run: 8,
+                        open: [1, 0, 0],
+                        listed: [None; 3],
+                        dropped_min: [None; 3],
+                    },
+                )?;
+
+                scrubbed(c, closed_a, "10-b.seg", 100)?;
+                scrubbed(c, closed_b, "11-b.seg", 100)?;
+                scrubbed(c, healthy_dir, "12-b.seg", 100)?;
+                control::load(&reg, c)?;
+
+                // Inject a transient SQLite write failure whenever closed damage is persisted.
+                c.execute_batch(
+                    "CREATE TRIGGER fail_closed_damage
+                     BEFORE UPDATE OF damaged ON feed_store
+                     BEGIN
+                         SELECT RAISE(ABORT, 'transient db write failure');
+                     END;",
+                )?;
+                Ok::<_, anyhow::Error>((closed_a, closed_b, healthy_dir))
+            })
+            .await
+            .unwrap()
+        };
+        assert!(closed_a < closed_b && closed_b < healthy_dir);
+
+        // Corrupt both closed stores' segment files in place after open so scrub detects damage.
+        for (d, file) in [(closed_a, "10-b.seg"), (closed_b, "11-b.seg")] {
+            let p = reg.feed_dir(d).join(file);
+            let mut bytes = mem_fs.read(&p).unwrap();
+            bytes[0] ^= 0xff;
+            mem_fs.overwrite(&p, &bytes);
+        }
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let n = notifications.clone();
+        reg.on_damage(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let cx = MaintainCx {
+            db: db.clone(),
+            clock: Arc::clone(&clock),
+            settings: Arc::new(Settings::default()),
+            stores: Stores::new(
+                Entries::new(reg.clone()),
+                Keys::new(key_reg, &dir.path().join("staging")),
+                Arc::new(Maintain::default()),
+            ),
+        };
+
+        // Step 1: finds `closed_a` damaged; transient persistence error must NOT fail the step.
+        assert!(scrub_step(&cx).await.unwrap());
+        assert!(reg.is_damaged(closed_a));
+        assert!(notifications.load(Ordering::SeqCst) >= 2);
+        let db_a = db
+            .read(move |c| control::store(c, closed_a))
+            .await
+            .unwrap()
+            .unwrap()
+            .damaged;
+        assert_eq!(db_a, None, "trigger blocked immediate SQLite persistence");
+
+        // Step 2: skips `closed_a`, finds `closed_b` damaged, still succeeds despite trigger.
+        assert!(scrub_step(&cx).await.unwrap());
+        assert!(reg.is_damaged(closed_b));
+
+        // Step 3: skips both damaged closed stores and scrubs the healthy successor in the same pass.
+        let now = clock.now().as_second();
+        assert!(scrub_step(&cx).await.unwrap());
+        let healthy_checked: i64 = db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(c.query_row(
+                    "SELECT checked_at FROM feed_segments WHERE dir = ?1",
+                    [i64::try_from(healthy_dir).unwrap()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            healthy_checked, now,
+            "healthy successor must be scrubbed in the same pass"
+        );
         assert!(!scrub_step(&cx).await.unwrap(), "no other segments are due");
     }
 }

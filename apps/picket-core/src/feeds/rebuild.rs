@@ -100,22 +100,34 @@ async fn persist_closed_damage(
     if pending.is_empty() {
         return false;
     }
-    let done: Vec<(u64, u64)> = pending.iter().map(|(dir, marks, _)| (*dir, *marks)).collect();
     let reg = reg.clone();
     match db
         .write(move |c| {
-            for (dir, _, why) in pending {
-                if reg.is_damaged(dir) {
-                    control::set_closed_damaged(c, dir, &why)?;
+            let mut succeeded = Vec::new();
+            let mut failed = false;
+            for (dir, marks, why) in pending {
+                if !reg.is_damaged(dir) {
+                    continue;
+                }
+                match control::set_closed_damaged(c, dir, &why) {
+                    Ok(_) => succeeded.push((dir, marks)),
+                    Err(e) => {
+                        tracing::warn!(
+                            dir,
+                            error = %format!("{e:#}"),
+                            "cannot record a damaged closed feed store"
+                        );
+                        failed = true;
+                    }
                 }
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>((succeeded, failed))
         })
         .await
     {
-        Ok(()) => {
-            persisted.extend(done);
-            false
+        Ok((succeeded, failed)) => {
+            persisted.extend(succeeded);
+            failed
         }
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a damaged closed feed store");
@@ -1327,6 +1339,168 @@ mod tests {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "watcher failed to persist closed-store damage after retry"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        shutdown.cancel();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watcher_persists_live_to_closed_transition_after_transient_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+
+        let found = Arc::new(tokio::sync::Notify::new());
+        let hook = found.clone();
+        reg.on_damage(move || hook.notify_one());
+
+        let (live_then_closed, sibling_closed) = {
+            let reg = reg.clone();
+            db.write(move |c| {
+                let live_row = ensure_store(c, "transitions")?;
+                reg.install(live_row.view(Vec::new()));
+
+                let sib_d = ensure_store(c, "already-closed")?.dir;
+                let sib_row = close_store(c, "already-closed", 4)?.unwrap();
+                reg.install(sib_row.view(Vec::new()));
+
+                Ok::<_, anyhow::Error>((live_row.dir, sib_d))
+            })
+            .await
+            .unwrap()
+        };
+
+        // Mark the live store damaged BEFORE it closes so the watcher first observes it as live.
+        assert!(reg.mark_damaged(live_then_closed, "live block corrupt"));
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let live_ticks = Arc::new(AtomicUsize::new(0));
+        let closed_only_ticks = Arc::new(AtomicUsize::new(0));
+        let live_ticks_in = live_ticks.clone();
+        let closed_only_ticks_in = closed_only_ticks.clone();
+        let reg_req = reg.clone();
+        let handle = tokio::spawn(run_watch_with(
+            reg.clone(),
+            db.clone(),
+            shutdown.clone(),
+            found,
+            Duration::from_millis(20),
+            move || {
+                let any_live = reg_req
+                    .damaged()
+                    .into_iter()
+                    .any(|d| reg_req.view(d).is_some_and(|v| v.closed_run.is_none()));
+                if any_live {
+                    live_ticks_in.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    closed_only_ticks_in.fetch_add(1, Ordering::SeqCst);
+                }
+                any_live
+            },
+        ));
+
+        // Wait until the watcher has observed `live_then_closed` while it was still live.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while live_ticks.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher did not observe initial live damaged store"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Inject a transient write failure targeting only `live_then_closed` and close it via
+        // `purge::close_views`. Do NOT mark any other store or send a manual `found` notification:
+        // the wakeup must come solely from the live-to-closed transition in `Registry::install` /
+        // `close_views`.
+        {
+            let reg = reg.clone();
+            db.write(move |c| {
+                c.execute_batch(&format!(
+                    "CREATE TRIGGER fail_live_then_closed
+                     BEFORE UPDATE OF damaged ON feed_store
+                     WHEN NEW.dir = {live_then_closed}
+                     BEGIN
+                         SELECT RAISE(ABORT, 'transient db write failure');
+                     END;"
+                ))?;
+                close_store(c, "transitions", 9)?;
+                super::super::purge::close_views(c, &reg)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        }
+
+        // Wait for the watcher to wake from the live-to-closed transition and retry with zero live
+        // damaged stores remaining.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while closed_only_ticks.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher did not wake and retry transitioned closed store without live rebuilds"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let still_unset = db
+            .read(move |c| control::store(c, live_then_closed))
+            .await
+            .unwrap()
+            .unwrap()
+            .damaged;
+        assert_eq!(still_unset, None);
+
+        // Now mark a sibling closed store damaged while `live_then_closed` is still failing: the
+        // sibling must persist immediately without being blocked by `live_then_closed`.
+        assert!(reg.mark_damaged(sibling_closed, "sibling closed corrupt"));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sib_saved = db
+                .read(move |c| control::store(c, sibling_closed))
+                .await
+                .unwrap()
+                .unwrap()
+                .damaged;
+            if sib_saved.as_deref() == Some("sibling closed corrupt") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher did not persist sibling closed store while another failed transiently"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Lift the transient DB failure with no manual notification: the watcher's retry timer
+        // must make the live-to-closed damage mark durable on its own.
+        db.write(|c| {
+            c.execute_batch("DROP TRIGGER fail_live_then_closed;")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let saved = db
+                .read(move |c| control::store(c, live_then_closed))
+                .await
+                .unwrap()
+                .unwrap()
+                .damaged;
+            if saved.as_deref() == Some("live block corrupt") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "watcher failed to persist live-to-closed damage after retry"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

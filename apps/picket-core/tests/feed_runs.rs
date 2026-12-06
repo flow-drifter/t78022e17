@@ -4494,3 +4494,77 @@ async fn a_rebuild_fails_visibly_when_retained_feed_blob_digest_mismatches() {
     assert!(!c.state.entries.registry().is_damaged(misp_dir));
     assert_eq!(open_keys(&c, "hash-misp"), ["dns:example.good"]);
 }
+
+/// Decision 0060 §5 vs #135 item 59: an invalid/corrupt gzip download is skipped as an unreadable
+/// source so recovery still publishes salvaged entries, whereas a valid stream whose decoded bytes
+/// mismatch the expected BLAKE3 digest fails recovery visibly and leaves the store damaged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_skips_invalid_gzip_as_unreadable_but_fails_on_digest_mismatch() {
+    use std::io::Write;
+
+    use picket_core::feeds::testkit;
+
+    let gzip = |bytes: &[u8]| -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "gzip-vs-digest", "name": "Gzip vs Digest", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    save_and_run(&c, "gzip-vs-digest", 1, "salvaged.example\n".to_string()).await;
+
+    let blob: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT blob FROM feed_runs WHERE feed_id = 'gzip-vs-digest' AND status = 'accepted' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &blob).unwrap();
+    let view = testkit::view(&c.state, "gzip-vs-digest").unwrap();
+    let dir = view.dir;
+    drop(view);
+
+    // 1. Valid gzip with mismatched decoded BLAKE3 fails recovery visibly and publishes nothing.
+    std::fs::write(&gz, gzip(b"tampered.example\n")).unwrap();
+    let failed_before = c.state.scheduler.heavy.stats().failed;
+    assert!(
+        c.state
+            .entries
+            .registry()
+            .mark_damaged(dir, "test invalid gzip vs digest mismatch")
+    );
+    wait_until("failed rebuild on decoded digest mismatch", || async {
+        c.state.scheduler.heavy.stats().failed > failed_before && !c.state.feeds.is_busy("gzip-vs-digest")
+    })
+    .await;
+    assert!(c.state.entries.registry().is_damaged(dir));
+    assert_eq!(runs(&c, "gzip-vs-digest").await, 1);
+
+    // 2. Invalid gzip bytes (corrupt header/stream) are passed over as unreadable per 0060 §5,
+    //    allowing recovery to publish the salvaged segment's entries and restore store health.
+    std::fs::write(&gz, b"\x1f\x8b\x08\x00not-a-valid-gzip-stream").unwrap();
+    assert!(picket_core::feeds::rebuild::request(&c.state));
+    wait_until("recovered rebuild skipping invalid gzip download", || async {
+        runs(&c, "gzip-vs-digest").await == 2
+            && newest_run(&c, "gzip-vs-digest").await["kind"] == "rebuild"
+            && !c.state.feeds.is_busy("gzip-vs-digest")
+    })
+    .await;
+    let run = newest_run(&c, "gzip-vs-digest").await;
+    assert_eq!(run["status"], "accepted");
+    assert_eq!(run["parse"]["rebuild"]["downloads"], 0);
+    assert_eq!(run["parse"]["rebuild"]["entries_read"], 1);
+    assert!(!c.state.entries.registry().is_damaged(dir));
+    assert_eq!(open_keys(&c, "gzip-vs-digest"), ["dns:example.salvaged"]);
+}

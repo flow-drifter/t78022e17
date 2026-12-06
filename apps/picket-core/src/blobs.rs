@@ -146,24 +146,24 @@ impl std::fmt::Display for DigestMismatch {
 
 impl std::error::Error for DigestMismatch {}
 
-enum TextKind {
-    Gz(Box<flate2::bufread::MultiGzDecoder<std::io::BufReader<std::fs::File>>>),
-    Plain(std::fs::File),
+enum TextKind<R: std::io::Read = std::fs::File> {
+    Gz(Box<flate2::bufread::MultiGzDecoder<std::io::BufReader<R>>>),
+    Plain(R),
 }
 
 /// The text of a feed file being read ([`open_text`]).
 ///
 /// Hashes decoded bytes as they are read and verifies their BLAKE3 digest against the expected
 /// object id at EOF. Once verified, the reader stays at EOF.
-pub struct Text {
-    kind: TextKind,
+pub struct Text<R: std::io::Read = std::fs::File> {
+    kind: TextKind<R>,
     expected: String,
     hasher: blake3::Hasher,
     verified: bool,
 }
 
-impl Text {
-    fn new(kind: TextKind, expected: &str) -> Self {
+impl<R: std::io::Read> Text<R> {
+    fn new(kind: TextKind<R>, expected: &str) -> Self {
         Self {
             kind,
             expected: expected.to_string(),
@@ -172,13 +172,25 @@ impl Text {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_reader(reader: R, gzip: bool, expected: &str) -> Self {
+        let kind = if gzip {
+            TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
+                std::io::BufReader::with_capacity(64 * 1024, reader),
+            )))
+        } else {
+            TextKind::Plain(reader)
+        };
+        Self::new(kind, expected)
+    }
+
     /// True once the reader has reached EOF and its decoded bytes matched the expected digest.
     pub fn is_verified(&self) -> bool {
         self.verified
     }
 }
 
-impl std::io::Read for Text {
+impl<R: std::io::Read> std::io::Read for Text<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() || self.verified {
             return Ok(0);
@@ -208,14 +220,24 @@ impl std::io::Read for Text {
 
 /// Opens feed file `b3` for reading its text (module docs).
 pub fn open_text(data_dir: &Path, b3: &str) -> std::io::Result<Text> {
+    open_text_with(data_dir, b3, |f| f)
+}
+
+/// Opens feed file `b3` for reading its text, wrapping the underlying file before any gzip
+/// decompression so callers can meter and cancel compressed input reads.
+pub fn open_text_with<R, F>(data_dir: &Path, b3: &str, wrap: F) -> std::io::Result<Text<R>>
+where
+    R: std::io::Read,
+    F: FnOnce(std::fs::File) -> R,
+{
     let gz = gz_path(data_dir, b3).map_err(std::io::Error::other)?;
     let kind = match std::fs::File::open(&gz) {
         Ok(f) => TextKind::Gz(Box::new(flate2::bufread::MultiGzDecoder::new(
-            std::io::BufReader::with_capacity(64 * 1024, f),
+            std::io::BufReader::with_capacity(64 * 1024, wrap(f)),
         ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(std::fs::File::open(
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TextKind::Plain(wrap(std::fs::File::open(
             path(data_dir, b3).map_err(std::io::Error::other)?,
-        )?),
+        )?)),
         Err(e) => return Err(e),
     };
     Ok(Text::new(kind, b3))

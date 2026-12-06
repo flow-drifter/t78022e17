@@ -406,6 +406,104 @@ impl ReadAudit {
     }
 }
 
+/// Tracks both compressed input bytes read beneath any gzip decoder and decoded text bytes
+/// emitted by [`crate::blobs::Text`] within one pass, reporting progress against their maximum so
+/// neither plain files nor high-compression streams double-count while empty gzip members still
+/// advance step accounting, heavy-lane preemption, and cancellation.
+#[derive(Default)]
+struct ProgressMeter {
+    raw_total: u64,
+    decoded_total: u64,
+    reported_total: u64,
+    cancelled: bool,
+}
+
+impl ProgressMeter {
+    fn set_cancelled(&mut self, audit: &std::cell::RefCell<ReadAudit>) {
+        self.cancelled = true;
+        audit.borrow_mut().cancelled = true;
+    }
+
+    fn mark_cancelled(&mut self, audit: &std::cell::RefCell<ReadAudit>) -> std::io::Error {
+        self.set_cancelled(audit);
+        std::io::Error::other("the ingest stopped")
+    }
+
+    fn report(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<Msg>,
+        audit: &std::cell::RefCell<ReadAudit>,
+        flush: bool,
+    ) -> std::io::Result<()> {
+        if self.cancelled || tx.is_closed() {
+            return Err(self.mark_cancelled(audit));
+        }
+        let work = self.raw_total.max(self.decoded_total);
+        let delta = work.saturating_sub(self.reported_total);
+        if delta >= PROGRESS_BYTES || (flush && delta > 0) {
+            self.reported_total = work;
+            if tx.blocking_send(Msg::Progress(delta)).is_err() {
+                return Err(self.mark_cancelled(audit));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Per-pass handle passed to the opener so the raw file beneath [`crate::blobs::Text`] shares its
+/// [`ProgressMeter`] and [`ReadAudit`] with the outer [`Progress`] reader.
+struct PassMeter {
+    tx: tokio::sync::mpsc::Sender<Msg>,
+    meter: std::rc::Rc<std::cell::RefCell<ProgressMeter>>,
+    audit: std::rc::Rc<std::cell::RefCell<ReadAudit>>,
+}
+
+impl PassMeter {
+    fn wrap<R: std::io::Read>(&self, inner: R) -> RawMeter<R> {
+        RawMeter {
+            inner,
+            tx: self.tx.clone(),
+            meter: std::rc::Rc::clone(&self.meter),
+            audit: std::rc::Rc::clone(&self.audit),
+        }
+    }
+}
+
+/// Wraps the raw byte stream beneath [`crate::blobs::Text`] (including beneath `MultiGzDecoder`)
+/// so compressed input reads retry `Interrupted`, honor cancellation promptly, and emit bounded
+/// [`Msg::Progress`] updates even when concatenated empty gzip members yield zero decoded bytes.
+struct RawMeter<R> {
+    inner: R,
+    tx: tokio::sync::mpsc::Sender<Msg>,
+    meter: std::rc::Rc<std::cell::RefCell<ProgressMeter>>,
+    audit: std::rc::Rc<std::cell::RefCell<ReadAudit>>,
+}
+
+impl<R: std::io::Read> std::io::Read for RawMeter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.meter.borrow().cancelled || self.tx.is_closed() {
+                return Err(self.meter.borrow_mut().mark_cancelled(&self.audit));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Ok(n) => {
+                    let mut meter = self.meter.borrow_mut();
+                    if n > 0 {
+                        meter.raw_total = meter.raw_total.saturating_add(n as u64);
+                    }
+                    meter.report(&self.tx, &self.audit, false)?;
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
 /// which ends a parse step after [`STEP_BYTES`]. The bounded channel makes the parser wait
 /// while the job is between steps.
@@ -414,17 +512,17 @@ impl ReadAudit {
 /// `Drop` drains the remainder of this exact opened byte stream so [`crate::blobs::Text`] checks
 /// its BLAKE3 digest at EOF without reopening the path, while preserving step preemption, bounded
 /// memory and cancellation.
-struct Progress {
-    inner: crate::blobs::Text,
+struct Progress<R: std::io::Read> {
+    inner: crate::blobs::Text<R>,
     tx: tokio::sync::mpsc::Sender<Msg>,
-    unreported: u64,
+    meter: std::rc::Rc<std::cell::RefCell<ProgressMeter>>,
     audit: std::rc::Rc<std::cell::RefCell<ReadAudit>>,
     verified_counted: bool,
     failed: bool,
     cancelled: bool,
 }
 
-impl Progress {
+impl<R: std::io::Read> Progress<R> {
     fn record_verified(&mut self) {
         if !self.verified_counted && self.inner.is_verified() {
             self.verified_counted = true;
@@ -433,13 +531,15 @@ impl Progress {
     }
 }
 
-impl std::io::Read for Progress {
+impl<R: std::io::Read> std::io::Read for Progress<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let result = loop {
-            if self.cancelled || self.tx.is_closed() {
+            if self.cancelled || self.meter.borrow().cancelled || self.tx.is_closed() {
                 self.cancelled = true;
-                self.audit.borrow_mut().cancelled = true;
-                return Err(std::io::Error::other("the ingest stopped"));
+                return Err(self.meter.borrow_mut().mark_cancelled(&self.audit));
+            }
+            if buf.is_empty() {
+                return Ok(0);
             }
             match std::io::Read::read(&mut self.inner, buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -448,14 +548,14 @@ impl std::io::Read for Progress {
         };
         match result {
             Ok(n) => {
-                self.unreported += n as u64;
-                if self.unreported >= PROGRESS_BYTES || (n == 0 && self.unreported > 0) {
-                    let bytes = std::mem::take(&mut self.unreported);
-                    if self.tx.blocking_send(Msg::Progress(bytes)).is_err() {
-                        self.cancelled = true;
-                        self.audit.borrow_mut().cancelled = true;
-                        return Err(std::io::Error::other("the ingest stopped"));
-                    }
+                let report = {
+                    let mut meter = self.meter.borrow_mut();
+                    meter.decoded_total = meter.decoded_total.saturating_add(n as u64);
+                    meter.report(&self.tx, &self.audit, n == 0)
+                };
+                if let Err(e) = report {
+                    self.cancelled = true;
+                    return Err(e);
                 }
                 if n == 0 {
                     self.record_verified();
@@ -463,6 +563,11 @@ impl std::io::Read for Progress {
                 Ok(n)
             }
             Err(e) => {
+                if self.meter.borrow().cancelled {
+                    self.cancelled = true;
+                    self.audit.borrow_mut().cancelled = true;
+                    return Err(e);
+                }
                 self.failed = true;
                 let mut audit = self.audit.borrow_mut();
                 if e.get_ref()
@@ -481,14 +586,14 @@ impl std::io::Read for Progress {
     }
 }
 
-impl Drop for Progress {
+impl<R: std::io::Read> Drop for Progress<R> {
     fn drop(&mut self) {
         if self.verified_counted || self.failed || self.cancelled {
             return;
         }
-        if self.tx.is_closed() || self.audit.borrow().cancelled {
+        if self.tx.is_closed() || self.meter.borrow().cancelled || self.audit.borrow().cancelled {
             self.cancelled = true;
-            self.audit.borrow_mut().cancelled = true;
+            self.meter.borrow_mut().set_cancelled(&self.audit);
             return;
         }
         let mut buf = [0u8; 8 * 1024];
@@ -542,14 +647,14 @@ fn parse_thread(
     parse_with_open(
         fs,
         staging,
-        || crate::blobs::open_text(data_dir, blob),
+        |pass| crate::blobs::open_text_with(data_dir, blob, |f| pass.wrap(f)),
         params,
         run_time,
         tx,
     )
 }
 
-fn parse_with_open<O>(
+fn parse_with_open<R, O>(
     fs: &FsRef,
     staging: &std::path::Path,
     mut open_blob: O,
@@ -558,7 +663,8 @@ fn parse_with_open<O>(
     tx: &tokio::sync::mpsc::Sender<Msg>,
 ) -> std::result::Result<Parsed, ParseFailed>
 where
-    O: FnMut() -> std::io::Result<crate::blobs::Text>,
+    R: std::io::Read,
+    O: FnMut(PassMeter) -> std::io::Result<crate::blobs::Text<RawMeter<R>>>,
 {
     let mut cfg =
         picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), run_time);
@@ -572,18 +678,29 @@ where
     let mut drops_seen = 0usize;
     let mut failed: Option<String> = None;
     let audit = std::rc::Rc::new(std::cell::RefCell::new(ReadAudit::default()));
-    // Every pass over the file goes through `Progress`, so each parse step stays bounded by the
-    // bytes it reads (core.md §3 preemption by splitting) and every opened stream verifies its own
-    // decoded digest at EOF, the MISP metadata passes included.
-    let mut open = || -> std::io::Result<std::io::BufReader<Progress>> {
-        let inner = open_blob()?;
+    // Every pass over the file goes through `RawMeter` + `Progress`, so each parse step stays
+    // bounded by both compressed input and decoded bytes (core.md §3 preemption by splitting) and
+    // every opened stream verifies its own decoded digest at EOF, the MISP metadata passes
+    // included.
+    let mut open = || -> std::io::Result<std::io::BufReader<Progress<RawMeter<R>>>> {
+        if audit.borrow().cancelled || tx.is_closed() {
+            audit.borrow_mut().cancelled = true;
+            return Err(std::io::Error::other("the ingest stopped"));
+        }
+        let meter = std::rc::Rc::new(std::cell::RefCell::new(ProgressMeter::default()));
+        let pass = PassMeter {
+            tx: tx.clone(),
+            meter: std::rc::Rc::clone(&meter),
+            audit: std::rc::Rc::clone(&audit),
+        };
+        let inner = open_blob(pass)?;
         audit.borrow_mut().opened += 1;
         Ok(std::io::BufReader::with_capacity(
             64 * 1024,
             Progress {
                 inner,
                 tx: tx.clone(),
-                unreported: 0,
+                meter,
                 audit: std::rc::Rc::clone(&audit),
                 verified_counted: false,
                 failed: false,
@@ -656,7 +773,12 @@ where
         // The list's type, and its `picket_first_seen` dates (feeds.md §4): each dates the
         // staged entries written as its value, the earliest winning. Open/read/digest failures
         // propagate; only a JSON syntax error on a verified malformed document yields no metadata.
-        let type_reader = open().map_err(|e| ParseFailed::read(&e))?;
+        let type_reader = open().map_err(|e| {
+            audit
+                .borrow_mut()
+                .take_err()
+                .unwrap_or_else(|| ParseFailed::read(&e))
+        })?;
         let type_res = super::misp::list_type(type_reader);
         audit.borrow_mut().verify_all_passes()?;
         misp_type = match type_res {
@@ -666,7 +788,12 @@ where
         };
 
         let mut stage_err: Option<String> = None;
-        let dates_reader = open().map_err(|e| ParseFailed::read(&e))?;
+        let dates_reader = open().map_err(|e| {
+            audit
+                .borrow_mut()
+                .take_err()
+                .unwrap_or_else(|| ParseFailed::read(&e))
+        })?;
         let dates_res = super::misp::first_seen(dates_reader, |k, d| {
             let date =
                 picket_rules::formats::parse_rfc3339(d.trim()).map(|t| t.min(run_time).as_microsecond());
@@ -2316,6 +2443,10 @@ impl IngestJob {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
     use super::*;
     use crate::config::model::{FeedFormat, Modes, RulePolicy, UpdateGates};
     use crate::store::fs::RealFs;
@@ -2334,25 +2465,198 @@ mod tests {
         }
     }
 
+    fn plain_params() -> IngestParams {
+        IngestParams {
+            format: FeedFormat::Plain,
+            ..misp_params()
+        }
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
     fn write_plain_blob(dir: &std::path::Path, id: &str, bytes: &[u8]) {
         let p = crate::blobs::path(dir, id).unwrap();
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
     }
 
-    fn run_parse<O>(open_blob: O, params: &IngestParams) -> std::result::Result<Parsed, ParseFailed>
+    fn open_file(
+        dir: &std::path::Path,
+        id: &str,
+        pass: PassMeter,
+    ) -> std::io::Result<crate::blobs::Text<RawMeter<std::fs::File>>> {
+        crate::blobs::open_text_with(dir, id, |f| pass.wrap(f))
+    }
+
+    fn run_parse_counting<R, O>(
+        open_blob: O,
+        params: &IngestParams,
+    ) -> (std::result::Result<Parsed, ParseFailed>, u64)
     where
-        O: FnMut() -> std::io::Result<crate::blobs::Text>,
+        R: std::io::Read,
+        O: FnMut(PassMeter) -> std::io::Result<crate::blobs::Text<RawMeter<R>>>,
     {
         let stage_dir = tempfile::tempdir().unwrap();
         let fs: FsRef = Arc::new(RealFs);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(64);
-        // Drain progress messages on a background thread so bounded channel sends never block.
-        let drainer = std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+        // Drain progress messages on a background thread and sum reported progress bytes.
+        let drainer = std::thread::spawn(move || {
+            let mut total = 0u64;
+            while let Some(msg) = rx.blocking_recv() {
+                if let Msg::Progress(n) = msg {
+                    total = total.saturating_add(n);
+                }
+            }
+            total
+        });
         let res = parse_with_open(&fs, stage_dir.path(), open_blob, params, Timestamp::now(), &tx);
         drop(tx);
-        drainer.join().unwrap();
-        res
+        let reported = drainer.join().unwrap();
+        (res, reported)
+    }
+
+    fn run_parse<R, O>(open_blob: O, params: &IngestParams) -> std::result::Result<Parsed, ParseFailed>
+    where
+        R: std::io::Read,
+        O: FnMut(PassMeter) -> std::io::Result<crate::blobs::Text<RawMeter<R>>>,
+    {
+        run_parse_counting(open_blob, params).0
+    }
+
+    enum ReadAction {
+        Chunk(Vec<u8>),
+        Interrupted,
+        PauseThenChunk {
+            entered: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+            bytes: Vec<u8>,
+        },
+        PauseThenInterrupted {
+            entered: std::sync::mpsc::Sender<()>,
+            resume: std::sync::mpsc::Receiver<()>,
+        },
+    }
+
+    struct ScriptedReader {
+        actions: VecDeque<ReadAction>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            match self.actions.pop_front() {
+                None => Ok(0),
+                Some(ReadAction::Interrupted) => Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "injected EINTR",
+                )),
+                Some(ReadAction::PauseThenInterrupted { entered, resume }) => {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "injected EINTR after cancel",
+                    ))
+                }
+                Some(ReadAction::Chunk(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.actions.push_front(ReadAction::Chunk(bytes[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(ReadAction::PauseThenChunk {
+                    entered,
+                    resume,
+                    bytes,
+                }) => {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    if n < bytes.len() {
+                        self.actions.push_front(ReadAction::Chunk(bytes[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    /// Streams an optional prefix member, `empty_members` concatenated empty gzip members, and an
+    /// optional suffix member without materializing a multi-megabyte buffer in memory.
+    struct EmptyMembersReader {
+        prefix: Vec<u8>,
+        prefix_off: usize,
+        empty_member: Vec<u8>,
+        empty_left: usize,
+        empty_off: usize,
+        suffix: Vec<u8>,
+        suffix_off: usize,
+        bytes_emitted: Arc<AtomicU64>,
+    }
+
+    impl EmptyMembersReader {
+        fn new(
+            prefix: Vec<u8>,
+            empty_members: usize,
+            suffix: Vec<u8>,
+            bytes_emitted: Arc<AtomicU64>,
+        ) -> Self {
+            Self {
+                prefix,
+                prefix_off: 0,
+                empty_member: gzip(b""),
+                empty_left: empty_members,
+                empty_off: 0,
+                suffix,
+                suffix_off: 0,
+                bytes_emitted,
+            }
+        }
+    }
+
+    impl std::io::Read for EmptyMembersReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.prefix_off < self.prefix.len() {
+                let n = (self.prefix.len() - self.prefix_off).min(buf.len());
+                buf[..n].copy_from_slice(&self.prefix[self.prefix_off..self.prefix_off + n]);
+                self.prefix_off += n;
+                self.bytes_emitted.fetch_add(n as u64, Ordering::SeqCst);
+                return Ok(n);
+            }
+            if self.empty_left > 0 {
+                let mut written = 0usize;
+                while written < buf.len() && self.empty_left > 0 {
+                    let rem = self.empty_member.len() - self.empty_off;
+                    let take = rem.min(buf.len() - written);
+                    buf[written..written + take]
+                        .copy_from_slice(&self.empty_member[self.empty_off..self.empty_off + take]);
+                    written += take;
+                    self.empty_off += take;
+                    if self.empty_off == self.empty_member.len() {
+                        self.empty_off = 0;
+                        self.empty_left -= 1;
+                    }
+                }
+                self.bytes_emitted.fetch_add(written as u64, Ordering::SeqCst);
+                return Ok(written);
+            }
+            if self.suffix_off < self.suffix.len() {
+                let n = (self.suffix.len() - self.suffix_off).min(buf.len());
+                buf[..n].copy_from_slice(&self.suffix[self.suffix_off..self.suffix_off + n]);
+                self.suffix_off += n;
+                self.bytes_emitted.fetch_add(n as u64, Ordering::SeqCst);
+                return Ok(n);
+            }
+            Ok(0)
+        }
     }
 
     #[test]
@@ -2367,13 +2671,13 @@ mod tests {
 
         let mut calls = 0usize;
         let res = run_parse(
-            || {
+            |pass| {
                 calls += 1;
                 if calls == 1 {
-                    crate::blobs::open_text(tampered_dir.path(), &id)
+                    open_file(tampered_dir.path(), &id, pass)
                 } else {
                     // A second open would observe genuine bytes: must never be used to verify pass 1.
-                    crate::blobs::open_text(genuine_dir.path(), &id)
+                    open_file(genuine_dir.path(), &id, pass)
                 }
             },
             &misp_params(),
@@ -2393,7 +2697,7 @@ mod tests {
         let id = picket_api::ids::object_id(bad_json);
         write_plain_blob(dir.path(), &id, bad_json);
 
-        let parsed = run_parse(|| crate::blobs::open_text(dir.path(), &id), &misp_params())
+        let parsed = run_parse(|pass| open_file(dir.path(), &id, pass), &misp_params())
             .expect("genuine malformed JSON matching its BLAKE3 must reach the parse gate");
         assert_eq!(parsed.stats.errors, 1);
         assert_eq!(parsed.misp_type, None);
@@ -2411,9 +2715,9 @@ mod tests {
         // Happy path: all 4 passes (parse pass 1 & 2, list_type, first_seen) verify and keep metadata.
         let mut ok_calls = 0usize;
         let parsed = run_parse(
-            || {
+            |pass| {
                 ok_calls += 1;
-                crate::blobs::open_text(genuine_dir.path(), &id)
+                open_file(genuine_dir.path(), &id, pass)
             },
             &misp_params(),
         )
@@ -2425,7 +2729,7 @@ mod tests {
         // Pass 3 (`list_type`) open failure propagates rather than yielding `misp_type: None`.
         let mut calls = 0usize;
         let res = run_parse(
-            || {
+            |pass| {
                 calls += 1;
                 if calls == 3 {
                     Err(std::io::Error::new(
@@ -2433,7 +2737,7 @@ mod tests {
                         "metadata open denied",
                     ))
                 } else {
-                    crate::blobs::open_text(genuine_dir.path(), &id)
+                    open_file(genuine_dir.path(), &id, pass)
                 }
             },
             &misp_params(),
@@ -2444,12 +2748,12 @@ mod tests {
         // Pass 3 (`list_type`) early-exit tampered stream fails with DigestMismatch without reopening.
         let mut calls = 0usize;
         let res = run_parse(
-            || {
+            |pass| {
                 calls += 1;
                 if calls == 3 {
-                    crate::blobs::open_text(tampered_dir.path(), &id)
+                    open_file(tampered_dir.path(), &id, pass)
                 } else {
-                    crate::blobs::open_text(genuine_dir.path(), &id)
+                    open_file(genuine_dir.path(), &id, pass)
                 }
             },
             &misp_params(),
@@ -2460,7 +2764,7 @@ mod tests {
         // Pass 4 (`first_seen`) open failure propagates rather than dropping dates.
         let mut calls = 0usize;
         let res = run_parse(
-            || {
+            |pass| {
                 calls += 1;
                 if calls == 4 {
                     Err(std::io::Error::new(
@@ -2468,7 +2772,7 @@ mod tests {
                         "dates open denied",
                     ))
                 } else {
-                    crate::blobs::open_text(genuine_dir.path(), &id)
+                    open_file(genuine_dir.path(), &id, pass)
                 }
             },
             &misp_params(),
@@ -2479,12 +2783,12 @@ mod tests {
         // Pass 4 (`first_seen`) early-exit tampered stream fails with DigestMismatch without reopening.
         let mut calls = 0usize;
         let res = run_parse(
-            || {
+            |pass| {
                 calls += 1;
                 if calls == 4 {
-                    crate::blobs::open_text(tampered_dir.path(), &id)
+                    open_file(tampered_dir.path(), &id, pass)
                 } else {
-                    crate::blobs::open_text(genuine_dir.path(), &id)
+                    open_file(genuine_dir.path(), &id, pass)
                 }
             },
             &misp_params(),
@@ -2505,16 +2809,530 @@ mod tests {
         let stage_dir = tempfile::tempdir().unwrap();
         let fs: FsRef = Arc::new(RealFs);
         let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(1);
-        // Cancel immediately before parsing begins: Progress must abort rather than draining 2 MiB.
+        // Already cancelled before parsing begins: opener aborts immediately without opening.
         drop(rx);
+        let mut calls = 0usize;
         let res = parse_with_open(
             &fs,
             stage_dir.path(),
-            || crate::blobs::open_text(dir.path(), &id),
+            |pass| {
+                calls += 1;
+                open_file(dir.path(), &id, pass)
+            },
             &misp_params(),
             Timestamp::now(),
             &tx,
         );
         assert!(matches!(res, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")));
+        assert_eq!(calls, 0, "already-cancelled parse must not open the blob");
+    }
+
+    #[test]
+    fn parse_tracks_exact_progress_for_plain_gzip_and_concatenated_empty_members() {
+        // 1. Plain file (> PROGRESS_BYTES): exact byte accounting, zero double-counting.
+        let plain_text = "a.example\n".repeat(35_000);
+        let plain_id = picket_api::ids::object_id(plain_text.as_bytes());
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(std::io::Cursor::new(plain_text.as_bytes().to_vec())),
+                    false,
+                    &plain_id,
+                ))
+            },
+            &plain_params(),
+        );
+        let parsed = res.expect("plain file parses cleanly");
+        assert_eq!(parsed.collapse.pushed(), 35_000);
+        assert_eq!(
+            reported,
+            plain_text.len() as u64,
+            "plain file must report exact length without double-counting raw and decoded bytes"
+        );
+
+        // 2. High-compression gzip (decoded > raw): reports decoded total.
+        let gz_bytes = gzip(plain_text.as_bytes());
+        assert!(gz_bytes.len() < plain_text.len() / 10);
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(std::io::Cursor::new(gz_bytes.clone())),
+                    true,
+                    &plain_id,
+                ))
+            },
+            &plain_params(),
+        );
+        res.expect("high-compression gzip parses cleanly");
+        assert_eq!(reported, plain_text.len() as u64);
+
+        // 3. Ordinary small concatenated payload + empty gzip members (raw > decoded), uninterrupted.
+        let small_text = b"first.example\nsecond.example\n";
+        let small_id = picket_api::ids::object_id(small_text);
+        let mut concat = gzip(b"first.example\n");
+        for _ in 0..8 {
+            concat.extend_from_slice(&gzip(b""));
+        }
+        concat.extend_from_slice(&gzip(b"second.example\n"));
+        assert!(concat.len() > small_text.len());
+        let mut open_calls = 0usize;
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                open_calls += 1;
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(std::io::Cursor::new(concat.clone())),
+                    true,
+                    &small_id,
+                ))
+            },
+            &plain_params(),
+        );
+        let parsed = res.expect("concatenated empty-member gzip parses cleanly");
+        assert_eq!(open_calls, 1);
+        assert_eq!(parsed.collapse.pushed(), 2);
+        assert_eq!(reported, concat.len() as u64);
+
+        // 4. Uninterrupted malformed MISP JSON + empty gzip members: early-exit `Progress::drop`
+        //    drains and verifies every pass cleanly with exact raw-byte accounting.
+        let bad_json = b"{not valid json";
+        let bad_id = picket_api::ids::object_id(bad_json);
+        let mut misp_concat = gzip(bad_json);
+        for _ in 0..8 {
+            misp_concat.extend_from_slice(&gzip(b""));
+        }
+        assert!(misp_concat.len() > bad_json.len());
+        let mut misp_calls = 0usize;
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                misp_calls += 1;
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(std::io::Cursor::new(misp_concat.clone())),
+                    true,
+                    &bad_id,
+                ))
+            },
+            &misp_params(),
+        );
+        let parsed = res.expect("uninterrupted malformed MISP stream with empty members verifies");
+        assert_eq!(parsed.stats.errors, 1);
+        assert_eq!(parsed.misp_type, None);
+        // 3 passes: parse_misp (exits early on syntax error), list_type, first_seen.
+        assert_eq!(misp_calls, 3);
+        assert_eq!(reported, (misp_concat.len() * 3) as u64);
+    }
+
+    #[test]
+    fn parse_cancels_during_active_drain_of_concatenated_empty_gzip_members() {
+        let bad_json = b"{not valid json";
+        let bad_id = picket_api::ids::object_id(bad_json);
+        let member1 = gzip(bad_json);
+        let empty = gzip(b"");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let open_calls = Arc::new(AtomicUsize::new(0));
+
+        let stage_dir = tempfile::tempdir().unwrap();
+        let stage_path = stage_dir.path().to_path_buf();
+        let fs: FsRef = Arc::new(RealFs);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(8);
+
+        let reads_w = reads.clone();
+        let opens_w = open_calls.clone();
+        let mut actions_opt = Some(VecDeque::from([
+            ReadAction::Chunk(member1),
+            // Member 2 is only read once `parse_misp` exits early and `Progress::drop` begins
+            // draining the same opened stream.
+            ReadAction::PauseThenChunk {
+                entered: entered_tx,
+                resume: resume_rx,
+                bytes: empty.clone(),
+            },
+            ReadAction::Chunk(empty.clone()),
+            ReadAction::Chunk(empty.clone()),
+            ReadAction::Chunk(empty),
+        ]));
+
+        let worker = std::thread::spawn(move || {
+            parse_with_open(
+                &fs,
+                &stage_path,
+                |pass| {
+                    opens_w.fetch_add(1, Ordering::SeqCst);
+                    let actions = actions_opt.take().expect("must not reopen during drain");
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(ScriptedReader {
+                            actions,
+                            reads: reads_w.clone(),
+                        }),
+                        true,
+                        &bad_id,
+                    ))
+                },
+                &misp_params(),
+                Timestamp::now(),
+                &tx,
+            )
+        });
+
+        // Wait until the worker has exited `parse_misp` and entered active `Progress::drop` drain.
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must enter active drain on Member 2");
+
+        // Cancel mid-drain by dropping the receiver, then unblock Member 2's read.
+        drop(rx);
+        resume_tx.send(()).unwrap();
+
+        let res = worker.join().unwrap();
+        assert!(
+            matches!(res, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")),
+            "expected cancellation error during active drain, got {:?}",
+            res.err()
+        );
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1, "must not reopen");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "remaining empty gzip members must not be read after mid-drain cancellation"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn parse_preempts_heavy_lane_on_empty_gzip_members_and_cancels_cleanly() {
+        // Part A: Heavy-lane preemption during an active `Progress::drop` drain of empty members.
+        let bad_json = b"{not valid json";
+        let bad_id = picket_api::ids::object_id(bad_json);
+        let emitted = Arc::new(AtomicU64::new(0));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let stage_dir = tempfile::tempdir().unwrap();
+        let stage_path = stage_dir.path().to_path_buf();
+        let fs: FsRef = Arc::new(RealFs);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(8);
+
+        let emitted_w = emitted.clone();
+        let opens_w = opens.clone();
+        // ~6 MiB of compressed empty members (0 decoded bytes) using ~20 bytes of memory.
+        let total_members = 320_000usize;
+        let worker = std::thread::spawn(move || {
+            let r = parse_with_open(
+                &fs,
+                &stage_path,
+                |pass| {
+                    opens_w.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(EmptyMembersReader::new(
+                            gzip(bad_json),
+                            total_members,
+                            Vec::new(),
+                            emitted_w.clone(),
+                        )),
+                        true,
+                        &bad_id,
+                    ))
+                },
+                &misp_params(),
+                Timestamp::now(),
+                &tx,
+            );
+            match tx.blocking_send(Msg::Done(Box::new(r))) {
+                Err(tokio::sync::mpsc::error::SendError(Msg::Done(res))) => *res,
+                Ok(()) => panic!("receiver was dropped before completion"),
+                Err(_) => unreachable!(),
+            }
+        });
+
+        let mut parser = Parser { rx };
+        let step = parse_step(&mut parser)
+            .await
+            .expect("first parse step must yield rather than error");
+        assert!(
+            step.is_none(),
+            "parse_step must preempt after STEP_BYTES of empty gzip members even with zero decoded output"
+        );
+
+        // Cancel while paused between steps; worker must exit cleanly without reading the rest.
+        drop(parser);
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        let read_bytes = emitted.load(Ordering::SeqCst);
+        assert!(
+            read_bytes >= STEP_BYTES,
+            "expected at least STEP_BYTES read before preemption, got {read_bytes}"
+        );
+        assert!(
+            read_bytes < (total_members as u64) * 20,
+            "cancellation must stop before reading the whole empty-member stream (read {read_bytes})"
+        );
+
+        // Part B: Heavy-lane preemption during normal parsing of leading empty gzip members.
+        let payload = b"ok.example\n";
+        let payload_id = picket_api::ids::object_id(payload);
+        let emitted_b = Arc::new(AtomicU64::new(0));
+        let stage_dir_b = tempfile::tempdir().unwrap();
+        let stage_path_b = stage_dir_b.path().to_path_buf();
+        let fs_b: FsRef = Arc::new(RealFs);
+        let (tx_b, rx_b) = tokio::sync::mpsc::channel::<Msg>(8);
+        let emitted_bw = emitted_b.clone();
+        let worker_b = std::thread::spawn(move || {
+            let r = parse_with_open(
+                &fs_b,
+                &stage_path_b,
+                |pass| {
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(EmptyMembersReader::new(
+                            Vec::new(),
+                            total_members,
+                            gzip(payload),
+                            emitted_bw.clone(),
+                        )),
+                        true,
+                        &payload_id,
+                    ))
+                },
+                &plain_params(),
+                Timestamp::now(),
+                &tx_b,
+            );
+            match tx_b.blocking_send(Msg::Done(Box::new(r))) {
+                Err(tokio::sync::mpsc::error::SendError(Msg::Done(res))) => *res,
+                Ok(()) => panic!("receiver was dropped before completion"),
+                Err(_) => unreachable!(),
+            }
+        });
+
+        let mut parser_b = Parser { rx: rx_b };
+        assert!(parse_step(&mut parser_b).await.unwrap().is_none());
+        drop(parser_b);
+        let res_b = worker_b.join().unwrap();
+        assert!(matches!(res_b, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")));
+        assert!(emitted_b.load(Ordering::SeqCst) < (total_members as u64) * 20);
+    }
+
+    #[test]
+    fn parse_retries_interrupted_reads_mid_parse_and_mid_drain() {
+        // 1. Mid-parse `Interrupted` on a retried gzip read succeeds with exact accounting.
+        let text = b"first.example\nsecond.example\n";
+        let id = picket_api::ids::object_id(text);
+        let m1 = gzip(b"first.example\n");
+        let m2 = gzip(b"second.example\n");
+        let raw_len = (m1.len() + m2.len()) as u64;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(ScriptedReader {
+                        actions: VecDeque::from([
+                            ReadAction::Interrupted,
+                            ReadAction::Chunk(m1.clone()),
+                            ReadAction::Interrupted,
+                            ReadAction::Chunk(m2.clone()),
+                        ]),
+                        reads: reads.clone(),
+                    }),
+                    true,
+                    &id,
+                ))
+            },
+            &plain_params(),
+        );
+        let parsed = res.expect("Interrupted mid-parse must be retried cleanly");
+        assert_eq!(parsed.collapse.pushed(), 2);
+        assert_eq!(reported, raw_len.max(text.len() as u64));
+        assert!(reads.load(Ordering::SeqCst) >= 4);
+
+        // 2. Mid-drain `Interrupted` on a genuine malformed MISP gzip stream verifies cleanly.
+        let bad_json = b"{not valid json";
+        let bad_id = picket_api::ids::object_id(bad_json);
+        let bad_m1 = gzip(bad_json);
+        let empty = gzip(b"");
+        let (res, reported) = run_parse_counting(
+            |pass| {
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(ScriptedReader {
+                        actions: VecDeque::from([
+                            ReadAction::Chunk(bad_m1.clone()),
+                            ReadAction::Interrupted,
+                            ReadAction::Chunk(empty.clone()),
+                            ReadAction::Interrupted,
+                            ReadAction::Chunk(empty.clone()),
+                        ]),
+                        reads: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    true,
+                    &bad_id,
+                ))
+            },
+            &misp_params(),
+        );
+        let parsed = res.expect("Interrupted mid-drain must retry and verify genuine digest");
+        assert_eq!(parsed.stats.errors, 1);
+        assert_eq!(reported, ((bad_m1.len() + 2 * empty.len()) * 3) as u64);
+
+        // 3. Mid-drain `Interrupted` on a tampered malformed MISP stream still fails with DigestMismatch.
+        let wrong_id = picket_api::ids::object_id(b"something else");
+        let mut opens = 0usize;
+        let res = run_parse(
+            |pass| {
+                opens += 1;
+                Ok(crate::blobs::Text::from_reader(
+                    pass.wrap(ScriptedReader {
+                        actions: VecDeque::from([
+                            ReadAction::Chunk(bad_m1.clone()),
+                            ReadAction::Interrupted,
+                            ReadAction::Chunk(empty.clone()),
+                        ]),
+                        reads: Arc::new(AtomicUsize::new(0)),
+                    }),
+                    true,
+                    &wrong_id,
+                ))
+            },
+            &misp_params(),
+        );
+        assert!(
+            matches!(res, Err(ParseFailed::DigestMismatch(_))),
+            "expected DigestMismatch after retried mid-drain Interrupted, got {:?}",
+            res.err()
+        );
+        assert_eq!(opens, 1);
+
+        // 4. Cancellation arriving on an `Interrupted` retry stops before issuing another read.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let reads_cancel = Arc::new(AtomicUsize::new(0));
+        let stage_dir = tempfile::tempdir().unwrap();
+        let stage_path = stage_dir.path().to_path_buf();
+        let fs: FsRef = Arc::new(RealFs);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(8);
+        let reads_cw = reads_cancel.clone();
+        let bad_m1_c = bad_m1.clone();
+        let empty_c = empty.clone();
+        let bad_id_c = bad_id.clone();
+        let mut actions_opt = Some(VecDeque::from([
+            ReadAction::Chunk(bad_m1_c),
+            ReadAction::PauseThenInterrupted {
+                entered: entered_tx,
+                resume: resume_rx,
+            },
+            ReadAction::Chunk(empty_c),
+        ]));
+        let worker = std::thread::spawn(move || {
+            parse_with_open(
+                &fs,
+                &stage_path,
+                |pass| {
+                    let actions = actions_opt.take().unwrap();
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(ScriptedReader {
+                            actions,
+                            reads: reads_cw.clone(),
+                        }),
+                        true,
+                        &bad_id_c,
+                    ))
+                },
+                &misp_params(),
+                Timestamp::now(),
+                &tx,
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(rx);
+        resume_tx.send(()).unwrap();
+        let res = worker.join().unwrap();
+        assert!(matches!(res, Err(ParseFailed::Other(ref m)) if m.contains("the ingest stopped")));
+        assert_eq!(
+            reads_cancel.load(Ordering::SeqCst),
+            2,
+            "retrying Interrupted must recheck cancellation before reading again"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_distinguishes_invalid_gzip_unreadable_from_digest_mismatch() {
+        let genuine = b"good.example\n";
+        let genuine_id = picket_api::ids::object_id(genuine);
+        let valid_gz = gzip(genuine);
+
+        // Corrupt gzip header, corrupt deflate/CRC, truncated gzip, and trailing non-gzip garbage
+        // all map to `ParseFailed::File` -> `ingest::Unreadable` per decision 0060 §5.
+        let mut corrupt_body = valid_gz.clone();
+        let last = corrupt_body.len() - 1;
+        corrupt_body[last] ^= 0xff;
+        let truncated = valid_gz[..valid_gz.len() - 4].to_vec();
+        let mut trailing_garbage = valid_gz.clone();
+        trailing_garbage.extend_from_slice(b"trailing-non-gzip");
+
+        for (label, bytes) in [
+            ("corrupt header", b"not-a-gzip-stream".to_vec()),
+            ("corrupt trailer/CRC", corrupt_body),
+            ("truncated gzip", truncated),
+            ("trailing non-gzip garbage", trailing_garbage),
+        ] {
+            let res = run_parse(
+                |pass| {
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(std::io::Cursor::new(bytes.clone())),
+                        true,
+                        &genuine_id,
+                    ))
+                },
+                &plain_params(),
+            );
+            assert!(
+                matches!(res, Err(ParseFailed::File(_))),
+                "{label}: expected ParseFailed::File (Unreadable), got {:?}",
+                res.err()
+            );
+
+            // Confirm `parse_step` wraps `ParseFailed::File` as `ingest::Unreadable`.
+            let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(2);
+            tx.send(Msg::Done(Box::new(res))).await.unwrap();
+            let mut parser = Parser { rx };
+            let err = parse_step(&mut parser).await.err().unwrap();
+            assert!(
+                err.downcast_ref::<Unreadable>().is_some(),
+                "{label}: parse_step must surface Unreadable"
+            );
+        }
+
+        // Valid gzip (single or concatenated members) whose decoded bytes mismatch the expected
+        // BLAKE3 maps to `ParseFailed::DigestMismatch` and is NEVER `Unreadable`.
+        let mut multi_tampered = valid_gz;
+        multi_tampered.extend_from_slice(&gzip(b"extra.example\n"));
+        for (label, bytes) in [
+            ("tampered single member", gzip(b"evil.example\n")),
+            ("appended valid gzip member", multi_tampered),
+        ] {
+            let res = run_parse(
+                |pass| {
+                    Ok(crate::blobs::Text::from_reader(
+                        pass.wrap(std::io::Cursor::new(bytes.clone())),
+                        true,
+                        &genuine_id,
+                    ))
+                },
+                &plain_params(),
+            );
+            assert!(
+                matches!(res, Err(ParseFailed::DigestMismatch(_))),
+                "{label}: expected ParseFailed::DigestMismatch, got {:?}",
+                res.err()
+            );
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(2);
+            tx.send(Msg::Done(Box::new(res))).await.unwrap();
+            let mut parser = Parser { rx };
+            let err = parse_step(&mut parser).await.err().unwrap();
+            assert!(
+                err.downcast_ref::<Unreadable>().is_none(),
+                "{label}: digest mismatch must NOT be treated as Unreadable"
+            );
+        }
     }
 }

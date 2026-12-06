@@ -66,15 +66,13 @@ pub fn schedule_in(tx: &rusqlite::Transaction<'_>, feed: &str) -> Result<()> {
 /// Gives the registry the closed view of every store whose row a deletion closed. Called on
 /// the writer, so the view changes in order with every publication.
 pub fn close_views(c: &rusqlite::Connection, reg: &crate::store::feed::Registry) -> Result<()> {
-    for row in control::stores(c)? {
-        if row.closed_run.is_none() {
-            continue;
-        }
-        if row.damaged.is_none()
-            && let Some(why) = reg.damage(row.dir)
-        {
-            control::set_closed_damaged(c, row.dir, &why)?;
-        }
+    let closed: Vec<_> = control::stores(c)?
+        .into_iter()
+        .filter(|row| row.closed_run.is_some())
+        .collect();
+    // Install every closed view first so head readers and sibling deleted stores never remain open
+    // if persisting a closed damage mark hits a transient SQLite failure.
+    for row in &closed {
         match reg.view(row.dir) {
             Some(cur) if cur.closed_run.is_none() => {
                 reg.install(row.view(cur.segs.clone()));
@@ -86,6 +84,24 @@ pub fn close_views(c: &rusqlite::Connection, reg: &crate::store::feed::Registry)
                 reg.install(row.view(Vec::new()));
             }
         }
+    }
+    let mut needs_retry = false;
+    for row in &closed {
+        if row.damaged.is_none()
+            && let Some(why) = reg.damage(row.dir)
+            && let Err(e) = control::set_closed_damaged(c, row.dir, &why)
+        {
+            tracing::warn!(
+                feed = %row.feed_id,
+                dir = row.dir,
+                error = %format!("{e:#}"),
+                "cannot persist a damaged closed feed store while closing views; the watcher retries"
+            );
+            needs_retry = true;
+        }
+    }
+    if needs_retry {
+        reg.notify_damage();
     }
     Ok(())
 }
@@ -228,5 +244,106 @@ impl HeavyJob for PurgeJob {
             tracing::info!(feed = %self.feed, run = self.run, "retired a deleted feed's data");
             Ok(Step::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::db::{Db, DbOptions};
+    use crate::store::control::{close_store, ensure_store};
+    use crate::store::feed::Registry;
+    use crate::store::segment::tests::mem;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn close_views_closes_all_stores_and_notifies_watcher_when_damage_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = Db::open(opts).unwrap();
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let n = notifications.clone();
+        reg.on_damage(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let (damaged_a, healthy_b, unviewed_c, live_d) = {
+            let reg = reg.clone();
+            db.write(move |c| {
+                let row_a = ensure_store(c, "del-damaged")?;
+                reg.install(row_a.view(Vec::new()));
+                assert!(reg.mark_damaged(row_a.dir, "corrupt block"));
+
+                let row_b = ensure_store(c, "del-healthy")?;
+                reg.install(row_b.view(Vec::new()));
+
+                let row_c = ensure_store(c, "del-unviewed")?;
+                let row_d = ensure_store(c, "still-live")?;
+                reg.install(row_d.view(Vec::new()));
+
+                close_store(c, "del-damaged", 10)?;
+                close_store(c, "del-healthy", 11)?;
+                close_store(c, "del-unviewed", 12)?;
+
+                c.execute_batch(
+                    "CREATE TRIGGER fail_closed_damage
+                     BEFORE UPDATE OF damaged ON feed_store
+                     BEGIN
+                         SELECT RAISE(ABORT, 'transient db write failure');
+                     END;",
+                )?;
+                Ok::<_, anyhow::Error>((row_a.dir, row_b.dir, row_c.dir, row_d.dir))
+            })
+            .await
+            .unwrap()
+        };
+
+        let fires_before = notifications.load(Ordering::SeqCst);
+        {
+            let reg = reg.clone();
+            db.write(move |c| close_views(c, &reg)).await.unwrap();
+        }
+
+        // Every deleted store must receive its closed view despite the transient DB write failure.
+        assert_eq!(reg.view(damaged_a).unwrap().closed_run, Some(10));
+        assert_eq!(reg.view(healthy_b).unwrap().closed_run, Some(11));
+        assert_eq!(reg.view(unviewed_c).unwrap().closed_run, Some(12));
+        assert_eq!(reg.view(live_d).unwrap().closed_run, None);
+        assert!(
+            notifications.load(Ordering::SeqCst) > fires_before,
+            "watcher must be notified so failed closed-store persistence is retried"
+        );
+        let db_damaged = db
+            .read(move |c| control::store(c, damaged_a))
+            .await
+            .unwrap()
+            .unwrap()
+            .damaged;
+        assert_eq!(db_damaged, None);
+
+        // Once the transient failure clears, a subsequent call persists the mark cleanly.
+        {
+            let reg = reg.clone();
+            db.write(move |c| {
+                c.execute_batch("DROP TRIGGER fail_closed_damage;")?;
+                close_views(c, &reg)
+            })
+            .await
+            .unwrap();
+        }
+        let persisted = db
+            .read(move |c| control::store(c, damaged_a))
+            .await
+            .unwrap()
+            .unwrap()
+            .damaged;
+        assert_eq!(persisted.as_deref(), Some("corrupt block"));
     }
 }

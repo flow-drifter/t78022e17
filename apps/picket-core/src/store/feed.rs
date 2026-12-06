@@ -189,12 +189,19 @@ impl Registry {
         })
     }
 
-    /// Sets what is called, once per store, when a store is marked damaged: whoever rebuilds
-    /// it. Only the first call counts. `f` runs on the thread that found the damage and must
-    /// not block.
+    /// Sets what is called when a store is newly marked damaged, or when a damaged store
+    /// transitions to closed: whoever rebuilds or persists its damage mark. Only the first call
+    /// counts. `f` runs on the thread that found the damage and must not block.
     pub fn on_damage(&self, f: impl Fn() + Send + Sync + 'static) {
         #[expect(clippy::let_underscore_must_use, reason = "OnceLock: first setter wins")]
         let _ = self.damage_hook.set(Box::new(f));
+    }
+
+    /// Wakes the watcher registered with [`Self::on_damage`], if any.
+    pub fn notify_damage(&self) {
+        if let Some(f) = self.damage_hook.get() {
+            f();
+        }
     }
 
     pub fn fs(&self) -> &FsRef {
@@ -254,8 +261,17 @@ impl Registry {
     /// unlinked once their last reader is gone.
     pub fn install(&self, view: FeedView) -> Arc<FeedView> {
         let view = Arc::new(view);
-        let mut inner = lock(&self.inner);
-        Self::install_locked(&mut inner, view.clone());
+        let notify = {
+            let mut inner = lock(&self.inner);
+            let dir = view.dir;
+            let became_closed =
+                view.closed_run.is_some() && inner.views.get(&dir).is_none_or(|old| old.closed_run.is_none());
+            Self::install_locked(&mut inner, view.clone());
+            became_closed && inner.damaged.contains_key(&dir)
+        };
+        if notify {
+            self.notify_damage();
+        }
         view
     }
 
@@ -423,8 +439,8 @@ impl Registry {
             let mut inner = lock(&self.inner);
             self.mark_damaged_locked(&mut inner, dir, why)
         };
-        if new && let Some(f) = self.damage_hook.get() {
-            f();
+        if new {
+            self.notify_damage();
         }
         new
     }
@@ -454,8 +470,8 @@ impl Registry {
                     .is_some_and(|cur| segs.iter().all(|s| cur.segs.iter().any(|c| Arc::ptr_eq(c, s))));
             current && self.mark_damaged_locked(&mut inner, dir, why)
         };
-        if new && let Some(f) = self.damage_hook.get() {
-            f();
+        if new {
+            self.notify_damage();
         }
         new
     }
@@ -803,5 +819,61 @@ mod tests {
         assert!(segs[4].filter_loaded() && segs[3].filter_loaded() && !segs[0].filter_loaded());
         segs[0].filter().unwrap();
         assert!(segs[0].filter_loaded() && segs[4].filter_loaded() && !segs[3].filter_loaded());
+    }
+
+    #[test]
+    fn installing_closed_view_wakes_damage_hook_for_already_damaged_store() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (fs, _m) = mem();
+        let reg = Registry::new(fs, Path::new("/d"));
+        let fires = Arc::new(AtomicUsize::new(0));
+        let f = fires.clone();
+        reg.on_damage(move || {
+            f.fetch_add(1, Ordering::SeqCst);
+        });
+
+        reg.install(FeedView::empty(1, "live-damaged"));
+        reg.install(FeedView::empty(2, "live-healthy"));
+        assert_eq!(fires.load(Ordering::SeqCst), 0);
+
+        assert!(reg.mark_damaged(1, "block corrupt"));
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+
+        // Updating a live damaged store while still live does not spuriously wake the hook.
+        let mut still_live = FeedView::empty(1, "live-damaged");
+        still_live.head_run = 2;
+        reg.install(still_live);
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+
+        // Closing a healthy store does not wake the hook.
+        let mut closed_healthy = FeedView::empty(2, "live-healthy#10");
+        closed_healthy.origin_id = "live-healthy".into();
+        closed_healthy.closed_run = Some(10);
+        reg.install(closed_healthy);
+        assert_eq!(fires.load(Ordering::SeqCst), 1);
+
+        // Live-to-closed transition of an already-damaged store wakes the watcher immediately.
+        let mut closed_damaged = FeedView::empty(1, "live-damaged#11");
+        closed_damaged.origin_id = "live-damaged".into();
+        closed_damaged.closed_run = Some(11);
+        reg.install(closed_damaged.clone());
+        assert_eq!(fires.load(Ordering::SeqCst), 2);
+
+        // Re-installing an already-closed view does not spuriously re-fire.
+        reg.install(closed_damaged);
+        assert_eq!(fires.load(Ordering::SeqCst), 2);
+
+        // Absent-to-closed transition for a store already marked damaged also wakes the watcher.
+        assert!(reg.mark_damaged(3, "failed open"));
+        assert_eq!(fires.load(Ordering::SeqCst), 3);
+        let mut closed_unviewed = FeedView::empty(3, "unviewed#12");
+        closed_unviewed.origin_id = "unviewed".into();
+        closed_unviewed.closed_run = Some(12);
+        reg.install(closed_unviewed);
+        assert_eq!(fires.load(Ordering::SeqCst), 4);
+
+        reg.notify_damage();
+        assert_eq!(fires.load(Ordering::SeqCst), 5);
     }
 }
