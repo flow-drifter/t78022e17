@@ -637,20 +637,21 @@ pub async fn by_key(db: &Db, key: &str) -> CoreResult<Option<(String, String)>> 
 /// moment it may still vouch for a key the commit replaced. The edge API's last check before it
 /// hands out what a key change must stop (a signed certificate; api.md §1 Key change).
 pub async fn holds_key(db: &Db, edge: &str, key: &str) -> CoreResult<bool> {
+    let (edge, key) = (edge.to_string(), key.to_string());
+    db.read(move |c| holds_key_on(c, &edge, &key)).await
+}
+
+/// [`holds_key`] on a connection the caller has: on core.db's writer, the answer is ordered with
+/// every configuration commit (the edge API's CSR admission, `edge_api::api::CsrLimiter`).
+pub fn holds_key_on(c: &rusqlite::Connection, edge: &str, key: &str) -> CoreResult<bool> {
     let key = normalize_key(key)?;
-    let edge = edge.to_string();
-    db.read(move |c| {
-        Ok::<_, CoreError>(
-            c.query_row(
-                "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
-                [edge, key],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some(),
-        )
-    })
-    .await
+    Ok(c.query_row(
+        "SELECT 1 FROM edges WHERE id = ?1 AND key_sha256 = ?2",
+        [edge, key.as_str()],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
 }
 
 /// The edge whose name an unknown key's certificate claims (`edge_key_mismatch`, core.md §4).

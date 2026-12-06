@@ -2676,69 +2676,105 @@ async fn a_certificate_is_released_only_on_the_registration_core_db_has_committe
     assert_eq!(v["error"]["message"], "this key is no longer registered");
 }
 
+/// One CSR as core's edge API takes it ([`picket_core::edge_api::api::csr`]): from the edge's
+/// window when it counts `key`, else settled by whether `key` is the edge's now (`current`, what
+/// core.db answers on its writer).
+fn take_csr(
+    l: &picket_core::edge_api::api::CsrLimiter,
+    edge: &str,
+    key: &str,
+    current: bool,
+) -> picket_core::edge_api::api::CsrAdmission {
+    match l.admit(edge, key) {
+        picket_core::edge_api::api::CsrAdmission::Unbound => l.bind(edge, key, current),
+        a => a,
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn csr_allowances_stay_bounded_through_key_changes_and_edge_churn() {
-    // README §2 Bounded (#132): each registration (edge and key) counts in a window of its own;
-    // a key change adds one that ends like any other; ended windows are dropped once a window,
-    // never on each admission, over quota or not; and past MAX_CSR_WINDOWS a registration
-    // without a window waits, no window being given up early.
-    use picket_core::edge_api::api::{CSR_PER_WINDOW, CSR_WINDOW, CsrLimiter, MAX_CSR_WINDOWS};
-    let l = CsrLimiter::default();
+async fn csr_allowances_hold_for_a_whole_fleet_through_key_changes_and_staggered_windows() {
+    // README §2 Bounded (#132): every edge core can register (MAX_ENTITIES, above the 4096 the
+    // limiter once held) has its current registration's whole allowance, never refused for room;
+    // a key change replaces the edge's window rather than adding one, and the replaced key's late
+    // requests are refused without counting; windows that start at different times end on their
+    // own; and ended windows are dropped once a window, not on each admission.
+    use picket_core::edge_api::api::CsrAdmission::{Admitted, NotRegistered, Spent};
+    use picket_core::edge_api::api::{CSR_PER_WINDOW, CSR_WINDOW, CsrLimiter};
+    let fleet = picket_core::config::validate::MAX_ENTITIES;
+    assert!(fleet > 4096);
+    let half = fleet / 2;
     let per = CSR_PER_WINDOW;
-    let key = |i: usize| format!("SHA256:{i:064x}");
-    for i in 0..1000 {
+    let l = CsrLimiter::default();
+    let ids: Vec<String> = (0..fleet).map(|e| format!("edge-{e}")).collect();
+    let key = |generation: usize| -> Vec<String> {
+        (0..fleet)
+            .map(|e| format!("SHA256:{generation:032x}{e:032x}"))
+            .collect()
+    };
+    let (first, second) = (key(0), key(1));
+    let spend_all = |edge: &str, k: &str| {
         for _ in 0..per {
-            assert!(l.admit("edge-a", &key(i)));
+            assert_eq!(take_csr(&l, edge, k, true), Admitted);
         }
-        assert!(!l.admit("edge-a", &key(i)), "key {i}'s allowance is spent");
-        assert_eq!(l.remaining("edge-a", &key(i)), 0);
-        assert_eq!(l.remaining("edge-a", &key(i + 1)), per, "its replacement's is whole");
+        assert_eq!(take_csr(&l, edge, k, true), Spent);
+    };
+    // Staggered: half the fleet spends its allowance now, the other half half a window later.
+    for (edge, k) in ids.iter().zip(&first).take(half) {
+        spend_all(edge, k);
     }
-    assert_eq!(l.held(), (1000, 1), "one pass for a thousand keys' windows");
-    // Up to the bound, other edges each over quota after.
-    for i in 1000..MAX_CSR_WINDOWS {
-        assert!(l.admit(&format!("edge-{i}"), &key(i)));
-    }
-    let admitted = (0..3 * per)
-        .filter(|_| l.admit("edge-1000", &key(1000)))
-        .count();
-    assert_eq!(admitted, per as usize - 1);
-    assert_eq!(l.held(), (MAX_CSR_WINDOWS, 1), "no pass within the window");
-    // Full: a registration without a window waits; none is given up for it.
-    assert!(!l.admit("edge-new", &key(0)));
-    assert_eq!(l.remaining("edge-a", &key(999)), 0);
     tokio::time::advance(CSR_WINDOW / 2).await;
-    assert!(!l.admit("edge-new", &key(0)));
-    assert_eq!(l.held(), (MAX_CSR_WINDOWS, 1));
-    // A window later, one admission drops every ended window, once.
-    tokio::time::advance(CSR_WINDOW / 2).await;
-    assert!(l.admit("edge-new", &key(0)));
-    assert_eq!(l.held(), (1, 2));
-    assert_eq!(l.remaining("edge-a", &key(999)), per);
-    for i in 1..100 {
-        assert!(l.admit(&format!("edge-{i}"), &key(i)));
+    for (edge, k) in ids.iter().zip(&first).skip(half) {
+        spend_all(edge, k);
     }
-    assert_eq!(l.held(), (100, 2));
+    assert_eq!(l.held(), (fleet, 1), "a window per edge, one pass");
+    assert_eq!(take_csr(&l, &ids[0], &first[0], true), Spent);
+
+    // A window after the first half began, its windows have ended and the second half's not: one
+    // pass drops the first half's.
+    tokio::time::advance(CSR_WINDOW / 2).await;
+    assert_eq!(take_csr(&l, &ids[half], &first[half], true), Spent);
+    assert_eq!(l.held(), (fleet - half, 2));
+
+    // The second half's keys change now. Each new key has its whole allowance, exactly, whatever
+    // its predecessor spent; the replaced key's late requests are refused and change nothing; no
+    // window is added.
+    for e in half..fleet {
+        assert_eq!(take_csr(&l, &ids[e], &second[e], true), Admitted);
+        assert_eq!(take_csr(&l, &ids[e], &first[e], false), NotRegistered);
+        for _ in 1..per {
+            assert_eq!(take_csr(&l, &ids[e], &second[e], true), Admitted);
+        }
+        assert_eq!(take_csr(&l, &ids[e], &first[e], false), NotRegistered);
+        assert_eq!(take_csr(&l, &ids[e], &second[e], true), Spent);
+        assert_eq!(l.remaining(&ids[e], &second[e]), 0);
+    }
+    assert_eq!(l.held(), (fleet - half, 2));
+    // The first half, its windows ended, has whole allowances again: every edge holds one window.
+    for (edge, k) in ids.iter().zip(&first).take(half) {
+        spend_all(edge, k);
+    }
+    assert_eq!(l.held(), (fleet, 2), "no pass within the window");
 }
 
 #[tokio::test]
 async fn a_replaced_keys_late_admission_leaves_the_replacements_allowance_exactly_intact() {
-    // #132: an admission of the replaced key that comes after the replacement has spent part of
-    // its allowance changes nothing of it; and with admissions of both keys racing, the
-    // replacement's successes are exactly what was left of its allowance.
+    // #132: once core.db has the new key, the old key's admission (one that passed its checks
+    // before the change) is refused and changes nothing of the new key's partly spent allowance;
+    // with admissions of both keys racing, the new key's successes are exactly what was left.
+    use picket_core::edge_api::api::CsrAdmission::{Admitted, NotRegistered, Spent};
     use picket_core::edge_api::api::{CSR_PER_WINDOW, CsrLimiter};
     let per = CSR_PER_WINDOW;
     let l = std::sync::Arc::new(CsrLimiter::default());
     let (old, new) = (format!("SHA256:{:064x}", 1), format!("SHA256:{:064x}", 2));
     for _ in 0..7 {
-        assert!(l.admit("edge-a", &old));
+        assert_eq!(take_csr(&l, "edge-a", &old, true), Admitted);
     }
+    // The key changes; core.db answers for the new key from then on.
     for _ in 0..10 {
-        assert!(l.admit("edge-a", &new));
+        assert_eq!(take_csr(&l, "edge-a", &new, true), Admitted);
     }
-    assert!(l.admit("edge-a", &old), "the late admission counts against its own key");
+    assert_eq!(take_csr(&l, "edge-a", &old, false), NotRegistered);
     assert_eq!(l.remaining("edge-a", &new), per - 10);
-    assert_eq!(l.remaining("edge-a", &old), per - 8);
 
     let threads = 8;
     let start = std::sync::Arc::new(std::sync::Barrier::new(threads));
@@ -2750,9 +2786,9 @@ async fn a_replaced_keys_late_admission_leaves_the_replacements_allowance_exactl
                 let (mut new_won, mut old_won) = (0u32, 0u32);
                 for i in 0..50 {
                     if (t + i) % 2 == 0 {
-                        new_won += u32::from(l.admit("edge-a", &new));
+                        new_won += u32::from(take_csr(&l, "edge-a", &new, true) == Admitted);
                     } else {
-                        old_won += u32::from(l.admit("edge-a", &old));
+                        old_won += u32::from(take_csr(&l, "edge-a", &old, false) == Admitted);
                     }
                 }
                 (new_won, old_won)
@@ -2763,10 +2799,10 @@ async fn a_replaced_keys_late_admission_leaves_the_replacements_allowance_exactl
         .into_iter()
         .map(|h| h.join().unwrap())
         .fold((0, 0), |(n, o), (a, b)| (n + a, o + b));
-    assert_eq!(new_won, per - 10, "the replacement never gets more than its allowance");
-    assert_eq!(old_won, per - 8);
+    assert_eq!(new_won, per - 10, "the new key never gets more than its allowance");
+    assert_eq!(old_won, 0);
     assert_eq!(l.remaining("edge-a", &new), 0);
-    assert!(!l.admit("edge-a", &new));
+    assert_eq!(take_csr(&l, "edge-a", &new, true), Spent);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2775,10 +2811,11 @@ async fn a_replaced_keys_csr_admitted_late_spends_none_of_the_replacements_allow
     // its key is registered, then is held before its admission. Meanwhile the key change commits
     // in core.db, with the registry following a moment later (held open here: the key changed in
     // core.db without the configuration store's commit hook); the new key, read from core.db,
-    // connects (noting itself in the registry) and takes 3 CSRs. Admitted late, the old key's CSR
-    // counts against its own allowance, is refused at release, and leaves the new key's exactly as
-    // it was. Once the registry is refreshed as a commit does it, the new key gets exactly its
-    // allowance in all.
+    // connects (noting itself in the registry) and takes 3 CSRs, its window bound on core.db's
+    // writer. Reaching its admission late, the old key's CSR finds the edge's window bound to the
+    // new key, and core.db, asked on the writer, no longer has the old key: refused, counting
+    // nowhere, the new key's allowance exactly as it was. Once the registry is refreshed as a
+    // commit does it, the new key gets exactly its allowance in all.
     use picket_core::edge_api::api::{CSR_PER_WINDOW, CsrPoint};
     let per = CSR_PER_WINDOW;
     let c = common::start_core(plain()).await;
@@ -2821,7 +2858,7 @@ async fn a_replaced_keys_csr_admitted_late_spends_none_of_the_replacements_allow
     let v: Value = late.json().await.unwrap();
     assert_eq!(v["error"]["message"], "this key is no longer registered");
     assert_eq!(csr.remaining(&a.id, &new.fingerprint), per - 3, "exactly as it was");
-    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per - 1, "its own");
+    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per, "never admitted");
 
     // The registry refreshed on the writer, as a commit's hook does it.
     let h = hub.clone();
@@ -2840,7 +2877,7 @@ async fn a_replaced_keys_csr_admitted_late_spends_none_of_the_replacements_allow
     if let Ok(r) = post(&a).await {
         assert_eq!(r.status(), 403);
     }
-    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per - 1);
+    assert_eq!(csr.remaining(&a.id, &a.fingerprint), per);
     let mut signed = 3;
     loop {
         match post(&new).await.unwrap().status().as_u16() {

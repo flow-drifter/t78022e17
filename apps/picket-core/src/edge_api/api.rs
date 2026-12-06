@@ -178,24 +178,41 @@ fn clock_refusal() -> Response {
     )
 }
 
-/// Most CSR windows held at once: one per registration that asked within about the last window.
-/// Past it a registration without a window gets none, and is refused until ended windows are next
-/// dropped; no window is given up early, as that would restart its allowance.
-pub const MAX_CSR_WINDOWS: usize = 4096;
-
-/// CSR admission per registration: an edge and the key it is registered with (fixed windows).
-/// Each registration counts in a window of its own, which only its own requests and its own end
-/// change. A replaced key's request that passed its checks late (the registry follows a commit a
-/// moment after it) counts against the replaced key and never touches the replacement's window,
-/// so the replacement's allowance is its own and is never restarted early; the replaced key's
-/// window ends like any other. Ended windows are dropped at most once a window, so no admission
-/// pays for a pass over the others, and at most [`MAX_CSR_WINDOWS`] are held. The lock is taken
-/// alone and never held across an await.
+/// CSR admission: each edge's current registration (the edge and the key core.db has for it)
+/// counts in a window of its own (fixed windows), one window per edge.
+///
+/// A request whose key is the one its edge's window counts takes from it ([`CsrLimiter::admit`]).
+/// Any other key's (a key change, the edge's first CSR in a window, or a replaced key's request
+/// that passed its checks just before the change) is [`CsrAdmission::Unbound`]: core.db is asked,
+/// on its writer, whether that key is the edge's now, and only then does the window follow it
+/// ([`CsrLimiter::bind`]). On the writer that answer is ordered with every key change (a change
+/// commits and refreshes the registry there, in one task), so the window only ever moves to the
+/// key core.db has, never back: a replaced key's late request is refused without counting
+/// anywhere, and the current registration's allowance is never restarted before its window ends.
+///
+/// Bounded: one window per edge, so key changes add none; the windows held are those of edges
+/// that asked within about the last window, at most the registered edges and the ones deleted
+/// since, and none is refused for lack of room. Ended windows are dropped at most once a window,
+/// so no admission pays for a pass over the others. The lock is taken alone and never held across
+/// an await; [`CsrLimiter::bind`] takes it on the writer, which nothing waits for with it held.
 #[derive(Default)]
 pub struct CsrLimiter {
     windows: Mutex<CsrWindows>,
     body_read: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pauses: Mutex<HashMap<CsrPoint, Arc<crate::logs::analysis::Pause>>>,
+}
+
+/// What [`CsrLimiter`] says of one CSR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsrAdmission {
+    /// One CSR taken from the registration's allowance.
+    Admitted,
+    /// The registration's allowance is spent for this window.
+    Spent,
+    /// The edge's window counts another key, or none: ask core.db ([`CsrLimiter::bind`]).
+    Unbound,
+    /// core.db doesn't have the edge registered with this key (any more).
+    NotRegistered,
 }
 
 /// Tests: the places a CSR can be held ([`CsrLimiter::pause_at`]).
@@ -208,53 +225,88 @@ pub enum CsrPoint {
     AfterSigning,
 }
 
-/// The registrations' CSR windows ([`CsrLimiter`]).
+/// The edges' CSR windows ([`CsrLimiter`]).
 #[derive(Default)]
 struct CsrWindows {
-    /// By edge and key.
-    by_registration: HashMap<(String, String), CsrWindow>,
+    by_edge: HashMap<String, CsrWindow>,
     /// When ended windows were last dropped.
     dropped_at: Option<tokio::time::Instant>,
     /// Passes made to drop them (tests).
     passes: u64,
 }
 
-/// One registration's CSR window: when it began, and the CSRs taken in it.
+/// One edge's CSR window: the key it counts, when it began, and the CSRs taken in it.
 struct CsrWindow {
+    key: String,
     start: tokio::time::Instant,
     taken: u32,
 }
 
+impl CsrWindow {
+    fn new(key: &str, now: tokio::time::Instant) -> Self {
+        Self {
+            key: key.to_string(),
+            start: now,
+            taken: 1,
+        }
+    }
+
+    /// Takes one CSR; a window that has ended is followed by the next, for the same key.
+    fn take(&mut self, now: tokio::time::Instant) -> CsrAdmission {
+        if now.duration_since(self.start) >= CSR_WINDOW {
+            self.start = now;
+            self.taken = 1;
+            return CsrAdmission::Admitted;
+        }
+        self.taken = self.taken.saturating_add(1);
+        if self.taken <= CSR_PER_WINDOW {
+            CsrAdmission::Admitted
+        } else {
+            CsrAdmission::Spent
+        }
+    }
+}
+
 impl CsrLimiter {
-    /// Takes one CSR from the allowance of `edge` registered with `key`; false once it is spent
-    /// for this window (or no window can be held for it now, [`MAX_CSR_WINDOWS`]).
-    pub fn admit(&self, edge: &str, key: &str) -> bool {
+    /// Takes one CSR for `edge` with `key` when the edge's window counts that key; else
+    /// [`CsrAdmission::Unbound`], for [`CsrLimiter::bind`] to settle.
+    pub fn admit(&self, edge: &str, key: &str) -> CsrAdmission {
         let now = tokio::time::Instant::now();
         let Ok(mut g) = self.windows.lock() else {
-            return false;
+            return CsrAdmission::Spent;
         };
         let w = &mut *g;
         if w.dropped_at.is_none_or(|t| now.duration_since(t) >= CSR_WINDOW) {
-            w.by_registration
-                .retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
+            w.by_edge.retain(|_, e| now.duration_since(e.start) < CSR_WINDOW);
             w.dropped_at = Some(now);
             w.passes += 1;
         }
-        let id = (edge.to_string(), key.to_string());
-        if let Some(e) = w.by_registration.get_mut(&id) {
-            if now.duration_since(e.start) < CSR_WINDOW {
-                e.taken = e.taken.saturating_add(1);
-                return e.taken <= CSR_PER_WINDOW;
+        match w.by_edge.get_mut(edge) {
+            Some(e) if e.key == key => e.take(now),
+            _ => CsrAdmission::Unbound,
+        }
+    }
+
+    /// Settles an [`CsrAdmission::Unbound`] CSR. Called on core.db's writer with `current`: whether
+    /// core.db has `edge` registered with `key` now, read in the same writer task, so the answer
+    /// is ordered with every key change. A key core.db has takes the edge's window (a replaced
+    /// key's window ends there) and one CSR from it; any other is refused, counting nowhere.
+    pub fn bind(&self, edge: &str, key: &str, current: bool) -> CsrAdmission {
+        if !current {
+            return CsrAdmission::NotRegistered;
+        }
+        let now = tokio::time::Instant::now();
+        let Ok(mut g) = self.windows.lock() else {
+            return CsrAdmission::Spent;
+        };
+        match g.by_edge.get_mut(edge) {
+            // Bound meanwhile, by another of its CSRs.
+            Some(e) if e.key == key => e.take(now),
+            _ => {
+                g.by_edge.insert(edge.to_string(), CsrWindow::new(key, now));
+                CsrAdmission::Admitted
             }
-            // Its own window ended: the next one.
-            *e = CsrWindow { start: now, taken: 1 };
-            return true;
         }
-        if w.by_registration.len() >= MAX_CSR_WINDOWS {
-            return false;
-        }
-        w.by_registration.insert(id, CsrWindow { start: now, taken: 1 });
-        true
     }
 
     /// The CSRs `edge` registered with `key` may still have signed in the current window.
@@ -263,8 +315,10 @@ impl CsrLimiter {
         let Ok(g) = self.windows.lock() else {
             return 0;
         };
-        match g.by_registration.get(&(edge.to_string(), key.to_string())) {
-            Some(e) if now.duration_since(e.start) < CSR_WINDOW => CSR_PER_WINDOW.saturating_sub(e.taken),
+        match g.by_edge.get(edge) {
+            Some(e) if e.key == key && now.duration_since(e.start) < CSR_WINDOW => {
+                CSR_PER_WINDOW.saturating_sub(e.taken)
+            }
             _ => CSR_PER_WINDOW,
         }
     }
@@ -274,7 +328,7 @@ impl CsrLimiter {
     pub fn held(&self) -> (usize, u64) {
         self.windows
             .lock()
-            .map(|g| (g.by_registration.len(), g.passes))
+            .map(|g| (g.by_edge.len(), g.passes))
             .unwrap_or_default()
     }
 
@@ -361,8 +415,8 @@ pub fn listener_sans(l: &crate::config::model::ListenerDef) -> Option<(Vec<Strin
 /// the request was pending gets no certificate (`403`; api.md §1 Key change): the registry is
 /// asked again once the body is in, so such a request isn't signed, and the certificate is
 /// released only when core.db, as committed then, still registers the key for the edge
-/// ([`crate::edges::holds_key`]). Each registration (edge and key) has its own CSR allowance
-/// ([`CsrLimiter`]).
+/// ([`crate::edges::holds_key`]). Each edge's current registration has its own CSR allowance,
+/// which a replaced key's requests never touch ([`CsrLimiter`]).
 pub async fn csr(
     State(state): State<SharedState>,
     Extension(peer): Extension<EdgePeer>,
@@ -411,12 +465,39 @@ pub async fn csr(
         return clock_refusal();
     }
     state.edges.csr.paused_at(CsrPoint::BeforeAdmission).await;
-    if !state.edges.csr.admit(&peer.edge_id, &peer.fingerprint) {
-        return error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many CSRs; retry later",
-        );
+    let admission = match state.edges.csr.admit(&peer.edge_id, &peer.fingerprint) {
+        // The edge's window counts another key, or none: whether this key is the edge's now is
+        // read on core.db's writer, ordered with every key change, and the window follows only a
+        // key core.db has (`CsrLimiter`). Signing stays off the writer.
+        CsrAdmission::Unbound => {
+            let (st, edge, key) = (state.clone(), peer.edge_id.clone(), peer.fingerprint.clone());
+            let settled = state
+                .db
+                .write(move |c| {
+                    let current = crate::edges::holds_key_on(c, &edge, &key)?;
+                    Ok::<_, crate::error::CoreError>(st.edges.csr.bind(&edge, &key, current))
+                })
+                .await;
+            match settled {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(edge = %peer.edge_id, error = %e, "CSR refused: its registration can't be read");
+                    return error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "retry later");
+                }
+            }
+        }
+        a => a,
+    };
+    match admission {
+        CsrAdmission::Admitted => {}
+        CsrAdmission::NotRegistered => return key_gone(),
+        CsrAdmission::Spent | CsrAdmission::Unbound => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many CSRs; retry later",
+            );
+        }
     }
     let model = match state.config.model_of(crate::config::EntityKind::Listener).await {
         Ok(m) => m,
