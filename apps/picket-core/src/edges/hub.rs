@@ -345,7 +345,13 @@ impl Hub {
     /// A commit's refresh failed: until a refresh succeeds the registry may hold a key the commit
     /// replaced or deleted, so admissions ask the database ([`Hub::registry_stale`]), and a
     /// database read from before the commit can't be noted.
+    /// Set under the sessions lock, as [`Hub::register`] checks it: a session registers either
+    /// before the mark, as a hello just before the commit would, or sees it.
     pub fn mark_registry_stale(&self) {
+        let _sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut g = self
             .registry_gen
             .lock()
@@ -754,8 +760,9 @@ mod tests {
             hub.registered("SHA256:e2").is_none(),
             "read before the failed refresh"
         );
-        // Its pins vouch for nothing: only a key the database confirmed in this hello registers,
-        // and one refused takes no token.
+        // Its pins vouch for nothing: a hello that found its key pinned before the mark (and so
+        // asked no database) is refused when it registers after it, before it takes a token;
+        // only a key the database confirmed in this hello registers.
         assert_eq!(
             hub.register("e1", "SHA256:old", false, addr(), "b1").err(),
             Some(Refused::NotRegistered)
