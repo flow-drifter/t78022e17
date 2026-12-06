@@ -2363,9 +2363,9 @@ async fn shutdown_discards_queued_ingest_and_damage_rebuild_without_stranding_wa
     );
 
     // Close the heavy lane while barrier 1 still runs, discarding save 1's queued `IngestJob`.
-    c1.state.shutdown.cancel();
     c1.state.scheduler.heavy.close();
     release_b1.send(()).unwrap();
+    c1.state.shutdown.cancel();
     tokio::time::timeout(
         Duration::from_secs(30),
         common::wait::Signals::of(&c1.state).until(
@@ -2432,9 +2432,9 @@ async fn shutdown_discards_queued_ingest_and_damage_rebuild_without_stranding_wa
     .await
     .expect("damage rebuild BuildJob queued behind barrier before its first step");
 
-    c2.state.shutdown.cancel();
     c2.state.scheduler.heavy.close();
     release_b2.send(()).unwrap();
+    c2.state.shutdown.cancel();
     tokio::time::timeout(
         Duration::from_secs(30),
         common::wait::Signals::of(&c2.state)
