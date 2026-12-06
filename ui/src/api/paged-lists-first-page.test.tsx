@@ -566,6 +566,32 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("keeps the loaded pages when a boundary response repeats a fetched cursor", async () => {
+    const { qc, wrapper } = makePagedClient();
+    const pager = makeScoredPager(scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6], ["5", 5]), 5, 3);
+    const opts = pager.opts(["repeated-boundary"]);
+    let repeat = false;
+    const mounted = await mountTwoPages<ScoredPage, number>(wrapper, {
+      ...opts,
+      fetchPage: async (cursor) => {
+        const page = await opts.fetchPage(cursor);
+        return repeat && cursor ? { ...page, next_cursor: cursor } : page;
+      },
+    });
+    const before = mounted.result.current.data;
+    repeat = true;
+    pager.setMinScore(6);
+    pager.setStore(scored(["10", 10], ["9", 9], ["8", 8], ["7b", 7], ["7a", 7], ["7", 7], ["6", 6], ["5", 5]));
+    await act(() => mounted.result.current.refetch());
+    await waitFor(() => expect(mounted.result.current.error?.message).toMatch(/repeated.*cursor/i));
+    expect(mounted.result.current.data).toBe(before);
+    repeat = false;
+    await act(() => mounted.result.current.refetch());
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(["10", "9", "8", "7b", "7a", "7", "6"]));
+    mounted.unmount();
+    qc.clear();
+  });
+
   it("preserves still-valid rows through a >8-page displaced burst and finishes progressively without Load older (usePagedList)", async () => {
     const { qc, wrapper } = makePagedClient();
     const initial = scored(["10", 100], ["9", 90], ["8", 80], ["7", 70], ["6", 60], ["5", 50]);

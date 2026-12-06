@@ -659,17 +659,17 @@ async function revalidateBoundary<P extends ListPage>(
   const pages = [...plan.prefixPages];
   const pageParams = [...plan.prefixParams];
   const lastValid = findLastValid(plan.tailPages, retain);
-  const seenCursors = new Set<string>([plan.cursor]);
+  const seenCursors = new Set(plan.prefixParams);
   let cursor = plan.cursor;
   for (let step = 0; step < MAX_BOUNDARY_PAGES; step++) {
+    seenCursors.add(cursor);
     const rawBoundary = await fetchCursor(cursor);
     if (superseded()) return null;
+    if (rawBoundary.next_cursor != null && seenCursors.has(rawBoundary.next_cursor)) {
+      throw new Error("The server repeated a pagination cursor. Retry to refresh the list.");
+    }
     const outcome = applyBoundaryStep({ pages, pageParams, cursor, rawBoundary, plan, lastValid, retain, rowKey });
     if ("done" in outcome) return outcome.done;
-    if (seenCursors.has(outcome.nextCursor)) {
-      return { data: { pages, pageParams }, meta: { ...plan.prefixMeta, revisit: undefined, pending: undefined } };
-    }
-    seenCursors.add(outcome.nextCursor);
     cursor = outcome.nextCursor;
   }
   return appendCappedTail({ pages, pageParams, resumeCursor: cursor, plan, retain, rowKey });
@@ -1022,7 +1022,8 @@ export function usePagedList<P extends ListPage, S = undefined>({
     queryKey,
     queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     initialPageParam: undefined as string | undefined,
-    getNextPageParam: (p) => p.next_cursor ?? undefined,
+    getNextPageParam: (p, _pages, _param, params) =>
+      p.next_cursor != null && !params.includes(p.next_cursor) ? p.next_cursor : undefined,
     ...pagedRefresh(interval, bounded),
   });
   const latest = React.useRef<PagedCallbacks<P, S>>({ fetchPage, rowKey, snapshot, keep });
