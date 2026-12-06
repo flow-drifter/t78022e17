@@ -256,6 +256,11 @@ function ensureClientCacheSync(qc: QueryClient): void {
   syncedClients.add(qc);
   qc.getQueryCache().subscribe((event) => {
     if (event.type === "updated") {
+      // Cancellation restores the last manual write, including its pre-replacement freshness.
+      if (event.action.type === "setState" && event.action.state.fetchStatus === "idle") {
+        const state = queryStates.get(event.query);
+        if (state && state.replacementGen > state.replacementClearedGen) event.query.invalidate();
+      }
       const action = event.action as { type: string; manual?: boolean };
       handleCacheUpdate(qc, event.query, action);
     }

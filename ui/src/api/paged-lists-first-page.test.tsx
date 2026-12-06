@@ -1292,6 +1292,35 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it.each(["same", "changed"])("refetches a cancelled replacement on remount after a %s cache write", async (write) => {
+    const { qc, wrapper } = makePagedClient();
+    const key = ["replacement-remount", write];
+    const pager = makeScoredPager(scored(["10", 10], ["9", 9], ["8", 8], ["7", 7]), 0, 2);
+    const opts = pager.opts(key);
+    const first = await mountTwoPages(wrapper, opts);
+    pager.setStore(scored(["5", 5], ["4", 4], ["3", 3]));
+    pager.hold("HEAD");
+    act(() => resync(qc, true));
+    await waitFor(() => expect(pager.signal()).toBeDefined());
+    act(() => {
+      qc.setQueryData<InfiniteData<ScoredPage>>(key, (old) => {
+        if (!old || write === "same") return old;
+        return { ...old, pages: [...old.pages.slice(0, 1), { items: scored(["6", 6]), next_cursor: null }] };
+      });
+    });
+    first.unmount();
+    expect(pager.signal()?.aborted).toBe(true);
+    const next = renderHook(() => usePagedList(opts), { wrapper });
+    try {
+      await waitFor(() => expect(scoredIds(next.result.current.data!)).toEqual(["5", "4"]));
+      expect(next.result.current.hasNextPage).toBe(true);
+    } finally {
+      await act(async () => pager.release());
+      next.unmount();
+      qc.clear();
+    }
+  });
+
   it("preserves active refetch bookkeeping when setQueryData runs mid-head-read on ordinary and replacement refetches (usePagedList)", async () => {
     const { qc, wrapper } = makePagedClient();
     const base = scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]);
