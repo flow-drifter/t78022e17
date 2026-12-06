@@ -59,9 +59,28 @@ cp "$scripts/edge_heap_measure.rs" "$checkout/apps/picket-edge/tests/plan153_edg
     > "$scratch/prod_build.jsonl"
 )
 
+# Cargo includes the target triple in output paths when one is configured.
+built_executable() {
+  python3 - "$1" "$2" "$3" <<'PYTHON'
+import json, sys
+
+records, name, kind = sys.argv[1:]
+paths = set()
+with open(records) as stream:
+    for line in stream:
+        msg = json.loads(line)
+        target = msg.get("target", {})
+        if (msg.get("reason") == "compiler-artifact" and target.get("name") == name
+                and kind in target.get("kind", []) and msg.get("executable")):
+            paths.add(msg["executable"])
+if len(paths) != 1:
+    raise SystemExit(f"ERROR: expected one executable for {kind} {name}")
+print(paths.pop())
+PYTHON
+}
+
 python3 -c '
 import json, sys
-found_bin = False
 picket_features = {}
 for line in open(sys.argv[1]):
     m = json.loads(line)
@@ -73,17 +92,15 @@ for line in open(sys.argv[1]):
     if "testkit" in feats:
         raise SystemExit(f"ERROR: testkit feature leaked into prod build: {pkg} {feats}")
     if t.get("name") == "picket-edge" and "bin" in t.get("kind", []) and m.get("executable"):
-        found_bin = True
         picket_features["picket-edge-bin"] = feats
     elif t.get("name", "").startswith("picket"):
         picket_features[t["name"]] = feats
-if not found_bin:
-    raise SystemExit("ERROR: picket-edge binary artifact not found in prod_build.jsonl")
 print("Verified prod features (zero testkit):", json.dumps(picket_features, sort_keys=True))
 ' "$scratch/prod_build.jsonl" | tee "$scratch/prod_features.txt"
 
 EDGE_BIN="$scratch/picket-edge-prod"
-cp "$work_dir/target-prod/release/picket-edge" "$EDGE_BIN"
+edge_artifact=$(built_executable "$scratch/prod_build.jsonl" picket-edge bin)
+cp -- "$edge_artifact" "$EDGE_BIN"
 chmod 755 "$EDGE_BIN"
 
 # A second check on the binary itself, behind the feature check above. It reads the symbol table
@@ -108,29 +125,15 @@ echo "Verified clean production picket-edge sha256=$EDGE_PROD_SHA256"
   cd "$checkout"
   # 2b. Build standalone bundle bench and test harnesses in a SEPARATE target dir.
   CARGO_TARGET_DIR="$work_dir/target-tests" \
-    cargo build --release --locked -p picket-bundle --features delta-bench --example plan153_bundle_measure
+    cargo build --release --locked --message-format=json -p picket-bundle --features delta-bench --example plan153_bundle_measure > "$scratch/bundle_build.jsonl"
   CARGO_TARGET_DIR="$work_dir/target-tests" \
     cargo test --release --locked --no-run --message-format=json -p picket-edge \
       --test plan153_edge_live --test plan153_edge_heap > "$scratch/test_bins.jsonl"
 )
 
-BUNDLE_BIN="$work_dir/target-tests/release/examples/plan153_bundle_measure"
-LIVE_BIN=$(python3 -c '
-import json, sys
-for line in open(sys.argv[1]):
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "plan153_edge_live" and m.get("executable"):
-        print(m["executable"])
-        break
-' "$scratch/test_bins.jsonl")
-HEAP_BIN=$(python3 -c '
-import json, sys
-for line in open(sys.argv[1]):
-    m = json.loads(line)
-    if m.get("reason") == "compiler-artifact" and m.get("target", {}).get("name") == "plan153_edge_heap" and m.get("executable"):
-        print(m["executable"])
-        break
-' "$scratch/test_bins.jsonl")
+BUNDLE_BIN=$(built_executable "$scratch/bundle_build.jsonl" plan153_bundle_measure example)
+LIVE_BIN=$(built_executable "$scratch/test_bins.jsonl" plan153_edge_live test)
+HEAP_BIN=$(built_executable "$scratch/test_bins.jsonl" plan153_edge_heap test)
 for bin in "$BUNDLE_BIN" "$EDGE_BIN" "$LIVE_BIN" "$HEAP_BIN"; do
   [[ -x "$bin" ]] || { echo "ERROR: no executable at '$bin'" >&2; exit 1; }
 done

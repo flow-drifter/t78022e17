@@ -1224,11 +1224,14 @@ fi
 set -euo pipefail
 mkdir -p "$CARGO_TARGET_DIR/release/examples" "$CARGO_TARGET_DIR/release/deps"
 if [[ "$*" == *"--bin picket-edge"* ]]; then
-  cp "{edge_stub}" "$CARGO_TARGET_DIR/release/picket-edge"
-  chmod 755 "$CARGO_TARGET_DIR/release/picket-edge"
-  printf '{{"reason":"compiler-artifact","package_id":"picket-edge 0.1.0","features":[],"target":{{"name":"picket-edge","kind":["bin"]}},"executable":"%s/release/picket-edge"}}\\n' "$CARGO_TARGET_DIR"
+  mkdir -p "$CARGO_TARGET_DIR/native-target/release"
+  echo stale > "$CARGO_TARGET_DIR/release/picket-edge"
+  cp "{edge_stub}" "$CARGO_TARGET_DIR/native-target/release/picket-edge"
+  chmod 755 "$CARGO_TARGET_DIR/native-target/release/picket-edge"
+  printf '{{"reason":"compiler-artifact","package_id":"picket-edge 0.1.0","features":[],"target":{{"name":"picket-edge","kind":["bin"]}},"executable":"%s/native-target/release/picket-edge"}}\\n' "$CARGO_TARGET_DIR"
 elif [[ "$*" == *"plan153_bundle_measure"* ]]; then
-  cat > "$CARGO_TARGET_DIR/release/examples/plan153_bundle_measure" <<'EOF'
+  mkdir -p "$CARGO_TARGET_DIR/native-target/release/examples"
+  cat > "$CARGO_TARGET_DIR/native-target/release/examples/plan153_bundle_measure" <<'EOF'
 #!/usr/bin/env bash
 case "$1" in
   arm-cold-probe) cat "{fixtures}/arm_cold_probe.json" ;;
@@ -1238,7 +1241,8 @@ case "$1" in
   *) exit 2 ;;
 esac
 EOF
-  chmod 755 "$CARGO_TARGET_DIR/release/examples/plan153_bundle_measure"
+  chmod 755 "$CARGO_TARGET_DIR/native-target/release/examples/plan153_bundle_measure"
+  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_bundle_measure","kind":["example"]}},"executable":"%s/native-target/release/examples/plan153_bundle_measure"}}\\n' "$CARGO_TARGET_DIR"
 elif [[ "$*" == *"plan153_edge_live"* ]]; then
   cat > "$CARGO_TARGET_DIR/release/deps/plan153_edge_live" <<'EOF'
 #!/usr/bin/env bash
@@ -1259,8 +1263,8 @@ case "$1" in
 esac
 EOF
   chmod 755 "$CARGO_TARGET_DIR/release/deps/plan153_edge_live" "$CARGO_TARGET_DIR/release/deps/plan153_edge_heap"
-  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_live"}},"executable":"%s/release/deps/plan153_edge_live"}}\\n' "$CARGO_TARGET_DIR"
-  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_heap"}},"executable":"%s/release/deps/plan153_edge_heap"}}\\n' "$CARGO_TARGET_DIR"
+  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_live","kind":["test"]}},"executable":"%s/release/deps/plan153_edge_live"}}\\n' "$CARGO_TARGET_DIR"
+  printf '{{"reason":"compiler-artifact","target":{{"name":"plan153_edge_heap","kind":["test"]}},"executable":"%s/release/deps/plan153_edge_heap"}}\\n' "$CARGO_TARGET_DIR"
 else
   echo "unexpected cargo args: $*" >&2
   exit 2
