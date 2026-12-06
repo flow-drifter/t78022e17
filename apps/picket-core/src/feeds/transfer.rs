@@ -151,13 +151,9 @@ pub fn comment(format: FeedFormat) -> &'static str {
 }
 
 /// The list `type` of the run behind the feed's applied entries (its latest applied run; never a
-/// held, rejected or expiry run), or of its newest run with a blob, inside the caller's read
-/// transaction (an import's acceptance, `manual::accept`, and its binding, [`reads_as`]).
-pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> Option<String> {
-    super::store::accepted_run(c, feed)
-        .ok()
-        .flatten()
-        .and_then(|r| r.parse.and_then(|p| p.misp_type))
+/// held, rejected or expiry run), inside the transaction that accepts or publishes the import.
+pub(super) fn misp_type_in(c: &rusqlite::Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    Ok(super::store::accepted_run(c, feed)?.and_then(|r| r.parse.and_then(|p| p.misp_type)))
 }
 
 /// What an export sends: its content type, file name and body.
@@ -1637,8 +1633,7 @@ pub(super) fn reads_as(
             _ => false,
         }
     });
-    let same_type = b.format != FeedFormat::MispWarninglist || misp_type_in(c, feed) == b.misp_type;
-    Ok(same_format && same_type)
+    Ok(same_format && (b.format != FeedFormat::MispWarninglist || misp_type_in(c, feed)? == b.misp_type))
 }
 
 /// Frees a feed an import took busy, unless its run took it over.
@@ -1704,6 +1699,48 @@ pub fn disposition(filename: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misp_import_distinguishes_an_absent_run_from_an_unreadable_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let mut db = crate::db::open_connection(&opts, 1024).unwrap();
+        let tx = db.transaction().unwrap();
+        crate::config::system::ensure(&tx, dir.path()).unwrap();
+        let feed = "canaries";
+        tx.execute(
+            "UPDATE feeds SET format = 'misp-warninglist' WHERE id = ?1",
+            [feed],
+        )
+        .unwrap();
+        let def = crate::config::store::load_feed(&tx, feed).unwrap().unwrap();
+        let binding = super::super::store::ImportBinding {
+            format: def.format,
+            format_options: def.format_options,
+            misp_type: misp_type_in(&tx, feed).unwrap(),
+        };
+        assert!(binding.misp_type.is_none());
+        assert!(reads_as(&tx, feed, &binding).unwrap());
+
+        let summary = super::super::types::ParseSummary {
+            misp_type: Some("string".into()),
+            ..Default::default()
+        };
+        tx.execute(
+            "INSERT INTO feed_runs(feed_id, status, parse_json) VALUES (?1, 'accepted', ?2)",
+            rusqlite::params![feed, serde_json::to_string(&summary).unwrap()],
+        )
+        .unwrap();
+        assert!(!reads_as(&tx, feed, &binding).unwrap());
+        tx.execute(
+            "UPDATE feed_runs SET version = CAST(x'80' AS TEXT) WHERE feed_id = ?1",
+            [feed],
+        )
+        .unwrap();
+        assert!(misp_type_in(&tx, feed).is_err());
+        assert!(reads_as(&tx, feed, &binding).is_err());
+    }
 
     /// FP4 (feeds.md §4): a MISP merge joins the lists in order (duplicates collapse) and the
     /// maps (the earlier date wins, a date that parses over one that doesn't), streamed through a

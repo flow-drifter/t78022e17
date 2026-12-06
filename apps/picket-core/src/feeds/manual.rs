@@ -212,9 +212,11 @@ pub(crate) async fn accept(state: &SharedState, feed: &str) -> Result<Accepted, 
                 return Ok(None);
             };
             let row = if def.is_manual() { file_row(&tx, &f)? } else { None };
-            let misp_type = (def.format == crate::config::model::FeedFormat::MispWarninglist)
-                .then(|| super::transfer::misp_type_in(&tx, &f))
-                .flatten();
+            let misp_type = if def.format == crate::config::model::FeedFormat::MispWarninglist {
+                super::transfer::misp_type_in(&tx, &f)?
+            } else {
+                None
+            };
             let source_gen = super::store::source_gen(&tx, &f)?;
             Ok::<_, anyhow::Error>(Some((def, source_gen, row, misp_type)))
         })

@@ -1404,7 +1404,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. Nothing is stored.",
+                "`conflict`: the id is taken, or the feed the import created was deleted and created again with its id, given a file, or edited to read files otherwise (format, format_options) before the import's file was stored. The imported file is refused. If the import already created the feed, that creation remains committed.",
             ),
             import_new,
         )
