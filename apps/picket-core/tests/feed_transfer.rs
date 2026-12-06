@@ -1359,6 +1359,24 @@ async fn waiting_imports_are_bounded_in_bytes() {
         }
     }
     assert_eq!(pending_imports(&c).await, 4);
+    // A waiting import can outlive its registry row. Until its size is known, even a
+    // small new upload cannot be admitted on the strength of a partial total.
+    let removed = c
+        .state
+        .db
+        .write(|db| {
+            Ok::<_, anyhow::Error>(db.execute(
+                "DELETE FROM blobs WHERE blake3 = (SELECT blob FROM feed_imports WHERE feed_id = 'agg1')",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let (st, body) = import(&c, "/feeds/agg5/import?mode=merge", b"x.example\n".to_vec()).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "busy");
+    assert_eq!(pending_imports(&c).await, 4);
     gate.notify_one();
 }
 

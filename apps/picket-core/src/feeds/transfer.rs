@@ -1509,12 +1509,18 @@ fn provider_import_refusal(
             "an earlier import into this feed is still waiting for its run",
         )));
     }
-    let held: i64 = c.query_row(
-        "SELECT coalesce(sum(b.size), 0) FROM feed_imports i JOIN blobs b ON b.blake3 = i.blob
+    let held: Option<i64> = c.query_row(
+        "SELECT CASE WHEN count(*) = count(b.size) THEN coalesce(sum(b.size), 0) END
+         FROM feed_imports i LEFT JOIN blobs b ON b.blake3 = i.blob
          WHERE i.feed_id <> ?1 OR i.source_gen IS ?2",
         rusqlite::params![feed, source_gen],
         |r| r.get(0),
     )?;
+    let Some(held) = held else {
+        return Ok(Some(SaveError::Busy(
+            "the size of a waiting import could not be verified",
+        )));
+    };
     // Read the limit in the same snapshot as the queued bytes. A settings change can
     // commit between the admission check and publication of the compressed file.
     let stored_limit: Option<String> = c
