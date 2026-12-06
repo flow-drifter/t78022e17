@@ -10,8 +10,8 @@
 //! commit asks for: compaction, a re-rank, a definition saved meanwhile) stays in `commit`.
 //!
 //! The same boundary carries the two other things the compiler sets off elsewhere: a deleted
-//! bundle's retirement ([`Publication::retired`]: edges get configs without it, its warnings
-//! resolve) and an overlay budget's request to compact a verdict set
+//! bundle's retirement ([`Publication::retired`]: edges get configs without it) and an overlay
+//! budget's request to compact a verdict set
 //! ([`Publication::compact_verdict_set`]). What the compiler reads of the edges, the heads each
 //! edge is served, it reads through [`Served`].
 
@@ -42,8 +42,8 @@ pub struct Committed {
 pub trait Publication: Send + Sync + 'static {
     fn committed<'a>(&'a self, c: &'a Committed) -> BoxFuture<'a, ()>;
 
-    /// `bundle` was deleted and its compiled state retired: edges get configs without it, and its
-    /// warnings resolve.
+    /// `bundle` was deleted and its compiled state retired: edges get configs without it (its
+    /// warnings are the compiler's own, resolved by `retire`).
     fn retired<'a>(&'a self, bundle: &'a str) -> BoxFuture<'a, ()>;
 
     /// A build's overlay budget wants verdict set `provider` compacted: its publisher rebuilds the

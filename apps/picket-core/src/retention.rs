@@ -370,6 +370,8 @@ pub struct RetentionJob {
     config: ConfigStore,
     retention: Retention,
     metrics: Arc<crate::metrics::Metrics>,
+    /// The data directory's lock, held while the run may write ([`RetentionJob::of`]).
+    lock: Option<Arc<crate::instance::DataDirLock>>,
     tasks: VecDeque<Task>,
     /// `ANALYZE` even when the last one is recent.
     force_analyze: bool,
@@ -409,15 +411,16 @@ impl RetentionJob {
             config,
             retention,
             metrics,
+            lock: None,
             tasks,
             force_analyze,
             maintenance: Maintenance::default(),
         }
     }
 
-    /// A run over core's own databases, hooks and metrics.
+    /// A run over core's own databases, hooks and metrics, holding its data directory's lock.
     pub fn of(state: &AppState, force_analyze: bool) -> Self {
-        Self::new(
+        let mut job = Self::new(
             state.db.clone(),
             state.metrics_db.clone(),
             Arc::clone(&state.clock),
@@ -425,7 +428,9 @@ impl RetentionJob {
             state.retention.clone(),
             Arc::clone(&state.metrics),
             force_analyze,
-        )
+        );
+        job.lock = Some(Arc::clone(&state.dir_lock));
+        job
     }
 
     /// The WAL checkpoint (module docs). The WAL's sizes are read on the writer around it: after

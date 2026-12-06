@@ -692,6 +692,31 @@ async fn a_dropped_headless_state_releases_its_directory() {
     assert!(!again.scheduler.heavy.is_closed());
 }
 
+/// #18: a build's context holds the directory's lock, as core's state did for the build jobs
+/// that held it: a build stepped by hand, or a write it queued, that outlives the state keeps
+/// another opener out until it goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_context_keeps_the_directory_locked() {
+    let (d, _, _, _) = init_dir();
+    let opts = || picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..Default::default()
+    };
+    let headless = picket_core::run::open_headless(d.path(), tokio_util::sync::CancellationToken::new(), opts())
+        .await
+        .unwrap();
+    let cx = picket_core::compiler::BuildCx::of(headless.state());
+    drop(headless);
+    assert!(
+        picket_core::instance::lock_data_dir(d.path()).is_err(),
+        "the context holds the lock"
+    );
+    drop(cx);
+    picket_core::instance::lock_data_dir(d.path()).expect("the directory is free once the context goes");
+}
+
 #[test]
 fn init_accepts_and_persists_reachable_addresses() {
     let d = tempfile::tempdir().unwrap();

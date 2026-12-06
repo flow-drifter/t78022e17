@@ -648,6 +648,7 @@ pub fn after_publish(state: &SharedState, view: &FeedView) {
             clock: Arc::clone(&state.clock),
             config: state.config.clone(),
             stores: Stores::of(state),
+            _lock: Arc::clone(&state.dir_lock),
         });
         let _ = state.scheduler.heavy.submit(Priority::P3, job);
     }
@@ -660,6 +661,8 @@ struct MaintainJob {
     /// The settings are read again at each step.
     config: crate::config::ConfigStore,
     stores: Stores,
+    /// The data directory's lock, held while the job may write.
+    _lock: Arc<crate::instance::DataDirLock>,
 }
 
 impl HeavyJob for MaintainJob {

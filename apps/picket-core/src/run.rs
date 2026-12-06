@@ -313,9 +313,11 @@ async fn open_after_recovery(
             core_ips: ArcSwap::from_pointee(crate::net::local_ips()),
             web_cert: std::sync::OnceLock::new(),
             clock: clock.clone(),
-            dir_lock: dir_lock
-                .take()
-                .ok_or_else(|| failed("the data directory's lock went before the state was built".into()))?,
+            dir_lock: Arc::new(
+                dir_lock.take().ok_or_else(|| {
+                    failed("the data directory's lock went before the state was built".into())
+                })?,
+            ),
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone()),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
@@ -740,11 +742,10 @@ impl crate::compiler::publication::Publication for CorePublication {
         })
     }
 
-    fn retired<'a>(&'a self, bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
+    fn retired<'a>(&'a self, _bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
         Box::pin(async move {
             let Some(state) = self.0.upgrade() else { return };
             state.edges.publisher.trigger(None);
-            crate::compiler::warn::bundle_retired(&crate::compiler::BuildCx::of(&state), bundle).await;
         })
     }
 

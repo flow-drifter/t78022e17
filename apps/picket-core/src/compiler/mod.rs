@@ -185,6 +185,9 @@ pub struct BuildCx {
     pub served: Arc<dyn publication::Served>,
     /// The query-log partitions a tiering dry run replays.
     pub logs: crate::logs::LogStore,
+    /// The data directory's lock: held while anything that may still write holds the context
+    /// (a build stepped by hand, a failure's write queued behind others).
+    pub lock: Arc<crate::instance::DataDirLock>,
 }
 
 impl BuildCx {
@@ -203,6 +206,7 @@ impl BuildCx {
             retention: state.retention.clone(),
             served: Arc::clone(&state.edges.publisher) as Arc<dyn publication::Served>,
             logs: state.logs.writer().store().clone(),
+            lock: Arc::clone(&state.dir_lock),
         }
     }
 
@@ -682,8 +686,9 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
     cx.keys.end_build(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
-    // Edges get configs without it, and its warnings resolve (bundles.md §3: no block bundle
-    // holds the feed any more).
+    // Its warnings resolve (bundles.md §3: no block bundle holds the feed any more), and edges
+    // get configs without it.
+    warn::bundle_retired(cx, bundle).await;
     if let Some(p) = cx.compiler.publication() {
         p.retired(bundle).await;
     }

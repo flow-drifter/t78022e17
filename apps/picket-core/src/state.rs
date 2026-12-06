@@ -111,8 +111,9 @@ pub struct AppState {
     pub web_cert: std::sync::OnceLock<Arc<crate::web::SwapCert>>,
     /// Whether the wall clock is synchronised (README §2 Clocks): retention waits for it.
     pub clock: Arc<crate::clock::Clock>,
-    /// The data directory's lock, held for as long as this core runs.
-    pub dir_lock: crate::instance::DataDirLock,
+    /// The data directory's lock, held for as long as this core runs, and by what may still write
+    /// after its state is dropped (a build's or a retention run's context).
+    pub dir_lock: Arc<crate::instance::DataDirLock>,
     /// Edge sessions, live state, config publishing and the bundled release (core.md §4–§5).
     pub edges: crate::edges::Runtime,
     /// Log ingest (core.md §6).
