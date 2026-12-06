@@ -423,11 +423,15 @@ pub struct SettledMemory {
     pub pid: u32,
     pub pids_seen: usize,
     pub pid_matches_expected: bool,
+    #[serde(default)]
+    pub core_start_clock_verified: bool,
     pub sample_interval_ms: u64,
     pub target_duration_s: f64,
     pub duration_s: f64,
-    pub window_start_since_core_start_s: f64,
-    pub window_end_since_core_start_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_start_since_core_start_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end_since_core_start_s: Option<f64>,
     pub samples: usize,
     pub hwm_start_mib: f64,
     pub hwm_end_mib: f64,
@@ -523,6 +527,33 @@ struct StopOutcome {
     stranded_cleaned: bool,
 }
 
+/// Armed RAII guard for an isolated process group (`pgid`). Calls `kill -KILL -- -<pgid>` on drop
+/// unless explicitly disarmed after the group is confirmed empty, so cancellation or unwinding
+/// mid-shutdown cannot strand a child tree.
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self(pgid)
+    }
+
+    fn pgid(&self) -> Option<u32> {
+        self.0
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            kill_process_group_sync(pgid);
+        }
+    }
+}
+
 fn kill_process_group_sync(pgid: u32) {
     if pgid == 0 || pgid == std::process::id() {
         return;
@@ -563,16 +594,18 @@ async fn wait_pgid_gone(pgid: u32, within: Duration) -> bool {
 
 /// Sends SIGTERM to `target_pid` (when a launcher wraps the real target as a child, e.g.
 /// `heaptrack`) and waits up to `wait` for `child` (the launcher and its recorder) to flush and
-/// exit cleanly, verifying both `status.success()` and zero remaining members in process group
-/// `pgid`. Any timeout or stranded group member is forcefully cleaned up and marked `forced`.
+/// exit cleanly, keeping `guard` armed throughout the awaited shutdown until both `child` exits
+/// and zero members remain in the process group. Any timeout or stranded group member is
+/// forcefully cleaned up and marked `forced`.
 async fn stop_child_tree(
     child: &mut Child,
     target_pid: Option<u32>,
-    pgid: Option<u32>,
+    guard: &mut ProcessGroupGuard,
     wait: Duration,
 ) -> StopOutcome {
     let t = Instant::now();
     let child_pid = child.id();
+    let pgid = guard.pgid();
     let sig_pid = target_pid.or(child_pid);
     if let Some(pid) = sig_pid {
         let _ = Command::new("kill")
@@ -662,6 +695,14 @@ async fn stop_child_tree(
         }
     }
 
+    // Disarm only once the process group is confirmed empty; otherwise leave armed for Drop.
+    if pgid.is_none_or(|pg| !procstat::pgid_alive(pg)) {
+        guard.disarm();
+    } else {
+        forced = true;
+        status_ok = false;
+    }
+
     StopOutcome {
         elapsed: t.elapsed(),
         graceful: !forced && status_ok,
@@ -745,14 +786,15 @@ struct EdgeProc {
     /// Its plain-DNS listener.
     dns: SocketAddr,
     child: Option<Child>,
-    pgid: Option<u32>,
+    pgid_guard: ProcessGroupGuard,
 }
 
-impl Drop for EdgeProc {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            kill_process_group_sync(pgid);
-        }
+impl EdgeProc {
+    async fn stop(&mut self, wait: Duration) -> Option<StopOutcome> {
+        let mut child = self.child.take()?;
+        let cid = child.id();
+        let mut guard = std::mem::replace(&mut self.pgid_guard, ProcessGroupGuard::new(None));
+        Some(stop_child_tree(&mut child, cid, &mut guard, wait).await)
     }
 }
 
@@ -772,11 +814,11 @@ struct Instance {
     edge_bin: PathBuf,
     core_dir: PathBuf,
     core: Option<Child>,
-    /// Isolated process group ID of `core` (and any launcher/recorder descendants).
-    core_pgid: Option<u32>,
-    /// Actual `picket-core` PID (differs from `core.id()` when launched under a profiler wrapper).
+    /// Armed process-group guard for `core` (and any launcher/recorder descendants).
+    core_guard: ProcessGroupGuard,
+    /// Verified `picket-core` PID (differs from `core.id()` when launched under a profiler wrapper).
     core_target_pid: Option<u32>,
-    /// Sampler timestamp (ms) aligned to the actual `picket-core` child's start time.
+    /// Sampler timestamp (ms) verified against the actual `picket-core` child's kernel start time.
     core_started_at_ms: Option<u64>,
     api: Core,
     /// At least one. The loads go to the first.
@@ -787,27 +829,19 @@ struct Instance {
     upstream: Upstream,
 }
 
-impl Drop for Instance {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.core_pgid.take() {
-            kill_process_group_sync(pgid);
-        }
-    }
-}
-
-/// Aligns the profiled `picket-core` child's start timestamp on the sampler clock using kernel
+/// Aligns the verified `picket-core` child's start timestamp on the sampler clock using kernel
 /// `/proc/<pid>/stat` `starttime` bounded within `[spawn_before_ms, spawn_healthy_ms]`.
+/// Returns `None` rather than falling back to the launcher's spawn time when the child clock
+/// cannot be read.
 fn aligned_core_start_ms(
     spawn_before_ms: u64,
     spawn_healthy_ms: u64,
     now_after_ms: u64,
     proc_age_ms: Option<u64>,
-) -> u64 {
+) -> Option<u64> {
+    let age_ms = proc_age_ms?;
     let hi = spawn_healthy_ms.max(spawn_before_ms);
-    match proc_age_ms {
-        Some(age_ms) => now_after_ms.saturating_sub(age_ms).clamp(spawn_before_ms, hi),
-        None => spawn_before_ms,
-    }
+    Some(now_after_ms.saturating_sub(age_ms).clamp(spawn_before_ms, hi))
 }
 
 impl Instance {
@@ -833,15 +867,15 @@ impl Instance {
 
     async fn start_core(&mut self, sampler: &Sampler) -> Result<()> {
         let spawn_before_ms = sampler.now_ms();
-        self.core_started_at_ms = Some(spawn_before_ms);
+        self.core_started_at_ms = None;
+        self.core_target_pid = None;
         let child = self.core_command()?.spawn().context("starting picket-core")?;
         let spawned_pid = child.id();
         if let Some(pid) = spawned_pid {
             sampler.track("core", pid);
         }
-        self.core_pgid = spawned_pid;
+        self.core_guard = ProcessGroupGuard::new(spawned_pid);
         self.core = Some(child);
-        self.core_target_pid = spawned_pid;
         let api = self.api.clone();
         until(
             "core's /healthz",
@@ -854,40 +888,38 @@ impl Instance {
         )
         .await?;
         let spawn_healthy_ms = sampler.now_ms();
-        let actual_pid = spawned_pid
-            .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
-            .or(spawned_pid);
+        // Resolve the actual `picket-core` process strictly; never fall back to the launcher PID
+        // or launcher clock if `picket-core` cannot be identified.
+        let actual_pid = spawned_pid.and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"));
         if let Some(pid) = actual_pid {
             self.core_target_pid = Some(pid);
             if Some(pid) != spawned_pid {
                 sampler.track("core", pid);
             }
+            let proc_age_ms = procstat::proc_start_age_ms(pid, procstat::clk_tck());
+            let now_after_ms = sampler.now_ms();
+            self.core_started_at_ms =
+                aligned_core_start_ms(spawn_before_ms, spawn_healthy_ms, now_after_ms, proc_age_ms);
         }
-        let proc_age_ms = actual_pid.and_then(|pid| procstat::proc_start_age_ms(pid, procstat::clk_tck()));
-        let now_after_ms = sampler.now_ms();
-        self.core_started_at_ms = Some(aligned_core_start_ms(
-            spawn_before_ms,
-            spawn_healthy_ms,
-            now_after_ms,
-            proc_age_ms,
-        ));
         Ok(())
     }
 
-    /// Resolves the live target `picket-core` PID (re-checking descendants if under a launcher).
+    /// Resolves the live verified `picket-core` PID without falling back to a launcher PID.
     fn resolved_core_pid(&self) -> Option<u32> {
         let launcher = self.core.as_ref().and_then(Child::id);
         launcher
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
-            .or(self.core_target_pid)
-            .or(launcher)
+            .or_else(|| {
+                self.core_target_pid
+                    .filter(|pid| procstat::proc_exe_name(*pid).as_deref() == Some("picket-core"))
+            })
     }
 
-    /// Stops `core`, signaling the resolved child PID when under a launcher, awaiting
-    /// launcher/recorder flush, and guaranteeing the entire process group is cleaned up.
+    /// Stops `core`, signaling the resolved child PID when under a launcher, keeping the process
+    /// group guard armed throughout the awaited shutdown, and guaranteeing cleanup on every path.
     async fn stop_core(&mut self, wait: Duration) -> Option<StopOutcome> {
         let mut child = self.core.take()?;
-        let pgid = self.core_pgid.take();
+        let mut guard = std::mem::replace(&mut self.core_guard, ProcessGroupGuard::new(None));
         let launcher_pid = child.id();
         let target_pid = launcher_pid
             .and_then(|root| procstat::resolve_descendant_pid(root, "picket-core"))
@@ -899,7 +931,7 @@ impl Instance {
         } else {
             wait
         };
-        Some(stop_child_tree(&mut child, target_pid, pgid, effective_wait).await)
+        Some(stop_child_tree(&mut child, target_pid, &mut guard, effective_wait).await)
     }
 }
 
@@ -1011,7 +1043,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             common,
             dns: SocketAddr::from(([127, 0, 0, 1], free_port()?)),
             child: None,
-            pgid: None,
+            pgid_guard: ProcessGroupGuard::new(None),
         });
     }
     let (edge_id, dns) = edges
@@ -1024,7 +1056,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
         edge_bin: args.edge_bin.clone(),
         core_dir,
         core: None,
-        core_pgid: None,
+        core_guard: ProcessGroupGuard::new(None),
         core_target_pid: None,
         core_started_at_ms: None,
         api: Core::new(web, &password)?,
@@ -1050,7 +1082,7 @@ async fn setup(args: &RunArgs, p: &Profile, work: &Path, sampler: &Sampler) -> R
             .context("starting picket-edge")?;
         if let Some(pid) = child.id() {
             sampler.track(&e.name, pid);
-            e.pgid = Some(pid);
+            e.pgid_guard = ProcessGroupGuard::new(Some(pid));
         }
         e.child = Some(child);
     }
@@ -1630,12 +1662,10 @@ fn phase(
     }
 }
 
-async fn log_records(a: &Core) -> f64 {
+async fn log_records(a: &Core) -> Result<f64> {
     a.metric_counter_sum("picket_log_records_total")
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0.0)
+        .await?
+        .ok_or_else(|| anyhow!("picket_log_records_total missing from /metrics"))
 }
 
 /// The open loop on a blocking thread of its own, so the async runtime keeps serving the API
@@ -1736,7 +1766,9 @@ async fn restart_phase(
     let ((records_before_restart, res), rec) =
         run_restart_load(inst.dns, socks, qgen, rate, timing.load_window_s, async {
             tokio::time::sleep(timing.pre_stop).await;
-            let records_before_restart = log_records(&inst.api).await;
+            let records_before_restart = log_records(&inst.api)
+                .await
+                .context("reading pre-restart picket_log_records_total")?;
             let mut res = Restart::default();
             if let Some(outcome) = inst.stop_core(Duration::from_secs(60)).await {
                 res.stop_ms = outcome.elapsed.as_secs_f64() * 1000.0;
@@ -2107,13 +2139,17 @@ async fn run_once(
             .ok()
             .flatten()
     };
+    let initial_queries = scrape_queries(inst.api.clone()).await;
+    let initial_logs = scrape_logs(inst.api.clone()).await;
+    let initial_logs_at = Instant::now();
     let mut drain_tracker = DrainTracker::new(
         t,
         p.drain_quiet_s,
         HEARTBEAT_WAIT_S,
         p.drain_max_s,
-        scrape_queries(inst.api.clone()).await,
-        scrape_logs(inst.api.clone()).await,
+        initial_queries,
+        initial_logs,
+        initial_logs_at,
     );
     let (drain_quiet_met, drain_deadline_hit) = loop {
         if let Some(done) = drain_tracker.done(Instant::now()) {
@@ -2121,12 +2157,13 @@ async fn run_once(
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
         let logs = scrape_logs(inst.api.clone()).await;
+        let logs_at = Instant::now();
         let queries = if drain_tracker.heartbeat_seen {
             None
         } else {
             scrape_queries(inst.api.clone()).await
         };
-        drain_tracker.observe(Instant::now(), logs, queries);
+        drain_tracker.observe(logs_at, logs, queries);
     };
     let heartbeat = drain_tracker.heartbeat_seen;
     if drain_deadline_hit {
@@ -2194,7 +2231,7 @@ async fn run_once(
                 expected_pid,
                 launcher_pid: launcher_pid.filter(|lp| Some(*lp) != expected_pid),
                 core_exe_name,
-                core_started_at_ms: inst.core_started_at_ms.unwrap_or(0),
+                core_started_at_ms: inst.core_started_at_ms,
                 sample_interval_ms: 250,
                 target_duration_s: args.settle_s,
             },
@@ -2242,11 +2279,7 @@ async fn run_once(
         .collect();
     r.timeline = timeline(&samples, tck);
     for e in &mut inst.edges {
-        let pgid = e.pgid.take();
-        if let Some(mut c) = e.child.take() {
-            let cid = c.id();
-            let _ = stop_child_tree(&mut c, cid, pgid, Duration::from_secs(30)).await;
-        }
+        let _ = e.stop(Duration::from_secs(30)).await;
     }
     if let Some(outcome) = inst.stop_core(Duration::from_secs(60)).await {
         if let Some(sc) = r.settled_core.as_mut() {
@@ -2364,6 +2397,7 @@ impl DrainTracker {
         max_s: f64,
         initial_queries: Option<f64>,
         initial_logs: Option<f64>,
+        initial_logs_at: Instant,
     ) -> Self {
         let initial_queries = valid_counter(initial_queries);
         let initial_logs = valid_counter(initial_logs);
@@ -2371,11 +2405,11 @@ impl DrainTracker {
         if initial_queries.is_none() {
             scrape_failures += 1;
         }
-        let (quiet_start, quiet_last_ok, quiet_ok_samples) = match initial_logs {
-            Some(_) => (Some(started), Some(started), 1),
+        let (quiet_start, quiet_last_ok, quiet_ok_samples, last_change) = match initial_logs {
+            Some(_) => (Some(initial_logs_at), Some(initial_logs_at), 1, initial_logs_at),
             None => {
                 scrape_failures += 1;
-                (None, None, 0)
+                (None, None, 0, started)
             }
         };
         Self {
@@ -2385,7 +2419,7 @@ impl DrainTracker {
             q_baseline: initial_queries,
             heartbeat_seen: false,
             last_log_records: initial_logs,
-            last_change: started,
+            last_change,
             quiet_start,
             quiet_last_ok,
             quiet_ok_samples,
@@ -2457,14 +2491,15 @@ impl DrainTracker {
     }
 
     /// Returns `Some((quiet_met, deadline_hit))` once the drain loop should stop.
+    /// Enforces `max_s` deadline BEFORE accepting quiet/heartbeat completion.
     fn done(&self, now: Instant) -> Option<(bool, bool)> {
         let quiet = self.quiet_met();
         let waited = now.saturating_duration_since(self.started).as_secs_f64();
-        if quiet && (self.heartbeat_seen || waited >= self.heartbeat_wait_s) {
-            return Some((true, false));
-        }
         if waited >= self.max_s {
             return Some((quiet, true));
+        }
+        if quiet && (self.heartbeat_seen || waited >= self.heartbeat_wait_s) {
+            return Some((true, false));
         }
         None
     }
@@ -2483,7 +2518,7 @@ struct SettleSpec {
     expected_pid: Option<u32>,
     launcher_pid: Option<u32>,
     core_exe_name: Option<String>,
-    core_started_at_ms: u64,
+    core_started_at_ms: Option<u64>,
     sample_interval_ms: u64,
     target_duration_s: f64,
 }
@@ -2540,6 +2575,15 @@ fn summarize_settled(
     let (anon_med, anon_min, anon_max) = stats(|p| p.rss_anon_kib);
     let (file_med, file_min, file_max) = stats(|p| p.rss_file_kib);
     let (shmem_med, _, _) = stats(|p| p.rss_shmem_kib);
+    let (core_start_clock_verified, window_start_since_core_start_s, window_end_since_core_start_s) =
+        match spec.core_started_at_ms {
+            Some(started_ms) if first_t >= started_ms && last_t >= first_t => (
+                true,
+                Some(ms_to_s(first_t - started_ms)),
+                Some(ms_to_s(last_t - started_ms)),
+            ),
+            _ => (false, None, None),
+        };
     Some(SettledMemory {
         condition: spec.condition,
         drain_quiet_met: spec.drain_quiet_met,
@@ -2559,11 +2603,12 @@ fn summarize_settled(
         pid: last.pid,
         pids_seen: pids.len(),
         pid_matches_expected,
+        core_start_clock_verified,
         sample_interval_ms: spec.sample_interval_ms,
         target_duration_s: spec.target_duration_s,
         duration_s: ms_to_s(last_t.saturating_sub(first_t)),
-        window_start_since_core_start_s: ms_to_s(first_t.saturating_sub(spec.core_started_at_ms)),
-        window_end_since_core_start_s: ms_to_s(last_t.saturating_sub(spec.core_started_at_ms)),
+        window_start_since_core_start_s,
+        window_end_since_core_start_s,
         samples: core.len(),
         hwm_start_mib: mib(first.hwm_kib),
         hwm_end_mib: mib(last.hwm_kib),
@@ -3107,7 +3152,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
         let work = work_root.join(format!("run-{rep}"));
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
-        eprintln!("run {rep}: {}", work.display());
+        eprintln!("run {rep}: starting");
         let (l1, _, _) = procstat::loadavg();
         let r = run_once(&args, &p, &inputs, &mix, rep, &work).await;
         let (l2, _, _) = procstat::loadavg();
@@ -3130,7 +3175,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
                 std::fs::write(args.out.join(format!("run-{rep}.json")), serde_json::to_vec(&r)?)?;
             }
             Err(e) => {
-                eprintln!("run {rep} failed: {e:#} (data kept in {})", work.display());
+                eprintln!("run {rep} failed: {e:#}");
                 return Err(e);
             }
         }
@@ -3145,11 +3190,7 @@ pub async fn run(args: RunArgs) -> Result<()> {
     let all = read_runs(&args.out)?;
     let s = summary_of(meta, &all);
     write_summary(&args.out, &s, &all)?;
-    eprintln!(
-        "wrote {} ({} runs)",
-        args.out.join("summary.md").display(),
-        all.len()
-    );
+    eprintln!("wrote summary.md ({} runs)", all.len());
     Ok(())
 }
 
@@ -3529,6 +3570,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    fn spawn_mock_metrics_server(body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        port
+    }
+
     #[test]
     fn restart_phase_stops_and_joins_worker_when_core_restart_fails() {
         let echo = load::Echo::start().unwrap();
@@ -3540,16 +3600,17 @@ mod tests {
         )));
         std::fs::create_dir_all(&work.0).unwrap();
         let sampler = Sampler::start(Duration::from_millis(50));
+        let metrics_port = spawn_mock_metrics_server("picket_log_records_total 10\n");
         let mut inst = Instance {
             work: work.0.clone(),
             core_bin: work.0.join("missing-picket-core"),
             edge_bin: work.0.join("missing-picket-edge"),
             core_dir: work.0.join("core"),
             core: None,
-            core_pgid: None,
+            core_guard: ProcessGroupGuard::new(None),
             core_target_pid: None,
             core_started_at_ms: None,
-            api: Core::new(free_port().unwrap(), "test").unwrap(),
+            api: Core::new_http_for_test(metrics_port).unwrap(),
             edges: Vec::new(),
             edge_id: "edge-1".into(),
             dns: echo.addr,
@@ -3585,6 +3646,59 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "expected failed restart_phase to return promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn restart_phase_fails_visibly_when_pre_restart_metrics_missing() {
+        let echo = load::Echo::start().unwrap();
+        let socks = load::bind_clients(1, 50).unwrap();
+        let work = TempDir(std::env::temp_dir().join(format!(
+            "pwl-test-158-pre-{}-{}",
+            std::process::id(),
+            free_port().unwrap()
+        )));
+        std::fs::create_dir_all(&work.0).unwrap();
+        let sampler = Sampler::start(Duration::from_millis(50));
+        let metrics_port = spawn_mock_metrics_server("# empty metrics\n");
+        let mut inst = Instance {
+            work: work.0.clone(),
+            core_bin: work.0.join("missing-picket-core"),
+            edge_bin: work.0.join("missing-picket-edge"),
+            core_dir: work.0.join("core"),
+            core: None,
+            core_guard: ProcessGroupGuard::new(None),
+            core_target_pid: None,
+            core_started_at_ms: None,
+            api: Core::new_http_for_test(metrics_port).unwrap(),
+            edges: Vec::new(),
+            edge_id: "edge-1".into(),
+            dns: echo.addr,
+            upstream: Upstream::start(60).unwrap(),
+        };
+        let mut errors = Vec::new();
+        let timing = RestartTiming {
+            load_window_s: 8.0,
+            pre_stop: Duration::ZERO,
+            post_online: Duration::ZERO,
+        };
+        let rt = test_runtime();
+        let outcome = rt.block_on(restart_phase(
+            &mut inst,
+            &sampler,
+            &socks,
+            test_qgen(),
+            0.5,
+            &mut errors,
+            timing,
+        ));
+        let err = outcome
+            .err()
+            .expect("missing pre-restart metrics must fail visibly");
+        assert!(
+            format!("{err:#}").contains("picket_log_records_total missing from /metrics"),
+            "{err:#}"
+        );
+        assert_eq!(Arc::strong_count(&socks[0]), 1);
     }
 
     #[test]
@@ -3635,7 +3749,7 @@ mod tests {
                 expected_pid: Some(42),
                 launcher_pid: Some(40),
                 core_exe_name: Some("picket-core".into()),
-                core_started_at_ms: 600,
+                core_started_at_ms: Some(600),
                 sample_interval_ms: 250,
                 target_duration_s: 0.5,
             },
@@ -3646,10 +3760,11 @@ mod tests {
         assert_eq!(settled.pid, 42);
         assert_eq!(settled.pids_seen, 1);
         assert!(settled.pid_matches_expected);
+        assert!(settled.core_start_clock_verified);
         assert!(!settled.drain_deadline_hit);
         assert!((settled.duration_s - 0.5).abs() < 1e-9);
-        assert!((settled.window_start_since_core_start_s - 0.4).abs() < 1e-9);
-        assert!((settled.window_end_since_core_start_s - 0.9).abs() < 1e-9);
+        assert!((settled.window_start_since_core_start_s.unwrap() - 0.4).abs() < 1e-9);
+        assert!((settled.window_end_since_core_start_s.unwrap() - 0.9).abs() < 1e-9);
         assert!((settled.rss_median_mib - 87.0).abs() < 1e-9);
         assert!((settled.rss_min_mib - 86.0).abs() < 1e-9);
         assert!((settled.rss_max_mib - 88.0).abs() < 1e-9);
@@ -3680,7 +3795,7 @@ mod tests {
                 expected_pid: Some(42),
                 launcher_pid: None,
                 core_exe_name: Some("picket-core".into()),
-                core_started_at_ms: 600,
+                core_started_at_ms: None,
                 sample_interval_ms: 250,
                 target_duration_s: 0.5,
             },
@@ -3688,6 +3803,9 @@ mod tests {
         )
         .unwrap();
         assert!(!bad_pid.pid_matches_expected);
+        assert!(!bad_pid.core_start_clock_verified);
+        assert!(bad_pid.window_start_since_core_start_s.is_none());
+        assert!(bad_pid.window_end_since_core_start_s.is_none());
         assert!(bad_pid.drain_deadline_hit);
         assert!(!bad_pid.drain_quiet_met);
 
@@ -3702,7 +3820,7 @@ mod tests {
     #[test]
     fn drain_tracker_rejects_scrape_failures_resets_and_stale_observations() {
         let t0 = Instant::now();
-        let mut tr = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(50.0));
+        let mut tr = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(50.0), t0);
         // Scrape failures must never count as a heartbeat or allow quiet_met to become true.
         tr.observe(t0 + Duration::from_secs(3), None, None);
         assert!(!tr.heartbeat_seen);
@@ -3712,8 +3830,30 @@ mod tests {
         assert!(!tr.quiet_met());
         assert_eq!(tr.done(t0 + Duration::from_secs(6)), None);
 
+        // Initial log sample must be timestamped at its own scrape completion (t0 + 2s), not t0.
+        let mut tr_init = DrainTracker::new(
+            t0,
+            5.0,
+            40.0,
+            60.0,
+            Some(100.0),
+            Some(50.0),
+            t0 + Duration::from_secs(2),
+        );
+        tr_init.observe(t0 + Duration::from_secs(6), Some(50.0), Some(125.0));
+        assert!(!tr_init.quiet_met(), "6s - 2s = 4s < 5s must not satisfy quiet");
+        tr_init.observe(t0 + Duration::from_secs(7), Some(50.0), None);
+        assert!(tr_init.quiet_met(), "7s - 2s = 5s satisfies quiet");
+
+        // Deadline must be enforced BEFORE accepting quiet/heartbeat success.
+        assert_eq!(
+            tr_init.done(t0 + Duration::from_secs(60)),
+            Some((true, true)),
+            "deadline breach must not be masked by quiet+heartbeat"
+        );
+
         // Non-finite and negative counter values are rejected as scrape failures.
-        let mut tr_bad = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(f64::NAN), Some(-1.0));
+        let mut tr_bad = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(f64::NAN), Some(-1.0), t0);
         assert_eq!(tr_bad.quiet_ok_samples, 0);
         assert_eq!(tr_bad.scrape_failures, 2);
         tr_bad.observe(t0 + Duration::from_secs(1), Some(f64::INFINITY), Some(-5.0));
@@ -3722,7 +3862,7 @@ mod tests {
         assert_eq!(tr_bad.scrape_failures, 4);
 
         // If baseline was initially missing, first successful query scrape only sets baseline.
-        let mut tr2 = DrainTracker::new(t0, 5.0, 40.0, 60.0, None, None);
+        let mut tr2 = DrainTracker::new(t0, 5.0, 40.0, 60.0, None, None, t0);
         tr2.observe(t0 + Duration::from_secs(1), Some(50.0), Some(100.0));
         assert!(!tr2.heartbeat_seen);
         assert!(!tr2.quiet_met());
@@ -3740,7 +3880,7 @@ mod tests {
         assert_eq!(tr2.done(t0 + Duration::from_secs(7)), Some((true, false)));
 
         // Counter reset (100 -> 5 -> 9) must reset quiet at every change and record log_resets.
-        let mut tr_reset = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(100.0));
+        let mut tr_reset = DrainTracker::new(t0, 5.0, 40.0, 60.0, Some(100.0), Some(100.0), t0);
         tr_reset.observe(t0 + Duration::from_secs(2), Some(5.0), Some(20.0));
         assert_eq!(tr_reset.log_resets, 1);
         assert_eq!(tr_reset.quiet_ok_samples, 1);
@@ -3759,13 +3899,13 @@ mod tests {
     #[test]
     fn aligned_core_start_bounds_estimate_within_spawn_window() {
         // Exact child start inside [1000, 1600]: now=1700, age=400 -> 1300.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(400)), 1300);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(400)), Some(1300));
         // Clamped below to spawn_before_ms when kernel tick quantization overshoots.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(900)), 1000);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(900)), Some(1000));
         // Clamped above to spawn_healthy_ms.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(20)), 1600);
-        // Fallback when proc_start_age_ms unavailable.
-        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, None), 1000);
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, Some(20)), Some(1600));
+        // Missing child clock must return None rather than falling back to launcher spawn time.
+        assert_eq!(aligned_core_start_ms(1000, 1600, 1700, None), None);
     }
 
     #[test]
@@ -3852,13 +3992,9 @@ mod tests {
 
             // Stopping via stop_child_tree must SIGTERM target_pid (not launcher), wait for the
             // recorder to flush, exit 0 cleanly, and leave zero members in the process group.
-            let outcome = stop_child_tree(
-                &mut child,
-                Some(target_pid),
-                Some(launcher_pid),
-                Duration::from_secs(10),
-            )
-            .await;
+            let mut guard = ProcessGroupGuard::new(Some(launcher_pid));
+            let outcome =
+                stop_child_tree(&mut child, Some(target_pid), &mut guard, Duration::from_secs(10)).await;
             assert!(
                 outcome.elapsed < Duration::from_secs(5),
                 "took {:?}",
@@ -3911,7 +4047,8 @@ mod tests {
                 .unwrap();
             let pg1 = c1.id().unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let o1 = stop_child_tree(&mut c1, Some(pg1), Some(pg1), Duration::from_millis(300)).await;
+            let mut g1 = ProcessGroupGuard::new(Some(pg1));
+            let o1 = stop_child_tree(&mut c1, Some(pg1), &mut g1, Duration::from_millis(300)).await;
             assert!(o1.forced, "stubborn tree must be marked forced: {o1:?}");
             assert!(!o1.graceful, "stubborn tree must not be graceful: {o1:?}");
             assert!(!procstat::pgid_alive(pg1), "stubborn process group must be dead");
@@ -3926,7 +4063,8 @@ mod tests {
                 .unwrap();
             let pg2 = c2.id().unwrap();
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let o2 = stop_child_tree(&mut c2, Some(pg2), Some(pg2), Duration::from_secs(2)).await;
+            let mut g2 = ProcessGroupGuard::new(Some(pg2));
+            let o2 = stop_child_tree(&mut c2, Some(pg2), &mut g2, Duration::from_secs(2)).await;
             assert!(
                 o2.stranded_cleaned,
                 "stranded descendant must be detected: {o2:?}"
@@ -3954,7 +4092,7 @@ mod tests {
                     edge_bin: dir.0.join("missing-edge"),
                     core_dir: dir.0.join("core"),
                     core: Some(c3),
-                    core_pgid: Some(pg3),
+                    core_guard: ProcessGroupGuard::new(Some(pg3)),
                     core_target_pid: Some(pg3),
                     core_started_at_ms: None,
                     api: Core::new(free_port().unwrap(), "test").unwrap(),
@@ -3967,6 +4105,42 @@ mod tests {
             assert!(
                 wait_pgid_gone(pg3, Duration::from_secs(2)).await,
                 "Instance::drop must clean up the entire core process group"
+            );
+
+            // Case 4: cancelling stop_core mid-await must keep ProcessGroupGuard armed and kill group.
+            let c4 = Command::new(&stubborn)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let pg4 = c4.id().unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(procstat::pgid_alive(pg4));
+            let mut inst4 = Instance {
+                work: dir.0.clone(),
+                core_bin: dir.0.join("missing-core"),
+                edge_bin: dir.0.join("missing-edge"),
+                core_dir: dir.0.join("core"),
+                core: Some(c4),
+                core_guard: ProcessGroupGuard::new(Some(pg4)),
+                core_target_pid: Some(pg4),
+                core_started_at_ms: None,
+                api: Core::new(free_port().unwrap(), "test").unwrap(),
+                edges: Vec::new(),
+                edge_id: "edge-1".into(),
+                dns: SocketAddr::from(([127, 0, 0, 1], free_port().unwrap())),
+                upstream: Upstream::start(60).unwrap(),
+            };
+            tokio::select! {
+                _ = inst4.stop_core(Duration::from_secs(30)) => panic!("stubborn child should not stop early"),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            assert!(
+                wait_pgid_gone(pg4, Duration::from_secs(2)).await,
+                "cancelling stop_core mid-await must still clean up the entire process group"
             );
         });
     }

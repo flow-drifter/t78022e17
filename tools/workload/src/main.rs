@@ -23,7 +23,7 @@ mod tls;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -71,7 +71,15 @@ fn main() -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            rt.block_on(scenario::run(args))
+            rt.block_on(async {
+                let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+                let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                tokio::select! {
+                    res = scenario::run(args) => res,
+                    _ = sigint.recv() => bail!("interrupted by SIGINT"),
+                    _ = sigterm.recv() => bail!("terminated by SIGTERM"),
+                }
+            })
         }
         Cmd::Summarize { dir } => scenario::summarize_dir(&dir),
         Cmd::Compare { base, new, out } => {

@@ -58,6 +58,21 @@ impl Core {
         })
     }
 
+    #[cfg(test)]
+    pub fn new_http_for_test(web_port: u16) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self {
+            base: format!("http://127.0.0.1:{web_port}"),
+            password: "test".to_string(),
+            http,
+            auth: Arc::default(),
+            versions: Arc::default(),
+        })
+    }
+
     /// Signs in as `admin` on current builds. Older builds advertise Basic authentication.
     async fn sign_in(&self) -> Result<Auth> {
         let r = self
