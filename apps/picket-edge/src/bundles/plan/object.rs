@@ -1241,13 +1241,10 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     let overlay_budget = u64::from(cfg.memory.overlay_budget_mib).saturating_mul(MIB);
     let reserve = batch::reserve(budget);
     let names = |b: &str| cfg.bundles.contains_key(b) || s.old.is_some_and(|o| o.bundles.contains_key(b));
-    let evictable = s
-        .active
-        .iter()
-        .filter(|(k, _)| !names(k))
-        .fold(0u64, |n, (_, b)| n.saturating_add(to_u64(b.memory_usage())));
-    let resident = to_u64(Bundle::memory_of(s.active.values().map(|b| &**b))).saturating_add(s.outside);
-    let start = resident.saturating_sub(evictable);
+    let retained = to_u64(Bundle::memory_of(
+        s.active.iter().filter(|(k, _)| names(k)).map(|(_, b)| &**b),
+    ));
+    let start = retained.saturating_add(s.outside);
     let mut plan = ObjectPlan {
         modes: BTreeMap::new(),
         tainted: Tainted::default(),

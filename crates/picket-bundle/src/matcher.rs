@@ -1871,6 +1871,9 @@ fn go_ipv6_text(a: &std::net::Ipv6Addr, out: &mut [u8; IPV6_TEXT_CAP]) -> usize 
 
 /// Applies `@@…$dnsrewrite` cancellations on zero-allocation borrowed rewrite views, returning
 /// surviving indices into `seq` without decoding or copying cancelled rewrite payloads.
+///
+/// Mirrors `picket_rules::rewrite::apply_rewrite_exceptions_by` (and AdGuard `urlfilter`, verified
+/// by `urlfilter_expectations_replay`), including leaving `i` unadjusted after `retain`.
 fn filter_rewrite_exceptions(seq: &[&RichCand<'_>]) -> Vec<usize> {
     let borrowed: SmallVec<[(usize, crate::rich::DnsRewriteRef<'_>, bool, bool); 4]> = seq
         .iter()

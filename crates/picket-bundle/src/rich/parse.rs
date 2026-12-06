@@ -132,6 +132,23 @@ impl EntityCache {
         g.meta_bytes()
     }
 
+    /// Adds each retained prefix `Arc<str>` allocation in the cache to `seen` by pointer address
+    /// (so prefixes shared with live [`RichSegment`]s count once) and returns the cache's own
+    /// non-shared map and entry-vector bytes.
+    pub fn allocations(&self, seen: &mut HashMap<*const (), usize>) -> usize {
+        let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut own = hash_map_bytes(&g.by_rules_hash).saturating_add(hash_map_bytes(&g.by_raw_section));
+        for entries in g.by_raw_section.values() {
+            own = own.saturating_add(vec_bytes::<(Arc<str>, Weak<PublicSuffixTrie>)>(
+                entries.capacity(),
+            ));
+            for (prefix, _) in entries {
+                seen.insert(prefix.as_ptr().cast(), arc_str_bytes(prefix));
+            }
+        }
+        own
+    }
+
     fn get_list(&self, hash: &[u8; 32]) -> Option<Arc<PublicSuffixTrie>> {
         let g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         g.by_rules_hash.get(hash).and_then(Weak::upgrade)
@@ -421,10 +438,8 @@ fn skip_json_ws(mut s: &[u8]) -> &[u8] {
 
 /// Returns the maximum raw byte length of any backslash-escaped JSON string inside the single
 /// JSON value at the start of `s` (0 when no string needs unescaping), without allocating.
+/// Stops at the end of that single value so callers passing a slice prefix never scan past it.
 fn max_escaped_string_in_value(s: &[u8]) -> usize {
-    if !s.contains(&b'\\') {
-        return 0;
-    }
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut max_escaped = 0usize;
@@ -475,13 +490,18 @@ fn max_escaped_string_in_value(s: &[u8]) -> usize {
 }
 
 /// Upper bound on `serde_json::Deserializer::from_slice`'s internal unescape `Vec<u8>` scratch
-/// buffer (including doubling capacity) for the JSON value at the start of `s` (0 when unescaped).
+/// buffer for the JSON value at the start of `s` (0 when unescaped).
+///
+/// Covers worst-case `Vec` growth plus reallocation overlap: an initial plain prefix can reserve
+/// `raw` bytes and a subsequent escape push can double capacity to `2 * raw`, with old (`<= raw`)
+/// and new (`<= 2 * raw`) buffers briefly coexisting during `realloc`.
 fn escaped_scratch_bytes(s: &[u8]) -> usize {
     let raw = max_escaped_string_in_value(s);
     if raw == 0 {
         return 0;
     }
-    vec_bytes::<u8>(raw.checked_next_power_of_two().unwrap_or(usize::MAX).max(8))
+    let cap = raw.saturating_mul(2).max(8);
+    vec_bytes::<u8>(cap).saturating_add(vec_bytes::<u8>(raw))
 }
 
 fn deserialize_warm_key<'a>(rest: &'a [u8], budget: &Budget) -> Result<(FileField, &'a [u8]), RichError> {
@@ -738,7 +758,11 @@ fn parse_cold_slice(
     keep_rules: bool,
     budget: &Budget,
 ) -> Result<ParsedFile, RichError> {
-    let scratch = escaped_scratch_bytes(data);
+    let scratch = if data.contains(&b'\\') {
+        escaped_scratch_bytes(data)
+    } else {
+        0
+    };
     if scratch > 0 {
         budget
             .charge::<serde_json::Error>(scratch)

@@ -1507,6 +1507,49 @@ mod tests {
         let warm = RichSegment::from_bytes_within_cached(seg2_json.as_bytes(), peak_escaped, Some(&cache))
             .expect("warm load at exact uncached peak budget must succeed");
         assert_eq!(warm.memory_usage(), ram_escaped);
+
+        // Also test an escaped string in a recognized field (`dnsrewrite.value.Text`) with a large
+        // plain prefix followed by an escape, which actually drives `serde_json`'s internal
+        // unescape `scratch` buffer through an initial `extend_from_slice` + doubling `push`.
+        let plain_prefix = "a".repeat(8192);
+        let rec_escaped = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}\""}}}}}}],"sets":[[0]]}}"#
+        );
+        let rec_plain = format!(
+            r#"{{"format":1,"entities":{ent},"rules":[{{"flags":1,"denyallow_entities":[{{"prefix":"alpha"}}],"dnsrewrite":{{"rcode":0,"rrtype":16,"value":{{"text":"{plain_prefix}a"}}}}}}],"sets":[[0]]}}"#
+        );
+        let (rec_ram, rec_peak_esc) = RichSegment::measure_cost(rec_escaped.as_bytes()).unwrap();
+        let (_rec_ram_p, rec_peak_plain) = RichSegment::measure_cost(rec_plain.as_bytes()).unwrap();
+        assert!(
+            rec_peak_esc >= rec_peak_plain + 3 * 8192,
+            "recognized escaped field peak {rec_peak_esc} must cover 2x Vec growth + realloc overlap over plain peak {rec_peak_plain}"
+        );
+        let warm_rec =
+            RichSegment::from_bytes_within_cached(rec_escaped.as_bytes(), rec_peak_esc, Some(&cache))
+                .expect("warm load of recognized escaped field at exact peak succeeds");
+        assert_eq!(warm_rec.memory_usage(), rec_ram);
         drop(held);
+    }
+
+    #[test]
+    fn entity_cache_allocations_dedups_prefixes_with_live_segments() {
+        let cache = EntityCache::new();
+        let json = br#"{"format":1,"entities":[{"prefix":"sharedprefix","rules":[{"rule":"com","icann":true}]}],"rules":[{"flags":1,"denyallow_entities":[{"prefix":"sharedprefix"}]}],"sets":[[0]]}"#;
+        let seg = RichSegment::from_bytes_within_cached(json, MAX_RICH_MEMORY, Some(&cache)).unwrap();
+
+        let mut seen = HashMap::new();
+        seg.allocations(&mut seen);
+        let seg_sum: usize = seen.values().sum();
+        assert_eq!(seg_sum, seg.memory_usage());
+
+        // Inserting cache allocations into the same map must not double-count the shared `Arc<str>` prefix.
+        let tables_only = cache.allocations(&mut seen);
+        let combined: usize = seen.values().sum::<usize>().saturating_add(tables_only);
+        assert!(
+            combined < seg.memory_usage() + cache.metadata_bytes(),
+            "shared prefix must be counted once: combined={combined}, sum={}",
+            seg.memory_usage() + cache.metadata_bytes()
+        );
+        assert_eq!(seen.values().sum::<usize>(), seg_sum);
     }
 }

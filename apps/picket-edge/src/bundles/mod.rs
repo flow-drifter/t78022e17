@@ -1619,20 +1619,20 @@ impl BundleManager {
     }
 
     /// The memory the bundle budget holds now (#153 §5.2): every active, staged, and pending
-    /// bundle (shared allocations once), the running verdict directories, retired ones readers
-    /// still hold, replaced parts past their deadline beyond active/staged allocations, and
-    /// entity cache metadata.
+    /// bundle plus entity cache prefixes and tables (shared allocations once), the running verdict
+    /// directories, retired ones readers still hold, and replaced parts past their deadline beyond
+    /// active/staged allocations.
     fn resident(&self, edge: &Edge) -> usize {
         let mut seen = self.active_allocations(edge);
         self.collect_staged_allocations(None, &mut seen);
-        let bundles = alloc_sum(&seen);
+        let cache_tables = self.entities.allocations(&mut seen);
+        let bundles = alloc_sum(&seen).saturating_add(cache_tables);
         let lingering = self.lingering_bytes_beyond(&seen);
         let running = self.running_directory_bytes();
         bundles
             .saturating_add(running)
             .saturating_add(self.retired_directory_bytes(running))
             .saturating_add(lingering)
-            .saturating_add(self.entities.metadata_bytes())
     }
 
     /// Adds the allocations of the staged and pending versions built so far (`except` omitted) to
@@ -2287,7 +2287,6 @@ impl BundleManager {
         let cold_ok = store::cold_root(edge).is_some();
         let (peak, evict) = {
             let ab = edge.active().bundles.clone();
-            let entities_meta = self.entities.metadata_bytes();
             let mut steady_seen = HashMap::new();
             let mut fixed_seen = HashMap::new();
             let mut ov = overlays;
@@ -2321,6 +2320,8 @@ impl BundleManager {
                     evictable.push((Arc::clone(k), &**b));
                 }
             }
+            let steady_cache_tables = self.entities.allocations(&mut steady_seen);
+            let peak_cache_tables = self.entities.allocations(&mut fixed_seen);
             let running = self.sets.load();
             let running_bytes = running
                 .values()
@@ -2328,7 +2329,7 @@ impl BundleManager {
             let retired = self.retired_directory_bytes(running_bytes);
             let mut total = alloc_sum(&steady_seen)
                 .saturating_add(scalar_steady)
-                .saturating_add(entities_meta);
+                .saturating_add(steady_cache_tables);
             let targets = self
                 .target_dirs
                 .lock()
@@ -2374,7 +2375,7 @@ impl BundleManager {
             let overhead = scalar_peak
                 .saturating_add(running_bytes)
                 .saturating_add(retired)
-                .saturating_add(entities_meta);
+                .saturating_add(peak_cache_tables);
             self.plan_fit_evictions(cfg, budget, &fixed_seen, &evictable, overhead, retired, &held)?
         };
         if evict.is_empty() {
@@ -4315,10 +4316,7 @@ impl BundleManager {
                 )
             })
             .collect();
-        let running = self.running_directory_bytes();
-        let retired = self.retired_directory_bytes(running);
-        let lingering = self.lingering_bytes(edge);
-        let entities_meta = self.entities.metadata_bytes();
+        let (outside, waitable) = self.plan_outside(&ab, cfg, active.config.as_deref());
         let target = ActivationTarget {
             config: Arc::clone(cfg),
             ..t.clone()
@@ -4331,16 +4329,40 @@ impl BundleManager {
             sets: &sets,
             set_heads: &set_heads,
             cold_ok,
-            outside: to(running
-                .saturating_add(retired)
-                .saturating_add(lingering)
-                .saturating_add(entities_meta)),
-            waitable: to(retired.saturating_add(lingering)),
+            outside: to(outside),
+            waitable: to(waitable),
             leftover: self.leftover.load(Relaxed),
             step_by_step: self.step_by_step(),
             split_staged: self.split_staged(),
         });
         Ok((plan, heads))
+    }
+
+    /// Computes `(outside, waitable)` for [`plan::object::plan_object`] relative to the bundles
+    /// retained by `cfg` or `old`: running/retired verdict directories, live lingering allocations
+    /// not owned by retained bundles (keeping reader-pinned tries shared only with evictable
+    /// bundles in the post-eviction estimate), and deduplicated entity cache tables/prefixes.
+    fn plan_outside(&self, ab: &ActiveBundles, cfg: &Desired, old: Option<&Desired>) -> (usize, usize) {
+        let names = |k: &str| cfg.bundles.contains_key(k) || old.is_some_and(|o| o.bundles.contains_key(k));
+        let mut retained_seen = HashMap::new();
+        for (k, b) in &ab.bundles {
+            if names(k) {
+                b.allocations(&mut retained_seen);
+            }
+        }
+        let retained_bundles = alloc_sum(&retained_seen);
+        let cache_tables = self.entities.allocations(&mut retained_seen);
+        let entities_extra = alloc_sum(&retained_seen)
+            .saturating_add(cache_tables)
+            .saturating_sub(retained_bundles);
+        let lingering = self.lingering_bytes_beyond(&retained_seen);
+        let running = self.running_directory_bytes();
+        let retired = self.retired_directory_bytes(running);
+        let outside = running
+            .saturating_add(retired)
+            .saturating_add(lingering)
+            .saturating_add(entities_extra);
+        (outside, retired.saturating_add(lingering))
     }
 
     /// Admits an attempt by its object's plan `p` (#153 §5.3): `None` when the plan runs (normal
@@ -4396,14 +4418,23 @@ impl BundleManager {
         let to = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let (keys, bytes) = {
             let ab = edge.active().bundles.clone();
-            p.modes
-                .iter()
-                .filter(|(_, m)| matches!(m, Mode::Evicted))
-                .filter_map(|(k, _)| ab.bundles.get_key_value(k.as_str()))
-                .fold((Vec::new(), 0u64), |(mut ks, n), (k, b)| {
-                    ks.push(Arc::clone(k));
-                    (ks, n.saturating_add(to(b.memory_usage())))
-                })
+            let mut keys: Vec<Arc<str>> = Vec::new();
+            let mut retained_seen = HashMap::new();
+            let mut all_seen = HashMap::new();
+            for (k, b) in &ab.bundles {
+                b.allocations(&mut all_seen);
+                if p.modes.get(&**k).is_some_and(|m| matches!(m, Mode::Evicted)) {
+                    keys.push(Arc::clone(k));
+                } else {
+                    b.allocations(&mut retained_seen);
+                }
+            }
+            let _ = self.entities.allocations(&mut retained_seen);
+            let _ = self.entities.allocations(&mut all_seen);
+            let with_retained =
+                alloc_sum(&retained_seen).saturating_add(self.lingering_bytes_beyond(&retained_seen));
+            let with_all = alloc_sum(&all_seen).saturating_add(self.lingering_bytes_beyond(&all_seen));
+            (keys, to(with_all.saturating_sub(with_retained)))
         };
         let needed = p.batches.iter().any(|b| b.peak.saturating_add(bytes) > p.budget);
         if keys.is_empty() || !needed {
@@ -6085,16 +6116,16 @@ impl BundleManager {
         replaced: usize,
     ) -> verdicts::DirectoryRoom {
         let bundle_budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
-        let active_seen = self.active_allocations(edge);
-        let bundle_bytes = alloc_sum(&active_seen);
+        let mut active_seen = self.active_allocations(edge);
+        let cache_tables = self.entities.allocations(&mut active_seen);
+        let bundle_bytes = alloc_sum(&active_seen).saturating_add(cache_tables);
         let running = self.sets.load();
         let running_bytes = running
             .values()
             .fold(0usize, |n, s| n.saturating_add(s.set.index_bytes()));
         let resident = bundle_bytes
             .saturating_add(running_bytes)
-            .saturating_add(self.lingering_bytes_beyond(&active_seen))
-            .saturating_add(self.entities.metadata_bytes());
+            .saturating_add(self.lingering_bytes_beyond(&active_seen));
         let resident = prepared.iter().fold(resident, |n, p| {
             n.saturating_add(
                 p.active
@@ -6131,8 +6162,10 @@ impl BundleManager {
                 overlays = overlays.saturating_add(bundle.overlay_bytes());
             }
         }
+        let cache_tables = self.entities.allocations(&mut steady_seen);
+        let _ = self.entities.allocations(&mut full_seen);
         let steady_bundles = alloc_sum(&steady_seen);
-        let mut resident = steady_bundles.saturating_add(self.entities.metadata_bytes());
+        let mut resident = steady_bundles.saturating_add(cache_tables);
         // Activation layers go at the config swap (#153 §3.2): out of the steady state, still in
         // the room retired directories need meanwhile.
         let layers = alloc_sum(&full_seen).saturating_sub(steady_bundles);
@@ -7686,5 +7719,52 @@ mod tests {
                 .is_err(),
             "evicting dropped cannot free the shared trie still owned by kept"
         );
+    }
+
+    #[test]
+    fn plan_outside_keeps_lingering_trie_bytes_shared_only_with_evictable_bundle() {
+        let mgr = BundleManager::new(crate::metrics::Metrics::new(), BundleTuning::default());
+        let cache = EntityCache::new();
+        let lingered = Arc::new(test_bundle_with_entity("old", "old.example", Some("pin"), &cache));
+        let evictable = Arc::new(test_bundle_with_entity(
+            "evict",
+            "ev.example",
+            Some("pin"),
+            &cache,
+        ));
+        let retained = Arc::new(test_bundle_with_entity("keep", "keep.example", None, &cache));
+
+        let shared_trie =
+            lingered.memory_usage() + evictable.memory_usage() - Bundle::memory_of([&*lingered, &*evictable]);
+        assert!(shared_trie > 0);
+
+        let h = Held::of(Arc::downgrade(&lingered));
+        let weak = h.weak;
+        mgr.lingering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Lingering {
+                held: Box::new(move || weak.strong_count() > 0),
+                collect: h.collect,
+            });
+
+        let mut ab = ActiveBundles::default();
+        ab.bundles.insert("evict".into(), Arc::clone(&evictable));
+        ab.bundles.insert("keep".into(), Arc::clone(&retained));
+
+        let mut cfg = Desired::default();
+        cfg.bundles.insert("keep".into(), "head-keep".into());
+
+        // Because `evict` is not retained by `cfg` or `old`, `plan_outside` must include the
+        // reader-pinned trie shared with `evict` in both `outside` and `waitable`.
+        let (outside_held, waitable_held) = mgr.plan_outside(&ab, &cfg, None);
+        let expected_lingering = Bundle::memory_of([&*retained, &*lingered]) - retained.memory_usage();
+        assert_eq!(waitable_held, expected_lingering);
+        assert!(outside_held >= waitable_held);
+
+        // Once the reader drops `lingered`, waitable drops to 0.
+        drop(lingered);
+        let (_outside_freed, waitable_freed) = mgr.plan_outside(&ab, &cfg, None);
+        assert_eq!(waitable_freed, 0);
     }
 }
