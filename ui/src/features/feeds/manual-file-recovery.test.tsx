@@ -1290,16 +1290,19 @@ describe("manual file recovery on GET /file failure", () => {
       await user.upload(within(dialog).getByLabelText("File"), new File(["||early-pick.example^\n"], "early.txt"));
       await within(dialog).findByText(/a plain list file/, undefined, T);
 
+      // Submit before either read has supplied the dialog's base.
+      const statusReads = core.st.statusReads;
+      await user.click(within(dialog).getByRole("button", { name: "Import" }));
+      await waitFor(() => expect(core.st.statusReads).toBeGreaterThan(statusReads), T);
       await act(async () => releaseFirst());
       await screen.findByTestId("code-editor", undefined, T);
 
       const backupB = core.replace("||replaced-healthy-b.example^\n", "2026-11-20T08:00:00.000000Z");
+      act(() => resync(queryClient, true));
       holdStatus = false;
       await act(async () => releaseStatus());
-      act(() => resync(queryClient, true));
       await waitFor(() => expect(editorView().state.doc.toString()).toBe("||replaced-healthy-b.example^\n"), T);
 
-      await user.click(within(dialog).getByRole("button", { name: "Import" }));
       expect(await within(dialog).findByText(/The file changed since this page read it/, undefined, T)).toBeInTheDocument();
       expect(sentVersions).toEqual([versionA]);
 

@@ -177,17 +177,16 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
   const [failed, setFailed] = React.useState<string | null>(null);
   // Keep the first base shown to this dialog, including recovery or editor data that arrives
   // after opening or choosing a source. An explicit retry after a 409 can read the current version.
-  const [boundBase, setBoundBase] = React.useState<{ version: string | null } | null>(() => (manual ? displayedBaseVersion(qc, id, line) : null));
-  React.useEffect(() => {
-    if (!manual || boundBase !== null) return;
+  const boundBase = React.useRef(manual ? displayedBaseVersion(qc, id, line) : null);
+  React.useLayoutEffect(() => {
+    if (!manual || boundBase.current) return;
     const bindDisplayed = () => {
-      const shown = getDisplayedBase(line);
-      if (shown) setBoundBase((first) => first ?? shown);
+      boundBase.current ??= getDisplayedBase(line);
     };
     const unsubscribe = subscribeDisplayedBase(line, bindDisplayed);
     bindDisplayed();
     return unsubscribe;
-  }, [manual, boundBase, line]);
+  }, [manual, line]);
   const [retryFresh, setRetryFresh] = React.useState(false);
   const kind = src.info?.kind ?? "list";
   useUiEvent((ev) => {
@@ -210,8 +209,10 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
       return pageWrite(
         line,
         async () => {
-          const base = await importBaseVersion(qc, id, line, retryFresh, boundBase);
+          const observed = await importBaseVersion(qc, id, line, retryFresh, boundBase.current);
           const { body, kind: sent } = await importBody(src);
+          // The first displayed version can arrive while status or the upload body is being read.
+          const base = !retryFresh && boundBase.current ? boundBase.current.version : observed;
           return request<Imported>("POST", `/feeds/${encodeURIComponent(id)}/import`, { query: { mode, base_version: base ?? undefined, ...importIntoQuery(sent, feed) }, body });
         },
         (r) => {
@@ -304,10 +305,7 @@ export function ImportIntoDialog({ feed, line, onClose, onDone }: { feed: FeedDe
             value={src}
             onChange={(v) => {
               setSrc(v);
-              if (manual && boundBase === null && hasSource(v)) {
-                const shown = displayedBaseVersion(qc, id, line);
-                if (shown) setBoundBase((first) => first ?? shown);
-              }
+              if (manual && hasSource(v)) boundBase.current ??= displayedBaseVersion(qc, id, line);
               setRetryFresh(false);
               setFailed(null);
               m.reset();
