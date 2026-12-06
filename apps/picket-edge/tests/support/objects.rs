@@ -912,15 +912,15 @@ fn read_unshielded(rev: &ObjectRevision, profiles: &BTreeSet<String>) -> BTreeSe
     out
 }
 
-/// The client entry serving a query from `source` under `rev`, as [`profile_of`] picks it: the
-/// most specific range holding it among the entries with a profile, ties to the first listed.
+/// The naming client supplies rule names and tags even when another entry supplies the profile.
+/// The most specific matching range wins, with ties going to the first listed entry.
 /// `None`: no entry, so no client name or tag.
 fn entry_of(rev: &ObjectRevision, source: IpAddr) -> Option<usize> {
     let mut holding: Vec<(u32, usize)> = CLIENTS
         .iter()
         .zip(&rev.clients)
         .enumerate()
-        .filter(|(_, ((_, range, _), p))| p.is_some() && holds(range, source))
+        .filter(|(_, ((_, range, _), _))| holds(range, source))
         .map(|(i, ((_, range, _), _))| (range.split_once('/').map_or(32, |(_, b)| b.parse().unwrap()), i))
         .collect();
     holding.sort_by_key(|(bits, i)| (std::cmp::Reverse(*bits), *i));
@@ -958,10 +958,13 @@ pub struct Untouched {
     /// (#120): a split bundle that swaps under a layer or the fast path decides them, and an
     /// allow bundle the transitional lists add allows them.
     pub transitional: Vec<bool>,
-    /// Of `transitional`, those the lists are what keeps unblocked: a split bundle of the running
-    /// profile's block list decides them and its target version blocks the name for the client
-    /// asking, and no allow bundle of the running list allows it in either revision.
-    pub shielded: Vec<bool>,
+    /// Of `transitional`, the candidates the lists are what keeps unblocked, by the rules: the
+    /// split bundle named here, in the running profile's block list, blocks the name for the
+    /// client asking in its target version and decides nothing of it in the running one, while
+    /// nothing before it in that ladder can decide the query ([`shield_of`]). Whether a
+    /// publication serves that bundle at its target, where the name would then be blocked
+    /// without the lists, is the publication's to say.
+    pub shielded: Vec<Option<String>>,
 }
 
 /// The queries a degraded transition leaves alone (#153 §3.9): those union mode keeps unblocked,
@@ -1094,42 +1097,75 @@ pub fn untouched(
             && added
                 .get(&p)
                 .is_some_and(|specs| specs.iter().any(|s| allows(s, &q.name)));
-        // Evidence the lists matter: a split bundle the running profile's block list reads
-        // decides the name, its target version blocks it for this client, and the running allow
-        // list allows it in neither revision.
-        let shielded = by_lists && {
-            let entry = entry_of(old, q.client);
-            let running = old
-                .profiles
-                .get(&p)
-                .map(|s| s.allow.as_slice())
-                .unwrap_or_default();
-            let unlisted = running.iter().all(|b| {
-                [old, new]
-                    .iter()
-                    .filter_map(|r| r.bundles.get(b))
-                    .all(|s| !allows(s, &q.name))
-            });
-            let blocks = old
-                .profiles
-                .get(&p)
-                .map(|s| s.block.as_slice())
-                .unwrap_or_default();
-            unlisted
-                && deciding.iter().any(|(b, _)| {
-                    blocks.contains(b)
-                        && new
-                            .bundles
-                            .get(*b)
-                            .is_some_and(|s| outcome_of(s, &q.name, entry) == Outcome::Block)
-                })
-        };
+        let shielded = by_lists
+            .then(|| shield_of(old, new, &p, split, modes, q, &mut allows))
+            .flatten();
         out.all.push(by_unions || by_lists);
         out.unions.push(by_unions && !deciding.is_empty());
         out.transitional.push(by_lists);
         out.shielded.push(shielded);
     }
     out
+}
+
+/// The split bundle that, by the rules, blocks query `q` in its target version once the running
+/// profile `p`'s ladder reaches it with the transitional allow lists absent (#120): the first
+/// terminal decision of that ladder as the running config orders it, for the naming client
+/// ([`entry_of`]). `None` when the ladder can end elsewhere first.
+///
+/// Step 2, the running allow list: no bundle of it may allow the name in some state. A bundle
+/// the same in both revisions decides as its rules do; a changing one may serve parts of each
+/// (union mode retains the old beside the new), so it must write no rule bearing on the name.
+/// Step 3, the running block list in order: a bundle before the candidate must be unable to end
+/// the ladder (a block, a rewrite or a host mapping) in either revision, and one that can mix
+/// beyond them (union mode, unprotected) must write no rule bearing on the name; under a layer
+/// or the fast path, as a whole step or unchanged, its state blocks nothing both versions leave
+/// unblocked and answers as both do (§3.2). The candidate is split, swaps under a layer or the
+/// fast path, decides nothing of the name in the running version and blocks it in the target's:
+/// with every part at the target's, its layer holds no allow item of the running version for the
+/// name, so the target's block decides.
+fn shield_of(
+    old: &ObjectRevision,
+    new: &ObjectRevision,
+    p: &str,
+    split: &[String],
+    modes: &BTreeMap<String, String>,
+    q: &ObjectQuery,
+    allows: &mut impl FnMut(&BundleSpec, &str) -> bool,
+) -> Option<String> {
+    let running = old.profiles.get(p)?;
+    let entry = entry_of(old, q.client);
+    let versions =
+        |b: &String| -> Vec<&BundleSpec> { [old, new].iter().filter_map(|r| r.bundles.get(b)).collect() };
+    let bears = |b: &String| versions(b).iter().any(|s| decides(s, &q.name));
+    for b in &running.allow {
+        let v = versions(b);
+        let fixed = v.windows(2).all(|w| w[0] == w[1]);
+        if (fixed && v.iter().any(|s| allows(s, &q.name))) || (!fixed && bears(b)) {
+            return None;
+        }
+    }
+    let mode = |b: &String| modes.get(b).map_or("", String::as_str);
+    for b in &running.block {
+        let kept = mode(b) == "FastPath" || mode(b).starts_with("Layer(");
+        let outcome = |r: &ObjectRevision| r.bundles.get(b).map(|s| outcome_of(s, &q.name, entry));
+        if split.contains(b)
+            && kept
+            && outcome(old) == Some(Outcome::None)
+            && outcome(new) == Some(Outcome::Block)
+        {
+            return Some(b.clone());
+        }
+        let terminal = [old, new]
+            .iter()
+            .filter_map(|r| outcome(r))
+            .any(|o| !matches!(o, Outcome::None | Outcome::Exception));
+        let mixes = mode(b).starts_with("Union") || mode(b).starts_with("Unprotected");
+        if terminal || (mixes && bears(b)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// True when `rev` blocks a CNAMED query although no bundle its profile reads writes a rule for

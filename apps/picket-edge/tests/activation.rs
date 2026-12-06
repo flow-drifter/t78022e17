@@ -7886,9 +7886,10 @@ struct ObjectCoverage {
     /// them unblocked (#120): an added allow bundle allows them, and every split bundle deciding
     /// them swaps under a layer or the fast path ([`objects::untouched`]).
     transitional_covered: usize,
-    /// Of those, the ones the lists are what keeps unblocked: a split bundle of the running
-    /// profile's block list blocks the name in its target version, and the running allow list
-    /// allows it in neither revision.
+    /// Of those, the ones the lists are what keeps unblocked at that publication, by the rules
+    /// and the parts it serves: the running ladder reaches nothing that can decide the query
+    /// before a split bundle that blocks it in its target version, and the publication serves
+    /// that bundle at its target (`objects::Untouched::shielded`, [`at_head`]).
     transitional_shielded: usize,
 }
 
@@ -7933,9 +7934,11 @@ impl ObjectCoverage {
     /// swapped a part. `transitional_held` counts what a publication serving the transitional
     /// allow lists held, which shows the assertion reached those publications, not that the lists
     /// are what keeps those queries unblocked. `transitional_covered` counts the ones held there
-    /// only because the lists allow them (#120), and `transitional_shielded` those of them a
-    /// split bundle's target version blocks: the gate fails on them without the lists, which a
-    /// mutation removing the runtime shows.
+    /// only because the lists allow them (#120), and `transitional_shielded` those of them the
+    /// rules say the publication would block without the lists: the ladder's first terminal
+    /// decision is a split bundle's target block, and the publication serves that bundle at its
+    /// target head. That is the rules' account; that the edge blocks them without the lists is
+    /// what a mutation removing the runtime shows (record 0180).
     fn note(
         &mut self,
         p: &objects::ObjectPublication,
@@ -7962,7 +7965,39 @@ impl ObjectCoverage {
                     .count()
             };
             self.transitional_covered += asserted(&held.transitional);
-            self.transitional_shielded += asserted(&held.shielded);
+            let served: Vec<bool> = held
+                .shielded
+                .iter()
+                .map(|b| {
+                    b.as_ref().is_some_and(|b| {
+                        let (Some(v), Some(h)) = (p.versions.get(b), held.target.get(b)) else {
+                            return false;
+                        };
+                        at_head(v, h)
+                    })
+                })
+                .collect();
+            self.transitional_shielded += asserted(&served);
+        }
+    }
+}
+
+/// True when version `v` of a bundle serves head `head` in every part (a layer aside): every
+/// hot, cold and IP shard and every segment is that head's, nothing mid-move, nothing retained.
+fn at_head(v: &BundleVersion, head: &str) -> bool {
+    let short = picket_api::ids::short_id(head);
+    match v {
+        BundleVersion::Plain(h) => h == short,
+        BundleVersion::Parts(p) => {
+            p.shards
+                .values()
+                .chain(p.ip_shards.values())
+                .chain(p.segments.values())
+                .all(|h| h == short)
+                && p.cold_shards
+                    .values()
+                    .all(|c| matches!(c, picket_api::logs::ColdShardVersion::One(h) if h == short))
+                && p.previous.is_none()
         }
     }
 }
@@ -8034,6 +8069,103 @@ async fn object_transitions_degraded_never_block_what_the_split_leaves_alone() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_transitions_under_random_headroom_never_block_what_every_revision_allows() {
     object_gate(Gate::Headroom).await;
+}
+
+/// Ordinary fixtures for the transitional runtime's candidates (#120, `objects::untouched`): the
+/// target's `default` adds the allow bundle `x`, allowing the name, and the split block bundle
+/// `a` of `default`'s running block list writes a rule for it only in the target. Every query
+/// is held, as the lists allow it; whether `a` is what the lists keep from blocking it follows
+/// the naming client (the most specific entry holding the address, with or without a profile,
+/// supplies `$client` names and `$ctag` tags, whichever entry supplies the profile) and the
+/// ladder's first terminal decision (an earlier rewrite answers before `a` is reached).
+#[test]
+fn transitional_candidates_follow_the_naming_client_and_the_ladders_first_decision() {
+    use objects::{BundleSpec, ObjectQuery, ObjectRevision, ProfileSpec};
+    use picket_rules::matcher::BundlePurpose;
+    let n = objects::SHIELDED;
+    let spec = |purpose, rules: &[String]| BundleSpec {
+        purpose,
+        rules: rules.to_vec(),
+        cold: Default::default(),
+        cap: 4,
+        decides: rules
+            .iter()
+            .any(|r| r.contains(&format!("||{n}^")))
+            .then(|| n.to_owned())
+            .into_iter()
+            .collect(),
+    };
+    // tablet and laptop and lab-pi have no profile; lab, the /24 lab-pi is inside, has one.
+    let clients = vec![None, None, Some("default".to_owned()), None];
+    let filler = |b: &str| format!("||filler-{b}.demo^");
+    let revisions = |c: &[String], a: &[String]| {
+        let mut block = vec!["a".to_owned()];
+        let mut bundles = std::collections::BTreeMap::new();
+        bundles.insert("a".to_owned(), spec(BundlePurpose::Block, &[filler("a")]));
+        if !c.is_empty() {
+            block.insert(0, "c".to_owned());
+            bundles.insert("c".to_owned(), spec(BundlePurpose::Block, c));
+        }
+        let profile = |allow: &[&str]| ProfileSpec {
+            allow: allow.iter().map(|b| (*b).to_owned()).collect(),
+            block: block.clone(),
+            ..ProfileSpec::default()
+        };
+        let old = ObjectRevision {
+            bundles: bundles.clone(),
+            profiles: [("default".to_owned(), profile(&[]))].into(),
+            clients: clients.clone(),
+            provider: None,
+        };
+        bundles.insert("a".to_owned(), spec(BundlePurpose::Block, a));
+        bundles.insert("x".to_owned(), spec(BundlePurpose::Allow, &[format!("||{n}^")]));
+        let new = ObjectRevision {
+            bundles,
+            profiles: [("default".to_owned(), profile(&["x"]))].into(),
+            clients: clients.clone(),
+            provider: None,
+        };
+        (old, new)
+    };
+    let sources = ["10.0.0.2", "10.0.1.5", "10.0.1.7", "192.168.9.9"];
+    let queries: Vec<ObjectQuery> = sources
+        .iter()
+        .map(|s| ObjectQuery {
+            client: s.parse().unwrap(),
+            name: n.to_owned(),
+        })
+        .collect();
+    let modes: std::collections::BTreeMap<String, String> =
+        [("a", "FastPath"), ("c", "Unchanged"), ("x", "Added")]
+            .iter()
+            .map(|(b, m)| ((*b).to_owned(), (*m).to_owned()))
+            .collect();
+    let candidates = |c: &[String], a: &[String]| {
+        let (old, new) = revisions(c, a);
+        let u = objects::untouched(&old, &new, &["a".to_owned()], &modes, &queries);
+        assert!(
+            u.transitional.iter().all(|h| *h),
+            "every query held by the lists: {u:?}"
+        );
+        u.shielded
+            .iter()
+            .map(|b| b.as_deref() == Some("a"))
+            .collect::<Vec<bool>>()
+    };
+    let block = format!("||{n}^");
+    // A target exception for the named client: the laptop (no profile of its own) gets it.
+    let excepted = [filler("a"), block.clone(), format!("@@||{n}^$client=laptop")];
+    assert_eq!(candidates(&[], &excepted), [false, true, true, true]);
+    // A target block for the tag: lab-pi, more specific than the lab range whose profile it is
+    // served by, names the client and carries `kids`; the rest of the lab doesn't.
+    let tagged = [filler("a"), format!("||{n}^$ctag=kids")];
+    assert_eq!(candidates(&[], &tagged), [false, false, true, false]);
+    // An earlier rewrite in the running ladder answers before `a`: no candidate, and with it
+    // gone, every client is one.
+    let plain = [filler("a"), block.clone()];
+    let rewrite = [filler("c"), format!("||{n}^$dnsrewrite=10.8.0.1")];
+    assert_eq!(candidates(&rewrite, &plain), [false; 4]);
+    assert_eq!(candidates(&[filler("c")], &plain), [true; 4]);
 }
 
 async fn object_gate(gate: Gate) {
@@ -8133,9 +8265,12 @@ struct Held {
     all: Vec<bool>,
     unions: Vec<bool>,
     /// Held only because the transitional allow lists keep them unblocked (#120), and of those,
-    /// the ones a split bundle's target version blocks ([`objects::Untouched`]).
+    /// the split bundle whose target version the rules say blocks them without the lists
+    /// ([`objects::Untouched`]).
     transitional: Vec<bool>,
-    shielded: Vec<bool>,
+    shielded: Vec<Option<String>>,
+    /// The target's head id of each bundle, for what a publication serves of it.
+    target: std::collections::BTreeMap<String, String>,
     /// The attempt ran as a degraded transition, so a publication whose allow lists differ from
     /// O's is serving the transitional runtime's and not just a changed config's.
     degraded: bool,
@@ -8145,6 +8280,7 @@ fn held_queries(
     x: &Executed,
     old: &objects::ObjectRevision,
     new: &objects::ObjectRevision,
+    target: &std::collections::BTreeMap<String, String>,
     queries: &[objects::ObjectQuery],
     cov: &mut ObjectCoverage,
 ) -> Held {
@@ -8156,7 +8292,8 @@ fn held_queries(
             all: vec![true; queries.len()],
             unions: vec![false; queries.len()],
             transitional: vec![false; queries.len()],
-            shielded: vec![false; queries.len()],
+            shielded: vec![None; queries.len()],
+            target: target.clone(),
             degraded: false,
         };
     }
@@ -8170,6 +8307,7 @@ fn held_queries(
         unions: u.unions,
         transitional: u.transitional,
         shielded: u.shielded,
+        target: target.clone(),
         degraded: true,
     }
 }
@@ -8661,7 +8799,7 @@ async fn check_object_transition(
     let mut t2 = t2.map(|(rev, heads, reference, resident)| {
         let ids = publish_heads(&core, &heads);
         let cfg = rev.config(&up, &ids, &publish_sets(&core, &rev));
-        (rev, reference, resident, cfg)
+        (rev, reference, resident, cfg, ids)
     });
     // The way back: O again, under its own budget with random headroom.
     let mut back_cfg = old_cfg.clone();
@@ -8815,7 +8953,7 @@ async fn check_object_transition(
                     .map(|p| p.executed.clone())
                     .unwrap_or_default();
                 cov.merged += usize::from(merged_undo(&x));
-                let held = held_queries(&x, &old, &new, &queries, cov);
+                let held = held_queries(&x, &old, &new, &new_ids, &queries, cov);
 
                 // Another publisher's under O before the attempt's first.
                 for p in &all[..start] {
@@ -8849,15 +8987,17 @@ async fn check_object_transition(
 
     // Core skipped T, which never went live, or superseded it before its attempt started: T2 is
     // the target from here on, the way there and back held to O's and T2's answers.
-    let (new, ref_new, new_cfg, (to, from)) = match t2 {
-        Some((rev, reference, _, cfg)) if t_failed => {
+    let (new, ref_new, new_cfg, new_ids, (to, from)) = match t2 {
+        Some((rev, reference, _, cfg, ids)) if t_failed => {
             cov.skipped += 1;
-            (rev, reference, cfg, (" to T2", " from T2"))
+            (rev, reference, cfg, ids, (" to T2", " from T2"))
         }
-        Some((rev, reference, _, cfg)) if supersede => (rev, reference, cfg, (" to T2", " from T2")),
+        Some((rev, reference, _, cfg, ids)) if supersede => {
+            (rev, reference, cfg, ids, (" to T2", " from T2"))
+        }
         _ => {
             cov.retried += usize::from(t_failed);
-            (new, ref_new, new_cfg, ("", ""))
+            (new, ref_new, new_cfg, new_ids, ("", ""))
         }
     };
     // The target the transition runs to, drawn or substituted: what it exercises counts here,
@@ -8941,7 +9081,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(fwd.as_ref().map(|p| p.executed.clone()));
     records(&forward, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &old, &new, &queries, cov);
+    let held = held_queries(&x, &old, &new, &new_ids, &queries, cov);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, &at_old, &held), &revisions);
         v.intermediate(&forward, &queries, &revisions, &p.seen, &upstream, &held.all);
@@ -8977,7 +9117,7 @@ async fn check_object_transition(
         .map_or_else(|| r.edge.bundles.executed(), |p| p.executed.clone());
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
-    let held = held_queries(&x, &new, &old, &queries, cov);
+    let held = held_queries(&x, &new, &old, &old_ids, &queries, cov);
     let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
         cov.note(p, &held, served_transitional(p, start, &held), &back_revisions);

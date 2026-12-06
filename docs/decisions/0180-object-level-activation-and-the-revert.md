@@ -1341,15 +1341,27 @@ objects differ and those figures are history, not a current reading. The cases:
   exposes; a split bundle in union mode, swapping unprotected or as a whole step still drops the
   query. Counters: `transitional_covered`, the queries held this way at a publication of the
   transitional runtime and unblocked in both revisions, and `transitional_shielded`, those of them
-  that a split bundle of the running profile's block list blocks in its target version for the
-  client asking, while no allow bundle of the running list allows them in either revision: the ones
-  the lists are what keeps unblocked. Left to the draw the second came up in 4 of the 42 seeds of 48
-  not built for it and none of the suite's first eight (`transitional_covered` alone in seed 0), so
-  one degraded seed in eight (seed 3, which neither fails nor is superseded) is built for it
+  the rules say that publication would block without the lists. That count is the rules' account,
+  not the edge's behaviour: a query counts where the running profile's ladder, in its order and for
+  the naming client (the most specific entry holding the address, whether or not another entry
+  supplies the profile, gives the `$client` name and `$ctag` tags), reaches nothing that can decide
+  it first (no allow bundle of the running list that can allow it, no earlier block bundle that
+  blocks, rewrites or maps it in either revision or can mix beyond them), and then a split bundle
+  that decides nothing of the name in the running version and blocks it in the target's
+  (`objects::shield_of`); and only at a publication serving that bundle at its target head in every
+  part, where its layer holds no allow item of the running version for the name. Fixtures pin the
+  two exceptions the first version of the counter missed
+  (`transitional_candidates_follow_the_naming_client_and_the_ladders_first_decision`): a target
+  `$client` exception for a client entry with no profile of its own, a `$ctag` block for a more
+  specific entry with none inside a range that has one, and an earlier rewrite in the running
+  ladder, which answers before the split bundle is reached. The edge's behaviour is the mutation
+  below. Left to the draw the second counter came up in 3 of the 42 seeds of 48 not built for it and
+  none of the suite's first eight (`transitional_covered` alone in seed 0), so one degraded seed in
+  eight (seed 3, which neither fails nor is superseded) is built for it
   (`objects::shield_by_transitional_lists`): the target's `default` adds the allow bundle `x`, the
   same in both revisions and allowing `track.demo`, while `a`, first in `default`'s block list in
   both and in no scope role, blocks the name in the target only. Over the 8 seeds 514 queries are
-  covered and 130 shielded; over 48, 2,095 and 534, with no violation in either, and the random
+  covered and 36 shielded; over 48, 2,095 and 214, with no violation in either, and the random
   headroom variant, whose degraded attempts reach none of these queries, is unchanged. With the
   transitional runtime removed (a local mutation of `BundleManager::transitional` building the
   runtime from the running lists, so the step publishes and nothing departs from the plan), seed 3's
