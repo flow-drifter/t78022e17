@@ -5039,6 +5039,11 @@ mod manifest_tests {
 
         // Also plant interrupted protocol-owned `.staging.recover.*` scratch dirs alongside a
         // live fetch `.staging.*` dir and caller-owned paths that must never be touched.
+        let outside = rig.tmp.path().join("outside-replacement");
+        let _ = write_fixture_files(&outside.join("old"), "s1");
+        std::fs::write(outside.join("old").join(MANIFEST_NAME), &manifest_a).unwrap();
+        symlink(&outside, snaps1.join(format!(".replacing.{id_a}.link"))).unwrap();
+
         let own_empty = snaps1.join(".staging.recover.abc123");
         let own_partial = snaps1.join(".staging.recover.def456");
         let live_fetch = snaps1.join(".staging.live99");
@@ -5078,6 +5083,10 @@ mod manifest_tests {
         );
         assert_eq!(
             verify_snapshot_checked(&full1.join("old")),
+            Ok(Some(id_a.clone()))
+        );
+        assert_eq!(
+            verify_snapshot_checked(&outside.join("old")),
             Ok(Some(id_a.clone()))
         );
         assert!(

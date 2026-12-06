@@ -661,6 +661,10 @@ classify_snapshot_entry() { # snapshots-dir basename
 		fi
 		;;
 	.replacing.*)
+		if ! is_real_dir "$cse_snaps/$cse_name"; then
+			entry_kind="$KIND_DEBRIS"
+			return 0
+		fi
 		cse_rest="${cse_name#.replacing.}"
 		cse_cand_id="${cse_rest%%.*}"
 		if is_hex_len "$cse_cand_id" 16; then
