@@ -840,11 +840,12 @@ mod tests {
         // picket-g4 evicts dump_x (used at +5 s) rather than dump_a (used at +15 s).
         let store = Arc::new(Mutex::new(DumpStore::default()));
         let dump_x = page(&store, &*b, &req(None, 2)).unwrap();
-        let x_cursor = dump_x.next_cursor.clone();
+        let x_cursor = dump_x.next_cursor.expect("first picket4 page must have a cursor");
+        let refresh_x = x_cursor.clone();
         let hook_store = store.clone();
         b.st().on_list_after = Some(Box::new(move |fb: &FakeBackend| {
             fb.advance(Duration::from_secs(5));
-            page(&hook_store, fb, &req(x_cursor.clone(), 2)).unwrap();
+            page(&hook_store, fb, &req(Some(refresh_x.clone()), 2)).unwrap();
             fb.advance(Duration::from_secs(10));
         }));
         let req6 = DumpRequest {
@@ -863,17 +864,16 @@ mod tests {
             limit: 2,
         };
         let _dump_c = page(&store, &*b, &req_g4).unwrap();
-        assert!(
-            page(
-                &store,
-                &*b,
-                &DumpRequest {
-                    set: "picket6".into(),
-                    cursor: dump_a.next_cursor,
-                    limit: 2,
-                }
-            )
-            .is_ok()
+        let resume_a = DumpRequest {
+            cursor: Some(dump_a.next_cursor.expect("first picket6 page must have a cursor")),
+            ..req6
+        };
+        let a2 = page(&store, &*b, &resume_a).unwrap();
+        assert_eq!(a2.entries.len(), 2);
+        assert!(a2.entries[0].dst > dump_a.entries[1].dst);
+        assert_eq!(
+            page(&store, &*b, &req(Some(x_cursor), 2)).unwrap_err().code,
+            error_code::CURSOR_EXPIRED,
         );
 
         // Part 2: Header delay exceeding CURSOR_TTL (125 s) + 3 s post-observation delay:
@@ -901,12 +901,13 @@ mod tests {
             &*b,
             &DumpRequest {
                 set: "picket-g4".into(),
-                cursor: p1.next_cursor,
+                cursor: Some(p1.next_cursor.expect("first picket-g4 page must have a cursor")),
                 limit: 2,
             },
         )
         .unwrap();
         assert_eq!(p2.entries.len(), 2);
+        assert!(p2.entries[0].dst > p1.entries[1].dst);
         assert_eq!(p2.entries[0].timeout_s, 97);
 
         // Part 3: Slow streaming across 2500 rows with 100 ms spacing stores exact per-row

@@ -1780,15 +1780,13 @@ fn replacing_entries_in_full_static_and_exempt_sets_succeeds_in_one_apply() {
     let resp = g.apply(&r);
     assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
 
-    let s4 = g.b.members(sets::STATIC4);
-    assert_eq!(s4.len(), STATIC_MAX as usize);
-    assert!(s4.iter().any(|(e, _)| *e == net("198.51.100.1/32")));
-    assert!(!s4.iter().any(|(e, _)| *e == net("10.0.0.0/32")));
-
-    let e4 = g.b.members(sets::EXEMPT4);
-    assert_eq!(e4.len(), STATIC_MAX as usize);
-    assert!(e4.iter().any(|(e, _)| *e == net("203.0.113.5/32")));
-    assert!(!e4.iter().any(|(e, _)| *e == net("100.64.0.0/32")));
+    for (set, requested) in [(sets::STATIC4, &r.always_reachable), (sets::EXEMPT4, &r.exempt)] {
+        let mut expected: Vec<_> = requested.iter().map(|addr| (net(addr), None)).collect();
+        expected.sort_unstable();
+        let mut installed = g.b.members(set);
+        installed.sort_unstable();
+        assert_eq!(installed, expected, "{set}");
+    }
 }
 
 #[test]
