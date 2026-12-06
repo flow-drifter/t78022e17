@@ -4,7 +4,8 @@
 //!   lookup modules the edges report ([`Handler::EDGE_MODULES`]).
 //! - **Storage.** The `profiles` row.
 //! - **Sets off.** The configuration objects of the edges that run it
-//!   ([`crate::edges::effects`]).
+//!   ([`crate::edges::effects`]). Adding a provider's first `before_answer` attachment makes
+//!   the publisher build its verdict set. Removing its last such attachment retires the set.
 
 use anyhow::Result;
 use rusqlite::Transaction;

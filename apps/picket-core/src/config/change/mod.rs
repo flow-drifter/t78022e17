@@ -155,13 +155,13 @@ pub enum SetOff {
     /// A feed provider's trigger or enablement changed: a poller drops its receipts, and a
     /// changed trigger re-derives the schedule.
     ProviderTrigger(String),
-    /// A feed's last check is forgotten and it gets a new source generation.
+    /// A feed gets a new source generation. A change to an existing source also clears its last check.
     FeedSource(String),
     /// A feed starts a new model epoch (feed-scheduling.md §4): a new feed, or its provider
     /// points elsewhere.
     FeedEpoch(String),
     /// A lookup provider's cached verdicts and blocks are deleted under a new cache generation;
-    /// its verdict set is built again from nothing (core.md §7).
+    /// the publisher rebuilds its set if a profile attaches it before the answer (core.md §7).
     VerdictsCleared(String),
 }
 
@@ -616,8 +616,12 @@ fn apply_kind<H: Handler>(
         Selected::default()
     };
     // A change that left fewer feeds makes room for files skipped for lack of it (feeds.md §1).
-    crate::feeds::select::retry_capacity_in(tx, &mut after, before.count(EntityKind::Feed))
+    let retried = crate::feeds::select::retry_capacity_in(tx, &mut after, before.count(EntityKind::Feed))
         .map_err(CoreError::Other)?;
+    for feed in selected.added.iter().chain(&retried) {
+        set_off.push(SetOff::FeedSource(feed.clone()));
+        set_off.push(SetOff::FeedEpoch(feed.clone()));
+    }
 
     let mut warnings = warnings_for(&after, kind, &id);
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
