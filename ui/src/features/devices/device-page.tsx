@@ -201,12 +201,12 @@ function ChangeProfile({ device, p, clients, profiles, devices }: { device: Seen
   const result = next ?? defaultProfile;
   const submit = () => {
     const key = followKey(entry.name ?? "");
-    followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
+    const followId = followConfigChange(key, next ? `Profile ${next} assigned` : "Profile assignment removed", statuses);
     void action
       .run({ doing: "Saving the profile…", done: next ? `Profile ${next} assigned to the client entry ${entry.name}` : `The client entry ${entry.name} assigns no profile now`, failed: "The profile was not changed" }, () =>
         save.mutateAsync({ id: entry.name ?? "", change: (c) => ({ ...c, profile: next }) }),
       )
-      .then((ok) => (ok === undefined ? endFollow(key) : setChoice(undefined)));
+      .then((ok) => (ok === undefined ? endFollow(key, followId) : setChoice(undefined)));
   };
   return (
     <div className="space-y-3">

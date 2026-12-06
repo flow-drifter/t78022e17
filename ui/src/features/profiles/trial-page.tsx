@@ -2,6 +2,7 @@
 // for whom, how far those figures can be trusted, and the decision to keep observing, stop, or
 // enforce it for the whole profile.
 import * as React from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { MetricPanel } from "@/components/charts/metric-panel";
 import { AttentionCallout } from "@/components/patterns/attention";
@@ -19,7 +20,7 @@ import { SafeText } from "@/components/patterns/text";
 import { TimeRangeBar } from "@/components/patterns/time-range";
 import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/api/errors";
-import { StaleEntity, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
+import { StaleEntity, qk, useBundleStatuses, useEntity, useSaveEntity } from "@/api/queries";
 import type { ProfileDef, TrialResults } from "@/api/types";
 import { formatNumber, formatTime } from "@/lib/format";
 import { MATCH_ROLE, QUERY_LOG, label } from "@/lib/terms";
@@ -28,7 +29,7 @@ import { describeRange } from "@/lib/time-range";
 import { useSeenDevices } from "@/features/devices/devices-page";
 import { deviceLabel, sourceAddressOf } from "@/features/devices/mac";
 import { stageText } from "@/features/queries/reason";
-import { endFollow, startFollow } from "@/features/rollout/follow";
+import { startFollow } from "@/features/rollout/follow";
 import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { CHANGES_READ, TRIAL_SERIES, profileFollowKey, trialCount, trialLines, useNewestChanges, useReach, useTrialCounts, useTrialResults } from "./data";
 import { endpointLine, reachConsumers, reachLines } from "./impact";
@@ -46,41 +47,99 @@ function useTrialSince(profileId: string, bundleId: string): string {
   return start.known ? formatTime(start.at) : `Not known: its start is not among the profile's last ${CHANGES_READ} recorded changes`;
 }
 
-type TrialConflict =
-  | { kind: "reloading" }
-  | { kind: "reloaded" }
-  | { kind: "failed"; error: unknown; staleUpdatedAt: number; staleProfile: ProfileDef };
+interface PendingProfileConflict {
+  /** `dataUpdateCount` of `qk.entity("profiles", id)` when the conflict occurred; cleared once a later read succeeds. */
+  staleUpdateCount: number;
+  error: unknown;
+}
+
+interface ConflictStore {
+  entries: Map<string, PendingProfileConflict>;
+  listeners: Set<() => void>;
+}
+
+// Scoped to each QueryClient so per-profile stale-conflict guards survive cached route navigation
+// within an app session without leaking across independent QueryClient instances (such as tests).
+const conflictStores = new WeakMap<QueryClient, ConflictStore>();
+
+function storeOf(qc: QueryClient): ConflictStore {
+  let s = conflictStores.get(qc);
+  if (!s) {
+    s = { entries: new Map(), listeners: new Set() };
+    conflictStores.set(qc, s);
+  }
+  return s;
+}
+
+function setProfileConflict(qc: QueryClient, id: string, entry: PendingProfileConflict) {
+  const s = storeOf(qc);
+  s.entries.set(id, entry);
+  s.listeners.forEach((fn) => fn());
+}
+
+function clearProfileConflict(qc: QueryClient, id: string) {
+  const s = storeOf(qc);
+  if (s.entries.delete(id)) s.listeners.forEach((fn) => fn());
+}
+
+function useProfileConflict(id: string): PendingProfileConflict | null {
+  const qc = useQueryClient();
+  return React.useSyncExternalStore(
+    (fn) => {
+      const s = storeOf(qc);
+      s.listeners.add(fn);
+      return () => void s.listeners.delete(fn);
+    },
+    () => storeOf(qc).entries.get(id) ?? null,
+    () => null,
+  );
+}
 
 /** The decision (journey 5): keep observing, stop, or enforce for the whole profile. */
 function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId: string; onTrial: boolean }) {
   const id = profile.id ?? "";
+  const qc = useQueryClient();
   const save = useSaveEntity("profiles");
   const fresh = useEntity("profiles", id);
   const edges = useEdgeStatuses();
   const { reach, failed } = useReach(id);
   const action = useOutcome();
   const [asking, setAsking] = React.useState<"enforce" | "stop" | null>(null);
-  // The profile changed between this page's read and the confirmation: it must be read again successfully before asking again.
-  const [conflict, setConflict] = React.useState<TrialConflict | null>(null);
-  if (
-    conflict?.kind === "failed" &&
-    fresh.status === "success" &&
-    (fresh.dataUpdatedAt > conflict.staleUpdatedAt || fresh.data !== conflict.staleProfile)
-  ) {
-    setConflict({ kind: "reloaded" });
+  // The profile changed between this page's read and the confirmation: a per-profile guard waits
+  // across cached navigations until `qk.entity("profiles", id)` completes a fresh successful read.
+  const pendingConflict = useProfileConflict(id);
+  const profileUpdateCount = qc.getQueryState(qk.entity("profiles", id))?.dataUpdateCount ?? 0;
+  const unresolvedConflict =
+    pendingConflict !== null && !(fresh.status === "success" && profileUpdateCount > pendingConflict.staleUpdateCount);
+  const [reloadingNow, setReloadingNow] = React.useState(false);
+  const [reloaded, setReloaded] = React.useState(false);
+  const [sawUnresolved, setSawUnresolved] = React.useState(unresolvedConflict);
+  if (unresolvedConflict && !sawUnresolved) setSawUnresolved(true);
+  if (!unresolvedConflict && sawUnresolved) {
+    setSawUnresolved(false);
+    setReloaded(true);
   }
+  React.useEffect(() => {
+    if (pendingConflict && !unresolvedConflict) clearProfileConflict(qc, id);
+  }, [pendingConflict, unresolvedConflict, qc, id]);
+
   const reload = async () => {
-    setConflict({ kind: "reloading" });
-    const again = await fresh.refetch();
-    if (again.status === "success") {
-      setConflict({ kind: "reloaded" });
-    } else {
-      setConflict({
-        kind: "failed",
-        error: again.error ?? new Error("The profile could not be read again."),
-        staleUpdatedAt: again.dataUpdatedAt,
-        staleProfile: again.data ?? profile,
-      });
+    const staleUpdateCount = pendingConflict?.staleUpdateCount ?? profileUpdateCount;
+    setReloadingNow(true);
+    setProfileConflict(qc, id, { staleUpdateCount, error: null });
+    try {
+      const again = await fresh.refetch();
+      if (again.status === "success") {
+        clearProfileConflict(qc, id);
+        setReloaded(true);
+      } else {
+        setProfileConflict(qc, id, {
+          staleUpdateCount,
+          error: again.error ?? new Error("The profile could not be read again."),
+        });
+      }
+    } finally {
+      setReloadingNow(false);
     }
   };
   const run = async (what: "enforce" | "stop") => {
@@ -89,7 +148,8 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     const key = profileFollowKey(id);
     const baseline = configBaseline(edges);
     const since = Date.now();
-    setConflict(null);
+    const baseUpdateCount = qc.getQueryState(qk.entity("profiles", id))?.dataUpdateCount ?? 0;
+    setReloaded(false);
     const stale =
       (await action.run(
         what === "enforce"
@@ -102,7 +162,6 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
             startFollow(key, { what: what === "enforce" ? `${bundleId} enforced` : `Trial of ${bundleId} stopped`, since, baseline });
             return false;
           } catch (e) {
-            endFollow(key);
             if (!(e instanceof StaleEntity)) throw e;
             return true;
           }
@@ -111,22 +170,29 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
     if (!stale) return;
     // Changed elsewhere since this page read it: nothing was saved. Require a successful fresh read before asking again.
     action.clear();
-    setConflict({ kind: "reloading" });
-    const again = await fresh.refetch();
-    if (again.status === "success") {
-      setConflict({ kind: "reloaded" });
-      if ((again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
-    } else {
-      setConflict({
-        kind: "failed",
-        error: again.error ?? new Error("The profile could not be read again."),
-        staleUpdatedAt: again.dataUpdatedAt,
-        staleProfile: again.data ?? profile,
-      });
+    setReloadingNow(true);
+    setProfileConflict(qc, id, { staleUpdateCount: baseUpdateCount, error: null });
+    try {
+      const again = await fresh.refetch();
+      if (again.status === "success") {
+        clearProfileConflict(qc, id);
+        setReloaded(true);
+        if ((again.data.trial_bundles ?? []).includes(bundleId)) setAsking(what);
+      } else {
+        setProfileConflict(qc, id, {
+          staleUpdateCount: baseUpdateCount,
+          error: again.error ?? new Error("The profile could not be read again."),
+        });
+      }
+    } finally {
+      setReloadingNow(false);
     }
   };
-  const blocked = action.busy || conflict?.kind === "reloading" || conflict?.kind === "failed";
-  const changedNote = conflict?.kind === "reloaded" ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
+  const reloading = reloadingNow || (unresolvedConflict && fresh.isFetching);
+  const conflictFailed = unresolvedConflict && !reloading;
+  const conflictError = fresh.error ?? pendingConflict?.error ?? new Error("The profile could not be read again.");
+  const blocked = action.busy || unresolvedConflict || reloadingNow;
+  const changedNote = reloaded ? "The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again, and this asks again for the profile as it is now. " : "";
   const who = reach ? reachLines(reach) : [failed ? "Who gets this profile could not be read." : "Who gets this profile is still being read."];
   return (
     <Panel title="Decide" description="A trial runs until you stop it or enforce the bundle. Nothing here changes a reply until you confirm.">
@@ -151,21 +217,21 @@ function Decide({ profile, bundleId, onTrial }: { profile: ProfileDef; bundleId:
               </li>
             </ul>
             <p className="text-small text-muted-foreground">{who.join(" ")}</p>
-            {conflict?.kind === "reloading" && (
+            {reloading && (
               <p role="status" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
                 The profile was changed elsewhere after this page read it, so nothing was saved. Reading it again…
               </p>
             )}
-            {conflict?.kind === "reloaded" && (
+            {!unresolvedConflict && !reloading && reloaded && (
               <p role="alert" className="rounded-md border border-attention/50 bg-attention-surface p-2 text-body text-attention-foreground">
                 The profile was changed elsewhere after this page read it, so nothing was saved. It has been read again: check the page, then decide again.
               </p>
             )}
-            {conflict?.kind === "failed" && (
+            {conflictFailed && (
               <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-critical/40 bg-critical-surface p-2 text-body text-critical-foreground">
                 <p className="min-w-0 flex-1">
                   The profile was changed elsewhere after this page read it, so nothing was saved. It could not be read again, so this decision waits until a fresh read succeeds.{" "}
-                  <SafeText>{errorMessage(conflict.error)}</SafeText>
+                  <SafeText>{errorMessage(conflictError)}</SafeText>
                 </p>
                 <Button type="button" variant="outline" size="sm" onClick={() => void reload()} disabled={fresh.isFetching}>
                   Read profile again

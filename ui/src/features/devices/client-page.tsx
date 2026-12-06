@@ -152,12 +152,12 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
       const body: ClientDef = { ...(saved ?? {}), ...v, name: v.name.trim(), macs: v.macs.map((m) => normalizeMac(m) ?? m) };
       const key = clientFollowKey(body.name ?? "");
       // What each edge is served now, to tell the configuration this save produces from it.
-      followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
+      const followId = followConfigChange(key, saved ? "Client entry saved" : "Client entry created", edges);
       try {
         const outcome = await save.mutateAsync(saved ? { id: saved.name ?? "", body, base: overwrite ? undefined : base } : { body });
-        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+        followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
       } catch (e) {
-        endFollow(key);
+        endFollow(key, followId);
         throw e;
       }
       // The navigation a save makes is not a draft being dropped.
@@ -247,10 +247,10 @@ function ClientForm({ saved, initial, onSaved, onDeleted }: { saved?: ClientDef;
           confirmLabel="Delete client"
           destructive
           onConfirm={() => {
-            followConfigChange(CLIENTS_FOLLOW, `Client entry ${saved.name} deleted`, edges);
+            const followId = followConfigChange(CLIENTS_FOLLOW, `Client entry ${saved.name} deleted`, edges);
             void removal.run({ doing: "Deleting the client entry…", done: "Client entry deleted", failed: "The client entry was not deleted" }, () => remove.mutateAsync(saved.name ?? "")).then((ok) => {
               if (ok === undefined) {
-                endFollow(CLIENTS_FOLLOW);
+                endFollow(CLIENTS_FOLLOW, followId);
                 return;
               }
               guard.allowNext();

@@ -432,6 +432,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             return super::retire(cx, bundle).await;
         }
     };
+    cx.compiler.record_attempt(bundle, Some(built_hash.clone()));
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, mode = mode.as_str(), head = ?head_id.as_deref().map(picket_api::ids::short_id),
         changed = changed_keys, ms = picket_api::duration::as_millis_u64(started.elapsed()), "bundle built");
@@ -520,7 +521,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
 /// [`super::derive_pending`] compares it); `None` when it can't be read or the bundle is gone.
 /// Read only: a split the dry run released is recorded by the build that applies it
 /// ([`super::tier::effective_spec`]), not here.
-async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
+pub(super) async fn current_hash(cx: &BuildCx, bundle: &str) -> Option<String> {
     let model = cx.config.model().await.ok()?;
     let spec = super::spec::Spec::of(model.bundles.get(bundle)?, &model);
     let now = cx.clock.now();

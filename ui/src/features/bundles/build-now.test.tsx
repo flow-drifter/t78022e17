@@ -169,4 +169,70 @@ describe("Build now follows a build whose events come before its request's answe
     await sleep(200);
     expect(screen.queryByLabelText("Build progress")).toBeNull();
   }, 20000);
+
+  it("refetches status on scheduler end/ok and reports failure when the compiler failed", async () => {
+    const user = userEvent.setup();
+    const { fixtures } = mockApi();
+    const st: Record<string, unknown> = {
+      ...(fixtures["/bundles/block-common/status"] as object),
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+    };
+    const { fetchMock } = mockApi([
+      {
+        method: "POST",
+        path: "/bundles/block-common/build",
+        status: 202,
+        body: () => {
+          st.building = true;
+          return { queued: true };
+        },
+      },
+      { method: "GET", path: "/bundles/block-common/status", body: () => ({ ...st }) },
+    ]);
+    let holdPostEnd = false;
+    let postEndStarted = false;
+    let releasePostEnd!: () => void;
+    const postEndGate = new Promise<void>((r) => (releasePostEnd = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdPostEnd && req.method === "GET" && new URL(req.url).pathname.endsWith("/bundles/block-common/status")) {
+        postEndStarted = true;
+        await postEndGate;
+      }
+      return fetchMock(req);
+    });
+    try {
+      renderApp("/bundles/block-common");
+      const buildNow = await screen.findByRole("button", { name: /Build now/ }, T);
+      openSocket();
+      await user.click(buildNow);
+      act(() => socket().emit(job("bundle_build", "block-common", "start")));
+      const progress = await screen.findByLabelText("Build progress", undefined, T);
+      expect(await within(progress).findByText("Building now", undefined, T)).toBeInTheDocument();
+
+      // Core's BuildJob catches compiler errors, writes status="failed", and returns Ok(Step::Done),
+      // so the scheduler emits `end` with outcome "ok". Wait for the status refetch instead of trusting "ok".
+      st.building = false;
+      st.status = "failed";
+      st.error = "out of memory";
+      st.failed_at = "2026-11-24T09:00:00.000000Z";
+      st.attempt = 2;
+      holdPostEnd = true;
+      act(() => socket().emit(job("bundle_build", "block-common", "end", { ms: 1500, outcome: "ok" })));
+      await waitFor(() => expect(postEndStarted).toBe(true), T);
+      expect(within(progress).getByText("Building now")).toBeInTheDocument();
+      expect(within(progress).queryByText(/Finished/)).toBeNull();
+
+      await act(async () => releasePostEnd());
+      expect(await within(progress).findByText(/Failed after 2 s/, undefined, T)).toBeInTheDocument();
+      expect(within(progress).queryByText(/Finished/)).toBeNull();
+      const chain = screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => expect(within(chain).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  }, 20000);
 });

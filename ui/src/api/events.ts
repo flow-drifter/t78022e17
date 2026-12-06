@@ -25,6 +25,8 @@ export type UiEventType = UiEventFrame["type"] | "resync";
 export interface UiEvent {
   type: string;
   data: unknown;
+  /** Page order stamped on arrival, before `applyEvent` starts any refetch triggered by this frame. */
+  order?: number;
 }
 
 export type ConnectionState = "connecting" | "open" | "closed";
@@ -473,7 +475,7 @@ export function useJobReports(since: number | null, match: (j: JobEvent) => bool
     if (since === null || ev.type !== "job") return;
     const j = ev.data as JobEvent | null;
     if (!j || typeof j.job !== "string" || !match(j)) return;
-    const report: JobReport = { ...j, seen: nextOrder() };
+    const report: JobReport = { ...j, seen: ev.order ?? nextOrder() };
     setReports((m) => {
       // Newest report last; at most JOB_REPORTS jobs kept.
       const next = new Map(m);
@@ -548,6 +550,9 @@ export function useEventStream(enabled = true): ConnectionState {
       ws.onmessage = (m) => {
         const ev = parseEvent(m.data);
         if (!ev) return;
+        // Stamp arrival order before `applyEvent` so refetches triggered by this event strictly
+        // have `readOrder > report.seen`, while reads sent before arrival have `readOrder < report.seen`.
+        ev.order = nextOrder();
         applyEvent(qc, ev);
         for (const l of listeners) l(ev);
       };

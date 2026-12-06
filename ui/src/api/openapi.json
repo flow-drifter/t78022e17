@@ -1804,6 +1804,20 @@
       "BundleDetail": {
         "description": "One bundle's detail.",
         "properties": {
+          "attempt": {
+            "default": 0,
+            "description": "Monotonic count of completed build attempts for this bundle in this core process\n(incremented on commit, failure, and up-to-date).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_definition_hash": {
+            "description": "The definition hash targeted by the most recent completed build attempt in this process\n(or the last committed build when no attempt has finished yet and status is `ok`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -1821,8 +1835,22 @@
               "null"
             ]
           },
+          "built_definition_hash": {
+            "description": "The definition hash of the last committed build (null when never built).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "bundle": {
             "type": "string"
+          },
+          "desired_definition_hash": {
+            "description": "The effective definition hash core currently wants built for this bundle.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "dry_run": {
             "anyOf": [
@@ -1843,6 +1871,13 @@
             "type": "object"
           },
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed_at": {
+            "description": "When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed).",
             "type": [
               "string",
               "null"
@@ -2056,6 +2091,20 @@
       "BundleStatus": {
         "description": "What the UI shows for one bundle (core.md §12 Bundles).",
         "properties": {
+          "attempt": {
+            "default": 0,
+            "description": "Monotonic count of completed build attempts for this bundle in this core process\n(incremented on commit, failure, and up-to-date).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "attempt_definition_hash": {
+            "description": "The definition hash targeted by the most recent completed build attempt in this process\n(or the last committed build when no attempt has finished yet and status is `ok`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "browser_list": {
             "description": "The browser list's URL path, when the bundle has one.",
             "type": [
@@ -2073,10 +2122,31 @@
               "null"
             ]
           },
+          "built_definition_hash": {
+            "description": "The definition hash of the last committed build (null when never built).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "bundle": {
             "type": "string"
           },
+          "desired_definition_hash": {
+            "description": "The effective definition hash core currently wants built for this bundle.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failed_at": {
+            "description": "When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed).",
             "type": [
               "string",
               "null"

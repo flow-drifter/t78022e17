@@ -7,6 +7,8 @@ import userEvent from "@testing-library/user-event";
 import type { BundleDef, BundleDetail } from "@/api/types";
 import { FOLLOW_POLL_MS, clearFollows, useFollow } from "@/features/rollout/follow";
 import { mockApi, mutations, reply, type Call, type Route } from "@/test/mock-api";
+import { jobFrame } from "@/test/events";
+import { openSocket, socket } from "@/test/sockets";
 import { renderApp } from "@/test/render";
 import { builtStage, followBuildState } from "./delivery";
 
@@ -383,5 +385,276 @@ describe("adding feeds to a bundle", () => {
         report: undefined,
       }),
     ).toEqual({ waiting: false, failed: true });
+
+    // A delayed prior scheduler end/ok with unchanged baseline must NOT settle a newer saved config
+    // even when core revision hashes/attempt counts are absent.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: okPrev,
+        follow: { id: 3, what: "Bundle saved", since: 3000 },
+        baseline: okBaseline,
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: { job: "bundle_build:b-ads", kind: "bundle_build", target: "b-ads", phase: "end", outcome: "ok", ms: 200, seen: 5 } as never,
+      }),
+    ).toEqual({ waiting: true });
+
+    // An overlapping earlier build that finished with a different built_definition_hash than
+    // desired_definition_hash cannot settle the newer saved config even if head/built_at/attempt advanced.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle: sameFeeds,
+        d: {
+          ...okPrev,
+          head: "h-prior-overlap",
+          built_at: "2026-11-23T10:00:00Z",
+          attempt: 2,
+          desired_definition_hash: "def-2",
+          built_definition_hash: "def-1",
+          attempt_definition_hash: "def-1",
+        },
+        follow: { id: 4, what: "Bundle saved", since: 4000 },
+        baseline: { ...okBaseline, attempt: 1, desiredDefinitionHash: "def-1", builtDefinitionHash: "def-1", attemptDefinitionHash: "def-1" },
+        fromPreSave: true,
+        sawBuilding: true,
+        buildingSeenAt: 0,
+        report: { job: "bundle_build:b-ads", kind: "bundle_build", target: "b-ads", phase: "end", outcome: "ok", ms: 200, seen: 5 } as never,
+      }),
+    ).toEqual({ waiting: true });
+
+    // A replacement failing identically after a core restart (attempt reset, failed_at changed) settles once hashes match.
+    expect(
+      followBuildState({
+        id: "b-ads",
+        bundle,
+        d: {
+          ...failedPrev,
+          attempt: 1,
+          failed_at: "2026-11-23T10:05:00.000000Z",
+          desired_definition_hash: "def-2",
+          attempt_definition_hash: "def-2",
+        },
+        follow: { id: 5, what: "Feeds saved", since: 5000 },
+        baseline: {
+          status: "failed",
+          head: "h-old",
+          builtAt: "2026-11-23T09:00:00Z",
+          error: "out of memory",
+          failedAt: "2026-11-23T09:00:00.000000Z",
+          building: false,
+          attempt: 1,
+          desiredDefinitionHash: "def-1",
+          attemptDefinitionHash: "def-1",
+          feedRuns: { "manual-block": 7 },
+          readAt: 0,
+        },
+        fromPreSave: true,
+        sawBuilding: false,
+        buildingSeenAt: 0,
+        report: undefined,
+      }),
+    ).toEqual({ waiting: false, failed: true });
+  });
+
+  it("refetches status on scheduler end/ok and reports compiler failure in BundleDelivery", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+      desired_definition_hash: "def-1",
+      built_definition_hash: "def-1",
+      attempt_definition_hash: "def-1",
+      head: "h-old",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { fetchMock } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+    let holdPostEnd = false;
+    let postEndStarted = false;
+    let releasePostEnd!: () => void;
+    const postEndGate = new Promise<void>((r) => (releasePostEnd = r));
+    vi.stubGlobal("fetch", async (req: Request) => {
+      if (holdPostEnd && req.method === "GET" && new URL(req.url).pathname.endsWith("/bundles/b-ads/status")) {
+        postEndStarted = true;
+        await postEndGate;
+      }
+      return fetchMock(req);
+    });
+    try {
+      renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+      openSocket();
+
+      const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
+      await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
+      statusBody = { ...statusBody, desired_definition_hash: "def-2" };
+      await user.click(screen.getByRole("button", { name: "Save feeds" }));
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+      act(() => socket().emit(jobFrame("bundle_build", "b-ads", "start")));
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "active"), T);
+
+      // Compiler failed and persisted status="failed", then BuildJob returned Ok(Step::Done) so scheduler emitted end/ok.
+      statusBody = {
+        ...statusBody,
+        building: false,
+        status: "failed",
+        error: "budget exceeded",
+        failed_at: "2026-11-23T10:00:00.000000Z",
+        attempt: 2,
+        attempt_definition_hash: "def-2",
+      };
+      holdPostEnd = true;
+      act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 700, outcome: "ok" })));
+      await waitFor(() => expect(postEndStarted).toBe(true), T);
+      expect(within(chain()).getByText("Built").closest("li")).not.toHaveAttribute("data-state", "done");
+
+      await act(async () => releasePostEnd());
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+      expect(screen.getByText("budget exceeded")).toBeInTheDocument();
+    } finally {
+      vi.stubGlobal("fetch", fetchMock);
+    }
+  });
+
+  it("does not let a delayed prior scheduler end/ok settle a newer saved bundle config with unchanged baseline", async () => {
+    const user = userEvent.setup();
+    const base = mockApi().fixtures;
+    const baseStatus = base["/bundles/block-common/status"] as Rec;
+    let statusBody: Rec = {
+      ...baseStatus,
+      bundle: "b-ads",
+      building: false,
+      status: "ok",
+      error: null,
+      failed_at: null,
+      attempt: 1,
+      desired_definition_hash: "def-1",
+      built_definition_hash: "def-1",
+      attempt_definition_hash: "def-1",
+      head: "h-old",
+      built_at: "2026-11-23T09:00:00Z",
+      feed_runs: { "manual-block": 7 },
+      edges: {},
+    };
+    const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+    renderApp("/bundles/b-ads");
+    const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+    openSocket();
+
+    // Edit bundle settings (same feed list) and save.
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name", undefined, T);
+    await user.clear(nameInput);
+    await user.type(nameInput, "Ads and trackers updated");
+    statusBody = { ...statusBody, desired_definition_hash: "def-2" };
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+
+    await user.click(screen.getByRole("tab", { name: "Overview" }));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+    // Delayed prior end/ok arrives while core still reports the pre-save build (attempt 1, def-1).
+    const beforeDelayed = calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 300, outcome: "ok" })));
+    await waitFor(() => expect(calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length).toBeGreaterThan(beforeDelayed), T);
+    expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+    // Once the newer definition's build actually finishes, delivery settles.
+    statusBody = {
+      ...statusBody,
+      building: false,
+      status: "ok",
+      attempt: 2,
+      head: "h-new",
+      built_at: "2026-11-23T11:00:00Z",
+      built_definition_hash: "def-2",
+      attempt_definition_hash: "def-2",
+    };
+    act(() => socket().emit(jobFrame("bundle_build", "b-ads", "end", { ms: 500, outcome: "ok" })));
+    await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "done"), T);
+  });
+
+  it("distinguishes an identical replacement failure between polls with the socket closed via attempt and definition hash", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup();
+      const base = mockApi().fixtures;
+      const baseStatus = base["/bundles/block-common/status"] as Rec;
+      const frozenFailedAt = "2026-11-23T09:00:00.000000Z";
+      let statusBody: Rec = {
+        ...baseStatus,
+        bundle: "b-ads",
+        building: false,
+        status: "failed",
+        error: "out of memory",
+        failed_at: frozenFailedAt,
+        attempt: 1,
+        desired_definition_hash: "def-1",
+        built_definition_hash: "def-0",
+        attempt_definition_hash: "def-1",
+        head: "h-old",
+        built_at: "2026-11-23T08:00:00Z",
+        feed_runs: { "manual-block": 7 },
+        edges: {},
+      };
+      // Socket intentionally never opened (closed socket / polling-only path).
+      const { calls } = core([{ method: "GET", path: "/bundles/b-ads/status", body: () => ({ ...statusBody }) }]);
+      renderApp("/bundles/b-ads");
+      const chain = () => screen.getByRole("list", { name: "Delivery to edges" });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+      const candidates = await screen.findByRole("table", { name: "Feeds that can be added" }, T);
+      await user.click(within(candidates).getByRole("button", { name: "Add OISD small" }));
+      statusBody = { ...statusBody, desired_definition_hash: "def-2" };
+      await user.click(screen.getByRole("button", { name: "Save feeds" }));
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting"), T);
+
+      // First poll: prior attempt (def-1) is still all that finished, so Built keeps waiting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "waiting");
+
+      // Between polls, the replacement build for def-2 runs and fails with the exact same error
+      // and exact same frozen timestamp, without building: true ever being observed on a poll.
+      statusBody = {
+        ...statusBody,
+        building: false,
+        status: "failed",
+        error: "out of memory",
+        failed_at: frozenFailedAt,
+        attempt: 2,
+        attempt_definition_hash: "def-2",
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      await waitFor(() => expect(within(chain()).getByText("Built").closest("li")).toHaveAttribute("data-state", "failed"), T);
+
+      // Once settled on the replacement's failure, polling stops.
+      const reads = () => calls.filter((c) => c.method === "GET" && c.path === "/bundles/b-ads/status").length;
+      const settledReads = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS + 500);
+      });
+      expect(reads()).toBe(settledReads);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -310,6 +310,9 @@ pub struct BuildJob {
     bundle: String,
     phase: Phase,
     ctx: Option<Box<Ctx>>,
+    /// The effective definition hash this build attempt is compiling (captured before failures so
+    /// status readers can distinguish which definition an attempt targeted).
+    attempt_def_hash: Option<String>,
     started: std::time::Instant,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
@@ -322,6 +325,7 @@ impl BuildJob {
             bundle: bundle.to_string(),
             phase: Phase::Setup,
             ctx: None,
+            attempt_def_hash: None,
             started: std::time::Instant::now(),
             guard: None,
         }
@@ -496,6 +500,7 @@ impl BuildJob {
         self.guard = Some(guard);
         let request = self.cx.compiler.take_request(&self.bundle);
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
+            self.attempt_def_hash = super::commit::current_hash(&self.cx, &self.bundle).await;
             anyhow::bail!(error);
         }
         let model = self.cx.config.model().await?;
@@ -507,6 +512,7 @@ impl BuildJob {
         // A proposed split (a tier or `hot_max_mib` change) waits for its dry run (bundles.md §2
         // Tiering): meanwhile the build applies the split the bundle's builds last applied.
         let spec = super::tier::effective_spec(&self.cx, Spec::of(&def, &model)).await?;
+        self.attempt_def_hash = Some(spec.def_hash.clone());
         let bundle = self.bundle.clone();
         let dd = self.cx.data_dir.clone();
         let spec2 = spec.clone();
@@ -612,6 +618,9 @@ impl BuildJob {
                 && super::tier::pending_promotions(&self.cx, &self.bundle, &state).await?)
         {
             tracing::debug!(bundle = %self.bundle, "bundle up to date");
+            self.cx
+                .compiler
+                .record_attempt(&self.bundle, Some(spec.def_hash.clone()));
             self.cx.compiler.announce(super::BuildEvent::UpToDate {
                 bundle: self.bundle.clone(),
             });
@@ -1932,23 +1941,33 @@ impl HeavyJob for BuildJob {
     fn step(&mut self) -> BoxFuture<'_, Result<Step>> {
         Box::pin(async move {
             match self.run_step().await {
-                Ok(s) => Ok(s),
+                Ok(Step::More) => Ok(Step::More),
+                Ok(Step::Done) => {
+                    // Release the bundle's running mark (and queue any waiting follow-up build)
+                    // before the scheduler emits the job `end` event, so the UI's refetch sees the
+                    // final busy state.
+                    self.guard = None;
+                    Ok(Step::Done)
+                }
                 // A step that failed because the bundle was deleted meanwhile, or created again
                 // (its retirement took the work rows): it retires, raising nothing and retrying
                 // nothing (#168).
                 Err(e) if self.ctx.is_some() && !self.same_bundle().await => {
                     tracing::info!(bundle = %self.bundle, error = %format!("{e:#}"), "a build step failed after its bundle was deleted");
                     self.ctx = None;
+                    self.attempt_def_hash = None;
                     self.phase = Phase::Done;
                     super::retire(&self.cx, &self.bundle).await?;
+                    self.guard = None;
                     Ok(Step::Done)
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!(bundle = %self.bundle, error = %msg, "bundle build failed; the previous version stays");
-                    super::fail(&self.cx, &self.bundle, &msg).await;
+                    super::fail_attempt(&self.cx, &self.bundle, &msg, self.attempt_def_hash.take()).await;
                     self.ctx = None;
                     self.phase = Phase::Done;
+                    self.guard = None;
                     Ok(Step::Done)
                 }
             }

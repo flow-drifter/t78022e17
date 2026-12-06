@@ -366,4 +366,78 @@ describe("deciding a trial", () => {
     await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
     expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: [] });
   });
+
+  it("keeps a trial conflict fresh-read guard across cached navigation away and back while reads fail, while resetting action UI", async () => {
+    const user = userEvent.setup();
+    let failRefetch = false;
+    let conflictReadSeen = false;
+    let currentKids: Rec = { ...KIDS, trial_bundles: ["block-new", "block-extra"] };
+    const def: Rec = { ...DEFAULT, trial_bundles: ["block-new"] };
+    const c = core([def, VALIDATOR, currentKids], [
+      {
+        method: "GET",
+        path: "/profiles/kids",
+        body: () => {
+          if (failRefetch) {
+            if (!conflictReadSeen) {
+              conflictReadSeen = true;
+              return currentKids;
+            }
+            return reply(503, { error: { code: "unavailable", message: "core is busy" } });
+          }
+          return currentKids;
+        },
+      },
+    ]);
+    // Pre-cache default's trial view, then open kids/block-new.
+    const { router } = renderApp("/profiles/default/trials/block-new");
+    await screen.findByRole("button", { name: "Enforce…" }, T);
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: kids" })).toBeInTheDocument(), T);
+
+    await user.click(screen.getByRole("button", { name: "Enforce…" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Kids?" }, T);
+
+    // Conflict occurs and refetching kids fails.
+    currentKids = { ...currentKids, name: "Children", block: ["block-extra", "block-common"] };
+    c.elsewhere("kids", () => currentKids);
+    failRefetch = true;
+    await user.click(within(dialog).getByRole("button", { name: "Enforce for the whole profile" }));
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+
+    // Navigate away to another cached profile's trial: that profile is unaffected and action UI is clean.
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "default", bundleId: "block-new" } }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Profile: default" })).toBeInTheDocument(), T);
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled();
+    expect(screen.queryByText(/It could not be read again/)).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Navigate to a different trial on the conflicted profile while reads still fail: guard still blocks confirmation.
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-extra" } }));
+    expect(await screen.findByRole("heading", { name: "Trial of block-extra", level: 1 }, T)).toBeInTheDocument();
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
+
+    // Return to the original conflicted trial while reads still fail: guard survives cached navigation.
+    await act(() => router.navigate({ to: "/profiles/$profileId/trials/$bundleId", params: { profileId: "kids", bundleId: "block-new" } }));
+    expect(await screen.findByRole("heading", { name: "Trial of block-new", level: 1 }, T)).toBeInTheDocument();
+    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent(/It could not be read again, so this decision waits until a fresh read succeeds\./);
+    expect(screen.getByRole("button", { name: "Enforce…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop trial…" })).toBeDisabled();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(puts(c.calls)).toHaveLength(0);
+
+    // Once GET /profiles/kids recovers and succeeds, confirmation reopens against the fresh profile.
+    failRefetch = false;
+    await user.click(screen.getByRole("button", { name: "Read profile again" }));
+    expect(await screen.findByText(/It has been read again: check the page, then decide again\./, undefined, T)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Enforce…" })).toBeEnabled(), T);
+    await user.click(screen.getByRole("button", { name: "Enforce…" }));
+    const again = await screen.findByRole("alertdialog", { name: "Enforce block-new for the whole profile Children?" }, T);
+    await user.click(within(again).getByRole("button", { name: "Enforce for the whole profile" }));
+    await waitFor(() => expect(puts(c.calls)).toHaveLength(1), T);
+    expect(puts(c.calls)[0]!.body).toMatchObject({ name: "Children", block: ["block-extra", "block-common", "block-new"], trial_bundles: ["block-extra"] });
+  });
 });

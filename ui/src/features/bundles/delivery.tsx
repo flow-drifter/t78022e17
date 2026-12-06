@@ -117,7 +117,7 @@ export function followBuildState(opts: {
       case "failed":
         return { waiting: false, failed: true };
       case "done":
-        return d.status === "failed" ? { waiting: true } : undefined;
+        return d.status === "failed" ? { waiting: false, failed: true } : undefined;
       case "superseded":
         break;
     }
@@ -129,35 +129,57 @@ export function followBuildState(opts: {
   if (d.building) return { waiting: true, running: true };
 
   const read = readOrder(d);
+  // A status read sent before (or at) the pre-save baseline cannot report the new build's outcome.
+  if (baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
+    if (report?.phase === "start" && !reportOver(report, read, d.building)) return { waiting: true, running: true };
+    return { waiting: true };
+  }
+
+  const desiredHash = d.desired_definition_hash ?? null;
+  const builtHash = d.built_definition_hash ?? null;
+  const attemptHash = d.attempt_definition_hash ?? null;
+  const staleAttemptDef = desiredHash !== null && attemptHash !== null && attemptHash !== desiredHash;
+  const staleBuiltDef = desiredHash !== null && builtHash !== null && builtHash !== desiredHash;
+
   if (report?.phase === "start") {
     if (!reportOver(report, read, d.building)) return { waiting: true, running: true };
   } else if (report?.phase === "end") {
     if (report.outcome === "superseded") return { waiting: true };
-    if (report.outcome === "failed") return { waiting: false, failed: true };
-    if (d.status === "failed" || unbuilt || (read > 0 && read <= report.seen)) return { waiting: true };
-    return { waiting: false };
+    // Core's BuildJob catches compiler errors and still returns Ok(Step::Done) to the scheduler,
+    // so an `end` event waits for a status refetch sent after it arrived before judging the outcome.
+    if (read > 0 && read <= report.seen) return { waiting: true };
+    if (report.outcome === "failed") {
+      return staleAttemptDef ? { waiting: true } : { waiting: false, failed: true };
+    }
+    // Scheduler `end`/`ok`: fall through to determine the actual outcome from `d`, so neither a
+    // compiler failure nor a delayed prior `end`/`ok` settles this save falsely.
   }
 
+  const attemptAdvanced = d.attempt !== undefined && baseline?.attempt != null && d.attempt > baseline.attempt;
+  const sameAttempt = d.attempt !== undefined && baseline?.attempt != null && d.attempt === baseline.attempt;
+  const failedAtChanged =
+    d.failed_at != null &&
+    baseline !== null &&
+    (baseline.failedAt != null ? d.failed_at !== baseline.failedAt : baseline.status !== "failed");
   const endedFromRunning =
     (sawBuilding && (read === 0 || read > buildingSeenAt)) ||
     (report?.phase === "start" && reportOver(report, read, d.building));
 
-  // A status read sent before (or at) the pre-save baseline cannot report the new build's outcome.
-  if (baseline && baseline.readAt > 0 && read > 0 && read <= baseline.readAt) {
-    return { waiting: true };
-  }
-
   if (d.status === "failed") {
+    if (staleAttemptDef) return { waiting: true };
     const isNewFailure =
-      endedFromRunning ||
-      (baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
+      attemptAdvanced ||
+      failedAtChanged ||
+      (!sameAttempt && endedFromRunning) ||
+      (!sameAttempt && baseline !== null && (baseline.status !== "failed" || (d.error ?? null) !== baseline.error));
     return isNewFailure ? { waiting: false, failed: true } : { waiting: true };
   }
   if (d.status === "never" || !d.built_at) return { waiting: true };
-  if (unbuilt) return { waiting: true };
+  if (unbuilt || staleBuiltDef || staleAttemptDef) return { waiting: true };
 
   const samePreviousOk =
-    !endedFromRunning &&
+    !attemptAdvanced &&
+    (!endedFromRunning || sameAttempt) &&
     fromPreSave &&
     baseline !== null &&
     baseline.status === "ok" &&

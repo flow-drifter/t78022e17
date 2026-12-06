@@ -12,7 +12,12 @@ export interface BundleBuildBaseline {
   head: string | null;
   builtAt: string | null;
   error: string | null;
+  failedAt?: string | null;
   building: boolean;
+  attempt?: number | null;
+  desiredDefinitionHash?: string | null;
+  builtDefinitionHash?: string | null;
+  attemptDefinitionHash?: string | null;
   feedRuns: Record<string, number>;
   readAt: number;
 }
@@ -47,20 +52,24 @@ const emit = () => listeners.forEach((fn) => fn());
 
 let nextFollowId = 0;
 
-export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }) {
-  follows.set(key, { ...follow, id: ++nextFollowId, since: follow.since ?? Date.now() });
+export function startFollow(key: string, follow: Omit<Follow, "since" | "id"> & { since?: number }): number {
+  const id = ++nextFollowId;
+  follows.set(key, { ...follow, id, since: follow.since ?? Date.now() });
   emit();
+  return id;
 }
 
 /** Adds what core said the followed save sets in motion: the edges it changes, the bundles it builds. */
-export function followEffects(key: string, effects: Follow["effects"] | null | undefined) {
+export function followEffects(key: string, effects: Follow["effects"] | null | undefined, id?: number) {
   const f = follows.get(key);
   if (!f || !effects) return;
+  if (id !== undefined && f.id !== id) return;
   follows.set(key, { ...f, effects });
   emit();
 }
 
-export function endFollow(key: string) {
+export function endFollow(key: string, id?: number) {
+  if (id !== undefined && follows.get(key)?.id !== id) return;
   if (follows.delete(key)) emit();
 }
 

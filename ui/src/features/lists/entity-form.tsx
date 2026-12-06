@@ -311,18 +311,18 @@ export function useListsForm<K extends ListsKind>({
       const key = followKey(id);
       const send = async (args: WriteArgs<K>) => {
         const beforeBundle = kind === "bundles" && id ? bundleBaseline(qc.getQueryData<BundleDetail>(qk.bundle(id, "status"))) : undefined;
-        followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, beforeBundle ? { bundle: beforeBundle } : undefined);
+        const followId = followConfigChange(key, creating ? `${what} created` : `${what} saved`, edges, beforeBundle ? { bundle: beforeBundle } : undefined);
         try {
           const write = (a: WriteArgs<K>) => mutation.mutateAsync(a);
           const outcome = saveOver ? await saveOver(args, write) : await write(args);
-          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects);
+          followEffects(key, (outcome as { effects?: Parameters<typeof followEffects>[1] }).effects, followId);
           setWarnings(outcome.warnings.filter((w) => w.severity !== "error"));
           // A save that made or deleted feeds changed more than this entity: core also takes a
           // deleted feed out of its bundles, and no event says so. Everything configured is read again.
           if ((outcome.feeds_added ?? []).length > 0 || (outcome.feeds_deleted ?? []).length > 0) invalidateConfig(qc);
           return outcome;
         } catch (e) {
-          endFollow(key);
+          endFollow(key, followId);
           if (issueAt && e instanceof ApiError) e.issues.forEach((issue, n) => (e.issues[n] = issueAt(issue)));
           throw e;
         }

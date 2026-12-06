@@ -503,3 +503,123 @@ async fn a_follow_up_the_full_queue_refused_is_resubmitted() {
         BuildEvent::Built { .. }
     ));
 }
+
+/// Bundle status reports monotonic attempt numbers, `failed_at`, and desired/built/attempt
+/// definition hashes so the UI can distinguish identical re-failures on a frozen clock and
+/// reject an earlier overlapping build whose definition has been superseded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bundle_status_distinguishes_identical_refailures_and_overlapping_definitions() {
+    let time = ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    let h1_head = with_bundle(&c).await;
+    manual_feed(&c, "g", json!({})).await;
+    save(&c, "g", "||g.example^\n").await;
+    idle(&c).await;
+
+    let (_, st0) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st0["status"], "ok", "{st0}");
+    assert_eq!(st0["failed_at"], serde_json::Value::Null, "{st0}");
+    let a0 = st0["attempt"].as_u64().expect("attempt count");
+    assert!(a0 >= 1, "{st0}");
+    let def1 = st0["desired_definition_hash"]
+        .as_str()
+        .expect("desired hash")
+        .to_string();
+    assert_eq!(st0["built_definition_hash"].as_str(), Some(def1.as_str()), "{st0}");
+    assert_eq!(st0["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st0}");
+
+    // First failure at frozen clock `time.now()`.
+    let mut events = c.state.compiler.events();
+    c.state.compiler.fail_next_build("b", "same error");
+    request(&c, "fail-1", true);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+    let (_, st1) = get(&c, "/bundles/b/status").await;
+    let expected_failed_at = picket_core::util::ts(&time.now());
+    assert_eq!(st1["status"], "failed", "{st1}");
+    assert_eq!(st1["error"], "same error", "{st1}");
+    assert_eq!(st1["failed_at"].as_str(), Some(expected_failed_at.as_str()), "{st1}");
+    assert_eq!(st1["head"].as_str(), Some(h1_head.as_str()), "{st1}");
+    let a1 = st1["attempt"].as_u64().expect("attempt count");
+    assert_eq!(a1, a0 + 1, "{st1}");
+    assert_eq!(st1["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st1}");
+
+    // Second failure with the exact same error and the exact same frozen timestamp:
+    // `attempt` strictly increases even though `error` and `failed_at` are unchanged.
+    c.state.compiler.fail_next_build("b", "same error");
+    request(&c, "fail-2", true);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    idle(&c).await;
+    let (_, st2) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st2["status"], "failed", "{st2}");
+    assert_eq!(st2["error"], "same error", "{st2}");
+    assert_eq!(st2["failed_at"].as_str(), Some(expected_failed_at.as_str()), "{st2}");
+    let a2 = st2["attempt"].as_u64().expect("attempt count");
+    assert_eq!(a2, a1 + 1, "{st2}");
+    assert_eq!(st2["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st2}");
+
+    // Overlapping definition change while a build of `def1` is held at commit:
+    // `desired_definition_hash` advances immediately to `def2`, while the in-flight build of
+    // `def1` keeps `built_definition_hash == def1` until `def2`'s own build finishes.
+    let (at_commit, release) = hold_next_commit(&c);
+    request(&c, "build-def1", true);
+    reached(at_commit).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}, {"feed": "g"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("compiler to observe def2", || async {
+            c.state.compiler.config_seen() >= generation
+        })
+        .await;
+    let (_, st_mid) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st_mid["building"], true, "{st_mid}");
+    let def2 = st_mid["desired_definition_hash"]
+        .as_str()
+        .expect("desired def2")
+        .to_string();
+    assert_ne!(def2, def1, "adding feed g changes desired_definition_hash");
+    assert_eq!(st_mid["built_definition_hash"].as_str(), Some(def1.as_str()), "{st_mid}");
+
+    // Hold the follow-up `def2` build at commit too so we can inspect status right after `def1`
+    // commits while `def2` is still pending/running.
+    let (at_commit_2, release_2) = hold_next_commit(&c);
+    release.send(()).unwrap();
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
+    reached(at_commit_2).await;
+    let (_, st_between) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st_between["building"], true, "{st_between}");
+    assert_eq!(st_between["desired_definition_hash"].as_str(), Some(def2.as_str()), "{st_between}");
+    assert_eq!(st_between["built_definition_hash"].as_str(), Some(def1.as_str()), "{st_between}");
+    assert_eq!(st_between["attempt_definition_hash"].as_str(), Some(def1.as_str()), "{st_between}");
+    assert_eq!(st_between["attempt"].as_u64(), Some(a2 + 1), "{st_between}");
+
+    release_2.send(()).unwrap();
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Built { .. }
+    ));
+    idle(&c).await;
+    let (_, st_done) = get(&c, "/bundles/b/status").await;
+    assert_eq!(st_done["status"], "ok", "{st_done}");
+    assert_eq!(st_done["building"], false, "{st_done}");
+    assert_eq!(st_done["failed_at"], serde_json::Value::Null, "{st_done}");
+    assert_eq!(st_done["desired_definition_hash"].as_str(), Some(def2.as_str()), "{st_done}");
+    assert_eq!(st_done["built_definition_hash"].as_str(), Some(def2.as_str()), "{st_done}");
+    assert_eq!(st_done["attempt_definition_hash"].as_str(), Some(def2.as_str()), "{st_done}");
+    assert_eq!(st_done["attempt"].as_u64(), Some(a2 + 2), "{st_done}");
+}

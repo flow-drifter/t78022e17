@@ -91,6 +91,12 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// The compaction backstop and the re-rank run this often (bundles.md §2, §5).
 const DAILY: Duration = Duration::from_secs(86_400);
 
+#[derive(Clone, Debug, Default)]
+struct Attempt {
+    seq: u64,
+    definition_hash: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     running: HashSet<String>,
@@ -98,6 +104,12 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
+    attempts: HashMap<String, Attempt>,
+}
+
+struct StatusSnapshot {
+    busy: HashSet<String>,
+    attempts: HashMap<String, Attempt>,
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -572,6 +584,45 @@ impl Compiler {
         self.touch();
     }
 
+    /// Records a completed build attempt (commit, failure, or up-to-date) against the definition
+    /// hash it compiled, incrementing the per-bundle monotonic attempt sequence.
+    pub(crate) fn record_attempt(&self, bundle: &str, definition_hash: Option<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            let entry = g.attempts.entry(bundle.to_string()).or_default();
+            entry.seq += 1;
+            entry.definition_hash = definition_hash;
+        }
+    }
+
+    /// Clears a retired bundle's recorded attempt definition hash while keeping `seq` monotonic.
+    pub(crate) fn clear_attempt_hash(&self, bundle: &str) {
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(entry) = g.attempts.get_mut(bundle)
+        {
+            entry.definition_hash = None;
+        }
+    }
+
+    /// Atomically snapshots busy flags and completed attempt metadata before reading `core.db`,
+    /// avoiding torn status reads where a newer attempt count pairs with an older database row.
+    fn status_snapshot(&self) -> StatusSnapshot {
+        self.inner
+            .lock()
+            .map(|g| {
+                let mut busy = g.running.clone();
+                busy.extend(g.queued.iter().cloned());
+                busy.extend(g.requests.keys().cloned());
+                StatusSnapshot {
+                    busy,
+                    attempts: g.attempts.clone(),
+                }
+            })
+            .unwrap_or_else(|_| StatusSnapshot {
+                busy: HashSet::new(),
+                attempts: HashMap::new(),
+            })
+    }
+
     /// True while a build of `bundle` runs or waits.
     pub fn busy(&self, bundle: &str) -> bool {
         self.inner
@@ -621,6 +672,10 @@ impl Drop for RunGuard {
 /// Records a failed build: the previous version stays, `bundle_build_failed` is raised, the work
 /// rows go, and a retry is scheduled (bundles.md §2; core.md §9).
 pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
+    fail_attempt(cx, bundle, error, None).await;
+}
+
+pub(crate) async fn fail_attempt(cx: &BuildCx, bundle: &str, error: &str, definition_hash: Option<String>) {
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
@@ -653,8 +708,27 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str) {
         .await;
     cx.keys.end_build(bundle);
     match r {
-        Ok(ch) => cx.alerts.announce(ch),
+        Ok(ch) => {
+            cx.compiler.record_attempt(bundle, definition_hash.clone());
+            cx.alerts.announce(ch);
+        }
         Err(e) => tracing::warn!(bundle = %bundle, error = %format!("{e:#}"), "cannot record a failed build"),
+    }
+    // A definition saved while this build ran, other than the one that failed (#168): build the
+    // newer definition right away instead of waiting for RETRY_AFTER.
+    if let Some(ref attempted) = definition_hash
+        && let Some(current) = commit::current_hash(cx, bundle).await
+        && &current != attempted
+    {
+        cx.compiler.request(
+            cx,
+            bundle,
+            Request {
+                reasons: ["definition changed during the failed build".to_string()].into(),
+                ..Request::default()
+            },
+            Priority::P0,
+        );
     }
     cx.compiler.schedule_retry(bundle, cx.clock.instant());
     cx.compiler.announce(BuildEvent::Failed {
@@ -688,6 +762,7 @@ pub async fn retire(cx: &BuildCx, bundle: &str) -> anyhow::Result<()> {
         })
         .await?;
     cx.keys.end_build(bundle);
+    cx.compiler.clear_attempt_hash(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
     // Edges get configs without it at once, then its warnings resolve (bundles.md §3: no block
@@ -1016,8 +1091,21 @@ pub struct BundleStatus {
     /// `ok`, `failed`, or `never` (not built yet).
     pub status: String,
     pub error: Option<String>,
+    /// When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed).
+    pub failed_at: Option<String>,
     /// A build is running or waiting.
     pub building: bool,
+    /// Monotonic count of completed build attempts for this bundle in this core process
+    /// (incremented on commit, failure, and up-to-date).
+    #[serde(default)]
+    pub attempt: u64,
+    /// The effective definition hash core currently wants built for this bundle.
+    pub desired_definition_hash: Option<String>,
+    /// The definition hash of the last committed build (null when never built).
+    pub built_definition_hash: Option<String>,
+    /// The definition hash targeted by the most recent completed build attempt in this process
+    /// (or the last committed build when no attempt has finished yet and status is `ok`).
+    pub attempt_definition_hash: Option<String>,
     /// The head core names (null: no edge bundle, or none yet).
     pub head: Option<String>,
     pub built_at: Option<String>,
@@ -1033,21 +1121,32 @@ pub struct BundleStatus {
 
 /// Every bundle's status.
 pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
+    // Snapshot compiler state before reading `core.db` so a completed attempt counter can never
+    // pair with a pre-commit database row.
+    let snap = cx.compiler.status_snapshot();
     let model = cx.config.model().await?;
-    let rows = cx
+    let specs: Vec<spec::Spec> = model
+        .bundles
+        .values()
+        .map(|d| spec::Spec::of(d, &model))
+        .collect();
+    let now = cx.clock.now();
+    let (rows, desired, open) = cx
         .db
-        .read(|c| Ok::<_, anyhow::Error>(store::build_rows(c)?))
-        .await?;
-    let open: BTreeMap<String, i64> = cx
-        .db
-        .read(|c| {
+        .read(move |c| {
+            let rows = store::build_rows(c)?;
+            let mut desired = BTreeMap::new();
+            for s in &specs {
+                let (eff, _) = tier::effective_in(c, s, now)?;
+                desired.insert(s.id.clone(), eff.def_hash);
+            }
             let mut st = c.prepare(
                 "SELECT bundle_id, count(*) FROM alerts WHERE state = 'open' AND bundle_id IS NOT NULL GROUP BY bundle_id",
             )?;
-            let v = st
+            let open = st
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-            Ok::<_, anyhow::Error>(v)
+            Ok::<_, anyhow::Error>((rows, desired, open))
         })
         .await?;
     Ok(model
@@ -1056,12 +1155,29 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
         .map(|d| {
             let s = spec::Spec::of(d, &model);
             let r = rows.get(&d.id);
+            let att = snap.attempts.get(&d.id);
+            let attempt = att.map_or(0, |a| a.seq);
+            let built_definition_hash = r
+                .filter(|r| !r.definition_hash.is_empty())
+                .map(|r| r.definition_hash.clone());
+            let attempt_definition_hash = if attempt > 0 {
+                att.and_then(|a| a.definition_hash.clone())
+            } else if r.is_some_and(|r| r.status == "ok") {
+                built_definition_hash.clone()
+            } else {
+                None
+            };
             BundleStatus {
                 bundle: d.id.clone(),
                 purpose: d.purpose.as_str().into(),
                 status: r.map_or("never".into(), |r| r.status.clone()),
                 error: r.and_then(|r| r.error.clone()),
-                building: cx.compiler.busy(&d.id),
+                failed_at: r.and_then(|r| r.failed_at.clone()),
+                building: snap.busy.contains(&d.id),
+                attempt,
+                desired_definition_hash: desired.get(&d.id).cloned(),
+                built_definition_hash,
+                attempt_definition_hash,
                 head: r.and_then(|r| r.head_id.clone()),
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs: r.map(|r| r.feed_runs.clone()).unwrap_or_default(),

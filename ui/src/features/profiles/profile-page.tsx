@@ -117,10 +117,10 @@ function DeleteProfile({ profile, api }: { profile: ProfileDef; api: ProfileForm
         confirmLabel="Delete profile"
         destructive
         onConfirm={() => {
-          followConfigChange(PROFILES_FOLLOW, `Profile ${id} deleted`, edges);
+          const followId = followConfigChange(PROFILES_FOLLOW, `Profile ${id} deleted`, edges);
           void removal.run({ doing: "Deleting the profile…", done: "Profile deleted", failed: "The profile was not deleted" }, () => remove.mutateAsync(id)).then((ok) => {
             if (ok === undefined) {
-              endFollow(PROFILES_FOLLOW);
+              endFollow(PROFILES_FOLLOW, followId);
               return;
             }
             api.guard.allowNext();

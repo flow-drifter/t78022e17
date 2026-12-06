@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EdgeStatusView, EdgeView } from "@/api/types";
 import { appliedStage } from "@/components/patterns/rollout";
-import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
+import { FOLLOW_MAX_MS, FOLLOW_POLL_MS, SETTLE_MS, clearFollows, endFollow, followEffects, startFollow, useFollow, useFollowClock, type Follow } from "./follow";
 import { bundleRollout, configBaseline, configRollout, edgeVersions, publishedStage, rolloutSettled, type EdgeStatuses, type RolloutItem } from "./rollout";
 
 // Where a saved change is on its way to the edges (DESIGN §6.4): what is said about each edge
@@ -180,12 +180,44 @@ describe("following a change", () => {
     const here = renderHook(() => useFollow("client:tablet"));
     const other = renderHook(() => useFollow("bundle:b1"));
     expect(here.result.current).toBeNull();
-    act(() => startFollow("client:tablet", { what: "Client entry saved", since: SAVED }));
+    act(() => {
+      startFollow("client:tablet", { what: "Client entry saved", since: SAVED });
+    });
     expect(here.result.current).toMatchObject({ what: "Client entry saved", since: SAVED });
     expect(other.result.current).toBeNull();
     // A page mounted after the save (the one the save navigated to) sees it too.
     expect(renderHook(() => useFollow("client:tablet")).result.current).not.toBeNull();
     act(() => endFollow("client:tablet"));
+    expect(here.result.current).toBeNull();
+  });
+
+  it("scopes prestarted follow rollback and effects updates to the owning follow id", () => {
+    const here = renderHook(() => useFollow("clients:list"));
+    let firstId = 0;
+    let secondId = 0;
+    act(() => {
+      firstId = startFollow("clients:list", { what: "First save", since: SAVED });
+      secondId = startFollow("clients:list", { what: "Second save", since: SAVED + 1_000 });
+    });
+    expect(secondId).toBeGreaterThan(firstId);
+    // Late effects or rollback from the first writer leave the second writer's follow untouched.
+    act(() => {
+      followEffects("clients:list", { builds: ["b1"], edges: ["e1"], none: false }, firstId);
+      endFollow("clients:list", firstId);
+    });
+    expect(here.result.current).toMatchObject({ id: secondId, what: "Second save" });
+    expect(here.result.current?.effects).toBeUndefined();
+
+    // The owning writer can attach effects and roll back its own follow, and Dismiss (no id) clears any active follow.
+    act(() => followEffects("clients:list", { builds: [], edges: ["e2"], none: false }, secondId));
+    expect(here.result.current?.effects).toEqual({ builds: [], edges: ["e2"], none: false });
+    act(() => endFollow("clients:list", secondId));
+    expect(here.result.current).toBeNull();
+
+    act(() => {
+      startFollow("clients:list", { what: "Third save", since: SAVED + 2_000 });
+    });
+    act(() => endFollow("clients:list"));
     expect(here.result.current).toBeNull();
   });
 

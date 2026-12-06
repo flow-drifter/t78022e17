@@ -19,7 +19,7 @@ import { qk, useEntities, useSaveSettings, useSettings } from "@/api/queries";
 import { client, request, unwrap } from "@/api/http";
 import type { ClientDef, SeenDevice } from "@/api/types";
 import { formatCompact } from "@/lib/format";
-import { endFollow, startFollow } from "@/features/rollout/follow";
+import { startFollow } from "@/features/rollout/follow";
 import { ConfigRollout, configBaseline, useEdgeStatuses } from "@/features/rollout/rollout";
 import { DeviceMacs, MacList, deviceLabel } from "./mac";
 import { devicesUsingProfile, protectionFor, type Protection } from "./protection";
@@ -198,14 +198,9 @@ function DefaultProfile() {
     const since = Date.now();
     void action
       .run({ doing: "Saving the default profile…", done: "Default profile saved", failed: "The default profile was not saved" }, async () => {
-        try {
-          const result = await save.mutateAsync({ patch: { default_profile: next } });
-          startFollow(DEFAULT_PROFILE_FOLLOW, { what: "Default profile saved", since, baseline });
-          return result;
-        } catch (e) {
-          endFollow(DEFAULT_PROFILE_FOLLOW);
-          throw e;
-        }
+        const result = await save.mutateAsync({ patch: { default_profile: next } });
+        startFollow(DEFAULT_PROFILE_FOLLOW, { what: "Default profile saved", since, baseline });
+        return result;
       })
       .then((ok) => ok !== undefined && setChoice(undefined));
   };
@@ -280,7 +275,6 @@ function ClientTable({ clients }: { clients: ClientDef[] }) {
         startFollow(CLIENTS_FOLLOW, { what: "Order saved", since, baseline });
       } catch (e) {
         qc.setQueryData(key, previous);
-        endFollow(CLIENTS_FOLLOW);
         throw e;
       } finally {
         void qc.invalidateQueries({ queryKey: key });

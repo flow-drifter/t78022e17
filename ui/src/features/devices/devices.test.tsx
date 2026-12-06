@@ -423,17 +423,29 @@ describe("clients and the default profile", () => {
     expect(screen.queryByRole("region", { name: "The default profile's way to the edges" })).toBeNull();
   });
 
-  it("cancels an earlier default-profile rollout if a later default-profile write fails", async () => {
+  it("preserves another writer's active rollout follow when a default-profile or client-order write fails", async () => {
     const user = userEvent.setup();
-    core([{ method: "PUT", path: "/settings", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "write failed" } }) }]);
-    startFollow("settings:default-profile", { what: "Default profile saved" });
+    core([
+      { method: "PUT", path: "/settings", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "write failed" } }) },
+      { method: "PUT", path: "/clients/order", refuses: true, body: () => reply(503, { error: { code: "unavailable", message: "order failed" } }) },
+    ]);
+    const defaultId = startFollow("settings:default-profile", { what: "Earlier default profile saved" });
+    const clientsId = startFollow("clients:list", { what: "Client entry phone deleted" });
     renderApp("/devices?tab=clients");
     await screen.findByRole("region", { name: "The default profile's way to the edges" }, T);
+
+    // Failing a default-profile write (which only starts follow on success) must not clear the existing follow.
     await user.click(screen.getByRole("combobox", { name: "Default profile" }));
     await user.click(await screen.findByRole("option", { name: "None (refuse)" }));
     await user.click(screen.getByRole("button", { name: "Save default profile" }));
-    expect(await screen.findByRole("alert", undefined, T)).toHaveTextContent("The default profile was not saved");
-    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toBeNull();
+    expect(await screen.findByText("The default profile was not saved", undefined, T)).toBeInTheDocument();
+    expect(renderHook(() => useFollow("settings:default-profile")).result.current).toMatchObject({ id: defaultId, what: "Earlier default profile saved" });
+
+    // Failing a client-order write must not clear another writer's active clients:list follow either.
+    const table = await screen.findByRole("table", { name: "Clients" }, T);
+    await user.click(within(table).getByRole("button", { name: "Move lan up" }));
+    expect(await screen.findByText("The order was not saved, and is shown as it was", undefined, T)).toBeInTheDocument();
+    expect(renderHook(() => useFollow("clients:list")).result.current).toMatchObject({ id: clientsId, what: "Client entry phone deleted" });
   });
 
   it("does not start saved-rollout tracking until a client-order write succeeds, and clears tracking when it fails", async () => {

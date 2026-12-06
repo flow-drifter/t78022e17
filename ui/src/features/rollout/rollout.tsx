@@ -96,15 +96,20 @@ export function bundleBaseline(d: BundleDetail | undefined): BundleBuildBaseline
     head: d.head ?? null,
     builtAt: d.built_at ?? null,
     error: d.error ?? null,
+    failedAt: d.failed_at ?? null,
     building: d.building,
+    attempt: d.attempt ?? null,
+    desiredDefinitionHash: d.desired_definition_hash ?? null,
+    builtDefinitionHash: d.built_definition_hash ?? null,
+    attemptDefinitionHash: d.attempt_definition_hash ?? null,
     feedRuns: { ...d.feed_runs },
     readAt: readOrder(d),
   };
 }
 
 /** Starts following a configuration change saved now, from what the edges were served before it. */
-export function followConfigChange(key: string, what: string, before: EdgeStatuses, extra?: Pick<Follow, "bundle">) {
-  startFollow(key, { what, baseline: configBaseline(before), ...extra });
+export function followConfigChange(key: string, what: string, before: EdgeStatuses, extra?: Pick<Follow, "bundle">): number {
+  return startFollow(key, { what, baseline: configBaseline(before), ...extra });
 }
 
 /** Whether the configuration core names for an edge now is newer than the followed save. */

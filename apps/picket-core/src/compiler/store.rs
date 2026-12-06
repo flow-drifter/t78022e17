@@ -93,13 +93,14 @@ pub struct BuildRow {
     pub built_at: Option<String>,
     pub status: String,
     pub error: Option<String>,
+    pub failed_at: Option<String>,
     pub stats: Option<serde_json::Value>,
     pub state: BuildState,
 }
 
 pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildRow>> {
     c.query_row(
-        "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, stats_json, state_json
+        "SELECT feed_runs_json, definition_hash, head_id, built_at, status, error, failed_at, stats_json, state_json
          FROM bundle_builds WHERE bundle_id = ?1",
         [bundle],
         |r| {
@@ -110,11 +111,12 @@ pub fn build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<BuildR
                 built_at: r.get(3)?,
                 status: r.get(4)?,
                 error: r.get(5)?,
+                failed_at: r.get(6)?,
                 stats: r
-                    .get::<_, Option<String>>(6)?
+                    .get::<_, Option<String>>(7)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 state: r
-                    .get::<_, Option<String>>(7)?
+                    .get::<_, Option<String>>(8)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
             })

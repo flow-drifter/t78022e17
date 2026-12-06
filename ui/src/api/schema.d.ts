@@ -3269,12 +3269,28 @@ export interface components {
         };
         /** @description One bundle's detail. */
         BundleDetail: {
+            /**
+             * Format: uint64
+             * @description Monotonic count of completed build attempts for this bundle in this core process
+             *     (incremented on commit, failure, and up-to-date).
+             * @default 0
+             */
+            attempt?: number;
+            /**
+             * @description The definition hash targeted by the most recent completed build attempt in this process
+             *     (or the last committed build when no attempt has finished yet and status is `ok`).
+             */
+            attempt_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
             building: boolean;
             built_at?: string | null;
+            /** @description The definition hash of the last committed build (null when never built). */
+            built_definition_hash?: string | null;
             bundle: string;
+            /** @description The effective definition hash core currently wants built for this bundle. */
+            desired_definition_hash?: string | null;
             /**
              * @description A block bundle's last tiering dry run: how many blocks of the log window would have
              *     come from cold under its proposed split (bundles.md §2 Tiering).
@@ -3289,6 +3305,8 @@ export interface components {
                 [key: string]: components["schemas"]["RolloutItem"];
             };
             error?: string | null;
+            /** @description When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed). */
+            failed_at?: string | null;
             /** @description The feed runs the last build read, by feed id. */
             feed_runs: {
                 [key: string]: number;
@@ -3376,13 +3394,31 @@ export interface components {
         };
         /** @description What the UI shows for one bundle (core.md §12 Bundles). */
         BundleStatus: {
+            /**
+             * Format: uint64
+             * @description Monotonic count of completed build attempts for this bundle in this core process
+             *     (incremented on commit, failure, and up-to-date).
+             * @default 0
+             */
+            attempt?: number;
+            /**
+             * @description The definition hash targeted by the most recent completed build attempt in this process
+             *     (or the last committed build when no attempt has finished yet and status is `ok`).
+             */
+            attempt_definition_hash?: string | null;
             /** @description The browser list's URL path, when the bundle has one. */
             browser_list?: string | null;
             /** @description A build is running or waiting. */
             building: boolean;
             built_at?: string | null;
+            /** @description The definition hash of the last committed build (null when never built). */
+            built_definition_hash?: string | null;
             bundle: string;
+            /** @description The effective definition hash core currently wants built for this bundle. */
+            desired_definition_hash?: string | null;
             error?: string | null;
+            /** @description When the last failed build was recorded (RFC 3339 UTC; null unless the last build failed). */
+            failed_at?: string | null;
             /** @description The feed runs the last build read, by feed id. */
             feed_runs: {
                 [key: string]: number;
