@@ -83,7 +83,7 @@ export const LIVE_TICK_MS = 30_000;
  * records agree. A relative range re-resolves on each tick while live; an absolute range, or a
  * paused one, stays where it is. `refresh` moves a paused relative range to now once.
  */
-export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): { resolved: Resolved; at: number; rolloverAt: number; refresh: () => void } {
+export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean) {
   const [at, setAt] = React.useState(() => Date.now());
   const moving = range.kind === "relative" && live;
   const calendar = moving && presetSeconds(range.preset) === null;
@@ -112,7 +112,14 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
     () => ({ resolved: resolveRange(range, at, zone), rolloverAt: calendar ? nextDayStart(at, zone) : 0 }),
     [range, at, zone, calendar],
   );
-  const resolvedFromKey = toUrlInstant(resolved.from);
+  const dayStart = resolved.from.getTime();
+  const dayEnd = range.kind === "relative" && range.preset === "today" ? rolloverAt : resolved.to.getTime();
+  const dayChanged = React.useCallback((now: number) => {
+    if (!calendar) return false;
+    const current = resolveRange(range, now, zone);
+    const end = range.preset === "today" ? nextDayStart(now, zone) : current.to.getTime();
+    return current.from.getTime() !== dayStart || end !== dayEnd;
+  }, [calendar, range, zone, dayStart, dayEnd]);
   // For a live calendar window (Today/Yesterday), roll over right at midnight and on window focus
   // after midnight so the resolved day (and query key) advance before the next live tick.
   React.useEffect(() => {
@@ -121,19 +128,19 @@ export function useResolvedRange(range: TimeRange, zone: Zone, live: boolean): {
     const midnight = window.setTimeout(() => setAt(Date.now()), delay);
     const unsubscribe = focusManager.subscribe((focused) => {
       if (!focused) return;
-      const current = resolveRange(range, Date.now(), zone);
-      if (toUrlInstant(current.from) !== resolvedFromKey) setAt(Date.now());
+      const now = Date.now();
+      if (dayChanged(now)) setAt(now);
     });
     return () => {
       window.clearTimeout(midnight);
       unsubscribe();
     };
-  }, [calendar, rolloverAt, range, zone, resolvedFromKey]);
+  }, [calendar, rolloverAt, dayChanged]);
   const refresh = React.useCallback(() => {
     refreshed.current = true;
     setAt(Date.now());
   }, []);
-  return { resolved, at, rolloverAt, refresh };
+  return { resolved, at, dayEnd, dayChanged, refresh };
 }
 
 export interface TimeRangeBarProps {

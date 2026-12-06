@@ -72,7 +72,7 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   }, [sRange, from, to, legacy, fallback, windowsOnly]);
   const [wantsFollow, setWantsFollow] = React.useState(true);
   const following = range.kind === "relative" && (windowsOnly || wantsFollow);
-  const { resolved, rolloverAt, refresh } = useResolvedRange(range, zone, following);
+  const { resolved, dayEnd, dayChanged, refresh } = useResolvedRange(range, zone, following);
   const retention = useRetention(sources);
   const edge = typeof sEdge === "string" && sEdge ? sEdge : "all";
 
@@ -111,27 +111,21 @@ export function useInvestigation({ sources, windowsOnly = false, fallback = DEFA
   const bounds = React.useCallback(() => {
     const open = following && range.preset !== "yesterday";
     if (calendar) {
-      const current = resolveRange(range, Date.now(), zone);
-      const rolled = toUrlInstant(current.from) !== toUrlInstant(resolved.from);
+      const rolled = dayChanged(Date.now());
       if (rolled) refresh();
-      const to =
-        range.preset === "yesterday"
-          ? toUrlInstant(resolved.to)
-          : rolled
-            ? toUrlInstant(new Date(rolloverAt))
-            : undefined;
+      const to = range.preset === "yesterday" || rolled ? toUrlInstant(new Date(dayEnd)) : undefined;
       return { from: toUrlInstant(resolved.from), to };
     }
     const r = following ? resolveRange(range, Date.now(), zone) : resolved;
     return { from: toUrlInstant(r.from), to: open ? undefined : toUrlInstant(r.to) };
-  }, [resolved, rolloverAt, range, following, calendar, zone, refresh]);
+  }, [resolved, dayEnd, dayChanged, range, following, calendar, zone, refresh]);
 
   // A followed calendar window's day boundaries depend on both the effective timezone and the
   // calendar day, so timezone changes and midnight rollovers key and fetch it separately; rolling
   // windows have timezone-independent bounds.
   const key = following
     ? calendar
-      ? `${range.preset}:${zone}:${toUrlInstant(resolved.from)}`
+      ? `${range.preset}:${zone}:${toUrlInstant(resolved.from)}/${toUrlInstant(new Date(dayEnd))}`
       : range.preset
     : `${toUrlInstant(resolved.from)}/${toUrlInstant(resolved.to)}`;
   const linkSearch = React.useCallback((scope: Scope = {}) => contextSearch(range, { edge: edge === "all" ? undefined : edge, ...scope }, zone), [range, edge, zone]);

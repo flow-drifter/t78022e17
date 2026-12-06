@@ -457,13 +457,13 @@ describe("live and paused", () => {
       const reads = () => gets(calls, "/logs");
       expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T23:00:00Z");
       const todayKeys = () => first.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
-      expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z");
+      expect(todayKeys()).toContain("today:local:2026-11-28T23:00:00Z/2026-11-29T23:00:00Z");
 
       // Cross Berlin midnight (11 s, before the 30 s live tick): a separate cache key is created and fetched for the new local day.
       await act(() => vi.advanceTimersByTimeAsync(11_000));
       await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T23:00:00Z"), T);
       expect(reads().at(-1)!.query.get("to")).toBeNull();
-      expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z");
+      expect(todayKeys()).toContain("today:local:2026-11-29T23:00:00Z/2026-11-30T23:00:00Z");
       first.unmount();
 
       // Yesterday in UTC across UTC midnight (23:59:50Z -> 00:00:21Z) also switches key and bounds.
@@ -474,12 +474,12 @@ describe("live and paused", () => {
       expect(reads().at(-1)!.query.get("from")).toBe("2026-11-28T00:00:00Z");
       expect(reads().at(-1)!.query.get("to")).toBe("2026-11-29T00:00:00Z");
       const yKeys = () => second.queryClient.getQueryCache().findAll({ queryKey: ["logs"] }).map((q) => String(q.queryKey[2]));
-      expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z");
+      expect(yKeys()).toContain("yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z");
 
       await act(() => vi.advanceTimersByTimeAsync(11_000));
       await waitFor(() => expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z"), T);
       expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z");
+      expect(yKeys()).toContain("yesterday:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
     } finally {
       vi.useRealTimers();
       window.localStorage.removeItem("picket.tz");
@@ -562,10 +562,10 @@ describe("live and paused", () => {
         expect(c.query.get("to")).toBe("2026-11-30T00:00:00Z");
       }
       // Nov 29's cache entry holds only Nov 29 rows; neither exact-midnight nor post-midnight Nov 30 rows entered it.
-      const nov29Cached1 = cacheNames(first.queryClient, "today:utc:2026-11-29T00:00:00Z");
+      const nov29Cached1 = cacheNames(first.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
       expect(nov29Cached1.length).toBeGreaterThan(0);
       expect(nov29Cached1.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(first.queryClient, "today:utc:2026-11-30T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
+      expect(cacheNames(first.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
       first.unmount();
 
       // Case 2 (multi-page Today, focus after midnight before live tick): 2 pages loaded on Nov 29.
@@ -591,10 +591,10 @@ describe("live and paused", () => {
       for (const c of reads().slice(afterMidnight2).filter((r) => r.query.get("from") === "2026-11-29T00:00:00Z")) {
         expect(c.query.get("to")).toBe("2026-11-30T00:00:00Z");
       }
-      const nov29Cached2 = cacheNames(second.queryClient, "today:utc:2026-11-29T00:00:00Z");
+      const nov29Cached2 = cacheNames(second.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
       expect(nov29Cached2).toContain("nov29-p1.example");
       expect(nov29Cached2.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(second.queryClient, "today:utc:2026-11-30T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
+      expect(cacheNames(second.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
       second.unmount();
 
       // Case 3 (explicit refetch on Today and Yesterday after midnight before live tick).
@@ -609,10 +609,10 @@ describe("live and paused", () => {
       await waitFor(() => expect(third.queryClient.isFetching()).toBe(0), T);
       const oldDayRefetch = reads().slice(afterMidnight3).find((r) => r.query.get("from") === "2026-11-29T00:00:00Z");
       expect(oldDayRefetch?.query.get("to")).toBe("2026-11-30T00:00:00Z");
-      const nov29Cached3 = cacheNames(third.queryClient, "today:utc:2026-11-29T00:00:00Z");
+      const nov29Cached3 = cacheNames(third.queryClient, "today:utc:2026-11-29T00:00:00Z/2026-11-30T00:00:00Z");
       expect(nov29Cached3.length).toBeGreaterThan(0);
       expect(nov29Cached3.every((n) => n.startsWith("nov29-"))).toBe(true);
-      expect(cacheNames(third.queryClient, "today:utc:2026-11-30T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
+      expect(cacheNames(third.queryClient, "today:utc:2026-11-30T00:00:00Z/2026-12-01T00:00:00Z")).toEqual(["nov30-after.example", "nov30-midnight.example"]);
       third.unmount();
 
       vi.setSystemTime(new Date("2026-11-29T23:59:50Z"));
@@ -621,7 +621,7 @@ describe("live and paused", () => {
       vi.setSystemTime(new Date("2026-11-30T00:00:05Z"));
       act(() => void fourth.queryClient.invalidateQueries({ queryKey: ["logs"] }));
       await screen.findByText("nov29-final.example", undefined, T);
-      expect(cacheNames(fourth.queryClient, "yesterday:utc:2026-11-28T00:00:00Z")).toEqual(["nov28-row.example"]);
+      expect(cacheNames(fourth.queryClient, "yesterday:utc:2026-11-28T00:00:00Z/2026-11-29T00:00:00Z")).toEqual(["nov28-row.example"]);
       expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T00:00:00Z");
       expect(reads().at(-1)!.query.get("to")).toBe("2026-11-30T00:00:00Z");
     } finally {
@@ -715,13 +715,13 @@ describe("live and paused", () => {
         if (trigger === "refetch") expect(oldNyReads.length).toBeGreaterThan(0);
         for (const c of oldNyReads) expect(c.query.get("to")).toBe("2026-11-30T05:00:00Z");
 
-        const oldNyCached = cacheNames(app.queryClient, "today:local:2026-11-29T05:00:00Z");
+        const oldNyCached = cacheNames(app.queryClient, "today:local:2026-11-29T05:00:00Z/2026-11-30T05:00:00Z");
         expect(oldNyCached).toContain("ny-morning.example");
         expect(oldNyCached).toContain("ny-late.example");
         expect(oldNyCached).not.toContain("ny-nextday-midnight.example");
         expect(oldNyCached).not.toContain("ny-nextday-after.example");
 
-        const newLaCached = cacheNames(app.queryClient, "today:local:2026-11-29T08:00:00Z");
+        const newLaCached = cacheNames(app.queryClient, "today:local:2026-11-29T08:00:00Z/2026-11-30T08:00:00Z");
         expect(newLaCached).toEqual([
           "ny-nextday-after.example",
           "ny-nextday-midnight.example",
