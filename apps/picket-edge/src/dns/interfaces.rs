@@ -1202,7 +1202,9 @@ where
                     // through `PF_UNSPEC` `rtnl_dump_all`, returning ordinary IPv4 records.
                     // Validate each record strictly as `AF_INET` without re-inserting it (the
                     // `AF_INET` dump already collected IPv4).
-                    parse_address_for_family(&a, AddressFamily::Inet)?;
+                    if parse_address_for_family(&a, AddressFamily::Inet)?.is_none() {
+                        anyhow::bail!("{what} IPv4 fallback record has no address");
+                    }
                     saw_v4_fallback = true;
                     Ok(())
                 } else {
@@ -3758,6 +3760,19 @@ mod tests {
 
         // 4. Fail-closed checks on ambiguous/malformed data under `Ipv6Support::Unknown`:
         let unknown_failures: Vec<(&str, ExchangeFn)> = vec![
+            (
+                "metadata-only IPv4 record in AF_INET6 dump",
+                Box::new(|seq| {
+                    let mut msg = addr_msg(2, 24, vec![AddressAttribute::Label("br0".into())]);
+                    msg.header.family = AddressFamily::Inet;
+                    let mut nl = NetlinkMessage::from(RouteNetlinkMessage::NewAddress(msg));
+                    nl.header.flags = NLM_F_MULTIPART;
+                    vec![FakeRecv::Datagram(concat_aligned(&[
+                        encode_nlmsg(nl, seq),
+                        encode_nlmsg(done_nlmsg(0, NLM_F_MULTIPART), seq),
+                    ]))]
+                }),
+            ),
             (
                 "mixed AF_INET then AF_INET6 in AF_INET6 dump",
                 Box::new(move |seq| {
