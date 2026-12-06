@@ -15,6 +15,36 @@ function makeDemo() {
 }
 
 describe("demo keyset pagination stability", () => {
+  it("orders equal log timestamps by edge, boot, then numeric sequence across pages", () => {
+    const { state, get } = makeDemo();
+    get("/alerts");
+    const template = state.logs[0];
+    const row = (edge: string, boot: string, seq: number): LogRecord => ({
+      ...template,
+      edge,
+      boot,
+      seq,
+      id: Buffer.from([template.ts, edge, boot, String(seq)].join("\t")).toString("base64url"),
+    });
+    const older = row("e-home", "b-demo", 9);
+    const newer = row("e-home", "b-demo", 10);
+    const otherBoot = row("e-home", "b-next", 1);
+    const otherEdge = row("e-office", "b-demo", 1);
+    state.logs = [older, otherEdge, newer, otherBoot];
+
+    const page = (cursor?: string) => get("/logs", cursor ? { limit: "3", cursor } : { limit: "3" }).body as {
+      items: LogRecord[];
+      next_cursor: string | null;
+    };
+    const first = page();
+    expect(first.items.map((r) => r.id)).toEqual([otherEdge.id, otherBoot.id, newer.id]);
+    expect(first.next_cursor).toBeTruthy();
+    state.logs = state.logs.filter((r) => r.id !== newer.id);
+    const next = page(first.next_cursor!);
+    expect(next.items.map((r) => r.id)).toEqual([older.id]);
+    expect(next.next_cursor).toBeNull();
+  });
+
   it("keeps GET /logs cursors stable when newer records arrive or the cursor record is removed", () => {
     const { state, get } = makeDemo();
     const p1 = get("/logs", { limit: "5" }).body as { items: LogRecord[]; next_cursor: string | null };

@@ -10,8 +10,9 @@ export function compareKeyDesc(a: string, b: string): number {
   return a < b ? 1 : -1;
 }
 
-/** Keyset cursor key for demo query log records (`ts` UTC ISO + unique record `id`). */
-export const logCursorKey = (r: LogRecord): string => `${r.ts}\u001f${r.id}`;
+/** Core orders log rows by timestamp, edge, boot, and unsigned sequence within that boot. */
+export const logCursorKey = (r: LogRecord): string =>
+  [r.ts, r.edge, r.boot, String(r.seq).padStart(20, "0")].join("\u001f");
 
 /** Keyset pagination over a demo list sorted newest-first by `keyOf`. */
 export function pageByKey<T>(
