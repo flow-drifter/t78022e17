@@ -19,16 +19,18 @@
     clippy::cast_precision_loss,
     clippy::print_stdout,
     clippy::type_complexity,
+    clippy::let_underscore_must_use,
     reason = "standalone measurement harness"
 )]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -130,10 +132,10 @@ fn cpu_freq_and_thermals() -> Json {
     let mut freqs = Vec::new();
     for cpu in 0..16 {
         let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
-        if let Ok(s) = fs::read_to_string(&p) {
-            if let Ok(khz) = s.trim().parse::<u64>() {
-                freqs.push(khz);
-            }
+        if let Ok(s) = fs::read_to_string(&p)
+            && let Ok(khz) = s.trim().parse::<u64>()
+        {
+            freqs.push(khz);
         }
     }
     let governor = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
@@ -144,12 +146,12 @@ fn cpu_freq_and_thermals() -> Json {
         let mut zones: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         zones.sort();
         for z in zones {
-            if let Ok(s) = fs::read_to_string(z.join("temp")) {
-                if let Ok(t) = s.trim().parse::<i64>() {
-                    if t > 0 && t < 150_000 {
-                        temps_mc.push(t);
-                    }
-                }
+            if let Ok(s) = fs::read_to_string(z.join("temp"))
+                && let Ok(t) = s.trim().parse::<i64>()
+                && t > 0
+                && t < 150_000
+            {
+                temps_mc.push(t);
             }
         }
     }
@@ -214,6 +216,62 @@ fn median_range(vals: &[f64]) -> Json {
         "mean": mean,
         "samples": vals,
     })
+}
+
+/// Exclusively created per-run scratch subdirectory inside a caller-supplied directory.
+/// Ensures standalone invocations of `arm-cold-probe` or `compaction-ssd` never overwrite or
+/// delete pre-existing sibling files/directories, and always remove only what they created.
+struct RunScratchDir(PathBuf);
+
+impl RunScratchDir {
+    fn new_in(parent: &Path, prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent).unwrap();
+        assert!(
+            fs::metadata(parent).unwrap().is_dir(),
+            "scratch parent is not a directory: {}",
+            parent.display()
+        );
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let mut rnd = [0u8; 8];
+            let filled = File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut rnd))
+                .is_ok();
+            let token = if filled {
+                u64::from_ne_bytes(rnd)
+            } else {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            };
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".plan153-{prefix}-{pid}-{seq}-{token:016x}"));
+            match DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!(
+                    "failed to create exclusive scratch dir {}: {e}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!(
+            "failed to create unique scratch dir under {} after 64 attempts",
+            parent.display()
+        );
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Edge-matching atomic write: tmp -> write -> sync_all -> rename + dir sync_all.
@@ -475,10 +533,10 @@ fn arm_cold_probe_cmd(args: &[String]) {
             other => panic!("unknown flag {other}"),
         }
     }
-    fs::create_dir_all(work_dir).unwrap();
     assert!(inpage_rounds > 0 && cold_rounds > 0);
     assert_eq!(rustix::param::page_size(), PAGE_SIZE, "probe requires a 4 KiB kernel page");
-    let dev = fs::metadata(work_dir).unwrap().dev();
+    let run_dir = RunScratchDir::new_in(work_dir, "arm-cold-probe");
+    let dev = fs::metadata(run_dir.path()).unwrap().dev();
     let bdi = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
     let readahead_kib: u32 = fs::read_to_string(format!("/sys/class/bdi/{bdi}/read_ahead_kb"))
         .expect("place the probe on a block-backed filesystem").trim().parse().unwrap();
@@ -515,7 +573,7 @@ fn arm_cold_probe_cmd(args: &[String]) {
         ("scale1_16shard_dir", &scale1_keys, true, None),
         ("old_1shard", &old_keys, false, Some(2528u64)),
     ] {
-        let layout_dir = work_dir.join(label);
+        let layout_dir = run_dir.path().join(label);
         fs::create_dir_all(&layout_dir).unwrap();
 
         // Build query sample identical to plan153_formats.rs (every 97th key + 3 near misses).
@@ -1006,8 +1064,6 @@ fn compaction_ssd_cmd(args: &[String]) {
             other => panic!("unknown flag {other}"),
         }
     }
-    fs::create_dir_all(ssd_dir).unwrap();
-
     // Verify legacy control formula matches plan §2 (4,100 entries -> 123,024 B).
     assert_eq!(table_bytes(4100, 0), 123_024);
 
@@ -1284,11 +1340,11 @@ fn compaction_ssd_cmd(args: &[String]) {
                         continue;
                     }
                     let mut r = rows.get(&e.shard).cloned().unwrap_or_default();
-                    if deltas.contains(&e.shard) {
-                        if let Some(&(o, kb)) = ops_map.get(&e.shard) {
-                            r.overlay_entries += o;
-                            r.overlay_key_bytes += kb;
-                        }
+                    if deltas.contains(&e.shard)
+                        && let Some(&(o, kb)) = ops_map.get(&e.shard)
+                    {
+                        r.overlay_entries += o;
+                        r.overlay_key_bytes += kb;
                     }
                     let b = r.overlay_bytes(exact) * bundle_copies;
                     if b > 0 {
@@ -1423,6 +1479,7 @@ fn compaction_ssd_cmd(args: &[String]) {
     // ---- Real physical SSD write measurements ----
     let mut ssd_results = json!(null);
     if write_ssd {
+        let run_dir = RunScratchDir::new_in(ssd_dir, "compaction-ssd");
         let sync_all_os = || {
             let _ = Command::new("sync").status();
         };
@@ -1497,7 +1554,7 @@ fn compaction_ssd_cmd(args: &[String]) {
         }))
         .unwrap();
 
-        let ident_dir = ssd_dir.join("identical_replacement");
+        let ident_dir = run_dir.path().join("identical_replacement");
         fs::create_dir_all(&ident_dir).unwrap();
         let mut ident_runs = Vec::new();
         for rep in 0..3 {
@@ -1545,7 +1602,7 @@ fn compaction_ssd_cmd(args: &[String]) {
         // - 16 MiB single-bundle (UniFi default, deltas only — 0 budget compactions),
         // - whole-base-by-default (budget = 0, every touched cold shard rebuilds its codec-2 base
         //   on every revision, zero overlays — answers #23/#29 format decision!).
-        let churn_dir = ssd_dir.join("compacted_churn");
+        let churn_dir = run_dir.path().join("compacted_churn");
         fs::create_dir_all(&churn_dir).unwrap();
         let mut churn_ssd_runs = Vec::new();
 
@@ -1859,11 +1916,12 @@ fn parse_ip_lines_to_runs(path: &Path, is_v4: bool) -> BTreeMap<IpShardId, Vec<R
         runs.sort_by_key(|r| (r.first, r.last));
         let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
         for r in runs.drain(..) {
-            if let Some(prev) = merged.last_mut() {
-                if r.first <= prev.last.saturating_add(1) && prev.value == r.value {
-                    prev.last = prev.last.max(r.last);
-                    continue;
-                }
+            if let Some(prev) = merged.last_mut()
+                && r.first <= prev.last.saturating_add(1)
+                && prev.value == r.value
+            {
+                prev.last = prev.last.max(r.last);
+                continue;
             }
             merged.push(r);
         }
@@ -2395,5 +2453,52 @@ fn main() {
         _ => panic!(
             "usage: plan153_bundle_measure <arm-cold-probe|compaction-ssd|ip-deltas|rich-rules> ..."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RunScratchDir, atomic_write_synced};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn run_scratch_dir_preserves_siblings_and_cleans_only_itself() {
+        let base = std::env::temp_dir().join(format!(
+            "plan153-bundle-scratch-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("identical_replacement")).unwrap();
+        fs::create_dir_all(base.join("compacted_churn")).unwrap();
+        fs::create_dir_all(base.join("scale1_1shard")).unwrap();
+        fs::write(base.join("identical_replacement/keep.txt"), b"keep-ident").unwrap();
+        fs::write(base.join("compacted_churn/keep.txt"), b"keep-churn").unwrap();
+        fs::write(base.join("scale1_1shard/s0_c2.pages"), b"keep-page").unwrap();
+
+        let created_path = {
+            let run = RunScratchDir::new_in(&base, "compaction-ssd");
+            let p = run.path().to_path_buf();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+            let sub = p.join("identical_replacement");
+            fs::create_dir_all(&sub).unwrap();
+            atomic_write_synced(&sub, "c2_r0.pages", b"transient");
+            p
+        };
+
+        assert!(!created_path.exists(), "exclusive scratch dir must be removed on drop");
+        assert_eq!(
+            fs::read(base.join("identical_replacement/keep.txt")).unwrap(),
+            b"keep-ident"
+        );
+        assert_eq!(
+            fs::read(base.join("compacted_churn/keep.txt")).unwrap(),
+            b"keep-churn"
+        );
+        assert_eq!(
+            fs::read(base.join("scale1_1shard/s0_c2.pages")).unwrap(),
+            b"keep-page"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -26,7 +26,9 @@
     clippy::disallowed_methods,
     clippy::cast_precision_loss,
     clippy::print_stdout,
+    clippy::too_many_arguments,
     clippy::type_complexity,
+    clippy::let_underscore_must_use,
     reason = "standalone measurement harness"
 )]
 
@@ -133,32 +135,136 @@ fn proc_rss_kib(pid: u32) -> Option<u64> {
         .ok()
 }
 
-/// Sum `se.sum_exec_runtime` (milliseconds with microsecond precision) across all live threads
-/// of `pid` when Linux exposes `/proc/{pid}/task/*/sched` (present on x86_64 kernels; absent on
-/// some embedded kernels like UniFi Linux 5.4, where this cleanly returns `None`).
-fn proc_sched_cpu_ms(pid: u32) -> Option<f64> {
-    let entries = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
-    let mut total_ms = 0.0f64;
-    let mut found = false;
-    for entry in entries.flatten() {
-        let Ok(txt) = std::fs::read_to_string(entry.path().join("sched")) else {
-            continue;
+/// Check whether this kernel exposes `/proc/<pid>/task/*/sched` (`CONFIG_SCHED_DEBUG`).
+/// Present on standard Linux kernels; absent (`NotFound`) on some embedded kernels like UniFi 5.4.
+fn kernel_exposes_proc_sched() -> bool {
+    match std::fs::metadata("/proc/self/sched") {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot stat /proc/self/sched: {e}"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SchedSweep {
+    threads: BTreeMap<u32, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SchedSweepError {
+    ReadDir(String),
+    InvalidTid(String),
+    EmptyTaskSet,
+    ReadSched { tid: u32, err: String },
+    MissingMetric { tid: u32 },
+    ThreadSetChangedDuringSweep { before: Vec<u32>, after: Vec<u32> },
+    ThreadSetChangedAcrossWindow { exited: Vec<u32>, spawned: Vec<u32> },
+    RuntimeRegressed { tid: u32, before: f64, after: f64 },
+}
+
+impl std::fmt::Display for SchedSweepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadDir(e) => write!(f, "failed to read task directory: {e}"),
+            Self::InvalidTid(name) => write!(f, "non-numeric task directory entry: {name:?}"),
+            Self::EmptyTaskSet => write!(f, "task directory had zero threads"),
+            Self::ReadSched { tid, err } => write!(f, "failed to read sched for tid {tid}: {err}"),
+            Self::MissingMetric { tid } => {
+                write!(f, "missing or invalid se.sum_exec_runtime for tid {tid}")
+            }
+            Self::ThreadSetChangedDuringSweep { before, after } => {
+                write!(f, "thread set changed during sched sweep: before={before:?} after={after:?}")
+            }
+            Self::ThreadSetChangedAcrossWindow { exited, spawned } => {
+                write!(f, "thread set changed across window: exited={exited:?} spawned={spawned:?}")
+            }
+            Self::RuntimeRegressed { tid, before, after } => {
+                write!(f, "se.sum_exec_runtime regressed for tid {tid}: {before} -> {after}")
+            }
+        }
+    }
+}
+
+fn list_tids(task_dir: &Path) -> Result<BTreeSet<u32>, SchedSweepError> {
+    let entries = std::fs::read_dir(task_dir).map_err(|e| SchedSweepError::ReadDir(e.to_string()))?;
+    let mut tids = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| SchedSweepError::ReadDir(e.to_string()))?;
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            return Err(SchedSweepError::InvalidTid(name.to_string_lossy().into_owned()));
         };
-        if let Some(val) = txt
+        let tid = s
+            .parse::<u32>()
+            .map_err(|_| SchedSweepError::InvalidTid(s.to_owned()))?;
+        tids.insert(tid);
+    }
+    if tids.is_empty() {
+        return Err(SchedSweepError::EmptyTaskSet);
+    }
+    Ok(tids)
+}
+
+/// Strictly capture `se.sum_exec_runtime` (ms) for every thread under `task_dir` (`/proc/<pid>/task`).
+/// Fails if listing fails, any thread's `sched` file cannot be read or parsed, or the thread set
+/// changes while sweeping.
+fn capture_sched_sweep_from_dir(task_dir: &Path) -> Result<SchedSweep, SchedSweepError> {
+    let before = list_tids(task_dir)?;
+    let mut threads = BTreeMap::new();
+    for &tid in &before {
+        let sched_path = task_dir.join(tid.to_string()).join("sched");
+        let txt = std::fs::read_to_string(&sched_path).map_err(|e| SchedSweepError::ReadSched {
+            tid,
+            err: e.to_string(),
+        })?;
+        let val = txt
             .lines()
             .find_map(|l| l.strip_prefix("se.sum_exec_runtime"))
             .and_then(|rest| rest.split_once(':'))
             .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-        {
-            total_ms += val;
-            found = true;
-        }
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or(SchedSweepError::MissingMetric { tid })?;
+        threads.insert(tid, val);
     }
-    found.then_some(total_ms)
+    let after = list_tids(task_dir)?;
+    if after != before {
+        return Err(SchedSweepError::ThreadSetChangedDuringSweep {
+            before: before.into_iter().collect(),
+            after: after.into_iter().collect(),
+        });
+    }
+    Ok(SchedSweep { threads })
 }
 
-fn self_sched_cpu_ms() -> Option<f64> {
-    proc_sched_cpu_ms(std::process::id())
+fn capture_sched_sweep(pid: u32) -> Result<SchedSweep, SchedSweepError> {
+    capture_sched_sweep_from_dir(&PathBuf::from(format!("/proc/{pid}/task")))
+}
+
+fn sched_window_delta(start: &SchedSweep, end: &SchedSweep) -> Result<f64, SchedSweepError> {
+    let exited: Vec<u32> = start
+        .threads
+        .keys()
+        .filter(|tid| !end.threads.contains_key(tid))
+        .copied()
+        .collect();
+    let spawned: Vec<u32> = end
+        .threads
+        .keys()
+        .filter(|tid| !start.threads.contains_key(tid))
+        .copied()
+        .collect();
+    if !exited.is_empty() || !spawned.is_empty() {
+        return Err(SchedSweepError::ThreadSetChangedAcrossWindow { exited, spawned });
+    }
+    let mut total = 0.0f64;
+    for (&tid, &before) in &start.threads {
+        let after = end.threads[&tid];
+        if after < before {
+            return Err(SchedSweepError::RuntimeRegressed { tid, before, after });
+        }
+        total += after - before;
+    }
+    Ok(total)
 }
 
 /// Host `/proc/stat` first line: (total_busy_ticks, steal_ticks)
@@ -216,19 +322,39 @@ fn machine_meta() -> Value {
 
 /// Prepare optional real SSD directory with matching `.picket-ssd` / `ssd-id` markers
 /// so `picket-edge` on UniFi passes storage checks (`status["ssd"]["state"] == "passing"`).
-fn prepare_edge_dirs(base: &Path, label: &str) -> (PathBuf, PathBuf, PathBuf, Option<PathBuf>) {
+/// Uses an exclusively created `TempDir` under `PLAN153_SSD_DIR` so standalone runs never touch
+/// or delete pre-existing files and always clean up on drop (including panic).
+fn prepare_edge_dirs(
+    base: &Path,
+    label: &str,
+) -> (PathBuf, PathBuf, PathBuf, Option<tempfile::TempDir>) {
+    prepare_edge_dirs_with_ssd(base, label, ssd_root_override().as_deref())
+}
+
+fn prepare_edge_dirs_with_ssd(
+    base: &Path,
+    label: &str,
+    ssd_root: Option<&Path>,
+) -> (PathBuf, PathBuf, PathBuf, Option<tempfile::TempDir>) {
     let config = base.join("edge.json");
     let data = base.join("data");
     let runtime = base.join("run");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&runtime).unwrap();
-    let ssd = ssd_root_override().map(|root| {
-        let dir = root.join(format!("{label}_{}", std::process::id()));
+    let ssd = ssd_root.map(|root| {
+        std::fs::create_dir_all(root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!(".plan153-{label}-"))
+            .tempdir_in(root)
+            .unwrap();
         for sub in ["bundles", "spool", "verdicts"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        let marker = format!("plan153-{label}-{}", std::process::id());
-        std::fs::write(dir.join(".picket-ssd"), format!("{marker}\n")).unwrap();
+        let marker = format!(
+            "plan153-{label}-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        std::fs::write(dir.path().join(".picket-ssd"), format!("{marker}\n")).unwrap();
         std::fs::write(data.join("ssd-id"), format!("{marker}\n")).unwrap();
         dir
     });
@@ -533,7 +659,6 @@ fn desired_for(budget_mib: u32, block_resp: &str, bundles: BTreeMap<String, Stri
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_transition(
     b1_id: &str,
     b1_bundle: &Arc<picket_bundle::matcher::Bundle>,
@@ -576,6 +701,7 @@ fn plan_transition(
         attempt_id: None,
         cautious: false,
     };
+    let pinned = HashMap::new();
     plan_object(&Start {
         target: &target,
         old: Some(&old_des),
@@ -586,6 +712,7 @@ fn plan_transition(
         cold_ok,
         outside: 0,
         waitable: 0,
+        pinned: &pinned,
         leftover: false,
         step_by_step,
         split_staged: false,
@@ -823,12 +950,11 @@ fn prior_batch_new_blobs(
     for b in plan.batches.iter().take(fail_batch_idx) {
         for si in b.steps.clone() {
             let st = &plan.steps[si];
-            if st.phase == PlanPhase::Begin {
-                if let Some(ov) = &target_head.overrides {
-                    if !old_blobs.contains_key(&ov.blob) {
-                        out.insert(ov.blob.clone());
-                    }
-                }
+            if st.phase == PlanPhase::Begin
+                && let Some(ov) = &target_head.overrides
+                && !old_blobs.contains_key(&ov.blob)
+            {
+                out.insert(ov.blob.clone());
             }
             match &st.kind {
                 Some(StepKind::Hot(sh)) => {
@@ -1030,28 +1156,23 @@ async fn load_udp(
         let mut rows = Vec::new();
         let mut b = [0u8; 4096];
         let stop = tokio::time::Instant::now() + Duration::from_secs(14);
-        loop {
-            match tokio::time::timeout_at(stop, s.recv(&mut b)).await {
-                Ok(Ok(n)) => {
-                    let id = u16::from_be_bytes(b[..2].try_into().unwrap()) as usize;
-                    if id >= N {
-                        continue;
-                    }
-                    let slot = times.lock().unwrap()[id].take();
-                    if let Some((t, want)) = slot {
-                        let m = parse(&b[..n]);
-                        rows.push((
-                            id,
-                            t.duration_since(clock_origin).as_micros() as u64,
-                            t.elapsed().as_nanos() as u64,
-                            m.rcode != want,
-                        ));
-                    }
-                    if rows.len() == N {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Ok(Ok(n)) = tokio::time::timeout_at(stop, s.recv(&mut b)).await {
+            let id = u16::from_be_bytes(b[..2].try_into().unwrap()) as usize;
+            if id >= N {
+                continue;
+            }
+            let slot = times.lock().unwrap()[id].take();
+            if let Some((t, want)) = slot {
+                let m = parse(&b[..n]);
+                rows.push((
+                    id,
+                    t.duration_since(clock_origin).as_micros() as u64,
+                    t.elapsed().as_nanos() as u64,
+                    m.rcode != want,
+                ));
+            }
+            if rows.len() == N {
+                break;
             }
         }
         rows
@@ -1108,6 +1229,7 @@ async fn live_window() {
     let reps = repeats(5);
     let hz = clk_tck();
     let dir = feeds_dir();
+    let sched_supported = kernel_exposes_proc_sched();
     let skip_companions = std::env::var("PLAN153_SKIP_COMPANIONS").ok().as_deref() == Some("1");
 
     // Find a parent domain whose reversed key routes to Cold (`KeyHash::of(153, rev) % 2 == 1`)
@@ -1350,7 +1472,7 @@ async fn live_window() {
             let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), variant);
             let socket = runtime.join("edge.sock");
             let extra = match &ssd {
-                Some(s) => json!({"ssd_dir": s}),
+                Some(s) => json!({"ssd_dir": s.path()}),
                 None => json!({}),
             };
             support::write_edge_json(&config, Some(&core), extra);
@@ -1526,7 +1648,11 @@ async fn live_window() {
 
             let host0 = host_cpu_ticks();
             let cpu0 = proc_values(pid);
-            let sched0 = proc_sched_cpu_ms(pid);
+            let sched0 = sched_supported.then(|| {
+                capture_sched_sweep(pid).unwrap_or_else(|e| {
+                    panic!("{variant} rep {rep}: start sched sweep failed: {e}")
+                })
+            });
             let at = Instant::now();
             let window_start_us = clock_origin.elapsed().as_micros() as u64;
             let after_status = if let Some(ref id2) = id2_opt {
@@ -1539,7 +1665,11 @@ async fn live_window() {
             };
             let window_end_us = clock_origin.elapsed().as_micros() as u64;
             let elapsed = at.elapsed();
-            let sched1 = proc_sched_cpu_ms(pid);
+            let sched1 = sched_supported.then(|| {
+                capture_sched_sweep(pid).unwrap_or_else(|e| {
+                    panic!("{variant} rep {rep}: end sched sweep failed: {e}")
+                })
+            });
             let cpu1 = proc_values(pid);
             let host1 = host_cpu_ticks();
             done.store(true, Ordering::Relaxed);
@@ -1590,9 +1720,12 @@ async fn live_window() {
             let elapsed_s = elapsed.as_secs_f64().max(1e-6);
             let foreign_cores = foreign_ticks as f64 / hz / elapsed_s;
             let steal_cores = steal_ticks as f64 / hz / elapsed_s;
-            let window_sched_cpu_ms = match (sched0, sched1) {
-                (Some(a), Some(b)) if b >= a => Some(b - a),
-                _ => None,
+            let window_sched_cpu_ms = match (&sched0, &sched1) {
+                (Some(a), Some(b)) => Some(sched_window_delta(a, b).unwrap_or_else(|e| {
+                    panic!("{variant} rep {rep}: sched sweep failed: {e}")
+                })),
+                (None, None) => None,
+                _ => unreachable!(),
             };
 
             let reserve_bytes = (u64::from(budget_mib) * MIB) * 2 / 100;
@@ -1680,9 +1813,7 @@ async fn live_window() {
                 s.objects.clear();
                 s.by_id.clear();
             });
-            if let Some(s) = ssd {
-                let _ = std::fs::remove_dir_all(s);
-            }
+            drop(ssd);
         }
     }
 
@@ -1759,7 +1890,7 @@ async fn rich_activation_cpu() {
 
             // Standalone uninstrumented RichSegment::from_bytes timing (15 repeats, batched for
             // microsecond-accurate CPU and wall timing on both fast and slow fixtures).
-            let has_sched = self_sched_cpu_ms().is_some();
+            let has_sched = kernel_exposes_proc_sched();
             let batch_iters: usize = if rich_bytes.len() > 500_000 {
                 5
             } else if rich_bytes.len() > 10_000 {
@@ -1773,7 +1904,11 @@ async fn rich_activation_cpu() {
             let mut rich_rules = 0usize;
             let mut rich_charged = 0usize;
             for _ in 0..15 {
-                let sc0 = self_sched_cpu_ms();
+                let sc0 = has_sched.then(|| {
+                    capture_sched_sweep(std::process::id()).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind}: start self sched sweep failed: {e}")
+                    })
+                });
                 let pc0 = proc_values(std::process::id()).1;
                 let t0 = Instant::now();
                 for _ in 0..batch_iters {
@@ -1784,13 +1919,18 @@ async fn rich_activation_cpu() {
                 }
                 let dt = t0.elapsed().as_secs_f64() * 1000.0 / batch_iters as f64;
                 let pc1 = proc_values(std::process::id()).1;
-                let sc1 = self_sched_cpu_ms();
+                let sc1 = has_sched.then(|| {
+                    capture_sched_sweep(std::process::id()).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind}: end self sched sweep failed: {e}")
+                    })
+                });
                 parse_wall_ms.push(dt);
                 parse_proc_cpu_ms.push((pc1.saturating_sub(pc0)) as f64 / hz * 1000.0 / batch_iters as f64);
-                if let (Some(a), Some(b)) = (sc0, sc1) {
-                    if b >= a {
-                        parse_sched_cpu_ms.push((b - a) / batch_iters as f64);
-                    }
+                if let (Some(a), Some(b)) = (&sc0, &sc1) {
+                    let delta = sched_window_delta(a, b).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind}: self sched sweep failed: {e}")
+                    });
+                    parse_sched_cpu_ms.push(delta / batch_iters as f64);
                 }
             }
 
@@ -1809,7 +1949,7 @@ async fn rich_activation_cpu() {
                     prepare_edge_dirs(d.path(), &format!("rich_{fixture}_{upd_kind}_{rep}"));
                 let socket = runtime.join("edge.sock");
                 let extra = match &ssd {
-                    Some(s) => json!({"ssd_dir": s}),
+                    Some(s) => json!({"ssd_dir": s.path()}),
                     None => json!({}),
                 };
                 support::write_edge_json(&config, Some(&core), extra);
@@ -1839,7 +1979,11 @@ async fn rich_activation_cpu() {
                 wait_applied(&socket, &o1, "b", &id1).await;
 
                 // Measure pure activation of v1 -> v2 (changed rich.json) with zero DNS traffic.
-                let sc0 = proc_sched_cpu_ms(pid);
+                let sc0 = has_sched.then(|| {
+                    capture_sched_sweep(pid).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind} rep {rep}: start sched sweep failed: {e}")
+                    })
+                });
                 let c0 = proc_values(pid).1;
                 let t0 = Instant::now();
                 let o2 = core.set_config(&cfg(&id2));
@@ -1847,13 +1991,18 @@ async fn rich_activation_cpu() {
                 wait_applied(&socket, &o2, "b", &id2).await;
                 let wall = t0.elapsed().as_secs_f64() * 1000.0;
                 let c1 = proc_values(pid).1;
-                let sc1 = proc_sched_cpu_ms(pid);
+                let sc1 = has_sched.then(|| {
+                    capture_sched_sweep(pid).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind} rep {rep}: end sched sweep failed: {e}")
+                    })
+                });
                 act_wall_ms.push(wall);
                 act_cpu_ms.push((c1 - c0) as f64 / hz * 1000.0);
-                if let (Some(a), Some(b)) = (sc0, sc1) {
-                    if b >= a {
-                        act_sched_cpu_ms.push(b - a);
-                    }
+                if let (Some(a), Some(b)) = (&sc0, &sc1) {
+                    let delta = sched_window_delta(a, b).unwrap_or_else(|e| {
+                        panic!("{fixture} {upd_kind} rep {rep}: sched sweep failed: {e}")
+                    });
+                    act_sched_cpu_ms.push(delta);
                 }
 
                 let _ = child.kill().await;
@@ -1861,9 +2010,7 @@ async fn rich_activation_cpu() {
                     s.objects.clear();
                     s.by_id.clear();
                 });
-                if let Some(s) = ssd {
-                    let _ = std::fs::remove_dir_all(s);
-                }
+                drop(ssd);
             }
 
             let med = |xs: &[f64]| {
@@ -1899,7 +2046,7 @@ async fn rich_activation_cpu() {
                 "parse_wall_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 { Some(p_wall_med / a_cpu_med * 100.0) } else { None },
                 "parse_proc_cpu_pct_of_activation_proc_cpu_10ms_ticks": if a_cpu_med > 0.0 && p_proc_med > 0.0 { Some(p_proc_med / a_cpu_med * 100.0) } else { None },
                 "parse_pct_of_activation_sched_cpu": match (
-                    p_sched_med.filter(|&v| v > 0.0).or(Some(p_wall_med)),
+                    p_sched_med.filter(|&v| v > 0.0),
                     a_sched_med,
                 ) {
                     (Some(p), Some(a)) if a > 0.0 => Some(p / a * 100.0),
@@ -2059,7 +2206,7 @@ async fn overrides_batches_and_revert() {
                         prepare_edge_dirs(d.path(), &format!("rev_{label}_{rep}"));
                     let socket = runtime.join("edge.sock");
                     let extra = match &ssd {
-                        Some(s) => json!({"ssd_dir": s}),
+                        Some(s) => json!({"ssd_dir": s.path()}),
                         None => json!({}),
                     };
                     support::write_edge_json(&config, Some(&core), extra);
@@ -2117,8 +2264,8 @@ async fn overrides_batches_and_revert() {
                         assert!(s.objects.remove(&fail_key).is_some(), "missing {fail_key}");
                     });
 
-                    // Unconditional old-object set: EVERY blob in b1, EVERY companion blob, AND
-                    // the old head (ZERO exclusions!).
+                    // Unconditional old-object set: EVERY blob in b1, EVERY companion blob, the
+                    // old target head, AND EVERY old companion head (ZERO exclusions!).
                     let mut all_old_keys: BTreeSet<String> = b1
                         .blobs
                         .keys()
@@ -2130,6 +2277,17 @@ async fn overrides_batches_and_revert() {
                         }
                     }
                     all_old_keys.insert(format!("bundles/b/heads/{id1}.json"));
+                    for (cname, cid) in &comp_ids {
+                        all_old_keys.insert(format!("bundles/{cname}/heads/{cid}.json"));
+                    }
+                    core.with(|s| {
+                        for k in &all_old_keys {
+                            assert!(
+                                s.objects.contains_key(k),
+                                "{label}: old object key missing from mock core: {k}"
+                            );
+                        }
+                    });
 
                     let gets_before: BTreeMap<String, u32> = core.with(|s| {
                         s.object_gets
@@ -2237,9 +2395,7 @@ async fn overrides_batches_and_revert() {
                         s.objects.clear();
                         s.by_id.clear();
                     });
-                    if let Some(s) = ssd {
-                        let _ = std::fs::remove_dir_all(s);
-                    }
+                    drop(ssd);
                 }
 
                 let layer_ram = plan
@@ -2272,6 +2428,7 @@ async fn overrides_batches_and_revert() {
                     "target_cold_shards": target_head.cold_shards.len(),
                     "v1_overrides": b1.head.overrides,
                     "v2_overrides": target_head.overrides,
+                    "old_companion_heads_checked": comps.len(),
                     "unconditional_old_object_fetches_during_revert": core_fallback_fetches_total,
                     "failed_blob_404_gets": failed_blob_404_gets_vec,
                     "target_new_blobs_200_distinct": target_new_200_distinct_vec,
@@ -2328,7 +2485,7 @@ async fn activations_counts_campaign() {
         let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_routine");
         let socket = runtime.join("edge.sock");
         let extra = match &ssd {
-            Some(s) => json!({"ssd_dir": s}),
+            Some(s) => json!({"ssd_dir": s.path()}),
             None => json!({}),
         };
         support::write_edge_json(&config, Some(&core), extra);
@@ -2460,9 +2617,7 @@ async fn activations_counts_campaign() {
             s.objects.clear();
             s.by_id.clear();
         });
-        if let Some(s) = ssd {
-            let _ = std::fs::remove_dir_all(s);
-        }
+        drop(ssd);
         scrub_status(&st_final)
     };
 
@@ -2477,7 +2632,7 @@ async fn activations_counts_campaign() {
         let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "counts_faults");
         let socket = runtime.join("edge.sock");
         let extra = match &ssd {
-            Some(s) => json!({"ssd_dir": s}),
+            Some(s) => json!({"ssd_dir": s.path()}),
             None => json!({}),
         };
         support::write_edge_json(&config, Some(&core), extra);
@@ -2587,9 +2742,7 @@ async fn activations_counts_campaign() {
             s.objects.clear();
             s.by_id.clear();
         });
-        if let Some(s) = ssd {
-            let _ = std::fs::remove_dir_all(s);
-        }
+        drop(ssd);
         scrub_status(&st_final)
     };
 
@@ -2602,4 +2755,189 @@ async fn activations_counts_campaign() {
             "injected_fault_boot": fault_counts,
         })
     );
+}
+
+#[test]
+fn sched_sweep_rejects_thread_set_changes_and_read_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let t1 = dir.path().join("101");
+    let t2 = dir.path().join("102");
+    std::fs::create_dir_all(&t1).unwrap();
+    std::fs::create_dir_all(&t2).unwrap();
+    std::fs::write(t1.join("sched"), "se.sum_exec_runtime : 10.500\n").unwrap();
+    std::fs::write(t2.join("sched"), "se.sum_exec_runtime : 20.250\n").unwrap();
+
+    let s0 = capture_sched_sweep_from_dir(dir.path()).unwrap();
+    std::fs::write(t1.join("sched"), "se.sum_exec_runtime : 14.000\n").unwrap();
+    std::fs::write(t2.join("sched"), "se.sum_exec_runtime : 22.750\n").unwrap();
+    let s1 = capture_sched_sweep_from_dir(dir.path()).unwrap();
+    let delta = sched_window_delta(&s0, &s1).unwrap();
+    assert!((delta - 6.0).abs() < 1e-9, "expected 6.0 ms, got {delta}");
+
+    // Exited thread mid-window must fail the sweep.
+    std::fs::remove_dir_all(&t2).unwrap();
+    let s_exited = capture_sched_sweep_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        sched_window_delta(&s1, &s_exited),
+        Err(SchedSweepError::ThreadSetChangedAcrossWindow {
+            exited: vec![102],
+            spawned: vec![],
+        })
+    );
+
+    // Spawned thread mid-window must fail the sweep.
+    let t3 = dir.path().join("103");
+    std::fs::create_dir_all(&t3).unwrap();
+    std::fs::write(t3.join("sched"), "se.sum_exec_runtime : 1.000\n").unwrap();
+    let s_spawned = capture_sched_sweep_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        sched_window_delta(&s_exited, &s_spawned),
+        Err(SchedSweepError::ThreadSetChangedAcrossWindow {
+            exited: vec![],
+            spawned: vec![103],
+        })
+    );
+
+    // Missing/unreadable sched file must fail capture rather than silently skipping the thread.
+    std::fs::remove_file(t3.join("sched")).unwrap();
+    assert!(matches!(
+        capture_sched_sweep_from_dir(dir.path()),
+        Err(SchedSweepError::ReadSched { tid: 103, .. })
+    ));
+
+    // Corrupt/missing se.sum_exec_runtime must fail capture.
+    std::fs::write(t3.join("sched"), "se.vruntime : 42.0\n").unwrap();
+    assert_eq!(
+        capture_sched_sweep_from_dir(dir.path()),
+        Err(SchedSweepError::MissingMetric { tid: 103 })
+    );
+
+    // Live process check: a thread exiting between start and end sweeps must fail on kernels
+    // exposing /proc/self/sched.
+    if kernel_exposes_proc_sched() {
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let exit_now = Arc::new(std::sync::Barrier::new(2));
+        let r = Arc::clone(&ready);
+        let e = Arc::clone(&exit_now);
+        let h = std::thread::spawn(move || {
+            r.wait();
+            e.wait();
+        });
+        ready.wait();
+        let live0 = capture_sched_sweep(std::process::id()).unwrap();
+        exit_now.wait();
+        h.join().unwrap();
+        // Wait for Linux to finish reaping the joined thread from `/proc/self/task` so `live1`
+        // captures the post-exit thread set cleanly (if captured mid-teardown, `capture_sched_sweep`
+        // already fails closed with `ReadSched` / `ThreadSetChangedDuringSweep`).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let live1 = loop {
+            match capture_sched_sweep(std::process::id()) {
+                Ok(s) if s.threads.len() < live0.threads.len() => break s,
+                Ok(_) | Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                other => panic!("expected post-exit sched sweep, got {other:?}"),
+            }
+        };
+        assert!(matches!(
+            sched_window_delta(&live0, &live1),
+            Err(SchedSweepError::ThreadSetChangedAcrossWindow { ref exited, .. }) if !exited.is_empty()
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regression_live_child_sched_sweep_and_ssd_scratch_isolation() {
+    let lines_v1: Vec<String> = (0..120u32)
+        .map(|i| format!("||live-reg-v1-{i:04}.plan153.example^"))
+        .collect();
+    let lines_v2: Vec<String> = (0..120u32)
+        .map(|i| format!("||live-reg-v2-{i:04}.plan153.example^"))
+        .collect();
+    let refs1: Vec<&str> = lines_v1.iter().map(String::as_str).collect();
+    let refs2: Vec<&str> = lines_v2.iter().map(String::as_str).collect();
+    let b1 = build_sharded("b", &refs1, None, 64);
+    let (h2, blobs2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &refs2,
+        None,
+        1,
+    );
+
+    let up = FakeUpstream::plain(|m, _| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+    })
+    .await;
+    let core = support::MockCore::start().await;
+    let d = tempfile::tempdir().unwrap();
+    let (config, data, runtime, ssd) = prepare_edge_dirs(d.path(), "live_reg");
+    let socket = runtime.join("edge.sock");
+    let extra = match &ssd {
+        Some(s) => json!({"ssd_dir": s.path()}),
+        None => json!({}),
+    };
+    support::write_edge_json(&config, Some(&core), extra);
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let id2 = publish(&core, &h2, &blobs2);
+    let cfg = |id: &str| {
+        json!({
+            "edge": {"id": "e-01", "name": "reg", "platform": if ssd.is_some() { "unifi" } else { "debian" }},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": format!("127.0.0.1:{port}")}],
+            "default_profile": "default",
+            "profiles": {"default": {"upstream_group": "g", "block": ["b"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+            "upstreams": {"up1": plain_upstream(&up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": {"b": id},
+            "logging": {"spool_after_s": 1},
+            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+        })
+    };
+
+    let o1 = core.set_config(&cfg(&id1));
+    let mut child = spawn_edge(&config, &data, &runtime, &d.path().join("edge.log"));
+    let pid = child.id().unwrap();
+    wait_applied(&socket, &o1, "b", &id1).await;
+
+    let sched_supported = kernel_exposes_proc_sched();
+    let sc0 = sched_supported.then(|| capture_sched_sweep(pid).expect("start child sched sweep"));
+    let o2 = core.set_config(&cfg(&id2));
+    core.changed(&o2);
+    wait_applied(&socket, &o2, "b", &id2).await;
+    let sc1 = sched_supported.then(|| capture_sched_sweep(pid).expect("end child sched sweep"));
+    if let (Some(a), Some(b)) = (&sc0, &sc1) {
+        let delta = sched_window_delta(a, b);
+        eprintln!("live child sched sweep threads={} delta={delta:?}", a.threads.len());
+        let ms = delta.expect("child thread set changed during live activation");
+        assert!(ms >= 0.0);
+    }
+
+    let _ = child.kill().await;
+    drop(ssd);
+
+    // Verify `prepare_edge_dirs_with_ssd` creates an exclusive subdir under `ssd_root` without
+    // touching pre-existing sibling files and cleans up only its own subdir on drop.
+    let ssd_parent = tempfile::tempdir().unwrap();
+    let keep_file = ssd_parent.path().join("keep.txt");
+    std::fs::write(&keep_file, b"keep-me").unwrap();
+    let probe_base = tempfile::tempdir().unwrap();
+    let created_ssd = {
+        let (_, _, _, probe_ssd) =
+            prepare_edge_dirs_with_ssd(probe_base.path(), "iso", Some(ssd_parent.path()));
+        let dir = probe_ssd.expect("ssd tempdir must be created");
+        assert!(dir.path().starts_with(ssd_parent.path()));
+        assert!(dir.path().join(".picket-ssd").is_file());
+        dir.path().to_path_buf()
+    };
+    assert!(!created_ssd.exists(), "ssd tempdir must be removed on drop");
+    assert_eq!(std::fs::read(&keep_file).unwrap(), b"keep-me");
 }

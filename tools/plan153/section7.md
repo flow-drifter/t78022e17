@@ -401,47 +401,59 @@ own. They come from shared x86_64 runners, not the gateway; scheduler CPU can re
 window p99 is one of its slowest few queries, not comparable with a control's (item 1, *The
 window's p99*). The whole run's p99 stayed at 414–460 µs against 403–454 µs. Item 7's counts from deployed edges: Picket won't have any.
 
-For #29, the measurements the method above couldn't make:
+For #29, the measurements the method above couldn't make (item 5 was settled by #67 / #99, which
+measured rich-rule CPU in context with paired A/B realistic activations; see decision record 0190):
 
 - **Physical writes.** Count block-device writes, journal included (a loopback ext4 image and its
   `/sys/block` statistics on a runner, `nvme smart-log` on hardware); write hot shards, heads and
   `overrides.bin` too; use production's shard caps and tiering; replay at least 60 days so the
   16 MiB budget and the 30-day backstop both come into play. Compare front-coded with legacy, and
-  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run.
-- **Rich-rule CPU in context.** Change `rich.json` inside a realistic activation and compare it with
-  the same activation unchanged on the same build, the segment's drop outside the timer.
+  exact with slot-only at 4 MiB a bundle. Fixed partitions get their answer from that run (#118).
 - **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
-  128 and 384 MiB.
+  128 and 384 MiB (#119).
 
-**Harness defects to fix before the next campaign.** The gateway run above fixes the hosted cold probe's
-tick clock and residency checks. The remaining findings from the hosted campaign follow.
+**Harness defects (fixed for the next campaign; #117).** The gateway run above fixed the hosted cold
+probe's tick clock and residency checks (#108). Every remaining harness defect found in the hosted
+campaign and #88's local runs has now been fixed (the archived `2026-12-05` results quoted above
+predate these fixes):
 
-- Scheduler CPU misses a thread that exits mid-window, and silently skips one whose `sched` file
-  it can't read (item 1, *CPU to the millisecond*): a sweep should fail when its thread set
-  changes or a read fails.
-- `heap_verify`'s publication count failed once in #88's 13 local runs: `adguard_base_tight`'s
-  observer recorded five publications against four planned batches, while the executor ran the four
-  it approved with no divergence. The observer records every publication while it captures, so one
-  from outside the activation counts too — likely a background version refresh such as the storage
-  follower's. It should count only the activation's publications.
-- `heap_verify` plans with default inputs (item 1, `BATCH_RESERVE`). Its per-batch peaks can also
-  land in the next batch when a sample races a batch boundary; the hosted table quotes only
-  whole-run peaks, and #88's per-joining-batch figure is subject to this race. Its 500 µs polling
-  can miss brief spikes: a high-water mark kept in the allocator wrapper would catch them.
-- `heap_verify` can stop capturing before the publisher's last callback runs, and its sampler can
-  return its peak before that callback's observation lands. A callback that never lands fails the
-  run's count check, but one that lands late can pass the check and still be missing from the
-  peak, so a passing run doesn't rule out a low in-process peak (item 1, `BATCH_RESERVE`).
-  Synchronize the sampler with the callback.
-- The revert check counts fetches of old blobs and of the old target head, not of old companion
-  heads, so "no old blob fetched" covers blobs only.
-- The rich-rule share falls back to wall time when a scheduler figure is missing. Not here: none
-  was.
-- `compaction-ssd` deletes and recreates two fixed directory names under the directory it is
-  given, whatever they held, and `arm-cold-probe` overwrites fixed page-file names under its own. Both runners now hand it a directory inside their own per-run scratch,
-  so that can't reach anything else; run on its own, it still can.
+- **Scheduler CPU sweep.** `edge_live_measure.rs` now captures per-TID `se.sum_exec_runtime` sweeps
+  before and after each window and fails closed if task listing fails, any thread's `sched` file
+  cannot be read or lacks `se.sum_exec_runtime`, or the thread set changes during a sweep or across
+  the window (kernels without `/proc/self/sched` still cleanly report `None`).
+- **`heap_verify` publication count.** `WitnessObserver` now arms against the target object ID
+  (holding config fetches while arming) and records only publications that advance `executed.ran`
+  for that target object via `BundleManager::executed_ran_len` (`testkit`), ignoring background
+  version refreshes such as the storage follower's.
+- **`heap_verify` plan inputs and peaks.** `edge_heap_measure.rs` now reads the runtime's own
+  `ObjectPlan` via `BundleManager::last_plan` (`testkit`) instead of calling `plan_object` with
+  default inputs; replaces 500 µs heap polling with `tools/plan153/peak-alloc` (`PeakAlloc`, a
+  lock-free global allocator wrapper tracking whole-window high-water mark and epoch-isolated
+  per-batch min/peak/trough-to-peak rise on every allocation); and serializes RSS reads under
+  `SharedRss`'s mutex (folding in per-batch kernel `VmHWM` resets via `/proc/self/clear_refs` where
+  supported) so per-batch peaks cannot race a batch boundary.
+- **`heap_verify` last callback.** `verify_layers_batches_and_reserve` waits until `WitnessObserver`
+  has finished the final target commit callback (which freezes the activation's final peaks and
+  stops capture) before stopping the RSS sampler and reading peaks; `verify_revert_publications`
+  similarly waits until every publication in `executed.ran` is captured.
+- **Revert check old companion heads.** Both `edge_heap_measure.rs` (`verify_revert_publications`)
+  and `edge_live_measure.rs` (`overrides_batches_and_revert`) now include every old companion head
+  (`bundles/<companion>/heads/<id>.json`) alongside old blobs and the old target head, and assert
+  every checked key is present in the mock core before triggering the attempt.
+- **Rich-rule wall-time fallback.** `edge_live_measure.rs` no longer substitutes wall time in
+  `parse_pct_of_activation_sched_cpu` when scheduler CPU is absent (`None`), and `summarise.py`
+  renders missing scheduler CPU fields as `-`.
+- **Fixed directory and page-file names.** `bundle_measure.rs` (`compaction-ssd` and
+  `arm-cold-probe`) now creates an exclusively owned `0700` per-run scratch subdirectory
+  (`RunScratchDir`, removed on drop) inside the directory it is given, never deleting or
+  overwriting pre-existing sibling files when run standalone; `edge_live_measure.rs` similarly uses
+  exclusive `TempDir` subdirectories under `PLAN153_SSD_DIR`.
+- **`run_unifi_arm.sh`.** Brought to parity with `run_campaign.sh`: verifies and runs all four
+  binaries (adding `plan153_edge_heap` for `heap_verify` and `revert_verify`), runs the companion
+  variants (`PLAN153_SKIP_COMPANIONS=0`), checks for `fincore`, writes the file names
+  `summarise.py` reads into a per-run staging directory, and publishes them atomically with
+  `machine.txt` last.
 
-`run_campaign.sh` now runs the cold probe on aarch64 and records `lscpu`, and its binary check
-fails closed. `run_unifi_arm.sh`, for the gateway run, predates those fixes: it skips the
-companion variants and the in-process checks, names its files apart from what `summarise.py`
-reads. The gateway item 3 run invoked the probe directly. The harness changes the rest would need are new work, not fixes to this run.
+The harness changes #118 and #119 need (block-device physical writes under production shard caps
+and 60+ days of history; unpadded configs and cold-store reverts) remain separate work for those
+issues.

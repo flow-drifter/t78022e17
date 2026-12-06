@@ -1,0 +1,12 @@
+[package]
+name = "plan153-peak-alloc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lints.rust]
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"

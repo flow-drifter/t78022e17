@@ -1,19 +1,24 @@
 //! Plan 153 §5.2 / §7 exact in-process verification harness:
-//! - Uses `StatsAlloc` with `bytes_allocated - bytes_deallocated` (fixing the `bytes_reallocated`
-//!   double-count in `apps/picket-edge/tests/peak.rs`, matching `crates/picket-bundle/tests/peak.rs`).
-//! - Uses `PublicationObserver` (`Tuning.bundles.observe`) and `edge.bundles.executed()` to prove:
+//! - Uses `PeakAlloc` (`tools/plan153/peak-alloc`), a lock-free global allocator wrapper that
+//!   updates live heap, whole-activation high-water mark, and epoch-isolated per-batch
+//!   min/peak/trough-to-peak rise on every allocation (catching brief spikes missed by 500 us
+//!   polling and preventing cross-batch boundary races).
+//! - Uses `PublicationObserver` (`Tuning.bundles.observe`), `edge.bundles.last_plan()`, and
+//!   `edge.bundles.executed()` to prove:
 //!   1. Layered activation genuinely attaches and serves `overrides.bin` on intermediate publications
 //!      (`Bundle::layer_bytes() > 0`, `BundleParts.transition.len() == 2`),
 //!   2. The witness (`shop.<cold-parent>`) is NOT false-blocked at ANY intermediate publication,
 //!   3. `executed().ran == executed().approved` and `executed().divergences.is_empty()`,
-//!   4. Aligned whole-activation AND per-batch boundary live heap / RSS / accounted-memory checks
-//!      against `ObjectPlan` (`Batch::peak - plan.start` for activation-level peaks, `Batch::peak -
-//!      Batch::start` for each individual batch and joining batches with `steps >= 2`, and
-//!      `Bundle::memory_of` vs `Batch::end`) across tight, intermediate (128 MiB), and UniFi-default
-//!      (384 MiB) budgets,
-//!   5. Exact mid-activation revert verification (`verify_revert_publications`) proving how many
+//!   4. Only the target activation's publications are counted (ignoring background version
+//!      refreshes such as the storage follower's), and the sampler/test wait synchronizes with
+//!      the publisher's last callback before stopping capture or reading peaks,
+//!   5. Aligned whole-activation AND per-batch boundary live heap / RSS / accounted-memory checks
+//!      against the runtime's own `ObjectPlan` (`edge.bundles.last_plan()`) across tight,
+//!      intermediate (128 MiB), and UniFi-default (384 MiB) budgets,
+//!   6. Exact mid-activation revert verification (`verify_revert_publications`) proving how many
 //!      forward shard-swap batches published before 404, how many reverse `"revert ..."` batches ran,
-//!      and unconditional zero fallback fetches of ANY old object (target, companions, or old head).
+//!      and unconditional zero fallback fetches of ANY old object (target blobs, companion blobs,
+//!      old target head, and all old companion heads).
 
 #![recursion_limit = "256"]
 #![allow(
@@ -25,6 +30,7 @@
     clippy::disallowed_methods,
     clippy::cast_precision_loss,
     clippy::print_stdout,
+    clippy::too_many_arguments,
     clippy::type_complexity,
     reason = "standalone measurement harness"
 )]
@@ -33,10 +39,9 @@ mod bundlekit;
 mod dnsh;
 mod support;
 
-use std::alloc::System;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -59,32 +64,38 @@ use picket_rules::Flags;
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines, parse_rfc3339};
 use picket_rules::matcher::BundlePurpose;
 use picket_rules::psl::PublicSuffixList;
+use plan153_peak_alloc::PeakAlloc;
 use serde_json::{Value, json};
-use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
+use tokio::sync::Notify;
 
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: PeakAlloc = PeakAlloc::new();
 
 const MIB: u64 = 1 << 20;
 const T: Duration = Duration::from_secs(120);
 
-/// Exact live heap bytes: `bytes_allocated - bytes_deallocated` (NO `bytes_reallocated` double-count).
-fn live_heap() -> isize {
-    let s = GLOBAL.stats();
-    s.bytes_allocated as isize - s.bytes_deallocated as isize
+fn proc_rss_and_hwm_kib() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let parse_kib = |prefix: &str| -> u64 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    (parse_kib("VmRSS:"), parse_kib("VmHWM:"))
 }
 
 fn proc_rss_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap()
+    proc_rss_and_hwm_kib().0
+}
+
+fn reset_vm_hwm() -> bool {
+    std::fs::write("/proc/self/clear_refs", b"5\n").is_ok()
 }
 
 fn machine_meta() -> Value {
@@ -105,128 +116,146 @@ fn machine_meta() -> Value {
     })
 }
 
-struct BatchTracker {
-    min_heap: isize,
-    peak_after_min_heap: isize,
-    max_rise_heap: isize,
+struct RssBatchState {
+    global_peak_rss_kib: u64,
+    batch_start_rss_kib: u64,
     min_rss_kib: u64,
-    peak_after_min_rss_kib: u64,
+    peak_rss_kib: u64,
     max_rise_rss_kib: u64,
+    vm_hwm_reset_supported: bool,
 }
 
-impl BatchTracker {
-    fn new(h: isize, r: u64) -> Self {
+impl RssBatchState {
+    fn new(r: u64, vm_hwm_reset_supported: bool) -> Self {
         Self {
-            min_heap: h,
-            peak_after_min_heap: h,
-            max_rise_heap: 0,
+            global_peak_rss_kib: r,
+            batch_start_rss_kib: r,
             min_rss_kib: r,
-            peak_after_min_rss_kib: r,
+            peak_rss_kib: r,
             max_rise_rss_kib: 0,
+            vm_hwm_reset_supported,
         }
     }
 
-    fn record(&mut self, h: isize, r: u64) {
-        if h < self.min_heap {
-            self.min_heap = h;
-            self.peak_after_min_heap = h;
-        } else if h > self.peak_after_min_heap {
-            self.peak_after_min_heap = h;
-        }
-        let rise_h = h - self.min_heap;
-        if rise_h > self.max_rise_heap {
-            self.max_rise_heap = rise_h;
+    fn record(&mut self, r: u64) {
+        if r > self.global_peak_rss_kib {
+            self.global_peak_rss_kib = r;
         }
         if r < self.min_rss_kib {
             self.min_rss_kib = r;
-            self.peak_after_min_rss_kib = r;
-        } else if r > self.peak_after_min_rss_kib {
-            self.peak_after_min_rss_kib = r;
+        }
+        if r > self.peak_rss_kib {
+            self.peak_rss_kib = r;
         }
         let rise_r = r.saturating_sub(self.min_rss_kib);
         if rise_r > self.max_rise_rss_kib {
             self.max_rise_rss_kib = rise_r;
         }
     }
+
+    fn reset_batch(&mut self, r: u64) {
+        self.batch_start_rss_kib = r;
+        self.min_rss_kib = r;
+        self.peak_rss_kib = r;
+        self.max_rise_rss_kib = 0;
+    }
 }
 
-struct SharedPeaks {
-    global_peak_heap: AtomicIsize,
-    global_peak_rss_kib: AtomicU64,
-    batch: Mutex<BatchTracker>,
+/// Synchronized RSS tracker: reads `/proc/self/status` *while holding* its mutex so a background
+/// sample read during batch `i` can never land in batch `i + 1`. When the kernel allows
+/// `/proc/self/clear_refs` (`5`), kernel `VmHWM` is also folded into each batch and global peak so
+/// brief RSS spikes between 500 us polls are captured.
+struct SharedRss {
+    state: Mutex<RssBatchState>,
 }
 
-impl SharedPeaks {
-    fn new(h: isize, r: u64) -> Self {
+impl SharedRss {
+    fn new() -> Self {
+        let hwm_ok = reset_vm_hwm();
+        let r = proc_rss_kib();
         Self {
-            global_peak_heap: AtomicIsize::new(h),
-            global_peak_rss_kib: AtomicU64::new(r),
-            batch: Mutex::new(BatchTracker::new(h, r)),
+            state: Mutex::new(RssBatchState::new(r, hwm_ok)),
         }
     }
 
-    fn record(&self, h: isize, r: u64) {
-        self.global_peak_heap.fetch_max(h, Ordering::Relaxed);
-        self.global_peak_rss_kib.fetch_max(r, Ordering::Relaxed);
-        self.batch.lock().unwrap().record(h, r);
+    fn vm_hwm_reset_supported(&self) -> bool {
+        self.state.lock().unwrap().vm_hwm_reset_supported
     }
 
-    /// Snapshot the current batch's post-trough `(min_heap, peak_after_min_heap, max_rise_heap,
-    /// min_rss_kib, peak_after_min_rss_kib, max_rise_rss_kib)` inclusive of `(cur_h, cur_r)`,
-    /// then reset batch tracking to `(cur_h, cur_r)` for the next batch.
-    /// Tracking trough-to-subsequent-peak (`max_{t1 <= t2} (H[t2] - H[t1])`) prevents the prior
-    /// batch's pre-`wait_all_freed` tail from contaminating the next batch's measured rise.
-    fn take_batch_and_reset(&self, cur_h: isize, cur_r: u64) -> (isize, isize, isize, u64, u64, u64) {
-        self.global_peak_heap.fetch_max(cur_h, Ordering::Relaxed);
-        self.global_peak_rss_kib.fetch_max(cur_r, Ordering::Relaxed);
-        let mut g = self.batch.lock().unwrap();
-        g.record(cur_h, cur_r);
+    fn start_window(&self) -> u64 {
+        let mut g = self.state.lock().unwrap();
+        g.vm_hwm_reset_supported = reset_vm_hwm();
+        let r = proc_rss_kib();
+        g.global_peak_rss_kib = r;
+        g.reset_batch(r);
+        r
+    }
+
+    fn sample(&self) {
+        let mut g = self.state.lock().unwrap();
+        let r = proc_rss_kib();
+        g.record(r);
+    }
+
+    /// Snapshots `(cur_rss_kib, min_rss_kib, peak_rss_kib, max_rise_rss_kib, global_peak_rss_kib)`
+    /// for the batch ending now and resets per-batch tracking for the next batch.
+    fn take_batch_and_reset(&self) -> (u64, u64, u64, u64, u64) {
+        let mut g = self.state.lock().unwrap();
+        let (cur_r, hwm_r) = proc_rss_and_hwm_kib();
+        g.record(cur_r);
+        if g.vm_hwm_reset_supported {
+            g.global_peak_rss_kib = g.global_peak_rss_kib.max(hwm_r);
+            g.peak_rss_kib = g.peak_rss_kib.max(hwm_r);
+            // `VmHWM` was reset at `batch_start_rss_kib`, so any `hwm_r` occurred at or after
+            // batch start and `hwm_r - batch_start_rss_kib` is a valid causal rise in this batch.
+            let causal_hwm_rise = hwm_r.saturating_sub(g.batch_start_rss_kib);
+            g.max_rise_rss_kib = g.max_rise_rss_kib.max(causal_hwm_rise);
+            let _ = reset_vm_hwm();
+        }
         let out = (
-            g.min_heap,
-            g.peak_after_min_heap,
-            g.max_rise_heap,
+            cur_r,
             g.min_rss_kib,
-            g.peak_after_min_rss_kib,
+            g.peak_rss_kib,
             g.max_rise_rss_kib,
+            g.global_peak_rss_kib,
         );
-        *g = BatchTracker::new(cur_h, cur_r);
+        g.reset_batch(cur_r);
         out
+    }
+
+    /// Re-seeds the next batch after observer bookkeeping completes without resetting global peak.
+    fn reset_batch(&self) -> u64 {
+        let mut g = self.state.lock().unwrap();
+        if g.vm_hwm_reset_supported {
+            let _ = reset_vm_hwm();
+        }
+        let r = proc_rss_kib();
+        g.reset_batch(r);
+        r
     }
 }
 
-struct HeapSampler {
+struct RssSampler {
     stop: Arc<AtomicBool>,
-    peaks: Arc<SharedPeaks>,
     thread: std::thread::JoinHandle<()>,
 }
 
-impl HeapSampler {
-    fn start(peaks: Arc<SharedPeaks>) -> Self {
+impl RssSampler {
+    fn start(rss: Arc<SharedRss>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
-        let p = Arc::clone(&peaks);
         let thread = std::thread::spawn(move || {
             while !s.load(Ordering::Relaxed) {
-                p.record(live_heap(), proc_rss_kib());
+                rss.sample();
                 std::thread::sleep(Duration::from_micros(500));
             }
         });
-        Self {
-            stop,
-            peaks,
-            thread,
-        }
+        Self { stop, thread }
     }
 
-    fn finish(self) -> (isize, u64) {
+    fn finish(self) {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.join().unwrap();
-        let h = live_heap();
-        let r = proc_rss_kib();
-        (
-            self.peaks.global_peak_heap.load(Ordering::Relaxed).max(h),
-            self.peaks.global_peak_rss_kib.load(Ordering::Relaxed).max(r),
-        )
     }
 }
 
@@ -358,6 +387,7 @@ fn plan_transition(
         attempt_id: None,
         cautious: false,
     };
+    let pinned = HashMap::new();
     plan_object(&Start {
         target: &target,
         old: Some(&old_des),
@@ -368,6 +398,7 @@ fn plan_transition(
         cold_ok,
         outside: 0,
         waitable: 0,
+        pinned: &pinned,
         leftover: false,
         step_by_step,
         split_staged: false,
@@ -585,22 +616,103 @@ struct PubSnapshot {
     layer_bytes: usize,
     transition_heads: usize,
     witness_blocked: Option<bool>,
+    batch_start_heap_bytes: isize,
     pub_heap_bytes: isize,
-    pub_rss_kib: u64,
     batch_min_heap_bytes: isize,
     batch_peak_heap_bytes: isize,
     batch_max_rise_heap_bytes: isize,
+    batch_start_rss_kib: u64,
+    pub_rss_kib: u64,
     batch_min_rss_kib: u64,
     batch_peak_rss_kib: u64,
     batch_max_rise_rss_kib: u64,
 }
 
+struct CaptureState {
+    capturing: bool,
+    target_object: String,
+    stop_on_target_commit: bool,
+    last_ran_len: usize,
+    final_observed: bool,
+    final_peak_heap: Option<isize>,
+    final_peak_rss_kib: Option<u64>,
+    next_batch_start_heap: isize,
+    next_batch_start_rss_kib: u64,
+    snaps: Vec<PubSnapshot>,
+}
+
 struct WitnessObserver {
     bundle: String,
     witness_labels: Vec<Vec<u8>>,
-    active: Arc<AtomicBool>,
-    peaks: Arc<SharedPeaks>,
-    snaps: Arc<Mutex<Vec<PubSnapshot>>>,
+    active: AtomicBool,
+    ignored_while_armed: AtomicUsize,
+    rss: Arc<SharedRss>,
+    capture: Mutex<CaptureState>,
+    notify: Notify,
+}
+
+impl WitnessObserver {
+    fn new(bundle: String, witness_labels: Vec<Vec<u8>>, rss: Arc<SharedRss>) -> Self {
+        Self {
+            bundle,
+            witness_labels,
+            active: AtomicBool::new(false),
+            ignored_while_armed: AtomicUsize::new(0),
+            rss,
+            capture: Mutex::new(CaptureState {
+                capturing: false,
+                target_object: String::new(),
+                stop_on_target_commit: true,
+                last_ran_len: 0,
+                final_observed: false,
+                final_peak_heap: None,
+                final_peak_rss_kib: None,
+                next_batch_start_heap: 0,
+                next_batch_start_rss_kib: 0,
+                snaps: Vec::new(),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn arm(&self, target_object: &str, stop_on_target_commit: bool, start_heap: isize, start_rss_kib: u64) {
+        let mut g = self.capture.lock().unwrap();
+        g.target_object = target_object.to_owned();
+        g.stop_on_target_commit = stop_on_target_commit;
+        g.last_ran_len = 0;
+        g.final_observed = false;
+        g.final_peak_heap = None;
+        g.final_peak_rss_kib = None;
+        g.next_batch_start_heap = start_heap;
+        g.next_batch_start_rss_kib = start_rss_kib;
+        g.snaps.clear();
+        g.capturing = true;
+        self.ignored_while_armed.store(0, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn ignored_while_armed(&self) -> usize {
+        self.ignored_while_armed.load(Ordering::Relaxed)
+    }
+
+    fn final_observed(&self) -> bool {
+        self.capture.lock().unwrap().final_observed
+    }
+
+    fn captured_len(&self) -> usize {
+        self.capture.lock().unwrap().snaps.len()
+    }
+
+    fn stop_and_take(&self) -> (Option<isize>, Option<u64>, Vec<PubSnapshot>) {
+        self.active.store(false, Ordering::Release);
+        let mut g = self.capture.lock().unwrap();
+        g.capturing = false;
+        (
+            g.final_peak_heap,
+            g.final_peak_rss_kib,
+            std::mem::take(&mut g.snaps),
+        )
+    }
 }
 
 impl std::fmt::Debug for WitnessObserver {
@@ -613,19 +725,36 @@ impl std::fmt::Debug for WitnessObserver {
 
 impl PublicationObserver for WitnessObserver {
     fn published(&self, edge: &Edge, state: &ActiveState) {
-        if !self.active.load(Ordering::Relaxed) {
+        if !self.active.load(Ordering::Acquire) {
             return;
         }
-        let cur_h = live_heap();
-        let cur_r = proc_rss_kib();
-        let (min_h, peak_h, rise_h, min_r, peak_r, rise_r) =
-            self.peaks.take_batch_and_reset(cur_h, cur_r);
-        let ran = edge.bundles.executed().ran;
-        let pub_index = ran.len().saturating_sub(1);
-        let step_names = ran.last().cloned().unwrap_or_default();
-        let total_accounted = Bundle::memory_of(state.bundles.bundles.values().map(|b| &**b));
+        let mut cap = self.capture.lock().unwrap();
+        if !cap.capturing {
+            return;
+        }
+        // Count ONLY publications of the armed target activation: background version refreshes
+        // (such as `follow_locations -> refresh_versions`) and pre-plan evictions do not advance
+        // `executed.ran` for `target_object`.
+        let Some(ran_len) = edge.bundles.executed_ran_len(&cap.target_object) else {
+            self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if ran_len <= cap.last_ran_len {
+            self.ignored_while_armed.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
 
-        let mut snaps = self.snaps.lock().unwrap();
+        // Snapshot allocator high-water marks and RSS BEFORE any observer allocations.
+        let heap = GLOBAL.take_batch_and_reset();
+        let (cur_r, min_r, peak_r, rise_r, global_peak_r) = self.rss.take_batch_and_reset();
+
+        let ran = edge.bundles.executed().ran;
+        let pub_index = ran_len - 1;
+        let step_names = ran.get(pub_index).cloned().unwrap_or_default();
+        let total_accounted = edge.bundles.accounted(edge).0;
+
+        let batch_start_heap = cap.next_batch_start_heap;
+        let batch_start_rss = cap.next_batch_start_rss_kib;
         if let Some(b) = state.bundles.bundles.get(self.bundle.as_str()) {
             let trans = match b.versions() {
                 BundleVersion::Parts(p) => p.transition.len(),
@@ -641,7 +770,7 @@ impl PublicationObserver for WitnessObserver {
                 None => b.lookup_labels(&labels, &ctx),
             };
             let blocked = matches!(out.outcome, picket_rules::matcher::Outcome::Block);
-            snaps.push(PubSnapshot {
+            cap.snaps.push(PubSnapshot {
                 pub_index,
                 step_names,
                 total_accounted_bytes: total_accounted,
@@ -649,16 +778,36 @@ impl PublicationObserver for WitnessObserver {
                 layer_bytes: b.layer_bytes(),
                 transition_heads: trans,
                 witness_blocked: Some(blocked),
-                pub_heap_bytes: cur_h,
+                batch_start_heap_bytes: batch_start_heap,
+                pub_heap_bytes: heap.end_bytes,
+                batch_min_heap_bytes: heap.min_bytes,
+                batch_peak_heap_bytes: heap.peak_bytes,
+                batch_max_rise_heap_bytes: heap.max_rise_bytes,
+                batch_start_rss_kib: batch_start_rss,
                 pub_rss_kib: cur_r,
-                batch_min_heap_bytes: min_h,
-                batch_peak_heap_bytes: peak_h,
-                batch_max_rise_heap_bytes: rise_h,
                 batch_min_rss_kib: min_r,
                 batch_peak_rss_kib: peak_r,
                 batch_max_rise_rss_kib: rise_r,
             });
         }
+        cap.last_ran_len = ran_len;
+
+        let is_final = cap.stop_on_target_commit
+            && state.object_id.as_deref() == Some(cap.target_object.as_str());
+        if is_final {
+            cap.final_peak_heap = Some(heap.global_peak_bytes);
+            cap.final_peak_rss_kib = Some(global_peak_r);
+            cap.final_observed = true;
+            cap.capturing = false;
+            self.active.store(false, Ordering::Release);
+        } else {
+            // Re-seed the next batch after observer bookkeeping so its small allocations stay out
+            // of the next batch's metrics.
+            cap.next_batch_start_heap = GLOBAL.reset_batch();
+            cap.next_batch_start_rss_kib = self.rss.reset_batch();
+        }
+        drop(cap);
+        self.notify.notify_waiters();
     }
 }
 
@@ -812,16 +961,12 @@ async fn verify_layers_batches_and_reserve() {
             })
         };
 
-        let obs_active = Arc::new(AtomicBool::new(false));
-        let snaps = Arc::new(Mutex::new(Vec::new()));
-        let peaks = Arc::new(SharedPeaks::new(live_heap(), proc_rss_kib()));
-        let observer = Arc::new(WitnessObserver {
-            bundle: "b".into(),
-            witness_labels: witness_labels.clone(),
-            active: Arc::clone(&obs_active),
-            peaks: Arc::clone(&peaks),
-            snaps: Arc::clone(&snaps),
-        });
+        let rss = Arc::new(SharedRss::new());
+        let observer = Arc::new(WitnessObserver::new(
+            "b".into(),
+            witness_labels.clone(),
+            Arc::clone(&rss),
+        ));
 
         let mut t = Tuning {
             platform: Some(picket_edge::paths::HostPlatform::Debian),
@@ -832,7 +977,7 @@ async fn verify_layers_batches_and_reserve() {
             ..Default::default()
         };
         t.bundles.step_by_step = false;
-        t.bundles.observe = Some(observer);
+        t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
         t.firewall.socket = run.join("no-helper.sock");
 
         let o1 = core.set_config(&make_cfg(&id1));
@@ -862,48 +1007,59 @@ async fn verify_layers_batches_and_reserve() {
         );
 
         let active_before = running.edge.active();
-        let start_total_accounted =
-            Bundle::memory_of(active_before.bundles.bundles.values().map(|b| &**b));
+        let start_total_accounted = running.edge.bundles.accounted(&running.edge).0;
         let start_accounted = active_before
             .bundles
             .bundles
             .get("b")
             .unwrap()
             .memory_usage();
+        drop(active_before);
 
-        let mut heads_map: HashMap<String, Head> = HashMap::new();
-        heads_map.insert(id1.clone(), b1.head.clone());
-        heads_map.insert(id2.clone(), h2.clone());
-        for (_, cid, ch) in &comp_ids {
-            heads_map.insert(cid.clone(), ch.clone());
-        }
-        let old_cfg = active_before.config.as_deref().unwrap();
-        let mut next_cfg = old_cfg.clone();
-        next_cfg.bundles.insert("b".into(), id2.clone());
-        let target_plan_input = ActivationTarget {
-            object_id: "plan-check".into(),
-            config_version: active_before.config_version.clone().unwrap_or_default(),
-            config_hash: active_before.config_hash.clone().unwrap_or_default(),
-            config: Arc::new(next_cfg),
-            config_changed: false,
-            from_disk: false,
-            attempt_id: None,
-            cautious: false,
-        };
-        let planned = plan_object(&Start {
-            target: &target_plan_input,
-            old: Some(old_cfg),
-            active: &active_before.bundles.bundles,
-            heads: &heads_map,
-            sets: &BTreeMap::new(),
-            set_heads: &BTreeMap::new(),
-            cold_ok: true,
-            outside: 0,
-            waitable: 0,
-            leftover: false,
-            step_by_step: false,
-            split_staged: false,
-        });
+        // Hold config fetches across `set_config` -> observer arming so the edge cannot start
+        // activating `o2` before `WitnessObserver` and `GLOBAL`/`rss` are armed for `o2`.
+        let config_gate = core.step_config_fetches();
+        let o2 = core.set_config(&make_cfg(&id2));
+        let start_heap = GLOBAL.start_window();
+        let start_rss = rss.start_window();
+        observer.arm(&o2, true, start_heap, start_rss);
+        let sampler = RssSampler::start(Arc::clone(&rss));
+        core.resume_config_fetches();
+        drop(config_gate);
+        core.changed(&o2);
+
+        assert!(
+            support::wait_until(T, || {
+                let a = running.edge.active();
+                a.object_id.as_deref() == Some(o2.as_str())
+                    && a.versions
+                        .as_deref()
+                        .is_some_and(|v| v.not_loaded.is_empty())
+                    && observer.final_observed()
+            })
+            .await,
+            "{case_name}: v2 did not converge or final publication callback did not complete; conv={:?}",
+            running.edge.convergence.load()
+        );
+
+        sampler.finish();
+        let (final_peak_heap, final_peak_rss, captured) = observer.stop_and_take();
+        let peak_heap = final_peak_heap
+            .unwrap_or_else(|| panic!("{case_name}: final callback did not record peak_heap"));
+        let peak_rss = final_peak_rss
+            .unwrap_or_else(|| panic!("{case_name}: final callback did not record peak_rss"));
+
+        // Use the runtime's own `ObjectPlan` (planned from live `Start` inputs: outside, waitable,
+        // pinned lingering, verdict sets, cold_ok, leftover), never fabricated default inputs.
+        let (plan_object_id, planned) = running
+            .edge
+            .bundles
+            .last_plan()
+            .unwrap_or_else(|| panic!("{case_name}: runtime did not record an ObjectPlan"));
+        assert_eq!(
+            plan_object_id, o2,
+            "{case_name}: runtime last_plan object mismatch"
+        );
         let max_planned_batch_delta = planned
             .batches
             .iter()
@@ -924,34 +1080,6 @@ async fn verify_layers_batches_and_reserve() {
             .filter_map(|b| b.revert_peak)
             .filter(|&p| p < u64::MAX)
             .max();
-        drop(active_before);
-
-        let start_heap = live_heap();
-        let start_rss = proc_rss_kib();
-        let _ = peaks.take_batch_and_reset(start_heap, start_rss);
-        peaks.global_peak_heap.store(start_heap, Ordering::SeqCst);
-        peaks.global_peak_rss_kib.store(start_rss, Ordering::SeqCst);
-
-        obs_active.store(true, Ordering::SeqCst);
-        let sampler = HeapSampler::start(Arc::clone(&peaks));
-
-        let o2 = core.set_config(&make_cfg(&id2));
-        core.changed(&o2);
-        assert!(
-            support::wait_until(T, || {
-                let a = running.edge.active();
-                a.object_id.as_deref() == Some(o2.as_str())
-                    && a.versions
-                        .as_deref()
-                        .is_some_and(|v| v.not_loaded.is_empty())
-            })
-            .await,
-            "{case_name}: v2 did not converge; conv={:?}",
-            running.edge.convergence.load()
-        );
-
-        let (peak_heap, peak_rss) = sampler.finish();
-        obs_active.store(false, Ordering::SeqCst);
 
         let executed = running.edge.bundles.executed();
         assert_eq!(executed.object, o2, "{case_name}: executed object mismatch");
@@ -965,7 +1093,6 @@ async fn verify_layers_batches_and_reserve() {
             executed.divergences
         );
 
-        let captured = snaps.lock().unwrap().clone();
         assert_eq!(
             captured.len(),
             planned.batches.len(),
@@ -1004,8 +1131,6 @@ async fn verify_layers_batches_and_reserve() {
         }
 
         // Build aligned per-batch boundary table matching `planned.batches[i]` with `captured[i]`.
-        let mut prev_boundary_heap = start_heap;
-        let mut prev_boundary_rss = start_rss;
         let mut per_batch_json = Vec::new();
         let mut max_joining_heap_excess_from_min: Option<i64> = None;
         let mut max_joining_rss_excess_from_min: Option<i64> = None;
@@ -1013,12 +1138,18 @@ async fn verify_layers_batches_and_reserve() {
         let mut max_all_batch_rss_excess_from_min = i64::MIN;
 
         for (i, (b, obs)) in planned.batches.iter().zip(captured.iter()).enumerate() {
+            assert_eq!(
+                obs.pub_index, i,
+                "{case_name}: batch publication index mismatch at {i}"
+            );
             let plan_batch_delta = b.peak.saturating_sub(b.start);
             let plan_peak_above_act_start = b.peak.saturating_sub(planned.start);
             let is_joining = b.steps.len() >= 2;
-            let heap_delta_from_boundary = (obs.batch_peak_heap_bytes - prev_boundary_heap).max(0) as u64;
+            let heap_delta_from_boundary =
+                (obs.batch_peak_heap_bytes - obs.batch_start_heap_bytes).max(0) as u64;
             let heap_delta_from_min = obs.batch_max_rise_heap_bytes.max(0) as u64;
-            let rss_delta_from_boundary = obs.batch_peak_rss_kib.saturating_sub(prev_boundary_rss) * 1024;
+            let rss_delta_from_boundary =
+                obs.batch_peak_rss_kib.saturating_sub(obs.batch_start_rss_kib) * 1024;
             let rss_delta_from_min = obs.batch_max_rise_rss_kib * 1024;
             let heap_excess_from_min = heap_delta_from_min as i64 - plan_batch_delta as i64;
             let heap_excess_from_boundary = heap_delta_from_boundary as i64 - plan_batch_delta as i64;
@@ -1055,7 +1186,7 @@ async fn verify_layers_batches_and_reserve() {
                 "obs_layer_bytes": obs.layer_bytes,
                 "obs_transition_heads": obs.transition_heads,
                 "witness_blocked": obs.witness_blocked,
-                "boundary_start_heap_bytes": prev_boundary_heap,
+                "boundary_start_heap_bytes": obs.batch_start_heap_bytes,
                 "batch_min_heap_bytes": obs.batch_min_heap_bytes,
                 "batch_peak_heap_bytes": obs.batch_peak_heap_bytes,
                 "pub_end_heap_bytes": obs.pub_heap_bytes,
@@ -1063,7 +1194,7 @@ async fn verify_layers_batches_and_reserve() {
                 "batch_heap_delta_from_min_bytes": heap_delta_from_min,
                 "batch_heap_excess_vs_planned_delta_from_boundary_bytes": heap_excess_from_boundary,
                 "batch_heap_excess_vs_planned_delta_from_min_bytes": heap_excess_from_min,
-                "boundary_start_rss_kib": prev_boundary_rss,
+                "boundary_start_rss_kib": obs.batch_start_rss_kib,
                 "batch_min_rss_kib": obs.batch_min_rss_kib,
                 "batch_peak_rss_kib": obs.batch_peak_rss_kib,
                 "pub_end_rss_kib": obs.pub_rss_kib,
@@ -1074,17 +1205,13 @@ async fn verify_layers_batches_and_reserve() {
                 "reserve_covers_batch_heap_excess_from_min": heap_excess_from_min <= planned.reserve as i64,
                 "reserve_covers_batch_rss_excess_from_min": rss_excess_from_min <= planned.reserve as i64,
             }));
-
-            prev_boundary_heap = obs.pub_heap_bytes;
-            prev_boundary_rss = obs.pub_rss_kib;
         }
 
         let batch_step_counts: Vec<usize> = executed.ran.iter().map(Vec::len).collect();
         let has_joining_batch = batch_step_counts.iter().any(|&c| c > 1);
         let reserve_bytes = (u64::from(tight_mib) * MIB) * 2 / 100;
         let end_state = running.edge.active();
-        let end_total_accounted =
-            Bundle::memory_of(end_state.bundles.bundles.values().map(|b| &**b));
+        let end_total_accounted = running.edge.bundles.accounted(&running.edge).0;
         let end_accounted = end_state.bundles.bundles.get("b").unwrap().memory_usage();
         drop(end_state);
 
@@ -1099,6 +1226,9 @@ async fn verify_layers_batches_and_reserve() {
 
         report_rows.push(json!({
             "case": case_name,
+            "plan_source": "runtime_plan_object",
+            "heap_measurement": "allocator_high_water_mark",
+            "rss_vm_hwm_reset_supported": rss.vm_hwm_reset_supported(),
             "budget_mib": tight_mib,
             "plan_all_at_once": planned.all_at_once,
             "plan_start_bytes": planned.start,
@@ -1292,20 +1422,16 @@ async fn verify_revert_publications() {
                     })
                 };
 
-                let obs_active = Arc::new(AtomicBool::new(false));
-                let snaps = Arc::new(Mutex::new(Vec::new()));
-                let peaks = Arc::new(SharedPeaks::new(live_heap(), proc_rss_kib()));
-                let observer = Arc::new(WitnessObserver {
-                    bundle: "b".into(),
-                    witness_labels: vec![
+                let rss = Arc::new(SharedRss::new());
+                let observer = Arc::new(WitnessObserver::new(
+                    "b".into(),
+                    vec![
                         b"revert-witness-old".to_vec(),
                         b"plan153".to_vec(),
                         b"example".to_vec(),
                     ],
-                    active: Arc::clone(&obs_active),
-                    peaks: Arc::clone(&peaks),
-                    snaps: Arc::clone(&snaps),
-                });
+                    Arc::clone(&rss),
+                ));
 
                 let mut t = Tuning {
                     platform: Some(picket_edge::paths::HostPlatform::Debian),
@@ -1316,7 +1442,7 @@ async fn verify_revert_publications() {
                     ..Default::default()
                 };
                 t.bundles.step_by_step = false;
-                t.bundles.observe = Some(observer);
+                t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
                 t.firewall.socket = run.join("no-helper.sock");
 
                 let o1 = core.set_config(&make_cfg(&id1));
@@ -1350,7 +1476,8 @@ async fn verify_revert_publications() {
                     assert!(s.objects.remove(&fail_key).is_some(), "{label}: missing {fail_key}");
                 });
 
-                // Unconditional check: EVERY old blob (target + ALL companions) + old head!
+                // Unconditional check: EVERY old blob (target + ALL companions) + old target head
+                // + ALL old companion heads!
                 let mut all_old_keys: BTreeSet<String> = b1
                     .blobs
                     .keys()
@@ -1362,6 +1489,17 @@ async fn verify_revert_publications() {
                     }
                 }
                 all_old_keys.insert(format!("bundles/b/heads/{id1}.json"));
+                for (cname, cid) in &comp_ids {
+                    all_old_keys.insert(format!("bundles/{cname}/heads/{cid}.json"));
+                }
+                core.with(|s| {
+                    for k in &all_old_keys {
+                        assert!(
+                            s.objects.contains_key(k),
+                            "{label}: old object key missing from mock core: {k}"
+                        );
+                    }
+                });
 
                 let gets_before: BTreeMap<String, u32> = core.with(|s| {
                     s.object_gets
@@ -1370,8 +1508,13 @@ async fn verify_revert_publications() {
                         .collect()
                 });
 
-                obs_active.store(true, Ordering::SeqCst);
+                let config_gate = core.step_config_fetches();
                 let o2 = core.set_config(&make_cfg(&id2));
+                let start_heap = GLOBAL.start_window();
+                let start_rss = rss.start_window();
+                observer.arm(&o2, false, start_heap, start_rss);
+                core.resume_config_fetches();
+                drop(config_gate);
                 core.changed(&o2);
                 assert!(
                     support::wait_until(T, || {
@@ -1384,15 +1527,34 @@ async fn verify_revert_publications() {
                                         | picket_api::session::ActivationState::Retrying
                                 )
                             )
+                            && running
+                                .edge
+                                .bundles
+                                .executed_ran_len(&o2)
+                                .is_some_and(|n| observer.captured_len() == n)
                     })
                     .await,
                     "{label}: revert did not complete; conv={:?} counts={:?}",
                     running.edge.convergence.load(),
                     running.edge.bundles.counts()
                 );
-                obs_active.store(false, Ordering::SeqCst);
+                let (_, _, revert_captured) = observer.stop_and_take();
+
+                let (plan_object_id, runtime_plan) = running
+                    .edge
+                    .bundles
+                    .last_plan()
+                    .unwrap_or_else(|| panic!("{label}: runtime did not record an ObjectPlan"));
+                assert_eq!(plan_object_id, o2, "{label}: runtime last_plan object mismatch");
 
                 let executed = running.edge.bundles.executed();
+                assert_eq!(
+                    revert_captured.len(),
+                    executed.ran.len(),
+                    "{label}: revert observer publications ({}) != executed.ran ({})",
+                    revert_captured.len(),
+                    executed.ran.len()
+                );
                 let forward_batches: Vec<&Vec<String>> = executed
                     .ran
                     .iter()
@@ -1482,7 +1644,7 @@ async fn verify_revert_publications() {
                 assert!(!check_dom("revert-witness-new.plan153.example"), "{label}: new witness leaked after revert!");
                 drop(active_after);
 
-                let planned_batches_json: Vec<Value> = plan
+                let planned_batches_json: Vec<Value> = runtime_plan
                     .batches
                     .iter()
                     .enumerate()
@@ -1493,7 +1655,7 @@ async fn verify_revert_publications() {
                             "start": b.start,
                             "peak": b.peak,
                             "peak_minus_start": b.peak.saturating_sub(b.start),
-                            "peak_minus_plan_start": b.peak.saturating_sub(plan.start),
+                            "peak_minus_plan_start": b.peak.saturating_sub(runtime_plan.start),
                             "revert_peak": b.revert_peak,
                             "end": b.end,
                         })
@@ -1505,15 +1667,17 @@ async fn verify_revert_publications() {
                     "bundle": bundle_label,
                     "mode": mode_label,
                     "budget_mib": budget_mib,
-                    "plan_start_bytes": plan.start,
-                    "plan_reserve_bytes": plan.reserve,
+                    "plan_source": "runtime_plan_object",
+                    "plan_start_bytes": runtime_plan.start,
+                    "plan_reserve_bytes": runtime_plan.reserve,
                     "planned_batches": planned_batches_json,
                     "fail_batch_index": fail_batch_idx,
                     "fail_shard_num": fail_shard_num,
                     "executed_ran": executed.ran,
                     "forward_batches_published": forward_batches.len(),
                     "revert_batches_published": revert_batches.len(),
-                    "publications_observed": snaps.lock().unwrap().len(),
+                    "publications_observed": revert_captured.len(),
+                    "old_companion_heads_checked": comp_ids.len(),
                     "unconditional_old_object_fetches": old_fetches,
                     "failed_blob_404_gets": fail_404_gets,
                     "target_new_blobs_200_distinct": new_200_distinct,
@@ -1539,4 +1703,195 @@ async fn verify_revert_publications() {
             "cases": rows,
         })
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_observer_filters_background_refreshes_and_uses_runtime_plan() {
+    let lines_v1: Vec<String> = (0..200u32)
+        .map(|i| format!("||reg-old-{i:04}.plan153.example^"))
+        .chain(["@@||allow-v1.plan153.example^".to_owned()])
+        .collect();
+    let lines_v2: Vec<String> = (0..200u32)
+        .map(|i| format!("||reg-new-{i:04}.plan153.example^"))
+        .chain(["@@||allow-v2.plan153.example^".to_owned()])
+        .collect();
+    let refs1: Vec<&str> = lines_v1.iter().map(String::as_str).collect();
+    let refs2: Vec<&str> = lines_v2.iter().map(String::as_str).collect();
+    let b1 = build_sharded("b", &refs1, None, 64);
+    let (h2, blobs2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &refs2,
+        None,
+        1,
+    );
+    let comp = companion_bundle("comp0", 1234, 200);
+
+    let up = FakeUpstream::plain(|m, _| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 0)]))
+    })
+    .await;
+    let core = support::MockCore::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("edge.json");
+    let data = tmp.path().join("data");
+    let run = tmp.path().join("run");
+    support::write_edge_json(&config, Some(&core), json!({}));
+
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let id2 = publish(&core, &h2, &blobs2);
+    let cid = publish(&core, &comp.head, &comp.blobs);
+
+    let make_cfg = |head_id: &str| {
+        json!({
+            "edge": {"id": "e-01", "name": "reg", "platform": "debian"},
+            "listeners": [{"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"}],
+            "default_profile": "default",
+            "profiles": {"default": {"upstream_group": "g", "block": ["b", "comp0"], "block_response": {"type": "nxdomain", "ttl": 10}}},
+            "upstreams": {"up1": plain_upstream(&up, "udp")},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+            "bundles": {"b": head_id, "comp0": cid},
+            "logging": {"spool_after_s": 1},
+            "memory": {"bundle_budget_mib": 64, "overlay_budget_mib": 16}
+        })
+    };
+
+    let rss = Arc::new(SharedRss::new());
+    let observer = Arc::new(WitnessObserver::new(
+        "b".into(),
+        vec![b"allow-v1".to_vec(), b"plan153".to_vec(), b"example".to_vec()],
+        Arc::clone(&rss),
+    ));
+
+    let mut t = Tuning {
+        platform: Some(picket_edge::paths::HostPlatform::Debian),
+        clock: Some(picket_edge::clock::Clock::fixed(true)),
+        update_result: Some(data.join("no-update-result.json")),
+        service: Some(false),
+        firmware_file: data.join("no-such-version-file"),
+        ..Default::default()
+    };
+    // Aggressive follower cadence + step_by_step batches directly exercises the #88 race where
+    // background `follow_locations -> refresh_versions` publishes while the observer is armed.
+    t.bundles.follow_every = Duration::from_millis(15);
+    t.bundles.step_by_step = true;
+    t.bundles.observe = Some(Arc::clone(&observer) as Arc<dyn PublicationObserver>);
+    t.firewall.socket = run.join("no-helper.sock");
+
+    let o1 = core.set_config(&make_cfg(&id1));
+    let running = service::start(
+        Options {
+            config: Some(config),
+            data_dir: Some(data),
+            runtime_dir: run,
+        },
+        t,
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o1.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+        })
+        .await,
+        "v1 did not load"
+    );
+
+    let config_gate = core.step_config_fetches();
+    let o2 = core.set_config(&make_cfg(&id2));
+    let start_heap = GLOBAL.start_window();
+    let start_rss = rss.start_window();
+    observer.arm(&o2, true, start_heap, start_rss);
+    let sampler = RssSampler::start(Arc::clone(&rss));
+    // Directly invoke `follow_locations` (which calls `refresh_versions` -> `store_active` ->
+    // `observer.published`) while armed BEFORE `o2` begins: reproduces the #88 background refresh!
+    running.edge.bundles.follow_locations(&running.edge).await;
+    assert_eq!(
+        observer.ignored_while_armed(),
+        1,
+        "background follow_locations refresh_versions before o2 must be ignored"
+    );
+    assert_eq!(observer.captured_len(), 0);
+    core.resume_config_fetches();
+    drop(config_gate);
+    core.changed(&o2);
+
+    assert!(
+        support::wait_until(T, || {
+            let a = running.edge.active();
+            a.object_id.as_deref() == Some(o2.as_str())
+                && a.versions.as_deref().is_some_and(|v| v.not_loaded.is_empty())
+                && observer.final_observed()
+        })
+        .await,
+        "v2 did not converge or final callback did not finish"
+    );
+    // Invoke `follow_locations` again after convergence to prove capture already stopped on the
+    // final callback and post-activation refreshes are not counted.
+    running.edge.bundles.follow_locations(&running.edge).await;
+    sampler.finish();
+    let (peak_heap, peak_rss, captured) = observer.stop_and_take();
+    let peak_heap = peak_heap.expect("final callback must record peak_heap");
+    let peak_rss = peak_rss.expect("final callback must record peak_rss");
+    assert!(peak_heap >= start_heap);
+    assert!(peak_rss >= start_rss);
+
+    let (plan_obj, planned) = running
+        .edge
+        .bundles
+        .last_plan()
+        .expect("runtime must record ObjectPlan");
+    assert_eq!(plan_obj, o2);
+    let executed = running.edge.bundles.executed();
+    assert_eq!(executed.object, o2);
+    assert_eq!(executed.ran, executed.approved);
+    assert!(executed.divergences.is_empty());
+    assert!(planned.batches.len() >= 2, "step_by_step must yield >= 2 batches");
+    assert_eq!(
+        captured.len(),
+        planned.batches.len(),
+        "background refresh_versions must not inflate publication count"
+    );
+    for (i, snap) in captured.iter().enumerate() {
+        assert_eq!(snap.pub_index, i);
+        assert!(snap.batch_peak_heap_bytes >= snap.batch_min_heap_bytes);
+        assert!(snap.batch_peak_rss_kib >= snap.batch_min_rss_kib);
+    }
+
+    // Also test the `ran_len <= last_ran_len` filter branch (e.g., revert mode where
+    // `stop_on_target_commit == false` and `follow_locations` fires while `executed.object == o2`).
+    observer.arm(&o2, false, GLOBAL.live_bytes(), proc_rss_kib());
+    // Seed `last_ran_len` equal to `executed.ran.len()` via one synthetic check: calling
+    // `follow_locations` twice while `executed.object == o2` with `ran.len() == N` must count
+    // at most once if unseeded; with `last_ran_len == N` (as after capturing all N batches), it
+    // counts 0 times.
+    {
+        let mut g = observer.capture.lock().unwrap();
+        g.last_ran_len = executed.ran.len();
+    }
+    running.edge.bundles.follow_locations(&running.edge).await;
+    assert_eq!(
+        observer.ignored_while_armed(),
+        1,
+        "post-batch follow_locations with unchanged executed.ran.len() must be ignored"
+    );
+    assert_eq!(observer.captured_len(), 0);
+    let _ = observer.stop_and_take();
+
+    // Also verify the companion head key is present in MockCore where revert checks look for it.
+    let comp_head_key = format!("bundles/comp0/heads/{cid}.json");
+    core.with(|s| {
+        assert!(
+            s.objects.contains_key(&comp_head_key),
+            "companion head key missing: {comp_head_key}"
+        );
+    });
+
+    running.shutdown().await;
 }

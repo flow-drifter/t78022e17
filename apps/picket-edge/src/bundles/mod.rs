@@ -343,6 +343,9 @@ pub struct BundleManager {
     /// The verdict sets whose heads the last plan was given (testkit).
     #[cfg(feature = "testkit")]
     planned_sets: Mutex<Vec<String>>,
+    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
+    #[cfg(feature = "testkit")]
+    last_plan: Mutex<Option<(String, plan::object::ObjectPlan)>>,
     /// Running verdict sets detached by a degraded replacement during the attempt under way: while
     /// non-empty, revert keeps `ActiveState.attempt_id` set and defers `activation_reverted` until
     /// the follower loads the running config's sets again.
@@ -1101,6 +1104,8 @@ impl BundleManager {
             target_dirs: Mutex::new(HashMap::new()),
             #[cfg(feature = "testkit")]
             planned_sets: Mutex::new(Vec::new()),
+            #[cfg(feature = "testkit")]
+            last_plan: Mutex::new(None),
             attempt: Mutex::new(None),
             recent_attempts: Mutex::new(VecDeque::new()),
             staged: Mutex::new(Vec::new()),
@@ -1808,6 +1813,22 @@ impl BundleManager {
     #[doc(hidden)]
     pub fn executed(&self) -> executed::Executed {
         self.executed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Returns `Some(ran.len())` when the last attempt's target object equals `target`, without
+    /// cloning the record (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn executed_ran_len(&self, target: &str) -> Option<usize> {
+        let g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+        (g.object == target).then_some(g.ran.len())
+    }
+
+    /// The object plan the last attempt's preflight produced, with its target object id (testkit).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn last_plan(&self) -> Option<(String, plan::object::ObjectPlan)> {
+        self.last_plan.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
@@ -2977,6 +2998,11 @@ impl BundleManager {
                     return outcome(e);
                 }
             };
+            #[cfg(feature = "testkit")]
+            {
+                *self.last_plan.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((t.object_id.clone(), object.clone()));
+            }
             *self.executed.lock().unwrap_or_else(|p| p.into_inner()) =
                 executed::Executed::of(&t.object_id, &object);
             self.degraded.store(

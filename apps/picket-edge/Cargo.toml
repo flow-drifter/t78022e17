@@ -89,6 +89,8 @@ tempfile.workspace = true
 picket-lookup = { workspace = true, features = ["testkit"] }
 # hot-path allocation checks (build-and-test.md §4): a counting global allocator
 stats_alloc.workspace = true
+# exact live-heap high-water-mark allocator for tools/plan153/edge_heap_measure.rs
+plan153-peak-alloc = { path = "../../tools/plan153/peak-alloc" }
 # a signed test release for the update handoff (edge.md §14)
 minisign.workspace = true
 # the firewall client against the real helper engine in process (edge-firewall.md §4)

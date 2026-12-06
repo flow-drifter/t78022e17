@@ -26,6 +26,11 @@ from pathlib import Path
 RESERVE = "reserve B"
 
 
+def opt_fmt(value, fmt):
+    """Format `value` with `fmt`, or '-' when absent (None)."""
+    return "-" if value is None else fmt.format(value)
+
+
 def mr(values, fmt="{:.0f}"):
     """median [min-max] of `values`."""
     v = [x for x in values if x is not None]
@@ -259,9 +264,11 @@ def item5(d):
            "parse % of activation sched CPU", "parse % of activation wall"], [
         [f"`{r['fixture']}`", r["update_kind"], r["rich_rules"], r["rich_json_bytes"],
          r["rich_charged_bytes"], f"{r['charged_to_json_ratio']:.2f}x",
-         f"{r['standalone_parse_sched_cpu_ms_median']:.3f}", f"{r['standalone_parse_wall_ms_median']:.3f}",
-         f"{r['activation_sched_cpu_ms_median']:.2f}",
-         f"{r['parse_pct_of_activation_sched_cpu']:.3f}", f"{r['parse_pct_of_activation_wall']:.3f}"]
+         opt_fmt(r["standalone_parse_sched_cpu_ms_median"], "{:.3f}"),
+         opt_fmt(r["standalone_parse_wall_ms_median"], "{:.3f}"),
+         opt_fmt(r["activation_sched_cpu_ms_median"], "{:.2f}"),
+         opt_fmt(r["parse_pct_of_activation_sched_cpu"], "{:.3f}"),
+         opt_fmt(r["parse_pct_of_activation_wall"], "{:.3f}")]
         for r in found
     ])
 
@@ -358,13 +365,13 @@ def main():
         raise
 
 
-GATEWAY = "a gateway run, which this doesn't summarise"
+GATEWAY = "a probe-only gateway run, which this doesn't summarise"
 
 
 def incomplete(d):
-    """Why `d` isn't a complete hosted run, or None when it is. A hosted run's directory holds
-    machine.txt once it's complete (run_campaign.sh publishes it last); a gateway run's
-    (run_unifi_arm.sh) holds machine_arm.txt instead."""
+    """Why `d` isn't a complete campaign run, or None when it is. A complete run's directory
+    (from run_campaign.sh or run_unifi_arm.sh) holds machine.txt once it's complete (published
+    last); an archived probe-only gateway run (2026-12-06-unifi) holds machine_arm.txt instead."""
     if (d / MACHINE).exists():
         lacks = missing(d)
         return f"incomplete, no {', '.join(lacks)}" if lacks else None

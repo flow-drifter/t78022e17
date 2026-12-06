@@ -3,24 +3,29 @@
 # Expects cross-compiled aarch64 binaries and verified feeds already staged in <work_dir>, and the
 # SHA-256 of each binary as the build host produced it: PLAN153_EDGE_SHA256_VERIFIED for the
 # production picket-edge it verified free of testkit (run_campaign.sh's checks), and
-# PLAN153_BUNDLE_MEASURE_SHA256 and PLAN153_EDGE_LIVE_SHA256 for the two harnesses. Each is copied
-# into the run's own scratch, checked there and run from there; a copy that doesn't match is
-# refused, so the run never executes, or labels, bytes the build host didn't produce.
+# PLAN153_BUNDLE_MEASURE_SHA256, PLAN153_EDGE_LIVE_SHA256 and PLAN153_EDGE_HEAP_SHA256 for the
+# three harnesses. Each is copied into the run's own scratch, checked there and run from there; a
+# copy that doesn't match is refused, so the run never executes, or labels, bytes the build host
+# didn't produce.
 #
-# Not yet fit to settle item 3: it predates run_campaign.sh's fixes. It skips the companion variants
-# and the in-process checks (heap_verify, revert_verify), names its outputs apart from what
-# summarise.py reads, and the cold rounds it runs still take CPU from 10 ms ticks. See section7.md,
-# "What would settle the rest".
+# Runs the full campaign (including companion variants and the in-process heap_verify and
+# revert_verify checks), writes the exact file names summarise.py reads into a per-run staging
+# directory, and publishes them atomically into <out_dir> with machine.txt last.
 set -euo pipefail
 
 work_dir=$(cd "${1:?staged work directory}" && pwd)
 # One run at a time in a work directory: its cargo targets, feeds and their temporary files are
-# shared by whatever runs there, so a second run waits for none of it and fails at once.
+# shared by whatever runs there, so a second run waits for none of it and fails at once, before
+# it claims anything.
 exec 9>"$work_dir/.plan153.lock"
 flock -n 9 || { echo "ERROR: another run holds $work_dir" >&2; exit 1; }
-# A run's results stand alone, apart from every other run's, the hosted campaign's included
-# (summarise.py reads only directories holding a machine.txt): the output directory must not
-# exist yet, and the run claims it with a plain mkdir, which only one run can win.
+command -v fincore >/dev/null || { echo "ERROR: util-linux fincore is required on PATH for arm-cold-probe" >&2; exit 1; }
+[[ -d "$work_dir/feeds" ]] || { echo "ERROR: missing staged feeds directory $work_dir/feeds" >&2; exit 1; }
+[[ -f "$work_dir/public_suffix_list.dat" ]] || { echo "ERROR: missing $work_dir/public_suffix_list.dat" >&2; exit 1; }
+[[ -f "$work_dir/hagezi_nov_history.json" ]] || { echo "ERROR: missing $work_dir/hagezi_nov_history.json" >&2; exit 1; }
+
+# A run's results stand alone: the output directory must not exist yet, and the run claims it
+# with a plain mkdir, which only one run can win. It stays empty until the run ends (below).
 out_arg=${2:?output directory, which must not exist yet}
 mkdir -p "$(dirname "$out_arg")"
 mkdir "$out_arg" || { echo "ERROR: $out_arg exists; give each run a directory of its own" >&2; exit 1; }
@@ -31,10 +36,13 @@ export PLAN153_FEEDS="$work_dir/feeds"
 export PLAN153_PSL="$work_dir/public_suffix_list.dat"
 # This run's own scratch, removed on exit, so it deletes nothing it didn't create.
 scratch=$(mktemp -d "$work_dir/run.XXXXXX")
+# Results are written here and published to the output directory only once every step is done.
+stage="$scratch/out"
+mkdir "$stage"
 trap 'rm -rf "$scratch"' EXIT
 export PLAN153_SSD_DIR="$scratch/edge_ssd"
-export PLAN153_REPEATS="${PLAN153_REPEATS:-3}"
-export PLAN153_SKIP_COMPANIONS=1
+export PLAN153_REPEATS="${PLAN153_REPEATS:-5}"
+export PLAN153_SKIP_COMPANIONS=0
 
 # Copies `name` from staging into the run's scratch and checks it against `digest`: the copy is
 # the one run, since the staged file can change after the check and this one can't.
@@ -51,6 +59,7 @@ private_copy() {
 private_copy picket-edge-prod "${PLAN153_EDGE_SHA256_VERIFIED:?the SHA-256 of the picket-edge the build host verified}"
 private_copy plan153_bundle_measure "${PLAN153_BUNDLE_MEASURE_SHA256:?the SHA-256 of plan153_bundle_measure}"
 private_copy plan153_edge_live "${PLAN153_EDGE_LIVE_SHA256:?the SHA-256 of plan153_edge_live}"
+private_copy plan153_edge_heap "${PLAN153_EDGE_HEAP_SHA256:?the SHA-256 of plan153_edge_heap}"
 export PLAN153_EDGE_BIN="$scratch/picket-edge-prod"
 EDGE_PROD_SHA256=$PLAN153_EDGE_SHA256_VERIFIED
 # A second check on that copy where the gateway has nm (see run_campaign.sh).
@@ -94,7 +103,7 @@ nvme_logical_bs=$(cat "/sys/block/$block_dev/queue/logical_block_size" 2>/dev/nu
   lscpu 2>/dev/null || true
   free -m || true
   nvme smart-log "/dev/$block_dev" 2>/dev/null || true
-} | tee "$out_dir/machine_arm.txt"
+} | tee "$stage/machine.txt"
 
 echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
 "$scratch/plan153_bundle_measure" arm-cold-probe \
@@ -102,7 +111,7 @@ echo "=== [ARM] Step 1: Item 3 Cold probe CPU & OS cold-cache NVMe reads ==="
   "$work_dir/feeds/keys_old.txt" \
   "$scratch/probe_ssd" \
   --inpage-rounds 15 --cold-rounds 8 \
-  > "$out_dir/arm_cold_probe.json"
+  > "$stage/arm_cold_probe.json"
 rm -rf "$scratch/probe_ssd"
 
 echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
@@ -112,35 +121,54 @@ echo "=== [ARM] Step 2: Item 2 Physical NVMe SSD writes & compaction churn ==="
   "$scratch/compaction_ssd" \
   --block-dev "$block_dev" \
   --write-ssd 1 \
-  > "$out_dir/arm_compaction_ssd.json"
+  > "$stage/compaction_ssd_x86.json"
 rm -rf "$scratch/compaction_ssd"
 
 echo "=== [ARM] Step 3: Item 4 & 5 ARM cross-checks (IP deltas & rich rules) ==="
 "$scratch/plan153_bundle_measure" ip-deltas \
   "$work_dir/feeds/ip" --rounds 15 \
-  > "$out_dir/arm_ip_deltas.json"
+  > "$stage/ip_deltas.json"
 "$scratch/plan153_bundle_measure" rich-rules \
   "$work_dir/feeds/adguard_filter.txt" \
   "$PLAN153_PSL" \
   "$work_dir/feeds/old.txt" \
   --rounds 15 \
-  > "$out_dir/arm_rich_and_overrides.json"
+  > "$stage/rich_and_overrides.json"
 
 echo "=== [ARM] Step 4: Item 5b ARM rich activation CPU ==="
 "$scratch/plan153_edge_live" rich_activation_cpu --exact --nocapture --test-threads=1 \
-  | tee "$out_dir/arm_rich_activation_cpu.log"
+  | tee "$stage/rich_activation_cpu.log"
 
-echo "=== [ARM] Step 5: Item 6 ARM/NVMe overrides, batches, and revert time ==="
-"$scratch/plan153_edge_live" overrides_batches_and_revert --exact --nocapture --test-threads=1 \
-  | tee "$out_dir/arm_overrides_revert.log"
+echo "=== [ARM] Step 5a: Item 1b & 6b In-process exact ObjectPlan, layer & per-batch peaks ==="
+"$scratch/plan153_edge_heap" verify_layers_batches_and_reserve --exact --nocapture --test-threads=1 \
+  | tee "$stage/heap_verify.log"
 
-echo "=== [ARM] Step 6: Item 1 ARM/NVMe live update window ==="
+echo "=== [ARM] Step 5b: Item 6c In-process exact revert publications & 0 old-object fetches ==="
+"$scratch/plan153_edge_heap" verify_revert_publications --exact --nocapture --test-threads=1 \
+  | tee "$stage/revert_verify.log"
+
+echo "=== [ARM] Step 6: Item 1 ARM/NVMe live update window (including companion variants) ==="
 "$scratch/plan153_edge_live" live_window --exact --nocapture --test-threads=1 \
-  | tee "$out_dir/arm_live_window.log"
+  | tee "$stage/live_window.log"
 
-echo "=== [ARM] Step 7: Item 7 ARM/NVMe status.activations counts ==="
+echo "=== [ARM] Step 7: Item 6 ARM/NVMe overrides, batches, and revert time ==="
+"$scratch/plan153_edge_live" overrides_batches_and_revert --exact --nocapture --test-threads=1 \
+  | tee "$stage/overrides_revert.log"
+
+echo "=== [ARM] Step 8: Item 7 ARM/NVMe status.activations counts ==="
 "$scratch/plan153_edge_live" activations_counts_campaign --exact --nocapture --test-threads=1 \
-  | tee "$out_dir/arm_activations_counts.log"
+  | tee "$stage/activations_counts.log"
 
-echo "=== ARM campaign complete! ==="
+# Published whole, machine.txt last: summarise.py admits a run by it, so it never reads a run
+# whose files are still being written or that stopped part way.
+# machine.txt is copied in under a temporary name and renamed there: a rename within one directory
+# is atomic, a move from another filesystem isn't.
+for f in "$stage"/*; do
+  base=$(basename "$f")
+  [[ $base == machine.txt ]] && continue
+  mv "$f" "$out_dir/$base"
+done
+cp "$stage/machine.txt" "$out_dir/.machine.txt.part"
+mv "$out_dir/.machine.txt.part" "$out_dir/machine.txt"
+echo "=== ARM campaign complete! Files in $out_dir ==="
 ls -lh "$out_dir"
