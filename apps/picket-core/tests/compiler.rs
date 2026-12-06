@@ -2186,3 +2186,236 @@ async fn fold_while_ordered_entries_held_preserves_snapshot() {
     let actual = capture_ids(&mut reader, &before);
     assert_eq!(actual, expected, "pinned snapshot entries must match per key");
 }
+
+/// Complete IP range output of `picket_bundle::runs::fold_runs` over the bundle's current raw
+/// rules, grouped by shard so it compares directly against a core build's stored IP runs.
+async fn full_fold_ip_runs(
+    c: &Core,
+    bundle: &str,
+) -> BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> {
+    use picket_bundle::compile::{CompileOptions, compile_rules};
+    use picket_bundle::rich::{RichBuilder, RichSegment};
+    use picket_bundle::runs::fold_runs;
+    use picket_core::compiler::source::View;
+    use picket_core::compiler::spec::{self, Spec};
+
+    let model = c.state.config.model().await.unwrap();
+    let def = model.bundles.get(bundle).unwrap().clone();
+    let spec = Spec::of(&def, &model);
+    let action = spec.rules_action();
+    let entries = c.state.entries.clone();
+    let rules = c
+        .state
+        .db
+        .read(move |db| {
+            let snap = spec::snapshot(&entries, &spec);
+            let view = View::new(&entries, &spec, &snap.runs);
+            let mut out = Vec::new();
+            let mut bad = 0u64;
+            view.for_each_in_order(db, &mut bad, |r| out.push(r.rule.clone()))?;
+            Ok::<_, anyhow::Error>(out)
+        })
+        .await
+        .unwrap();
+    let opts = CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+    let compiled = compile_rules(&rules, &opts);
+    let ip_inputs: Vec<_> = compiled.ip_rules.into_iter().map(|(_, r)| r).collect();
+    let mut rich_builder = RichBuilder::new();
+    let folded = fold_runs(&ip_inputs, &mut rich_builder);
+    let rich = RichSegment::from_bytes(&rich_builder.to_bytes().unwrap()).unwrap();
+    let resolve_rich = |v: picket_bundle::value::Value| -> Option<String> {
+        let idx = v.rich_idx()?;
+        let mut items: Vec<String> = rich
+            .set(idx)
+            .iter()
+            .map(|&r| serde_json::to_string(&rich.rule(r).unwrap().to_rich_rule()).unwrap())
+            .collect();
+        items.sort();
+        Some(serde_json::to_string(&items).unwrap())
+    };
+    let mut by_shard: BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> = BTreeMap::new();
+    for (shard, shard_runs) in folded {
+        let out = by_shard.entry(shard).or_default();
+        for run in shard_runs {
+            out.push((
+                shard,
+                run.first,
+                run.last,
+                run.value.flags().bits(),
+                resolve_rich(run.value),
+            ));
+        }
+    }
+    by_shard
+}
+
+fn runs_by_shard(runs: Vec<CanonicalRun>) -> BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> {
+    let mut by_shard: BTreeMap<picket_bundle::ips::IpShardId, Vec<CanonicalRun>> = BTreeMap::new();
+    for run in runs {
+        by_shard.entry(run.0).or_default().push(run);
+    }
+    by_shard
+}
+
+/// Issue #137 (item 73): an encompassing IPv4/IPv6 CIDR clipped at a page horizon must preserve
+/// coverage past the boundary even when subsequent staged range groups compile to zero rules
+/// (standalone `$badfilter` and `$badfilter`-cancelled pairs), under both fresh and incremental
+/// paged builds with tiny step/work budgets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn paged_ip_fold_preserves_coverage_across_empty_compiled_groups() {
+    let paged = core().await;
+    let unpaged = core().await;
+    paged.state.compiler.set_step_rows(Some(1));
+
+    let cidrs = "\
+10.0.0.0/8
+20.0.0.0/7
+2001:db8::/32
+::/0
+";
+    let adblock_v1 = "\
+||10.1.0.1^$badfilter
+||10.2.0.1^
+||10.2.0.1^$badfilter
+||20.128.0.1^$badfilter
+||21.0.0.1^
+||21.0.0.1^$badfilter
+@@||21.2.0.5^
+||21.3.0.5^$dnstype=A
+|https://[2001:db8::1]^$badfilter
+|https://[2001:db8:1::1]^
+|https://[2001:db8:1::1]^$badfilter
+|https://[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]^$badfilter
+";
+
+    for c in [&paged, &unpaged] {
+        manual_feed(c, "ip-cidrs", json!({"format": "plain"})).await;
+        manual_feed(c, "ip-adblock", json!({})).await;
+        save(c, "ip-cidrs", cidrs).await;
+        save(c, "ip-adblock", adblock_v1).await;
+        put_entity(
+            c,
+            "bundles",
+            "ip-paged",
+            json!({
+                "id": "ip-paged",
+                "name": "ip-paged",
+                "feeds": [
+                    {"feed": "ip-cidrs"},
+                    {"feed": "ip-adblock"},
+                ]
+            }),
+        )
+        .await;
+    }
+
+    // 1. Fresh build under step_rows=1 vs default unpaged build.
+    let h_unpaged_1 = build(&unpaged, "ip-paged").await.unwrap();
+    let h_paged_1 = build(&paged, "ip-paged").await.unwrap();
+    assert_eq!(
+        h_paged_1, h_unpaged_1,
+        "fresh paged build must match unpaged head"
+    );
+
+    let want_runs_1 = full_fold_ip_runs(&unpaged, "ip-paged").await;
+    let (_, paged_runs_1, _) = canonical_bundle_state(&paged, "ip-paged", &h_paged_1);
+    assert_eq!(
+        runs_by_shard(paged_runs_1),
+        want_runs_1,
+        "fresh paged IP ranges must match full fold_runs"
+    );
+
+    // Probe decisions before, at, and past every clipped empty-group horizon.
+    let (bundle_1, pages_1, _) = load(&paged, &h_paged_1);
+    let ref_1 = reference(&paged, "ip-paged").await;
+    for ip in [
+        "10.0.0.1",
+        "10.1.0.1",
+        "10.2.0.1",
+        "10.255.255.254",
+        "20.0.0.1",
+        "20.128.0.1",
+        "20.255.255.254",
+        "21.0.0.1",
+        "21.2.0.5",
+        "21.3.0.5",
+        "21.255.255.254",
+        "2001:db8::1",
+        "2001:db8:1::1",
+        "2001:db8:ffff::1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] {
+        let q = Q::ip(ip);
+        assert_eq!(
+            decide(&bundle_1, &pages_1, &q),
+            decide_ref(&ref_1, &q),
+            "fresh decision mismatch at {ip}"
+        );
+    }
+
+    // 2. Incremental build: add more empty groups and a surviving exception inside the CIDRs,
+    //    suppressing auto-dispatch on `paged` so we can drive `BuildJob` step by step and assert
+    //    multi-page `ipfold` execution deterministically.
+    let adblock_v2 = format!(
+        "{adblock_v1}\
+||10.3.0.1^$badfilter
+@@||10.4.0.1^
+|https://[2001:db8:2::1]^$badfilter
+"
+    );
+    save(&unpaged, "ip-adblock", &adblock_v2).await;
+    save_only(&paged, "ip-adblock", &adblock_v2, &["ip-paged"]).await;
+    let h_unpaged_2 = build(&unpaged, "ip-paged").await.unwrap();
+    let mut job = picket_core::compiler::build::BuildJob::new(
+        picket_core::compiler::BuildCx::of(&paged.state),
+        "ip-paged",
+    );
+    let mut ipfold_steps = 0usize;
+    loop {
+        let phase = job.phase_name();
+        if phase == "done" {
+            break;
+        }
+        if phase == "ipfold" {
+            ipfold_steps += 1;
+        }
+        job.step().await.unwrap();
+    }
+    drop(job);
+    let h_paged_2 = settle(&paged, "ip-paged").await.unwrap();
+    assert!(
+        ipfold_steps >= 10,
+        "expected many ipfold steps under step_rows=1, got {ipfold_steps}"
+    );
+    assert_eq!(last_build(&paged, "ip-paged").await.1, "incremental");
+    assert_eq!(
+        h_paged_2, h_unpaged_2,
+        "incremental paged build must match unpaged head"
+    );
+
+    let want_runs_2 = full_fold_ip_runs(&unpaged, "ip-paged").await;
+    let (_, paged_runs_2, _) = canonical_bundle_state(&paged, "ip-paged", &h_paged_2);
+    assert_eq!(
+        runs_by_shard(paged_runs_2),
+        want_runs_2,
+        "incremental paged IP ranges must match full fold_runs"
+    );
+
+    let (bundle_2, pages_2, _) = load(&paged, &h_paged_2);
+    let ref_2 = reference(&paged, "ip-paged").await;
+    for ip in [
+        "10.1.0.1",
+        "10.3.0.1",
+        "10.4.0.1",
+        "10.255.255.254",
+        "2001:db8:2::1",
+        "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] {
+        let q = Q::ip(ip);
+        assert_eq!(
+            decide(&bundle_2, &pages_2, &q),
+            decide_ref(&ref_2, &q),
+            "incremental decision mismatch at {ip}"
+        );
+    }
+}
