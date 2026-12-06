@@ -441,6 +441,29 @@ describe("live and paused", () => {
       "Europe/Berlin",
     ));
 
+  it("updates browser-time fields on focus after a live tick rendered a different timezone", () =>
+    withFakeClock(
+      "2026-11-25T14:00:00Z",
+      async () => {
+        mockApi();
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        const { router } = renderApp("/queries?range=24h");
+        await screen.findByRole("table", { name: "Queries" }, T);
+        await user.click(screen.getByRole("button", { name: /Time range:/ }));
+        const from = await screen.findByLabelText("From", undefined, T);
+        fireEvent.change(from, { target: { value: "2026-11-24T09:30" } });
+        process.env.TZ = "America/Los_Angeles";
+        await act(() => vi.advanceTimersByTimeAsync(31_000));
+        expect(from).toHaveValue("2026-11-24T06:30");
+        process.env.TZ = "America/New_York";
+        act(() => void window.dispatchEvent(new Event("focus")));
+        expect(from).toHaveValue("2026-11-24T09:30");
+        await user.click(screen.getByRole("button", { name: "Apply interval" }));
+        await waitFor(() => expect(router.state.location.search.from).toBe("2026-11-24T14:30:00Z"), T);
+      },
+      "America/New_York",
+    ));
+
   it("preserves exact-interval draft instants, DST warnings, and incomplete edits across browser timezone changes", () =>
     withFakeClock(
       "2026-11-25T14:00:00Z",

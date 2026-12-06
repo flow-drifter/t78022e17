@@ -403,10 +403,12 @@ function effectiveZoneKey(zone: Zone): string {
 
 function useEffectiveZoneKey(zone: Zone): string {
   const current = effectiveZoneKey(zone);
-  const [, setObserved] = React.useState(current);
+  const [, refreshZone] = React.useReducer((revision: number) => revision + 1, 0);
   React.useEffect(() => {
     if (zone !== "local") return;
-    const sync = () => setObserved(effectiveZoneKey("local"));
+    const sync = () => {
+      if (effectiveZoneKey("local") !== current) refreshZone();
+    };
     const unsubscribe = focusManager.subscribe((focused) => {
       if (focused) sync();
     });
@@ -415,7 +417,7 @@ function useEffectiveZoneKey(zone: Zone): string {
       unsubscribe();
       window.removeEventListener("focus", sync);
     };
-  }, [zone]);
+  }, [zone, current]);
   return current;
 }
 

@@ -952,48 +952,63 @@ describe("a paged list past its first page still shows new rows, reading only it
     qc.clear();
   });
 
+  it("drops cached history past the final row when a disjoint head bridges to a terminal page", async () => {
+    const { wrapper } = makePagedClient();
+    const pager = makeScoredPager(scored(["4", 4], ["3", 3], ["2", 2], ["1", 1]), 0, 2);
+    const mounted = await mountTwoPages(wrapper, pager.opts(["terminal-bridge"]));
+    pager.setStore(scored(["6", 6], ["5", 5], ["4", 4]));
+    await act(() => mounted.result.current.refetch());
+    await waitFor(() => expect(scoredIds(mounted.result.current.data!)).toEqual(["6", "5", "4"]));
+    expect(mounted.result.current.hasNextPage).toBe(false);
+  });
+
   it("preserves collapsed depth across mount/reconnect/sibling observers and recovers aborted unmount resyncs (usePagedList)", async ({
     onTestFinished,
   }) => {
     onTestFinished(() => onlineManager.setOnline(true));
     const { qc, wrapper } = makePagedClient();
     const key = ["lifecycle-collapsed"];
-    const pager = makeScoredPager(scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]), 0, 2);
+    let records = scored(["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]);
+    const pager = makeScoredPager(records, 0, 2);
+    const addHead = (score: number) => {
+      records = [{ id: String(score), score }, ...records];
+      pager.setStore(records);
+    };
     const m1 = await mountTwoPages(wrapper, pager.opts(key));
-    pager.setStore(scored(["11", 11], ["10", 10], ["9", 9], ["8", 8], ["7", 7], ["6", 6]));
+    addHead(11);
     pager.setMinScore(9);
     await act(() => m1.result.current.refetch());
     await waitFor(() => expect(m1.result.current.data!.pages).toHaveLength(1));
     expect(scoredIds(m1.result.current.data!)).toEqual(["11", "10", "9"]);
 
     // 1. Second observer mounting on a stale collapsed query preserves merged depth and shares in-flight reads.
+    addHead(12);
     act(() => void qc.invalidateQueries({ queryKey: key, refetchType: "none" }));
     const m2 = renderHook(() => usePagedList(pager.opts(key)), { wrapper });
-    await waitFor(() => expect(qc.isFetching()).toBe(0));
-    expect(scoredIds(m2.result.current.data!)).toEqual(["11", "10", "9"]);
+    await waitFor(() => expect(scoredIds(m2.result.current.data!)).toEqual(["12", "11", "10", "9"]));
 
     // 2. Browser network reconnect preserves merged depth prior to WebSocket resync.
+    addHead(13);
     act(() => void qc.invalidateQueries({ queryKey: key, refetchType: "none" }));
     act(() => {
       onlineManager.setOnline(false);
       onlineManager.setOnline(true);
     });
-    await waitFor(() => expect(qc.isFetching()).toBe(0));
-    expect(scoredIds(m1.result.current.data!)).toEqual(["11", "10", "9"]);
+    await waitFor(() => expect(scoredIds(m1.result.current.data!)).toEqual(["13", "12", "11", "10", "9"]));
 
     // 3. Unmounting one sibling while resync is in flight keeps the read alive for the remaining observer.
-    pager.setStore(scored(["12", 12], ["11", 11], ["10", 10], ["9", 9], ["8", 8]));
+    addHead(14);
     pager.hold("HEAD");
     act(() => resync(qc));
     await waitFor(() => expect(pager.signal()).toBeDefined());
     m2.unmount();
     expect(pager.signal()?.aborted).toBe(false);
     await act(async () => pager.release());
-    await waitFor(() => expect(scoredIds(m1.result.current.data!)).toEqual(["12", "11", "10", "9"]));
+    await waitFor(() => expect(scoredIds(m1.result.current.data!)).toEqual(["14", "13", "12", "11", "10", "9"]));
 
     // 4. Unmounting the last observer while resync is in flight aborts it and leaves cache stale+pending,
-    // so immediate remount authoritatively fetches the missed row (13).
-    pager.setStore(scored(["13", 13], ["12", 12], ["11", 11], ["10", 10], ["9", 9], ["8", 8]));
+    // so immediate remount authoritatively fetches the missed row (15).
+    addHead(15);
     pager.hold("HEAD");
     act(() => resync(qc));
     await waitFor(() => expect(pager.signal()).toBeDefined());
@@ -1001,7 +1016,7 @@ describe("a paged list past its first page still shows new rows, reading only it
     expect(pager.signal()?.aborted).toBe(true);
     await act(async () => pager.release());
     const m3 = renderHook(() => usePagedList(pager.opts(key)), { wrapper });
-    await waitFor(() => expect(scoredIds(m3.result.current.data!)).toEqual(["13", "12", "11", "10", "9"]));
+    await waitFor(() => expect(scoredIds(m3.result.current.data!)).toEqual(["15", "14", "13", "12", "11", "10", "9"]));
     m3.unmount();
     qc.clear();
   });

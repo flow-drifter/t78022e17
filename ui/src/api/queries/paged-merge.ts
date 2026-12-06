@@ -607,9 +607,8 @@ function joinBridgeOverlap<P extends ListPage>(args: {
   const rest = matched ? matched.items.slice(overlap.rowIndex + 1) : [];
   const nextCursor = rest.length > 0 ? matched?.next_cursor : bridge.next_cursor;
   const mergedBridge: P = { ...bridge, items: [...bridge.items, ...rest], next_cursor: nextCursor };
-  const keepTail = rest.length > 0 || bridge.next_cursor != null;
-  const tailPages = keepTail ? oldData.pages.slice(overlap.pageIndex + 1) : [];
-  const tailParams = keepTail ? oldData.pageParams.slice(overlap.pageIndex + 1) : [];
+  const tailPages = oldData.pages.slice(overlap.pageIndex + 1);
+  const tailParams = oldData.pageParams.slice(overlap.pageIndex + 1);
   const nextPages = [...pages, mergedBridge, ...tailPages];
   const nextParams = [...pageParams, cursor, ...tailParams];
   const prevMeta = oldData.pages[0] ? headMeta.get(oldData.pages[0]) : undefined;
@@ -643,7 +642,10 @@ function applyBridgeStep<P extends ListPage>(args: {
   if (bridge.items.length === 0) {
     return { done: { kind: "done", ...finishEmptyBoundary(pages, pageParams, cursor, bridge.next_cursor ?? null, headMetaBase, rowKey) } };
   }
-  const overlap = clipped ? null : findOverlap(oldData.pages, new Set(bridge.items.map(rowKey)), rowKey);
+  if (bridge.next_cursor == null) {
+    return { done: { kind: "done", data: { pages: [...pages, bridge], pageParams: [...pageParams, cursor] }, meta: headMetaBase } };
+  }
+  const overlap = findOverlap(oldData.pages, new Set(bridge.items.map(rowKey)), rowKey);
   if (overlap) {
     return {
       done: { kind: "bridged", ...joinBridgeOverlap({ pages, pageParams, cursor, bridge, oldData, overlap, headMetaBase, rowKey }), stepsUsed: step + 1 },
@@ -651,9 +653,6 @@ function applyBridgeStep<P extends ListPage>(args: {
   }
   pages.push(bridge);
   pageParams.push(cursor);
-  if (clipped || bridge.next_cursor == null) {
-    return { done: { kind: "done", data: { pages, pageParams }, meta: headMetaBase } };
-  }
   return { nextCursor: bridge.next_cursor };
 }
 
