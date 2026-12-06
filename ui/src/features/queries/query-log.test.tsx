@@ -629,6 +629,119 @@ describe("live and paused", () => {
     }
   });
 
+  it("caps the previous Today key to its captured cutoff when the system timezone changes from New York to Los Angeles while sleeping", async () => {
+    const prevTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    window.localStorage.removeItem("picket.tz");
+    // 2026-11-30T04:59:50Z is 2026-11-29 23:59:50 EST in New York (10 s before NY midnight).
+    // Nov 29 in New York is [2026-11-29T05:00:00Z, 2026-11-30T05:00:00Z).
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: new Date("2026-11-30T04:59:50Z") });
+    try {
+      const template = (W5["/logs"] as { items: Rec[] }).items[0]!;
+      const makeRow = (id: string, qname: string, ts: string): Rec => ({ ...template, id, qname, ts });
+      let rowsOnCore: Rec[] = [
+        makeRow("ny-late", "ny-late.example", "2026-11-30T04:50:00Z"),
+        makeRow("ny-evening", "ny-evening.example", "2026-11-29T20:00:00Z"),
+        makeRow("ny-morning", "ny-morning.example", "2026-11-29T06:00:00Z"),
+      ];
+      const { calls } = mockApi([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            const fromMs = c.query.get("from") ? Date.parse(c.query.get("from")!) : 0;
+            const toMs = c.query.get("to") ? Date.parse(c.query.get("to")!) : Date.now();
+            const items = [...rowsOnCore]
+              .filter((r) => {
+                const t = Date.parse(String(r.ts));
+                return t >= fromMs && t < toMs;
+              })
+              .sort((a, b) => Date.parse(String(b.ts)) - Date.parse(String(a.ts)));
+            return { items, next_cursor: null };
+          },
+        },
+      ]);
+      const reads = () => gets(calls, "/logs");
+      const cacheNames = (qc: ReturnType<typeof renderApp>["queryClient"], rangeKey: string) => {
+        const entry = qc
+          .getQueryCache()
+          .findAll({ queryKey: ["logs"] })
+          .find((q) => q.queryKey[2] === rangeKey);
+        return (entry?.state.data as InfiniteData<{ items: { qname: string }[] }> | undefined)?.pages.flatMap((p) => p.items.map((r) => r.qname)) ?? [];
+      };
+
+      const runWake = async (trigger: "focus" | "refetch") => {
+        process.env.TZ = "America/New_York";
+        vi.setSystemTime(new Date("2026-11-30T04:59:50Z"));
+        rowsOnCore = [
+          makeRow("ny-late", "ny-late.example", "2026-11-30T04:50:00Z"),
+          makeRow("ny-evening", "ny-evening.example", "2026-11-29T20:00:00Z"),
+          makeRow("ny-morning", "ny-morning.example", "2026-11-29T06:00:00Z"),
+        ];
+        const app = renderApp("/queries?range=today");
+        await screen.findByText("ny-morning.example", undefined, T);
+        expect(reads().at(-1)!.query.get("from")).toBe("2026-11-29T05:00:00Z");
+        expect(reads().at(-1)!.query.get("to")).toBeNull();
+
+        // While sleeping, the system timezone switches to Los Angeles (PST, UTC-8, where Nov 29
+        // starts at 2026-11-29T08:00:00Z) and the clock passes NY midnight (2026-11-30T05:00:05Z).
+        process.env.TZ = "America/Los_Angeles";
+        rowsOnCore = [
+          makeRow("ny-nextday-after", "ny-nextday-after.example", "2026-11-30T05:00:02Z"),
+          makeRow("ny-nextday-midnight", "ny-nextday-midnight.example", "2026-11-30T05:00:00Z"),
+          makeRow("ny-final", "ny-final.example", "2026-11-30T04:59:55Z"),
+          ...rowsOnCore,
+        ];
+        vi.setSystemTime(new Date("2026-11-30T05:00:05Z"));
+        const afterWake = reads().length;
+        if (trigger === "focus") {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"], refetchType: "none" }));
+          act(() => {
+            focusManager.setFocused(false);
+            focusManager.setFocused(true);
+          });
+          focusManager.setFocused(undefined);
+        } else {
+          act(() => void app.queryClient.invalidateQueries({ queryKey: ["logs"] }));
+        }
+        await screen.findByText("ny-nextday-after.example", undefined, T);
+        await waitFor(() => expect(app.queryClient.isFetching()).toBe(0), T);
+        expect(screen.getByText("ny-nextday-midnight.example")).toBeInTheDocument();
+        expect(screen.queryByText("ny-morning.example")).toBeNull();
+
+        // The old Nov 29 New York key must end at its captured 2026-11-30T05:00:00Z cutoff (not
+        // 2026-11-29T08:00:00Z recomputed under Los Angeles, and never open-ended).
+        const oldNyReads = reads().slice(afterWake).filter((r) => r.query.get("from") === "2026-11-29T05:00:00Z");
+        if (trigger === "refetch") expect(oldNyReads.length).toBeGreaterThan(0);
+        for (const c of oldNyReads) expect(c.query.get("to")).toBe("2026-11-30T05:00:00Z");
+
+        const oldNyCached = cacheNames(app.queryClient, "today:local:2026-11-29T05:00:00Z");
+        expect(oldNyCached).toContain("ny-morning.example");
+        expect(oldNyCached).toContain("ny-late.example");
+        expect(oldNyCached).not.toContain("ny-nextday-midnight.example");
+        expect(oldNyCached).not.toContain("ny-nextday-after.example");
+
+        const newLaCached = cacheNames(app.queryClient, "today:local:2026-11-29T08:00:00Z");
+        expect(newLaCached).toEqual([
+          "ny-nextday-after.example",
+          "ny-nextday-midnight.example",
+          "ny-final.example",
+          "ny-late.example",
+          "ny-evening.example",
+        ]);
+        app.unmount();
+      };
+
+      await runWake("focus");
+      await runWake("refetch");
+    } finally {
+      vi.useRealTimers();
+      window.localStorage.removeItem("picket.tz");
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
+  });
+
   it("prunes against the rounded request boundary and preserves actual request start across slow-response pause/resume", async () => {
     // Fractional clock (.750Z): the request sends whole-second from=01:00:00Z, not 01:00:00.750Z.
     vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-11-25T01:15:00.750Z") });
@@ -728,8 +841,8 @@ describe("live and paused", () => {
       const makeRow = (n: number, tsIso: string, id = `r-${n}`): Rec => ({ ...template, id, seq: n, qname: `${id}.example`, ts: tsIso });
       // Every row starts inside [01:00:00Z, 01:15:00Z]: 6 rows across 3 pages of 2.
       let allRows: Rec[] = [
-        makeRow(6, "2026-11-25T01:14:00Z"),
-        makeRow(5, "2026-11-25T01:12:30Z"),
+        makeRow(6, "2026-11-25T01:14:50Z"),
+        makeRow(5, "2026-11-25T01:13:50Z"),
         makeRow(4, "2026-11-25T01:08:00Z"),
         makeRow(3, "2026-11-25T01:04:00Z"),
         makeRow(2, "2026-11-25T01:01:00Z"),
@@ -810,10 +923,10 @@ describe("live and paused", () => {
       expect(gets(calls, "/logs").slice(beforeOlderRetry).map((c) => c.query.get("cursor"))).toEqual(["r-3b"]);
       expect(cached()).toEqual({ ids: ["r-8", "r-7", "r-6", "r-5", "r-4", "r-3b", "r-3c"], pages: 3, next: null });
 
-      // Step 3: jump clock so window starts at 01:10:00Z (r-4, r-3b, r-3c all age out; empty boundary
+      // Step 3: jump clock so window starts at 01:09:00Z (r-4, r-3b, r-3c all age out; empty boundary
       // read leaves one merged page of 5 rows with next_cursor: null while retaining cursor "r-5").
-      allRows = [makeRow(9, "2026-11-25T01:24:50Z"), ...allRows];
-      vi.setSystemTime(new Date("2026-11-25T01:24:30Z"));
+      allRows = [makeRow(9, "2026-11-25T01:23:50Z"), ...allRows];
+      vi.setSystemTime(new Date("2026-11-25T01:23:30Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-9.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null }), T);
@@ -825,7 +938,7 @@ describe("live and paused", () => {
       const errBanner = await screen.findByTestId("refetch-error", undefined, T);
       expect(errBanner).toHaveTextContent("core is busy");
       failHead = null;
-      allRows = [makeRow(10, "2026-11-25T01:25:10Z"), ...allRows];
+      allRows = [makeRow(10, "2026-11-25T01:24:10Z"), ...allRows];
       await user.click(within(errBanner).getByRole("button", { name: /Retry/ }));
       await screen.findByText("r-10.example", undefined, T);
       await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
@@ -838,41 +951,71 @@ describe("live and paused", () => {
       const resyncErr = await screen.findByTestId("refetch-error", undefined, T);
       expect(resyncErr).toHaveTextContent("reconnect busy");
       failHead = null;
-      allRows = [makeRow(101, "2026-11-25T01:25:20Z", "r-10a"), ...allRows];
+      allRows = [makeRow(101, "2026-11-25T01:24:20Z", "r-10a"), ...allRows];
       await user.click(within(resyncErr).getByRole("button", { name: /Retry/ }));
       await screen.findByText("r-10a.example", undefined, T);
       await waitFor(() => expect(screen.queryByTestId("refetch-error")).toBeNull(), T);
       expect(cached()).toEqual({ ids: ["r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5"], pages: 1, next: null });
 
-      // Step 5a (revisit empty boundary): a first late-ingested record r-4b (01:12:25Z) arrives
-      // below r-5 (01:12:30Z) with next_cursor: null.
-      allRows = [makeRow(100, "2026-11-25T01:25:40Z", "r-10b"), makeRow(41, "2026-11-25T01:12:25Z", "r-4b"), ...allRows];
+      // Step 5a (revisit empty boundary): a first late-ingested record r-4b (01:13:45Z) arrives
+      // below r-5 (01:13:50Z) with next_cursor: null.
+      allRows = [makeRow(100, "2026-11-25T01:24:40Z", "r-10b"), makeRow(41, "2026-11-25T01:13:45Z", "r-4b"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4b.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b"], pages: 2, next: null }), T);
 
-      // Step 5b (second & third late older records after null next_cursor): r-4c (01:12:20Z) arrives
-      // below r-4b and is surfaced by re-reading boundary "r-5"; then r-4d (01:12:15Z) restores
-      // next_cursor "r-4c" so Load older records reaches it too.
-      allRows = [makeRow(102, "2026-11-25T01:26:10Z", "r-10c"), makeRow(42, "2026-11-25T01:12:20Z", "r-4c"), ...allRows];
+      // Step 5b (second & third late older records after null next_cursor): r-4c (01:13:40Z) arrives
+      // below r-4b and is surfaced by re-reading boundary "r-5"; then r-4d (01:13:35Z) restores
+      // next_cursor "r-4c" and transitions back to normal pagination (polls read only head while a
+      // non-null cursor is available).
+      allRows = [makeRow(102, "2026-11-25T01:25:10Z", "r-10c"), makeRow(42, "2026-11-25T01:13:40Z", "r-4c"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-4c.example", undefined, T);
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: null }), T);
 
-      allRows = [makeRow(103, "2026-11-25T01:26:40Z", "r-10d"), makeRow(43, "2026-11-25T01:12:15Z", "r-4d"), ...allRows];
+      allRows = [makeRow(103, "2026-11-25T01:25:40Z", "r-10d"), makeRow(43, "2026-11-25T01:13:35Z", "r-4d"), ...allRows];
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await waitFor(() => expect(cached()).toEqual({ ids: ["r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c"], pages: 2, next: "r-4c" }), T);
+      // While next_cursor "r-4c" is active, a live poll issues only the head request (no extra boundary probe).
+      const beforeNormalPoll = gets(calls, "/logs").length;
+      allRows = [makeRow(104, "2026-11-25T01:26:10Z", "r-10e"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-10e.example", undefined, T);
+      expect(gets(calls, "/logs").slice(beforeNormalPoll).map((c) => c.query.get("cursor"))).toEqual([null]);
+
+      // Step 5c (user-initiated Load older exhausts restored cursor "r-4c", then later still-in-window
+      // r-4e arrives): preserving the final next-page cursor "r-4c" allows subsequent refreshes to
+      // surface r-4e (01:13:30Z) and then restore next_cursor "r-4e" when r-4f (01:13:25Z) arrives.
       await user.click(screen.getByRole("button", { name: "Load older records" }));
       await screen.findByText("r-4d.example", undefined, T);
-      expect(cached()).toEqual({ ids: ["r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d"], pages: 3, next: null });
+      expect(cached()).toEqual({ ids: ["r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d"], pages: 3, next: null });
 
-      // Step 6 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:13:30) arrives between
-      // r-6 (01:14) and r-5 (01:12:30); advancing window start to 01:13:00Z prunes r-5/r-4b/r-4c/r-4d and recovers r-5b.
-      allRows = [makeRow(11, "2026-11-25T01:28:10Z"), makeRow(51, "2026-11-25T01:13:30Z", "r-5b"), ...allRows];
-      vi.setSystemTime(new Date("2026-11-25T01:27:30Z"));
+      allRows = [makeRow(105, "2026-11-25T01:26:40Z", "r-10f"), makeRow(44, "2026-11-25T01:13:30Z", "r-4e"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-4e.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: null }), T);
+
+      // Step 5d (repeated late rows across a second Load older exhaustion): r-4f restores cursor "r-4e",
+      // Load older exhausts "r-4e", and a subsequent late r-4g (01:13:20Z) is surfaced by revisiting "r-4e".
+      allRows = [makeRow(106, "2026-11-25T01:27:10Z", "r-10g"), makeRow(45, "2026-11-25T01:13:25Z", "r-4f"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e"], pages: 3, next: "r-4e" }), T);
+      await user.click(screen.getByRole("button", { name: "Load older records" }));
+      await screen.findByText("r-4f.example", undefined, T);
+      expect(cached()).toEqual({ ids: ["r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f"], pages: 4, next: null });
+
+      allRows = [makeRow(107, "2026-11-25T01:27:40Z", "r-10h"), makeRow(46, "2026-11-25T01:13:20Z", "r-4g"), ...allRows];
+      await act(() => vi.advanceTimersByTimeAsync(31_000));
+      await screen.findByText("r-4g.example", undefined, T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5", "r-4b", "r-4c", "r-4d", "r-4e", "r-4f", "r-4g"], pages: 4, next: null }), T);
+
+      // Step 6 (checkpoint revalidation on merged page 0): late-ingested r-5b (01:14:20) arrives between
+      // r-6 (01:14:50) and r-5 (01:13:50); advancing window start past 01:14:00Z prunes r-5/r-4b..r-4g and recovers r-5b.
+      allRows = [makeRow(11, "2026-11-25T01:29:10Z"), makeRow(51, "2026-11-25T01:14:20Z", "r-5b"), ...allRows];
+      vi.setSystemTime(new Date("2026-11-25T01:29:00Z"));
       await act(() => vi.advanceTimersByTimeAsync(31_000));
       await screen.findByText("r-11.example", undefined, T);
-      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
+      await waitFor(() => expect(cached()).toEqual({ ids: ["r-11", "r-10h", "r-10g", "r-10f", "r-10e", "r-10d", "r-10c", "r-10b", "r-10a", "r-10", "r-9", "r-8", "r-7", "r-6", "r-5b"], pages: 2, next: null }), T);
       expect(screen.getByText("r-5b.example")).toBeInTheDocument();
       expect(screen.queryByText("r-5.example")).toBeNull();
     } finally {

@@ -11,20 +11,18 @@ type Paged = { state: { data?: unknown } };
  *   head-merge semantics even when pruning leaves one page.
  * - `checkpoints`: server `next_cursor` checkpoints absorbed into page 0 (`rowKey -> cursor`) so
  *   pruning inside page 0 can revalidate from the nearest preceding server cursor.
- * - `revisit`: cursor to revisit on subsequent refreshes after an empty boundary read, so late
- *   records arriving below the last retained row remain reachable.
+ * - `revisit`: cursor to revisit on subsequent refreshes after an empty boundary read dropped the
+ *   boundary page, so late records arriving below the last retained row remain reachable.
+ * - `watchTail`: once boundary revalidation has occurred, if the final loaded page (from boundary
+ *   revalidation or user-initiated `fetchNextPage`) ends with `next_cursor: null`, subsequent
+ *   refreshes re-read its request cursor so later in-window records remain reachable and can
+ *   restore normal pagination.
  */
-interface RevisitBoundary {
-  cursor: string;
-  afterKey: string;
-  /** True when the last loaded page itself came from `cursor` and should be replaced on re-read. */
-  replaceTail: boolean;
-}
-
 interface HeadMeta {
   merged: boolean;
   checkpoints: Map<string, string>;
-  revisit?: RevisitBoundary;
+  revisit?: { cursor: string; afterKey: string };
+  watchTail?: boolean;
 }
 
 const headMeta = new WeakMap<object, HeadMeta>();
@@ -146,11 +144,7 @@ function mergeHead<P extends ListPage>(
       const lastPage = tailPages.at(-1) ?? mergedPage0;
       const lastItem = lastPage.items.at(-1);
       const revisit =
-        prevMeta?.revisit &&
-        lastPage.next_cursor == null &&
-        lastItem !== undefined &&
-        rowKey(lastItem) === prevMeta.revisit.afterKey &&
-        (!prevMeta.revisit.replaceTail || tailPages.length > 0)
+        prevMeta?.revisit && lastPage.next_cursor == null && lastItem !== undefined && rowKey(lastItem) === prevMeta.revisit.afterKey
           ? prevMeta.revisit
           : undefined;
       return {
@@ -162,6 +156,7 @@ function mergeHead<P extends ListPage>(
           merged: rest.length > 0,
           checkpoints: pickCheckpoints(combined, mergedItems, rowKey),
           revisit,
+          watchTail: prevMeta?.watchTail === true,
         },
       };
     }
@@ -215,28 +210,29 @@ function planBoundary<P extends ListPage>(
     }
     return { kind: "prune" };
   }
-  // No row aged out: if a previous boundary read ended with `next_cursor: null` (either empty or
-  // a tail page that ended the window), revisit that cursor so late older records remain reachable.
+  // No row aged out: revisit an empty boundary cursor, or—once boundary tracking is active—re-read
+  // a final page that ended with `next_cursor: null` (including after user-initiated fetchNextPage)
+  // using its request cursor so later in-window records stay reachable and can restore pagination.
   const lastPage = merged.pages.at(-1);
-  const lastItem = lastPage?.items.at(-1);
-  if (meta.revisit && lastPage && lastPage.next_cursor == null && lastItem !== undefined && rowKey(lastItem) === meta.revisit.afterKey) {
-    if (meta.revisit.replaceTail) {
-      if (merged.pages.length > 1 && merged.pageParams.at(-1) === meta.revisit.cursor) {
-        return {
-          kind: "revalidate",
-          prefixPages: merged.pages.slice(0, -1),
-          prefixParams: merged.pageParams.slice(0, -1),
-          cursor: meta.revisit.cursor,
-          prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
-        };
-      }
-    } else {
+  if (lastPage && lastPage.next_cursor == null) {
+    const lastItem = lastPage.items.at(-1);
+    if (meta.revisit && lastItem !== undefined && rowKey(lastItem) === meta.revisit.afterKey) {
       return {
         kind: "revalidate",
         prefixPages: merged.pages,
         prefixParams: merged.pageParams,
         cursor: meta.revisit.cursor,
-        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints) },
+        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints), watchTail: true },
+      };
+    }
+    const tailCursor = merged.pages.length > 1 ? merged.pageParams.at(-1) : undefined;
+    if (meta.watchTail && tailCursor !== undefined) {
+      return {
+        kind: "revalidate",
+        prefixPages: merged.pages.slice(0, -1),
+        prefixParams: merged.pageParams.slice(0, -1),
+        cursor: tailCursor,
+        prefixMeta: { merged: meta.merged, checkpoints: new Map(meta.checkpoints), watchTail: true },
       };
     }
   }
@@ -415,24 +411,17 @@ export function usePagedList<P extends ListPage, S = undefined>({
           if (lastPrefix && lastPrefix.next_cursor !== plan.cursor) {
             pages[pages.length - 1] = { ...lastPrefix, next_cursor: plan.cursor };
           }
-          const tailItem = boundary.items.at(-1);
-          const revisit: RevisitBoundary | undefined =
-            boundary.next_cursor == null && tailItem !== undefined
-              ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem), replaceTail: true }
-              : undefined;
           return commit(
             { pages: [...pages, boundary], pageParams: [...plan.prefixParams, plan.cursor] },
-            { ...plan.prefixMeta, revisit },
+            { ...plan.prefixMeta, revisit: undefined, watchTail: true },
           );
         }
         const nextCursor = boundary.next_cursor ?? null;
         if (lastPrefix) pages[pages.length - 1] = { ...lastPrefix, next_cursor: nextCursor };
         const tailItem = pages.at(-1)?.items.at(-1);
-        const revisit: RevisitBoundary | undefined =
-          nextCursor == null && tailItem !== undefined
-            ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem), replaceTail: false }
-            : undefined;
-        return commit({ pages, pageParams: [...plan.prefixParams] }, { ...plan.prefixMeta, revisit });
+        const revisit =
+          nextCursor == null && tailItem !== undefined ? { cursor: plan.cursor, afterKey: latest.current.rowKey(tailItem) } : undefined;
+        return commit({ pages, pageParams: [...plan.prefixParams] }, { ...plan.prefixMeta, revisit, watchTail: true });
       } catch (e) {
         if (!superseded()) setFailed({ hash, query, updateCount, errorCount, error: e instanceof Error ? e : new Error(String(e)) });
       } finally {
