@@ -744,6 +744,11 @@ impl<B: Backend> Server<B> {
         deadline: Instant,
         state: &mut DumpWriteState,
     ) -> Result<(), String> {
+        let deadline = deadline.min(
+            Instant::now()
+                .checked_add(self.cfg.write_timeout)
+                .unwrap_or(deadline),
+        );
         while state.written < state.out.len() {
             let inc_changed = self.shared.incarnation_notified();
             tokio::pin!(inc_changed);
@@ -766,7 +771,6 @@ impl<B: Backend> Server<B> {
             if self.try_dump_write_step(wr, deadline, state)? {
                 continue;
             }
-            let wait_dl = deadline.min(Instant::now() + self.cfg.write_timeout);
             tokio::select! {
                 r = wr.writable() => r.map_err(|e| e.to_string())?,
                 () = &mut inc_changed, if state.set_inc.is_some() => {}
@@ -776,7 +780,7 @@ impl<B: Backend> Server<B> {
                         return Err("peer closed during dump write".into());
                     }
                 }
-                () = sleep_until(wait_dl) => {
+                () = sleep_until(deadline) => {
                     return Err("dump response write deadline exceeded".into());
                 }
             }
@@ -1959,6 +1963,19 @@ mod apply_tests {
             .expect("SHUT_RD on nonwritable dump write must abort promptly")
             .unwrap();
         assert!(res_f.is_err());
+
+        // The peer on wr4 is still connected and its send buffer is full. The periodic hangup
+        // probe must not renew the shorter write timeout while the dump deadline is still distant.
+        let mut srv = srv;
+        Arc::get_mut(&mut srv).unwrap().cfg.write_timeout = Duration::from_millis(120);
+        let blocked = make_pinned_reply(&srv, 17, inc2, false);
+        let result = timeout(
+            Duration::from_secs(1),
+            srv.write_reply(&mut wr4, Some(&mailbox), blocked),
+        )
+        .await
+        .expect("peer probes extended the dump write timeout");
+        assert_eq!(result.unwrap_err(), "dump response write deadline exceeded");
         shared.unsubscribe(&mailbox);
     }
 }
