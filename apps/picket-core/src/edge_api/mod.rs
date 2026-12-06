@@ -314,13 +314,10 @@ async fn still_pinned(
             .incarnations()
             .of(&peer.edge_id, &peer.fingerprint),
     };
-    match pinned(&state, &peer).await {
+    let csr = req.method() == Method::POST && req.uri().path() == picket_api::edge_api::paths::CSR;
+    match pinned(&state, &peer, csr).await {
         Pin::Held => {}
-        Pin::Unknown
-            if req.method() == Method::POST && req.uri().path() == picket_api::edge_api::paths::CSR =>
-        {
-            return api::registration_unknown();
-        }
+        Pin::Unknown if csr => return api::registration_unknown(),
         Pin::Gone | Pin::Unknown => return StatusCode::FORBIDDEN.into_response(),
     }
     req.extensions_mut().insert(registration);
@@ -343,28 +340,49 @@ enum Pin {
 /// checks again before it acts when it may have waited since [`still_pinned`] (a CSR's body,
 /// [`api::csr`]). The registry follows a commit just after it commits, so what must not outlive a
 /// key change by even that moment is decided on core.db's writer instead (a CSR's release).
-async fn pinned(state: &SharedState, peer: &EdgePeer) -> Pin {
+async fn pinned(state: &SharedState, peer: &EdgePeer, csr: bool) -> Pin {
     // The pin and the stale mark read as one registry (`Hub::vouched`).
     match state.edges.hub.vouched(&peer.fingerprint) {
         Some(Some(r)) if r.id == peer.edge_id => Pin::Held,
         Some(Some(_)) => Pin::Gone,
-        // The registry follows each commit, but a key may be missing from it (never noted), or
-        // the registry stale (a commit's refresh failed): ask the database, by the edge's row, so
-        // a key of its that can't be decoded is uncertain rather than another key.
-        _ => match crate::edges::row_key_read(&state.db, &peer.edge_id).await {
-            Ok(row) => {
-                let now = state.edges.hub.incarnations();
-                match crate::edges::check_row(&row, &peer.edge_id, &peer.fingerprint, &now) {
-                    crate::edges::RowCheck::Held => Pin::Held,
-                    crate::edges::RowCheck::Gone => Pin::Gone,
-                    crate::edges::RowCheck::Unknown => Pin::Unknown,
-                }
-            }
+        // Ordinary edge requests retain the full registration check on a database fallback.
+        _ if !csr => match crate::edges::by_key(&state.db, &peer.fingerprint).await {
+            Ok(Some((id, _))) if id == peer.edge_id => Pin::Held,
+            Ok(_) => Pin::Gone,
             Err(e) => {
                 tracing::debug!(edge = %peer.edge_id, error = %e, "cannot check an edge key against core.db");
                 Pin::Unknown
             }
         },
+        // The registry follows each commit, but a key may be missing from it (never noted), or
+        // the registry stale (a commit's refresh failed): ask the database, by the edge's row, so
+        // a key of its that can't be decoded or parsed is uncertain rather than another key. A
+        // missing row is judged against the registrations as published around the read: only
+        // when none was published while it ran ([`crate::edges::check_row`] then needs them to
+        // say the edge is gone too); else it is uncertain, as the row may have been missing only
+        // because an id couldn't be read, since recovered.
+        _ => {
+            let before = state.edges.hub.incarnations().generation();
+            match crate::edges::row_key_read(&state.db, &peer.edge_id).await {
+                Ok(row) => {
+                    #[cfg(feature = "testkit")]
+                    state.edges.csr.paused_at(api::CsrPoint::RowRead).await;
+                    let now = state.edges.hub.incarnations();
+                    if row == crate::edges::RowKey::NoRow && now.generation() != before {
+                        return Pin::Unknown;
+                    }
+                    match crate::edges::check_row(&row, &peer.edge_id, &peer.fingerprint, &now) {
+                        crate::edges::RowCheck::Held => Pin::Held,
+                        crate::edges::RowCheck::Gone => Pin::Gone,
+                        crate::edges::RowCheck::Unknown => Pin::Unknown,
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(edge = %peer.edge_id, error = %e, "cannot check an edge key against core.db");
+                    Pin::Unknown
+                }
+            }
+        }
     }
 }
 

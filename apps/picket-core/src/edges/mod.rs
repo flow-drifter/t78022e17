@@ -678,23 +678,27 @@ pub async fn row_key_read(db: &Db, edge: &str) -> CoreResult<RowKey> {
 pub enum RowCheck {
     /// The row holds that key.
     Held,
-    /// Definitely not: the row holds another key, or the edge's row is gone.
+    /// Definitely not: the row holds another key, or the edge's row is gone and the published
+    /// registrations say so too.
     Gone,
-    /// Can't be told: the row's key can't be decoded, or the row is missing while the published
-    /// registrations can't tell this edge's (a row whose id can't be read, or none readable).
+    /// Can't be told: the row's key can't be decoded or isn't a key, or the row is missing while
+    /// the published registrations don't say the edge is gone (it may be a row whose id can't be
+    /// read, or a deletion they haven't followed yet).
     Unknown,
 }
 
-/// Judges `row` for `edge` registered with `key`, `now` the registrations as published.
+/// Judges `row` for `edge` registered with `key`, `now` the registrations as published (on the
+/// writer, as of the read; elsewhere, unchanged while the row was read).
 pub fn check_row(row: &RowKey, edge: &str, key: &str, now: &hub::Incarnations) -> RowCheck {
     match row {
-        RowKey::Key(k) if normalize_key(k).is_ok_and(|k| normalize_key(key).is_ok_and(|key| k == key)) => {
-            RowCheck::Held
-        }
-        RowKey::Key(_) => RowCheck::Gone,
+        RowKey::Key(stored) => match normalize_key(stored) {
+            Err(_) => RowCheck::Unknown,
+            Ok(stored) if normalize_key(key).is_ok_and(|key| stored == key) => RowCheck::Held,
+            Ok(_) => RowCheck::Gone,
+        },
         RowKey::Undecodable => RowCheck::Unknown,
-        RowKey::NoRow if now.status(edge, key) == hub::Registration::Unknown => RowCheck::Unknown,
-        RowKey::NoRow => RowCheck::Gone,
+        RowKey::NoRow if now.status(edge, key) == hub::Registration::Gone => RowCheck::Gone,
+        RowKey::NoRow => RowCheck::Unknown,
     }
 }
 

@@ -337,6 +337,10 @@ pub enum CsrPoint {
     /// Once the final registration check has been accepted by the database writer queue.
     #[cfg(feature = "testkit")]
     ReleaseQueued,
+    /// Once a CSR's row has been read for its pin check (the registry not vouching), before the
+    /// registrations are read to judge it.
+    #[cfg(feature = "testkit")]
+    RowRead,
 }
 
 /// The edges' CSR windows ([`CsrLimiter`]).
@@ -584,7 +588,7 @@ impl CsrLimiter {
         p
     }
 
-    async fn paused_at(&self, point: CsrPoint) {
+    pub(crate) async fn paused_at(&self, point: CsrPoint) {
         let p = self.pauses.lock().ok().and_then(|mut m| m.remove(&point));
         if let Some(p) = p {
             p.reached.notify_one();
@@ -669,7 +673,7 @@ pub async fn csr(
     // replaced or deleted meanwhile is refused here, before anything is signed or counted. The
     // registry may lag a commit for a moment; the admission and the release below check the
     // registration again, so that moment neither releases nor costs a replacement anything.
-    match super::pinned(&state, &peer).await {
+    match super::pinned(&state, &peer, true).await {
         super::Pin::Held => {}
         super::Pin::Gone => return key_gone(),
         super::Pin::Unknown => return registration_unknown(),

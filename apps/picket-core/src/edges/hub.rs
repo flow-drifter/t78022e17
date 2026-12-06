@@ -227,14 +227,24 @@ pub struct Incarnations {
     /// A row's id can't be read: an edge missing from `by_edge` may be that row.
     ids_unreadable: bool,
     /// What an edge whose registration is unknown now was when last known, to renew it should
-    /// it come back with the same key. At most one per edge known before.
+    /// it come back with the same key: at most one per edge known before, and at most
+    /// [`SUSPENDED_MAX`] (the newest kept).
     suspended: HashMap<String, Lineage>,
     /// The next number to give: every number below it has been given.
     next: u64,
     /// The registrations couldn't be read at all since: what changed meanwhile isn't known
     /// (`by_edge` holds what was known before).
     doubted: bool,
+    /// Counts the snapshots published: one that read the rows while it stayed the same can judge
+    /// them by it ([`Incarnations::generation`]).
+    generation: u64,
 }
+
+/// Most registrations kept suspended ([`Incarnations`]): as many as core registers at once. Past
+/// it (many edges deleted while some row's id stays unreadable) the oldest are let go; one of
+/// those that comes back readable starts a lineage of its own (a whole allowance, and requests
+/// pinned before it refused rather than retried).
+pub const SUSPENDED_MAX: usize = crate::config::validate::MAX_ENTITIES;
 
 /// What [`Incarnations::status`] says of an edge registered with a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +316,17 @@ impl Incarnations {
         self.doubted
     }
 
+    /// Which snapshot this is: a later one has a larger generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Tests: the registrations kept suspended.
+    #[doc(hidden)]
+    pub fn suspended(&self) -> usize {
+        self.suspended.len()
+    }
+
     /// True when `incarnation` of `edge` is over: given before this snapshot, known not to be the
     /// edge's now, and not of its current lineage. An incarnation never returns, so this holds
     /// for good.
@@ -321,7 +342,8 @@ impl Incarnations {
 
     /// The incarnations after a refresh that read `known` (each edge's id and key) and found
     /// `unknown` (edges whose key it couldn't read), `ids_unreadable` when a row's id couldn't be
-    /// read. A registration known before and still as it was keeps its number. One whose
+    /// read (a key read that isn't a key counts as one that couldn't be read). A registration
+    /// known before and still as it was keeps its number. One whose
     /// continuity couldn't be told meanwhile (the rows couldn't be read at all, or its own row,
     /// or it was missing while an id couldn't be read) and that comes back with the same key gets
     /// the next number in the same lineage; any other (a new edge, a new key, an edge re-created
@@ -370,6 +392,12 @@ impl Incarnations {
                 suspended.insert(id.clone(), l.clone());
             }
         }
+        if suspended.len() > SUSPENDED_MAX {
+            let mut newest: Vec<(String, Lineage)> = suspended.into_iter().collect();
+            newest.sort_unstable_by_key(|(_, l)| std::cmp::Reverse(l.n));
+            newest.truncate(SUSPENDED_MAX);
+            suspended = newest.into_iter().collect();
+        }
         Self {
             by_edge,
             unknown,
@@ -377,6 +405,7 @@ impl Incarnations {
             suspended,
             next,
             doubted: false,
+            generation: self.generation + 1,
         }
     }
 }
@@ -398,9 +427,15 @@ fn read_identities(c: &Connection) -> rusqlite::Result<(HashMap<String, String>,
     let (mut known, mut unknown, mut ids_unreadable) = (HashMap::new(), HashSet::new(), false);
     for row in rows {
         match row? {
-            (Ok(id), Ok(key)) => {
-                known.insert(id, key);
-            }
+            (Ok(id), Ok(key)) => match super::normalize_key(&key) {
+                Ok(key) => {
+                    known.insert(id, key);
+                }
+                // Text that isn't a key: as unreadable as one that can't be decoded.
+                Err(_) => {
+                    unknown.insert(id);
+                }
+            },
             (Ok(id), Err(_)) => {
                 unknown.insert(id);
             }
@@ -493,6 +528,7 @@ impl Hub {
                 if !now.doubted {
                     self.incarnations.store(Arc::new(Incarnations {
                         doubted: true,
+                        generation: now.generation + 1,
                         ..Incarnations::clone(&now)
                     }));
                 }
@@ -596,9 +632,22 @@ impl Hub {
             self.registry_stale.store(false, Ordering::Release);
             // An unchanged registration keeps its number; a new one (a new edge, a new key, an
             // edge re-created) gets the next ([`Incarnations::followed`]).
+            // A key read that isn't a key leaves its edge's registration unknown, as one that
+            // couldn't be decoded would.
+            let (mut known, mut unparseable) = (HashMap::with_capacity(by_id.len()), HashSet::new());
+            for (id, fp) in &by_id {
+                match super::normalize_key(fp) {
+                    Ok(key) => {
+                        known.insert(id.clone(), key);
+                    }
+                    Err(_) => {
+                        unparseable.insert(id.clone());
+                    }
+                }
+            }
             let was = self.incarnations.load_full();
             self.incarnations
-                .store(Arc::new(was.followed(&by_id, Default::default(), false)));
+                .store(Arc::new(was.followed(&known, unparseable, false)));
         }
         if let Ok(mut s) = self.sessions.lock() {
             s.retain(|edge, slot| {
