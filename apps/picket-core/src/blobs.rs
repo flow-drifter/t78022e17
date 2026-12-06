@@ -932,6 +932,16 @@ pub fn register(tx: &Transaction<'_>, b3: &str, kind: &str, size: u64) -> Result
     Ok(())
 }
 
+/// Compares the stored size directly, including damaged negative values, during repair.
+pub(crate) fn registered_size_matches(c: &rusqlite::Connection, b3: &str, size: u64) -> Result<Option<bool>> {
+    Ok(c.query_row(
+        "SELECT size = ?2 FROM blobs WHERE blake3 = ?1",
+        rusqlite::params![b3, size],
+        |row| row.get(0),
+    )
+    .optional()?)
+}
+
 /// A blob's kind, size and creation time, if it is registered.
 pub fn info(c: &rusqlite::Connection, b3: &str) -> Result<Option<(String, u64, String)>> {
     Ok(c.query_row(

@@ -3684,6 +3684,42 @@ async fn manual_file_get_failure_and_full_replacement_recovery() {
         .unwrap();
     assert_eq!(meta, (replaced_text.len() as u64, reg_before));
 
+    // A negative size is damaged even for an empty file.
+    let empty = put_file(&c, "man-rec", "", Some(&v2)).await;
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty: Value = empty.json().await.unwrap();
+    let version = empty["version"].as_str().unwrap();
+    let refs = c
+        .state
+        .db
+        .write(|db| -> anyhow::Result<i64> {
+            Ok(db.query_row(
+                "UPDATE blobs SET size = -1 WHERE blake3 =
+                 (SELECT blob FROM manual_files WHERE feed_id = 'man-rec') RETURNING refcount",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let same = put_file(&c, "man-rec", "", Some(version)).await;
+    assert_eq!(same.status(), StatusCode::OK);
+    assert_eq!(same.json::<Value>().await.unwrap()["changed"], false);
+    let meta = c
+        .state
+        .db
+        .read(|db| -> anyhow::Result<(i64, i64)> {
+            Ok(db.query_row(
+                "SELECT size, refcount FROM blobs WHERE blake3 =
+                 (SELECT blob FROM manual_files WHERE feed_id = 'man-rec')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(meta, (0, refs));
+
     // 6. Empty append on a misp-warninglist feed (and on deleted feed) is refused by guard.
     create_feed(
         &c,

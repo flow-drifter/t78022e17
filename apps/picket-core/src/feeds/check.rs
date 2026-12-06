@@ -1490,7 +1490,7 @@ async fn repair_retained_blob_inner(
                     {
                         return Ok::<_, anyhow::Error>(true);
                     }
-                    Ok(crate::blobs::info(conn, &b3_r)?.is_some_and(|(_, bytes, _)| bytes == size))
+                    Ok(crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true))
                 })
                 .await?;
             if noop {
@@ -1510,9 +1510,9 @@ async fn repair_retained_blob_inner(
                     return Ok::<_, anyhow::Error>(StepOutcome::Skipped);
                 }
                 let damaged_bytes = plan.needs_write();
-                let row = crate::blobs::info(&tx, &b3_write)?;
-                let missing_row = row.is_none();
-                let wrong_size = row.as_ref().is_some_and(|(_, bytes, _)| *bytes != size);
+                let matches = crate::blobs::registered_size_matches(&tx, &b3_write, size)?;
+                let missing_row = matches.is_none();
+                let wrong_size = matches == Some(false);
                 if !damaged_bytes && !missing_row && !wrong_size {
                     return Ok(StepOutcome::Skipped);
                 }

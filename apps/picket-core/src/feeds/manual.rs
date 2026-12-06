@@ -750,7 +750,7 @@ pub(crate) async fn store_and_check(
                             Err(e) => return Ok::<_, anyhow::Error>(Err(e)),
                         };
                         let registered =
-                            crate::blobs::info(conn, &b3_r)?.is_some_and(|(_, bytes, _)| bytes == size);
+                            crate::blobs::registered_size_matches(conn, &b3_r, size)? == Some(true);
                         Ok(Ok((live, registered)))
                     })
                     .await??;
