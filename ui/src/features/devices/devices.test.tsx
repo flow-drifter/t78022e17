@@ -1640,6 +1640,82 @@ describe("clients and the default profile", () => {
     expect(f7c2.querySelector("[data-slot=impact]")).not.toHaveTextContent("broad-v6");
     v7c2.unmount();
 
+    // 7d) Guaranteed same profile (`p1`) on both MAC and range paths keeps `p1` known and explains only naming uncertainty (no self-contradiction).
+    const lanNamesOnly = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };
+    const seenLanDefault = {
+      key: "lan",
+      name: "lan",
+      client: "lan",
+      mac: null,
+      macs: [],
+      addresses: ["10.0.0.10"],
+      dhcp_name: null,
+      edge: EDGE,
+      queries: 1,
+      blocked: 0,
+      last_seen: "2026-11-25T01:18:20Z",
+      configured: { profile: "default", reason: "default", client: null },
+    };
+    core([
+      { method: "GET", path: "/clients", pure: true, body: { items: [lanNamesOnly], next_cursor: null } },
+      { method: "GET", path: "/devices", body: { items: [seenLanDefault], next_cursor: null, total: 1, complete: true } },
+    ]);
+    const v7d1 = renderApp("/new/client");
+    const f7d1 = await screen.findByRole("form", { name: "New client" }, T);
+    await user.type(within(f7d1).getByLabelText(/Name/), "owner");
+    await user.type(within(f7d1).getByLabelText("MAC addresses"), "02:00:00:00:00:01{Enter}");
+    await user.type(within(f7d1).getByLabelText("Source ranges"), "10.0.0.0/8{Enter}");
+    await user.click(within(f7d1).getByLabelText("Profile"));
+    await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+    const impact7d1 = f7d1.querySelector("[data-slot=impact]");
+    await waitFor(() => expect(impact7d1).toHaveTextContent("Their queries get the profile p1"), T);
+    expect(impact7d1).toHaveTextContent("lan gets profile p1 from this entry either way");
+    expect(impact7d1).not.toHaveTextContent("an unknown profile");
+    expect(impact7d1).not.toHaveTextContent("It names no device seen");
+    v7d1.unmount();
+
+    for (const same of [true, false]) {
+      core([
+        {
+          method: "GET",
+          path: "/clients",
+          pure: true,
+          body: { items: [{ name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: same ? "p1" : "default", tags: [] }], next_cursor: null },
+        },
+        {
+          method: "GET",
+          path: "/devices",
+          body: {
+            items: [
+              {
+                ...seenLanDefault,
+                configured: { profile: same ? "p1" : "default", reason: "client_range", client: "lan" },
+              },
+            ],
+            next_cursor: null,
+            total: 1,
+            complete: true,
+          },
+        },
+      ]);
+      const v7d2 = renderApp("/new/client");
+      const f7d2 = await screen.findByRole("form", { name: "New client" }, T);
+      await user.type(within(f7d2).getByLabelText(/Name/), "owner");
+      await user.type(within(f7d2).getByLabelText("MAC addresses"), "02:00:00:00:00:01{Enter}");
+      await user.click(within(f7d2).getByLabelText("Profile"));
+      await user.click(await screen.findByRole("option", { name: "Kids (p1)" }));
+      const impact7d2 = f7d2.querySelector("[data-slot=impact]");
+      await waitFor(() => expect(impact7d2).toHaveTextContent("Whether this entry reaches 1"), T);
+      expect(impact7d2).not.toHaveTextContent("It names no device seen");
+      if (same) {
+        expect(impact7d2).toHaveTextContent("lan gets profile p1 either way");
+        expect(impact7d2).not.toHaveTextContent("an unknown profile");
+      } else {
+        expect(impact7d2).toHaveTextContent("an unknown profile (the device's MAC address is not known yet; could get p1)");
+      }
+      v7d2.unmount();
+    }
+
     // 8) Addressless range-only /devices/lan with no client profile and a default admitting an unconfigured MAC
     //    does not falsely promise refusal.
     const rangeOnlyLan = { name: "lan", position: 0, macs: [], source_ips: ["10.0.0.0/24"], profile: null, tags: [] };

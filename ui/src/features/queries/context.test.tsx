@@ -195,13 +195,46 @@ describe("the profile the client list gives a source, in the edge's order (unit)
       profileId: null,
       dependsOnMac: { profile: "kids", entry: "former24", reason: "mac_or_shadowed_range", altProfile: "adults", altEntry: "newer25" },
     });
-    // When both paths agree on the same profile (`kids`), the profile is confirmed.
+    // When both paths agree on the same profile (`kids`) via different entries, confirm `kids` while preserving both attributions.
     const agreed25Clients = [
       client("former24", ["aa:bb:cc:dd:ee:01"], ["10.1.2.0/24"], "kids"),
       client("newer25", [], ["10.1.2.0/25"], "kids"),
     ];
     expect(chooseProfile({ device: "former24", address: "10.1.2.5" }, agreed25Clients, profiles, "fallback", NETS)).toMatchObject({
       profileId: "kids",
+      through: {
+        kind: "mac_or_shadowed_range_entry",
+        macThrough: { kind: "mac_entry", entry: "former24" },
+        rangeThrough: { kind: "range_entry", entry: "newer25", range: "10.1.2.0/25" },
+      },
+    });
+    // Distinct per-path denials: MAC path admits `kids` on `former24`, range path passes over `newer25` (no_profile) and denies `former24` (`not_admitted`).
+    const macOnlyKidsProfs = [profile("kids", ["aa:bb:cc:dd:ee:01"]), profile("fallback")];
+    const diffDenialClients = [
+      client("former24", ["aa:bb:cc:dd:ee:01"], ["10.1.2.0/24"], "kids"),
+      client("newer25", [], ["10.1.2.0/25"], null),
+    ];
+    expect(chooseProfile({ device: "former24", address: "10.1.2.5" }, diffDenialClients, macOnlyKidsProfs, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      passedOver: [],
+      pathPassedOver: {
+        mac: [],
+        range: [
+          { entry: "newer25", why: "no_profile" },
+          { entry: "former24", why: "not_admitted", profile: "kids" },
+        ],
+      },
+      dependsOnMac: { profile: "kids", entry: "former24", reason: "mac_or_shadowed_range", altProfile: "fallback", altEntry: "" },
+    });
+    // Partial MACs on fallthrough attribute MAC ownership to the actual MAC owner (`former24`), never the range-only entry (`newer25`).
+    const partialFallthroughClients = [
+      client("former24", ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"], ["10.1.2.0/24"], null),
+      client("newer25", [], ["10.1.2.0/25"], "kids"),
+    ];
+    expect(chooseProfile({ device: "former24", address: "10.1.2.5" }, partialFallthroughClients, macOnlyKidsProfs, "fallback", NETS)).toMatchObject({
+      profileId: null,
+      passedOver: [{ entry: "former24", why: "no_profile" }],
+      dependsOnMac: { profile: "kids", entry: "former24", reason: "partial_macs" },
     });
     // When the MAC client's range does NOT cover the address (e.g. disjoint range), it resolves definitely by MAC.
     const disjointMacClients = [
@@ -607,6 +640,58 @@ describe("the record's page", () => {
       `Depends on the device's MAC, which the record does not hold: ${record.device} lists both MACs and a source range covering this address, so a MAC match would give profile ${record.profile} while a range match would now give profile default (through newer-sub).`,
     );
     expect(why).not.toHaveTextContent("This differs from the profile applied then.");
+  });
+
+  it("keeps dual entry attribution, distinct per-path denials, and actual MAC owners on shadowed-range record routes", async () => {
+    const a = "02:00:00:00:00:01";
+    const b = "02:00:00:00:00:02";
+    const cidr = `${record.source_addr.split(".").slice(0, 3).join(".")}.0/24`;
+
+    for (const mode of ["same", "different", "partial"] as const) {
+      const restricted = mode !== "same";
+      mockApi([
+        {
+          method: "GET",
+          path: "/profiles",
+          body: page([stock, { ...stock, id: record.profile, name: "Profile", admitted_sources: [{ network: restricted ? "mac-only" : "everyone" }] }]),
+        },
+        {
+          method: "GET",
+          path: "/networks",
+          body: page([
+            { id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true },
+            { id: "mac-only", name: "MAC", entries: [a], system: false },
+          ]),
+        },
+        {
+          method: "GET",
+          path: "/clients",
+          body: page([
+            { name: record.device, position: 0, macs: mode === "partial" ? [a, b] : [a], source_ips: [cidr], tags: [], profile: mode === "partial" ? null : record.profile },
+            { name: "newer", position: 1, macs: [], source_ips: [`${record.source_addr}/32`], tags: [], profile: mode === "different" ? null : record.profile },
+          ]),
+        },
+      ]);
+      const view = renderApp(`/queries/${recordId(2)}`);
+      const why = await panel("Why this profile");
+      const now = (await within(why).findByText("By the client list now", { selector: "dt" }, T)).nextElementSibling as HTMLElement;
+      await within(why).findByText(/a client entry of that name exists now/, undefined, T);
+      const passedText = within(why).queryByRole("list", { name: "Client entries passed over" })?.textContent ?? "";
+      if (mode === "same") {
+        expect(now).toHaveTextContent(record.profile);
+        expect(now).toHaveTextContent(`through either client entry ${record.device} (by MAC) or client entry newer`);
+        expect(now.textContent).not.toContain(", through the client entry newer (");
+        expect(why).not.toHaveTextContent("This differs from the profile applied then.");
+      } else if (mode === "different") {
+        expect(now).toHaveTextContent(`a MAC match would give profile ${record.profile} while a range match would now give the default profile (default).`);
+        expect(passedText).not.toContain("which does not admit it");
+      } else {
+        expect(now).toHaveTextContent(`admits some of the MACs of the client entry ${record.device}, not all.`);
+        expect(now.textContent).not.toContain("some of the MACs of the client entry newer");
+        expect(passedText).not.toContain("which does not admit it");
+      }
+      view.unmount();
+    }
   });
 
   it("names an entry that names the source and gives it no profile, instead of saying no entry names it", async () => {

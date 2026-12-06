@@ -11,7 +11,7 @@ import type { BundleStatus, ClientDef, ConfigChange, LookupProviderDef, ProfileD
 import { useNewestChanges } from "@/features/profiles/data";
 import { effectiveScope } from "@/features/profiles/model";
 import { formatTime } from "@/lib/format";
-import { chooseProfile, type PassedOver } from "./chooser";
+import { chooseProfile, type PassedOver, type SingleThrough } from "./chooser";
 import type { LogDetail } from "./evidence";
 
 const link = "underline underline-offset-2";
@@ -69,6 +69,32 @@ function passedWords(x: PassedOver): React.ReactNode {
       sets the profile <SafeText mono>{x.profile ?? ""}</SafeText>, which {x.why === "profile_missing" ? "does not exist." : "does not admit it."}
     </>
   );
+}
+
+function DescribeSingleThrough({ through }: { through: SingleThrough }) {
+  if (through.kind === "mac_entry") {
+    return (
+      <>
+        client entry <SafeText mono>{through.entry}</SafeText> (by MAC)
+      </>
+    );
+  }
+  if (through.kind === "range_entry") {
+    return (
+      <>
+        client entry <SafeText mono>{through.entry}</SafeText> (its source range <SafeText mono>{through.range}</SafeText> holds the address)
+      </>
+    );
+  }
+  if (through.kind === "mac_or_range_entry") {
+    return (
+      <>
+        client entry <SafeText mono>{through.entry}</SafeText> (MAC or source range <SafeText mono>{through.range}</SafeText>)
+      </>
+    );
+  }
+  if (through.kind === "default") return <>the default profile</>;
+  return <>no profile</>;
 }
 
 /** Which profile the client list as it is now gives the record's source, beside the profile the edge applied then. */
@@ -181,6 +207,10 @@ export function WhyProfile({ r }: { r: LogDetail }) {
                 ) : now.through.kind === "mac_or_range_entry" ? (
                   <>
                     , through the client entry <SafeText mono>{now.through.entry}</SafeText> (it lists MACs and its source range <SafeText mono>{now.through.range}</SafeText> holds the address)
+                  </>
+                ) : now.through.kind === "mac_or_shadowed_range_entry" ? (
+                  <>
+                    , through either <DescribeSingleThrough through={now.through.macThrough} /> or <DescribeSingleThrough through={now.through.rangeThrough} /> (which entry applies depends on the device&apos;s MAC, which the record does not hold)
                   </>
                 ) : now.passedOver.length > 0 ? (
                   ", the default profile: no client entry that names this source gives it a profile"

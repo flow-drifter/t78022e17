@@ -1225,5 +1225,186 @@ describe("client draft impact preview (edge selection rules)", () => {
     for (let p = 1; p < 8; p++) {
       expect(w2bAdm.getRuleInfo(`mprof-${p}`)?.v4Intervals).toBe(firstMacRule?.v4Intervals);
     }
+
+    // 5) Order-independent multi-MAC probe ([A, B] vs [B, A]) where A stays vip and B moves fallback -> vip:
+    const [mA, mB, mC, mX] = ["02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03", "02:00:00:00:00:04"];
+    const multiCtx = {
+      profiles: [
+        { id: "vip", admitted_sources: [{ network: "allow-ac" }, { client: "owner" }] },
+        { id: "fallback" },
+      ] as ProfileDef[],
+      networks: [{ id: "allow-ac", name: "AllowAC", entries: [mA, mC], system: false }] as NetworkDef[],
+    };
+    const lanMulti = client("lan", { source_ips: ["10.0.0.0/24"], profile: "vip", position: 0 });
+    const savedOwner = client("owner", { macs: [mX], profile: null, position: 1 });
+    const seenMulti = device("lan", { mac: null, addresses: ["10.0.0.10"], client: "lan" });
+    const multiCounts: number[] = [];
+    for (const order of [
+      [mA, mB],
+      [mB, mA],
+    ]) {
+      const editOwner = { ...savedOwner, macs: [mX, ...order] };
+      const afterC = compileClients([lanMulti, editOwner]);
+      const afterA = new CompiledAdmissions(afterC, multiCtx);
+      const ip10 = parseIp("10.0.0.10");
+      for (const m of [mA, mB, mC, null]) {
+        expect(evaluateAt(afterC, afterA, m, ip10, "fallback").profileId).toBe(m ? "vip" : "fallback");
+      }
+      const ev = evaluateEntryChangeWithSubject(savedOwner, editOwner, [lanMulti, savedOwner], [seenMulti], "fallback", multiCtx, seenMulti);
+      const dr = evaluateClientDraft(editOwner, savedOwner, [lanMulti, savedOwner], [seenMulti], "fallback", multiCtx);
+      multiCounts.push(ev.changes.length);
+      expect(dr.unknown).toHaveLength(1);
+      expect(ev.subject?.[0]?.after.unknownProfile).toBe("vip");
+    }
+    expect(multiCounts).toEqual([1, 1]);
+
+    // 6) Guaranteed same profile across both MAC and range paths keeps known profile `p1` and marks naming uncertainty only:
+    const namesOnly24 = client("lan", { source_ips: ["10.0.0.0/24"], profile: null, position: 0 });
+    const draftBothPaths = client("owner", { macs: [mA], source_ips: ["10.0.0.0/8"], profile: "p1" });
+    const bothRes = evaluateClientDraft(draftBothPaths, undefined, [namesOnly24], [seenMulti], "default", ctx);
+    expect(bothRes.unknown).toHaveLength(1);
+    expect(bothRes.unknown[0]?.addresses[0]).toMatchObject({
+      outcome: { source: "client", profileId: "p1" },
+      namingUncertainByMac: true,
+      alwaysProfiledByDraft: true,
+    });
+    const draftSameProfile = client("owner", { macs: [mA], source_ips: [], profile: "p1" });
+    const sameRes = evaluateClientDraft(draftSameProfile, undefined, [lanP1], [seenMulti], "default", ctx);
+    expect(sameRes.unknown).toHaveLength(1);
+    expect(sameRes.unknown[0]?.addresses[0]).toMatchObject({
+      outcome: { source: "client", profileId: "p1" },
+      namingUncertainByMac: true,
+      alwaysProfiledByDraft: false,
+    });
+
+    // 7) 128 profiles sharing 4096 disjoint addresses + 1 distinct address each share the common piece without materializing 524,416 intervals,
+    //    and 128 profiles sharing 4096 MACs across two client banks while varying IP networks share one MAC set:
+    const commonIps = Array.from({ length: 4096 }, (_, i) => `10.${i >> 8}.${i & 255}.1`);
+    const commonClient = client("common", { source_ips: commonIps, profile: null, position: 0 });
+    const extraNets: NetworkDef[] = Array.from({ length: 128 }, (_, i) => ({
+      id: `extra-${i}`,
+      name: `Extra ${i}`,
+      entries: [`192.0.2.${i}`],
+      system: false,
+    }));
+    const extraProfs: ProfileDef[] = extraNets.map((n, i) => ({
+      id: `ep-${i}`,
+      admitted_sources: [{ client: "common" }, { network: n.id }],
+    }));
+    const extraAdm = new CompiledAdmissions(compileClients([commonClient]), { profiles: extraProfs, networks: extraNets });
+    const commonPieceRefs = new Set<unknown>();
+    const firstIntervalRefs = new Set<unknown>();
+    for (const p of extraProfs) {
+      const rule = extraAdm.getRuleInfo(p.id ?? "");
+      expect(rule).not.toBeNull();
+      expect(rule?.v4Pieces).toHaveLength(2);
+      commonPieceRefs.add(rule?.v4Pieces[0]);
+      const materialized = rule?.v4Intervals ?? [];
+      expect(materialized).toHaveLength(4097);
+      firstIntervalRefs.add(materialized[0]);
+    }
+    expect(commonPieceRefs.size).toBe(1);
+    expect(firstIntervalRefs.size).toBe(1);
+
+    // Cross-piece range coalescing still holds (`0.0.0.0/1` + `128.0.0.0/1` across separate large pieces covers all IPv4).
+    const halfNets: NetworkDef[] = [
+      { id: "h0", name: "H0", entries: ["10.0.0.0/25"], system: false },
+      { id: "h1", name: "H1", entries: ["10.0.0.128/25"], system: false },
+      { id: "v4lo", name: "V4Lo", entries: ["0.0.0.0/1", ...Array.from({ length: 64 }, (_, i) => `192.0.2.${i}`)], system: false },
+      { id: "v4hi", name: "V4Hi", entries: ["128.0.0.0/1", ...Array.from({ length: 64 }, (_, i) => `198.51.100.${i}`)], system: false },
+    ];
+    const halfProfs: ProfileDef[] = [
+      { id: "split24", admitted_sources: [{ network: "h0" }, { network: "h1" }] },
+      { id: "allv4", admitted_sources: [{ network: "v4lo" }, { network: "v4hi" }] },
+    ];
+    const halfAdm = new CompiledAdmissions(compileClients([]), { profiles: halfProfs, networks: halfNets });
+    const r24 = parseRange("10.0.0.0/24");
+    expect(r24).not.toBeNull();
+    if (r24) expect(halfAdm.admitsEntireRange("split24", r24)).toBe(true);
+    expect(halfAdm.getRuleInfo("allv4")?.admitsAllV4).toBe(true);
+
+    const macBanks = [0, 1].map((k) =>
+      client(`bank${k}`, { macs: Array.from({ length: 2048 }, (_, i) => makeMac(k * 2048 + i)), profile: null, position: k }),
+    );
+    const macShareProfs: ProfileDef[] = Array.from({ length: 128 }, (_, i) => ({
+      id: `mp-${i}`,
+      admitted_sources: [{ client: "bank0" }, { client: "bank1" }, { network: `extra-${i}` }],
+    }));
+    const macShareAdm = new CompiledAdmissions(compileClients(macBanks), { profiles: macShareProfs, networks: extraNets });
+    const sharedMacSets = new Set(macShareProfs.map((p) => macShareAdm.getRuleInfo(p.id ?? "")?.macs));
+    expect(sharedMacSets.size).toBe(1);
+    expect([...sharedMacSets][0]?.size).toBe(4096);
+
+    // 8) Universal-MAC subtree counterexample (covered across every MAC by alternating non-universal children/grandchildren)
+    //    must NOT falsely report the covered `/9` universal-MAC node as reachable, verified against concrete enumeration:
+    const altMacs = [mA, mB];
+    const altNets: NetworkDef[] = [
+      { id: "n-all", name: "All", entries: altMacs, system: false },
+      { id: "n-a", name: "A", entries: [mA], system: false },
+      { id: "n-b", name: "B", entries: [mB], system: false },
+    ];
+    const altProfs: ProfileDef[] = [
+      { id: "p-all", admitted_sources: [{ network: "n-all" }] },
+      { id: "p-a", admitted_sources: [{ network: "n-a" }] },
+      { id: "p-b", admitted_sources: [{ network: "n-b" }] },
+      { id: "p-site", admitted_sources: [{ network: "everyone" }] },
+    ];
+    const altClients: ClientDef[] = [
+      client("site", { source_ips: ["10.0.0.0/8"], profile: "p-site", position: 0 }),
+      client("half-a", { source_ips: ["10.0.0.0/9"], profile: "p-all", position: 1 }),
+      client("half-b", { source_ips: ["10.128.0.0/9"], profile: "p-all", position: 2 }),
+      client("q0", { source_ips: ["10.0.0.0/10"], profile: "p-a", position: 3 }),
+      client("q1", { source_ips: ["10.64.0.0/10"], profile: "p-a", position: 4 }),
+      client("e0", { source_ips: ["10.0.0.0/11"], profile: "p-b", position: 5 }),
+      client("e1", { source_ips: ["10.32.0.0/11"], profile: "p-b", position: 6 }),
+      client("e2", { source_ips: ["10.64.0.0/11"], profile: "p-b", position: 7 }),
+      client("e3", { source_ips: ["10.96.0.0/11"], profile: "p-b", position: 8 }),
+    ];
+    const altDraft = client("alt-fleet", { macs: altMacs, profile: null });
+    const altRes = evaluateClientDraft(altDraft, undefined, altClients, [], null, {
+      profiles: altProfs,
+      networks: [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }, ...altNets],
+    });
+    expect(altRes.possibleRangeFallthrough.clients).not.toContain("site");
+    expect(altRes.possibleRangeFallthrough.clients).not.toContain("half-a");
+    expect(altRes.possibleRangeFallthrough.clients).toEqual(["half-b", "q0", "q1", "e0", "e1", "e2", "e3"]);
+
+    // 9) Supported 4096 draft MACs x 4092 disjoint /32 hosts + two /9 (all-fleet) covering unreachable /8 (site):
+    const fleetMacs = Array.from({ length: 4096 }, (_, i) => makeMac(i));
+    const fleetDraft = client("fleet", { macs: fleetMacs, profile: null });
+    const fleetSaved = client("fleet", { macs: [fleetMacs[0] ?? mA], profile: null, position: 4095 });
+    const fleetNets: NetworkDef[] = [{ id: "everyone", name: "Everyone", entries: ["0.0.0.0/0", "::/0"], system: true }];
+    const fleetProfs: ProfileDef[] = [
+      { id: "default", admitted_sources: [{ network: "everyone" }] },
+      { id: "all-fleet", admitted_sources: [{ client: "fleet" }] },
+    ];
+    for (let j = 0; j < 12; j++) {
+      const entries = fleetMacs.filter((_, i) => (i & (1 << j)) !== 0);
+      const refs: { network: string }[] = [];
+      for (let pos = 0; pos < entries.length; pos += 256) {
+        const id = `grp-${j}-${pos}`;
+        fleetNets.push({ id, name: id, entries: entries.slice(pos, pos + 256), system: false });
+        refs.push({ network: id });
+      }
+      fleetProfs.push({ id: `grp-${j}`, admitted_sources: refs });
+    }
+    const fleetClients: ClientDef[] = [
+      client("site", { source_ips: ["10.0.0.0/8"], profile: "default", position: 0 }),
+      client("half-1", { source_ips: ["10.0.0.0/9"], profile: "all-fleet", position: 1 }),
+      client("half-2", { source_ips: ["10.128.0.0/9"], profile: "all-fleet", position: 2 }),
+      ...Array.from({ length: 4092 }, (_, i) =>
+        client(`host-${i}`, { source_ips: [`10.${i >> 8}.${i & 255}.1/32`], profile: `grp-${i % 12}`, position: i + 3 }),
+      ),
+      fleetSaved,
+    ];
+    const tFleet = performance.now();
+    const fleetRes = evaluateClientDraft(fleetDraft, fleetSaved, fleetClients, [], null, {
+      profiles: fleetProfs,
+      networks: fleetNets,
+    });
+    const fleetMs = performance.now() - tFleet;
+    expect(fleetRes.possibleRangeFallthrough.clients).toHaveLength(4094);
+    expect(fleetRes.possibleRangeFallthrough.clients).not.toContain("site");
+    expect(fleetMs).toBeLessThan(1000);
   });
 });

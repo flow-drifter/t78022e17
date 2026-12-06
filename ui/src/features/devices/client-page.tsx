@@ -411,6 +411,8 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
     return split ? x.addresses.map((a) => labelFor(x.device, a.address, true)) : [deviceLabel(x.device)];
   });
 
+  const hasPossibleMacNaming = impact.unknown.some((x) => x.addresses.some((a) => a.namingUncertainByMac === true));
+
   const namingLine =
     draft.macs.length === 0 && draft.source_ips.length === 0
       ? "It lists no MAC address and no source range, so it names no device."
@@ -420,13 +422,21 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
           ? "Every MAC address and source range on this entry is already owned earlier in the list, so it cannot name devices directly unless the list order or earlier entries change."
           : impact.named.length > 0
             ? `It names ${atLeast}${impact.named.length} seen ${impact.named.length === 1 ? "device" : "devices"}: ${formatList(namedDisplayLabels, 6)}.`
-            : partial
-              ? impact.profileOnly.length > 0
-                ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
-                : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
-              : impact.profileOnly.length > 0
-                ? "It names no device seen in the retained query log."
-                : "It names no device seen in the retained query log. It still applies to a device that matches later.";
+            : hasPossibleMacNaming
+              ? partial
+                ? impact.profileOnly.length > 0
+                  ? `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log).`
+                  : `Whether it names any of the first ${loadedCount} seen devices loaded depends on unknown MAC addresses (more exist in the retained query log). It still applies to any other matching device.`
+                : impact.profileOnly.length > 0
+                  ? "Whether it names any seen device depends on unknown MAC addresses."
+                  : "Whether it names any seen device depends on unknown MAC addresses. It still applies to any other matching device."
+              : partial
+                ? impact.profileOnly.length > 0
+                  ? `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log).`
+                  : `It names none of the first ${loadedCount} seen devices loaded (more exist in the retained query log). It still applies to any other matching device.`
+                : impact.profileOnly.length > 0
+                  ? "It names no device seen in the retained query log."
+                  : "It names no device seen in the retained query log. It still applies to a device that matches later.";
 
   let knownProfileOnlyDevices = 0;
   const knownProfileOnlyLabels: string[] = [];
@@ -543,16 +553,62 @@ function Impact({ draft, saved }: { draft: ClientValues; saved: ClientDef | unde
 
   const unknownLine = (() => {
     if (impact.unknown.length === 0) return false;
-    const items = impact.unknown.flatMap((x) => {
-      const distinct = new Set(x.addresses.map((a) => outcomeKey(a.outcome))).size;
+    const describeUnknownEntry = (
+      outcome: SelectionOutcome,
+      namingUncertainByMac?: boolean,
+      alwaysProfiledByDraft?: boolean,
+    ): { key: string; text: string } => {
+      if (namingUncertainByMac && outcome.source !== "unknown") {
+        if (alwaysProfiledByDraft && outcome.profileId) {
+          return {
+            key: `mac-naming-draft:${outcome.profileId}`,
+            text: `profile ${outcome.profileId} from this entry either way (whether this entry names it depends on the device's MAC address, which is not known yet)`,
+          };
+        }
+        if (outcome.profileId) {
+          return {
+            key: `mac-naming-same:${outcome.profileId}`,
+            text: `profile ${outcome.profileId} either way (whether this entry names it depends on the device's MAC address, which is not known yet)`,
+          };
+        }
+        return {
+          key: "mac-naming-none",
+          text: "no profile (queries refused) either way (whether this entry names it depends on the device's MAC address, which is not known yet)",
+        };
+      }
+      return { key: outcomeKey(outcome), text: describeOutcome(outcome) };
+    };
+
+    const allGuaranteedByDraft = impact.unknown.every((x) =>
+      x.addresses.every((a) => a.namingUncertainByMac === true && a.alwaysProfiledByDraft === true && a.outcome.source !== "unknown"),
+    );
+    const groups = new Map<string, { text: string; labels: string[] }>();
+    for (const x of impact.unknown) {
+      const slotEntries = x.addresses.map((a) => ({
+        address: a.address,
+        ...describeUnknownEntry(a.outcome, a.namingUncertainByMac, a.alwaysProfiledByDraft),
+      }));
+      const distinct = new Set(slotEntries.map((e) => e.key)).size;
       const split = isSplitDevice(x.device, x.addresses.length, distinct > 1);
-      return split
-        ? x.addresses.map((a) => ({ label: labelFor(x.device, a.address, true), outcome: a.outcome }))
-        : x.addresses[0]
-          ? [{ label: deviceLabel(x.device), outcome: x.addresses[0].outcome }]
-          : [];
-    });
-    return `Whether this entry reaches ${atLeast}${impact.unknown.length} matching ${impact.unknown.length === 1 ? "device" : "devices"} is not known yet: ${summarizeLabeledOutcomes(items)}.`;
+      if (!split && slotEntries[0]) {
+        const first = slotEntries[0];
+        const g = groups.get(first.key);
+        if (g) g.labels.push(deviceLabel(x.device));
+        else groups.set(first.key, { text: first.text, labels: [deviceLabel(x.device)] });
+      } else {
+        for (const e of slotEntries) {
+          const lbl = labelFor(x.device, e.address, true);
+          const g = groups.get(e.key);
+          if (g) g.labels.push(lbl);
+          else groups.set(e.key, { text: e.text, labels: [lbl] });
+        }
+      }
+    }
+    const summary = [...groups.values()]
+      .map(({ text, labels }) => `${formatList(labels, 4)} ${labels.length === 1 ? "gets" : "get"} ${text}`)
+      .join("; ");
+    const verb = allGuaranteedByDraft ? "names" : "reaches";
+    return `Whether this entry ${verb} ${atLeast}${impact.unknown.length} matching ${impact.unknown.length === 1 ? "device" : "devices"} is not known yet: ${summary}.`;
   })();
 
   const profileLine = (() => {
