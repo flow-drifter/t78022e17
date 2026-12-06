@@ -7,6 +7,7 @@
 //!   record whose check already has a result takes it at once; one whose check is queued joins
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
+//!   An Indeterminate fallback or SERVFAIL result isn't reused: the next record checks again.
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
 
 use std::collections::BTreeMap;
@@ -14,6 +15,7 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use super::candidate::negative_candidate;
 use super::validator::Outcome;
 use crate::config::shared::{Identity, Refs};
 
@@ -175,6 +177,16 @@ fn push_named(v: &mut Vec<String>, s: &str) {
 }
 
 impl Context {
+    /// Takes a joining record's rcode when it makes the item a negative cross-check candidate and
+    /// the item isn't one yet (issue #138): a fallback item first admitted for a NOERROR answer
+    /// still owes the check to a SERVFAIL or NXDOMAIN record that joins it.
+    pub fn negative(&mut self, rcode: &str, qtype: &str, nodata: bool) {
+        if !negative_candidate(&self.rcode, qtype, self.nodata) && negative_candidate(rcode, qtype, nodata) {
+            self.rcode = rcode.to_string();
+            self.nodata = nodata;
+        }
+    }
+
     /// Adds one record (idempotent for a record already listed among the examples).
     pub fn join(&mut self, r: &RecRef, ts_ms: i64) {
         if self
@@ -353,8 +365,11 @@ pub fn admit_in(
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
+                // An inconclusive result isn't reused (issue #138): the check runs again, as a
+                // retry would (a SERVFAIL item is never retried).
                 if let Some((id, o)) = known
                     && let Some(o) = Outcome::parse(&o)
+                    && o != Outcome::Indeterminate
                 {
                     return Ok(Admitted::Known(o, true, id));
                 }
@@ -365,6 +380,7 @@ pub fn admit_in(
     if let Some((id, ctx)) = queued {
         let mut c = Context::parse(ctx.as_deref());
         c.join(&a.rec, a.ts_ms);
+        c.negative(a.rcode, a.qtype, a.nodata);
         tx.execute(
             "UPDATE dnssec_queue SET context_json = ?2 WHERE id = ?1",
             params![id, c.json()],

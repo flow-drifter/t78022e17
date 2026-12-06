@@ -30,6 +30,10 @@
 //!   logged by hickory (`debug!`), so the validation captures those events ([`ProofCapture`])
 //!   and names the first in the verdict; the RFC 8914 code is derived from it and the answer's
 //!   signatures ([`ede_for`]).
+//! - **Aliased denials** (a CNAME chain ending in NXDOMAIN or NODATA): hickory judges a
+//!   response by its question's name, so it would take the CNAME as the answer and skip or
+//!   misplace the target's denial. The validation judges the alias as hickory verified it, then
+//!   the target's denial as a response of its own, and keeps the worse ([`aliased_denial`]).
 //! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its work limits
 //!   (KeyTrap, NSEC3 iterations) stay at their defaults.
 
@@ -739,9 +743,16 @@ pub struct Adapter {
     logged: Option<Arc<(Query, Vec<u8>)>>,
     /// The fallback question (not cached: each admission does its own query).
     fallback: Option<Query>,
+    /// An aliased denial's target question and the denial it was answered with ([`aliased_denial`]):
+    /// answered like the response it comes from, as of the same time.
+    derived: Derived,
     trace: Arc<Mutex<Trace>>,
     waits: Arc<RateWaits>,
 }
+
+/// An aliased denial's target question and its denial ([`Adapter`]), set between hickory's two
+/// lookups.
+type Derived = Arc<Mutex<Option<(Query, Vec<u8>)>>>;
 
 fn same_question(a: &Query, b: &Query) -> bool {
     a.query_type() == b.query_type()
@@ -883,6 +894,14 @@ impl Adapter {
         {
             return self.respond(&q, l.1.clone(), true, true);
         }
+        let derived = self.derived.lock().ok().and_then(|d| {
+            d.as_ref()
+                .filter(|(dq, _)| same_question(dq, &q))
+                .map(|(_, w)| w.clone())
+        });
+        if let Some(wire) = derived {
+            return self.respond(&q, wire, true, self.logged.is_some());
+        }
         let is_fallback = self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
         if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
@@ -1010,6 +1029,128 @@ fn outcome_of(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Optio
             (Some(Outcome::of(*proof)), Some(format!("NSEC proof: {proof}")))
         }
         Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+/// An aliased denial (issue #138): a response whose answer section is a CNAME chain from the
+/// question's name that ends without the question's type, NXDOMAIN or NODATA for its target.
+/// hickory judges a response by its question's name only: it takes a CNAME at the name as the
+/// answer and skips the denial when no NSEC/NSEC3 is present, and checks NSEC records that
+/// prove the target's denial against the question's name. Returns the target's question and the
+/// denial as its own response (the authority section, rcode and flags of `m`, no answers), for
+/// hickory to judge the target's denial ([`validate`]).
+fn aliased_denial(query: &Query, m: &Message) -> Option<(Query, Vec<u8>)> {
+    let qtype = query.query_type();
+    if matches!(qtype, RecordType::CNAME | RecordType::ANY)
+        || !matches!(
+            m.metadata.response_code,
+            ResponseCode::NoError | ResponseCode::NXDomain
+        )
+    {
+        return None;
+    }
+    let mut name = query.name().to_lowercase();
+    let mut hops = 0usize;
+    loop {
+        if m.answers
+            .iter()
+            .any(|r| r.record_type() == qtype && r.name.to_lowercase() == name)
+        {
+            return None;
+        }
+        let next = m.answers.iter().find_map(|r| match &r.data {
+            RData::CNAME(t) if r.name.to_lowercase() == name => Some(t.0.to_lowercase()),
+            _ => None,
+        });
+        match next {
+            Some(n) if hops < 16 => {
+                name = n;
+                hops += 1;
+            }
+            _ => break,
+        }
+    }
+    if hops == 0 {
+        return None;
+    }
+    let mut target = Query::query(name, qtype);
+    target.set_query_class(query.query_class());
+    let mut d = m.clone();
+    d.queries = vec![target.clone()];
+    d.answers.clear();
+    d.additionals.clear();
+    Some((target, d.to_vec().ok()?))
+}
+
+/// The outcome of an aliased denial's alias part: the answer section's RRsets (the CNAME chain)
+/// as hickory verified them. hickory's NSEC verdict on the question's name counts only when an
+/// answer was expanded from a wildcard (RFC 4035 §5.3.4: the proof that no closer name exists);
+/// otherwise the NSEC records are the target's and its denial is judged on its own.
+fn alias_outcome(result: &Result<DnsResponse, NetError>) -> (Option<Outcome>, Option<String>) {
+    let (m, nsec) = match result {
+        Ok(m) => (m, None),
+        Err(NetError::Dns(DnsError::Nsec { response, proof, .. })) => (&**response, Some(*proof)),
+        Err(e) => return (None, Some(e.to_string())),
+    };
+    let records: Vec<&Record> = m
+        .answers
+        .iter()
+        .filter(|r| r.record_type() != RecordType::RRSIG)
+        .collect();
+    if records.is_empty() {
+        return (
+            Some(Outcome::Indeterminate),
+            Some("the alias's records were not returned".into()),
+        );
+    }
+    let mut o = Outcome::Secure;
+    for r in records {
+        o = o.worse(Outcome::of(r.proof));
+    }
+    let wildcard = m.answers.iter().any(|r| {
+        matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if usize::from(g.input().num_labels) < usize::from(r.name.num_labels()))
+    });
+    match nsec {
+        Some(p) if wildcard => (Some(o.worse(Outcome::of(p))), Some(format!("NSEC proof: {p}"))),
+        _ => (Some(o), None),
+    }
+}
+
+/// What hickory returned for a validation: the response, or an aliased denial's two parts.
+enum Looked {
+    Plain(Result<DnsResponse, NetError>),
+    Aliased {
+        alias: Result<DnsResponse, NetError>,
+        denial: Result<DnsResponse, NetError>,
+    },
+}
+
+impl Looked {
+    /// The outcome, its error text, and the result the verdict's details are read from: an
+    /// aliased denial's worse part (the denial when both are as bad).
+    fn verdict(self) -> (Option<Outcome>, Option<String>, Result<DnsResponse, NetError>) {
+        match self {
+            Self::Plain(r) => {
+                let (o, e) = outcome_of(&r);
+                (o, e, r)
+            }
+            Self::Aliased { alias, denial } => {
+                let (ao, ae) = alias_outcome(&alias);
+                let (dout, de) = outcome_of(&denial);
+                match (ao, dout) {
+                    (Some(a), Some(d)) => {
+                        let o = a.worse(d);
+                        if o == d {
+                            (Some(o), de, denial)
+                        } else {
+                            (Some(o), ae, alias)
+                        }
+                    }
+                    (None, _) => (None, ae, alias),
+                    (_, None) => (None, de, denial),
+                }
+            }
+        }
     }
 }
 
@@ -1193,8 +1334,12 @@ pub enum Subject<'a> {
 }
 
 /// Parses a log-text name (`\DDD` escapes, api.md §5) into a fully qualified, lowercase name.
+/// The root is `""` in log text (`picket_wire::name`) and `.` when written out; both parse.
 pub fn parse_name(text: &str) -> Option<Name> {
-    if text.is_empty() || text.len() > 1100 {
+    if text.is_empty() || text == "." {
+        return Some(Name::root());
+    }
+    if text.len() > 1100 {
         return None;
     }
     let text = text.strip_suffix('.').unwrap_or(text);
@@ -1246,10 +1391,12 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     };
     let trace = Arc::new(Mutex::new(Trace::default()));
     let waits = Arc::new(RateWaits::default());
+    let derived: Derived = Arc::default();
     let adapter = Adapter {
         shared: shared.clone(),
         logged,
         fallback,
+        derived: derived.clone(),
         trace: trace.clone(),
         waits: waits.clone(),
     };
@@ -1257,7 +1404,23 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         DnssecDnsHandle::with_trust_anchor(adapter, shared.anchors.clone()).validation_cache_size(64);
     let captured: Arc<Mutex<Vec<String>>> = Arc::default();
     let opts = DnsRequestOptions::default();
-    let fut = handle.lookup(query.clone(), opts).first_answer();
+    // An aliased denial is judged in two parts: the alias as hickory verified the response, then
+    // the target's denial as its own response ([`aliased_denial`]).
+    let fut = {
+        let (handle, query, trace) = (&handle, query.clone(), trace.clone());
+        async move {
+            let first = handle.lookup(query.clone(), opts).first_answer().await;
+            let original = trace.lock().ok().and_then(|t| t.original.clone());
+            let Some((target, wire)) = original.as_ref().and_then(|m| aliased_denial(&query, m)) else {
+                return Looked::Plain(first);
+            };
+            if let Ok(mut d) = derived.lock() {
+                *d = Some((target.clone(), wire));
+            }
+            let denial = handle.lookup(target, opts).first_answer().await;
+            Looked::Aliased { alias: first, denial }
+        }
+    };
     let fut = tracing::instrument::WithSubscriber::with_subscriber(fut, capture_dispatch());
     let times = Arc::new(AsOf {
         logged: as_of,
@@ -1276,14 +1439,14 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 let waited = waits.total();
                 let extra = waited.saturating_sub(credited);
                 if extra.is_zero() {
-                    break Err(NetError::from("the validation timed out"));
+                    break Looked::Plain(Err(NetError::from("the validation timed out")));
                 }
                 credited = waited;
                 deadline += extra;
             }
         }
     };
-    let (outcome, err_text) = outcome_of(&result);
+    let (outcome, err_text, result) = result.verdict();
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(|p| p.into_inner()));
     let kinds = captured.lock().map(|g| g.clone()).unwrap_or_default();
     let mut v = Verdict {
@@ -1544,7 +1707,12 @@ mod tests {
         assert_eq!(parse_name("www.example.com.").unwrap().num_labels(), 3);
         assert!(parse_name("a..b").is_none());
         assert!(parse_name("a\\9").is_none());
-        assert!(parse_name("").is_none());
+        assert!(parse_name(".").unwrap().is_root(), "the root, written out");
+        assert!(
+            parse_name("").unwrap().is_root(),
+            "the root, as log text spells it"
+        );
+        assert!(parse_name("..").is_none());
         assert_eq!(parse_qtype("AAAA"), Some(RecordType::AAAA));
         assert_eq!(parse_qtype("TYPE65"), Some(RecordType::HTTPS));
         assert_eq!(parse_qtype("nope"), None);

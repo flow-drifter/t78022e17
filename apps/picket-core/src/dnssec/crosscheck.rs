@@ -1131,6 +1131,45 @@ async fn flush_counts(state: &SharedState) {
 mod tests {
     use super::*;
 
+    /// Answers every query with the root's NS RRset.
+    struct RootNs;
+
+    #[async_trait::async_trait]
+    impl DnsServerClient for RootNs {
+        async fn query(&self, _s: &DnsServer, query: &[u8], _t: Duration) -> Result<Vec<u8>, DnsClientError> {
+            use hickory_net::proto::op::{MessageType, OpCode};
+            use hickory_net::proto::rr::rdata::NS;
+            use hickory_net::proto::rr::{Name, Record};
+            let q = Message::from_vec(query).map_err(|e| DnsClientError::Transport(e.to_string()))?;
+            let mut m = Message::new(q.metadata.id, MessageType::Response, OpCode::Query);
+            m.metadata.recursion_desired = true;
+            m.metadata.recursion_available = true;
+            m.queries = q.queries.clone();
+            m.answers.push(Record::from_rdata(
+                Name::root(),
+                3600,
+                RData::NS(NS(Name::from_ascii("a.root-servers.net.").unwrap())),
+            ));
+            m.to_vec().map_err(|e| DnsClientError::Transport(e.to_string()))
+        }
+    }
+
+    /// Issue #138 item 96: the root, as log text spells it (`""`) or written out (`.`), is
+    /// asked and judged like any name: a resolver that returns the root's NS RRset has data, so
+    /// a negative check of it disagrees.
+    #[tokio::test]
+    async fn root_queries_are_asked_and_judged() {
+        let server = super::super::group::tests::member("a").server;
+        for qname in ["", "."] {
+            let asked = ask(&RootNs, &server, qname, "NS").await;
+            let Asked::Answer(a) = &asked else {
+                panic!("{qname:?}: {asked:?}");
+            };
+            assert!(a.data, "{qname:?}: the root's NS RRset is data");
+            assert_eq!(judge(Check::Negative, &asked, &[]), "disagree", "{qname:?}");
+        }
+    }
+
     /// #11, #72: what a check's answer teaches the shared client. A timeout, a transport error
     /// or REFUSED passes the member over (the next query goes to the next member); an answer
     /// clears it; SERVFAIL changes nothing. The order itself is the shared client's

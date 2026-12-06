@@ -20,7 +20,7 @@ use hickory_proto::dnssec::crypto::Ed25519SigningKey;
 use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, RRSIG, SigInput};
 use hickory_proto::dnssec::{Algorithm, DigestType, PublicKey, PublicKeyBuf, SigningKey, TBS, TrustAnchors};
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::rdata::{A, NS, SOA};
+use hickory_proto::rr::rdata::{A, CNAME, NS, SOA};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use jiff::Timestamp;
 use picket_core::dnssec::validator::{ChainResolver, ResolveError};
@@ -106,7 +106,10 @@ impl World {
     /// - `expired.test.` signed with signatures that expired 10 days ago;
     /// - `nokey.test.` whose DS names a key its DNSKEY RRset doesn't hold;
     /// - `past.test.` whose data signatures expired an hour ago (its keys are signed now);
-    /// - `nozone.test.` signed by a key without the Zone Key bit.
+    /// - `nozone.test.` signed by a key without the Zone Key bit;
+    /// - aliases in `test.`: `alias-nx.test.` CNAME `gone.test.` (no such name),
+    ///   `alias-www.test.` CNAME `www.test.`, and `alias-unsigned.test.` CNAME
+    ///   `gone.unsigned.test.` (no such name in the unsigned zone).
     pub fn standard() -> Arc<World> {
         let t = now();
         let good = (t - 86_400, t + 30 * 86_400);
@@ -131,6 +134,12 @@ impl World {
             records: vec![
                 rec(&name("www.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 1)))),
                 rec(&name("mail.test."), RData::A(A(Ipv4Addr::new(192, 0, 2, 3)))),
+                rec(&name("alias-nx.test."), RData::CNAME(CNAME(name("gone.test.")))),
+                rec(&name("alias-www.test."), RData::CNAME(CNAME(name("www.test.")))),
+                rec(
+                    &name("alias-unsigned.test."),
+                    RData::CNAME(CNAME(name("gone.unsigned.test."))),
+                ),
             ],
         };
         zones.push(test);
@@ -375,8 +384,14 @@ impl World {
             .map(|(o, (next, t))| (o.clone(), next.clone(), t.clone()))
     }
 
-    /// The answer a validating resolver asked with DO=1, CD=1 gives (module docs).
+    /// The answer a validating resolver asked with DO=1, CD=1 gives (module docs). A name that
+    /// holds a CNAME is answered with the signed CNAME RRset followed by its target's answer:
+    /// the target's records, or its denial (SOA and NSEC proof) with the target's rcode.
     pub fn answer_message(&self, qname: &Name, qtype: RecordType) -> Message {
+        self.answer_message_at(qname, qtype, 8)
+    }
+
+    fn answer_message_at(&self, qname: &Name, qtype: RecordType, hops: u8) -> Message {
         let mut m = Message::new(0, MessageType::Response, OpCode::Query);
         m.metadata.recursion_desired = true;
         m.metadata.recursion_available = true;
@@ -391,6 +406,22 @@ impl World {
         let ans = Self::rrset(z, &all, qname, qtype);
         if !ans.is_empty() {
             m.answers = ans;
+            return m;
+        }
+        let alias = if qtype == RecordType::CNAME || hops == 0 {
+            vec![]
+        } else {
+            Self::rrset(z, &all, qname, RecordType::CNAME)
+        };
+        if let Some(target) = alias.iter().find_map(|r| match &r.data {
+            RData::CNAME(c) => Some(c.0.clone()),
+            _ => None,
+        }) {
+            let t = self.answer_message_at(&target, qtype, hops - 1);
+            m.answers = alias;
+            m.answers.extend(t.answers);
+            m.authorities = t.authorities;
+            m.metadata.response_code = t.metadata.response_code;
             return m;
         }
         // Negative: the SOA, and for a signed zone the NSEC proof.

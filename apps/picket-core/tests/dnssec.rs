@@ -380,6 +380,102 @@ async fn logged_answers_are_validated_as_the_edge_got_them() {
     assert_eq!(q["depth"], json!(0), "{q}");
 }
 
+/// Issue #138 item 76 (core.md §8): an answer whose question is an alias (a signed CNAME) and
+/// whose target is denied (NXDOMAIN or NODATA). The verdict covers both the CNAME and the denial
+/// of its target: a valid denial is Secure, a target in an unsigned zone Insecure, and a denial
+/// that is missing, unsigned, replayed from another name or contradicted by its NSEC is Bogus,
+/// whatever signed CNAME precedes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aliased_denials_are_judged_by_the_targets_proof() {
+    let s = Setup::new(None).await;
+    let w = s.world.clone();
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let msg = |qname: &str, qtype: RecordType| w.answer_message(&name(qname), qtype);
+    let is_denial = |r: &Record| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3)
+        || matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+            if matches!(g.input().type_covered, RecordType::NSEC | RecordType::NSEC3));
+    // The A answer of alias-www.test. with the target's A RRset taken out.
+    let without_target = |rcode: hickory_proto::op::ResponseCode| {
+        let mut m = msg("alias-www.test.", RecordType::A);
+        m.answers.retain(|r| r.name == name("alias-www.test."));
+        m.authorities = msg("nope.test.", RecordType::A)
+            .authorities
+            .into_iter()
+            .filter(|r| !is_denial(r))
+            .collect();
+        m.metadata.response_code = rcode;
+        m
+    };
+    let cases: Vec<(&str, &str, &str, Message, &str)> = vec![
+        ("a signed NXDOMAIN behind a signed CNAME", "alias-nx.test", "A", msg("alias-nx.test.", RecordType::A), "secure"),
+        ("a signed NODATA behind a signed CNAME", "alias-www.test", "AAAA", msg("alias-www.test.", RecordType::AAAA), "secure"),
+        ("a signed answer behind a signed CNAME", "alias-www.test", "A", msg("alias-www.test.", RecordType::A), "secure"),
+        ("a denial from an unsigned zone behind a signed CNAME", "alias-unsigned.test", "A", msg("alias-unsigned.test.", RecordType::A), "insecure"),
+        ("an NXDOMAIN without its NSEC proof", "alias-nx.test", "A", {
+            let mut m = msg("alias-nx.test.", RecordType::A);
+            m.authorities.retain(|r| !is_denial(r));
+            m
+        }, "bogus"),
+        ("an NXDOMAIN without authority records", "alias-nx.test", "A", {
+            let mut m = msg("alias-nx.test.", RecordType::A);
+            m.authorities.clear();
+            m
+        }, "bogus"),
+        ("an unsigned NXDOMAIN", "alias-nx.test", "A", {
+            let mut m = msg("alias-nx.test.", RecordType::A);
+            m.authorities.retain(|r| r.record_type() == RecordType::SOA);
+            m
+        }, "bogus"),
+        ("a forged NXDOMAIN for an existing target", "alias-www.test", "A", without_target(hickory_proto::op::ResponseCode::NXDomain), "bogus"),
+        ("a forged NODATA for an existing target", "alias-www.test", "A", without_target(hickory_proto::op::ResponseCode::NoError), "bogus"),
+        ("another name's NXDOMAIN proof replayed", "alias-www.test", "A", {
+            let mut m = without_target(hickory_proto::op::ResponseCode::NXDomain);
+            m.authorities = msg("nope.test.", RecordType::A).authorities;
+            m
+        }, "bogus"),
+        ("a NODATA whose NSEC lists the type", "alias-www.test", "MX",
+            Message::from_vec(&w.bogus_nodata(&name("alias-www.test."), RecordType::MX)).unwrap(), "bogus"),
+    ];
+    let mut lines = Vec::new();
+    let mut ids = Vec::new();
+    for (what, qname, qtype, m, _) in &cases {
+        let wire = m.to_vec().unwrap();
+        let rcode = picket_wire::types::rcode_mnemonic(u16::from(m.metadata.response_code))
+            .unwrap()
+            .to_string();
+        let (a, id) = s.answer(&wire);
+        assert!(!ids.contains(&id), "{what}: each case is its own answer");
+        lines.push(a);
+        lines.push(s.q(qname, qtype, &rcode, "allow", Some((&id, at)), &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    let mut seen = Vec::new();
+    let mut wrong = 0;
+    for ((what, _, _, _, want), id) in cases.iter().zip(&ids) {
+        let id = id.clone();
+        let (got, detail): (String, String) = s
+            .c
+            .state
+            .db
+            .read(move |db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT outcome, detail FROM dnssec_results WHERE answer_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        if got != *want {
+            wrong += 1;
+        }
+        seen.push(format!("{what}: {got} (want {want}) {detail}"));
+    }
+    assert_eq!(wrong, 0, "verdicts:\n{}", seen.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn validation_is_as_of_the_receive_time() {
     let s = Setup::new(None).await;
@@ -527,6 +623,55 @@ async fn an_upstream_servfail_is_a_candidate_never_retried() {
     assert_eq!(r[0].1["kind"], json!("servfail"));
     assert_eq!(s.world.asked("www.expired.test.", "A"), 1, "not retried");
     assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 0);
+}
+
+/// Issue #138 item 95: an inconclusive fallback or SERVFAIL result isn't reused within the
+/// dedupe window. A SERVFAIL item is never retried, so the next record checks the name again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_indeterminate_servfail_result_is_checked_again() {
+    let s = Setup::new(None).await;
+    s.world
+        .servfail
+        .lock()
+        .unwrap()
+        .insert("www.expired.test.".into());
+    let servfail = || s.q("www.expired.test", "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    assert_eq!(s.results("www.expired.test").await[0].0, "indeterminate");
+    // The core resolver's SERVFAIL was transient; the name is checked again for the next record.
+    s.world.servfail.lock().unwrap().clear();
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    let r = s.results("www.expired.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, "bogus", "{r:?}");
+    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
+    // A conclusive result is reused within the window (equivalent work).
+    s.post(vec![servfail()]).await;
+    s.run().await;
+    assert_eq!(s.results("www.expired.test").await.len(), 2);
+    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
+}
+
+/// Issue #138 item 96: the root, as log text spells it (`""`), is validated like any name, not
+/// left Indeterminate as a name that can't be queried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_queries_are_validated() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&hickory_proto::rr::Name::root(), RecordType::NS);
+    let at = Timestamp::now();
+    s.post(s.logged("", "NS", wire, at)).await;
+    s.post(vec![s.q("", "SOA", "NOERROR", "allow", None, &[], json!({"truncated": true}))])
+        .await;
+    s.run().await;
+    let r = s.results("").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    for (outcome, detail) in &r {
+        assert_eq!(outcome, "secure", "{r:?}");
+        assert_eq!(detail["attempts"], json!(0), "{r:?}");
+    }
+    assert_eq!(s.world.asked(".", "SOA"), 1, "the root's fallback query");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1047,6 +1192,52 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     .await;
     run_all(&s).await;
     assert_eq!(f.asked.lock().unwrap().len(), 1);
+}
+
+/// Issue #138 item 95: the negative cross-check isn't lost when a negative record shares a
+/// check with a positive one. A SERVFAIL record that takes a fallback query's Insecure result,
+/// and one that joins a fallback item queued for a NOERROR answer, are cross-checked; the
+/// cross-check's own window still checks each name once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negative_records_sharing_an_insecure_check_are_cross_checked() {
+    let (s, f) = crosscheck_setup(true).await;
+    for n in ["www.unsigned.test", "other.unsigned.test"] {
+        f.answers
+            .lock()
+            .unwrap()
+            .insert(n.into(), (0, vec![Ipv4Addr::new(192, 0, 2, 77)], None, None));
+    }
+    let noerror = |n: &str| s.q(n, "A", "NOERROR", "allow", None, &["192.0.2.2"], json!({"truncated": true}));
+    let servfail = |n: &str| s.q(n, "A", "SERVFAIL", "servfail", None, &[], json!({}));
+    // Known: the NOERROR answer's fallback query ends Insecure, with no negative check; a SERVFAIL
+    // for the name then takes that result and is cross-checked.
+    s.post(vec![noerror("www.unsigned.test")]).await;
+    run_all(&s).await;
+    assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
+    assert!(f.asked.lock().unwrap().is_empty(), "NOERROR with data isn't a negative candidate");
+    s.post(vec![servfail("www.unsigned.test")]).await;
+    run_all(&s).await;
+    assert_eq!(s.results("www.unsigned.test").await.len(), 1, "the result is reused");
+    assert_eq!(f.asked.lock().unwrap().as_slice(), ["www.unsigned.test"]);
+    // Joined: a SERVFAIL joins the item a NOERROR answer queued; the item's check owes it.
+    s.post(vec![noerror("other.unsigned.test"), servfail("other.unsigned.test")])
+        .await;
+    run_all(&s).await;
+    assert_eq!(s.results("other.unsigned.test").await.len(), 1);
+    assert_eq!(
+        f.asked.lock().unwrap().as_slice(),
+        ["www.unsigned.test", "other.unsigned.test"]
+    );
+    assert_eq!(
+        s.metric("crosscheck", &[("check", "negative"), ("result", "disagree")])
+            .await,
+        2.0
+    );
+    // Once per cross-check window: another SERVFAIL takes the Insecure result again, and the
+    // cross-check has seen the name.
+    s.post(vec![servfail("www.unsigned.test")]).await;
+    run_all(&s).await;
+    assert_eq!(f.asked.lock().unwrap().len(), 2);
 }
 
 /// The cross-check judges who actually answered, as the edge logged it (core.md §8): an edge
