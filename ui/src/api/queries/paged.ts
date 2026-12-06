@@ -335,6 +335,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
       reading = true;
       const at = query.state.dataUpdatedAt;
       const updateCount = query.state.dataUpdateCount;
+      const errorCount = query.state.errorUpdateCount;
       // Guard every async resume and commit against unmount/key change, cache eviction/clear,
       // concurrent fetches, and same-millisecond updates (monotonic dataUpdateCount).
       const superseded = () =>
@@ -342,6 +343,7 @@ export function usePagedList<P extends ListPage, S = undefined>({
         find() !== query ||
         query.state.dataUpdatedAt !== at ||
         query.state.dataUpdateCount !== updateCount ||
+        query.state.errorUpdateCount !== errorCount ||
         query.state.fetchStatus !== "idle";
       const snap = latest.current.snapshot ? latest.current.snapshot() : (undefined as S);
       const commit = (result: ListData<P>, meta: HeadMeta | undefined): boolean => {
