@@ -23,7 +23,7 @@
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,6 +84,9 @@ pub struct ServerConfig {
     pub admin_conns: usize,
     /// Longest wait for the engine thread (an `apply` may wait 5 s per lock, twice per family).
     pub engine_timeout: Duration,
+    /// End-to-end deadline for a `dump` request from protocol dispatch through blocking-pool wait,
+    /// shared `ctl` lock acquisition, listing, and foreign-member cleanup.
+    pub dump_timeout: Duration,
 }
 
 impl Default for ServerConfig {
@@ -97,7 +100,16 @@ impl Default for ServerConfig {
             edge_conns: 4,
             admin_conns: 2,
             engine_timeout: Duration::from_secs(120),
+            dump_timeout: dump::DUMP_REQUEST_BUDGET,
         }
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -423,6 +435,27 @@ impl<B: Backend> Server<B> {
         }
     }
 
+    async fn dump_call(&self, id: Option<u64>, req: DumpRequest) -> Vec<u8> {
+        let budget = self.cfg.dump_timeout;
+        let deadline = self.b.mono().saturating_add(budget);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let cancel_worker = Arc::clone(&cancelled);
+        let (b, store) = (self.b.clone(), self.dumps.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            dump::page_before(&store, &*b, &req, Some(deadline), Some(&cancel_worker))
+        });
+        match timeout(budget, task).await {
+            Ok(Ok(Ok(r))) => frame(kind::DUMP, id, &r),
+            Ok(Ok(Err(e))) => frame(kind::ERROR, id, &e),
+            Ok(Err(_)) => err_frame(id, error_code::INTERNAL, "dump failed"),
+            Err(_) => {
+                cancelled.store(true, Ordering::Release);
+                err_frame(id, error_code::INTERNAL, "dump request timed out")
+            }
+        }
+    }
+
     async fn handle(&self, uid: u32, f: &[u8], mailbox: &mut Option<Arc<Mailbox>>) -> Vec<u8> {
         let parsed = {
             // Large frames are decoded at most two at a time; the permit covers the decode only.
@@ -494,14 +527,7 @@ impl<B: Backend> Server<B> {
                 self.fast_call(id, kind::DELETE, |tx| Job::Delete(req.entries, tx))
                     .await
             }
-            Request::Dump(req) => {
-                let (b, store) = (self.b.clone(), self.dumps.clone());
-                match tokio::task::spawn_blocking(move || dump::page(&store, &*b, &req)).await {
-                    Ok(Ok(r)) => frame(kind::DUMP, id, &r),
-                    Ok(Err(e)) => frame(kind::ERROR, id, &e),
-                    Err(_) => err_frame(id, error_code::INTERNAL, "dump failed"),
-                }
-            }
+            Request::Dump(req) => self.dump_call(id, req).await,
             Request::Status => {
                 let s = self.shared.snapshot();
                 let (rejects, mon_rejects) = self

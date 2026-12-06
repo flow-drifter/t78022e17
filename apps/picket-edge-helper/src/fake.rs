@@ -301,6 +301,18 @@ pub struct FakeState {
     /// Simulated socket reopen/setup delay for deadline-bounded control calls (`header_before`,
     /// `list_observed_before`, `del_ctl_before`) when `ctl_socket_open` is false.
     pub ctl_open_delay: Duration,
+    /// Simulated shared `ctl` lock wait charged at the start of deadline-bounded control calls.
+    pub ctl_lock_delay: Duration,
+    /// Optional per-call `ctl` lock waits (popped front before falling back to `ctl_lock_delay`).
+    pub ctl_lock_delays: VecDeque<Duration>,
+    /// Number of deadline-bounded control calls that reached the backend (`header_before`,
+    /// `list_observed_before`, `del_ctl_before`).
+    pub ctl_deadline_calls: usize,
+    /// Lightweight O(1) counters for control-path add/delete calls and ops (safe at 65,536 scale).
+    pub ctl_add_calls: usize,
+    pub ctl_add_ops: usize,
+    pub ctl_del_calls: usize,
+    pub ctl_del_ops: usize,
     /// Simulated per-64-entry-chunk ACK wait charged after each outgoing chunk in
     /// `ipset_add_ctl_aged`, before the next chunk re-ages its entries.
     pub add_ctl_chunk_delay: Duration,
@@ -398,6 +410,13 @@ impl FakeBackend {
                 add_ctl_delay: Duration::ZERO,
                 add_ctl_open_delay: Duration::ZERO,
                 ctl_open_delay: Duration::ZERO,
+                ctl_lock_delay: Duration::ZERO,
+                ctl_lock_delays: VecDeque::new(),
+                ctl_deadline_calls: 0,
+                ctl_add_calls: 0,
+                ctl_add_ops: 0,
+                ctl_del_calls: 0,
+                ctl_del_ops: 0,
                 add_ctl_chunk_delay: Duration::ZERO,
                 ctl_socket_open: false,
                 ctl_socket_opens: 0,
@@ -536,6 +555,9 @@ impl FakeBackend {
     }
 
     fn purge(s: &mut FakeSet, now: Duration) {
+        if s.timeout.is_none() {
+            return;
+        }
         s.members.retain(|_, e| e.is_none_or(|e| e > now));
     }
 
@@ -669,6 +691,17 @@ impl FakeBackend {
         }
         self.advance_if_nonzero(delay);
         Ok(())
+    }
+
+    fn acquire_ctl_before(&self, deadline: Option<Duration>) -> Result<(), IpsetError> {
+        let lock_delay = {
+            let mut st = self.st();
+            if deadline.is_some() {
+                st.ctl_deadline_calls += 1;
+            }
+            st.ctl_lock_delays.pop_front().unwrap_or(st.ctl_lock_delay)
+        };
+        self.advance_before(lock_delay, deadline)
     }
 
     fn ensure_ctl_open_before(&self, deadline: Option<Duration>) -> Result<(), IpsetError> {
@@ -1002,6 +1035,7 @@ impl Backend for FakeBackend {
         name: &str,
         deadline: Option<Duration>,
     ) -> Result<Option<SetHeader>, IpsetError> {
+        self.acquire_ctl_before(deadline)?;
         self.ensure_ctl_open_before(deadline)?;
         let delay = {
             let mut st = self.st();
@@ -1065,6 +1099,7 @@ impl Backend for FakeBackend {
         deadline: Option<Duration>,
         sink: &mut dyn FnMut(Member, Duration),
     ) -> Result<SetHeader, IpsetError> {
+        self.acquire_ctl_before(deadline)?;
         self.ensure_ctl_open_before(deadline)?;
         let cfg = self.list_config(name);
         if cfg.fail {
@@ -1132,6 +1167,8 @@ impl Backend for FakeBackend {
     fn ipset_add_ctl(&self, ops: &[SetOp]) -> Vec<Result<(), IpsetError>> {
         if let Some(first) = ops.first() {
             let mut st = self.st();
+            st.ctl_add_calls += 1;
+            st.ctl_add_ops += ops.len();
             if let Some(log) = st.ctl_log.as_mut() {
                 log.push(CtlLog::Add {
                     set: first.set,
@@ -1235,12 +1272,17 @@ impl Backend for FakeBackend {
         if ops.is_empty() {
             return Vec::new();
         }
-        if deadline.is_some_and(|d| self.mono() >= d) {
-            return vec![Err(IpsetError::Timeout); ops.len()];
+        if let Err(e) = self.acquire_ctl_before(deadline) {
+            return vec![Err(e); ops.len()];
         }
         if let Err(e) = self.ensure_ctl_open_before(deadline) {
             self.st().ctl_socket_open = false;
             return vec![Err(e); ops.len()];
+        }
+        {
+            let mut st = self.st();
+            st.ctl_del_calls += 1;
+            st.ctl_del_ops += ops.len();
         }
         self.log_ctl_del(ops);
         if let Some(r) = self.ctl_write_refused(ops) {

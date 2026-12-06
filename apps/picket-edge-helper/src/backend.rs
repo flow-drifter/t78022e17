@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ipset::client::NetlinkIpset;
@@ -131,9 +131,86 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(20);
 const IP_TIMEOUT: Duration = Duration::from_secs(5);
 const IP_MAX: usize = 4 << 20;
 
+struct CtlState {
+    busy: bool,
+    sock: Option<NetlinkIpset>,
+}
+
+/// Exclusive socket slot supporting both unbounded and deadline-bounded acquisition so a
+/// contended `dump` cannot wait on the shared control lock past its request deadline.
+struct CtlSlot {
+    state: Mutex<CtlState>,
+    cv: Condvar,
+}
+
+struct CtlGuard<'a> {
+    slot: &'a CtlSlot,
+    sock: Option<NetlinkIpset>,
+}
+
+impl CtlSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CtlState {
+                busy: false,
+                sock: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> CtlGuard<'_> {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while g.busy {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        g.busy = true;
+        let sock = g.sock.take();
+        CtlGuard { slot: self, sock }
+    }
+
+    fn acquire_before(
+        &self,
+        mut now: impl FnMut() -> Duration,
+        deadline: Option<Duration>,
+    ) -> Result<CtlGuard<'_>, IpsetError> {
+        let Some(limit) = deadline else {
+            return Ok(self.acquire());
+        };
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if !g.busy {
+                if now() >= limit {
+                    return Err(IpsetError::Timeout);
+                }
+                g.busy = true;
+                let sock = g.sock.take();
+                return Ok(CtlGuard { slot: self, sock });
+            }
+            let Some(rem) = limit.checked_sub(now()).filter(|d| !d.is_zero()) else {
+                return Err(IpsetError::Timeout);
+            };
+            let (next, _) = self
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = next;
+        }
+    }
+}
+
+impl Drop for CtlGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.sock = self.sock.take();
+        g.busy = false;
+        self.slot.cv.notify_all();
+    }
+}
+
 pub struct RealBackend {
-    fast: Mutex<Option<NetlinkIpset>>,
-    ctl: Mutex<Option<NetlinkIpset>>,
+    fast: CtlSlot,
+    ctl: CtlSlot,
     state_dir: PathBuf,
     origin: Instant,
 }
@@ -141,8 +218,8 @@ pub struct RealBackend {
 impl RealBackend {
     pub fn new(state_dir: PathBuf) -> Self {
         Self {
-            fast: Mutex::new(None),
-            ctl: Mutex::new(None),
+            fast: CtlSlot::new(),
+            ctl: CtlSlot::new(),
             state_dir,
             origin: Instant::now(),
         }
@@ -151,31 +228,31 @@ impl RealBackend {
     /// Runs `f` on a socket, opening it if needed; after an I/O error or timeout the socket is
     /// dropped and reopened next time, so a confused socket can't wedge the helper.
     fn with<T>(
-        slot: &Mutex<Option<NetlinkIpset>>,
+        slot: &CtlSlot,
         f: impl FnOnce(&mut NetlinkIpset) -> Result<T, IpsetError>,
     ) -> Result<T, IpsetError> {
-        let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
-        let sock = match g.take() {
+        let mut g = slot.acquire();
+        let sock = match g.sock.take() {
             Some(s) => s,
             None => NetlinkIpset::open()?,
         };
-        let r = f(g.insert(sock));
+        let r = f(g.sock.insert(sock));
         if r.as_ref().is_err_and(IpsetError::is_transport) {
-            *g = None;
+            g.sock = None;
         }
         r
     }
 
-    fn batch(slot: &Mutex<Option<NetlinkIpset>>, ops: &[SetOp], add: bool) -> Vec<Result<(), IpsetError>> {
-        let mut g = slot.lock().unwrap_or_else(|p| p.into_inner());
-        let sock = match g.take() {
+    fn batch(slot: &CtlSlot, ops: &[SetOp], add: bool) -> Vec<Result<(), IpsetError>> {
+        let mut g = slot.acquire();
+        let sock = match g.sock.take() {
             Some(s) => s,
             None => match NetlinkIpset::open() {
                 Ok(s) => s,
                 Err(e) => return vec![Err(e); ops.len()],
             },
         };
-        let sock = g.insert(sock);
+        let sock = g.sock.insert(sock);
         let r = if add {
             let v: Vec<(&str, Elem, Option<u32>)> = ops.iter().map(|o| (o.set, o.elem, o.timeout)).collect();
             sock.add(&v)
@@ -184,32 +261,32 @@ impl RealBackend {
             sock.del(&v)
         };
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) {
-            *g = None;
+            g.sock = None;
         }
         r
     }
 
     fn with_deadline<T>(
-        slot: &Mutex<Option<NetlinkIpset>>,
+        slot: &CtlSlot,
         origin: Instant,
         deadline: Option<Duration>,
         f: impl FnOnce(&mut NetlinkIpset) -> Result<T, IpsetError>,
     ) -> Result<T, IpsetError> {
-        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sock = match g.take() {
+        let mut g = slot.acquire_before(|| origin.elapsed(), deadline)?;
+        let sock = match g.sock.take() {
             Some(s) => s,
             None => NetlinkIpset::open_before(&mut || origin.elapsed(), deadline)?,
         };
-        let sock = g.insert(sock);
+        let sock = g.sock.insert(sock);
         let r = f(sock);
         if r.as_ref().is_err_and(IpsetError::is_transport) || sock.reset_timeout().is_err() {
-            *g = None;
+            g.sock = None;
         }
         r
     }
 
     fn batch_del_before(
-        slot: &Mutex<Option<NetlinkIpset>>,
+        slot: &CtlSlot,
         origin: Instant,
         ops: &[SetOp],
         deadline: Option<Duration>,
@@ -217,20 +294,23 @@ impl RealBackend {
         if ops.is_empty() {
             return Vec::new();
         }
-        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sock = match g.take() {
+        let mut g = match slot.acquire_before(|| origin.elapsed(), deadline) {
+            Ok(g) => g,
+            Err(e) => return vec![Err(e); ops.len()],
+        };
+        let sock = match g.sock.take() {
             Some(s) => s,
             None => match NetlinkIpset::open_before(&mut || origin.elapsed(), deadline) {
                 Ok(s) => s,
                 Err(e) => return vec![Err(e); ops.len()],
             },
         };
-        let sock = g.insert(sock);
+        let sock = g.sock.insert(sock);
         let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
         let r = sock.del_before(&v, &mut || origin.elapsed(), deadline);
         if r.iter().any(|x| x.as_ref().is_err_and(IpsetError::is_transport)) || sock.reset_timeout().is_err()
         {
-            *g = None;
+            g.sock = None;
         }
         r
     }
@@ -300,21 +380,21 @@ impl Backend for RealBackend {
             return Vec::new();
         }
         let origin = self.origin;
-        let mut g = self.ctl.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sock = match g.take() {
+        let mut g = self.ctl.acquire();
+        let sock = match g.sock.take() {
             Some(s) => s,
             None => match NetlinkIpset::open() {
                 Ok(s) => s,
                 Err(e) => return vec![AgedAddResult::Err(e); ops.len()],
             },
         };
-        let sock = g.insert(sock);
+        let sock = g.sock.insert(sock);
         let v: Vec<(&str, Elem)> = ops.iter().map(|o| (o.set, o.elem)).collect();
         let r = sock.add_aged(&v, &mut || origin.elapsed(), timeout_at);
         if r.iter()
             .any(|x| matches!(x, AgedAddResult::Err(e) if e.is_transport()))
         {
-            *g = None;
+            g.sock = None;
         }
         r
     }
@@ -481,5 +561,42 @@ mod tests {
         assert_eq!(s, "{}");
         b.remove_file("rules.json").unwrap();
         assert!(b.read_file("rules.json", 100).unwrap().is_none());
+    }
+
+    #[test]
+    fn ctl_slot_acquire_before_respects_deadline_when_held() {
+        let slot = std::sync::Arc::new(CtlSlot::new());
+        let origin = Instant::now();
+
+        // Already-elapsed deadline fails immediately even when uncontended.
+        let expired = slot.acquire_before(|| origin.elapsed(), Some(Duration::ZERO));
+        assert!(matches!(expired, Err(IpsetError::Timeout)));
+
+        // While held by another caller, `acquire_before` waits only up to `deadline` and returns
+        // `Timeout` without blocking past it.
+        let guard = slot.acquire();
+        let waiter_slot = std::sync::Arc::clone(&slot);
+        let handle = std::thread::spawn(move || {
+            let start = Instant::now();
+            let deadline = origin.elapsed() + Duration::from_millis(40);
+            let res = waiter_slot.acquire_before(|| origin.elapsed(), Some(deadline));
+            (
+                res.is_err(),
+                matches!(res, Err(IpsetError::Timeout)),
+                start.elapsed(),
+            )
+        });
+        let (is_err, is_timeout, waited) = handle.join().unwrap();
+        assert!(is_err && is_timeout);
+        assert!(
+            waited < Duration::from_secs(1),
+            "bounded wait must not hang on held ctl slot: {waited:?}"
+        );
+
+        // Once released, a subsequent bounded acquisition succeeds cleanly.
+        drop(guard);
+        let deadline = origin.elapsed() + Duration::from_secs(2);
+        let ok = slot.acquire_before(|| origin.elapsed(), Some(deadline));
+        assert!(ok.is_ok());
     }
 }

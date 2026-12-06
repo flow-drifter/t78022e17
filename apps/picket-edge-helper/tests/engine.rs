@@ -2768,3 +2768,339 @@ fn full_set_prefers_disjoint_deletes_recomputes_refill_deps_and_single_swaps_whe
     assert!(members.contains(&net("10.2.0.0/22")));
     assert!(!members.contains(&net("10.2.0.0/20")));
 }
+
+#[test]
+fn full_set_spare_slot_prefers_unlocking_replacement_over_unrelated_add_for_v4_and_v6() {
+    use picket_edge_helper::fake::CtlLog;
+
+    // 1. IPv4: 1 disjoint revocation frees 1 spare slot; unrelated `1.1.1.1/32` sorts before
+    //    overlapping replacements `10.20.0.1/32..10.22.0.1/32`, yet the spare slot MUST install
+    //    each unlocking replacement first so every old overlapping `/24` is deleted only AFTER
+    //    its replacement is present, with zero single-swaps.
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut base4: Vec<String> = vec![
+        "10.20.0.0/24".into(),
+        "10.21.0.0/24".into(),
+        "10.22.0.0/24".into(),
+        "192.0.2.1/32".into(),
+    ];
+    for i in 0..(STATIC_MAX as usize - 4) {
+        base4.push(format!("10.10.{}.{}/32", (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base4.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want4 = base4;
+    want4[0] = "10.20.0.1/32".into();
+    want4[1] = "10.21.0.1/32".into();
+    want4[2] = "10.22.0.1/32".into();
+    want4[3] = "1.1.1.1/32".into(); // unrelated, sorts first
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = want4;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let s4_calls: Vec<_> = log
+        .iter()
+        .filter(|c| match c {
+            CtlLog::Add { set, .. } | CtlLog::Del { set, .. } => *set == sets::STATIC4,
+        })
+        .collect();
+    // Initial add (4, set_full) -> disjoint del (192.0.2.1/32) -> 3x (unlocking add -> safe del)
+    // -> final unrelated add (1.1.1.1/32).
+    assert_eq!(
+        s4_calls.len(),
+        9,
+        "expected exact 9 chained ops, got {s4_calls:?}"
+    );
+    let expected_pairs = [
+        ("10.20.0.1/32", "10.20.0.0/24"),
+        ("10.21.0.1/32", "10.21.0.0/24"),
+        ("10.22.0.1/32", "10.22.0.0/24"),
+    ];
+    for (idx, (repl, old)) in expected_pairs.iter().enumerate() {
+        let add_call = s4_calls[2 + idx * 2];
+        let del_call = s4_calls[3 + idx * 2];
+        match add_call {
+            CtlLog::Add { elems, .. } => assert_eq!(elems, &vec![net(repl)]),
+            other => panic!("expected unlocking Add({repl}), got {other:?}"),
+        }
+        match del_call {
+            CtlLog::Del { elems, before, .. } => {
+                assert_eq!(elems, &vec![net(old)]);
+                assert!(
+                    before.contains(&net(repl)),
+                    "{repl} must already be installed before deleting {old}"
+                );
+            }
+            other => panic!("expected safe Del({old}), got {other:?}"),
+        }
+    }
+    match s4_calls[8] {
+        CtlLog::Add { elems, .. } => assert_eq!(elems, &vec![net("1.1.1.1/32")]),
+        other => panic!("expected unrelated 1.1.1.1/32 last, got {other:?}"),
+    }
+
+    // 2. IPv6: same spare-slot preference on STATIC6 with unrelated `2001:db8:1::1/128` sorting
+    //    before overlapping replacements `2001:db8:20::1/128` and `2001:db8:21::1/128`.
+    let mut base6: Vec<String> = vec![
+        "2001:db8:20::/64".into(),
+        "2001:db8:21::/64".into(),
+        "2001:db8:ffff::1/128".into(),
+    ];
+    for i in 0..(STATIC_MAX as usize - 3) {
+        base6.push(format!("2001:db8:10:{:x}::1/128", i));
+    }
+    r.always_reachable = base6.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    let mut want6 = base6;
+    want6[0] = "2001:db8:20::1/128".into();
+    want6[1] = "2001:db8:21::1/128".into();
+    want6[2] = "2001:db8:1::1/128".into(); // unrelated, sorts first
+    g.b.st().ctl_log = Some(Vec::new());
+    r.always_reachable = want6;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    let log = g.b.st().ctl_log.take().unwrap();
+    let s6_calls: Vec<_> = log
+        .iter()
+        .filter(|c| match c {
+            CtlLog::Add { set, .. } | CtlLog::Del { set, .. } => *set == sets::STATIC6,
+        })
+        .collect();
+    assert_eq!(
+        s6_calls.len(),
+        7,
+        "expected exact 7 chained IPv6 ops, got {s6_calls:?}"
+    );
+    for (idx, (repl, old)) in [
+        ("2001:db8:20::1/128", "2001:db8:20::/64"),
+        ("2001:db8:21::1/128", "2001:db8:21::/64"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        match s6_calls[2 + idx * 2] {
+            CtlLog::Add { elems, .. } => assert_eq!(elems, &vec![net(repl)]),
+            other => panic!("expected unlocking IPv6 Add({repl}), got {other:?}"),
+        }
+        match s6_calls[3 + idx * 2] {
+            CtlLog::Del { elems, before, .. } => {
+                assert_eq!(elems, &vec![net(old)]);
+                assert!(
+                    before.contains(&net(repl)),
+                    "{repl} must already be installed before deleting {old}"
+                );
+            }
+            other => panic!("expected safe IPv6 Del({old}), got {other:?}"),
+        }
+    }
+    match s6_calls[6] {
+        CtlLog::Add { elems, .. } => assert_eq!(elems, &vec![net("2001:db8:1::1/128")]),
+        other => panic!("expected unrelated IPv6 add last, got {other:?}"),
+    }
+}
+
+#[test]
+fn full_set_every_swap_above_256_immediately_unlocks_newly_safe_deletes() {
+    use picket_edge_helper::ipset::IpsetError;
+
+    let mut g = unifi("filter-block-all-reject.rules");
+    // Build a full set of STATIC_MAX entries with ZERO disjoint revocations:
+    // - 2 adjacent `/24`s (`10.0.0.0/24`, `10.0.1.0/24`) merged into a single `10.0.0.0/23`
+    // - 350 (> 256!) overlapping `/24`s (`10.1.x.0/24` and `10.2.y.0/24`) replaced 1-for-1
+    //   with `/32`s (`10.1.x.1/32` and `10.2.y.1/32`)
+    // - remaining stable entries fill STATIC_MAX
+    const EXTRA: usize = 350;
+    let mut base: Vec<String> = vec!["10.0.0.0/24".into(), "10.0.1.0/24".into()];
+    for i in 0..EXTRA {
+        base.push(format!("10.{}.{}.0/24", 1 + (i >> 8), i & 255));
+    }
+    for i in 0..(STATIC_MAX as usize - 2 - EXTRA) {
+        base.push(format!("10.{}.{}.{}/32", 10 + (i >> 16), (i >> 8) & 255, i & 255));
+    }
+    let mut r = lan();
+    r.always_reachable = base.clone();
+    assert!(g.apply(&r).rules_ok);
+
+    // Replace the 2 `/24`s with 1 `/23` + 1 unrelated `1.1.1.1/32` (sorts first!) and replace all
+    // 350 overlapping `/24`s with `/32`s. Total pending refill adds = 352 (> 256!).
+    let mut want = base;
+    want[0] = "10.0.0.0/23".into();
+    want[1] = "1.1.1.1/32".into();
+    for i in 0..EXTRA {
+        want[2 + i] = format!("10.{}.{}.1/32", 1 + (i >> 8), i & 255);
+    }
+
+    // Inject a refill transport failure after swap #1 (`10.0.0.0/23`) plus 3 chained safe refills
+    // (`10.1.0.1/32`, `10.1.1.1/32`, `10.1.2.1/32`):
+    // - Slot 0: initial add (352 items) hits real `set_full` (at=352 leaves 0 injected errors)
+    // - Slot 1: swap #1 refill installs `10.0.0.0/23` (at=1 succeeds) -> MUST IMMEDIATELY unlock
+    //           `10.0.1.0/24` on swap #1 even with 351 > 256 pending adds!
+    // - Slots 2..4: safe refills after `10.0.1.0/24`, `10.1.0.0/24`, `10.1.1.0/24` each succeed
+    // - Slot 5: refill #5 fails with Timeout, halting BEFORE `10.1.3.0/24` is touched.
+    {
+        let mut st = g.b.st();
+        st.add_ctl_faults.push_back((352, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((1, IpsetError::Timeout));
+        st.add_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    r.always_reachable = want.clone();
+    let resp = g.apply(&r);
+    assert!(!resp.rules_ok, "{resp:?}");
+    assert!(
+        resp.pending
+            .contains(&"entries:picket-static4:netlink_timeout".to_string()),
+        "{resp:?}"
+    );
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert!(
+        installed.contains(&net("10.0.0.0/23")),
+        "swap #1 replacement landed"
+    );
+    assert!(!installed.contains(&net("10.0.0.0/24")));
+    assert!(
+        !installed.contains(&net("10.0.1.0/24")),
+        "10.0.1.0/24 must unlock immediately after swap #1 even above 256 pending adds"
+    );
+    assert!(
+        !installed.contains(&net("1.1.1.1/32")),
+        "unrelated 1.1.1.1/32 must wait behind unlocking replacements"
+    );
+    for i in 0..3 {
+        assert!(installed.contains(&net(&format!("10.1.{i}.1/32"))));
+        assert!(!installed.contains(&net(&format!("10.1.{i}.0/24"))));
+    }
+    for i in 3..EXTRA {
+        assert!(
+            installed.contains(&net(&format!("10.{}.{}.0/24", 1 + (i >> 8), i & 255))),
+            "remaining overlapping entries must stay intact after refill #5 timeout"
+        );
+    }
+
+    // Next Reassert converges all remaining entries cleanly (including `1.1.1.1/32`).
+    let rep = g.e.pass(Mode::Reassert);
+    assert!(rep.rules_ok && rep.pending.is_empty(), "{rep:?}");
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    let expected: std::collections::HashSet<_> = want.iter().map(|c| net(c)).collect();
+    assert_eq!(installed, expected);
+}
+
+#[test]
+fn full_set_65536_one_for_one_replacements_end_to_end_v4_and_v6() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    let n = STATIC_MAX as usize;
+
+    // 1. IPv4 full set (65,536 entries) -> 65,536 one-for-one overlapping replacements (0 spare
+    //    slots) through normal `Engine::apply`.
+    let old_v4: Vec<String> = (0..n)
+        .map(|i| format!("10.{}.{}.0/25", (i >> 8) & 255, i & 255))
+        .collect();
+    let new_v4: Vec<String> = (0..n)
+        .map(|i| format!("10.{}.{}.1/32", (i >> 8) & 255, i & 255))
+        .collect();
+    r.always_reachable = old_v4;
+    assert!(g.apply(&r).rules_ok);
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_add_ops = 0;
+        st.ctl_del_calls = 0;
+        st.ctl_del_ops = 0;
+    }
+    r.always_reachable = new_v4.clone();
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    {
+        let st = g.b.st();
+        assert_eq!(
+            st.ctl_add_calls,
+            1 + n,
+            "1 initial add batch + {n} single refills"
+        );
+        assert_eq!(
+            st.ctl_add_ops,
+            2 * n,
+            "each replacement attempted once initially + once on refill"
+        );
+        assert_eq!(st.ctl_del_calls, n, "exact 1-for-1 delete count");
+        assert_eq!(st.ctl_del_ops, n);
+    }
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(installed.len(), n);
+    assert!(installed.contains(&net("10.0.0.1/32")));
+    assert!(installed.contains(&net("10.255.255.1/32")));
+    assert!(!installed.contains(&net("10.0.0.0/25")));
+
+    // 2. IPv4 full set with 1 disjoint revocation + 65,535 overlapping replacements + 1 unrelated
+    //    add sorting first: chains all 65,535 safely via spare-slot preference without single-swaps.
+    let mut chain_base = new_v4;
+    chain_base[n - 1] = "192.0.2.1/32".into();
+    r.always_reachable = chain_base;
+    assert!(g.apply(&r).rules_ok);
+    let mut chain_want: Vec<String> = (0..(n - 1))
+        .map(|i| format!("10.{}.{}.0/25", (i >> 8) & 255, i & 255))
+        .collect();
+    chain_want.push("1.1.1.1/32".into());
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_add_ops = 0;
+        st.ctl_del_calls = 0;
+        st.ctl_del_ops = 0;
+    }
+    r.always_reachable = chain_want;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    {
+        let st = g.b.st();
+        assert_eq!(st.ctl_add_calls, 1 + n);
+        assert_eq!(st.ctl_add_ops, 2 * n);
+        assert_eq!(st.ctl_del_calls, n);
+        assert_eq!(st.ctl_del_ops, n);
+    }
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC4).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(installed.len(), n);
+    assert!(installed.contains(&net("1.1.1.1/32")));
+    assert!(installed.contains(&net("10.0.0.0/25")));
+    assert!(!installed.contains(&net("192.0.2.1/32")));
+
+    // 3. IPv6 full set (65,536 entries) -> 65,536 one-for-one overlapping replacements in STATIC6.
+    let old_v6: Vec<String> = (0..n).map(|i| format!("2001:db8:0:{i:x}::/64")).collect();
+    let new_v6: Vec<String> = (0..n).map(|i| format!("2001:db8:0:{i:x}::1/128")).collect();
+    r.always_reachable = old_v6;
+    assert!(g.apply(&r).rules_ok);
+    {
+        let mut st = g.b.st();
+        st.ctl_add_calls = 0;
+        st.ctl_add_ops = 0;
+        st.ctl_del_calls = 0;
+        st.ctl_del_ops = 0;
+    }
+    r.always_reachable = new_v6;
+    let resp = g.apply(&r);
+    assert!(resp.rules_ok && resp.pending.is_empty(), "{resp:?}");
+    {
+        let st = g.b.st();
+        assert_eq!(st.ctl_add_calls, 1 + n);
+        assert_eq!(st.ctl_add_ops, 2 * n);
+        assert_eq!(st.ctl_del_calls, n);
+        assert_eq!(st.ctl_del_ops, n);
+    }
+    let installed: std::collections::HashSet<_> =
+        g.b.members(sets::STATIC6).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(installed.len(), n);
+    assert!(installed.contains(&net("2001:db8:0:0::1/128")));
+    assert!(installed.contains(&net("2001:db8:0:ffff::1/128")));
+    assert!(!installed.contains(&net("2001:db8:0:0::/64")));
+}

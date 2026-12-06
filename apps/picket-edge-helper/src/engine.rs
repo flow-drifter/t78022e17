@@ -228,6 +228,7 @@ fn v6_range(ip: std::net::Ipv6Addr, len: u8) -> (u128, u128) {
 }
 
 /// Returns whether two CIDRs overlap (share at least one address).
+#[cfg(test)]
 fn cidrs_overlap(a: (IpAddr, u8), b: (IpAddr, u8)) -> bool {
     match (a, b) {
         ((IpAddr::V4(ip_a), len_a), (IpAddr::V4(ip_b), len_b)) => {
@@ -302,30 +303,430 @@ impl CidrIndex {
     }
 }
 
-/// Partitions candidate deletions against current `blocked_adds` and `refill_adds` using
-/// [`CidrIndex`]: drops deletions overlapping `blocked_adds` (permanently deferred for this
-/// pass), puts deletions disjoint from all uninstalled adds first, and holds deletions overlapping
-/// still-uninstalled `refill_adds` separately.
-fn partition_static_dels(dels: Vec<SetOp>, st: &StaticSyncState) -> (Vec<SetOp>, Vec<SetOp>) {
-    if st.blocked_adds.is_empty() && st.refill_adds.is_empty() {
-        return (dels, Vec::new());
+fn push_ancestor<T: Ord + Copy>(stack: &mut Vec<(T, T, usize)>, item: (T, T, usize)) {
+    while stack.last().is_some_and(|top| top.1 < item.0) {
+        stack.pop();
     }
-    let blocked_idx = CidrIndex::build(st.blocked_adds.iter().copied());
-    let refill_idx = CidrIndex::build(st.refill_adds.iter().map(|o| elem_cidr(&o.elem)));
-    let mut disjoint = Vec::new();
-    let mut overlapping = Vec::new();
-    for op in dels {
-        let c = elem_cidr(&op.elem);
-        if blocked_idx.overlaps(c) {
-            continue;
+    stack.push(item);
+}
+
+/// Emits every pair `(parent_id, child_id)` where dyadic interval `parent` contains `child`
+/// (`strict == false`: inclusive; `strict == true`: strict containment only).
+/// Both slices must be sorted by `(start ASC, end DESC)`. Because CIDR ranges are dyadic, the
+/// active ancestor stack stays monotonically non-increasing in `end`, so breaking on `pe < ce`
+/// visits each emitted edge in O(1) amortized time.
+fn sweep_ancestors<T: Ord + Copy>(
+    parents: &[(T, T, usize)],
+    children: &[(T, T, usize)],
+    strict: bool,
+    emit: &mut impl FnMut(usize, usize),
+) {
+    let mut pi = 0usize;
+    let mut stack: Vec<(T, T, usize)> = Vec::new();
+    for &(cs, ce, c_id) in children {
+        while pi < parents.len() && parents[pi].0 <= cs {
+            let item = parents[pi];
+            pi += 1;
+            if item.1 >= cs {
+                push_ancestor(&mut stack, item);
+            }
         }
-        if refill_idx.overlaps(c) {
-            overlapping.push(op);
+        while stack.last().is_some_and(|top| top.1 < cs) {
+            stack.pop();
+        }
+        for &(ps, pe, p_id) in &stack {
+            if pe < ce {
+                break;
+            }
+            if !strict || ps != cs || pe != ce {
+                emit(p_id, c_id);
+            }
+        }
+    }
+}
+
+fn sweep_overlaps<T: Ord + Copy>(
+    mut adds: Vec<(T, T, usize)>,
+    mut dels: Vec<(T, T, usize)>,
+    edges: &mut Vec<(usize, usize)>,
+) {
+    if adds.is_empty() || dels.is_empty() {
+        return;
+    }
+    adds.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+    dels.sort_unstable_by_key(|&(s, e, _)| (s, std::cmp::Reverse(e)));
+    sweep_ancestors(&adds, &dels, false, &mut |a_id, d_id| edges.push((a_id, d_id)));
+    sweep_ancestors(&dels, &adds, true, &mut |d_id, a_id| edges.push((a_id, d_id)));
+}
+
+fn build_csr(
+    node_count: usize,
+    pairs: impl Iterator<Item = (usize, usize)> + Clone,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut offsets = vec![0usize; node_count + 1];
+    for (u, _) in pairs.clone() {
+        offsets[u + 1] += 1;
+    }
+    for i in 0..node_count {
+        offsets[i + 1] += offsets[i];
+    }
+    let total = offsets[node_count];
+    let mut adj = vec![0usize; total];
+    let mut cursor = offsets[..node_count].to_vec();
+    for (u, v) in pairs {
+        adj[cursor[u]] = v;
+        cursor[u] += 1;
+    }
+    (offsets, adj)
+}
+
+/// Compact CSR bipartite graph of CIDR overlaps between pending refill adds and unblocked dels.
+struct OverlapGraph {
+    add_offsets: Vec<usize>,
+    add_dels: Vec<usize>,
+    del_offsets: Vec<usize>,
+    del_adds: Vec<usize>,
+}
+
+impl OverlapGraph {
+    fn build(adds: &[SetOp], dels: &[SetOp]) -> Self {
+        let mut v4_a = Vec::new();
+        let mut v6_a = Vec::new();
+        for (idx, op) in adds.iter().enumerate() {
+            match elem_cidr(&op.elem) {
+                (IpAddr::V4(ip), len) => {
+                    let (s, e) = v4_range(ip, len);
+                    v4_a.push((s, e, idx));
+                }
+                (IpAddr::V6(ip), len) => {
+                    let (s, e) = v6_range(ip, len);
+                    v6_a.push((s, e, idx));
+                }
+            }
+        }
+        let mut v4_d = Vec::new();
+        let mut v6_d = Vec::new();
+        for (idx, op) in dels.iter().enumerate() {
+            match elem_cidr(&op.elem) {
+                (IpAddr::V4(ip), len) => {
+                    let (s, e) = v4_range(ip, len);
+                    v4_d.push((s, e, idx));
+                }
+                (IpAddr::V6(ip), len) => {
+                    let (s, e) = v6_range(ip, len);
+                    v6_d.push((s, e, idx));
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        sweep_overlaps(v4_a, v4_d, &mut edges);
+        sweep_overlaps(v6_a, v6_d, &mut edges);
+        let (add_offsets, add_dels) = build_csr(adds.len(), edges.iter().copied());
+        let (del_offsets, del_adds) = build_csr(dels.len(), edges.iter().map(|&(a, d)| (d, a)));
+        Self {
+            add_offsets,
+            add_dels,
+            del_offsets,
+            del_adds,
+        }
+    }
+
+    fn dels_of_add(&self, a: usize) -> &[usize] {
+        &self.add_dels[self.add_offsets[a]..self.add_offsets[a + 1]]
+    }
+
+    fn adds_of_del(&self, d: usize) -> &[usize] {
+        &self.del_adds[self.del_offsets[d]..self.del_offsets[d + 1]]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddTier {
+    DirectUnlock,
+    Progress,
+    Unrelated,
+}
+
+fn add_tier(unlock_count: usize, overlap_count: usize) -> AddTier {
+    if unlock_count > 0 {
+        AddTier::DirectUnlock
+    } else if overlap_count > 0 {
+        AddTier::Progress
+    } else {
+        AddTier::Unrelated
+    }
+}
+
+/// Incremental `O((A + D) log(A + D) + |E| log(A + D))` static/exempt replacement planner.
+///
+/// Tracks exact overlap dependencies incrementally on every add or delete so newly safe deletions
+/// unlock immediately after every swap at any scale (`STATIC_MAX = 65,536`), and spare capacity
+/// prefers additions that unlock overlapping old members over unrelated additions.
+struct StaticSyncPlanner {
+    adds: Vec<Option<SetOp>>,
+    dels: Vec<Option<SetOp>>,
+    graph: OverlapGraph,
+    del_dep_count: Vec<usize>,
+    /// XOR of active overlapping add IDs for each `d`; equals the sole blocker when `del_dep_count[d] == 1`.
+    del_dep_xor: Vec<usize>,
+    ready_dels: BTreeSet<usize>,
+    overlapping_dels: BTreeSet<usize>,
+    add_unlock_count: Vec<usize>,
+    add_overlap_count: Vec<usize>,
+    /// Tier 1: installing this add immediately makes at least one overlapping old member safe to delete.
+    direct_unlock_adds: BTreeSet<usize>,
+    /// Tier 2: installing this add reduces remaining overlap blockers on an old member.
+    progress_adds: BTreeSet<usize>,
+    /// Tier 3: unrelated addition overlapping no pending deletion.
+    unrelated_adds: BTreeSet<usize>,
+    pending_adds: usize,
+}
+
+impl StaticSyncPlanner {
+    fn build(refill_adds: Vec<SetOp>, candidate_dels: Vec<SetOp>, blocked_adds: &[(IpAddr, u8)]) -> Self {
+        let dels: Vec<SetOp> = if blocked_adds.is_empty() {
+            candidate_dels
         } else {
-            disjoint.push(op);
+            let blocked_idx = CidrIndex::build(blocked_adds.iter().copied());
+            candidate_dels
+                .into_iter()
+                .filter(|op| !blocked_idx.overlaps(elem_cidr(&op.elem)))
+                .collect()
+        };
+        let n_a = refill_adds.len();
+        let n_d = dels.len();
+        let graph = OverlapGraph::build(&refill_adds, &dels);
+        let mut del_dep_count = vec![0usize; n_d];
+        let mut del_dep_xor = vec![0usize; n_d];
+        let mut ready_dels = BTreeSet::new();
+        let mut overlapping_dels = BTreeSet::new();
+        let mut add_unlock_count = vec![0usize; n_a];
+        let mut add_overlap_count = vec![0usize; n_a];
+
+        for d in 0..n_d {
+            let blockers = graph.adds_of_del(d);
+            let mut xor = 0usize;
+            for &a in blockers {
+                xor ^= a;
+            }
+            del_dep_count[d] = blockers.len();
+            del_dep_xor[d] = xor;
+            if blockers.is_empty() {
+                ready_dels.insert(d);
+            } else {
+                overlapping_dels.insert(d);
+                if blockers.len() == 1 {
+                    add_unlock_count[xor] += 1;
+                }
+            }
+        }
+
+        let mut direct_unlock_adds = BTreeSet::new();
+        let mut progress_adds = BTreeSet::new();
+        let mut unrelated_adds = BTreeSet::new();
+        for a in 0..n_a {
+            let ov = graph.dels_of_add(a).len();
+            add_overlap_count[a] = ov;
+            match add_tier(add_unlock_count[a], ov) {
+                AddTier::DirectUnlock => {
+                    direct_unlock_adds.insert(a);
+                }
+                AddTier::Progress => {
+                    progress_adds.insert(a);
+                }
+                AddTier::Unrelated => {
+                    unrelated_adds.insert(a);
+                }
+            }
+        }
+
+        Self {
+            adds: refill_adds.into_iter().map(Some).collect(),
+            dels: dels.into_iter().map(Some).collect(),
+            graph,
+            del_dep_count,
+            del_dep_xor,
+            ready_dels,
+            overlapping_dels,
+            add_unlock_count,
+            add_overlap_count,
+            direct_unlock_adds,
+            progress_adds,
+            unrelated_adds,
+            pending_adds: n_a,
         }
     }
-    (disjoint, overlapping)
+
+    fn tier_set_mut(&mut self, tier: AddTier) -> &mut BTreeSet<usize> {
+        match tier {
+            AddTier::DirectUnlock => &mut self.direct_unlock_adds,
+            AddTier::Progress => &mut self.progress_adds,
+            AddTier::Unrelated => &mut self.unrelated_adds,
+        }
+    }
+
+    fn update_add_counts(&mut self, a: usize, d_unlock: isize, d_overlap: isize) {
+        if self.adds[a].is_none() {
+            return;
+        }
+        let old = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
+        self.add_unlock_count[a] = self.add_unlock_count[a].saturating_add_signed(d_unlock);
+        self.add_overlap_count[a] = self.add_overlap_count[a].saturating_add_signed(d_overlap);
+        let new = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
+        if old != new {
+            self.tier_set_mut(old).remove(&a);
+            self.tier_set_mut(new).insert(a);
+        }
+    }
+
+    fn remove_add(&mut self, a: usize) -> bool {
+        if self.adds[a].take().is_none() {
+            return false;
+        }
+        self.pending_adds = self.pending_adds.saturating_sub(1);
+        let tier = add_tier(self.add_unlock_count[a], self.add_overlap_count[a]);
+        self.tier_set_mut(tier).remove(&a);
+        true
+    }
+
+    fn has_ready_dels(&self) -> bool {
+        !self.ready_dels.is_empty()
+    }
+
+    fn has_overlapping_dels(&self) -> bool {
+        !self.overlapping_dels.is_empty()
+    }
+
+    fn all_dels_empty(&self) -> bool {
+        self.ready_dels.is_empty() && self.overlapping_dels.is_empty()
+    }
+
+    fn has_pending_adds(&self) -> bool {
+        self.pending_adds > 0
+    }
+
+    fn pending_adds_len(&self) -> usize {
+        self.pending_adds
+    }
+
+    fn collect_ready_dels(&self) -> (Vec<usize>, Vec<SetOp>) {
+        let mut ids = Vec::with_capacity(self.ready_dels.len());
+        let mut ops = Vec::with_capacity(self.ready_dels.len());
+        for &d in &self.ready_dels {
+            if let Some(op) = self.dels[d] {
+                ids.push(d);
+                ops.push(op);
+            }
+        }
+        (ids, ops)
+    }
+
+    fn first_overlapping_del(&self) -> Option<(usize, SetOp)> {
+        let &d = self.overlapping_dels.first()?;
+        Some((d, self.dels[d]?))
+    }
+
+    /// Selects the highest-priority active replacement overlapping `d` (preferring one that
+    /// directly unlocks an overlapping deletion, then lowest deterministic index).
+    fn preferred_add_for_del(&self, d: usize) -> Option<usize> {
+        self.graph
+            .adds_of_del(d)
+            .iter()
+            .copied()
+            .filter(|&a| self.adds[a].is_some())
+            .min_by_key(|&a| (self.add_unlock_count[a] == 0, a))
+    }
+
+    fn extend_from_tier(tier: &BTreeSet<usize>, limit: usize, skip: Option<usize>, out: &mut Vec<usize>) {
+        for &a in tier {
+            if out.len() >= limit {
+                break;
+            }
+            if Some(a) != skip {
+                out.push(a);
+            }
+        }
+    }
+
+    fn take_refill_batch(&self, limit: usize, preferred: Option<usize>) -> (Vec<usize>, Vec<SetOp>) {
+        let n = limit.min(self.pending_adds);
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let mut ids = Vec::with_capacity(n);
+        let skip = preferred.filter(|&a| self.adds[a].is_some());
+        if let Some(a) = skip {
+            ids.push(a);
+        }
+        Self::extend_from_tier(&self.direct_unlock_adds, n, skip, &mut ids);
+        Self::extend_from_tier(&self.progress_adds, n, skip, &mut ids);
+        Self::extend_from_tier(&self.unrelated_adds, n, skip, &mut ids);
+        let ops = ids.iter().filter_map(|&a| self.adds[a]).collect();
+        (ids, ops)
+    }
+
+    /// Marks `a` installed and immediately unlocks any overlapping deletions whose last blocker
+    /// just landed, or promotes the remaining sole blocker of 2->1 deletions into `DirectUnlock`.
+    fn on_add_installed(&mut self, a: usize) {
+        if !self.remove_add(a) {
+            return;
+        }
+        let start = self.graph.add_offsets[a];
+        let end = self.graph.add_offsets[a + 1];
+        for idx in start..end {
+            let d = self.graph.add_dels[idx];
+            if self.dels[d].is_none() {
+                continue;
+            }
+            self.del_dep_count[d] -= 1;
+            self.del_dep_xor[d] ^= a;
+            match self.del_dep_count[d] {
+                0 => {
+                    self.overlapping_dels.remove(&d);
+                    self.ready_dels.insert(d);
+                }
+                1 => {
+                    let sole = self.del_dep_xor[d];
+                    self.update_add_counts(sole, 1, 0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Marks `d` resolved (deleted, permanently rejected, or permanently blocked) and decrements
+    /// overlap/unlock counts on its remaining active add neighbors.
+    fn on_del_resolved(&mut self, d: usize) {
+        if self.dels[d].take().is_none() {
+            return;
+        }
+        if self.del_dep_count[d] == 0 {
+            self.ready_dels.remove(&d);
+            return;
+        }
+        self.overlapping_dels.remove(&d);
+        let d_unlock = if self.del_dep_count[d] == 1 { -1 } else { 0 };
+        let start = self.graph.del_offsets[d];
+        let end = self.graph.del_offsets[d + 1];
+        for idx in start..end {
+            let other_a = self.graph.del_adds[idx];
+            self.update_add_counts(other_a, d_unlock, -1);
+        }
+    }
+
+    /// Marks `a` permanently blocked for this pass (non-`set_full`, non-transport failure) and
+    /// preserves every overlapping old member by removing it from deletion queues.
+    fn on_add_blocked(&mut self, a: usize) {
+        if !self.remove_add(a) {
+            return;
+        }
+        let start = self.graph.add_offsets[a];
+        let end = self.graph.add_offsets[a + 1];
+        for idx in start..end {
+            let d = self.graph.add_dels[idx];
+            self.on_del_resolved(d);
+        }
+    }
 }
 
 struct StaticSyncState {
@@ -719,11 +1120,12 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Add before deleting to keep coverage continuous. Uses [`CidrIndex`] to partition obsolete
-    /// members so disjoint revocations run first, verified `set_full`-eligible additions refill
-    /// immediately upon freed capacity, dependencies are recomputed from actual refill outcomes
-    /// before issuing later deletes, and overlapping coverage is preserved except for an
-    /// unavoidable single swap when full.
+    /// Add before deleting to keep coverage continuous. Uses [`StaticSyncPlanner`] to track CIDR
+    /// overlap dependencies incrementally in `O((N + M) log(N + M))`, run disjoint revocations
+    /// first, refill verified `set_full`-eligible additions immediately upon freed capacity
+    /// (preferring replacements that unlock overlapping old members over unrelated additions),
+    /// unlock newly safe deletions after every single swap at any scale, and fall back to an
+    /// unavoidable single swap only when genuinely full with no disjoint deletions left.
     fn update_static_members(
         &self,
         set: &'static str,
@@ -746,10 +1148,18 @@ impl<B: Backend> Engine<B> {
         drop(have);
         drop(add_cidrs);
 
-        if !candidate_dels.is_empty() {
-            self.run_static_dels_and_refill(candidate_dels, &mut st);
-        }
-        if !st.refill_adds.is_empty() {
+        let pending_adds = if candidate_dels.is_empty() {
+            st.refill_adds.len()
+        } else {
+            let mut planner = StaticSyncPlanner::build(
+                std::mem::take(&mut st.refill_adds),
+                candidate_dels,
+                &st.blocked_adds,
+            );
+            self.run_static_dels_and_refill(&mut planner, &mut st);
+            planner.pending_adds_len()
+        };
+        if pending_adds > 0 {
             return st.failed.or(st.refill_transport_error).or(st.capacity_error);
         }
         st.failed
@@ -799,39 +1209,24 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Runs static/exempt deletions preferring disjoint revocations first, refilling verified
-    /// `set_full`-eligible additions immediately upon freed capacity, recomputing overlap
-    /// dependencies from actual refill outcomes, and falling back to an unavoidable single swap
-    /// only when full with no disjoint deletions left.
-    fn run_static_dels_and_refill(&self, candidate_dels: Vec<SetOp>, st: &mut StaticSyncState) {
-        let (mut disjoint_dels, mut overlapping_dels) = partition_static_dels(candidate_dels, st);
+    /// `set_full`-eligible additions immediately upon freed capacity (preferring unlocking
+    /// replacements), and falling back to an unavoidable single swap only when full with no
+    /// disjoint deletions left.
+    fn run_static_dels_and_refill(&self, planner: &mut StaticSyncPlanner, st: &mut StaticSyncState) {
         let mut available_slots = 0usize;
         let mut del_retries = 0usize;
-        let mut swaps = 0usize;
 
         loop {
-            if !disjoint_dels.is_empty() {
-                if !self.run_disjoint_del_step(
-                    &mut disjoint_dels,
-                    &mut overlapping_dels,
-                    st,
-                    &mut available_slots,
-                    &mut del_retries,
-                ) {
+            if planner.has_ready_dels() {
+                if !self.run_disjoint_del_step(planner, st, &mut available_slots, &mut del_retries) {
                     break;
                 }
                 continue;
             }
-            if overlapping_dels.is_empty() {
+            if !planner.has_overlapping_dels() {
                 break;
             }
-            swaps += 1;
-            if !self.run_single_swap_step(
-                &mut disjoint_dels,
-                &mut overlapping_dels,
-                st,
-                &mut available_slots,
-                swaps,
-            ) {
+            if !self.run_single_swap_step(planner, st, &mut available_slots) {
                 break;
             }
         }
@@ -839,26 +1234,17 @@ impl<B: Backend> Engine<B> {
 
     fn run_disjoint_del_step(
         &self,
-        disjoint_dels: &mut Vec<SetOp>,
-        overlapping_dels: &mut Vec<SetOp>,
+        planner: &mut StaticSyncPlanner,
         st: &mut StaticSyncState,
         available_slots: &mut usize,
         del_retries: &mut usize,
     ) -> bool {
-        let (round_freed, resolved, unresolved_transport) =
-            self.run_static_del_round(disjoint_dels, &mut st.failed);
+        let (round_freed, resolved, unresolved_transport) = self.run_ready_del_round(planner, &mut st.failed);
         *available_slots += round_freed;
 
-        let all_dels_empty = disjoint_dels.is_empty() && overlapping_dels.is_empty();
-        if (round_freed > 0 || all_dels_empty) && *available_slots > 0 && !st.refill_adds.is_empty() {
-            let before = (st.refill_adds.len(), st.blocked_adds.len());
-            self.refill_static_adds(st, available_slots, all_dels_empty);
-            if !overlapping_dels.is_empty() && (st.refill_adds.len(), st.blocked_adds.len()) != before {
-                let (newly_disjoint, still_overlapping) =
-                    partition_static_dels(std::mem::take(overlapping_dels), st);
-                disjoint_dels.extend(newly_disjoint);
-                *overlapping_dels = still_overlapping;
-            }
+        let all_dels_empty = planner.all_dels_empty();
+        if (round_freed > 0 || all_dels_empty) && *available_slots > 0 && planner.has_pending_adds() {
+            self.refill_static_adds(planner, st, available_slots, None);
         }
         let Some(reason) = unresolved_transport else {
             // A successful refill can make more deletions eligible for their first attempt.
@@ -874,53 +1260,39 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Performs at most one unavoidable overlapping deletion + immediate refill when the set is
-    /// genuinely full (`available_slots == 0`) with no disjoint deletions left, then recomputes
-    /// overlap dependencies from the actual refill outcome.
+    /// genuinely full (`available_slots == 0`) with no disjoint deletions left; installing the
+    /// replacement incrementally unlocks any newly safe overlapping deletions right away.
     fn run_single_swap_step(
         &self,
-        disjoint_dels: &mut Vec<SetOp>,
-        overlapping_dels: &mut Vec<SetOp>,
+        planner: &mut StaticSyncPlanner,
         st: &mut StaticSyncState,
         available_slots: &mut usize,
-        swaps: usize,
     ) -> bool {
         if *available_slots > 0
-            || st.refill_adds.is_empty()
+            || !planner.has_pending_adds()
             || st.refill_transport_error.is_some()
             || st.capacity_error.is_none()
         {
             return false;
         }
-        let target = overlapping_dels.remove(0);
-        let target_cidr = elem_cidr(&target.elem);
-        let mut single = vec![target];
+        let Some((target_d, target_op)) = planner.first_overlapping_del() else {
+            return false;
+        };
+        let mut single = vec![target_op];
         let freed = self.delete_single_with_retry(&mut single, st);
         if freed == 0 {
-            return single.is_empty();
+            if single.is_empty() {
+                planner.on_del_resolved(target_d);
+                return true;
+            }
+            return false;
         }
+        let preferred_add = planner.preferred_add_for_del(target_d);
+        planner.on_del_resolved(target_d);
         *available_slots += freed;
-        if let Some(pos) = st
-            .refill_adds
-            .iter()
-            .position(|op| cidrs_overlap(elem_cidr(&op.elem), target_cidr))
-        {
-            st.refill_adds.swap(0, pos);
-        }
-        let before = (st.refill_adds.len(), st.blocked_adds.len());
-        self.refill_static_adds(st, available_slots, overlapping_dels.is_empty());
-        let after = (st.refill_adds.len(), st.blocked_adds.len());
-        let should_repartition = !overlapping_dels.is_empty()
-            && (st.refill_adds.is_empty()
-                || after.1 > before.1
-                || st.refill_adds.len() <= 256
-                || swaps.is_multiple_of(64));
-        if should_repartition {
-            let (newly_disjoint, still_overlapping) =
-                partition_static_dels(std::mem::take(overlapping_dels), st);
-            *disjoint_dels = newly_disjoint;
-            *overlapping_dels = still_overlapping;
-        }
-        after != before
+        let before = planner.pending_adds_len();
+        self.refill_static_adds(planner, st, available_slots, preferred_add);
+        planner.pending_adds_len() < before
     }
 
     fn delete_single_with_retry(&self, single: &mut Vec<SetOp>, st: &mut StaticSyncState) -> usize {
@@ -939,6 +1311,39 @@ impl<B: Backend> Engine<B> {
             retries += 1;
         }
         0
+    }
+
+    fn run_ready_del_round(
+        &self,
+        planner: &mut StaticSyncPlanner,
+        failed: &mut Option<String>,
+    ) -> (usize, usize, Option<String>) {
+        let (ids, ops) = planner.collect_ready_dels();
+        let mut results = self.b.ipset_del_ctl(&ops).into_iter();
+        let mut round_freed = 0usize;
+        let mut resolved = 0usize;
+        let mut unresolved_transport: Option<String> = None;
+        for d in ids {
+            match results.next() {
+                Some(Ok(())) => {
+                    planner.on_del_resolved(d);
+                    round_freed += 1;
+                    resolved += 1;
+                }
+                Some(Err(e)) if !e.is_transport() => {
+                    failed.get_or_insert_with(|| e.reason());
+                    planner.on_del_resolved(d);
+                    resolved += 1;
+                }
+                Some(Err(e)) => {
+                    unresolved_transport.get_or_insert_with(|| e.reason());
+                }
+                None => {
+                    unresolved_transport.get_or_insert_with(|| "short_batch".into());
+                }
+            }
+        }
+        (round_freed, resolved, unresolved_transport)
     }
 
     fn run_static_del_round(
@@ -975,56 +1380,62 @@ impl<B: Backend> Engine<B> {
 
     fn run_static_refill_round(
         &self,
+        planner: &mut StaticSyncPlanner,
         st: &mut StaticSyncState,
         send_len: usize,
         available_slots: &mut usize,
+        preferred_add: Option<usize>,
     ) -> (usize, bool, Option<String>) {
-        let tail = st.refill_adds.split_off(send_len);
-        let mut results = self.b.ipset_add_ctl(&st.refill_adds).into_iter();
+        let (ids, ops) = planner.take_refill_batch(send_len, preferred_add);
+        let mut results = self.b.ipset_add_ctl(&ops).into_iter();
         let mut resolved = 0usize;
         let mut hit_full = false;
         let mut round_transport: Option<String> = None;
-        st.refill_adds.retain(|op| match results.next() {
-            Some(Ok(())) => {
-                *available_slots = available_slots.saturating_sub(1);
-                resolved += 1;
-                false
+        for a in ids {
+            match results.next() {
+                Some(Ok(())) => {
+                    planner.on_add_installed(a);
+                    *available_slots = available_slots.saturating_sub(1);
+                    resolved += 1;
+                }
+                Some(Err(e)) if e.is_set_full() => {
+                    st.capacity_error = Some(e.reason());
+                    hit_full = true;
+                    resolved += 1;
+                }
+                Some(Err(e)) if !e.is_transport() => {
+                    st.failed.get_or_insert_with(|| e.reason());
+                    planner.on_add_blocked(a);
+                    resolved += 1;
+                }
+                Some(Err(e)) => {
+                    round_transport.get_or_insert_with(|| e.reason());
+                }
+                None => {
+                    round_transport.get_or_insert_with(|| "short_batch".into());
+                }
             }
-            Some(Err(e)) if e.is_set_full() => {
-                st.capacity_error = Some(e.reason());
-                hit_full = true;
-                resolved += 1;
-                true
-            }
-            Some(Err(e)) if !e.is_transport() => {
-                st.failed.get_or_insert_with(|| e.reason());
-                st.blocked_adds.push(elem_cidr(&op.elem));
-                resolved += 1;
-                false
-            }
-            Some(Err(e)) => {
-                round_transport.get_or_insert_with(|| e.reason());
-                true
-            }
-            None => {
-                round_transport.get_or_insert_with(|| "short_batch".into());
-                true
-            }
-        });
-        st.refill_adds.extend(tail);
+        }
         (resolved, hit_full, round_transport)
     }
 
-    fn refill_static_adds(&self, st: &mut StaticSyncState, available_slots: &mut usize, dels_empty: bool) {
+    fn refill_static_adds(
+        &self,
+        planner: &mut StaticSyncPlanner,
+        st: &mut StaticSyncState,
+        available_slots: &mut usize,
+        mut preferred_add: Option<usize>,
+    ) {
         let mut refill_retries = 0usize;
-        while *available_slots > 0 && !st.refill_adds.is_empty() {
+        while *available_slots > 0 && planner.has_pending_adds() {
+            let dels_empty = planner.all_dels_empty();
             let send_len = if dels_empty {
-                st.refill_adds.len()
+                planner.pending_adds_len()
             } else {
-                (*available_slots).min(st.refill_adds.len())
+                (*available_slots).min(planner.pending_adds_len())
             };
             let (resolved, hit_full, round_transport) =
-                self.run_static_refill_round(st, send_len, available_slots);
+                self.run_static_refill_round(planner, st, send_len, available_slots, preferred_add.take());
             if hit_full {
                 *available_slots = 0;
                 return;
@@ -1843,5 +2254,56 @@ mod tests {
             IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0x0db8, 2, 0, 0, 0, 0, 0)),
             48
         )));
+    }
+
+    #[test]
+    fn static_sync_planner_promotes_sole_blockers_and_cleans_up_blocked_adds() {
+        let op = |s: &str, len: u8| SetOp {
+            set: sets::STATIC4,
+            elem: Elem::net(s.parse().unwrap(), len),
+            timeout: None,
+        };
+        // d0 (10.0.0.0/24) is blocked by TWO halves: a1 (10.0.0.0/25) and a2 (10.0.0.128/25).
+        // d1 (10.1.0.0/24) is blocked by ONE replacement: a3 (10.1.0.1/32).
+        // a0 (1.1.1.1/32) is unrelated and sorts first.
+        let adds = vec![
+            op("1.1.1.1", 32),
+            op("10.0.0.0", 25),
+            op("10.0.0.128", 25),
+            op("10.1.0.1", 32),
+        ];
+        let dels = vec![op("10.0.0.0", 24), op("10.1.0.0", 24)];
+        let mut p = StaticSyncPlanner::build(adds, dels, &[]);
+        assert!(!p.has_ready_dels());
+        assert_eq!(p.overlapping_dels.len(), 2);
+
+        // Tier 1 (direct unlock: a3) beats Tier 2 (progress: a1, a2) and Tier 3 (unrelated: a0).
+        let (ids, _) = p.take_refill_batch(1, None);
+        assert_eq!(
+            ids,
+            vec![3],
+            "direct unlock add must precede progress and unrelated adds"
+        );
+        p.on_add_installed(3);
+        assert!(p.ready_dels.contains(&1), "installing a3 immediately unlocks d1");
+        p.on_del_resolved(1);
+
+        // Next spare slot prefers Tier 2 (progress: a1) over Tier 3 (unrelated: a0).
+        let (ids, _) = p.take_refill_batch(1, None);
+        assert_eq!(ids, vec![1], "progress add must precede unrelated add");
+        p.on_add_installed(1);
+        // Removing one of d0's two blockers promotes the sole remaining blocker (a2) to Tier 1!
+        assert!(
+            p.direct_unlock_adds.contains(&2),
+            "2->1 dep transition must promote sole blocker a2 via del_dep_xor"
+        );
+        let (ids, _) = p.take_refill_batch(1, None);
+        assert_eq!(ids, vec![2]);
+
+        // If a2 fails permanently (non-transport), d0 is preserved (removed from overlapping_dels).
+        p.on_add_blocked(2);
+        assert!(p.all_dels_empty());
+        let (ids, _) = p.take_refill_batch(1, None);
+        assert_eq!(ids, vec![0], "unrelated add remains available last");
     }
 }

@@ -18,6 +18,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use picket_api::helper::{
@@ -303,12 +304,28 @@ fn lock(m: &Mutex<DumpStore>) -> std::sync::MutexGuard<'_, DumpStore> {
 const MAX_FOREIGN: usize = 4096;
 /// Maximum bounded fresh-socket retries for transport-interrupted foreign-member cleanup.
 const MAX_FOREIGN_DEL_RETRIES: usize = 3;
-/// Absolute per-request monotonic budget covering header read, socket setup, listing, every
-/// foreign-member cleanup datagram/retry, and final header confirmation. The edge's `dump`
-/// request timeout is 10 s; keeping the helper's hard deadline at 8 s preserves headroom for
-/// framing and guarantees a slow or failing single-set cleanup fails closed with `HelperError`
-/// (isolating that set) instead of breaching the edge's RPC deadline and dropping control.
-const DUMP_REQUEST_BUDGET: Duration = Duration::from_secs(8);
+/// Absolute per-request monotonic budget covering protocol dispatch, blocking-pool wait, shared
+/// `ctl` lock acquisition, header read, socket setup, listing, every foreign-member cleanup
+/// datagram/retry, and final header confirmation. The edge's `dump` request timeout is 10 s;
+/// keeping the helper's hard deadline at 8 s preserves headroom for framing and guarantees a slow
+/// or failing single-set cleanup fails closed with `HelperError` (isolating that set) instead of
+/// breaching the edge's RPC deadline and dropping control.
+pub const DUMP_REQUEST_BUDGET: Duration = Duration::from_secs(8);
+
+fn stop_requested<B: Backend + ?Sized>(
+    b: &B,
+    deadline: Option<Duration>,
+    cancelled: Option<&AtomicBool>,
+) -> bool {
+    cancelled.is_some_and(|c| c.load(Ordering::Acquire)) || deadline.is_some_and(|limit| b.mono() >= limit)
+}
+
+fn deadline_exceeded_error() -> HelperError {
+    HelperError {
+        code: error_code::INTERNAL.into(),
+        message: "dump request deadline exceeded".into(),
+    }
+}
 
 struct ForeignCleanup {
     deleted: usize,
@@ -317,66 +334,82 @@ struct ForeignCleanup {
     only_missing_set: bool,
 }
 
+fn apply_foreign_del_results(
+    ops: &mut Vec<SetOp>,
+    results: Vec<Result<(), IpsetError>>,
+    cleanup: &mut ForeignCleanup,
+) -> (usize, Option<String>) {
+    let mut iter = results.into_iter();
+    let mut resolved = 0usize;
+    let mut transport_err: Option<String> = None;
+    ops.retain(|_| match iter.next() {
+        Some(Ok(())) => {
+            cleanup.deleted += 1;
+            resolved += 1;
+            false
+        }
+        Some(Err(e)) if !e.is_transport() => {
+            cleanup.only_missing_set &= e.is_no_set();
+            cleanup.failed += 1;
+            cleanup.first_error.get_or_insert_with(|| e.reason());
+            resolved += 1;
+            false
+        }
+        Some(Err(e)) => {
+            transport_err.get_or_insert_with(|| e.reason());
+            true
+        }
+        None => {
+            transport_err.get_or_insert_with(|| "short_batch".into());
+            true
+        }
+    });
+    (resolved, transport_err)
+}
+
 /// Deletes omitted wider-prefix members with exact result-length accounting and bounded
-/// fresh-socket recovery for transport-interrupted chunks within an optional absolute `deadline`.
+/// fresh-socket recovery for transport-interrupted chunks while `stopped()` remains false.
 fn delete_foreign_with(
     mut ops: Vec<SetOp>,
-    deadline: Option<Duration>,
-    mut now: impl FnMut() -> Duration,
+    mut stopped: impl FnMut() -> bool,
     mut del: impl FnMut(&[SetOp]) -> Vec<Result<(), IpsetError>>,
 ) -> ForeignCleanup {
-    let mut deleted = 0usize;
-    let mut failed = 0usize;
-    let mut first_error: Option<String> = None;
-    let mut only_missing_set = true;
+    let mut cleanup = ForeignCleanup {
+        deleted: 0,
+        failed: 0,
+        first_error: None,
+        only_missing_set: true,
+    };
     let mut retries = 0usize;
 
     while !ops.is_empty() {
-        let mut results = del(&ops).into_iter();
-        let mut resolved = 0usize;
-        let mut transport_err: Option<String> = None;
-        ops.retain(|_| match results.next() {
-            Some(Ok(())) => {
-                deleted += 1;
-                resolved += 1;
-                false
-            }
-            Some(Err(e)) if !e.is_transport() => {
-                only_missing_set &= e.is_no_set();
-                failed += 1;
-                first_error.get_or_insert_with(|| e.reason());
-                resolved += 1;
-                false
-            }
-            Some(Err(e)) => {
-                transport_err.get_or_insert_with(|| e.reason());
-                true
-            }
-            None => {
-                transport_err.get_or_insert_with(|| "short_batch".into());
-                true
-            }
-        });
+        if stopped() {
+            cleanup.only_missing_set = false;
+            cleanup.failed += ops.len();
+            cleanup
+                .first_error
+                .get_or_insert_with(|| IpsetError::Timeout.reason());
+            break;
+        }
+        let results = del(&ops);
+        let (resolved, transport_err) = apply_foreign_del_results(&mut ops, results, &mut cleanup);
         if ops.is_empty() {
             break;
         }
-        let deadline_reached = deadline.is_some_and(|limit| now() >= limit);
-        if (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES || deadline_reached {
-            only_missing_set = false;
-            failed += ops.len();
-            if let Some(reason) = transport_err {
-                first_error.get_or_insert(reason);
+        let is_stopped = stopped();
+        let stop_retry = (retries > 0 && resolved == 0) || retries >= MAX_FOREIGN_DEL_RETRIES || is_stopped;
+        if stop_retry {
+            cleanup.only_missing_set = false;
+            cleanup.failed += ops.len();
+            let reason = transport_err.or_else(|| is_stopped.then(|| IpsetError::Timeout.reason()));
+            if let Some(reason) = reason {
+                cleanup.first_error.get_or_insert(reason);
             }
             break;
         }
         retries += 1;
     }
-    ForeignCleanup {
-        deleted,
-        failed,
-        first_error,
-        only_missing_set,
-    }
+    cleanup
 }
 
 fn cleanup_foreign<B: Backend + ?Sized>(
@@ -385,9 +418,13 @@ fn cleanup_foreign<B: Backend + ?Sized>(
     foreign: Vec<Elem>,
     foreign_over: usize,
     deadline: Option<Duration>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(), HelperError> {
     if foreign.is_empty() {
         return Ok(());
+    }
+    if stop_requested(b, deadline, cancelled) {
+        return Err(deadline_exceeded_error());
     }
     let ops: Vec<SetOp> = foreign
         .into_iter()
@@ -399,8 +436,7 @@ fn cleanup_foreign<B: Backend + ?Sized>(
         .collect();
     let cleanup = delete_foreign_with(
         ops,
-        deadline,
-        || b.mono(),
+        || stop_requested(b, deadline, cancelled),
         |batch| b.ipset_del_ctl_before(batch, deadline),
     );
     if cleanup.failed > 0 {
@@ -415,7 +451,10 @@ fn cleanup_foreign<B: Backend + ?Sized>(
         );
         // A deletion can race with set replacement. Only a fresh header within the request
         // deadline can confirm absence.
-        let code = if cleanup.only_missing_set && matches!(b.ipset_header_before(set, deadline), Ok(None)) {
+        let code = if cleanup.only_missing_set
+            && !stop_requested(b, deadline, cancelled)
+            && matches!(b.ipset_header_before(set, deadline), Ok(None))
+        {
             error_code::NO_SET
         } else {
             error_code::INTERNAL
@@ -469,15 +508,28 @@ fn take_with_deadline<B: Backend + ?Sized>(
     b: &B,
     set: &'static str,
     deadline: Option<Duration>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<(Rows, ExpiryIndex), HelperError> {
+    if stop_requested(b, deadline, cancelled) {
+        return Err(deadline_exceeded_error());
+    }
     let cap = sets::MAXELEM as usize;
     // Sized from the header (expired entries not yet collected included), so the copy isn't
-    // built by doubling; a failed header read just starts small (unless the request deadline
-    // already elapsed, which the bounded list immediately reports).
+    // built by doubling; a failed header read just starts small unless the request deadline
+    // already elapsed or cancellation fired.
     let expect = match b.ipset_header_before(set, deadline) {
         Ok(Some(h)) => (h.elements.unwrap_or(0) as usize).min(cap),
+        Err(e) if stop_requested(b, deadline, cancelled) => {
+            return Err(HelperError {
+                code: error_code::INTERNAL.into(),
+                message: e.to_string(),
+            });
+        }
         _ => 0,
     };
+    if stop_requested(b, deadline, cancelled) {
+        return Err(deadline_exceeded_error());
+    }
     let mut rows = Rows::new(set, expect);
     let mut expiry = ExpiryIndex::new();
     let mut over = 0usize;
@@ -540,7 +592,7 @@ fn take_with_deadline<B: Backend + ?Sized>(
             });
         }
     }
-    cleanup_foreign(b, set, foreign, foreign_over, deadline)?;
+    cleanup_foreign(b, set, foreign, foreign_over, deadline, cancelled)?;
     Ok((rows, expiry))
 }
 
@@ -559,15 +611,24 @@ pub fn page<B: Backend + ?Sized>(
     b: &B,
     req: &DumpRequest,
 ) -> Result<DumpResponse, HelperError> {
-    page_with_budget(store, b, req, Some(DUMP_REQUEST_BUDGET))
+    let deadline = b.mono().saturating_add(DUMP_REQUEST_BUDGET);
+    page_before(store, b, req, Some(deadline), None)
 }
 
-fn page_with_budget<B: Backend + ?Sized>(
+/// Serves one `dump` page bounded by a pre-captured absolute monotonic `deadline` (from protocol
+/// dispatch) and an optional cancellation flag so blocking-pool queue delays, shared `ctl` lock
+/// waits, listing, and foreign-member cleanup all share one end-to-end budget and stop cleanly
+/// without leaving a detached worker mutating kernel sets or leaking a snapshot slot.
+pub fn page_before<B: Backend + ?Sized>(
     store: &Mutex<DumpStore>,
     b: &B,
     req: &DumpRequest,
-    budget: Option<Duration>,
+    deadline: Option<Duration>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<DumpResponse, HelperError> {
+    if stop_requested(b, deadline, cancelled) {
+        return Err(deadline_exceeded_error());
+    }
     let set = sets::TIMED
         .iter()
         .copied()
@@ -583,10 +644,12 @@ fn page_with_budget<B: Backend + ?Sized>(
     // `used` under the lock after capture.
     let (mut st, pos, id, offset, now) = match &req.cursor {
         None => {
-            let deadline = budget.map(|d| b.mono().saturating_add(d));
             // The slot is taken before the listing, so copies being built count too.
             let slot = reserve(store, b)?;
-            let (rows, expiry) = take_with_deadline(b, set, deadline)?;
+            let (rows, expiry) = take_with_deadline(b, set, deadline, cancelled)?;
+            if stop_requested(b, deadline, cancelled) {
+                return Err(deadline_exceeded_error());
+            }
             let mut st = lock(store);
             let now = b.mono();
             slot.into_kept(&mut st);
@@ -642,6 +705,17 @@ fn page_with_budget<B: Backend + ?Sized>(
         None
     };
     Ok(DumpResponse { entries, next_cursor })
+}
+
+#[cfg(test)]
+fn page_with_budget<B: Backend + ?Sized>(
+    store: &Mutex<DumpStore>,
+    b: &B,
+    req: &DumpRequest,
+    budget: Option<Duration>,
+) -> Result<DumpResponse, HelperError> {
+    let deadline = budget.map(|d| b.mono().saturating_add(d));
+    page_before(store, b, req, deadline, None)
 }
 
 #[cfg(test)]
@@ -1025,7 +1099,7 @@ mod tests {
             cursor: None,
             limit: 2,
         };
-        let dump_a = page(&store, &*b, &req6).unwrap();
+        let dump_a = page_with_budget(&store, &*b, &req6, None).unwrap();
         assert_eq!(dump_a.entries.len(), 2);
         assert_eq!(dump_a.entries[0].timeout_s, 1);
         assert_eq!(dump_a.entries[1].timeout_s, 2);
@@ -1848,8 +1922,7 @@ mod tests {
             .collect();
         let short = delete_foreign_with(
             dummy_ops.clone(),
-            None,
-            || Duration::ZERO,
+            || false,
             |batch| {
                 if batch.len() == 4 {
                     vec![Ok(()), Ok(())] // 2 missing entries -> short_batch
@@ -1865,8 +1938,7 @@ mod tests {
 
         let mixed = delete_foreign_with(
             dummy_ops.clone(),
-            None,
-            || Duration::ZERO,
+            || false,
             |_| {
                 vec![
                     Err(IpsetError::Kernel(1)),
@@ -1881,18 +1953,12 @@ mod tests {
 
         let missing = delete_foreign_with(
             dummy_ops.clone(),
-            None,
-            || Duration::ZERO,
+            || false,
             |ops| vec![Err(IpsetError::Kernel(2)); ops.len()],
         );
         assert!(missing.only_missing_set);
 
-        let over_err = delete_foreign_with(
-            dummy_ops,
-            None,
-            || Duration::ZERO,
-            |_| vec![Err(IpsetError::Kernel(1)); 10],
-        );
+        let over_err = delete_foreign_with(dummy_ops, || false, |_| vec![Err(IpsetError::Kernel(1)); 10]);
         assert_eq!(over_err.deleted, 0);
         assert_eq!(over_err.failed, 4);
         assert_eq!(over_err.first_error.as_deref(), Some("permission"));
@@ -2163,5 +2229,176 @@ mod tests {
         assert!(p.next_cursor.is_some());
         assert_eq!(b.st().ctl_log.as_ref().unwrap().len(), 2);
         assert_eq!(b.members("picket4").len(), 3);
+    }
+
+    #[test]
+    fn dump_enforces_end_to_end_deadline_across_queue_delay_ctl_lock_and_cancellation() {
+        let make_wide = |i: u32| Elem {
+            ip: Ipv4Addr::new(10, 9, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+            cidr2: Some(24),
+        };
+        let add_foreign = |b: &FakeBackend, count: u32| {
+            let ops: Vec<SetOp> = (0..count)
+                .map(|i| SetOp {
+                    set: "picket4",
+                    elem: make_wide(i),
+                    timeout: Some(300),
+                })
+                .collect();
+            assert!(b.ipset_add(&ops).iter().all(|r| r.is_ok()));
+        };
+
+        // 1. Pre-expired deadline (request sat in blocking queue past budget): fails closed with
+        //    INTERNAL without touching DumpStore (existing cursor stays intact), calling ctl, or
+        //    running foreign-member cleanup.
+        let b = setup(3);
+        add_foreign(&b, 4);
+        let store = Mutex::new(DumpStore::default());
+        let g4_spec = CreateSpec {
+            name: "picket-g4".into(),
+            set_type: SetType::HashIp,
+            family: SetFamily::Inet,
+            revision: 0,
+            timeout: Some(300),
+            maxelem: sets::MAXELEM,
+        };
+        b.ipset_create(&g4_spec).unwrap();
+        assert!(
+            b.ipset_add(&[
+                SetOp {
+                    set: "picket-g4",
+                    elem: Elem::ip(Ipv4Addr::new(8, 8, 8, 8).into()),
+                    timeout: Some(120),
+                },
+                SetOp {
+                    set: "picket-g4",
+                    elem: Elem::ip(Ipv4Addr::new(8, 8, 4, 4).into()),
+                    timeout: Some(120),
+                },
+            ])
+            .iter()
+            .all(|r| r.is_ok())
+        );
+        let g4_p1 = page(
+            &store,
+            &b,
+            &DumpRequest {
+                set: "picket-g4".into(),
+                cursor: None,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        assert!(g4_p1.next_cursor.is_some());
+
+        let dispatched_at = b.mono();
+        let deadline = dispatched_at + DUMP_REQUEST_BUDGET;
+        b.advance(DUMP_REQUEST_BUDGET); // queued for full 8 s before worker starts
+        b.st().ctl_deadline_calls = 0;
+        let err = page_before(&store, &b, &req(None, 10), Some(deadline), None).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(
+            b.st().ctl_deadline_calls,
+            0,
+            "expired queued dump must not touch ctl"
+        );
+        assert_eq!(b.members("picket4").len(), 3 + 4, "no foreign cleanup applied");
+        assert_eq!(store.lock().unwrap().listing, 0);
+        // Existing sibling snapshot stays intact (was not evicted by the expired request).
+        let g4_p2 = page(
+            &store,
+            &b,
+            &DumpRequest {
+                set: "picket-g4".into(),
+                cursor: g4_p1.next_cursor,
+                limit: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(g4_p2.entries.len(), 1);
+
+        // 2. Partial queue delay (6 s before starting) + 5 s delete timeout: total elapsed from
+        //    dispatch clamps to exact 8 s DUMP_REQUEST_BUDGET.
+        let b = setup(3);
+        add_foreign(&b, 10);
+        {
+            let mut st = b.st();
+            st.del_ctl_delay = Duration::from_secs(5);
+            st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        }
+        let t0 = b.mono();
+        let deadline = t0 + DUMP_REQUEST_BUDGET;
+        b.advance(Duration::from_secs(6));
+        let store = Mutex::new(DumpStore::default());
+        let err = page_before(&store, &b, &req(None, 10), Some(deadline), None).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        assert_eq!(store.lock().unwrap().listing, 0);
+
+        // 3. Shared `ctl` lock contention eats into the same absolute deadline:
+        //    6 s ctl lock wait on initial header + 5 s delete timeout clamps at exact 8 s;
+        //    9 s ctl lock wait fails immediately at 8 s with 0 socket opens and 0 deletions.
+        let b = setup(3);
+        add_foreign(&b, 4);
+        {
+            let mut st = b.st();
+            st.ctl_lock_delays.push_back(Duration::from_secs(6));
+            st.del_ctl_delay = Duration::from_secs(5);
+            st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        assert_eq!(store.lock().unwrap().listing, 0);
+
+        let b = setup(3);
+        add_foreign(&b, 4);
+        {
+            let mut st = b.st();
+            st.ctl_socket_open = false;
+            st.ctl_socket_opens = 0;
+            st.ctl_lock_delay = Duration::from_secs(9);
+        }
+        let t0 = b.mono();
+        let store = Mutex::new(DumpStore::default());
+        let err = page(&store, &b, &req(None, 10)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert_eq!(b.mono() - t0, DUMP_REQUEST_BUDGET);
+        assert_eq!(
+            b.st().ctl_socket_opens,
+            0,
+            "ctl lock timeout must abort before opening netlink socket"
+        );
+        assert_eq!(b.members("picket4").len(), 3 + 4);
+        assert_eq!(store.lock().unwrap().listing, 0);
+
+        // 4. Cancellation triggered right after listing stops cleanup cleanly with zero foreign
+        //    deletes applied and zero leaked DumpStore slots.
+        let b = setup(3);
+        add_foreign(&b, 5);
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancelled);
+        {
+            let mut st = b.st();
+            st.ctl_log = Some(Vec::new());
+            st.on_list_after = Some(Box::new(move |_| {
+                flag.store(true, Ordering::Release);
+            }));
+        }
+        let store = Mutex::new(DumpStore::default());
+        let deadline = b.mono() + DUMP_REQUEST_BUDGET;
+        let err = page_before(&store, &b, &req(None, 10), Some(deadline), Some(&cancelled)).unwrap_err();
+        assert_eq!(err.code, error_code::INTERNAL);
+        assert!(
+            b.st().ctl_log.as_ref().unwrap().is_empty(),
+            "cancelled worker must not apply foreign deletions after timeout"
+        );
+        assert_eq!(b.members("picket4").len(), 3 + 5);
+        assert_eq!(store.lock().unwrap().listing, 0);
+        assert!(store.lock().unwrap().snaps.is_empty());
     }
 }

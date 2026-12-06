@@ -562,3 +562,189 @@ async fn dump_pages_a_large_set_within_the_frame_limit() {
         .await;
     assert_eq!(r["data"]["code"], "cursor_expired");
 }
+
+#[test]
+fn dump_enforces_end_to_end_deadline_across_blocking_queue_and_cancels_queued_cleanup() {
+    use std::net::Ipv4Addr;
+    use std::sync::{Condvar, Mutex};
+
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::ipset::Elem;
+
+    // Single blocking thread lets us deterministically hold the blocking queue past `dump_timeout`.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let h = harness(ServerConfig {
+            dump_timeout: Duration::from_millis(200),
+            ..admin_cfg()
+        });
+        let wide1 = Elem {
+            ip: Ipv4Addr::new(10, 9, 0, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+            cidr2: Some(24),
+        };
+        let wide2 = Elem {
+            ip: Ipv4Addr::new(10, 10, 0, 0).into(),
+            cidr: Some(24),
+            ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+            cidr2: Some(24),
+        };
+        let host = Elem::host_pair(
+            Ipv4Addr::new(192, 168, 1, 10).into(),
+            Ipv4Addr::new(93, 184, 216, 34).into(),
+        );
+        assert!(
+            h.b.ipset_add(&[
+                SetOp {
+                    set: "picket4",
+                    elem: host,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: "picket4",
+                    elem: wide1,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: "picket4",
+                    elem: wide2,
+                    timeout: Some(300),
+                },
+                SetOp {
+                    set: "picket-g4",
+                    elem: Elem::ip(Ipv4Addr::new(8, 8, 8, 8).into()),
+                    timeout: Some(300),
+                },
+            ])
+            .iter()
+            .all(|r| r.is_ok())
+        );
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_blocker = Arc::clone(&gate);
+        let blocker = tokio::task::spawn_blocking(move || {
+            let (m, cv) = &*gate_blocker;
+            let mut g = m.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            while !g.1 {
+                g = cv.wait(g).unwrap();
+            }
+        });
+        // Wait until the single blocking thread is actively occupied.
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        h.b.st().ctl_deadline_calls = 0;
+        let mut c = Client::connect(&h).await;
+        let r = c.call("dump", json!({"set": "picket4", "limit": 10})).await;
+        assert_eq!(r["type"], "error", "{r}");
+        assert_eq!(r["data"]["code"], "internal", "{r}");
+
+        // Release the blocking thread and drain the cancelled dump closure.
+        {
+            let (m, cv) = &*gate;
+            let mut g = m.lock().unwrap();
+            g.1 = true;
+            cv.notify_all();
+        }
+        blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(
+            h.b.st().ctl_deadline_calls,
+            0,
+            "cancelled queued dump must not touch backend or apply detached cleanup"
+        );
+        assert_eq!(
+            h.b.members("picket4").len(),
+            3,
+            "wide-prefix entries remain untouched by timed-out worker"
+        );
+
+        // Sibling set and subsequent healthy dump succeed cleanly.
+        let g4 = c.call("dump", json!({"set": "picket-g4", "limit": 10})).await;
+        assert_eq!(g4["type"], "dump", "{g4}");
+        assert_eq!(g4["data"]["entries"].as_array().unwrap().len(), 1);
+
+        let p4 = c.call("dump", json!({"set": "picket4", "limit": 10})).await;
+        assert_eq!(p4["type"], "dump", "{p4}");
+        assert_eq!(p4["data"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            h.b.members("picket4").len(),
+            1,
+            "healthy follow-up dump cleans the two wide-prefix members"
+        );
+    });
+}
+
+#[tokio::test]
+async fn dump_enforces_ctl_lock_contention_budget_over_socket() {
+    use std::net::Ipv4Addr;
+
+    use picket_edge_helper::backend::{Backend, SetOp};
+    use picket_edge_helper::dump::DUMP_REQUEST_BUDGET;
+    use picket_edge_helper::ipset::{Elem, IpsetError};
+
+    let h = harness(admin_cfg());
+    let wide = Elem {
+        ip: Ipv4Addr::new(10, 9, 0, 0).into(),
+        cidr: Some(24),
+        ip2: Some(Ipv4Addr::new(203, 0, 113, 0).into()),
+        cidr2: Some(24),
+    };
+    assert!(
+        h.b.ipset_add(&[
+            SetOp {
+                set: "picket4",
+                elem: wide,
+                timeout: Some(300),
+            },
+            SetOp {
+                set: "picket-g4",
+                elem: Elem::ip(Ipv4Addr::new(8, 8, 8, 8).into()),
+                timeout: Some(300),
+            },
+        ])
+        .iter()
+        .all(|r| r.is_ok())
+    );
+    {
+        let mut st = h.b.st();
+        st.ctl_lock_delays.push_back(Duration::from_secs(6));
+        st.del_ctl_delay = Duration::from_secs(5);
+        st.del_ctl_faults.push_back((0, IpsetError::Timeout));
+    }
+    let t0 = h.b.mono();
+    let mut c = Client::connect(&h).await;
+    let r = c.call("dump", json!({"set": "picket4", "limit": 10})).await;
+    assert_eq!(r["type"], "error", "{r}");
+    assert_eq!(r["data"]["code"], "internal", "{r}");
+    assert_eq!(
+        h.b.mono() - t0,
+        DUMP_REQUEST_BUDGET,
+        "shared ctl lock wait + cleanup timeout must clamp to exact 8 s request deadline"
+    );
+
+    // Sibling set dumps cleanly immediately afterward.
+    {
+        let mut st = h.b.st();
+        st.ctl_lock_delays.clear();
+        st.del_ctl_delay = Duration::ZERO;
+    }
+    let g4 = c.call("dump", json!({"set": "picket-g4", "limit": 10})).await;
+    assert_eq!(g4["type"], "dump", "{g4}");
+    assert_eq!(g4["data"]["entries"].as_array().unwrap().len(), 1);
+}
