@@ -15,8 +15,8 @@ median [min–max] over the repeats stated; counts are as the run wrote them.
 | 2. Writes and compaction | how much more exact overlays compact; front-coded against legacy writes | **Whole-base replacement by default and retiring overlays: rejected** on writes. Physical writes, journal included, and fixed partitions: open. |
 | 5. Rich-rule cost | binary pays past ~5% of activation CPU or 2× charged RAM | **RAM past 2× on every modifier-heavy fixture**, and, by estimate, CPU past 5% for lists with PSL entities: #67. The no-entity CPU shares are inflated by their test's small denominator. |
 | 6. Overrides, batches, revert | sizes, batches, peaks, revert time | **Sizes recorded.** Batch counts and per-batch peaks come from padded configs, and the revert from a warm store: real configs and a cold store are open. |
-| 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
-| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): 44–69 ms of CPU for a delta and 149 ms for a base replacement, under 2 MiB of RSS, no query lost or wrong. The comparison with `d309166` is closed unmeasured. `BATCH_RESERVE`: #88. |
+| 7. `status.activations` | the counts §9 item 3 reads | **The counters that fired work**; several never fired, and a scripted boot that fires them is open. Which taints to narrow would need deployed edges, and Picket won't have any: closed. |
+| 1. The update window | RSS, CPU, DNS p99 against `d309166`; does `BATCH_RESERVE` cover RSS | **Accepted on absolute cost** (no uncontended machine is available): median 44–69 ms of CPU for a delta and 149 ms for a base replacement, a median RSS rise of 0.6–0.9 MiB and 1.9 MiB (2.2 MiB at most), no query lost or wrong. In-window p99 and the comparison with `d309166` are closed unmeasured. `BATCH_RESERVE`: #88. |
 | 3. ARM cold probe CPU | cold-probe CPU on a UniFi-class gateway | **Settled on the supported Cortex-A73 gateway.** Front coding adds about 5 µs of CPU per end-to-end cold hit. |
 
 #29 stays open for item 2's physical writes and fixed partitions, item 6 on real configs and a
@@ -349,19 +349,24 @@ No unpadded large-budget case ran, so how many batches a real config takes there
 The counters that fired report, and `by_mode.several` is populated — the counter #69 made
 reachable. `by_mode.staged`, the `answer_rule`, `pattern_budget` and `closure` taints, failed
 reverts, resumes, `recovery_unavailable` and `activation_unstaged` other than `headroom` never
-fired, so their plumbing isn't tested here. Both boots are scripts that set off one taint of each kind they show, so the counts say the
-plumbing works, not which taints a real fleet hits. §9 item 3's question — which to narrow — needs
-deployed edges. (The script's step meant for `answer_rule` lands as `bundle_class`: an answer rule
-needs an allow change beside it.)
+fired, so their plumbing isn't tested here. Both boots are scripts that set off one taint of each
+kind they show, so the counts say the plumbing works, not which taints a real fleet hits. §9 item
+3's question — which to narrow — would need deployed edges, and Picket won't have any, so it is
+closed. (The script's step meant for `answer_rule` lands as `bundle_class`: an answer rule needs an
+allow change beside it.)
 
 ## What would settle the rest
 
+**Closed without a measurement.** Item 1: no uncontended machine is available, so it was decided
+on the figures above. `d309166` never ran, so what it would have cost is unknown, but the current
+build's whole cost is small against the budget and the update rate (about 2.5 HaGeZi revisions a
+day): splitting out `d309166`'s share wouldn't change a decision. Those figures have limits of their
+own. They come from shared x86_64 runners, not the gateway; scheduler CPU can read low (item 1,
+*CPU to the millisecond*); and the in-window p99 was never measured, only the whole run's, which
+stayed at 414–460 µs against 403–454 µs. Item 7's counts from deployed edges: Picket won't have any.
+
 For #29, the measurements the method above couldn't make:
 
-- **Item 1 is closed.** No uncontended machine is available, so it was decided on the figures
-  above, as upper bounds: the absolute costs are small against the budget and the update rate,
-  and a regression against `d309166` of a size these runners can't resolve wouldn't change any
-  decision.
 - **`BATCH_RESERVE` (#88).** Read the edge's peak from a cgroup v2 `memory.peak`, each case in a
   process of its own and with and without query load, and set it against the joining-step reserve
   the planner actually applies. (`heap_verify` ran its six cases in one process, so allocator
@@ -376,7 +381,7 @@ For #29, the measurements the method above couldn't make:
 - **The revert from a cold store**, and batch counts and per-batch peaks on unpadded configs at 64,
   128 and 384 MiB.
 - **Item 7: a scripted boot that fires the counters that never did** (an `answer_rule` taint needs
-  an allow change beside it). Counts from deployed edges are closed: Picket won't have any.
+  an allow change beside it).
 
 **Harness defects to fix before the next campaign.** The gateway run above fixes the hosted cold probe's
 tick clock and residency checks. The remaining findings from the hosted campaign follow.
