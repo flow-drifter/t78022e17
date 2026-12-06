@@ -776,35 +776,28 @@ struct CtlReq {
     reply: CtlReply,
 }
 
-/// What a grant ([`FwClient::grant_staged`]) staged: its keys, each with the live entry it had
-/// before and the allow expiry the grant put on it, and the device it was made for.
+/// What a grant ([`FwClient::grant_staged`]) staged: its keys, each with what it held before
+/// ([`Staged`]).
 #[derive(Clone, Debug)]
 pub struct Granted {
-    owner: u64,
     keys: Vec<FwKey>,
-    staged: Vec<(Option<shadow::Entry>, u64)>,
+    staged: Vec<Staged>,
+}
+
+/// One key's staged allow write: the live entry the key had before it, the mark of the staged
+/// write that entry's allow was then, if it was one ([`Shadow::allow_mark`]: a grant of the same
+/// change before it), and this write's own mark.
+#[derive(Clone, Copy, Debug)]
+struct Staged {
+    old: Option<shadow::Entry>,
+    old_mark: Option<u64>,
+    mark: u64,
 }
 
 impl Granted {
     /// The keys the grant was made on.
     pub fn keys(&self) -> &[FwKey] {
         &self.keys
-    }
-
-    /// Takes the keys `gone` picks out of the grant, and returns them: their allow is ended
-    /// meanwhile (the address moved), so they aren't the grant's to put back.
-    pub fn take(&mut self, mut gone: impl FnMut(&FwKey) -> bool) -> Vec<FwKey> {
-        let mut out = Vec::new();
-        let mut kept = Vec::with_capacity(self.keys.len());
-        for (k, st) in self.keys.drain(..).zip(self.staged.drain(..)) {
-            if gone(&k) {
-                out.push(k);
-            } else {
-                kept.push((k, st));
-            }
-        }
-        (self.keys, self.staged) = kept.into_iter().unzip();
-        out
     }
 }
 
@@ -1388,7 +1381,7 @@ impl FwClient {
                             && let Some(e) = sh.get(&op.key).copied()
                             && e.dns_owner == dns_owner
                         {
-                            sh.set_exps(&op.key, 0, None, e.allow_exp, e.allow_owner, now);
+                            sh.set_dns(&op.key, 0, None, now);
                         }
                         if let Some(secs) = sh.live(&op.key, now).map(|e| e.exp() - now) {
                             follow.ensure(&mut sh, op.key, secs);
@@ -2128,7 +2121,8 @@ impl FwClient {
 
     /// [`Self::grant_allow`], returning what the grant staged on each key with what the key held
     /// before ([`Granted`]): a change that fails after the grant succeeded puts each key back
-    /// with [`Self::undo_grant`], as a failed grant puts back its own.
+    /// with [`Self::undo_grants`], as a failed grant puts back its own, and one that succeeds
+    /// finishes with them with [`Self::finish_grants`].
     pub async fn grant_staged(
         &self,
         owner_text: &str,
@@ -2165,7 +2159,7 @@ impl FwClient {
         let mut out = Outbox::new(self);
         let mut rxs = Vec::with_capacity(keys.len());
         // Each key's entry before, and the allow expiry staged on it.
-        let staged: Vec<(Option<shadow::Entry>, u64)> = {
+        let staged: Vec<Staged> = {
             let mut sh = self.shadow();
             if keys
                 .iter()
@@ -2207,12 +2201,13 @@ impl FwClient {
                         .map_or(0, |e| e.allow_exp);
                     let allow_exp = allow_exp.max(own);
                     let t = timeout_s(cur.max(allow_exp).saturating_sub(now));
-                    sh.upsert(*k, 0, Some(allow_exp), owner, now);
+                    let old_mark = sh.allow_mark(k);
+                    let mark = sh.stage_allow(*k, allow_exp, owner, now);
                     sh.unconfirm(k);
                     let (tx, rx) = oneshot::channel();
                     out.push(&mut sh, Self::op(OpKind::Ensure, *k, t, Some(tx)));
                     rxs.push(rx);
-                    (old, allow_exp)
+                    Staged { old, old_mark, mark }
                 })
                 .collect()
         };
@@ -2225,25 +2220,139 @@ impl FwClient {
             Some(OpResult::Unreachable) => Some("the helper is unreachable".to_owned()),
             None => Some("no ack from the helper in time".to_owned()),
         });
+        let g = Granted { keys, staged };
         if let Some(reason) = failed {
-            self.undo_allow(&keys, &staged, owner);
+            self.undo_grants(std::slice::from_ref(&g));
             return Err(reason);
         }
-        Ok(Granted { owner, keys, staged })
+        Ok(g)
     }
 
-    /// Puts back what a grant ([`Self::grant_staged`]) staged, once the change it belongs to fails
-    /// after it succeeded (a later grant refused, the store's write failed), as a failed grant's
-    /// own undo does ([`Self::undo_allow`]): each key whose allow is still what the grant staged
-    /// takes back the allow it had before, with that allow's device (another device's, where
-    /// the address's owner is unknown and several devices' allows list it) and expiry; DNS
-    /// grants keep theirs, but a device the address confirmedly left loses its DNS permission
-    /// there, and a key whose address another device holds now doesn't get the earlier device's
-    /// allow back. A key changed since (a revoke, a move's cleanup, a newer grant) keeps its
-    /// newer state. A change undoes its grants in the reverse of their order: a later grant
-    /// staged on top of an earlier one on a key shared with it.
-    pub fn undo_grant(&self, g: &Granted) {
-        self.undo_allow(&g.keys, &g.staged, g.owner);
+    /// Puts back what a change's grants ([`Self::grant_staged`], in the order they were made)
+    /// staged, once the change fails (a grant refused, its write failed), each key as it was
+    /// before the change, its predecessor ([`Self::put_back`]). Each key's staged write is let
+    /// go of.
+    pub fn undo_grants(&self, granted: &[Granted]) {
+        self.put_back(granted, false);
+    }
+
+    /// Finishes with a change's grants once its write has landed and the keys they staged on
+    /// have been settled against what was committed: the device's allow stays on each key that
+    /// still holds it, and a key it no longer holds (its address moved, the allow written
+    /// without it) goes back to its predecessor as [`Self::undo_grants`] would put it back. Each
+    /// key's staged write is let go of.
+    pub fn finish_grants(&self, granted: &[Granted]) {
+        self.put_back(granted, true);
+    }
+
+    /// [`Self::undo_grants`], or (`released_only`) [`Self::finish_grants`]. For each key a grant
+    /// staged on, its predecessor is the live entry it had before the change's first staged
+    /// write of an unbroken run: a grant staged on top of an earlier grant's write (two allows
+    /// of a device for one IP share a key) has that grant's predecessor; one staged after
+    /// another write of the key's allow has what that write left. Then, under the shadow lock:
+    ///
+    /// - the allow: where the key's allow is still the change's last staged write, or has been
+    ///   ended since (a move's cleanup, the change's own release of a moved address), the
+    ///   predecessor's allow comes back, with its device and expiry (another device's, where
+    ///   the address's owner is unknown and several devices' allows list it); not where the
+    ///   table confirms another device holds the address now (its committed allow is that
+    ///   device's to have). Where it has been written since by anything else, even to the same
+    ///   device and expiry, what was written stays ([`Shadow::allow_mark`]).
+    /// - the DNS permission, apart from the allow: a device the address confirmedly left loses
+    ///   it, whoever's allow the key holds; the confirmed owner's, an unowned one and one under
+    ///   a dispute (no proof of a move) stay.
+    ///
+    /// The kernel gets the expiry that results, sent after the grants' own `ensure`s, so a
+    /// success, a refusal and a late ack all end there; a key whose expiry has passed is
+    /// deleted. A key put back stays unconfirmed until its `ensure` is acked.
+    fn put_back(&self, granted: &[Granted], released_only: bool) {
+        // Per key, in the order first staged: its predecessor, and the change's last mark.
+        let mut index: HashMap<FwKey, usize> = HashMap::new();
+        let mut keys: Vec<(FwKey, Option<shadow::Entry>, u64)> = Vec::new();
+        for g in granted {
+            for (k, st) in g.keys.iter().zip(&g.staged) {
+                match index.get(k) {
+                    Some(&i) => {
+                        let (_, pred, last) = &mut keys[i];
+                        if st.old_mark != Some(*last) {
+                            *pred = st.old;
+                        }
+                        *last = st.mark;
+                    }
+                    None => {
+                        index.insert(*k, keys.len());
+                        keys.push((*k, st.old, st.mark));
+                    }
+                }
+            }
+        }
+        let mut out = Outbox::new(self);
+        {
+            let now = self.now_s();
+            let mut sh = self.shadow();
+            for (k, pred, last) in keys {
+                let cur = sh.get(&k).copied();
+                let ours = sh.allow_mark(&k) == Some(last);
+                sh.end_stage(&k, last);
+                let ended = cur.is_none_or(|e| e.allow_owner.is_none());
+                let confirmed = k
+                    .src
+                    .and_then(|ip| self.owner_mac(&ip))
+                    .filter(|mac| !is_disputed(mac))
+                    .map(|mac| owner_of_mac(&mac));
+                let (dns_exp, dns_owner) = match (cur, confirmed) {
+                    (None, _) => (0, None),
+                    (Some(e), Some(o)) if e.dns_owner.is_some_and(|d| d != o) => (0, None),
+                    (Some(e), _) => (e.dns_exp, e.dns_owner),
+                };
+                let (allow, allow_owner) = if ended || (ours && !released_only) {
+                    let restore = pred.filter(|e| {
+                        e.allow_exp > now
+                            && e.allow_owner.is_some()
+                            && confirmed.is_none_or(|o| e.allow_owner == Some(o))
+                    });
+                    (
+                        restore.map_or(0, |e| e.allow_exp),
+                        restore.and_then(|e| e.allow_owner),
+                    )
+                } else {
+                    cur.map_or((0, None), |e| (e.allow_exp, e.allow_owner))
+                };
+                let allow_changed = match cur {
+                    Some(e) => (e.allow_exp, e.allow_owner) != (allow, allow_owner),
+                    None => allow_owner.is_some(),
+                };
+                let dns_changed = cur.is_some_and(|e| (e.dns_exp, e.dns_owner) != (dns_exp, dns_owner));
+                if !allow_changed && !dns_changed {
+                    continue;
+                }
+                let exp = dns_exp.max(allow);
+                if exp < cur.map_or(0, |e| e.exp()) {
+                    self.undercut(&k);
+                }
+                if exp <= now {
+                    if cur.is_some() {
+                        sh.remove(&k);
+                        out.delete(k);
+                    }
+                    continue;
+                }
+                match (cur, allow_owner) {
+                    (Some(_), _) if allow_changed => {
+                        sh.set_exps(&k, dns_exp, dns_owner, allow, allow_owner, now);
+                    }
+                    (Some(_), _) => sh.set_dns(&k, dns_exp, dns_owner, now),
+                    // Removed since (a move's cleanup): the predecessor's allow comes back.
+                    (None, Some(o)) => {
+                        sh.upsert(k, 0, Some(allow), o, now);
+                    }
+                    (None, None) => continue,
+                }
+                sh.unconfirm(&k);
+                out.ensure(&mut sh, k, exp - now);
+            }
+        }
+        out.finish();
     }
 
     /// The device `ip` belongs to: the neighbour table's owner, else the one it was last seen
@@ -2514,69 +2623,6 @@ impl FwClient {
             .is_none_or(|mac| is_disputed(&mac) || owner_of_mac(&mac) == owner)
     }
 
-    /// Puts back the allow expiry `keys` had before a failed [`Self::grant_allow`] (`staged`: each
-    /// key's live entry then, and the allow expiry the grant staged on it), for every key it
-    /// touched whose allow is still what it staged, acked or not: the shadow map takes the
-    /// previous `allow_exp` (DNS grants keep theirs, one an answer added meanwhile included) and
-    /// the kernel gets the expiry that results, sent after the grant's own `ensure`, so a
-    /// success, a refusal and a late ack all end there. A key whose expiry has passed is deleted.
-    /// The key stays unconfirmed until the restoring `ensure` is acked.
-    fn undo_allow(&self, keys: &[FwKey], staged: &[(Option<shadow::Entry>, u64)], owner: u64) {
-        let mut out = Outbox::new(self);
-        {
-            let now = self.now_s();
-            let mut sh = self.shadow();
-            for (k, &(old, staged_exp)) in keys.iter().zip(staged) {
-                // Removed since (a revoke, an address move): its own `delete` went after ours.
-                let Some(cur) = sh.get(k).copied() else {
-                    continue;
-                };
-                // Only what this request staged on the key (the device's own longer allow, where
-                // it had one) is undone: a revoke or any newer state since takes precedence.
-                if cur.allow_owner != Some(owner) || cur.allow_exp != staged_exp {
-                    continue;
-                }
-                // A dispute is no proof of a move ([`DISPUTED`]): the saved expiry is restored
-                // as for an address with no known owner.
-                let current_owner = k
-                    .src
-                    .and_then(|ip| self.owner_mac(&ip))
-                    .filter(|mac| !is_disputed(mac))
-                    .map(|mac| owner_of_mac(&mac));
-                // A replacement can fail after maintenance has revoked the old device's
-                // access. Its saved expiry is usable only by the address's current owner.
-                let restore = old.filter(|e| current_owner.is_none_or(|o| e.allow_owner == Some(o)));
-                let allow = restore.map_or(0, |e| e.allow_exp);
-                // Nor does the DNS permission a device the address has left holds on the key stay:
-                // a confirmed new owner's, an unowned one, or one under a dispute does.
-                let (dns_exp, dns_owner) = match (current_owner, cur.dns_owner) {
-                    (Some(o), Some(d)) if d != o => (0, None),
-                    _ => (cur.dns_exp, cur.dns_owner),
-                };
-                let exp = dns_exp.max(allow);
-                if exp < cur.exp() {
-                    self.undercut(k);
-                }
-                if exp <= now {
-                    sh.remove(k);
-                    out.delete(*k);
-                } else {
-                    sh.set_exps(
-                        k,
-                        dns_exp,
-                        dns_owner,
-                        allow,
-                        restore.and_then(|e| e.allow_owner),
-                        now,
-                    );
-                    sh.unconfirm(k);
-                    out.ensure(&mut sh, *k, exp - now);
-                }
-            }
-        }
-        out.finish();
-    }
-
     /// Marks the flight of an answer whose `ensure` for `k` awaits its ack, as a delete or a
     /// shorter `ensure` for the key is queued behind it: the shadow map takes the answer's expiry
     /// only with the ack, so the ack is followed by an `ensure` for what the answer wants, even
@@ -2608,20 +2654,19 @@ impl FwClient {
         self.write_allow(keys, None, Some(device), false);
     }
 
-    /// Ends `device`'s IP allow on `keys` ([`Self::revoke_allow`]), and on each key whose allow it
-    /// held, where the table confirms another device holds the key's address, the DNS permission
-    /// on it of any device but that one goes too, as a failed grant's undo takes it
-    /// ([`Self::undo_allow`]): the confirmed owner's, an unowned one, and one under a dispute (no
-    /// proof of a move) stay. For a change's keys that nothing the device holds covers any more
-    /// (a batch undone, an allow revoked).
+    /// Ends `device`'s IP allow on `keys` ([`Self::revoke_allow`]), and, apart from the allow,
+    /// on each key where the table confirms another device holds the key's address, the DNS
+    /// permission on it of any device but that one goes too, whoever's allow the key holds, as
+    /// a failed change's undo takes it ([`Self::undo_grants`]): the confirmed owner's, an
+    /// unowned one, and one under a dispute (no proof of a move) stay. For a change's keys that
+    /// nothing the device holds covers any more (an allow revoked, an address moved).
     pub fn release_allow(&self, device: &str, keys: &[FwKey]) {
         self.settle_departed(device, keys, true);
     }
 
-    /// On each of `keys` whose allow `device` holds, where the table confirms another device
-    /// holds the key's address, drops the DNS permission on it of any device but that one, as
-    /// [`Self::release_allow`] does, but keeps the allow: for the keys a change re-times rather
-    /// than ends.
+    /// On each of `keys` where the table confirms another device holds the key's address, drops
+    /// the DNS permission on it of any device but that one, as [`Self::release_allow`] does, but
+    /// keeps the allow: for the keys a change re-times rather than ends.
     pub fn clear_departed_dns(&self, device: &str, keys: &[FwKey]) {
         self.settle_departed(device, keys, false);
     }
@@ -2657,18 +2702,20 @@ impl FwClient {
                 sh.note_unseeded_revocation(k);
             }
         }
-        // As an undo, only keys whose allow the device holds: one that moved to another
-        // device's allow meanwhile is that device's.
-        let held: Vec<FwKey> = keys
-            .iter()
-            .filter(|k| sh.get(k).is_some_and(|e| e.allow_owner == Some(owner)))
-            .copied()
-            .collect();
+        // The allow: only on keys whose allow the device holds (one another device's allow
+        // holds is that device's).
         if end {
+            let held: Vec<FwKey> = keys
+                .iter()
+                .filter(|k| sh.get(k).is_some_and(|e| e.allow_owner == Some(owner)))
+                .copied()
+                .collect();
             self.write_allow_in(sh, out, &held, None, Some(device), false);
         }
+        // The DNS permission, apart from the allow: where the address confirmedly left a
+        // device, that device's goes, whoever's allow the key holds.
         let now = self.now_s();
-        for k in &held {
+        for k in keys {
             let Some(e) = sh.get(k).copied() else { continue };
             let confirmed = k
                 .src
@@ -2682,7 +2729,7 @@ impl FwClient {
                 continue;
             }
             let old = e.exp();
-            sh.set_exps(k, 0, None, e.allow_exp, e.allow_owner, now);
+            sh.set_dns(k, 0, None, now);
             let new = e.allow_exp;
             if new == old {
                 continue;
@@ -2978,10 +3025,12 @@ impl FwClient {
             }
             let dns_owner = (dns_exp > 0).then_some(owner);
             let allow_owner = e.allow_owner.filter(|_| allow_exp > 0);
-            if (dns_exp, dns_owner, allow_exp, allow_owner)
-                != (e.dns_exp, e.dns_owner, e.allow_exp, e.allow_owner)
-            {
+            // The allow is written only where it changes (a move ends another device's), so a
+            // change's staged allow the move leaves stays its own ([`Shadow::allow_mark`]).
+            if (allow_exp, allow_owner) != (e.allow_exp, e.allow_owner) {
                 sh.set_exps(&k, dns_exp, dns_owner, allow_exp, allow_owner, now);
+            } else if (dns_exp, dns_owner) != (e.dns_exp, e.dns_owner) {
+                sh.set_dns(&k, dns_exp, dns_owner, now);
             }
             if force || exp != e.exp() {
                 sh.unconfirm(&k);
@@ -3050,6 +3099,19 @@ impl FwClient {
             self.bound_watch_owners(&sh);
             let moved_allows: Vec<crate::allows::StoredAllow> =
                 listing.into_iter().filter(|a| a.device != owner_text).collect();
+            // Their keys on this address end, whether or not the map holds them (a kernel entry
+            // from before a restart, the seed still to come): the seed mustn't take them in.
+            for a in &moved_allows {
+                if let Ok(dst) = a.target.parse::<IpAddr>().map(|d| d.to_canonical())
+                    && dst.is_ipv4() == v4
+                {
+                    sh.note_unseeded_revocation(&FwKey {
+                        set: SetId::pair(v4),
+                        src: Some(ip),
+                        dst,
+                    });
+                }
+            }
             let mut keys: std::collections::HashSet<FwKey> = sh.keys_from(&ip).collect();
             let mut inflight = self.inflight();
             for (key, flight) in inflight.iter_mut().filter(|(k, _)| k.src == Some(ip)) {
@@ -7414,6 +7476,197 @@ mod tests {
         assert!(c.revoke_moved(&a_text, &ks[2..]).is_empty());
         assert!(c.holds_allow(&a_text, &ks[2]));
         assert_eq!(dns_of(&ks[2]), Some(owner_of_mac(&a)));
+    }
+
+    /// A failed change puts each key it staged on back to its predecessor (#134): with grants
+    /// stacked on one key (two allows of the device for one IP), the state before the first;
+    /// with another write of the key's allow between them, what that write left. A key whose
+    /// allow is written after the change's last grant, even to the same device and expiry, keeps
+    /// what was written; a DNS answer acked meanwhile, or a move's handling that keeps the
+    /// device's allow, isn't a write of the allow.
+    #[tokio::test]
+    async fn an_undo_puts_back_each_keys_predecessor_and_leaves_later_writes() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        // Addresses no table entry names: several devices' allows can list them.
+        let (a, other) = ("02:00:00:00:00:0a", "02:00:00:00:00:0c");
+        let key = |i: u8| pkey(&format!("192.168.1.7{i}"), "100.100.100.120");
+        let left = |k: &FwKey| c.live_exp(k).map(|e| e.saturating_sub(c.now_s()));
+        let allow_of = |k: &FwKey| {
+            let e = c.shadow().get(k).copied();
+            e.and_then(|e| e.allow_owner.map(|o| (o, e.allow_exp)))
+        };
+        let grant = |dev: &'static str, k: FwKey, secs: u64| {
+            let c = &c;
+            async move { c.grant_staged(dev, &[k.src.unwrap()], k.dst, secs).await.unwrap() }
+        };
+        // Another device's allow, then two of a's grants stacked on it: back to the other's.
+        let k = key(1);
+        c.grant_allow(other, &[k.src.unwrap()], k.dst, 3000)
+            .await
+            .unwrap();
+        let before = allow_of(&k);
+        let g1 = grant(a, k, 600).await;
+        let g2 = grant(a, k, 900).await;
+        assert_eq!(allow_of(&k).map(|(o, _)| o), Some(owner_of(a)));
+        c.undo_grants(&[g1, g2]);
+        assert_eq!(allow_of(&k), before);
+        assert!(left(&k).is_some_and(|s| s > 2900), "{:?}", left(&k));
+        // A write between the two: what it left.
+        let k = key(2);
+        c.grant_allow(other, &[k.src.unwrap()], k.dst, 3000)
+            .await
+            .unwrap();
+        let g1 = grant(a, k, 600).await;
+        c.set_allow(&[k], Some(700));
+        let written = allow_of(&k);
+        let g2 = grant(a, k, 900).await;
+        c.undo_grants(&[g1, g2]);
+        assert_eq!(allow_of(&k), written);
+        // A write after the last grant, to the very same device and expiry: it stays.
+        let k = key(3);
+        c.grant_allow(other, &[k.src.unwrap()], k.dst, 3000)
+            .await
+            .unwrap();
+        let g = grant(a, k, 600).await;
+        let staged = allow_of(&k);
+        let (_, exp) = staged.unwrap();
+        c.set_allow(&[k], Some(exp - c.now_s()));
+        assert_eq!(allow_of(&k), staged);
+        c.undo_grants(&[g]);
+        assert_eq!(allow_of(&k), staged, "a later write's state stays");
+        // Unwritten since: back to the other's.
+        let k = key(4);
+        c.grant_allow(other, &[k.src.unwrap()], k.dst, 3000)
+            .await
+            .unwrap();
+        let before = allow_of(&k);
+        let g = grant(a, k, 600).await;
+        c.undo_grants(&[g]);
+        assert_eq!(allow_of(&k), before);
+        // A DNS answer of the device acked while the grant waits writes the DNS permission, not
+        // the allow: the undo still takes the grant's allow off.
+        let k = key(5);
+        let x = k.src.unwrap();
+        c.neighbours.replace(&[(x, [0x02, 0, 0, 0, 0, 0x0a])]);
+        let g = grant(a, k, 600).await;
+        assert_eq!(
+            ensure_mac(&c, x, [0x02, 0, 0, 0, 0, 0x0a], k.dst, 900)
+                .await
+                .refusal,
+            None
+        );
+        let cr: &FwClient = &c;
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        c.undo_grants(&[g]);
+        assert_eq!(allow_of(&k), None, "{:?}", c.shadow().get(&k));
+        assert!(c.live_exp(&k).is_some(), "the DNS permission stays");
+        // Nor is a move's handling that keeps the device's allow: the device gains the address,
+        // and its DNS grant is backfilled to it.
+        let (k, y) = (key(6), "192.168.1.79".parse::<IpAddr>().unwrap());
+        let x = k.src.unwrap();
+        let m = [0x02, 0, 0, 0, 0, 0x0a];
+        c.neighbours.replace(&[(y, m)]);
+        assert_eq!(ensure_mac(&c, y, m, k.dst, 900).await.refusal, None);
+        let g = grant(a, k, 600).await;
+        c.neighbours.replace(&[(x, m), (y, m)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: m, ip: x });
+        let cr: &FwClient = &c;
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        assert_eq!(allow_of(&k).map(|(o, _)| o), Some(owner_of(a)));
+        c.undo_grants(&[g]);
+        assert_eq!(allow_of(&k), None, "{:?}", c.shadow().get(&k));
+    }
+
+    /// A change's grant on a key another device's committed allow held, whose address the table
+    /// then confirms is that device's, gives the key back to it (#134), whether the change
+    /// fails or its write lands, and whether the change's own release took its allow off before
+    /// the write (the address moved: [`FwClient::revoke_moved`]) or the move's cleanup did. Not
+    /// to a device the address didn't move to. The DNS permission is settled apart from the
+    /// allow: the confirmed owner's stays where another device's allow is undone, and a device
+    /// the address left loses its own where another device's allow holds the key.
+    #[tokio::test]
+    async fn a_changes_keys_go_back_to_the_confirmed_owners_committed_allow() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let (a, b, m) = (
+            [0x02, 0, 0, 0, 0, 0x0a],
+            [0x02, 0, 0, 0, 0, 0x0b],
+            [0x02, 0, 0, 0, 0, 0x0d],
+        );
+        let (a_text, b_text) = (
+            crate::neighbours::format_mac(&a),
+            crate::neighbours::format_mac(&b),
+        );
+        let key = |i: u8| pkey(&format!("192.168.1.8{i}"), &format!("100.100.100.13{i}"));
+        let allow_of = |k: &FwKey| c.shadow().get(k).and_then(|e| e.allow_owner);
+        let dns_of = |k: &FwKey| c.shadow().get(k).and_then(|e| e.dns_owner);
+        // b's allow on each key, then a's grant, while the address is no device's in the table
+        // (both devices' allows can list it).
+        let ks: Vec<FwKey> = (1..=5).map(key).collect();
+        let mut gs = Vec::new();
+        for k in &ks {
+            let x = k.src.unwrap();
+            c.grant_allow(&b_text, &[x], k.dst, 3000).await.unwrap();
+            gs.push(c.grant_staged(&a_text, &[x], k.dst, 600).await.unwrap());
+            assert_eq!(allow_of(k), Some(owner_of(&a_text)));
+        }
+        let x = |i: usize| ks[i].src.unwrap();
+        // 0: the move's cleanup takes a's allow off, then the change fails.
+        c.neighbours.replace(&[(x(0), b)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x(0) });
+        c.undo_grants(&gs[..1]);
+        // 1: the change releases it as the address moved, then its write fails.
+        c.neighbours.replace(&[(x(1), b)]);
+        assert_eq!(c.revoke_moved(&a_text, &ks[1..2]), ks[1..2]);
+        c.undo_grants(&gs[1..2]);
+        // 2: the same, and the write lands.
+        c.neighbours.replace(&[(x(2), b)]);
+        assert_eq!(c.revoke_moved(&a_text, &ks[2..3]), ks[2..3]);
+        c.finish_grants(&gs[2..3]);
+        for k in &ks[..3] {
+            assert_eq!(
+                allow_of(k),
+                Some(owner_of(&b_text)),
+                "{k:?}: {:?}",
+                c.shadow().get(k)
+            );
+            assert!(c.live_exp(k).is_some_and(|e| e > c.now_s() + 2900));
+        }
+        // 3: the address moves to m, not b: neither a nor b gets the allow.
+        c.neighbours.replace(&[(x(3), m)]);
+        c.undo_grants(&gs[3..4]);
+        assert_eq!(allow_of(&ks[3]), None);
+        // 4: no move confirmed (the table names no one): the undo puts b's back.
+        c.undo_grants(&gs[4..5]);
+        assert_eq!(allow_of(&ks[4]), Some(owner_of(&b_text)));
+        // The confirmed owner's DNS permission stays where another device's allow is undone.
+        let k = key(6);
+        let x6 = k.src.unwrap();
+        c.neighbours.replace(&[(x6, b)]);
+        assert_eq!(ensure_mac(&c, x6, b, k.dst, 600).await.refusal, None);
+        let cr: &FwClient = &c;
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        c.neighbours.replace(&[(x6, a)]);
+        let g = c.grant_staged(&a_text, &[x6], k.dst, 600).await.unwrap();
+        c.neighbours.replace(&[(x6, b)]);
+        c.undo_grants(&[g]);
+        assert_eq!(allow_of(&k), None);
+        assert_eq!(dns_of(&k), Some(owner_of_mac(&b)));
+        // And a release by a device whose allow the key doesn't hold still takes a departed
+        // device's DNS permission, the allow staying.
+        let k = key(7);
+        let x7 = k.src.unwrap();
+        c.neighbours.replace(&[(x7, a)]);
+        assert_eq!(ensure_mac(&c, x7, a, k.dst, 600).await.refusal, None);
+        assert!(until(Duration::from_secs(5), move || !cr.inflight().contains_key(&k)).await);
+        c.neighbours.replace(&[(x7, b)]);
+        c.grant_allow(&b_text, &[x7], k.dst, 900).await.unwrap();
+        c.release_allow(&a_text, &[k]);
+        assert_eq!(allow_of(&k), Some(owner_of(&b_text)));
+        assert_eq!(dns_of(&k), None);
     }
 
     /// The stored allows' replay leaves a key with the device whose allow the map holds there

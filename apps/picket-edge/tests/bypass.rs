@@ -2580,6 +2580,59 @@ async fn a_failed_change_gives_a_contested_key_back_to_its_device() {
     e.r.shutdown().await;
 }
 
+/// A change that lands keeps, on each key its grants staged on, the latest end among the
+/// device's committed allows (#134): extending one of two allows of the device that share a key
+/// another device's allow held leaves the key at the other, longer one's end, and the stored
+/// allows' replay keeps it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landed_change_keeps_the_devices_longer_claim_on_a_granted_key() {
+    use std::sync::atomic::Ordering;
+    let h = helperkit::start();
+    let e = env(
+        json!({"self_service": true, "max_duration": "1h", "ips": true, "max_active": 50, "rate_per_hour": 100}),
+        enforce_lo(),
+        Some(h.path.clone()),
+    )
+    .await;
+    let edge = Arc::clone(&e.r.edge);
+    assert!(wait_until(T, || edge.fw.state.load().connected).await);
+    let replays = || edge.fw.replays_done.load(Ordering::SeqCst);
+    assert!(wait_until(T, || replays() >= 1).await, "no startup replay");
+    let target = "203.0.113.85";
+    let timeout_of = || {
+        h.members("picket4")
+            .into_iter()
+            .find(|(s, d, _)| *s == loopback() && *d == Some(target.parse().unwrap()))
+            .and_then(|(_, _, t)| t)
+    };
+    let near = |secs: u32| move || timeout_of().is_some_and(|t| t <= secs && t + 60 >= secs);
+    let replayed = || async {
+        let before = replays();
+        edge.fw.request_replay();
+        assert!(wait_until(T, || replays() > before).await, "the replay never ran");
+    };
+    let long = stored_ip_allow("a-000000000086", target, 1800);
+    let short = stored_ip_allow("a-000000000087", target, 600);
+    let mut theirs = stored_ip_allow("a-000000000088", target, 3000);
+    theirs.device = "02:00:00:00:00:0c".into();
+    for a in [&long, &short, &theirs] {
+        edge.allows.upsert(a.clone()).unwrap();
+    }
+    replayed().await;
+    assert!(wait_until(T, near(3000)).await, "{:?}", timeout_of());
+    let (st, v) = e
+        .ext(
+            "PATCH",
+            Some(json!([{"allow_id": short.allow_id, "expires_at": now() + 900}])),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert!(wait_until(T, near(1800)).await, "{:?}", timeout_of());
+    replayed().await;
+    assert!(near(1800)(), "{:?}", timeout_of());
+    e.r.shutdown().await;
+}
+
 /// An address that moves to another device while a new IP allow's grant awaits the helper's ack
 /// loses, as the change takes the allow off it, the DNS permission there of the device it left
 /// (#134), as a failed grant's undo takes it, though the firewall's own cleanup of the move
@@ -2797,8 +2850,11 @@ async fn a_grant_takes_what_is_left_of_its_allow_when_it_is_made() {
         skew_while_held(300)
     );
     assert_eq!(st, 200, "{v}");
+    // The second grant took what was left when it was made; after the write, each granted key
+    // is settled against what was committed, on the clock then: both have what is left of their
+    // allow.
     let (first, second) = (timeout_of("203.0.113.21"), timeout_of("203.0.113.22"));
-    assert!(first.is_some_and(|t| (540..=600).contains(&t)), "{first:?}");
+    assert!(first.is_some_and(|t| (240..=300).contains(&t)), "{first:?}");
     assert!(second.is_some_and(|t| (240..=300).contains(&t)), "{second:?}");
     // The second allow's end (100 s) comes while the first grant's ack waits (200 s).
     edge.bypass.clock_skew_s.store(0, Ordering::SeqCst);

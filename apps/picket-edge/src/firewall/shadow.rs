@@ -164,6 +164,13 @@ pub struct Shadow {
     /// ([`Shadow::note_unseeded_revocation`]): the dump can still list them, and the seed
     /// mustn't take them in.
     unseeded: Unseeded,
+    /// The allow writes changes staged and haven't finished with, per key: the mark of the last
+    /// ([`Shadow::stage_allow`]). Any other write of the key's allow, its removal included, takes
+    /// the mark off, whatever it writes: a change's undo then knows the key was changed since,
+    /// even to the same device and expiry. Only keys the map holds have one (bounded with it).
+    allow_marks: HashMap<FwKey, u64>,
+    /// The last mark given out.
+    last_mark: u64,
 }
 
 /// Most keys of one set whose removal before the seed is kept ([`Shadow::note_unseeded_revocation`],
@@ -369,6 +376,7 @@ impl Shadow {
                 if let Some(a) = allow_exp {
                     e.allow_exp = a;
                     e.allow_owner = (a > 0).then_some(owner);
+                    self.allow_marks.remove(&k);
                 }
                 e.changed = stamp(now);
                 let prev_owner = e.owner;
@@ -403,7 +411,8 @@ impl Shadow {
         }
     }
 
-    /// Sets a key's expiries outright (the reconcile and allow changes).
+    /// Sets a key's expiries outright (the reconcile and allow changes): a write of its allow,
+    /// whatever it writes ([`Self::allow_mark`]).
     pub fn set_exps(
         &mut self,
         k: &FwKey,
@@ -419,6 +428,39 @@ impl Shadow {
             e.allow_exp = allow_exp;
             e.allow_owner = allow_owner.filter(|_| allow_exp > 0);
             e.changed = stamp(now);
+            self.allow_marks.remove(k);
+        }
+    }
+
+    /// Sets a key's DNS expiry and device outright, leaving its allow as it is.
+    pub fn set_dns(&mut self, k: &FwKey, dns_exp: u64, dns_owner: Option<u64>, now: u64) {
+        if let Some(e) = self.map.get_mut(k) {
+            e.dns_exp = dns_exp;
+            e.dns_owner = dns_owner.filter(|_| dns_exp > 0);
+            e.changed = stamp(now);
+        }
+    }
+
+    /// Writes `owner`'s allow on `k` to `allow_exp` as a change stages it (a grant before its
+    /// write), and returns the write's mark: the key holds it until another write of its allow
+    /// ([`Self::allow_mark`]) or the change finishes with it ([`Self::end_stage`]).
+    pub fn stage_allow(&mut self, k: FwKey, allow_exp: u64, owner: u64, now: u64) -> u64 {
+        self.upsert(k, 0, Some(allow_exp), owner, now);
+        self.last_mark += 1;
+        self.allow_marks.insert(k, self.last_mark);
+        self.last_mark
+    }
+
+    /// The mark of the staged write `k`'s allow still is, if it is one ([`Self::stage_allow`]).
+    pub fn allow_mark(&self, k: &FwKey) -> Option<u64> {
+        self.allow_marks.get(k).copied()
+    }
+
+    /// A change is done with the write it staged on `k` (`mark`), whether or not it is still
+    /// the key's.
+    pub fn end_stage(&mut self, k: &FwKey, mark: u64) {
+        if self.allow_marks.get(k) == Some(&mark) {
+            self.allow_marks.remove(k);
         }
     }
 
@@ -510,6 +552,7 @@ impl Shadow {
     /// Removes `k` from the map.
     fn drop_entry(&mut self, k: &FwKey) -> Option<Entry> {
         let e = self.map.remove(k)?;
+        self.allow_marks.remove(k);
         if let Some(src) = k.src
             && let Some(keys) = self.by_src.get_mut(&src)
         {

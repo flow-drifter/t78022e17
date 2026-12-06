@@ -1268,8 +1268,9 @@ impl Bypass {
                 })
                 .flatten()
                 .collect();
-            for g in &mut granted {
-                let moved = g.take(|k| !listed.contains(k));
+            // The grants keep them: a failed write still puts each back to its predecessor.
+            for g in &granted {
+                let moved: Vec<FwKey> = g.keys().iter().filter(|k| !listed.contains(k)).copied().collect();
                 edge.fw.release_allow(&text, &moved);
             }
         }
@@ -1308,15 +1309,19 @@ impl Bypass {
         }
         drop_moved_after_write(edge, upserts.iter_mut().map(|(a, _)| a));
         drop_moved_after_write(edge, shortened.iter_mut());
-        // A revoked or shortened allow's entries take the end of what stands after the write
-        // (edge-firewall.md §3): another allow of the device on the same keys keeps its own.
+        // A revoked or shortened allow's entries, and the keys the grants staged on, take the end
+        // of what stands after the write (edge-firewall.md §3): another allow of the device on
+        // the same keys keeps its own, a longer one included. A granted key the device no
+        // longer holds goes back to its predecessor ([`FwClient::finish_grants`]).
         let touched: Vec<FwKey> = ends
             .iter()
             .chain(&shortened)
             .filter(|a| a.kind == AllowKind::Ip)
             .flat_map(allow_keys)
+            .chain(granted.iter().flat_map(|g| g.keys().iter().copied()))
             .collect();
         settle_allow_keys(&edge.fw, &text, &touched, &edge.allows.list(), self.now());
+        edge.fw.finish_grants(&granted);
         self.rate_add(&text, counted);
         let now = self.now();
         Ok(edge
@@ -1761,6 +1766,7 @@ impl Bypass {
             .chain(granted.iter().cloned())
             .collect();
         settle_each(&edge.fw, &touched, &edge.allows.list(), self.now());
+        edge.fw.finish_grants(&stagings);
     }
 
     /// The stored allows' replay ([`FwClient::replay`]), in turn with the allow changes (#134):
@@ -1960,15 +1966,11 @@ fn drop_moved_after_write<'a>(edge: &Edge, allows: impl IntoIterator<Item = &'a 
     }
 }
 
-/// Undoes the grants of a change that failed after they succeeded (`granted`: what each staged,
-/// in the order they were made): each key gets back what it held before, with its device and
-/// expiry, where it still holds what the change staged ([`FwClient::undo_grant`]). The last grant
-/// goes first: one staged on top of an earlier grant's key (two allows of the device for one IP
-/// share it) puts back the earlier grant's state, which that grant then puts back in turn.
+/// Undoes the grants of a change that failed (`granted`: what each staged, in the order they
+/// were made): each key goes back to what it held before the change, with that allow's device
+/// and expiry, unless it has been written since by anything else ([`FwClient::undo_grants`]).
 fn undo_grants(edge: &Edge, granted: &[Granted]) {
-    for g in granted.iter().rev() {
-        edge.fw.undo_grant(g);
-    }
+    edge.fw.undo_grants(granted);
 }
 
 /// True for an IP an allow may name (edge.md §12): unicast, and not the edge itself. The

@@ -941,6 +941,48 @@ async fn past_the_bound_a_sets_seed_takes_in_only_what_the_map_holds() {
     quiet(&c).await;
 }
 
+/// An address that moves to another device before the seed takes, with it, the old device's
+/// stored allow's key on it, though the map never held the key (#134): the seed doesn't take
+/// the kernel's entry for it in, and the reconcile after it deletes it.
+#[tokio::test]
+async fn a_move_before_the_seed_keeps_the_old_devices_allow_out_of_it() {
+    let f = fake(Duration::ZERO);
+    let hold = Arc::new(Notify::new());
+    f.st().pause_dump = Some(Arc::clone(&hold));
+    let k = pkey("192.168.1.10", "4.4.5.6");
+    let x = k.src.unwrap();
+    f.st().dump.insert(sets::PICKET4.into(), vec![k.entry(600)]);
+    let c = client(&f.path);
+    let (a, b) = ([0x02, 0, 0, 0, 0, 0x0a], [0x02, 0, 0, 0, 0, 0x0b]);
+    let mut stored = crate::allows::tests::allow("a-1", picket_api::logs::AllowKind::Ip, 600);
+    stored.device = crate::neighbours::format_mac(&a);
+    stored.target = k.dst.to_string();
+    stored.addresses = vec![x.to_string()];
+    c.allows.upsert(stored).unwrap();
+    c.prepare(&cfg(1000)).await.unwrap();
+    c.config_active(&cfg(1000));
+    assert!(until(T, || f.st().dumps_held > 0).await, "the dump is out");
+    c.neighbours.replace(&[(x, a)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: a, ip: x });
+    c.neighbours.replace(&[(x, b)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: b, ip: x });
+    assert!(c.shadow().get(&k).is_none());
+    assert!(
+        c.allows.list()[0].addresses.is_empty(),
+        "the stored allow drops it"
+    );
+    f.st().pause_dump = None;
+    hold.notify_waiters();
+    assert!(until(T, || c.seeded.load(Relaxed)).await);
+    reconciled(&c).await;
+    assert!(
+        c.live_exp(&k).is_none(),
+        "the seed took it in: {:?}",
+        c.shadow().get(&k)
+    );
+    quiet(&c).await;
+}
+
 #[tokio::test]
 async fn before_seeding_with_the_helper_away_confirmed_answers_are_refused_without_waiting() {
     let f = fake(Duration::ZERO);
