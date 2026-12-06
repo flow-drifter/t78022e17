@@ -1549,7 +1549,7 @@ async fn merge_provider(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     // Held: freed if anything below fails, or handed to the run.
-    let mut hold = ImportHold {
+    let hold = ImportHold {
         state: Some(state.clone()),
         feed: def.id.clone(),
     };
@@ -1583,29 +1583,50 @@ async fn merge_provider(
         .sqs
         .checkpoint(super::sqs::PausePoint::ImportBeforeCompression)
         .await;
-    let (mut file, _upload) = upload.compress(made.file).await?;
-    let import = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size, max_bytes)? {
-                return Ok::<_, anyhow::Error>(Err(why));
-            }
-            tx.execute(
-                "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
-                rusqlite::params![feed, source_gen],
-            )?;
-            let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
-            let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
-            tx.commit()?;
-            Ok(Ok(id))
-        })
-        .await??;
-    hold.state = None;
-    state.feeds.import_accepted(&def.id, import);
-    state
-        .feeds
-        .submit(state, &def.id, super::ingest::Work::Import { import, source_gen });
+    let (file, upload) = upload.compress(made.file).await?;
+    // From here publication and submission belong to the same task. Once the writer
+    // takes a job it will finish even if the HTTP caller disconnects.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut hold = hold;
+        #[cfg(feature = "testkit")]
+        state
+            .feeds
+            .sqs
+            .checkpoint(super::sqs::PausePoint::ImportPublishing)
+            .await;
+        let import = state
+            .db
+            .write(move |c| {
+                // Drop the staging files before returning their byte reservation.
+                let _upload = upload;
+                let mut file = file;
+                let tx = c.transaction()?;
+                if let Some(why) = provider_import_refusal(&tx, &feed, source_gen, &binding, size, max_bytes)?
+                {
+                    return Ok::<_, anyhow::Error>(Err(why));
+                }
+                tx.execute(
+                    "DELETE FROM feed_imports WHERE feed_id = ?1 AND source_gen IS NOT ?2",
+                    rusqlite::params![feed, source_gen],
+                )?;
+                let blob = super::check::adopt(&tx, &data_dir, &mut file, crate::blobs::kind::DOWNLOAD)?;
+                let id = super::store::add_import(&tx, &feed, &blob, source_gen, &binding)?;
+                tx.commit()?;
+                Ok(Ok(id))
+            })
+            .await??;
+        hold.state = None;
+        state.feeds.import_accepted(&hold.feed, import);
+        state.feeds.submit(
+            &state,
+            &hold.feed,
+            super::ingest::Work::Import { import, source_gen },
+        );
+        Ok::<_, SaveError>(())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(Imported {
         feed: def.id.clone(),
         created: false,

@@ -989,6 +989,122 @@ async fn import_attempts(c: &Core) -> i64 {
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_caller_still_hands_a_published_import_to_its_run() {
+    use picket_core::feeds::transfer::{self, ImportBody, Target};
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    agg_feed(&c).await;
+    let (publishing, resume) = c.state.feeds.sqs_pause_once(PausePoint::ImportPublishing);
+    let state = c.state.clone();
+    let caller = tokio::spawn(async move {
+        transfer::import(
+            &state,
+            Target::Existing {
+                feed: "agg".into(),
+                replace: false,
+                base_version: None,
+                settings: Default::default(),
+            },
+            ImportBody::File,
+            axum::body::Body::from("after-cancel.example\n"),
+            None,
+            picket_core::config::Actor::ui(None),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), publishing)
+        .await
+        .unwrap()
+        .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(c.state.feeds.is_busy("agg"));
+    resume.send(()).unwrap();
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(pending_imports(&c).await, 0);
+    assert!(entries(&c, "agg").iter().any(|e| e.1 == "after-cancel.example"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_misp_merge_uses_list_type_even_with_an_unreadable_download_version() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| {
+        Reply::ok(r#"{"type":"string","list":["live.example"]}"#)
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    create_feed(&c, json!({"id":"agg","name":"Agg","provider":"http","provider_config":{"url":format!("https://{HOST}/agg.json")},
+        "format":"misp-warninglist","modes":{"dns":{"mode":"aggregate"}}})).await;
+    runs_done(&c, "agg", 1).await;
+    c.state.db.write(|db| {
+        let changed = db.execute("UPDATE feed_runs SET version = CAST(x'80' AS TEXT) WHERE feed_id = 'agg' AND status = 'accepted'", [])?;
+        assert_eq!(changed, 1);
+        Ok::<_, anyhow::Error>(())
+    }).await.unwrap();
+    let (status, body) = import(
+        &c,
+        "/feeds/agg/import?mode=merge",
+        br#"{"type":"string","list":["new.example"]}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(pending_imports(&c).await, 0);
+    assert!(entries(&c, "agg").iter().any(|e| e.1 == "new.example"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_plain_import_is_refused_before_decoding_an_unrelated_misp_summary() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let c = core_with(Some(&srv)).await;
+    agg_feed(&c).await;
+    let gate = block_heavy_lane(&c).await;
+    let (status, body) = import(
+        &c,
+        "/feeds/agg/import?mode=merge",
+        b"stale-format.example\n".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_until("the accepted import's run was refused", || async {
+        !c.state.feeds.is_busy("agg")
+    })
+    .await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE feed_runs SET parse_json = '[]' WHERE feed_id = 'agg' AND status = 'accepted'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE feeds SET format = 'misp-warninglist' WHERE id = 'agg'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    gate.notify_one();
+    wait_until("heavy lane is free", || async {
+        let s = c.state.scheduler.heavy.stats();
+        s.queued == 0 && s.running.is_none()
+    })
+    .await;
+    picket_core::feeds::resume_imports_now(&c.state).await;
+    runs_done(&c, "agg", 2).await;
+    assert_eq!(
+        count(
+            &c,
+            "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND kind = 'import' AND gate = 'import_stale'",
+            "agg"
+        )
+        .await,
+        1
+    );
+    assert_eq!(pending_imports(&c).await, 0);
+}
+
 /// The early import check does not authorize registration after a concurrent format edit.
 #[tokio::test(flavor = "multi_thread")]
 async fn provider_import_rechecks_its_binding_after_preparing_the_file() {

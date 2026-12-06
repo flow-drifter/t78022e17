@@ -754,7 +754,16 @@ impl RunRow {
     pub(super) fn replay_from(&self) -> Option<u64> {
         self.params.as_ref()?.replay_from
     }
+}
 
+/// Parse settings and counts of the accepted entries, without download version or delivery metadata.
+pub(super) struct AppliedListing {
+    pub params: Option<IngestParams>,
+    pub misp_type: Option<String>,
+    total: TypeCounts,
+}
+
+impl AppliedListing {
     pub(super) fn retains_other_hostname_policy(&self, strict: bool) -> bool {
         self.total.total() > 0
             && self.params.as_ref().map_or(strict, |p| {
@@ -946,7 +955,8 @@ pub(super) fn blob_to_reingest(
     }
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
     let has_open = open_totals(c, feed)?.total() > 0;
-    if changed || (has_open && latest_applied(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
+    if changed
+        || (has_open && applied_listing(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
     {
         Ok(source.blob)
     } else {
@@ -1001,19 +1011,37 @@ pub fn accepted_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRo
 /// The type evidence in the applied parse summary. Older counters and unrelated run columns
 /// have no bearing on the list type. Malformed evidence must still refuse the import.
 pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    let raw: Option<String> = accepted_run_with(c, feed, "parse_json", |r| r.get(0))?.flatten();
+    decode_misp_type(raw.as_deref())
+}
+
+fn decode_misp_type(raw: Option<&str>) -> rusqlite::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Summary {
         misp_type: Option<String>,
     }
-    let raw: Option<String> = accepted_run_with(c, feed, "parse_json", |r| r.get(0))?.flatten();
     let Some(raw) = raw else { return Ok(None) };
     let parsed = if raw.trim_start().starts_with('{') {
-        serde_json::from_str::<Summary>(&raw)
+        serde_json::from_str::<Summary>(raw)
     } else {
         Err(serde::de::Error::custom("expected a MISP parse summary object"))
     };
     parsed.map(|summary| summary.misp_type).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+/// Only the persisted columns used to plan a listing against entries that are already open.
+pub(super) fn applied_listing(c: &Connection, feed: &str) -> rusqlite::Result<Option<AppliedListing>> {
+    accepted_run_with(c, feed, "params_json, total_json, parse_json", |r| {
+        let params: Option<String> = r.get(0)?;
+        Ok(AppliedListing {
+            params: params.and_then(|s| serde_json::from_str(&s).ok()),
+            total: json_or_default(r.get(1)?),
+            // Ordinary source runs can repair earlier summaries. Import compatibility has
+            // already required readable evidence at admission and job setup.
+            misp_type: decode_misp_type(r.get_ref(2)?.as_str().ok()).ok().flatten(),
+        })
     })
 }
 

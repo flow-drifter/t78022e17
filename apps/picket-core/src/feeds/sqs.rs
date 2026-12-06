@@ -108,6 +108,8 @@ pub enum PausePoint {
     ImportCreatedFeed,
     /// A provider import passed its read-side checks and is about to compress its staged file.
     ImportBeforeCompression,
+    /// The publication task owns the prepared upload and will schedule a committed import.
+    ImportPublishing,
     DeleteComplete,
     PollDecision,
     ReceiveBackoff,

@@ -616,14 +616,11 @@ pub(super) fn policy_drops_of(params: &IngestParams) -> run::PolicyDrops {
 
 /// A full listing replaces the open entries in every mode when the format, format options,
 /// or MISP list type changed, or when imports retained entries from other parse settings.
-fn replaces(prev: Option<&RunRow>, params: &IngestParams, misp_type: Option<&str>) -> bool {
+fn replaces(prev: Option<&store::AppliedListing>, params: &IngestParams, misp_type: Option<&str>) -> bool {
     let Some(prev) = prev else { return false };
     let format_changed = prev.params.as_ref().is_some_and(|p| p.format_changed(params));
     let type_changed = params.format == crate::config::model::FeedFormat::MispWarninglist
-        && match (
-            prev.parse.as_ref().and_then(|p| p.misp_type.as_deref()),
-            misp_type,
-        ) {
+        && match (prev.misp_type.as_deref(), misp_type) {
             (Some(a), Some(b)) => a != b,
             _ => false,
         };
@@ -776,46 +773,56 @@ impl IngestJob {
         let mut stale_import: Option<(&'static str, String)> = None;
         if let Work::Import { import, source_gen } = &self.work {
             let (id, f2, sgen) = (*import, feed.clone(), *source_gen);
-            let misp = def.format == crate::config::model::FeedFormat::MispWarninglist;
-            let (row, applied_type) = self
+            let format = def.format;
+            let options = def.format_options.clone();
+            let queued = self
                 .state
                 .db
                 .read(move |c| {
-                    let ty = if misp {
-                        store::applied_misp_type(c, &f2)?
+                    let tx = c.unchecked_transaction()?;
+                    let Some(row) =
+                        store::import_by_id(&tx, id)?.filter(|r| r.feed == f2 && r.source_gen == sgen)
+                    else {
+                        return Ok::<_, anyhow::Error>(None);
+                    };
+                    let b = &row.binding;
+                    let refusal = if !crate::config::model::FormatOptions::reads_alike(
+                        b.format,
+                        &b.format_options,
+                        format,
+                        &options,
+                    ) {
+                        Some("the feed's format or format_options changed after the import was received")
+                    } else if format == crate::config::model::FeedFormat::MispWarninglist
+                        && store::source_current(&tx, &f2, sgen)?
+                    {
+                        match store::applied_misp_type(&tx, &f2) {
+                            Ok(ty) if ty == b.misp_type => None,
+                            Ok(_) => Some("the feed's MISP list type changed after the import was received"),
+                            Err(
+                                rusqlite::Error::FromSqlConversionFailure(..)
+                                | rusqlite::Error::InvalidColumnType(..),
+                            ) => Some("the applied MISP list type cannot be read"),
+                            Err(e) => return Err(e.into()),
+                        }
                     } else {
                         None
                     };
-                    Ok::<_, anyhow::Error>((store::import_by_id(c, id)?, ty))
+                    Ok(Some((row, refusal)))
                 })
                 .await?;
-            let Some(row) = row.filter(|r| r.feed == self.feed && r.source_gen == sgen) else {
-                return Ok(false); // stored or dropped already
+            let Some((row, refusal)) = queued else {
+                return Ok(false);
             };
-            let b = &row.binding;
-            if !crate::config::model::FormatOptions::reads_alike(
-                b.format,
-                &b.format_options,
-                def.format,
-                &def.format_options,
-            ) {
-                stale_import = Some((
-                    "import_stale",
-                    "the feed's format or format_options changed after the import was received".into(),
-                ));
-            } else if def.format == crate::config::model::FeedFormat::MispWarninglist
-                && b.misp_type != applied_type
-            {
-                stale_import = Some((
-                    "import_stale",
-                    "the feed's MISP list type changed after the import was received".into(),
-                ));
-            }
+            stale_import = refusal.map(|why| ("import_stale", why.to_owned()));
             import_blob = Some(row.blob);
             import_id = Some((id, row.source_gen));
         }
         // What the run reads.
-        let (newest, held_since, first_run, ratio_base, reingest_blob) = {
+        let (newest, held_since, first_run, ratio_base, reingest_blob) = if import_id.is_some() {
+            // Imports add entries; they never evaluate the source download's change or drop gates.
+            (None, None, false, TypeCounts::default(), None)
+        } else {
             let feed = feed.clone();
             let reingest = matches!(self.work, Work::Reingest).then(|| params.clone());
             self.state
@@ -1371,15 +1378,12 @@ impl IngestJob {
         let latest = self
             .state
             .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::latest_applied(c, &feed)?))
+            .read(move |c| Ok::<_, anyhow::Error>(store::applied_listing(c, &feed)?))
             .await?;
         run.live_open_before = live_open;
         run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
-        run.prev_misp_type = latest
-            .as_ref()
-            .and_then(|r| r.parse.as_ref())
-            .and_then(|p| p.misp_type.clone());
-        run.params.replay_from = latest.as_ref().and_then(RunRow::replay_from);
+        run.prev_misp_type = latest.as_ref().and_then(|r| r.misp_type.clone());
+        run.params.replay_from = run.prev_params.as_ref().and_then(|p| p.replay_from);
         if matches!(self.work, Work::Import { .. }) {
             if live_open > 0 {
                 run.params.mixed_hostname_policies = latest
